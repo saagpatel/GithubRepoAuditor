@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,9 @@ from github_repo_auditor.serve.app import create_app  # noqa: E402
 # Fixtures
 # ---------------------------------------------------------------------------
 
+# Relative, so "active" fixtures never age past the 365-day staleness window.
+_RECENT_ACTIVITY = (date.today() - timedelta(days=30)).isoformat()
+
 
 def _make_portfolio_truth(projects: list[dict]) -> dict:
     return {"generated_at": "2026-01-01T00:00:00", "projects": projects}
@@ -29,7 +33,7 @@ def _bronze_repo(name: str) -> dict:
     return {
         "identity": {"display_name": name, "has_git": True},
         "derived": {
-            "last_meaningful_activity_at": "2025-12-01",
+            "last_meaningful_activity_at": _RECENT_ACTIVITY,
             "context_files": ["README.md"],
             "context_quality": "boilerplate",
             "run_instructions_present": False,
@@ -44,7 +48,7 @@ def _silver_repo(name: str) -> dict:
     return {
         "identity": {"display_name": name, "has_git": True},
         "derived": {
-            "last_meaningful_activity_at": "2025-12-01",
+            "last_meaningful_activity_at": _RECENT_ACTIVITY,
             "context_files": ["README.md"],
             "context_quality": "adequate",
             "run_instructions_present": True,
