@@ -736,10 +736,12 @@ def _discover_nested_projects(
 
             kind = None
             if git_only:
+                if child.name in SKIP_DIRS or child.name == "target":
+                    continue
                 git_entry = child / ".git"
                 if not git_entry.is_symlink() and git_entry.is_dir():
                     kind = "marked"
-                elif depth == 0:
+                elif depth == 0 or git_entry.is_file():
                     continue
             children = list(child.iterdir())
             if not git_only and (nested or child.name != "_archive"):
@@ -755,7 +757,9 @@ def _discover_nested_projects(
                     exclusion_counts=exclusion_counts,
                     git_only=git_only or kind is not None,
                 )
-            if kind == "marked" or (kind == "loose" and not descendants):
+            if kind == "marked" or (
+                kind == "loose" and (not descendants or _is_bare_repository_root(child))
+            ):
                 discovered.append(
                     _inspect_project_dir(
                         child, workspace_root, catalog_data=catalog_data, now=now

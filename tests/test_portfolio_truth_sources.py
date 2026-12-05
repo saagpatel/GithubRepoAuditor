@@ -767,13 +767,39 @@ def test_project_contains_independent_repositories(workspace: Path) -> None:
     ]
 
 
+def test_bare_coordinator_kept_with_child_clone(workspace: Path) -> None:
+    coordinator = workspace / "coordinator"
+    subprocess.run(["git", "init", "-q", "--bare", str(coordinator)], check=True)
+    subprocess.run(
+        ["git", "clone", "-q", str(coordinator), str(coordinator / "product")],
+        check=True,
+    )
+
+    assert _discovered_paths(workspace) == ["coordinator", "coordinator/product"]
+
+
+@pytest.mark.parametrize(
+    "directory", ["vendor", "node_modules", "target", "dist", "build", ".venv"]
+)
+def test_project_prunes_dependency_and_build_directories(
+    workspace: Path, directory: str
+) -> None:
+    (workspace / "outer/.git").mkdir(parents=True)
+    (workspace / "outer" / directory / "library/.git").mkdir(parents=True)
+    (workspace / "outer/product/.git").mkdir(parents=True)
+
+    assert _discovered_paths(workspace) == ["outer", "outer/product"]
+
+
 def test_project_ignores_nested_linked_worktree(workspace: Path) -> None:
     (workspace / "outer/.git").mkdir(parents=True)
     worktree = workspace / "outer/wt"
     worktree.mkdir()
     (worktree / ".git").write_text("gitdir: ../.git/worktrees/wt\n")
+    (worktree / "clone/.git").mkdir(parents=True)
+    (workspace / "outer/product/.git").mkdir(parents=True)
 
-    assert _discovered_paths(workspace) == ["outer"]
+    assert _discovered_paths(workspace) == ["outer", "outer/product"]
 
 
 @pytest.mark.parametrize("loose_file", ["README.md", "notes.txt"])
