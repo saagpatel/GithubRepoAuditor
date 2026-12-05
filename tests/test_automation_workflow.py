@@ -38,6 +38,10 @@ from github_repo_auditor.automation_workflow import (
     build_context_pr_plan,
     execute_approved_proposals,
 )
+from github_repo_auditor.portfolio_catalog import (
+    catalog_entry_for_repo,
+    load_portfolio_catalog,
+)
 from github_repo_auditor.portfolio_context_contract import MANAGED_CONTEXT_START
 from github_repo_auditor.portfolio_truth_types import (
     DeclaredFields,
@@ -386,8 +390,51 @@ def test_catalog_seeds_keyed_by_qualified_repository_name() -> None:
     )
     seeds = build_catalog_seeds_for(project)
 
-    assert set(seeds) == {"owner/signal-noise"}
-    assert seeds["owner/signal-noise"]["owner"]
+    assert set(seeds) == {"remote:owner/signal-noise"}
+    assert seeds["remote:owner/signal-noise"]["owner"]
+
+
+@pytest.mark.parametrize("checkout_name", ["Repo", "RemoteCopy"])
+def test_qualified_seed_fills_gaps_in_existing_bare_declaration(
+    tmp_path: Path, checkout_name: str
+) -> None:
+    proposals = tmp_path / "proposals.json"
+    _write(
+        proposals,
+        _proposal(
+            action_type=ACTION_CATALOG_SEED,
+            display_name="Repo",
+            repo_full_name="owner/Repo",
+        ),
+    )
+    catalog_path = tmp_path / "catalog.yaml"
+    catalog_path.write_text(
+        "repos:\n  Repo:\n    notes: operator notes\n"
+        "    owner: operator\n    automation_eligible: true\n"
+    )
+    project = _project(
+        display_name=checkout_name, path=f"Group/{checkout_name}", repo_full_name="owner/Repo"
+    )
+    [result] = execute_approved_proposals(
+        proposals_path=proposals,
+        snapshot=_snapshot(project),
+        workspace_root=tmp_path,
+        catalog_path=catalog_path,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert result.outcome == "applied"
+
+    entry = catalog_entry_for_repo(
+        {"path": project.identity.path, "name": checkout_name, "full_name": "owner/Repo"},
+        load_portfolio_catalog(catalog_path),
+    )
+
+    assert entry["catalog_key"] == "remote:owner/repo"
+    assert entry["notes"] == "operator notes"
+    assert entry["automation_eligible"] is True
+    assert entry["owner"] == "operator"
+    assert entry["lifecycle_state"] == "active"
 
 
 # --- execute_approved_proposals: gate + dry-run ----------------------------

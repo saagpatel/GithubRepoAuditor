@@ -42,6 +42,17 @@ def _normalize_key(key: str) -> str:
     return key.strip().lower()
 
 
+def recovery_catalog_key(repo_full_name: str, identity_path: str) -> str:
+    if repo_full_name:
+        return f"remote:{_normalize_key(repo_full_name)}"
+    return f"local:{identity_path}"
+
+
+def normalize_catalog_repo_key(key: str) -> str:
+    # Local identities are exact workspace-relative paths, including case.
+    return key if key.startswith("local:") else _normalize_key(key)
+
+
 def _normalize_enum(value: Any, allowed: AbstractSet[str]) -> str:
     normalized = _safe_text(value).lower()
     return normalized if normalized in allowed else ""
@@ -448,7 +459,7 @@ def _normalize_repo_entries(
                     f"Portfolio catalog entry '{key}' has invalid {field_name}: {raw_enum}."
                 )
 
-        if "/" not in key:
+        if "/" not in key and not key.startswith(("remote:", "local:")):
             bare_key = _normalize_key(key)
             if bare_key in seen_bare_names:
                 warnings.append(
@@ -456,12 +467,12 @@ def _normalize_repo_entries(
                 )
             seen_bare_names.add(bare_key)
 
-        normalized_entries[_normalize_key(key)] = normalized
+        normalized_entries[normalize_catalog_repo_key(key)] = normalized
         for raw_alias in aliases:
             alias = _safe_text(raw_alias)
             if not alias:
                 continue
-            normalized_alias = _normalize_key(alias)
+            normalized_alias = normalize_catalog_repo_key(alias)
             if normalized_alias in normalized_entries:
                 warnings.append(
                     f"Portfolio catalog alias '{alias}' for '{key}' duplicates an existing repo key."
@@ -470,6 +481,32 @@ def _normalize_repo_entries(
             normalized_entries[normalized_alias] = normalized
 
     return normalized_entries
+
+
+def legacy_repo_match(
+    repos: dict[str, Any], project_path: str, full_name: str, repo_name: str
+) -> tuple[dict[str, Any], str]:
+    """Resolve an unprefixed catalog entry in the original lookup order."""
+    for key, reason in (
+        (project_path, "path"),
+        (full_name, "full-name"),
+        (repo_name, "bare-name"),
+    ):
+        normalized = _normalize_key(key)
+        if normalized in repos and not normalized.startswith(("remote:", "local:")):
+            return repos[normalized], reason
+
+    if repo_name and not project_path:
+        basename_matches = [
+            entry
+            for key, entry in repos.items()
+            if not key.startswith(("remote:", "local:"))
+            and "/" in key
+            and key.rsplit("/", 1)[-1] == _normalize_key(repo_name)
+        ]
+        if len(basename_matches) == 1:
+            return basename_matches[0], "path-basename"
+    return {}, ""
 
 
 def catalog_entry_for_repo(
@@ -481,13 +518,15 @@ def catalog_entry_for_repo(
     full_name = _safe_text(metadata.get("full_name"))
     repo_name = _safe_text(metadata.get("name"))
     project_path = _safe_text(metadata.get("path"))
-    normalized_project_path = _normalize_key(project_path)
-    normalized_full_name = _normalize_key(full_name)
-    normalized_repo_name = _normalize_key(repo_name)
     default_program = _safe_text(defaults.get("maturity_program")).lower()
     default_target = _safe_text(defaults.get("target_maturity")).lower()
 
-    matched = repos.get(normalized_project_path)
+    remote = full_name if "/" in full_name else ""
+    matched = repos.get(recovery_catalog_key(remote, project_path))
+    if matched:
+        reason = "full-name" if remote else "path"
+    else:
+        matched, reason = legacy_repo_match(repos, project_path, full_name, repo_name)
     if matched:
         return {
             **matched,
@@ -495,45 +534,7 @@ def catalog_entry_for_repo(
             "repo_full_name": full_name,
             "catalog_default_maturity_program": default_program,
             "catalog_default_target_maturity": default_target,
-            "matched_by": "path",
-        }
-
-    matched = repos.get(normalized_full_name)
-    if matched:
-        return {
-            **matched,
-            "repo": repo_name,
-            "repo_full_name": full_name,
-            "catalog_default_maturity_program": default_program,
-            "catalog_default_target_maturity": default_target,
-            "matched_by": "full-name",
-        }
-
-    if normalized_repo_name and normalized_repo_name in repos:
-        return {
-            **repos[normalized_repo_name],
-            "repo": repo_name,
-            "repo_full_name": full_name,
-            "catalog_default_maturity_program": default_program,
-            "catalog_default_target_maturity": default_target,
-            "matched_by": "bare-name",
-        }
-
-    basename_matches = [
-        entry
-        for key, entry in repos.items()
-        if not normalized_project_path
-        and "/" in key
-        and key.rsplit("/", 1)[-1] == normalized_repo_name
-    ]
-    if normalized_repo_name and len(basename_matches) == 1:
-        return {
-            **basename_matches[0],
-            "repo": repo_name,
-            "repo_full_name": full_name,
-            "catalog_default_maturity_program": default_program,
-            "catalog_default_target_maturity": default_target,
-            "matched_by": "path-basename",
+            "matched_by": reason,
         }
 
     return {

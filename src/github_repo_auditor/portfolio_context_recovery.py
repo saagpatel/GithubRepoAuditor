@@ -3,11 +3,18 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.portfolio_catalog import (
+    _normalize_repo_entries,
+    legacy_repo_match,
+    normalize_catalog_repo_key,
+    recovery_catalog_key,
+)
 from github_repo_auditor.portfolio_context_contract import (
     MANAGED_CONTEXT_END,
     MANAGED_CONTEXT_START,
@@ -21,6 +28,7 @@ from github_repo_auditor.portfolio_checkout_authority import (
     checkout_authority_path,
 )
 from github_repo_auditor.portfolio_truth_types import (
+    IdentityFields,
     PortfolioTruthProject,
     PortfolioTruthSnapshot,
     display_activity_status,
@@ -228,7 +236,11 @@ def apply_context_recovery_plan(
             failed.append(target.project_key)
 
     if catalog_path and catalog_seeds:
-        _merge_catalog_seeds(catalog_path, catalog_seeds)
+        _merge_catalog_seeds(
+            catalog_path,
+            catalog_seeds,
+            identities=(project.identity for project in snapshot.projects),
+        )
 
     for target in plan.projects:
         if target.status in {"skipped", "excluded"}:
@@ -373,14 +385,42 @@ def _infer_disposition(project: PortfolioTruthProject) -> str:
 
 
 def _catalog_repo_key(project: PortfolioTruthProject) -> str:
-    if project.identity.repo_full_name:
-        return project.identity.repo_full_name
-    if project.identity.has_git:
-        return project.identity.path
-    return project.identity.display_name
+    return recovery_catalog_key(project.identity.repo_full_name, project.identity.path)
 
 
-def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -> None:
+def _prior_declarations(
+    repo_key: str,
+    identity: IdentityFields | None,
+    index: dict[str, dict[str, Any]],
+    repos: dict[str, Any],
+) -> dict[str, Any]:
+    kind, _, value = repo_key.partition(":")
+    if kind not in {"remote", "local"}:
+        return {}
+    remote = value if kind == "remote" else ""
+    path = identity.path if identity else value
+    name = identity.display_name if identity else value.rsplit("/", 1)[-1]
+    match, reason = legacy_repo_match(index, path, remote, name)
+    if not match and remote:
+        # Audit metadata names the GitHub repo even when its checkout was renamed.
+        match, reason = legacy_repo_match(index, path, remote, remote.rsplit("/", 1)[-1])
+    if not match:
+        return {}
+    declarations = dict(repos[match["catalog_key"]])
+    # Aliases remain attached to the operator's original entry. An originless
+    # Git checkout requires an exact path declaration for its owner.
+    declarations.pop("aliases", None)
+    if not remote and reason != "path" and (identity is None or identity.has_git):
+        declarations.pop("owner", None)
+    return declarations
+
+
+def _merge_catalog_seeds(
+    catalog_path: Path,
+    seeds: dict[str, dict[str, str]],
+    *,
+    identities: Iterable[IdentityFields] = (),
+) -> None:
     if yaml is None:
         return
     data = yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
@@ -390,14 +430,28 @@ def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -
     if not isinstance(repos, dict):
         repos = {}
         data["repos"] = repos
+    stored_keys = {
+        normalize_catalog_repo_key(key): key for key in repos if isinstance(key, str)
+    }
+    # Resolve aliases and legacy keys against the catalog as it stood before the batch.
+    raw_entries = {str(key).strip(): entry for key, entry in repos.items()}
+    index = _normalize_repo_entries(raw_entries, {}, [], [])
+    by_key = {
+        recovery_catalog_key(identity.repo_full_name, identity.path): identity
+        for identity in identities
+    }
     for repo_key, seed in seeds.items():
+        inherited = _prior_declarations(
+            repo_key, by_key.get(repo_key), index, raw_entries
+        )
+        repo_key = stored_keys.get(normalize_catalog_repo_key(repo_key), repo_key)
         existing = repos.get(repo_key)
-        if not isinstance(existing, dict):
-            existing = {}
-        for field_name, value in seed.items():
-            if value and not existing.get(field_name):
-                existing[field_name] = value
-        repos[repo_key] = existing
+        entry = dict(existing) if isinstance(existing, dict) else {}
+        for source in (inherited, seed):
+            for field_name, value in source.items():
+                if value not in (None, "") and entry.get(field_name) in (None, ""):
+                    entry[field_name] = value
+        repos[repo_key] = entry
     catalog_path.write_text(yaml.safe_dump(data, sort_keys=False))
 
 

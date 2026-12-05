@@ -7017,12 +7017,16 @@ def test_context_recovery_apply_writes_primary_context_and_catalog_seed(
     assert "FreshRecover:" in portfolio_catalog.read_text()
 
 
+@pytest.mark.parametrize("include_remote", [False, True])
 def test_context_recovery_catalog_seeds_keep_same_basename_projects_distinct(
     tmp_path: Path,
+    include_remote: bool,
 ) -> None:
     workspace = tmp_path / "workspace"
     catalog = tmp_path / "catalog.yaml"
-    owners = {"local/Shared": "local-team", "other/Shared": "other-team"}
+    owners = {"team/Shared": "local-team", "other/Shared": "other-team"}
+    if include_remote:
+        owners["RemoteCopy"] = "remote-team"
     for relative_path in owners:
         repo = workspace / relative_path
         repo.mkdir(parents=True)
@@ -7043,6 +7047,12 @@ def test_context_recovery_catalog_seeds_keep_same_basename_projects_distinct(
             cwd=repo,
             check=True,
         )
+    if include_remote:
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/team/Shared.git"],
+            cwd=workspace / "RemoteCopy",
+            check=True,
+        )
 
     def read_snapshot() -> PortfolioTruthSnapshot:
         return build_portfolio_truth_snapshot(
@@ -7058,9 +7068,10 @@ def test_context_recovery_catalog_seeds_keep_same_basename_projects_distinct(
         snapshot, plan, workspace_root=workspace, catalog_path=catalog
     )
     assert set(applied.updated_projects) == set(owners)
+    reloaded = read_snapshot()
+    assert reloaded.source_summary["unresolved_duplicate_display_names"] == []
     assert {
-        project.identity.path: project.declared.owner
-        for project in read_snapshot().projects
+        project.identity.path: project.declared.owner for project in reloaded.projects
     } == owners
 
 

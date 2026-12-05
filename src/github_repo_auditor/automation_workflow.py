@@ -45,6 +45,7 @@ from github_repo_auditor.automation_proposals import (
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
+    _merge_catalog_seeds,
     _suggested_catalog_seed,
     write_managed_context_block,
 )
@@ -264,6 +265,7 @@ def _dispatch_proposal(
             proposal,
             catalog_path=catalog_path,
             seeds=build_catalog_seeds_for(project),
+            apply_seeds=partial(_merge_catalog_seeds, identities=[project.identity]),
             dry_run=dry_run,
         )
 
