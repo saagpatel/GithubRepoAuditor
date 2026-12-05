@@ -502,6 +502,7 @@ def build_project_registry(
         existing_keys.add(supp["canonical_key"])
 
     by_key = {e.canonical_key: e for e in entries}
+    by_remote = {e.repo_full_name.casefold(): e for e in entries if e.repo_full_name}
     index: dict[str, _Entry] = {}
     collisions: list[dict] = []
     for entry in entries:
@@ -537,6 +538,10 @@ def build_project_registry(
     def resolve_entry_direct(
         raw: str, *, refuse_ambiguous: bool = False
     ) -> _Entry | None:
+        if "/" in raw:
+            exact = by_remote.get(raw.casefold()) or by_key.get(raw)
+            if exact is not None:
+                return exact
         norm = normalize(raw)
         if not norm:
             return None
@@ -700,11 +705,31 @@ def build_index(registry: dict) -> dict:
         for raw, key in registry.get("resolution_overrides", {}).items()
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    return {"norm2entry": norm2entry, "override_norm": override_norm, "by_key": by_key}
+    by_remote = {
+        e["repo_full_name"].casefold(): e
+        for e in registry["entries"]
+        if e.get("repo_full_name")
+    }
+    return {
+        "norm2entry": norm2entry,
+        "override_norm": override_norm,
+        "by_key": by_key,
+        "by_remote": by_remote,
+    }
 
 
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
+    if name and "/" in name:
+        entry = index.get("by_remote", {}).get(name.casefold()) or index["by_key"].get(
+            name
+        )
+        if entry is not None:
+            return {
+                "canonical_key": entry["canonical_key"],
+                "display_name": entry["display_name"],
+                "matched_via": "qualified",
+            }
     norm = normalize(name)
     if not norm:
         return None

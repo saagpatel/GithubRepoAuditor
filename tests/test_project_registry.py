@@ -148,6 +148,19 @@ def test_resolve_joins_spelling_variants():
         assert result["canonical_key"] == "MCPAudit", spelling
 
 
+def test_resolve_qualified_identity_precedes_shared_basename():
+    registry = build_project_registry(
+        _snapshot(
+            _ident("First", "Shared", "alpha/Shared"),
+            _ident("Second", "Shared", "beta/Shared"),
+            _ident("local/Shared", "Shared", None),
+        )
+    )
+    index = build_index(registry)
+    assert resolve("BETA/shared", index)["canonical_key"] == "Second"
+    assert resolve("local/Shared", index)["canonical_key"] == "local/Shared"
+
+
 def test_configured_notion_title_aliases_cover_operating_spellings():
     snapshot = _snapshot(
         _ident("GithubRepoAuditor", "GithubRepoAuditor", "saagpatel/GithubRepoAuditor"),
