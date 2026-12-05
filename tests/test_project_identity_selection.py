@@ -1,0 +1,416 @@
+"""Real-Git regressions for project identity and checkout selection."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from github_repo_auditor.automation_executor import AutomationExecutionError
+from github_repo_auditor.automation_workflow import build_context_pr_plan
+from github_repo_auditor.portfolio_truth_reconcile import (
+    build_portfolio_truth_snapshot,
+)
+from github_repo_auditor.producer_preflight import producer_evidence_receipt_id
+from github_repo_auditor.portfolio_checkout_authority import (
+    checkout_authority_blocker,
+)
+from github_repo_auditor.portfolio_truth_validate import validate_truth_snapshot
+from github_repo_auditor.portfolio_truth_sources import discover_workspace_projects
+
+
+def _git(path: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(path), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def _init_repo(path: Path, *, remote: str | None = None) -> str:
+    path.mkdir(parents=True)
+    subprocess.run(
+        ["git", "-C", str(path), "init", "-b", "main"],
+        check=True,
+        capture_output=True,
+    )
+    _git(path, "config", "user.name", "Fixture")
+    _git(path, "config", "user.email", "fixture@example.invalid")
+    (path / "README.md").write_text("# fixture\n")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "fixture")
+    if remote:
+        _git(path, "remote", "add", "origin", remote)
+    return _git(path, "rev-parse", "HEAD")
+
+
+def _clone(repo: Path, destination: Path, remote: str) -> None:
+    subprocess.run(
+        ["git", "clone", "--quiet", str(repo), str(destination)],
+        check=True,
+        capture_output=True,
+    )
+    _git(destination, "remote", "set-url", "origin", remote)
+
+
+def _remote_default_evidence(head: str) -> dict:
+    return {
+        "owner/repo": {
+            "receipt_state": "fresh",
+            "repository": {
+                "state": "observed",
+                "default_branch": "main",
+                "head_sha": head,
+            },
+        }
+    }
+
+
+def _producer_receipt(path: Path, head: str) -> dict:
+    verified_at = "2026-12-05T12:00:00+00:00"
+    checkout_path = str(path.resolve())
+    receipt_values = {
+        "repository": "owner/repo",
+        "expected_repository": "owner/repo",
+        "commit": head,
+        "ref": "refs/heads/main",
+        "checkout_role": "producer",
+        "checkout_path": checkout_path,
+        "verified_at": verified_at,
+    }
+    return {
+        **receipt_values,
+        "worktree_clean": True,
+        "dirty_path_count": 0,
+        "receipt_id": producer_evidence_receipt_id(**receipt_values),
+    }
+
+
+def _discover(workspace: Path) -> list[dict]:
+    workspace.mkdir(parents=True, exist_ok=True)
+    return discover_workspace_projects(
+        workspace,
+        catalog_data={},
+    )
+
+
+def _selection(project: dict) -> dict:
+    return project["checkout_authority"]["selection"]
+
+
+@pytest.mark.parametrize(
+    ("remote", "catalog_key"),
+    [
+        ("https://github.com/owner/project.git", "owner/project"),
+        (None, "Original"),
+    ],
+)
+def test_linked_worktree_preserves_snapshot_key_and_registry_notes(
+    tmp_path: Path,
+    remote: str | None,
+    catalog_key: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Original"
+    _init_repo(repo, remote=remote)
+    catalog_path = tmp_path / "catalog.yaml"
+    catalog_path.write_text(f"repos:\n  {catalog_key}:\n    owner: declared-owner\n")
+    legacy_registry = tmp_path / "project-registry.md"
+    legacy_registry.write_text(
+        "## Active\n"
+        "| Project | Status | Tool | Context Quality | Context Files | Stack | Category | Notes |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| Original | active | codex | full | README.md | Python | learning | legacy note |\n"
+    )
+
+    before = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog_path,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+    ).snapshot.projects[0]
+    worktree = workspace / "Feature"
+    _git(repo, "worktree", "add", "-b", "feature", str(worktree))
+    (after,) = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog_path,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+    ).snapshot.projects
+
+    assert after.identity.project_key == before.identity.project_key
+    assert after.identity.path == before.identity.path == "Original"
+    assert after.declared.notes == before.declared.notes == "legacy note"
+    assert after.declared.owner == before.declared.owner == "declared-owner"
+    assert after.advisory.legacy_status == before.advisory.legacy_status == "active"
+    assert after.advisory.legacy_context_quality == "full"
+
+
+def test_worktree_local_remote_override_preserves_parent_identity(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Parent"
+    _init_repo(repo, remote="https://github.com/owner/project.git")
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    linked = workspace / "Linked"
+    _git(repo, "worktree", "add", "-b", "feature", str(linked))
+    _git(
+        linked,
+        "config",
+        "--worktree",
+        "remote.canonical.url",
+        "git@github.com:fork/project.git",
+    )
+
+    (project,) = _discover(workspace)
+    assert project["repo_full_name"] == "owner/project"
+    assert project["path"] == "Parent"
+    assert _selection(project)["selected_path"] is None
+    assert _selection(project)["reason_code"] == "worktree_remote_identity_conflict"
+
+
+def test_originless_worktrees_group_by_common_dir_and_same_names_stay_distinct(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    originless = workspace / "Main"
+    _init_repo(originless)
+    linked = workspace / "Linked"
+    _git(originless, "worktree", "add", "-b", "feature", str(linked))
+
+    projects = _discover(workspace)
+    assert len(projects) == 1
+    assert projects[0]["repo_full_name"] == ""
+    assert projects[0]["path"] == "Main"
+
+    separate_workspace = tmp_path / "separate"
+    first = separate_workspace / "Same"
+    second = separate_workspace / "Other" / "Same"
+    _init_repo(first)
+    _init_repo(second)
+    separate = _discover(separate_workspace)
+    assert len(separate) == 2
+    assert {project["path"] for project in separate} == {"Same", "Other/Same"}
+
+
+def test_owner_qualified_remote_keeps_same_repo_names_separate(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    _init_repo(workspace / "First", remote="https://github.com/first/Same.git")
+    _init_repo(workspace / "Second", remote="https://github.com/second/Same.git")
+
+    projects = _discover(workspace)
+
+    assert len(projects) == 2
+    assert {project["repo_full_name"].lower() for project in projects} == {
+        "first/same",
+        "second/same",
+    }
+
+
+def test_originless_owner_is_never_inferred_from_directory_name(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    _init_repo(workspace / "team" / "Shared")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "groups:\n  team:\n    path_prefixes: [team]\n    owner: group-owner\n"
+        "repos:\n  Shared:\n    owner: another-project-owner\n"
+    )
+    result = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        include_notion=False,
+    )
+
+    assert len(result.snapshot.projects) == 1
+    project = result.snapshot.projects[0]
+    assert project.identity.repo_full_name == ""
+    assert project.declared.owner == ""
+
+
+def test_equal_head_clones_are_display_only_without_selection_evidence(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    source = workspace / "Clone"
+    head = _init_repo(source, remote="git@github.com:owner/repo.git")
+    second = workspace / "Clone-copy"
+    _clone(source, second, "git@github.com:owner/repo.git")
+    assert _git(second, "rev-parse", "HEAD") == head
+
+    projects = _discover(workspace)
+
+    assert len(projects) == 1
+    selection = _selection(projects[0])
+    assert selection["representative_path"] in {"Clone", "Clone-copy"}
+    assert selection["selected_path"] is None
+    assert selection["selection_reason"] is None
+    assert selection["state"] == "unknown"
+
+
+def test_current_main_clone_selects_only_qualified_remote_candidate(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    source = workspace / "Repo"
+    head = _init_repo(source, remote="https://github.com/owner/repo.git")
+    second = workspace / "Repo-feature"
+    _clone(source, second, "https://github.com/owner/repo.git")
+    _git(second, "switch", "-c", "feature")
+
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=tmp_path / "missing.yaml",
+        include_notion=False,
+        security_alerts_by_name=_remote_default_evidence(head),
+    ).snapshot
+
+    (project,) = snapshot.projects
+    selection = project.repository_state["checkout_authority"]["selection"]
+    assert selection["state"] == "selected"
+    assert selection["selected_path"] == "Repo"
+    assert selection["selection_reason"] == "current_main_clone"
+
+
+def test_pinned_producer_selects_exact_checkout_and_missing_pin_stays_unknown(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    source = workspace / "Repo"
+    head = _init_repo(source, remote="https://github.com/owner/repo.git")
+    second = workspace / "Repo-copy"
+    _clone(source, second, "https://github.com/owner/repo.git")
+    receipt = _producer_receipt(second, head)
+    _git(second, "worktree", "add", "-b", "wip", str(workspace / "Linked"))
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=tmp_path / "missing.yaml",
+        include_notion=False,
+        producer=receipt,
+    ).snapshot
+    validate_truth_snapshot(snapshot)
+    (project,) = snapshot.projects
+    pinned = project.repository_state["checkout_authority"]["selection"]
+    assert pinned["representative_path"] == "Repo"
+    assert pinned["selected_clone_paths"] == ["Linked", "Repo-copy"]
+    assert pinned["write_ready"] is True
+    assert pinned["state"] == "selected"
+    assert pinned["selected_path"] == "Repo-copy"
+    assert pinned["selection_reason"] == "pinned_producer"
+
+    receipt = _producer_receipt(workspace / "missing", head)
+    missing_projects = discover_workspace_projects(
+        workspace,
+        catalog_data={},
+        producer=receipt,
+    )
+    missing = _selection(missing_projects[0])
+    assert missing["state"] == "unknown"
+    assert missing["selected_path"] is None
+    assert missing["selection_reason"] is None
+    assert missing["reason_code"] == "pinned_producer_missing"
+
+
+def test_two_editable_linked_worktrees_remain_unknown(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Repo"
+    _init_repo(repo, remote="https://github.com/owner/repo.git")
+    linked = workspace / "Repo-feature"
+    _git(repo, "worktree", "add", "-b", "feature", str(linked))
+
+    projects = _discover(workspace)
+
+    selection = _selection(projects[0])
+    assert selection["state"] == "unknown"
+    assert selection["selected_path"] is None
+    assert selection["selection_reason"] is None
+    assert selection["reason_code"] == "selection_evidence_ambiguous"
+
+
+def test_bare_coordinator_leaves_one_editable_worktree(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    seed = tmp_path / "seed"
+    _init_repo(seed)
+    bare = workspace / "Repo.git"
+    subprocess.run(
+        ["git", "clone", "--bare", "--quiet", str(seed), str(bare)],
+        check=True,
+        capture_output=True,
+    )
+    _git(bare, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+    working = workspace / "Repo"
+    subprocess.run(
+        ["git", "--git-dir", str(bare), "worktree", "add", str(working), "main"],
+        check=True,
+        capture_output=True,
+    )
+
+    projects = _discover(workspace)
+    assert len(projects) == 1
+    selection = _selection(projects[0])
+    assert selection["state"] == "selected"
+    assert selection["selected_path"] == "Repo"
+    assert selection["selection_reason"] == "sole_editable"
+
+
+def test_selected_display_path_and_write_blocker_share_one_predicate(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Repo"
+    _init_repo(repo, remote="https://github.com/owner/repo.git")
+    linked = workspace / "Repo-feature"
+    _git(repo, "worktree", "add", "-b", "feature", str(linked))
+    (linked / "uncommitted.txt").write_text("local work\n")
+    (linked / "AGENTS.md").write_text(
+        f"## Canonical paths\nUse `{repo.resolve()}` for registry context.\n"
+    )
+
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=workspace / "missing-catalog.yaml",
+        include_notion=False,
+    ).snapshot
+    validate_truth_snapshot(snapshot)
+    project = snapshot.projects[0]
+    authority = project.repository_state["checkout_authority"]
+    selection = authority["selection"]
+    blocker = checkout_authority_blocker(project, workspace_root=workspace)
+
+    assert selection["selected_path"] == "Repo"
+    assert selection["selection_reason"] == "declared"
+    assert selection["write_ready"] is False
+    assert selection["write_blocker"] == blocker
+    assert blocker == "checkout-authority-local-work-present"
+    with pytest.raises(AutomationExecutionError, match=blocker):
+        build_context_pr_plan(project, workspace_root=workspace)
+
+
+def test_two_current_main_clones_remain_ambiguous(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    source = workspace / "Repo"
+    head = _init_repo(source, remote="https://github.com/owner/repo.git")
+    second = workspace / "Repo-copy"
+    _clone(source, second, "https://github.com/owner/repo.git")
+
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=tmp_path / "missing.yaml",
+        include_notion=False,
+        security_alerts_by_name=_remote_default_evidence(head),
+    ).snapshot
+
+    (project,) = snapshot.projects
+    selection = project.repository_state["checkout_authority"]["selection"]
+    assert selection["state"] == "unknown"
+    assert selection["selected_path"] is None
+    assert selection["selection_reason"] is None
+    assert selection["reason_code"] == "equivalent_full_clones"
