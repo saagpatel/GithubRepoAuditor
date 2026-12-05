@@ -552,7 +552,9 @@ def build_project_registry(
         target_key = override_lookup.get(_alias_lookup_key(raw))
         if target_key in by_key:
             return by_key[target_key]
-        if (refuse_ambiguous or "/" in raw) and norm in collision_norms:
+        if "/" in raw:
+            return None
+        if refuse_ambiguous and norm in collision_norms:
             # An explicit operator override above still binds; only the implicit
             # index lookup is refused, so a collision stays resolvable by decision
             # rather than by entry order.
@@ -714,6 +716,14 @@ def build_index(registry: dict) -> dict:
         for e in registry["entries"]
         if e.get("repo_full_name")
     }
+    title_aliases = registry.get("projection_policy", {}).get(
+        "notion_title_aliases", {}
+    )
+    for alias, target in title_aliases.items():
+        if "/" in alias:
+            entry = by_key.get(target) or by_remote.get(target.casefold())
+            if entry is not None:
+                override_lookup.setdefault(alias.casefold(), entry["canonical_key"])
     return {
         "norm2entry": norm2entry,
         "override_norm": override_lookup,
@@ -746,7 +756,7 @@ def resolve(name: str, index: dict) -> dict | None:
             "display_name": entry["display_name"],
             "matched_via": "override",
         }
-    if "/" in name and norm in index.get("ambiguous_norms", set()):
+    if "/" in name:
         return None
     entry = index["norm2entry"].get(norm)
     if entry is not None:

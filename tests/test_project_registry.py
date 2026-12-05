@@ -162,6 +162,43 @@ def test_resolve_qualified_identity_precedes_shared_basename():
     assert resolve("local/Shared", index)["canonical_key"] == "local/Shared"
 
 
+def test_unmatched_qualified_name_does_not_resolve_by_basename(tmp_path: Path):
+    config_path = tmp_path / "registry.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "supplementary": [],
+                "notion_title_aliases": {"legacy/Project": "First"},
+            }
+        )
+    )
+    registry = build_project_registry(
+        _snapshot(_ident("First", "Shared", "alpha/Shared")),
+        overrides_config_path=config_path,
+    )
+
+    assert len(registry["entries"]) == 1
+    index = build_index(registry)
+    assert resolve("beta/Shared", index) is None
+    assert resolve("Shared", index)["canonical_key"] == "First"
+    assert resolve("legacy/Project", index)["canonical_key"] == "First"
+
+
+def test_qualified_notion_title_with_other_owner_stays_unmatched(tmp_path: Path):
+    notion_snapshot = _pid_snapshot(
+        tmp_path, [{"title": "beta/Shared", "page_id": "other-owner-page"}]
+    )
+
+    registry = build_project_registry(
+        _snapshot(_ident("First", "Shared", "alpha/Shared")),
+        notion_snapshot_path=notion_snapshot,
+        overrides_config_path=None,
+    )
+    entry = registry["entries"][0]
+    assert entry["notion_local_page_id"] is None
+    assert registry["unmatched"]["notion_local"] == ["beta/Shared"]
+
+
 def test_qualified_override_applies_only_to_its_exact_alias(tmp_path: Path):
     snapshot = _snapshot(
         _ident("First", "Shared", "alpha/Shared"),
