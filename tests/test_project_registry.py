@@ -158,7 +158,49 @@ def test_resolve_qualified_identity_precedes_shared_basename():
     )
     index = build_index(registry)
     assert resolve("BETA/shared", index)["canonical_key"] == "Second"
+    assert resolve("gamma/Shared", index) is None
     assert resolve("local/Shared", index)["canonical_key"] == "local/Shared"
+
+
+def test_qualified_override_applies_only_to_its_exact_alias(tmp_path: Path):
+    snapshot = _snapshot(
+        _ident("First", "Shared", "alpha/Shared"),
+        _ident("Second", "Shared", "beta/Shared"),
+    )
+    config_path = tmp_path / "overrides.json"
+    config_path.write_text(
+        json.dumps({"overrides": {"delta/Shared": "First", "Shared": "Second"}})
+    )
+    notion_snapshot = _pid_snapshot(
+        tmp_path,
+        [
+            {"title": "delta/Shared", "page_id": "first-page"},
+            {"title": "gamma/Shared", "page_id": "unrelated-page"},
+        ],
+    )
+    bridge = _bridge_db(tmp_path, ["delta/Shared", "gamma/Shared", "Shared"])
+
+    registry = build_project_registry(
+        snapshot,
+        bridge_db_path=bridge,
+        notion_snapshot_path=notion_snapshot,
+        overrides_config_path=config_path,
+    )
+    by_key = {entry["canonical_key"]: entry for entry in registry["entries"]}
+    assert by_key["First"]["notion_local_title"] == "delta/Shared"
+    assert by_key["Second"]["notion_local_title"] is None
+    assert by_key["First"]["bridge_project_names"] == ["delta/Shared"]
+    assert by_key["Second"]["bridge_project_names"] == ["Shared"]
+    assert registry["unmatched"]["bridge"] == ["gamma/Shared"]
+    assert registry["unmatched"]["notion_local_ambiguous"][0]["title"] == (
+        "gamma/Shared"
+    )
+
+    index = build_index(registry)
+    assert resolve("delta/Shared", index)["canonical_key"] == "First"
+    assert resolve("Shared", index)["canonical_key"] == "Second"
+    assert resolve("delta/Shared", index)["matched_via"] == "override"
+    assert resolve("gamma/Shared", index) is None
 
 
 def test_configured_notion_title_aliases_cover_operating_spellings():
