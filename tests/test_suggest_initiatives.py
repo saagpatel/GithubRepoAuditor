@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -33,6 +33,9 @@ suggestion_cache_path = _si_mod.suggestion_cache_path
 undo_dismiss = _si_mod.undo_dismiss
 
 # ── Factories ─────────────────────────────────────────────────────────────────
+
+# Relative, so "active" fixtures never age past the 365-day staleness window.
+_RECENT_ACTIVITY = (date.today() - timedelta(days=30)).isoformat()
 
 
 def _fresh_cache_ts() -> str:
@@ -1780,7 +1783,7 @@ class TestNarrowCandidatesDismissed:
         return {
             "identity": {"display_name": name, "has_git": True},
             "derived": {
-                "last_meaningful_activity_at": "2025-12-01",
+                "last_meaningful_activity_at": _RECENT_ACTIVITY,
                 "context_files": ["README.md"],
                 "context_quality": "boilerplate",
                 "run_instructions_present": False,
@@ -1819,7 +1822,7 @@ class TestGenerateSuggestionsDismissIntegration:
         return {
             "identity": {"display_name": name, "has_git": True},
             "derived": {
-                "last_meaningful_activity_at": "2025-12-01",
+                "last_meaningful_activity_at": _RECENT_ACTIVITY,
                 "context_files": ["README.md"],
                 "context_quality": "boilerplate",
                 "run_instructions_present": False,

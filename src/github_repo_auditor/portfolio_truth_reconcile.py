@@ -1125,6 +1125,8 @@ def build_portfolio_truth_snapshot(
         key=lambda item: (
             item.identity.section_marker.lower(),
             item.identity.display_name.lower(),
+            item.identity.section_marker,
+            item.identity.display_name,
         )
     )
 

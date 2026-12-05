@@ -39,6 +39,11 @@ DERIVATION_POLICY_VERSION = "portfolio_attention.v3"
 TRUTH_LATEST_FILENAME = "portfolio-truth-latest.json"
 
 
+def case_insensitive_sort_key(value: str) -> tuple[str, str]:
+    """Order names and paths by lowercase spelling, then exact spelling."""
+    return value.lower(), value
+
+
 def truth_latest_path(output_dir: Path) -> Path:
     """Resolve the canonical portfolio-truth-latest.json under an output dir."""
     return output_dir / TRUTH_LATEST_FILENAME
