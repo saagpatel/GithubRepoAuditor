@@ -57,6 +57,7 @@ from github_repo_auditor.portfolio_truth_sources import (
     _git_remote_full_name,
     load_safe_notion_project_context,
 )
+from github_repo_auditor.portfolio_truth_types import PortfolioTruthSnapshot
 from github_repo_auditor.portfolio_truth_validate import (
     _path_identity,
     _snapshot_from_payload,
@@ -2284,6 +2285,29 @@ def test_discovered_personal_ops_replaces_supplementary_registry_identity(
     by_source = {row["source"]: row for row in result.snapshot.coverage}
     assert by_source["workspace"]["project_count"] == 0
     assert by_source["supplementary_registry"]["project_count"] == 1
+
+
+def test_same_name_git_discovery_does_not_consume_supplementary_identity(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Other" / "personal-ops"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos:\n  supp:personal-ops:\n    owner: catalog-team\n")
+
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace, catalog_path=catalog, include_notion=False
+    ).snapshot
+
+    assert {
+        project.identity.project_key: (project.identity.has_git, project.declared.owner)
+        for project in snapshot.projects
+    } == {
+        "Other/personal-ops": (True, ""),
+        "supp:personal-ops": (False, "catalog-team"),
+    }
 
 
 def test_workspace_supplementary_directory_stays_in_coverage_denominators(
@@ -6991,6 +7015,53 @@ def test_context_recovery_apply_writes_primary_context_and_catalog_seed(
     assert "## What This Project Is" in agents_text
     assert "## Next Recommended Move" in agents_text
     assert "FreshRecover:" in portfolio_catalog.read_text()
+
+
+def test_context_recovery_catalog_seeds_keep_same_basename_projects_distinct(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    catalog = tmp_path / "catalog.yaml"
+    owners = {"local/Shared": "local-team", "other/Shared": "other-team"}
+    for relative_path in owners:
+        repo = workspace / relative_path
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+            cwd=repo,
+            check=True,
+        )
+
+    def read_snapshot() -> PortfolioTruthSnapshot:
+        return build_portfolio_truth_snapshot(
+            workspace_root=workspace, catalog_path=catalog, include_notion=False
+        ).snapshot
+
+    snapshot = read_snapshot()
+    plan = build_context_recovery_plan(snapshot, workspace_root=workspace)
+    for target in plan.projects:
+        target.suggested_catalog_seed["owner"] = owners[target.relative_path]
+
+    applied = apply_context_recovery_plan(
+        snapshot, plan, workspace_root=workspace, catalog_path=catalog
+    )
+    assert set(applied.updated_projects) == set(owners)
+    assert {
+        project.identity.path: project.declared.owner
+        for project in read_snapshot().projects
+    } == owners
 
 
 def test_context_recovery_preserves_fenced_run_commands(

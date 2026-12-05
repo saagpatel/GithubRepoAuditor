@@ -1297,10 +1297,10 @@ def _merge_supplementary_discoveries(
         if supplement is None:
             merged.append(project)
             continue
-        used.add(normalized_name)
         if project.get("has_git") or str(project.get("repo_full_name") or "").strip():
             merged.append(project)
             continue
+        used.add(normalized_name)
         merged.append(
             {
                 **project,

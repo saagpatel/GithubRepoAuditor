@@ -380,14 +380,14 @@ def test_context_pr_plan_apply_change_preserves_existing_text(tmp_path: Path) ->
 # --- build_catalog_seeds_for -----------------------------------------------
 
 
-def test_catalog_seeds_keyed_by_display_name() -> None:
+def test_catalog_seeds_keyed_by_qualified_repository_name() -> None:
     project = _project(
         display_name="Signal & Noise", repo_full_name="owner/signal-noise"
     )
     seeds = build_catalog_seeds_for(project)
 
-    assert set(seeds) == {"Signal & Noise"}
-    assert seeds["Signal & Noise"]["owner"]  # seed carries the derived owner field
+    assert set(seeds) == {"owner/signal-noise"}
+    assert seeds["owner/signal-noise"]["owner"]
 
 
 # --- execute_approved_proposals: gate + dry-run ----------------------------

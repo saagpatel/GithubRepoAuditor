@@ -373,6 +373,10 @@ def _infer_disposition(project: PortfolioTruthProject) -> str:
 
 
 def _catalog_repo_key(project: PortfolioTruthProject) -> str:
+    if project.identity.repo_full_name:
+        return project.identity.repo_full_name
+    if project.identity.has_git:
+        return project.identity.path
     return project.identity.display_name
 
 
