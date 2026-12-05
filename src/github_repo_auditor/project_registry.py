@@ -181,6 +181,10 @@ def normalize(value: str | None) -> str:
     return _NON_ALNUM.sub("", text.lower())
 
 
+def _alias_lookup_key(value: str) -> str:
+    return value.casefold() if "/" in value else normalize(value)
+
+
 def _repo_base(repo_full_name: str | None) -> str:
     return repo_full_name.rsplit("/", 1)[-1] if repo_full_name else ""
 
@@ -502,6 +506,7 @@ def build_project_registry(
         existing_keys.add(supp["canonical_key"])
 
     by_key = {e.canonical_key: e for e in entries}
+    by_remote = {e.repo_full_name.casefold(): e for e in entries if e.repo_full_name}
     index: dict[str, _Entry] = {}
     collisions: list[dict] = []
     for entry in entries:
@@ -520,9 +525,9 @@ def build_project_registry(
                         "shadowed": entry.canonical_key,
                     }
                 )
-    override_norm = {normalize(raw): key for raw, key in overrides.items()}
-    title_alias_norm = {
-        normalize(raw): target for raw, target in notion_title_aliases.items()
+    override_lookup = {_alias_lookup_key(raw): key for raw, key in overrides.items()}
+    title_alias_lookup = {
+        _alias_lookup_key(raw): target for raw, target in notion_title_aliases.items()
     }
     projection_only_norm = {normalize(raw): raw for raw in notion_projection_only_rows}
 
@@ -537,14 +542,17 @@ def build_project_registry(
     def resolve_entry_direct(
         raw: str, *, refuse_ambiguous: bool = False
     ) -> _Entry | None:
+        if "/" in raw:
+            exact = by_remote.get(raw.casefold()) or by_key.get(raw)
+            if exact is not None:
+                return exact
         norm = normalize(raw)
         if not norm:
             return None
-        if norm in override_norm:
-            target = by_key.get(override_norm[norm])
-            if target is not None:
-                return target
-        if refuse_ambiguous and norm in collision_norms:
+        target_key = override_lookup.get(_alias_lookup_key(raw))
+        if target_key in by_key:
+            return by_key[target_key]
+        if (refuse_ambiguous or "/" in raw) and norm in collision_norms:
             # An explicit operator override above still binds; only the implicit
             # index lookup is refused, so a collision stays resolvable by decision
             # rather than by entry order.
@@ -555,7 +563,7 @@ def build_project_registry(
         entry = resolve_entry_direct(raw, refuse_ambiguous=refuse_ambiguous)
         if entry is not None:
             return entry
-        alias_target = title_alias_norm.get(normalize(raw))
+        alias_target = title_alias_lookup.get(_alias_lookup_key(raw))
         if alias_target:
             return resolve_entry_direct(alias_target, refuse_ambiguous=refuse_ambiguous)
         return None
@@ -684,6 +692,7 @@ def build_project_registry(
 def build_index(registry: dict) -> dict:
     """Precompute lookup structures from a built registry for resolve()."""
     norm2entry: dict[str, dict] = {}
+    ambiguous_norms: set[str] = set()
     for entry in registry["entries"]:
         forms = {normalize(entry["display_name"])}
         if entry.get("repo_full_name"):
@@ -693,29 +702,52 @@ def build_index(registry: dict) -> dict:
         for alias in entry.get("aliases", []):
             forms.add(normalize(_strip_alias_prefix(alias)))
         for form in forms:
-            if form:
-                norm2entry.setdefault(form, entry)
-    override_norm = {
-        normalize(raw): key
+            if form and norm2entry.setdefault(form, entry) is not entry:
+                ambiguous_norms.add(form)
+    override_lookup = {
+        _alias_lookup_key(raw): key
         for raw, key in registry.get("resolution_overrides", {}).items()
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    return {"norm2entry": norm2entry, "override_norm": override_norm, "by_key": by_key}
+    by_remote = {
+        e["repo_full_name"].casefold(): e
+        for e in registry["entries"]
+        if e.get("repo_full_name")
+    }
+    return {
+        "norm2entry": norm2entry,
+        "override_norm": override_lookup,
+        "by_key": by_key,
+        "by_remote": by_remote,
+        "ambiguous_norms": ambiguous_norms,
+    }
 
 
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
-    norm = normalize(name)
-    if not norm:
-        return None
-    if norm in index["override_norm"]:
-        entry = index["by_key"].get(index["override_norm"][norm])
+    if name and "/" in name:
+        entry = index.get("by_remote", {}).get(name.casefold()) or index["by_key"].get(
+            name
+        )
         if entry is not None:
             return {
                 "canonical_key": entry["canonical_key"],
                 "display_name": entry["display_name"],
-                "matched_via": "override",
+                "matched_via": "qualified",
             }
+    norm = normalize(name)
+    if not norm:
+        return None
+    target_key = index["override_norm"].get(_alias_lookup_key(name))
+    if target_key in index["by_key"]:
+        entry = index["by_key"][target_key]
+        return {
+            "canonical_key": entry["canonical_key"],
+            "display_name": entry["display_name"],
+            "matched_via": "override",
+        }
+    if "/" in name and norm in index.get("ambiguous_norms", set()):
+        return None
     entry = index["norm2entry"].get(norm)
     if entry is not None:
         return {

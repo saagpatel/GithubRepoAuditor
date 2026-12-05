@@ -56,6 +56,7 @@ class ContextRecoveryPlan:
     workspace_root: str
     target_project_count: int
     projects: list[ContextRecoveryTarget]
+    allow_dirty: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,6 +103,7 @@ def build_context_recovery_plan(
             authority_reason = checkout_authority_blocker(
                 project,
                 workspace_root=workspace_root,
+                allow_dirty_singleton=allow_dirty,
             )
             if authority_reason:
                 status = "skipped"
@@ -146,6 +148,7 @@ def build_context_recovery_plan(
         workspace_root=workspace_root.as_posix(),
         target_project_count=len(target_projects),
         projects=targets,
+        allow_dirty=allow_dirty,
     )
 
 
@@ -211,6 +214,7 @@ def apply_context_recovery_plan(
             authority_reason = checkout_authority_blocker(
                 project,
                 workspace_root=workspace_root,
+                allow_dirty_singleton=plan.allow_dirty,
             )
             if authority_reason:
                 raise RuntimeError(authority_reason)
@@ -344,7 +348,8 @@ def _missing_fields_for_project(project: PortfolioTruthProject) -> list[str]:
 
 def _suggested_catalog_seed(project: PortfolioTruthProject) -> dict[str, str]:
     seed = {
-        "owner": project.declared.owner or "d",
+        "owner": project.declared.owner
+        or ("d" if project.identity.repo_full_name else ""),
         "lifecycle_state": project.declared.lifecycle_state or "active",
         "review_cadence": project.declared.review_cadence
         or ("weekly" if project.derived.activity_status == "active" else "monthly"),
@@ -368,6 +373,10 @@ def _infer_disposition(project: PortfolioTruthProject) -> str:
 
 
 def _catalog_repo_key(project: PortfolioTruthProject) -> str:
+    if project.identity.repo_full_name:
+        return project.identity.repo_full_name
+    if project.identity.has_git:
+        return project.identity.path
     return project.identity.display_name
 
 

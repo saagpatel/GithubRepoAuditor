@@ -57,6 +57,7 @@ from github_repo_auditor.portfolio_truth_sources import (
     _git_remote_full_name,
     load_safe_notion_project_context,
 )
+from github_repo_auditor.portfolio_truth_types import PortfolioTruthSnapshot
 from github_repo_auditor.portfolio_truth_validate import (
     _path_identity,
     _snapshot_from_payload,
@@ -246,6 +247,8 @@ def _security_overlay_entry(
 def test_extract_github_full_name_uses_exact_github_host() -> None:
     assert _extract_github_full_name("https://github.com/octo/repo.git") == "octo/repo"
     assert _extract_github_full_name("git@github.com:octo/repo.git") == "octo/repo"
+    assert _extract_github_full_name("git@GitHub.com:Octo/Repo.git/") == "Octo/Repo"
+    assert _extract_github_full_name("https://github.com/octo/repo/issues") == ""
     assert (
         _extract_github_full_name("https://evil.example/github.com/octo/repo.git") == ""
     )
@@ -283,7 +286,7 @@ def test_git_remote_full_name_prefers_canonical_remote(tmp_path: Path) -> None:
     assert _git_remote_full_name(repo) == "saagpatel/GithubRepoAuditor"
 
 
-def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
+def test_git_remote_full_name_keeps_archive_origin_without_explicit_canonical(
     tmp_path: Path,
 ) -> None:
     repo = tmp_path / "ApplyKit"
@@ -314,7 +317,7 @@ def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
         check=True,
     )
 
-    assert _git_remote_full_name(repo) == "saagpatel/ApplyKit"
+    assert _git_remote_full_name(repo) == "saagpatel/ApplyKit-private-archive-20260517"
 
 
 def test_git_remote_full_name_keeps_normal_origin(tmp_path: Path) -> None:
@@ -678,6 +681,7 @@ def _legacy_prior_security_payload(
     payload["source_summary"].pop("checkout_collisions")
     payload["exclusions"]["policy_version"] = "workspace_discovery.v2"
     for project in payload["projects"]:
+        project["repository_state"].pop("checkout_authority", None)
         project["risk"]["risk_summary"] = project["risk"]["risk_summary"].replace(
             "blocking GitHub security findings",
             "open high/critical security alerts",
@@ -1486,7 +1490,7 @@ def test_worktree_enumeration_failure_is_explicit_unknown_summary(
 
     markdown = render_portfolio_report_markdown(result.snapshot, "output/x.json")
     assert "`worktree_enumeration_failed`" in markdown
-    assert "No same-origin checkout collisions were observed." not in markdown
+    assert "No checkout collisions or declarations were observed." not in markdown
     validate_portfolio_report_markdown(markdown)
 
 
@@ -1655,7 +1659,7 @@ def test_external_linked_worktree_flows_through_truth_validation_and_report(
     markdown = render_portfolio_report_markdown(result.snapshot, "output/x.json")
     assert "`external_linked_worktree_unobserved`" in markdown
     assert "`external-worktree`: `linked_worktree`" in markdown
-    assert "No same-origin checkout collisions were observed." not in markdown
+    assert "No checkout collisions or declarations were observed." not in markdown
     assert str(external) not in markdown
     validate_portfolio_report_markdown(markdown)
 
@@ -2281,6 +2285,29 @@ def test_discovered_personal_ops_replaces_supplementary_registry_identity(
     by_source = {row["source"]: row for row in result.snapshot.coverage}
     assert by_source["workspace"]["project_count"] == 0
     assert by_source["supplementary_registry"]["project_count"] == 1
+
+
+def test_same_name_git_discovery_does_not_consume_supplementary_identity(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Other" / "personal-ops"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos:\n  supp:personal-ops:\n    owner: catalog-team\n")
+
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace, catalog_path=catalog, include_notion=False
+    ).snapshot
+
+    assert {
+        project.identity.project_key: (project.identity.has_git, project.declared.owner)
+        for project in snapshot.projects
+    } == {
+        "Other/personal-ops": (True, ""),
+        "supp:personal-ops": (False, "catalog-team"),
+    }
 
 
 def test_workspace_supplementary_directory_stays_in_coverage_denominators(
@@ -6805,7 +6832,7 @@ def test_context_recovery_plan_skips_unknown_checkout_authority(
                 **project.repository_state,
                 "checkout_authority": _checkout_authority_fixture(
                     canonical_path=project.identity.path,
-                    origin=project.identity.repo_full_name or "fixture/FreshCollision",
+                    origin=f"local:{project.identity.path}",
                     state="unknown",
                     reason_code="conflicting_full_clone_heads",
                 ),
@@ -6988,6 +7015,53 @@ def test_context_recovery_apply_writes_primary_context_and_catalog_seed(
     assert "## What This Project Is" in agents_text
     assert "## Next Recommended Move" in agents_text
     assert "FreshRecover:" in portfolio_catalog.read_text()
+
+
+def test_context_recovery_catalog_seeds_keep_same_basename_projects_distinct(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    catalog = tmp_path / "catalog.yaml"
+    owners = {"local/Shared": "local-team", "other/Shared": "other-team"}
+    for relative_path in owners:
+        repo = workspace / relative_path
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+            cwd=repo,
+            check=True,
+        )
+
+    def read_snapshot() -> PortfolioTruthSnapshot:
+        return build_portfolio_truth_snapshot(
+            workspace_root=workspace, catalog_path=catalog, include_notion=False
+        ).snapshot
+
+    snapshot = read_snapshot()
+    plan = build_context_recovery_plan(snapshot, workspace_root=workspace)
+    for target in plan.projects:
+        target.suggested_catalog_seed["owner"] = owners[target.relative_path]
+
+    applied = apply_context_recovery_plan(
+        snapshot, plan, workspace_root=workspace, catalog_path=catalog
+    )
+    assert set(applied.updated_projects) == set(owners)
+    assert {
+        project.identity.path: project.declared.owner
+        for project in read_snapshot().projects
+    } == owners
 
 
 def test_context_recovery_preserves_fenced_run_commands(

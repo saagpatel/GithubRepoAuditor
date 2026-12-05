@@ -209,8 +209,8 @@ def test_linked_worktrees_keep_discarded_checkout_evidence() -> None:
     assert len(result) == 1
     assert len(collisions) == 1
     collision = collisions[0]
-    assert collision["selection"]["state"] == "selected"
-    assert collision["selection"]["reason_code"] == "single_clone_topology"
+    assert collision["selection"]["state"] == "unknown"
+    assert collision["selection"]["reason_code"] == "selection_evidence_ambiguous"
     assert collision["full_clone_count"] == 1
     assert collision["discarded_checkouts"] == [
         {
@@ -300,7 +300,7 @@ def test_dirty_linked_worktree_in_independent_clone_is_unknown() -> None:
     assert collision["full_clone_count"] == 2
     assert collision["selection"]["state"] == "unknown"
     assert collision["selection"]["selected_path"] is None
-    assert collision["selection"]["reason_code"] == "full_clone_local_work_present"
+    assert collision["selection"]["reason_code"] == "conflicting_full_clone_heads"
     assert any(
         checkout["path"] == "Archive/Repo-fix" and checkout["dirty"] is True
         for checkout in collision["discarded_checkouts"]
@@ -524,7 +524,7 @@ def test_declared_bare_singleton_is_unknown() -> None:
     assert collision["selection"]["reason_code"] == "bare_representative_unusable"
 
 
-def test_declared_linked_worktree_conflicts_with_representative() -> None:
+def test_declared_linked_worktree_can_differ_from_representative() -> None:
     declaration = {
         "absolute_path": "/workspace/Repo-fix/src",
         "workspace_relative_path": "Repo-fix/src",
@@ -555,12 +555,10 @@ def test_declared_linked_worktree_conflicts_with_representative() -> None:
     collision = collisions[0]
     assert collision["full_clone_count"] == 1
     assert collision["declared_checkout_paths"] == ["Repo-fix"]
-    assert collision["selection"]["state"] == "unknown"
-    assert collision["selection"]["selected_path"] is None
-    assert (
-        collision["selection"]["reason_code"]
-        == "declared_path_conflicts_with_representative"
-    )
+    assert collision["selection"]["state"] == "selected"
+    assert collision["selection"]["representative_path"] == "Repo"
+    assert collision["selection"]["selected_path"] == "Repo-fix"
+    assert collision["selection"]["selection_reason"] == "declared"
 
 
 def test_declared_undiscovered_checkout_is_unknown() -> None:
@@ -621,11 +619,9 @@ def test_declared_path_to_other_full_clone_overrides_head_reason() -> None:
     _dedupe_checkouts_by_origin(discovered, checkout_collisions=collisions)
 
     collision = collisions[0]
-    assert collision["selection"]["state"] == "unknown"
-    assert (
-        collision["selection"]["reason_code"]
-        == "declared_path_conflicts_with_representative"
-    )
+    assert collision["selection"]["state"] == "selected"
+    assert collision["selection"]["selected_path"] == "Money/AIGCCore"
+    assert collision["selection"]["selection_reason"] == "declared"
     assert collision["declared_checkout_paths"] == ["Money/AIGCCore"]
     assert collision["declared_path_evidence"] == [
         {
@@ -824,7 +820,7 @@ def test_discovery_observes_dirty_worktree_inside_excluded_container(
     assert collision["checkout_count"] == 2
     assert collision["full_clone_count"] == 1
     assert collision["selection"]["state"] == "unknown"
-    assert collision["selection"]["reason_code"] == "linked_worktree_local_work_present"
+    assert collision["selection"]["reason_code"] == "selection_evidence_ambiguous"
     linked_evidence = next(
         item
         for item in collision["discarded_checkouts"]
@@ -1028,11 +1024,9 @@ def test_discovery_observes_conflicting_full_clones_without_count_inflation(
     collision = collisions[0]
     assert collision["checkout_count"] == 2
     assert collision["full_clone_count"] == 2
-    assert collision["selection"]["state"] == "unknown"
-    assert (
-        collision["selection"]["reason_code"]
-        == "declared_path_conflicts_with_representative"
-    )
+    assert collision["selection"]["state"] == "selected"
+    assert collision["selection"]["selected_path"] == "Archive/Widget"
+    assert collision["selection"]["selection_reason"] == "declared"
     assert collision["declared_checkout_paths"] == ["Archive/Widget"]
     assert all(checkout["state"] == "observed" for checkout in collision["checkouts"])
     assert all(len(checkout["head"]) == 40 for checkout in collision["checkouts"])

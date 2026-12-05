@@ -145,8 +145,15 @@ def _checkout_authority(
         "canonical_project_path": canonical_path,
         "checkout_count": 2,
         "full_clone_count": 1 if state == "selected" else 2,
-        "declared_checkout_paths": [],
-        "declared_path_evidence": [],
+        "declared_checkout_paths": [representative_path] if state == "selected" else [],
+        "declared_path_evidence": [
+            {
+                "source_path": "Repo/AGENTS.md",
+                "target_checkout_path": representative_path,
+            }
+        ]
+        if state == "selected"
+        else [],
         "unresolved_declared_paths": [],
         "selection": {
             "state": state,
@@ -373,14 +380,14 @@ def test_context_pr_plan_apply_change_preserves_existing_text(tmp_path: Path) ->
 # --- build_catalog_seeds_for -----------------------------------------------
 
 
-def test_catalog_seeds_keyed_by_display_name() -> None:
+def test_catalog_seeds_keyed_by_qualified_repository_name() -> None:
     project = _project(
         display_name="Signal & Noise", repo_full_name="owner/signal-noise"
     )
     seeds = build_catalog_seeds_for(project)
 
-    assert set(seeds) == {"Signal & Noise"}
-    assert seeds["Signal & Noise"]["owner"]  # seed carries the derived owner field
+    assert set(seeds) == {"owner/signal-noise"}
+    assert seeds["owner/signal-noise"]["owner"]
 
 
 # --- execute_approved_proposals: gate + dry-run ----------------------------

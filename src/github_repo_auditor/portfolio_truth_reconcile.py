@@ -22,6 +22,7 @@ from github_repo_auditor.portfolio_catalog import (
     group_entry_for_path,
     load_portfolio_catalog,
 )
+from github_repo_auditor.portfolio_checkout_authority import checkout_authority_blocker
 from github_repo_auditor.portfolio_context_contract import (
     has_substantive_readme_support,
 )
@@ -41,6 +42,7 @@ from github_repo_auditor.portfolio_truth_sources import (
     load_legacy_registry_rows,
     load_safe_notion_project_context,
     normalize_report_clock,
+    qualified_repository_entry,
 )
 from github_repo_auditor.portfolio_truth_types import (
     DERIVATION_POLICY_VERSION,
@@ -908,6 +910,8 @@ def build_materialization_context(
     release_count_by_name: dict[str, int] | None = None,
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
     prior_notion_generated_at: str | None = None,
+    producer: dict[str, Any] | None = None,
+    security_alerts_by_name: dict[str, dict] | None = None,
 ) -> MaterializationContext:
     """Load catalog, registry, Notion context, and workspace discovery once."""
     now = normalize_report_clock(now or datetime.now(timezone.utc))
@@ -939,6 +943,8 @@ def build_materialization_context(
         now=now,
         exclusion_counts=exclusion_counts,
         checkout_collisions=checkout_collisions,
+        producer=producer,
+        security_alerts_by_name=security_alerts_by_name,
     )
     workspace_projects = _merge_supplementary_discoveries(
         discovered=workspace_projects,
@@ -1035,6 +1041,8 @@ def build_portfolio_truth_snapshot(
         release_count_by_name=release_count_by_name,
         degraded_dimensions_by_name=degraded_dimensions_by_name,
         prior_notion_generated_at=prior_notion_generated_at,
+        producer=producer,
+        security_alerts_by_name=security_alerts_by_name,
     )
     now = context.now
     catalog_data = context.catalog_data
@@ -1130,6 +1138,12 @@ def build_portfolio_truth_snapshot(
         )
     )
 
+    # Use the final materialization's write decision in both published copies.
+    authorities = {
+        project.identity.path: project.repository_state["checkout_authority"]
+        for project in projects
+        if "checkout_authority" in project.repository_state
+    }
     source_summary = build_source_summary(
         workspace_root=workspace_root.as_posix(),
         projects=projects,
@@ -1138,7 +1152,10 @@ def build_portfolio_truth_snapshot(
         legacy_registry_rows=len(legacy_rows),
         notion_context_rows=len(notion_context),
         notion_context_carried_forward=context.notion_context_carried_forward,
-        checkout_collisions=context.checkout_collisions,
+        checkout_collisions=[
+            authorities.get(group.get("canonical_project_path", ""), group)
+            for group in context.checkout_collisions
+        ],
     )
     if cohort_transition is not None and (
         cohort_transition.pending_security_coverage or cohort_transition.clock_departed
@@ -1280,10 +1297,10 @@ def _merge_supplementary_discoveries(
         if supplement is None:
             merged.append(project)
             continue
-        used.add(normalized_name)
-        if str(project.get("repo_full_name") or "").strip():
+        if project.get("has_git") or str(project.get("repo_full_name") or "").strip():
             merged.append(project)
             continue
+        used.add(normalized_name)
         merged.append(
             {
                 **project,
@@ -1429,7 +1446,7 @@ def _select_security_entry(
     name, but the local dir display_name often differs (e.g. "Signal & Noise" vs
     "signal-noise"), so match on the repo name from repo_full_name first and fall back
     to display_name only when repo_full_name is absent or unmatched."""
-    exact = lookup.get(repo_full_name or "")
+    exact = qualified_repository_entry(lookup, repo_full_name or "")
     if exact is not None:
         return exact
     if any(entry.get("receipt_schema_version") for entry in lookup.values()):
@@ -1472,7 +1489,11 @@ def _build_truth_project(
         },
         catalog_data,
     )
-    legacy = legacy_rows.get(_normalize(raw_project["name"]), {})
+    # The registry render qualifies duplicate display names with their project path.
+    qualified_label = f"{raw_project['name']} [{relative_path}]"
+    legacy = legacy_rows.get(_normalize(qualified_label)) or legacy_rows.get(
+        _normalize(raw_project["name"]), {}
+    )
     notion = notion_context.get(_normalize(raw_project["name"]), {})
 
     warnings: list[str] = []
@@ -1493,7 +1514,16 @@ def _build_truth_project(
     )
 
     declared_values = {
-        "owner": _select_declared("owner", repo_entry, group_entry, provenance),
+        "owner": _select_declared(
+            "owner",
+            repo_entry
+            if identity.repo_full_name
+            or not identity.has_git
+            or repo_entry["matched_by"] == "path"
+            else {},
+            group_entry if identity.repo_full_name else {},
+            provenance,
+        ),
         "team": _select_declared("team", repo_entry, group_entry, provenance),
         "purpose": _select_declared("purpose", repo_entry, group_entry, provenance),
         "lifecycle_state": _select_declared(
@@ -1859,10 +1889,15 @@ def _build_truth_project(
     )
     checkout_authority = raw_project.get("checkout_authority")
     if isinstance(checkout_authority, dict):
-        repository_state = {
-            **repository_state,
-            "checkout_authority": checkout_authority,
+        selection = dict(checkout_authority["selection"])
+        repository_state["checkout_authority"] = {
+            **checkout_authority,
+            "selection": selection,
         }
+        blocker = checkout_authority_blocker(
+            {"identity": identity, "repository_state": repository_state}
+        )
+        selection.update(write_ready=blocker is None, write_blocker=blocker)
     return PortfolioTruthProject(
         identity=identity,
         declared=declared,
