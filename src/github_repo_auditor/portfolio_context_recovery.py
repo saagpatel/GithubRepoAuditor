@@ -403,7 +403,9 @@ def _prior_declarations(
     match, reason = legacy_repo_match(index, path, remote, name)
     if not match and remote:
         # Audit metadata names the GitHub repo even when its checkout was renamed.
-        match, reason = legacy_repo_match(index, path, remote, remote.rsplit("/", 1)[-1])
+        match, reason = legacy_repo_match(
+            index, path, remote, remote.rsplit("/", 1)[-1]
+        )
     if not match:
         return {}
     declarations = dict(repos[match["catalog_key"]])

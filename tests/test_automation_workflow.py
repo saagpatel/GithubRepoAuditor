@@ -413,7 +413,9 @@ def test_qualified_seed_fills_gaps_in_existing_bare_declaration(
         "    owner: operator\n    automation_eligible: true\n"
     )
     project = _project(
-        display_name=checkout_name, path=f"Group/{checkout_name}", repo_full_name="owner/Repo"
+        display_name=checkout_name,
+        path=f"Group/{checkout_name}",
+        repo_full_name="owner/Repo",
     )
     [result] = execute_approved_proposals(
         proposals_path=proposals,
@@ -426,7 +428,11 @@ def test_qualified_seed_fills_gaps_in_existing_bare_declaration(
     assert result.outcome == "applied"
 
     entry = catalog_entry_for_repo(
-        {"path": project.identity.path, "name": checkout_name, "full_name": "owner/Repo"},
+        {
+            "path": project.identity.path,
+            "name": checkout_name,
+            "full_name": "owner/Repo",
+        },
         load_portfolio_catalog(catalog_path),
     )
 
