@@ -19,6 +19,7 @@ from github_repo_auditor.portfolio_truth_reconcile import (
 from github_repo_auditor.producer_preflight import producer_evidence_receipt_id
 from github_repo_auditor.portfolio_checkout_authority import (
     checkout_authority_blocker,
+    current_main_selection_matches,
 )
 from github_repo_auditor.portfolio_truth_validate import validate_truth_snapshot
 from github_repo_auditor.portfolio_truth_sources import discover_workspace_projects
@@ -555,3 +556,35 @@ def test_two_current_main_clones_remain_ambiguous(tmp_path: Path) -> None:
     assert selection["selected_path"] is None
     assert selection["selection_reason"] is None
     assert selection["reason_code"] == "equivalent_full_clones"
+
+
+def test_stale_main_sibling_does_not_block_current_main_selection(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    current = workspace / "Repo"
+    _init_repo(current, remote="https://github.com/owner/repo.git")
+    stale = workspace / "Repo-copy"
+    _clone(current, stale, "https://github.com/owner/repo.git")
+
+    (current / "fresh.txt").write_text("fresh remote tip\n")
+    _git(current, "add", "fresh.txt")
+    _git(current, "commit", "-m", "advance remote tip")
+    fresh_head = _git(current, "rev-parse", "HEAD")
+
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=tmp_path / "missing.yaml",
+        include_notion=False,
+        security_alerts_by_name=_remote_default_evidence(fresh_head),
+    ).snapshot
+
+    (project,) = snapshot.projects
+    selection = project.repository_state["checkout_authority"]["selection"]
+    assert selection["state"] == "selected"
+    assert selection["selected_path"] == "Repo"
+    assert selection["selection_reason"] == "current_main_clone"
+    assert current_main_selection_matches(
+        project.repository_state["checkout_authority"],
+        project.repository_state["remote_default_branch"],
+    )

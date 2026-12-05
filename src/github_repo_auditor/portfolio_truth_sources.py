@@ -363,17 +363,18 @@ def _checkout_selection(
     entry = qualified_repository_entry(security_alerts_by_name or {}, origin)
     if entry and entry.get("receipt_state") == "fresh":
         remote = entry.get("repository") or {}
-        if remote.get("state") == "observed" and remote.get("default_branch"):
+        if (
+            remote.get("state") == "observed"
+            and remote.get("default_branch")
+            and remote.get("head_sha")
+        ):
             on_main = [
                 p
                 for p in editable
                 if _checkout_observation(p).get("branch") == remote["default_branch"]
+                and _checkout_observation(p).get("head") == remote["head_sha"]
             ]
-            if (
-                len(on_main) == 1
-                and remote.get("head_sha")
-                and _checkout_observation(on_main[0]).get("head") == remote["head_sha"]
-            ):
+            if len(on_main) == 1:
                 return on_main[0], "current_main_clone"
     heads = {_checkout_observation(p).get("head") for p in editable}
     if len(heads) == 1 and None not in heads:

@@ -376,10 +376,10 @@ def current_main_selection_matches(
         if checkout["state"] == "observed"
         and checkout["bare"] is False
         and checkout["branch"] == remote["default_branch"]
+        and checkout["head"] == remote["head_sha"]
     ]
     return (
         len(on_main) == 1
-        and on_main[0]["head"] == remote["head_sha"]
         and on_main[0]["path"] == authority["selection"]["selected_path"]
     )
 
