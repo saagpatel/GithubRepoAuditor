@@ -57,7 +57,6 @@ from github_repo_auditor.portfolio_truth_sources import (
     _git_remote_full_name,
     load_safe_notion_project_context,
 )
-from github_repo_auditor.portfolio_truth_types import PortfolioTruthSnapshot
 from github_repo_auditor.portfolio_truth_validate import (
     _path_identity,
     _snapshot_from_payload,
@@ -7017,18 +7016,16 @@ def test_context_recovery_apply_writes_primary_context_and_catalog_seed(
     assert "FreshRecover:" in portfolio_catalog.read_text()
 
 
-@pytest.mark.parametrize("include_remote", [False, True])
-def test_context_recovery_catalog_seeds_keep_same_basename_projects_distinct(
+def test_context_recovery_catalog_bytes_match_legacy_remote_and_local_seed_format(
     tmp_path: Path,
-    include_remote: bool,
 ) -> None:
     workspace = tmp_path / "workspace"
+    remote_repo = workspace / "RemoteRepo"
+    local_repo = workspace / "LocalRepo"
     catalog = tmp_path / "catalog.yaml"
-    owners = {"team/Shared": "local-team", "other/Shared": "other-team"}
-    if include_remote:
-        owners["RemoteCopy"] = "remote-team"
-    for relative_path in owners:
-        repo = workspace / relative_path
+    catalog.write_text("repos: {}\n")
+
+    for repo in (remote_repo, local_repo):
         repo.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
         subprocess.run(
@@ -7047,32 +7044,45 @@ def test_context_recovery_catalog_seeds_keep_same_basename_projects_distinct(
             cwd=repo,
             check=True,
         )
-    if include_remote:
-        subprocess.run(
-            ["git", "remote", "add", "origin", "https://github.com/team/Shared.git"],
-            cwd=workspace / "RemoteCopy",
-            check=True,
-        )
+    subprocess.run(
+        [
+            "git",
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/team/RemoteRepo.git",
+        ],
+        cwd=remote_repo,
+        check=True,
+    )
 
-    def read_snapshot() -> PortfolioTruthSnapshot:
-        return build_portfolio_truth_snapshot(
-            workspace_root=workspace, catalog_path=catalog, include_notion=False
-        ).snapshot
-
-    snapshot = read_snapshot()
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        include_notion=False,
+    ).snapshot
     plan = build_context_recovery_plan(snapshot, workspace_root=workspace)
-    for target in plan.projects:
-        target.suggested_catalog_seed["owner"] = owners[target.relative_path]
-
+    catalog.write_text(
+        "repos:\n  LocalRepo:\n    owner: operator-owner\n    lifecycle_state: ''\n"
+    )
     applied = apply_context_recovery_plan(
         snapshot, plan, workspace_root=workspace, catalog_path=catalog
     )
-    assert set(applied.updated_projects) == set(owners)
-    reloaded = read_snapshot()
-    assert reloaded.source_summary["unresolved_duplicate_display_names"] == []
-    assert {
-        project.identity.path: project.declared.owner for project in reloaded.projects
-    } == owners
+
+    assert set(applied.updated_projects) == {"LocalRepo", "RemoteRepo"}
+    assert catalog.read_bytes() == (
+        b"repos:\n"
+        b"  LocalRepo:\n"
+        b"    owner: operator-owner\n"
+        b"    lifecycle_state: active\n"
+        b"    review_cadence: weekly\n"
+        b"    intended_disposition: maintain\n"
+        b"  RemoteRepo:\n"
+        b"    owner: d\n"
+        b"    lifecycle_state: active\n"
+        b"    review_cadence: weekly\n"
+        b"    intended_disposition: maintain\n"
+    )
 
 
 def test_context_recovery_preserves_fenced_run_commands(

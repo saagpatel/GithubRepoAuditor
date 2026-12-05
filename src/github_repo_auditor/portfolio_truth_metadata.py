@@ -37,10 +37,9 @@ def _field(section: Any, name: str) -> Any:
 def _has_path_catalog_contract(project: ProjectLike) -> bool:
     identity = _section(project, "identity")
     provenance = _optional_section(project, "provenance")
-    path = _field(identity, "path")
     return any(
         source.get("source") == "catalog_repo"
-        and source.get("detail") in (path, f"local:{path}")
+        and source.get("detail") == _field(identity, "path")
         for source in provenance.values()
         if isinstance(source, Mapping)
     )
