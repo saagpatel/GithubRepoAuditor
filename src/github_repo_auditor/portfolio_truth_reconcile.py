@@ -1280,14 +1280,25 @@ def _cataloged_supplementary_projects(
     return projects
 
 
+# The catalog retires this supplementary key when its GitHub identity is discovered.
+_SUPPLEMENTARY_REPLACEMENTS = {"supp:personal-ops": "saagpatel/personal-ops"}
+
+
 def _merge_supplementary_discoveries(
     *,
     discovered: list[dict[str, Any]],
     supplementary: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Keep one canonical identity while retaining local checkout observations."""
+    discovered_remotes = {
+        project["repo_full_name"].casefold()
+        for project in discovered
+        if project.get("repo_full_name")
+    }
     supplementary_by_name = {
-        _normalize(str(project.get("name") or "")): project for project in supplementary
+        _normalize(str(project.get("name") or "")): project
+        for project in supplementary
+        if _SUPPLEMENTARY_REPLACEMENTS.get(project["path"]) not in discovered_remotes
     }
     used: set[str] = set()
     merged: list[dict[str, Any]] = []

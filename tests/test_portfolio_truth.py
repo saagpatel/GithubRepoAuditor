@@ -2286,6 +2286,38 @@ def test_discovered_personal_ops_replaces_supplementary_registry_identity(
     assert by_source["supplementary_registry"]["project_count"] == 1
 
 
+def test_cataloged_supplementary_identity_retires_only_for_its_remote(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    repo = workspace / "personal-ops"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    catalog = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
+    for owner, expected_keys in (
+        ("other", {"personal-ops", "supp:personal-ops"}),
+        ("saagpatel", {"personal-ops"}),
+    ):
+        subprocess.run(
+            [
+                "git",
+                "config",
+                "remote.origin.url",
+                f"https://github.com/{owner}/personal-ops.git",
+            ],
+            cwd=repo,
+            check=True,
+        )
+        snapshot = build_portfolio_truth_snapshot(
+            workspace_root=workspace, catalog_path=catalog, include_notion=False
+        ).snapshot
+        assert {
+            project.identity.project_key
+            for project in snapshot.projects
+            if project.identity.display_name == "personal-ops"
+        } == expected_keys
+
+
 def test_same_name_git_discovery_does_not_consume_supplementary_identity(
     tmp_path: Path,
 ) -> None:
