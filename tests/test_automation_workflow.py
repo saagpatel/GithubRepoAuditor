@@ -416,7 +416,7 @@ def test_catalog_seeds_keyed_by_display_name() -> None:
     assert seeds["Signal & Noise"]["owner"]  # seed carries the derived owner field
 
 
-def test_catalog_seed_for_nested_originless_git_uses_workspace_path() -> None:
+def test_catalog_seed_for_nested_originless_git_keeps_display_name() -> None:
     project = _project(
         display_name="LocalRepo",
         path="Team/LocalRepo",
@@ -426,7 +426,7 @@ def test_catalog_seed_for_nested_originless_git_uses_workspace_path() -> None:
 
     seeds = build_catalog_seeds_for(project)
 
-    assert set(seeds) == {"Team/LocalRepo"}
+    assert set(seeds) == {"LocalRepo"}
 
 
 # --- execute_approved_proposals: gate + dry-run ----------------------------
@@ -580,7 +580,13 @@ def test_execute_catalog_seed_blocks_unknown_checkout_authority(tmp_path: Path) 
 # --- execute_approved_proposals: resolution + slug policy ------------------
 
 
-def test_execute_resolves_spaced_repo_by_slug(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("slug", "outcome"),
+    [("owner/signal-noise", "applied"), ("OWNER/Signal-Noise", "skipped")],
+)
+def test_execute_resolves_spaced_repo_by_exact_slug(
+    tmp_path: Path, slug: str, outcome: str
+) -> None:
     project = _project(
         display_name="Signal & Noise",
         path="Signal & Noise",
@@ -590,9 +596,7 @@ def test_execute_resolves_spaced_repo_by_slug(tmp_path: Path) -> None:
     proposals_path = tmp_path / "pending-proposals.json"
     _write(
         proposals_path,
-        _proposal(
-            display_name="Old checkout name", repo_full_name="OWNER/Signal-Noise"
-        ),
+        _proposal(display_name="Old checkout name", repo_full_name=slug),
     )
 
     results = execute_approved_proposals(
@@ -605,7 +609,7 @@ def test_execute_resolves_spaced_repo_by_slug(tmp_path: Path) -> None:
         runner=FakeRunner(),
     )
 
-    assert results[0].outcome == "applied"
+    assert results[0].outcome == outcome
 
 
 def test_execute_skips_context_pr_without_slug(tmp_path: Path) -> None:
@@ -686,6 +690,39 @@ def test_unresolved_catalog_proposal_skips_without_writing(
     )
     assert result.proposal_id == proposal.proposal_id
     assert (result.outcome, result.detail) == ("skipped", detail)
+    assert not catalog.exists()
+    assert load_proposals(queue) == [proposal]
+
+
+def test_name_only_catalog_proposal_refuses_when_old_group_membership_changed(
+    tmp_path: Path,
+) -> None:
+    queue = tmp_path / "proposals.json"
+    catalog = tmp_path / "catalog.yaml"
+    proposal = _proposal(
+        action_type=ACTION_CATALOG_SEED, display_name="Shared", repo_full_name=""
+    )
+    _write(queue, proposal)
+    current_match = _project(
+        display_name="Shared", path="Local/Shared", repo_full_name=""
+    )
+    regrouped = _project(
+        repository_state={
+            "write_identity_blocker": "checkout-authority-identity-changed"
+        }
+    )
+    [result] = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(current_match, regrouped),
+        workspace_root=tmp_path,
+        catalog_path=catalog,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert (result.outcome, result.detail) == (
+        "skipped",
+        "checkout-authority-identity-changed",
+    )
     assert not catalog.exists()
     assert load_proposals(queue) == [proposal]
 

@@ -68,35 +68,26 @@ def test_selected_path_can_differ_from_display_representative() -> None:
     assert validated.selection_reason == "current_main_clone"
 
 
-def test_write_blocker_uses_selected_checkout_observation() -> None:
+@pytest.mark.parametrize("dirty_index", [0, 1], ids=["representative", "sibling"])
+def test_selected_writer_envelope_rejects_local_work_in_either_clone(
+    dirty_index: int,
+) -> None:
     authority = _authority()
-    authority["checkouts"][1]["dirty"] = True
-    authority["checkouts"][1]["dirty_path_count"] = 1
+    authority["selection"].update(
+        selected_path="Repo", reason_code="equivalent_full_clones"
+    )
+    authority["selection"].pop("selection_reason")
+    authority["selection"].pop("selected_clone_paths")
     project = {
         "identity": {"path": "Repo", "repo_full_name": "owner/Repo"},
         "repository_state": {"checkout_authority": authority},
     }
-
-    assert checkout_authority_blocker(project) == (
-        "checkout-authority-local-work-present"
-    )
-
-
-def test_write_blocker_checks_dirty_sibling_in_another_clone() -> None:
-    authority = _authority()
-    authority["checkouts"][0]["dirty"] = True
-    authority["checkouts"][0]["dirty_path_count"] = 1
-    project = {
-        "identity": {"path": "Repo", "repo_full_name": "owner/Repo"},
-        "repository_state": {"checkout_authority": authority},
-    }
-
-    assert checkout_authority_blocker(project) == (
-        "checkout-authority-local-work-present"
-    )
+    assert checkout_authority_blocker(project) is None
+    authority["checkouts"][dirty_index].update(dirty=True, dirty_path_count=1)
+    assert checkout_authority_blocker(project) == "checkout-authority-malformed"
 
 
-def test_legacy_equal_head_selection_loads_but_blocks_writes() -> None:
+def test_legacy_equal_head_selection_keeps_main_representative_write_target() -> None:
     authority = _authority()
     authority["checkouts"][1]["head"] = authority["checkouts"][0]["head"]
     authority["selection"].update(
@@ -150,12 +141,13 @@ def test_legacy_equal_head_selection_loads_but_blocks_writes() -> None:
     legacy_loaded = _snapshot_from_payload(payload)
 
     assert legacy_loaded.projects[0].repository_state["checkout_authority"] == authority
-    assert checkout_authority_blocker(project) == (
-        "checkout-authority-unknown:equal_head_without_selection_evidence"
-    )
+    assert checkout_authority_blocker(project) is None
+    assert checkout_authority_path(project) == canonical_path
 
 
-def test_legacy_multiple_worktrees_need_a_matching_declaration_to_write() -> None:
+def test_legacy_multiple_worktrees_keep_selected_path_with_or_without_declaration() -> (
+    None
+):
     authority = _authority()
     authority["selection"].update(selected_path="Repo", reason_code="linked_worktrees")
     authority["selection"].pop("selection_reason")
@@ -167,41 +159,36 @@ def test_legacy_multiple_worktrees_need_a_matching_declaration_to_write() -> Non
         "repository_state": {"checkout_authority": authority},
     }
 
-    assert checkout_authority_blocker(project) == (
-        "checkout-authority-unknown:selection_evidence_ambiguous"
-    )
+    assert checkout_authority_blocker(project) is None
+    assert checkout_authority_path(project) == "Repo"
+
     authority["declared_checkout_paths"] = ["Repo"]
     authority["declared_path_evidence"] = [
         {"source_path": "Repo/README.md", "target_checkout_path": "Repo"}
     ]
     assert checkout_authority_blocker(project) is None
+    assert checkout_authority_path(project) == "Repo"
 
 
-def test_dirty_singleton_override_suppresses_only_dirty_blocker() -> None:
+def test_display_selection_cannot_authorize_or_redirect_writer() -> None:
     authority = _authority()
-    checkout = authority["checkouts"][0]
-    checkout.update(dirty=True, dirty_path_count=1)
-    authority.update(
-        checkout_count=1,
-        full_clone_count=1,
-        checkouts=[checkout],
-        discarded_checkouts=[],
-    )
-    authority["selection"].update(
-        {
-            "selection_reason": "sole_editable",
-            "selected_path": "Repo",
-            "reason_code": "sole_editable_worktree",
-        }
-    )
+    authority["selection"].pop("selection_reason")
     authority["selection"].pop("selected_clone_paths")
+    authority["selection"].update(selected_path="Repo", reason_code="legacy_selected")
+    display_selection = _authority()
+    display_selection["selection"].update(
+        selected_path="Repo-main", selection_reason="pinned_producer"
+    )
     project = {
         "identity": {"path": "Repo", "repo_full_name": "owner/Repo"},
-        "repository_state": {"checkout_authority": authority},
+        "repository_state": {
+            "checkout_authority": authority,
+            "checkout_selection": display_selection,
+        },
     }
 
-    assert checkout_authority_blocker(project) == "dirty-worktree"
-    assert checkout_authority_blocker(project, allow_dirty_singleton=True) is None
+    assert checkout_authority_blocker(project) is None
+    assert checkout_authority_path(project) == "Repo"
 
 
 def test_originless_authority_is_bound_to_exact_identity_path() -> None:

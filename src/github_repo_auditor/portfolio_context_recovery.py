@@ -56,7 +56,6 @@ class ContextRecoveryPlan:
     workspace_root: str
     target_project_count: int
     projects: list[ContextRecoveryTarget]
-    allow_dirty: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -103,7 +102,6 @@ def build_context_recovery_plan(
             authority_reason = checkout_authority_blocker(
                 project,
                 workspace_root=workspace_root,
-                allow_dirty_singleton=allow_dirty,
             )
             if authority_reason:
                 status = "skipped"
@@ -148,7 +146,6 @@ def build_context_recovery_plan(
         workspace_root=workspace_root.as_posix(),
         target_project_count=len(target_projects),
         projects=targets,
-        allow_dirty=allow_dirty,
     )
 
 
@@ -200,6 +197,15 @@ def apply_context_recovery_plan(
         target for target in plan.projects if target.status == "eligible"
     ]
     if limit is not None:
+        # A skipped or regrouped project may have occupied an earlier slot in
+        # the historical cohort. Do not fill that slot with another checkout.
+        if any(
+            "write_identity_blocker" in project.repository_state
+            for project in snapshot.projects
+        ):
+            raise ValueError(
+                "checkout-authority-identity-changed: cannot reproduce limited recovery cohort"
+            )
         eligible_targets = eligible_targets[:limit]
 
     updated: list[str] = []
@@ -214,7 +220,6 @@ def apply_context_recovery_plan(
             authority_reason = checkout_authority_blocker(
                 project,
                 workspace_root=workspace_root,
-                allow_dirty_singleton=plan.allow_dirty,
             )
             if authority_reason:
                 raise RuntimeError(authority_reason)
@@ -372,10 +377,7 @@ def _infer_disposition(project: PortfolioTruthProject) -> str:
 
 
 def _catalog_repo_key(project: PortfolioTruthProject) -> str:
-    identity = project.identity
-    if identity.has_git and not identity.repo_full_name:
-        return identity.path
-    return identity.display_name
+    return project.identity.display_name
 
 
 def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -> None:

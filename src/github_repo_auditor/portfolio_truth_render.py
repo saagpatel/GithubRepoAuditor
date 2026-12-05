@@ -330,7 +330,7 @@ def _render_checkout_authority_section(summary: dict[str, Any]) -> list[str]:
         "## Checkout Authority",
         "",
         f"- Checkout groups with collision or declaration evidence: `{group_count}`",
-        f"- Authority state UNKNOWN: `{ambiguous_count}`",
+        f"- Checkout selection UNKNOWN: `{ambiguous_count}`",
         f"- Discarded checkout records retained: `{discarded_count}`",
     ]
     groups = summary.get("groups", [])
@@ -341,7 +341,7 @@ def _render_checkout_authority_section(summary: dict[str, Any]) -> list[str]:
     lines.extend(
         [
             "",
-            "| Project | Authority | Representative | Selected checkout | Discarded | Reason | Write ready | Write blocker |",
+            "| Project | Selection | Representative | Selected checkout | Discarded | Reason | Write ready | Write blocker |",
             "|---------|-----------|----------------|-------------------|-----------|--------|-------------|---------------|",
         ]
     )

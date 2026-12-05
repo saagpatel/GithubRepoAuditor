@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import subprocess
+from collections.abc import Callable
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 MAX_CONTEXT_DEPTH = 2
 MAX_CONTEXT_BYTES = 32_000
+ARCHIVE_REMOTE_BASENAME_TOKENS = frozenset({"private-archive", "scrubbed-import"})
 SKIP_DIRS = frozenset(
     {
         ".git",
@@ -262,6 +265,23 @@ def _dedupe_checkouts_by_origin(
             continue
         by_identity.setdefault(key, []).append(project)
 
+    # Main kept originless rows in discovery order, followed by origin groups.
+    # Preserve that tie-break when two projects have the same display name.
+    legacy_groups: dict[str, list[dict[str, Any]]] = {}
+    discovery_order = {p["path"]: index for index, p in enumerate(discovered)}
+    legacy_order = {}
+    for project in discovered:
+        slug = (project.get("_legacy_repo_full_name") or "").lower()
+        if slug:
+            group = legacy_groups.setdefault(slug, [])
+            group.append(project)
+            legacy_order[project["path"]] = (1, discovery_order[group[0]["path"]])
+        else:
+            legacy_order[project["path"]] = (0, discovery_order[project["path"]])
+    legacy_discovery_failed = any(
+        p.get("_legacy_identity_observation_failed") for p in discovered
+    )
+
     for key, group in by_identity.items():
         identity = _checkout_identity_project(group, key)
         origin = str(identity.get("repo_full_name") or "")
@@ -297,14 +317,175 @@ def _dedupe_checkouts_by_origin(
             unresolved=unresolved,
         )
         project["checkout_authority"] = authority
+        legacy_discovery_failed |= any(
+            p.get("_legacy_identity_observation_failed", False) for p in checkouts
+        )
+        legacy_slug = (identity.get("_legacy_repo_full_name") or "").lower()
+        if not legacy_slug:
+            # Main did not group originless rows or attach collision evidence.
+            compatible = (
+                not origin
+                and len(group) == 1
+                and (selected or representative) is identity
+            )
+        else:
+            old_group = legacy_groups[legacy_slug]
+            old_identity = _checkout_identity_project(
+                old_group, legacy_slug, prefer_main=False
+            )
+            old_representative = _checkout_representative(checkouts, legacy_slug)
+            compatible = (
+                {p["path"] for p in old_group} == {p["path"] for p in group}
+                and identity is old_identity
+                and representative is old_representative
+                and (selected or representative) is old_representative
+                and origin == old_representative.get("_legacy_repo_full_name")
+            )
+            if compatible and (
+                len(checkouts) > 1
+                or declarations
+                or unresolved
+                or any(p.get("_worktree_enumeration_failed") for p in checkouts)
+            ):
+                # Readers can edit their selection without mutating a writer's
+                # independent copy of the underlying observations.
+                writer_group = deepcopy(authority)
+                writer_group["selection"] = _legacy_checkout_selection(
+                    origin=legacy_slug,
+                    group=checkouts,
+                    representative=old_representative,
+                    declared_paths=declared_paths,
+                    unresolved=unresolved,
+                )
+                project["_legacy_checkout_authority"] = writer_group
+        if not compatible:
+            project["_write_identity_blocker"] = "checkout-authority-identity-changed"
         if checkout_collisions is not None and checkout_group_requires_summary(
             authority
         ):
             checkout_collisions.append(authority)
         canonical.append(project)
 
-    canonical.sort(key=lambda p: case_insensitive_sort_key(str(p.get("name", ""))))
+    if legacy_discovery_failed:
+        # The historical URL parser would have aborted this workspace scan.
+        for project in canonical:
+            project["_write_identity_blocker"] = "checkout-authority-identity-changed"
+    canonical.sort(
+        key=lambda p: (case_insensitive_sort_key(p["name"]), legacy_order[p["path"]])
+    )
     return canonical
+
+
+def _legacy_checkout_selection(
+    *,
+    origin: str,
+    group: list[dict[str, Any]],
+    representative: dict[str, Any],
+    declared_paths: list[str],
+    unresolved: list[str],
+) -> dict[str, Any]:
+    """Build the pre-TD-10 selection consumed by the unchanged write predicate."""
+    clone_groups: dict[str, list[dict[str, Any]]] = {}
+    for project in group:
+        clone_groups.setdefault(_checkout_clone_key(project), []).append(project)
+    representative_path = str(representative.get("path") or "")
+    clone_representatives = [
+        _checkout_representative(members, origin) for members in clone_groups.values()
+    ]
+    clone_heads = {
+        str(_checkout_observation(project).get("head") or "")
+        for project in clone_representatives
+    }
+    complete = all(
+        _checkout_observation(project).get("state") == "observed"
+        and _checkout_observation(project).get("git_common_dir")
+        for project in group
+    )
+    has_external = any(project.get("_external_worktree") for project in group)
+    has_failure = any(project.get("_worktree_enumeration_failed") for project in group)
+    state, reason_code, reason = (
+        "selected",
+        "single_clone_topology",
+        "all discovered checkouts share one Git common directory",
+    )
+    if has_failure:
+        state, reason_code, reason = (
+            "unknown",
+            "worktree_enumeration_failed",
+            "linked-worktree topology could not be enumerated",
+        )
+    elif has_external:
+        state, reason_code, reason = (
+            "unknown",
+            "external_linked_worktree_unobserved",
+            "one or more linked worktrees are outside the observed workspace",
+        )
+    elif not complete:
+        state, reason_code, reason = (
+            "unknown",
+            "checkout_observation_failed",
+            "one or more same-origin checkouts could not be observed completely",
+        )
+    elif _checkout_observation(representative).get("bare") is True:
+        state, reason_code, reason = (
+            "unknown",
+            "bare_representative_unusable",
+            "the only authoritative checkout is a bare repository",
+        )
+    elif len(declared_paths) > 1:
+        state, reason_code, reason = (
+            "unknown",
+            "conflicting_declared_checkout_paths",
+            "canonical path declarations resolve to multiple checkouts",
+        )
+    elif declared_paths and representative_path not in declared_paths:
+        state, reason_code, reason = (
+            "unknown",
+            "declared_path_conflicts_with_representative",
+            "canonical path declarations resolve to a different checkout than the compatibility representative",
+        )
+    elif unresolved:
+        state, reason_code, reason = (
+            "unknown",
+            "declared_checkout_path_unresolved",
+            "one or more canonical path declarations do not resolve to a checkout",
+        )
+    elif len(clone_groups) > 1:
+        if len(clone_heads) > 1 or "" in clone_heads:
+            state, reason_code, reason = (
+                "unknown",
+                "conflicting_full_clone_heads",
+                "independent same-origin clones have different or unavailable heads",
+            )
+        elif any(
+            _checkout_observation(project).get("dirty") is True for project in group
+        ):
+            state, reason_code, reason = (
+                "unknown",
+                "full_clone_local_work_present",
+                "an independent same-origin clone contains local work",
+            )
+        else:
+            reason_code = "equivalent_full_clones"
+            reason = "independent same-origin clones have equivalent observed heads; the deterministic compatibility representative is selected"
+    elif any(_checkout_observation(project).get("dirty") is True for project in group):
+        state, reason_code, reason = (
+            "unknown",
+            "linked_worktree_local_work_present",
+            "a linked same-origin worktree contains local work",
+        )
+    return {
+        "state": state,
+        "reason_code": reason_code,
+        "reason": reason,
+        "representative_path": representative_path,
+        "selected_path": representative_path if state == "selected" else None,
+        "rationale": (
+            "Compatibility representative prefers a fully observed non-bare "
+            "checkout, then an origin-basename match, followed by the shallowest, "
+            "shortest, alphabetic workspace-relative path."
+        ),
+    }
 
 
 def _checkout_selection(
@@ -445,6 +626,9 @@ def _checkout_topology_group(
                         "path": opaque_path,
                         "project_path": resolved_root / opaque_path,
                         "repo_full_name": source_project.get("repo_full_name", ""),
+                        "_legacy_repo_full_name": source_project.get(
+                            "_legacy_repo_full_name", ""
+                        ),
                         "_external_worktree": True,
                         "_checkout_observation": {
                             "state": "unknown",
@@ -474,6 +658,9 @@ def _checkout_topology_group(
                     "_checkout_observation": _checkout_observation({}),
                 }
             linked_project["repo_full_name"] = source_project.get("repo_full_name", "")
+            linked_project["_legacy_repo_full_name"] = source_project.get(
+                "_legacy_repo_full_name", ""
+            )
             expanded.append(linked_project)
     return expanded
 
@@ -560,14 +747,15 @@ def _checkout_representative(
 
 
 def _checkout_identity_project(
-    group: list[dict[str, Any]], origin_key: str
+    group: list[dict[str, Any]], origin_key: str, *, prefer_main: bool = True
 ) -> dict[str, Any]:
     """Choose stable catalog identity independently of mutation-path health."""
     repo_base = origin_key.rsplit("/", 1)[-1]
     return min(
         group,
         key=lambda project: (
-            _checkout_observation(project).get("linked_worktree") is True,
+            prefer_main
+            and _checkout_observation(project).get("linked_worktree") is True,
             "_archive" in Path(str(project.get("path", ""))).parts,
             str(project.get("name", "")).lower() != repo_base,
             len(Path(str(project.get("path", ""))).parts),
@@ -1026,6 +1214,7 @@ def _inspect_project_dir(
         else {}
     )
     remote = str(git_facts.get("repo_full_name") or "").strip()
+    legacy_remote = str(git_facts.get("legacy_repo_full_name") or "").strip()
     identity_remote = remote
     if checkout_observation.get("linked_worktree"):
         # Worktree-local remotes may target a fork. Keep the common repository's
@@ -1046,6 +1235,12 @@ def _inspect_project_dir(
         "group_entry": group_entry,
         "has_git": bool(git_facts.get("has_git")),
         "repo_full_name": identity_remote,
+        # The write compatibility check uses the identity the pre-TD-10
+        # discovery algorithm would have assigned to this exact checkout.
+        "_legacy_repo_full_name": legacy_remote,
+        "_legacy_identity_observation_failed": bool(
+            git_facts.get("legacy_identity_observation_failed")
+        ),
         "_worktree_remote_conflict": identity_remote.casefold() != remote.casefold(),
         "default_branch": str(git_facts.get("default_branch", "") or "").strip(),
         "context_files": context_files,
@@ -1185,12 +1380,26 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
             "default_branch": "",
         }
 
-    # Computed once; ``last_commit_at`` is the only field the git-log probe below
+    # Reuse the single remote observation for both current display identity and
+    # the pre-TD-10 writer identity compatibility check.
+    remote_urls = _git_github_remote_urls(project_path)
+    remote_names = dict(_parsed_remotes(remote_urls, _extract_github_full_name))
+    try:
+        legacy_remotes = _parsed_remotes(remote_urls, _legacy_extract_github_full_name)
+    except ValueError:
+        legacy_remotes = None
+    legacy_identity = _select_portfolio_identity_remote(
+        project_path.name, legacy_remotes or []
+    )
+    # Computed once; last_activity is the only field the git-log probe below
     # can refine, so every error path returns this base unchanged.
     base = {
         "has_git": True,
         "last_commit_at": None,
-        "repo_full_name": _git_remote_full_name(project_path),
+        "repo_full_name": remote_names.get("canonical")
+        or remote_names.get("origin", ""),
+        "legacy_repo_full_name": legacy_identity,
+        "legacy_identity_observation_failed": legacy_remotes is None,
         "default_branch": _git_default_branch(project_path),
     }
 
@@ -1441,11 +1650,14 @@ def _git_default_branch(project_path: Path) -> str:
 
 
 def _git_remote_full_name(project_path: Path) -> str:
-    remotes = dict(_git_github_remotes(project_path))
-    return remotes.get("canonical") or remotes.get("origin", "")
+    remotes = _parsed_remotes(
+        _git_github_remote_urls(project_path), _extract_github_full_name
+    )
+    names = dict(remotes)
+    return names.get("canonical") or names.get("origin", "")
 
 
-def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
+def _git_github_remote_urls(project_path: Path) -> list[tuple[str, str]]:
     try:
         result = subprocess.run(
             ["git", "-C", str(project_path), "remote", "-v"],
@@ -1460,22 +1672,71 @@ def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
     if result.returncode != 0:
         return []
 
-    seen: set[tuple[str, str]] = set()
-    remotes: list[tuple[str, str]] = []
+    remotes = []
     for line in result.stdout.splitlines():
         parts = line.split()
-        if len(parts) < 3 or parts[2] != "(fetch)":
-            continue
-        remote_name = parts[0].strip()
-        full_name = _extract_github_full_name(parts[1])
-        if not remote_name or not full_name:
-            continue
-        key = (remote_name, full_name.lower())
-        if key in seen:
-            continue
-        seen.add(key)
-        remotes.append((remote_name, full_name))
+        if len(parts) >= 3 and parts[2] == "(fetch)":
+            remotes.append((parts[0], parts[1]))
     return remotes
+
+
+def _parsed_remotes(
+    urls: list[tuple[str, str]], parse: Callable[[str], str]
+) -> list[tuple[str, str]]:
+    # Keep the first spelling of each qualified identity for this remote name.
+    names: dict[tuple[str, str], tuple[str, str]] = {}
+    for name, url in urls:
+        full_name = parse(url)
+        if full_name:
+            names.setdefault((name, full_name.lower()), (name, full_name))
+    return list(names.values())
+
+
+def _select_portfolio_identity_remote(
+    checkout_name: str, remotes: list[tuple[str, str]]
+) -> str:
+    """Match the identity choice used before TD-10 grouping was introduced."""
+    for remote_name, full_name in remotes:
+        if remote_name == "canonical":
+            return full_name
+    origin = next(
+        (full_name for remote_name, full_name in remotes if remote_name == "origin"), ""
+    )
+    if not origin:
+        return remotes[0][1] if remotes else ""
+    if not _is_archive_repo_identity(origin):
+        return origin
+    for remote_name, full_name in remotes:
+        if remote_name == "origin" or _is_archive_repo_identity(full_name):
+            continue
+        if full_name.rsplit("/", 1)[-1].lower() == checkout_name.lower():
+            return full_name
+    return origin
+
+
+def _is_archive_repo_identity(full_name: str) -> bool:
+    repo_name = full_name.rsplit("/", 1)[-1].lower()
+    return any(token in repo_name for token in ARCHIVE_REMOTE_BASENAME_TOKENS)
+
+
+def _legacy_extract_github_full_name(remote_url: str) -> str:
+    """Parse remote URLs with the pre-TD-10 extraction rules."""
+    cleaned = remote_url.strip()
+    if not cleaned:
+        return ""
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    if cleaned.startswith("git@github.com:"):
+        cleaned = cleaned.split("git@github.com:", 1)[1]
+    else:
+        parsed = urlparse(cleaned)
+        if parsed.hostname != "github.com":
+            return ""
+        cleaned = parsed.path.lstrip("/")
+    parts = [part for part in cleaned.split("/") if part]
+    if len(parts) < 2:
+        return ""
+    return f"{parts[-2]}/{parts[-1]}"
 
 
 def _extract_github_full_name(remote_url: str) -> str:

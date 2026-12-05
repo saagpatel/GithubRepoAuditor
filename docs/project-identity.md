@@ -15,7 +15,7 @@ linked worktree is added. An originless Git project's owner requires an explicit
 catalog entry matching its workspace-relative identity path. A directory name
 or an owner on a similarly named GitHub repository supplies no ownership evidence.
 
-Checkout paths in `repository_state.checkout_authority.selection` are relative
+Checkout paths in `repository_state.checkout_selection.selection` are relative
 to the workspace. `representative_path` gives readers a deterministic display
 path. `selected_path` records a checkout supported by one of these reasons:
 
@@ -26,8 +26,8 @@ path. `selected_path` records a checkout supported by one of these reasons:
   default branch at its current commit.
 
 A missing pin, conflicting declarations, incomplete observations or ambiguous
-candidates leave `selected_path` empty. Equal commit IDs alone establish no
-authority. `selection_reason` records the selection evidence, and `reason_code`
+candidates leave `selected_path` empty. A display selection requires evidence
+beyond equal commit IDs. `selection_reason` records the selection evidence, and `reason_code`
 explains an unknown decision.
 
 When the selected checkout belongs to a different clone from the representative,
@@ -38,12 +38,14 @@ pins, and observation failures. An ordinary single checkout carries its selectio
 on the project row. For a local Git identity the envelope's `origin` is
 `local:<identity path>`. The absolute common directory is used only for grouping.
 
-`write_ready` and `write_blocker` report the downstream checkout-authority
-predicate at observation time. Only `sole_editable` and `declared` selections
-can be write-ready. `pinned_producer` and `current_main_clone` select a path for
-display only. The PR planner and other writers check the same predicate against
-their target workspace, including blockers for local work.
+`selected_path` and `selection_reason` are informational. Writers retain the
+pre-existing checkout-authority rules. They use the historical project identity
+and checkout evidence in `repository_state.checkout_authority`, when present.
+An ordinary single checkout still uses its project path. When discovery cannot
+reproduce the historical group, target and inputs used for writing, writers refuse with
+`checkout-authority-identity-changed`.
 
-These fields extend the existing 0.12 checkout envelope. Readers can load
-snapshots produced before these fields existed. A historical selection among multiple working checkouts stays readable. Writes
-require evidence that a declared path resolves to the selected checkout.
+`write_ready` and `write_blocker` report the checkout-authority decision at
+observation time. Recovery and PR execution retain their additional checks,
+including their existing dirty-worktree policies. Readers of older 0.12
+snapshots can still read the historical selection from `checkout_authority`.

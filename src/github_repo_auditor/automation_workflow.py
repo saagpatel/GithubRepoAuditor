@@ -145,9 +145,7 @@ def _index_projects(
     by_name: dict[str, list[PortfolioTruthProject]] = {}
     for project in snapshot.projects:
         if project.identity.repo_full_name:
-            by_slug.setdefault(project.identity.repo_full_name.casefold(), []).append(
-                project
-            )
+            by_slug.setdefault(project.identity.repo_full_name, []).append(project)
         by_name.setdefault(project.identity.display_name, []).append(project)
     return by_slug, by_name
 
@@ -175,12 +173,25 @@ def execute_approved_proposals(
     proposals = load_proposals(proposals_path)
     by_slug, by_name = _index_projects(snapshot)
 
+    # A regrouped row may have removed the historical match for a display name.
+    regrouped = any(
+        "write_identity_blocker" in p.repository_state for p in snapshot.projects
+    )
     working = list(proposals)
     results: list[ExecutionResult] = []
 
     for proposal in executable_proposals(proposals):
+        if not proposal.repo_full_name and regrouped:
+            results.append(
+                ExecutionResult(
+                    proposal.proposal_id,
+                    "skipped",
+                    "checkout-authority-identity-changed",
+                )
+            )
+            continue
         matches = (
-            by_slug.get(proposal.repo_full_name.casefold(), [])
+            by_slug.get(proposal.repo_full_name, [])
             if proposal.repo_full_name
             else by_name.get(proposal.display_name, [])
         )

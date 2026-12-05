@@ -99,7 +99,17 @@ def validate_truth_snapshot(
     _validate_contract_envelope(snapshot.to_dict())
     _validate_checkout_collisions(snapshot)
     for project in snapshot.projects:
-        authority = project.repository_state.get("checkout_authority")
+        if (
+            "checkout_selection" in project.repository_state
+            and "checkout_authority" in project.repository_state
+        ):
+            validate_checkout_authority_envelope(
+                project.repository_state["checkout_authority"],
+                identity_path=project.identity.path,
+                repo_full_name=project.identity.repo_full_name or None,
+                for_write=True,
+            )
+        authority = _display_checkout_group(project)
         if not isinstance(authority, Mapping):
             continue
         selection = authority.get("selection")
@@ -338,6 +348,11 @@ def validate_truth_snapshot(
         raise ValueError("PortfolioTruth coverage differs from the producer envelope.")
 
 
+def _display_checkout_group(project: PortfolioTruthProject) -> Any:
+    state = project.repository_state
+    return state.get("checkout_selection", state.get("checkout_authority"))
+
+
 def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
     summary = snapshot.source_summary.get("checkout_collisions")
     if not isinstance(summary, dict):
@@ -412,7 +427,7 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
         full_clone_groups += int(validated.full_clone_count > 1)
         ambiguous += int(validated.state == "unknown")
         discarded_count += validated.discarded_count
-        if project.repository_state.get("checkout_authority") != group:
+        if _display_checkout_group(project) != group:
             raise ValueError(
                 "Project checkout authority differs from collision summary."
             )
@@ -424,7 +439,7 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
     if summary["discarded_checkout_count"] != discarded_count:
         raise ValueError("Checkout discarded_checkout_count does not match groups.")
     for project in snapshot.projects:
-        authority = project.repository_state.get("checkout_authority")
+        authority = _display_checkout_group(project)
         origin_key = (
             project.identity.repo_full_name.lower()
             if project.identity.repo_full_name
@@ -485,7 +500,8 @@ def _validate_checkout_selection_evidence(
         try:
             relative_checkout = (
                 Path(checkout_path)
-                .relative_to(Path(snapshot.workspace_root))
+                .resolve()
+                .relative_to(Path(snapshot.workspace_root).resolve())
                 .as_posix()
             )
         except ValueError as exc:
@@ -1386,9 +1402,16 @@ def _validate_repository_state_shape(
     project_key: str,
     generated_at: datetime,
 ) -> None:
-    checkout_authority_key = (
-        {"checkout_authority"} if "checkout_authority" in repository_state else set()
-    )
+    checkout_authority_key = {
+        "checkout_authority",
+        "checkout_selection",
+        "write_identity_blocker",
+    } & repository_state.keys()
+    if "write_identity_blocker" in repository_state and (
+        repository_state["write_identity_blocker"]
+        != "checkout-authority-identity-changed"
+    ):
+        raise ValueError("Invalid write identity blocker.")
     state = repository_state.get("state")
     if state not in {"observed", "unknown", "not_a_repository"}:
         raise ValueError(f"Invalid repository state for {project_key}.")
@@ -2198,7 +2221,11 @@ def canonicalize_prior_security_truth_payload(
             snapshot = _snapshot_from_payload(payload)
             _validate_runtime_dataclass(snapshot, "snapshot")
             if any(
-                "checkout_authority" in project.repository_state
+                {
+                    "checkout_authority",
+                    "checkout_selection",
+                    "write_identity_blocker",
+                }.intersection(project.repository_state)
                 for project in snapshot.projects
             ):
                 raise ValueError(

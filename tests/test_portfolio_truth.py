@@ -681,6 +681,7 @@ def _legacy_prior_security_payload(
     payload["exclusions"]["policy_version"] = "workspace_discovery.v2"
     for project in payload["projects"]:
         project["repository_state"].pop("checkout_authority", None)
+        project["repository_state"].pop("checkout_selection", None)
         project["risk"]["risk_summary"] = project["risk"]["risk_summary"].replace(
             "blocking GitHub security findings",
             "open high/critical security alerts",
@@ -1143,7 +1144,7 @@ def test_checkout_collision_flows_through_truth_validation_and_report(
     group = summary["groups"][0]
     assert group["selection"]["state"] == "unknown"
     assert group["selection"]["reason_code"] == "conflicting_full_clone_heads"
-    assert widget_projects[0].repository_state["checkout_authority"] == group
+    assert widget_projects[0].repository_state["checkout_selection"] == group
     validate_truth_snapshot(result.snapshot)
 
     payload = result.snapshot.to_dict()
@@ -1157,6 +1158,8 @@ def test_checkout_collision_flows_through_truth_validation_and_report(
 
     markdown = render_portfolio_report_markdown(result.snapshot, "output/x.json")
     assert "## Checkout Authority" in markdown
+    assert "Checkout selection UNKNOWN: `1`" in markdown
+    assert "| Project | Selection |" in markdown
     assert "`owner/Widget`" in markdown
     assert "`conflicting_full_clone_heads`" in markdown
     assert "`Archive/Widget`" in markdown

@@ -1031,6 +1031,8 @@ def build_portfolio_truth_snapshot(
     producer: dict[str, Any] | None = None,
     prior_notion_generated_at: str | None = None,
 ) -> PortfolioTruthBuildResult:
+    # Pin validation and Git observations use physical checkout paths.
+    workspace_root = workspace_root.resolve()
     context = build_materialization_context(
         workspace_root=workspace_root,
         catalog_path=catalog_path,
@@ -1140,9 +1142,9 @@ def build_portfolio_truth_snapshot(
 
     # Use the final materialization's write decision in both published copies.
     authorities = {
-        project.identity.path: project.repository_state["checkout_authority"]
+        project.identity.path: project.repository_state["checkout_selection"]
         for project in projects
-        if "checkout_authority" in project.repository_state
+        if "checkout_selection" in project.repository_state
     }
     source_summary = build_source_summary(
         workspace_root=workspace_root.as_posix(),
@@ -1301,10 +1303,25 @@ def _merge_supplementary_discoveries(
         if _SUPPLEMENTARY_REPLACEMENTS.get(project["path"]) not in discovered_remotes
     }
     used: set[str] = set()
+    regrouped = any(p.get("_write_identity_blocker") for p in discovered)
+    historical_names = {_normalize(project["name"]) for project in supplementary}
+    colliding_names = historical_names.intersection(
+        _normalize(p["name"]) for p in discovered
+    )
     merged: list[dict[str, Any]] = []
     for project in discovered:
         normalized_name = _normalize(str(project.get("name") or ""))
         supplement = supplementary_by_name.get(normalized_name)
+        if normalized_name in colliding_names and (
+            regrouped
+            or supplement is None
+            or project.get("has_git")
+            and not project.get("repo_full_name")
+        ):
+            project = {
+                **project,
+                "_write_identity_blocker": "checkout-authority-identity-changed",
+            }
         if supplement is None:
             merged.append(project)
             continue
@@ -1322,7 +1339,9 @@ def _merge_supplementary_discoveries(
             }
         )
     merged.extend(
-        project
+        {**project, "_write_identity_blocker": "checkout-authority-identity-changed"}
+        if regrouped or normalized_name in colliding_names
+        else project
         for normalized_name, project in supplementary_by_name.items()
         if normalized_name not in used
     )
@@ -1502,9 +1521,8 @@ def _build_truth_project(
     )
     # The registry render qualifies duplicate display names with their project path.
     qualified_label = f"{raw_project['name']} [{relative_path}]"
-    legacy = legacy_rows.get(_normalize(qualified_label)) or legacy_rows.get(
-        _normalize(raw_project["name"]), {}
-    )
+    legacy_by_name = legacy_rows.get(_normalize(raw_project["name"]), {})
+    legacy = legacy_rows.get(_normalize(qualified_label)) or legacy_by_name
     notion = notion_context.get(_normalize(raw_project["name"]), {})
 
     warnings: list[str] = []
@@ -1897,11 +1915,29 @@ def _build_truth_project(
             },
         }
     )
-    checkout_authority = raw_project.get("checkout_authority")
-    if isinstance(checkout_authority, dict):
-        selection = dict(checkout_authority["selection"])
-        repository_state["checkout_authority"] = {
-            **checkout_authority,
+    # Materialize the historical writer evidence independently of display selection.
+    if legacy_authority := raw_project.get("_legacy_checkout_authority"):
+        repository_state["checkout_authority"] = legacy_authority
+    if (
+        raw_project.get("_write_identity_blocker")
+        or legacy != legacy_by_name
+        or qualified_repository_entry(
+            security_alerts_by_name or {}, identity.repo_full_name
+        )
+        != (security_alerts_by_name or {}).get(identity.repo_full_name)
+        or (
+            originless_git
+            and declared.owner != _select_declared("owner", repo_entry, group_entry, {})
+        )
+    ):
+        repository_state["write_identity_blocker"] = (
+            "checkout-authority-identity-changed"
+        )
+    checkout_selection = raw_project.get("checkout_authority")
+    if isinstance(checkout_selection, dict):
+        selection = dict(checkout_selection["selection"])
+        repository_state["checkout_selection"] = {
+            **checkout_selection,
             "selection": selection,
         }
         blocker = checkout_authority_blocker(

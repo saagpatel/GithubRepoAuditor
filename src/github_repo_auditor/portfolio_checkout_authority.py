@@ -35,6 +35,7 @@ def validate_checkout_authority_envelope(
     *,
     identity_path: str | None = None,
     repo_full_name: str | None = None,
+    for_write: bool = False,
 ) -> ValidatedCheckoutAuthority:
     """Validate the complete CheckoutCollisionV1 group and its path binding."""
     if not isinstance(authority, Mapping):
@@ -86,6 +87,8 @@ def validate_checkout_authority_envelope(
     selection = authority.get("selection")
     if not isinstance(selection, Mapping):
         raise ValueError("Checkout collision selection must be an object.")
+    if for_write and "selection_reason" in selection:
+        raise ValueError("Display selection cannot authorize a checkout.")
     checkouts = authority.get("checkouts")
     if not isinstance(checkouts, list):
         raise ValueError("Checkout collision checkouts must be a list.")
@@ -388,7 +391,6 @@ def checkout_authority_blocker(
     project: Any,
     *,
     workspace_root: Path | None = None,
-    allow_dirty_singleton: bool = False,
 ) -> str | None:
     """Return a stable automation blocker for unresolved checkout authority.
 
@@ -399,67 +401,27 @@ def checkout_authority_blocker(
     """
     identity = _project_section(project, "identity")
     repository_state = _project_section(project, "repository_state")
+    if "write_identity_blocker" in repository_state:
+        return "checkout-authority-identity-changed"
     authority = repository_state.get("checkout_authority")
     if authority is None:
         return _repository_topology_blocker(repository_state, authority=None)
     project_path = str(identity.get("path") or "")
-    repo_full_name = identity.get("repo_full_name")
-    if not isinstance(repo_full_name, str):
-        repo_full_name = None
+    repo_full_name = str(identity.get("repo_full_name") or "")
     try:
         validated = validate_checkout_authority_envelope(
             authority,
             identity_path=project_path,
-            repo_full_name=repo_full_name,
+            repo_full_name=repo_full_name or None,
+            for_write=True,
         )
     except (TypeError, ValueError):
         return "checkout-authority-malformed"
     if validated.state != "selected":
         return f"checkout-authority-unknown:{validated.reason_code}"
-    if repository_state.get("state") == "not_a_repository":
-        return "checkout-authority-repository-observation-mismatch"
     selected_path = validated.selected_path
     if selected_path is None:
         return "checkout-authority-malformed"
-
-    checkouts = authority["checkouts"]
-    editable = [item for item in checkouts if not item["bare"]]
-    write_selection_reason = validated.selection_reason
-    if write_selection_reason is None:
-        if (
-            authority["declared_checkout_paths"] == [selected_path]
-            and not authority["unresolved_declared_paths"]
-        ):
-            write_selection_reason = "declared"
-        elif len(editable) > 1:
-            if validated.reason_code == "equivalent_full_clones":
-                return (
-                    "checkout-authority-unknown:equal_head_without_selection_evidence"
-                )
-            return "checkout-authority-unknown:selection_evidence_ambiguous"
-    allow_local_work = (
-        allow_dirty_singleton
-        and validated.checkout_count == 1
-        and editable[0]["dirty"] is True
-    )
-    if not allow_local_work and any(
-        item["dirty"] is not False or item["dirty_path_count"] != 0 for item in editable
-    ):
-        return (
-            "dirty-worktree"
-            if validated.checkout_count == 1
-            else "checkout-authority-local-work-present"
-        )
-
-    if (
-        validated.selection_reason == "current_main_clone"
-        and not current_main_selection_matches(
-            authority, repository_state.get("remote_default_branch")
-        )
-    ):
-        return "checkout-authority-unknown:current_main_evidence_mismatch"
-    if write_selection_reason not in {"sole_editable", "declared"}:
-        return "checkout-authority-selection-not-write-authority"
 
     if workspace_root is not None:
         try:
@@ -468,11 +430,7 @@ def checkout_authority_blocker(
             resolved_target.relative_to(resolved_root)
         except (OSError, ValueError):
             return "checkout-authority-path-escape"
-    return _repository_topology_blocker(
-        repository_state,
-        authority=authority,
-        allow_dirty_singleton=allow_local_work,
-    )
+    return _repository_topology_blocker(repository_state, authority=authority)
 
 
 def checkout_authority_path(project: Any) -> str:
@@ -481,14 +439,13 @@ def checkout_authority_path(project: Any) -> str:
     project_path = str(identity.get("path") or "")
     repository_state = _project_section(project, "repository_state")
     authority = repository_state.get("checkout_authority")
-    repo_full_name = identity.get("repo_full_name")
-    if not isinstance(repo_full_name, str):
-        repo_full_name = None
+    repo_full_name = str(identity.get("repo_full_name") or "")
     try:
         validated = validate_checkout_authority_envelope(
             authority,
             identity_path=project_path,
-            repo_full_name=repo_full_name,
+            repo_full_name=repo_full_name or None,
+            for_write=True,
         )
     except (TypeError, ValueError):
         return project_path
@@ -501,7 +458,6 @@ def _repository_topology_blocker(
     repository_state: Mapping[str, Any],
     *,
     authority: Mapping[str, Any] | None,
-    allow_dirty_singleton: bool = False,
 ) -> str | None:
     state = str(repository_state.get("state") or "")
     if state == "unknown":
@@ -509,6 +465,7 @@ def _repository_topology_blocker(
             repository_state.get("reason_code") or "repository_observation_failed"
         )
         return f"checkout-topology-unknown:{reason_code}"
+
     worktrees = repository_state.get("worktrees")
     if worktrees is None:
         return None
@@ -516,30 +473,24 @@ def _repository_topology_blocker(
         not isinstance(item, Mapping) for item in worktrees
     ):
         return "checkout-topology-malformed"
+    if len(worktrees) <= 1:
+        return None
     if authority is None:
-        return (
-            "checkout-authority-missing:multiple-worktrees"
-            if len(worktrees) > 1
-            else None
-        )
+        return "checkout-authority-missing:multiple-worktrees"
     if any(item.get("state") not in {"observed", "coordinator"} for item in worktrees):
         return "checkout-topology-unknown:worktree_observation_failed"
-    authority_checkouts = authority["checkouts"]
-    if any(item.get("dirty") is True for item in worktrees) and not (
-        allow_dirty_singleton and len(worktrees) == 1
-    ):
+    if any(item.get("dirty") is True for item in worktrees):
         return "checkout-topology-local-work-present"
-    selected_clone_paths = authority["selection"].get("selected_clone_paths")
-    selected_clone_count = (
-        len(selected_clone_paths)
-        if isinstance(selected_clone_paths, list)
-        else sum(
-            isinstance(item, Mapping)
-            and item.get("relation") in {"representative", "linked_worktree"}
-            for item in authority_checkouts
-        )
+
+    authority_checkouts = authority.get("checkouts")
+    if not isinstance(authority_checkouts, list):
+        return "checkout-authority-malformed"
+    representative_clone_count = sum(
+        isinstance(item, Mapping)
+        and item.get("relation") in {"representative", "linked_worktree"}
+        for item in authority_checkouts
     )
-    if selected_clone_count != len(worktrees):
+    if representative_clone_count != len(worktrees):
         return "checkout-authority-topology-mismatch"
     return None
 
