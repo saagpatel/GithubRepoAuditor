@@ -17,6 +17,7 @@ from github_repo_auditor.portfolio_context_contract import analyze_project_conte
 from github_repo_auditor.portfolio_truth_types import (
     CHECKOUT_COLLISION_SCHEMA_VERSION,
     CHECKOUT_COLLISION_SUMMARY_SCHEMA_VERSION,
+    case_insensitive_sort_key,
 )
 from github_repo_auditor.registry_parser import _normalize
 
@@ -191,7 +192,9 @@ def discover_workspace_projects(
     discovered: list[dict[str, Any]] = []
     now = now or datetime.now(timezone.utc)
 
-    for child in sorted(workspace_root.iterdir(), key=lambda item: item.name.lower()):
+    for child in sorted(
+        workspace_root.iterdir(), key=lambda item: case_insensitive_sort_key(item.name)
+    ):
         if child.name.startswith(".") or not child.is_dir() or child.is_symlink():
             continue
         exclusion_reason = workspace_exclusion_reason(child.name)
@@ -292,7 +295,7 @@ def _dedupe_checkouts_by_origin(
                 checkout_collisions.append(collision)
         canonical.append(canonical_project)
 
-    canonical.sort(key=lambda p: str(p.get("name", "")).lower())
+    canonical.sort(key=lambda p: case_insensitive_sort_key(str(p.get("name", ""))))
     return canonical
 
 
@@ -398,7 +401,9 @@ def checkout_collision_summary(
     collisions: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Build the stable portfolio-level collision summary without adding projects."""
-    groups = sorted(collisions, key=lambda item: str(item["origin"]).lower())
+    groups = sorted(
+        collisions, key=lambda item: case_insensitive_sort_key(str(item["origin"]))
+    )
     ambiguous_group_count = sum(
         item["selection"]["state"] == "unknown" for item in groups
     )
@@ -456,7 +461,7 @@ def _checkout_representative(
             str(project.get("name", "")).lower() != repo_base,
             len(Path(str(project.get("path", ""))).parts),
             len(str(project.get("path", ""))),
-            str(project.get("path", "")).lower(),
+            case_insensitive_sort_key(str(project.get("path", ""))),
         ),
     )
 
@@ -473,7 +478,7 @@ def _checkout_identity_project(
             str(project.get("name", "")).lower() != repo_base,
             len(Path(str(project.get("path", ""))).parts),
             len(str(project.get("path", ""))),
-            str(project.get("path", "")).lower(),
+            case_insensitive_sort_key(str(project.get("path", ""))),
         ),
     )
 
@@ -508,7 +513,8 @@ def _checkout_collision_record(
     representative_clone = _checkout_clone_key(representative)
     declarations, unresolved_declarations = _declared_checkout_evidence(group)
     declared_checkout_paths = sorted(
-        {item["target_checkout_path"] for item in declarations}, key=str.lower
+        {item["target_checkout_path"] for item in declarations},
+        key=case_insensitive_sort_key,
     )
     representative_path = str(representative.get("path") or "")
 
@@ -597,7 +603,9 @@ def _checkout_collision_record(
             representative=representative,
             representative_clone=representative_clone,
         )
-        for project in sorted(group, key=lambda item: str(item.get("path", "")).lower())
+        for project in sorted(
+            group, key=lambda item: case_insensitive_sort_key(str(item.get("path", "")))
+        )
     ]
     discarded = [
         checkout for checkout in checkouts if checkout["path"] != representative_path
@@ -723,9 +731,11 @@ def _declared_checkout_evidence(
             key=lambda item: (
                 item["source_path"].lower(),
                 item["target_checkout_path"].lower(),
+                item["source_path"],
+                item["target_checkout_path"],
             ),
         ),
-        sorted(unresolved, key=str.lower),
+        sorted(unresolved, key=case_insensitive_sort_key),
     )
 
 
@@ -742,7 +752,9 @@ def _discover_nested_projects(
         return []
 
     discovered: list[dict[str, Any]] = []
-    for child in sorted(root.iterdir(), key=lambda item: item.name.lower()):
+    for child in sorted(
+        root.iterdir(), key=lambda item: case_insensitive_sort_key(item.name)
+    ):
         if child.name.startswith(".") or not child.is_dir() or child.is_symlink():
             continue
         exclusion_reason = workspace_exclusion_reason(child.name, nested=True)
@@ -1322,7 +1334,10 @@ def _declared_canonical_paths(
     }
     return sorted(
         unique.values(),
-        key=lambda item: (item["source_file"], item["absolute_path"].lower()),
+        key=lambda item: (
+            item["source_file"],
+            case_insensitive_sort_key(item["absolute_path"]),
+        ),
     )
 
 

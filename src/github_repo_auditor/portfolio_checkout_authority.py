@@ -6,7 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from github_repo_auditor.portfolio_truth_types import CHECKOUT_COLLISION_SCHEMA_VERSION
+from github_repo_auditor.portfolio_truth_types import (
+    CHECKOUT_COLLISION_SCHEMA_VERSION,
+    case_insensitive_sort_key,
+)
 
 
 @dataclass(frozen=True)
@@ -215,7 +218,7 @@ def validate_checkout_authority_envelope(
             raise ValueError("Declared checkout target is not in the collision group.")
     expected_declared_paths = sorted(
         {item["target_checkout_path"] for item in declared_evidence},
-        key=str.lower,
+        key=case_insensitive_sort_key,
     )
     if declared_paths != expected_declared_paths:
         raise ValueError("Declared checkout paths do not match declared path evidence.")

@@ -7,6 +7,7 @@ from typing import Any
 from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthProject,
     PortfolioTruthSnapshot,
+    case_insensitive_sort_key,
     display_activity_status,
 )
 from github_repo_auditor.security_admission import derive_security_admission
@@ -391,11 +392,16 @@ def _group_projects(
     ordered = dict(
         sorted(
             grouped.items(),
-            key=lambda item: (item[0] != "Standalone Projects", item[0].lower()),
+            key=lambda item: (
+                item[0] != "Standalone Projects",
+                case_insensitive_sort_key(item[0]),
+            ),
         )
     )
     for marker, members in ordered.items():
-        members.sort(key=lambda item: item.identity.display_name.lower())
+        members.sort(
+            key=lambda item: case_insensitive_sort_key(item.identity.display_name)
+        )
     return ordered
 
 
