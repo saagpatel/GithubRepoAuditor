@@ -8,7 +8,7 @@ import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from github_repo_auditor.notion_registry import load_notion_project_context
@@ -76,7 +76,6 @@ MANIFEST_ALLOWLIST = frozenset(
 )
 PROJECT_MARKERS = frozenset(
     {
-        "README.md",
         "AGENTS.md",
         "CLAUDE.md",
         "package.json",
@@ -188,33 +187,15 @@ def discover_workspace_projects(
     exclusion_counts: dict[str, int] | None = None,
     checkout_collisions: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    discovered: list[dict[str, Any]] = []
     now = now or datetime.now(timezone.utc)
-
-    for child in sorted(workspace_root.iterdir(), key=lambda item: item.name.lower()):
-        if child.name.startswith(".") or not child.is_dir() or child.is_symlink():
-            continue
-        exclusion_reason = workspace_exclusion_reason(child.name)
-        if exclusion_reason is not None:
-            _record_exclusion(exclusion_counts, exclusion_reason)
-            continue
-        if child.name != "_archive" and _is_project_dir(child):
-            discovered.append(
-                _inspect_project_dir(
-                    child, workspace_root, catalog_data=catalog_data, now=now
-                )
-            )
-            continue
-        discovered.extend(
-            _discover_nested_projects(
-                child,
-                workspace_root,
-                catalog_data=catalog_data,
-                now=now,
-                depth=2,
-                exclusion_counts=exclusion_counts,
-            )
-        )
+    discovered = _discover_nested_projects(
+        list(workspace_root.iterdir()),
+        workspace_root,
+        catalog_data=catalog_data,
+        now=now,
+        depth=2,
+        exclusion_counts=exclusion_counts,
+    )
     return _dedupe_checkouts_by_origin(
         discovered,
         checkout_collisions=checkout_collisions,
@@ -730,41 +711,65 @@ def _declared_checkout_evidence(
 
 
 def _discover_nested_projects(
-    root: Path,
+    entries: list[Path],
     workspace_root: Path,
     *,
     catalog_data: dict[str, Any],
     now: datetime,
     depth: int,
-    exclusion_counts: dict[str, int] | None = None,
+    exclusion_counts: dict[str, int] | None,
+    git_only: bool = False,
 ) -> list[dict[str, Any]]:
-    if depth <= 0:
-        return []
-
+    """Inspect these entries and at most `depth` further levels below them."""
     discovered: list[dict[str, Any]] = []
-    for child in sorted(root.iterdir(), key=lambda item: item.name.lower()):
-        if child.name.startswith(".") or not child.is_dir() or child.is_symlink():
-            continue
-        exclusion_reason = workspace_exclusion_reason(child.name, nested=True)
-        if exclusion_reason is not None:
-            _record_exclusion(exclusion_counts, exclusion_reason)
-            continue
-        if _is_project_dir(child):
-            discovered.append(
-                _inspect_project_dir(
-                    child, workspace_root, catalog_data=catalog_data, now=now
+    unreadable = []
+    for child in sorted(entries, key=lambda item: item.name.lower()):
+        descendants = []
+        try:
+            if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
+                continue
+            nested = child.parent != workspace_root
+            reason = workspace_exclusion_reason(child.name, nested=nested)
+            if reason is not None:
+                _record_exclusion(exclusion_counts, reason)
+                continue
+
+            kind = None
+            if git_only:
+                git_entry = child / ".git"
+                if not git_entry.is_symlink() and git_entry.is_dir():
+                    kind = "marked"
+                elif depth == 0:
+                    continue
+            children = list(child.iterdir())
+            if not git_only and (nested or child.name != "_archive"):
+                kind = _project_kind(children)
+
+            if depth > 0:
+                descendants = _discover_nested_projects(
+                    children,
+                    workspace_root,
+                    catalog_data=catalog_data,
+                    now=now,
+                    depth=depth - 1,
+                    exclusion_counts=exclusion_counts,
+                    git_only=git_only or kind is not None,
                 )
-            )
-            continue
-        discovered.extend(
-            _discover_nested_projects(
-                child,
-                workspace_root,
-                catalog_data=catalog_data,
-                now=now,
-                depth=depth - 1,
-                exclusion_counts=exclusion_counts,
-            )
+            if kind == "marked" or (kind == "loose" and not descendants):
+                discovered.append(
+                    _inspect_project_dir(
+                        child, workspace_root, catalog_data=catalog_data, now=now
+                    )
+                )
+        except OSError:
+            unreadable.append(child.relative_to(workspace_root).as_posix())
+        discovered.extend(descendants)
+
+    if unreadable:
+        logger.warning(
+            "Unreadable directories skipped (%d): %s",
+            len(unreadable),
+            ", ".join(unreadable),
         )
     return discovered
 
@@ -1032,24 +1037,18 @@ def _inspect_project_dir(
     }
 
 
-def _is_project_dir(path: Path) -> bool:
-    try:
-        children = list(path.iterdir())
-    except OSError:
-        return False
+def _project_kind(children: list[Path]) -> Literal["marked", "loose"] | None:
     names = {child.name for child in children}
-    if ".git" in names:
-        return True
-    if any(name in PROJECT_MARKERS for name in names):
-        return True
+    if ".git" in names or names & PROJECT_MARKERS:
+        return "marked"
     if any(name.endswith((".xcodeproj", ".xcworkspace")) for name in names):
-        return True
-    visible_files = [
-        child
-        for child in children
-        if child.is_file() and not child.name.startswith(".")
-    ]
-    return bool(visible_files)
+        return "marked"
+    # A README, like other loose files, can be an index for a collection of repos.
+    if "README.md" in names or any(
+        not child.name.startswith(".") and child.is_file() for child in children
+    ):
+        return "loose"
+    return None
 
 
 def _collect_context_files(project_path: Path) -> list[str]:
