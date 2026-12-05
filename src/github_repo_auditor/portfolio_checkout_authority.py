@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.github_security_coverage import (
+    _valid_git_branch,
+    _valid_git_oid,
+)
 from github_repo_auditor.portfolio_truth_types import (
     CHECKOUT_COLLISION_SCHEMA_VERSION,
     case_insensitive_sort_key,
@@ -351,6 +355,32 @@ def checkout_group_requires_summary(authority: Mapping[str, Any]) -> bool:
     )
 
 
+def current_main_selection_matches(
+    authority: Mapping[str, Any], remote: object
+) -> bool:
+    """Check a current-main selection against the observed remote default tip."""
+    if (
+        not isinstance(remote, Mapping)
+        or remote.get("state") != "observed"
+        or not _valid_git_branch(remote.get("default_branch"))
+        or not _valid_git_oid(remote.get("head_sha"))
+        or authority["full_clone_count"] <= 1
+    ):
+        return False
+    on_main = [
+        checkout
+        for checkout in authority["checkouts"]
+        if checkout["state"] == "observed"
+        and checkout["bare"] is False
+        and checkout["branch"] == remote["default_branch"]
+    ]
+    return (
+        len(on_main) == 1
+        and on_main[0]["head"] == remote["head_sha"]
+        and on_main[0]["path"] == authority["selection"]["selected_path"]
+    )
+
+
 def checkout_authority_blocker(
     project: Any,
     *,
@@ -414,6 +444,14 @@ def checkout_authority_blocker(
             if validated.checkout_count == 1
             else "checkout-authority-local-work-present"
         )
+
+    if (
+        validated.selection_reason == "current_main_clone"
+        and not current_main_selection_matches(
+            authority, repository_state.get("remote_default_branch")
+        )
+    ):
+        return "checkout-authority-unknown:current_main_evidence_mismatch"
 
     if workspace_root is not None:
         try:

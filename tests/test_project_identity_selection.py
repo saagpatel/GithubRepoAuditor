@@ -279,6 +279,41 @@ def test_current_main_clone_selects_only_qualified_remote_candidate(
     assert selection["selection_reason"] == "current_main_clone"
 
 
+@pytest.mark.parametrize("invalid_evidence", ["missing_remote", "two_on_main"])
+def test_current_main_plan_rechecks_remote_evidence(
+    tmp_path: Path, invalid_evidence: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Repo"
+    remote = "https://github.com/owner/repo.git"
+    head = _init_repo(repo, remote=remote)
+    sibling = workspace / "Repo-copy"
+    _clone(repo, sibling, remote)
+    _git(sibling, "switch", "-c", "feature")
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=tmp_path / "missing.yaml",
+        include_notion=False,
+        security_alerts_by_name=_remote_default_evidence(head),
+    ).snapshot
+    (project,) = snapshot.projects
+    assert build_context_pr_plan(project, workspace_root=workspace).repo_path == repo
+
+    if invalid_evidence == "missing_remote":
+        del project.repository_state["remote_default_branch"]
+    else:
+        authority = project.repository_state["checkout_authority"]
+        for checkout in authority["checkouts"]:
+            checkout["branch"] = "main"
+
+    with pytest.raises(ValueError, match="Current-main selection"):
+        validate_truth_snapshot(snapshot)
+    blocker = "checkout-authority-unknown:current_main_evidence_mismatch"
+    assert checkout_authority_blocker(project) == blocker
+    with pytest.raises(AutomationExecutionError, match=blocker):
+        build_context_pr_plan(project, workspace_root=workspace)
+
+
 def test_pinned_producer_selects_exact_checkout_and_missing_pin_stays_unknown(
     tmp_path: Path,
 ) -> None:

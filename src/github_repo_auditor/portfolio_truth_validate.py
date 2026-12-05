@@ -24,6 +24,7 @@ from github_repo_auditor.github_security_coverage import (
 from github_repo_auditor.portfolio_checkout_authority import (
     checkout_group_requires_summary,
     checkout_authority_blocker,
+    current_main_selection_matches,
     validate_checkout_authority_envelope,
 )
 from github_repo_auditor.portfolio_pathing import (
@@ -463,28 +464,8 @@ def _validate_checkout_selection_evidence(
     selected_path = selection.get("selected_path")
     checkouts = authority["checkouts"]
     if reason == "current_main_clone":
-        remote = project.repository_state.get("remote_default_branch")
-        if (
-            not isinstance(remote, Mapping)
-            or remote.get("state") != "observed"
-            or authority["full_clone_count"] <= 1
-        ):
-            raise ValueError(
-                "Current-main selection lacks observed remote-default evidence."
-            )
-        default_branch = remote.get("default_branch")
-        head_sha = remote.get("head_sha")
-        on_main = [
-            checkout
-            for checkout in checkouts
-            if checkout.get("state") == "observed"
-            and checkout.get("bare") is False
-            and checkout.get("branch") == default_branch
-        ]
-        if (
-            len(on_main) != 1
-            or on_main[0].get("head") != head_sha
-            or on_main[0].get("path") != selected_path
+        if not current_main_selection_matches(
+            authority, project.repository_state.get("remote_default_branch")
         ):
             raise ValueError(
                 "Current-main selection differs from remote-default evidence."
