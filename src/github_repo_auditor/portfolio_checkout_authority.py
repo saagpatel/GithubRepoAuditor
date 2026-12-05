@@ -263,10 +263,13 @@ def validate_checkout_authority_envelope(
         raise ValueError(
             "Declared checkout selection differs from canonical path evidence."
         )
-    if selection_reason == "sole_editable" and (
-        sum(checkout["bare"] is False for checkout in checkouts) != 1
-    ):
-        raise ValueError("Sole-editable selection differs from checkout observations.")
+    if selection_reason == "sole_editable":
+        if sum(checkout["bare"] is False for checkout in checkouts) != 1:
+            raise ValueError(
+                "Sole-editable selection differs from checkout observations."
+            )
+        if unresolved_paths or any(path != selected_path for path in declared_paths):
+            raise ValueError("Sole-editable selection conflicts with declared paths.")
 
     # Earlier envelopes only described collisions, declarations and failed
     # topology reads. Current discovery also describes ordinary singletons.
