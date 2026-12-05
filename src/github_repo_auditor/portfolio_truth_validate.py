@@ -22,6 +22,8 @@ from github_repo_auditor.github_security_coverage import (
     validate_normalized_security_provider,
 )
 from github_repo_auditor.portfolio_checkout_authority import (
+    checkout_group_requires_summary,
+    checkout_authority_blocker,
     validate_checkout_authority_envelope,
 )
 from github_repo_auditor.portfolio_pathing import (
@@ -95,6 +97,35 @@ def validate_truth_snapshot(
         )
     _validate_contract_envelope(snapshot.to_dict())
     _validate_checkout_collisions(snapshot)
+    for project in snapshot.projects:
+        authority = project.repository_state.get("checkout_authority")
+        if not isinstance(authority, Mapping):
+            continue
+        selection = authority.get("selection")
+        if not isinstance(selection, Mapping):
+            continue
+        has_write_ready = "write_ready" in selection
+        has_write_blocker = "write_blocker" in selection
+        if has_write_ready != has_write_blocker:
+            raise ValueError(
+                "Checkout selection write_ready and write_blocker must appear together."
+            )
+        if not has_write_ready:
+            continue
+        write_ready = selection.get("write_ready")
+        write_blocker = selection.get("write_blocker")
+        if not isinstance(write_ready, bool) or (
+            write_blocker is not None
+            and (not isinstance(write_blocker, str) or not write_blocker.strip())
+        ):
+            raise ValueError("Checkout selection write readiness is malformed.")
+        expected_blocker = checkout_authority_blocker(project)
+        if write_blocker != expected_blocker or write_ready != (
+            expected_blocker is None
+        ):
+            raise ValueError(
+                "Checkout selection write readiness differs from checkout authority."
+            )
     expected_order = sorted(
         snapshot.projects,
         key=lambda project: (
@@ -336,7 +367,12 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
 
     project_by_origin = {}
     for project in snapshot.projects:
-        origin_key = project.identity.repo_full_name.lower()
+        repo_full_name = project.identity.repo_full_name
+        origin_key = (
+            repo_full_name.lower()
+            if repo_full_name
+            else f"local:{project.identity.path}"
+        )
         if not origin_key:
             continue
         if origin_key in project_by_origin:
@@ -355,7 +391,7 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
         origin = group.get("origin")
         if not isinstance(origin, str) or not origin.strip():
             raise ValueError("Checkout collision origin must be non-empty.")
-        origin_key = origin.lower()
+        origin_key = origin if origin.startswith("local:") else origin.lower()
         project = project_by_origin.get(origin_key)
         if project is None:
             raise ValueError(f"Checkout collision has no canonical project: {origin}")
@@ -363,6 +399,11 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
             group,
             identity_path=project.identity.path,
             repo_full_name=project.identity.repo_full_name,
+        )
+        _validate_checkout_selection_evidence(
+            group,
+            project=project,
+            snapshot=snapshot,
         )
         if origin_key in seen_origins:
             raise ValueError(f"Duplicate checkout collision origin: {origin}")
@@ -383,8 +424,24 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
         raise ValueError("Checkout discarded_checkout_count does not match groups.")
     for project in snapshot.projects:
         authority = project.repository_state.get("checkout_authority")
-        origin_key = project.identity.repo_full_name.lower()
-        if authority is not None and origin_key not in seen_origins:
+        origin_key = (
+            project.identity.repo_full_name.lower()
+            if project.identity.repo_full_name
+            else f"local:{project.identity.path}"
+        )
+        if authority is None or origin_key in seen_origins:
+            continue
+        validate_checkout_authority_envelope(
+            authority,
+            identity_path=project.identity.path,
+            repo_full_name=project.identity.repo_full_name,
+        )
+        _validate_checkout_selection_evidence(
+            authority,
+            project=project,
+            snapshot=snapshot,
+        )
+        if checkout_group_requires_summary(authority):
             raise ValueError(
                 "Project checkout authority is missing from the collision summary."
             )
@@ -393,6 +450,74 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
         raise ValueError(
             "Checkout collision summary state does not match group authority."
         )
+
+
+def _validate_checkout_selection_evidence(
+    authority: Mapping[str, Any],
+    *,
+    project: PortfolioTruthProject,
+    snapshot: PortfolioTruthSnapshot,
+) -> None:
+    selection = authority["selection"]
+    reason = selection.get("selection_reason")
+    selected_path = selection.get("selected_path")
+    checkouts = authority["checkouts"]
+    if reason == "current_main_clone":
+        remote = project.repository_state.get("remote_default_branch")
+        if (
+            not isinstance(remote, Mapping)
+            or remote.get("state") != "observed"
+            or authority["full_clone_count"] <= 1
+        ):
+            raise ValueError(
+                "Current-main selection lacks observed remote-default evidence."
+            )
+        default_branch = remote.get("default_branch")
+        head_sha = remote.get("head_sha")
+        on_main = [
+            checkout
+            for checkout in checkouts
+            if checkout.get("state") == "observed"
+            and checkout.get("bare") is False
+            and checkout.get("branch") == default_branch
+        ]
+        if (
+            len(on_main) != 1
+            or on_main[0].get("head") != head_sha
+            or on_main[0].get("path") != selected_path
+        ):
+            raise ValueError(
+                "Current-main selection differs from remote-default evidence."
+            )
+        return
+    if reason == "pinned_producer":
+        producer = snapshot.producer
+        checkout_path = producer.get("checkout_path")
+        producer_repository = producer.get("repository")
+        if (
+            not isinstance(checkout_path, str)
+            or not Path(checkout_path).is_absolute()
+            or not isinstance(producer_repository, str)
+            or producer_repository.lower() != project.identity.repo_full_name.lower()
+        ):
+            raise ValueError("Pinned producer selection lacks matching receipt data.")
+        try:
+            relative_checkout = (
+                Path(checkout_path)
+                .relative_to(Path(snapshot.workspace_root))
+                .as_posix()
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "Pinned producer checkout is outside the portfolio workspace."
+            ) from exc
+        selected = next(
+            checkout for checkout in checkouts if checkout["path"] == selected_path
+        )
+        if relative_checkout != selected_path or producer.get("commit") != selected.get(
+            "head"
+        ):
+            raise ValueError("Pinned producer selection differs from receipt data.")
 
 
 def _require_nonnegative_count(value: dict, key: str) -> int:

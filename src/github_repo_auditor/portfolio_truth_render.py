@@ -329,32 +329,34 @@ def _render_checkout_authority_section(summary: dict[str, Any]) -> list[str]:
     lines = [
         "## Checkout Authority",
         "",
-        f"- Same-origin checkout groups: `{group_count}`",
+        f"- Checkout groups with collision or declaration evidence: `{group_count}`",
         f"- Authority state UNKNOWN: `{ambiguous_count}`",
         f"- Discarded checkout records retained: `{discarded_count}`",
-        "- Selection policy: preserve one compatibility representative per origin; "
-        + "independent full-clone conflicts remain UNKNOWN.",
     ]
     groups = summary.get("groups", [])
     if not groups:
-        lines.append("- No same-origin checkout collisions were observed.")
+        lines.append("- No checkout collisions or declarations were observed.")
         return lines
 
     lines.extend(
         [
             "",
-            "| Origin | Authority | Representative | Selected checkout | Discarded | Reason |",
-            "|--------|-----------|----------------|-------------------|-----------|--------|",
+            "| Project | Authority | Representative | Selected checkout | Discarded | Reason | Write ready | Write blocker |",
+            "|---------|-----------|----------------|-------------------|-----------|--------|-------------|---------------|",
         ]
     )
     for group in groups:
         selection = group["selection"]
         selected = selection.get("selected_path") or "UNKNOWN"
+        readiness = selection.get("write_ready")
+        ready = "unknown" if readiness is None else str(readiness).lower()
+        blocker = selection.get("write_blocker") or (
+            "unknown" if readiness is None else "—"
+        )
         lines.append(
             f"| `{group['origin']}` | {selection['state']} | "
             f"`{selection['representative_path']}` | `{selected}` | "
-            f"{len(group['discarded_checkouts'])} | "
-            f"`{selection['reason_code']}` |"
+            f"{len(group['discarded_checkouts'])} | `{selection['reason_code']}` | {ready} | {blocker} |"
         )
 
     lines.extend(["", "### Discarded Checkout Evidence", ""])

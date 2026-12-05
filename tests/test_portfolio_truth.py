@@ -246,6 +246,8 @@ def _security_overlay_entry(
 def test_extract_github_full_name_uses_exact_github_host() -> None:
     assert _extract_github_full_name("https://github.com/octo/repo.git") == "octo/repo"
     assert _extract_github_full_name("git@github.com:octo/repo.git") == "octo/repo"
+    assert _extract_github_full_name("git@GitHub.com:Octo/Repo.git/") == "Octo/Repo"
+    assert _extract_github_full_name("https://github.com/octo/repo/issues") == ""
     assert (
         _extract_github_full_name("https://evil.example/github.com/octo/repo.git") == ""
     )
@@ -283,7 +285,7 @@ def test_git_remote_full_name_prefers_canonical_remote(tmp_path: Path) -> None:
     assert _git_remote_full_name(repo) == "saagpatel/GithubRepoAuditor"
 
 
-def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
+def test_git_remote_full_name_keeps_archive_origin_without_explicit_canonical(
     tmp_path: Path,
 ) -> None:
     repo = tmp_path / "ApplyKit"
@@ -314,7 +316,7 @@ def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
         check=True,
     )
 
-    assert _git_remote_full_name(repo) == "saagpatel/ApplyKit"
+    assert _git_remote_full_name(repo) == "saagpatel/ApplyKit-private-archive-20260517"
 
 
 def test_git_remote_full_name_keeps_normal_origin(tmp_path: Path) -> None:
@@ -678,6 +680,7 @@ def _legacy_prior_security_payload(
     payload["source_summary"].pop("checkout_collisions")
     payload["exclusions"]["policy_version"] = "workspace_discovery.v2"
     for project in payload["projects"]:
+        project["repository_state"].pop("checkout_authority", None)
         project["risk"]["risk_summary"] = project["risk"]["risk_summary"].replace(
             "blocking GitHub security findings",
             "open high/critical security alerts",
@@ -1486,7 +1489,7 @@ def test_worktree_enumeration_failure_is_explicit_unknown_summary(
 
     markdown = render_portfolio_report_markdown(result.snapshot, "output/x.json")
     assert "`worktree_enumeration_failed`" in markdown
-    assert "No same-origin checkout collisions were observed." not in markdown
+    assert "No checkout collisions or declarations were observed." not in markdown
     validate_portfolio_report_markdown(markdown)
 
 
@@ -1655,7 +1658,7 @@ def test_external_linked_worktree_flows_through_truth_validation_and_report(
     markdown = render_portfolio_report_markdown(result.snapshot, "output/x.json")
     assert "`external_linked_worktree_unobserved`" in markdown
     assert "`external-worktree`: `linked_worktree`" in markdown
-    assert "No same-origin checkout collisions were observed." not in markdown
+    assert "No checkout collisions or declarations were observed." not in markdown
     assert str(external) not in markdown
     validate_portfolio_report_markdown(markdown)
 
@@ -6805,7 +6808,7 @@ def test_context_recovery_plan_skips_unknown_checkout_authority(
                 **project.repository_state,
                 "checkout_authority": _checkout_authority_fixture(
                     canonical_path=project.identity.path,
-                    origin=project.identity.repo_full_name or "fixture/FreshCollision",
+                    origin=f"local:{project.identity.path}",
                     state="unknown",
                     reason_code="conflicting_full_clone_heads",
                 ),

@@ -145,8 +145,15 @@ def _checkout_authority(
         "canonical_project_path": canonical_path,
         "checkout_count": 2,
         "full_clone_count": 1 if state == "selected" else 2,
-        "declared_checkout_paths": [],
-        "declared_path_evidence": [],
+        "declared_checkout_paths": [representative_path] if state == "selected" else [],
+        "declared_path_evidence": [
+            {
+                "source_path": "Repo/AGENTS.md",
+                "target_checkout_path": representative_path,
+            }
+        ]
+        if state == "selected"
+        else [],
         "unresolved_declared_paths": [],
         "selection": {
             "state": state,

@@ -25,6 +25,8 @@ CHECKOUT_COLLISION_SUMMARY_SCHEMA_VERSION = "CheckoutCollisionSummaryV1"
 # Workspace discovery v3 adds versioned CheckoutCollisionV1 evidence under the
 # generic source_summary and repository_state extension points; PCC 0.11 readers
 # continue to ignore those additive keys.
+# Selection reasons, write readiness and selected-clone membership likewise
+# extend the checkout envelope. Older 0.12 envelopes omit these fields.
 # 0.10.0: canonical producer receipts bind the exact checkout; coverage and
 # repository/worktree observation envelopes fail closed on unavailable evidence.
 # 0.8.0: derived.registry_status removed (was a stale->parked synonym table over
