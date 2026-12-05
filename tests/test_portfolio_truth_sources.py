@@ -12,6 +12,8 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
 from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
 
@@ -741,6 +743,109 @@ def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
         "scratch-container": 1,
         "temporary-checkout": 1,
     }
+
+
+@pytest.fixture
+def workspace(tmp_path: Path, monkeypatch) -> Path:
+    # Empty .git fixtures must not inherit an enclosing checkout's remote.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    return tmp_path
+
+
+def _discovered_paths(workspace: Path) -> list[str]:
+    return [p["path"] for p in discover_workspace_projects(workspace, catalog_data={})]
+
+
+def test_project_contains_independent_repositories(workspace: Path) -> None:
+    for path in ("outer", "outer/inner", "outer/inner/product"):
+        (workspace / path / ".git").mkdir(parents=True)
+
+    assert _discovered_paths(workspace) == [
+        "outer/inner",
+        "outer",
+        "outer/inner/product",
+    ]
+
+
+def test_project_ignores_nested_linked_worktree(workspace: Path) -> None:
+    (workspace / "outer/.git").mkdir(parents=True)
+    worktree = workspace / "outer/wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: ../.git/worktrees/wt\n")
+
+    assert _discovered_paths(workspace) == ["outer"]
+
+
+@pytest.mark.parametrize("loose_file", ["README.md", "notes.txt"])
+def test_loose_files_parent_yields_to_repositories(
+    workspace: Path, loose_file: str
+) -> None:
+    for name in ("b", "a"):
+        (workspace / "cohort" / name / ".git").mkdir(parents=True)
+    (workspace / "cohort" / loose_file).touch()
+
+    assert _discovered_paths(workspace) == ["cohort/a", "cohort/b"]
+
+
+def test_readme_only_project_is_still_discovered(workspace: Path) -> None:
+    (workspace / "project").mkdir()
+    (workspace / "project/README.md").touch()
+
+    assert _discovered_paths(workspace) == ["project"]
+
+
+@pytest.mark.parametrize("marker", ["pyproject.toml", "Demo.xcodeproj"])
+def test_marked_parent_kept_with_nested_repository(
+    workspace: Path, marker: str
+) -> None:
+    (workspace / "group/app/product/.git").mkdir(parents=True)
+    (workspace / "group/app" / marker).touch()
+
+    assert _discovered_paths(workspace) == ["group/app", "group/app/product"]
+
+
+def test_nested_repository_search_respects_remaining_depth(workspace: Path) -> None:
+    (workspace / "outer/.git").mkdir(parents=True)
+    (workspace / "outer/group/at-limit/.git").mkdir(parents=True)
+    (workspace / "outer/group/at-limit/too-deep/.git").mkdir(parents=True)
+
+    assert _discovered_paths(workspace) == ["outer/group/at-limit", "outer"]
+
+
+def test_project_skips_hidden_excluded_and_symlinked_directories(
+    workspace: Path,
+) -> None:
+    outer = workspace / "outer"
+    (outer / ".git").mkdir(parents=True)
+    for name in (".product-worktrees", "packets"):
+        (outer / name / "x/.git").mkdir(parents=True)
+    (outer / "alias").symlink_to(outer / ".product-worktrees", target_is_directory=True)
+    counts: dict[str, int] = {}
+
+    projects = discover_workspace_projects(
+        workspace, catalog_data={}, exclusion_counts=counts
+    )
+    assert [p["path"] for p in projects] == ["outer"]
+    assert counts == {"nested-content": 1}
+
+
+def test_unreadable_nested_directory_preserves_siblings(
+    workspace: Path, monkeypatch, caplog
+) -> None:
+    (workspace / "outer/.git").mkdir(parents=True)
+    unreadable = workspace / "outer/blocked"
+    (unreadable / ".git").mkdir(parents=True)
+    (workspace / "outer/product/.git").mkdir(parents=True)
+    iterdir = Path.iterdir
+
+    def list_readable(path: Path):
+        if path == unreadable:
+            raise PermissionError("unreadable test directory")
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", list_readable)
+    assert _discovered_paths(workspace) == ["outer", "outer/product"]
+    assert "Unreadable directories skipped (1): outer/blocked" in caplog.messages
 
 
 def test_discovery_recognizes_conventional_bare_coordinator(tmp_path) -> None:
