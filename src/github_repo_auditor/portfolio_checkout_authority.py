@@ -220,7 +220,13 @@ def validate_checkout_authority_envelope(
         {item["target_checkout_path"] for item in declared_evidence},
         key=case_insensitive_sort_key,
     )
-    if declared_paths != expected_declared_paths:
+    # Producers before the exact-spelling tie-break left case-only ties in input
+    # order, so accept any order among case-tied paths when reading.
+    if sorted(
+        declared_paths, key=case_insensitive_sort_key
+    ) != expected_declared_paths or (
+        declared_paths != sorted(declared_paths, key=str.lower)
+    ):
         raise ValueError("Declared checkout paths do not match declared path evidence.")
     topology_failure = (
         state == "unknown"

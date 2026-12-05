@@ -72,3 +72,36 @@ def test_collision_evidence_order(tmp_path: Path) -> None:
     assert [row["path"] for row in collision["checkouts"]] == ["Alpha", "alpha"]
     assert collision["declared_checkout_paths"] == ["Alpha", "alpha"]
     assert validate_checkout_authority_envelope(collision).state == "unknown"
+
+
+def test_validator_accepts_legacy_case_tie_order(tmp_path: Path) -> None:
+    """Snapshots written before the tie-break may list case-tied paths in input order."""
+    projects = []
+    for name in ("alpha", "Alpha"):
+        path = tmp_path / name
+        projects.append(
+            {
+                "name": name,
+                "path": name,
+                "project_path": str(path),
+                "repo_full_name": "example/alpha",
+                "_checkout_observation": {
+                    "declared_paths": [
+                        {
+                            "source_file": "AGENTS.md",
+                            "absolute_path": str(path),
+                            "workspace_relative_path": name,
+                        }
+                    ]
+                },
+            }
+        )
+    (project,) = sources._dedupe_checkouts_by_origin(projects)
+    legacy = json.loads(json.dumps(project["checkout_authority"]))
+    legacy["declared_checkout_paths"] = ["alpha", "Alpha"]
+    assert validate_checkout_authority_envelope(legacy).state == "unknown"
+
+    wrong_set = json.loads(json.dumps(legacy))
+    wrong_set["declared_checkout_paths"] = ["alpha"]
+    with pytest.raises(ValueError, match="do not match"):
+        validate_checkout_authority_envelope(wrong_set)
