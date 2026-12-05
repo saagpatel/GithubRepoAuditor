@@ -711,6 +711,11 @@ def build_index(registry: dict) -> dict:
         for raw, key in registry.get("resolution_overrides", {}).items()
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
+    by_supp_key = {
+        e["supp_key"]: e
+        for e in registry["entries"]
+        if isinstance(e.get("supp_key"), str) and e["supp_key"]
+    }
     by_remote = {
         e["repo_full_name"].casefold(): e
         for e in registry["entries"]
@@ -728,6 +733,7 @@ def build_index(registry: dict) -> dict:
         "norm2entry": norm2entry,
         "override_norm": override_lookup,
         "by_key": by_key,
+        "by_supp_key": by_supp_key,
         "by_remote": by_remote,
         "ambiguous_norms": ambiguous_norms,
     }
@@ -735,9 +741,11 @@ def build_index(registry: dict) -> dict:
 
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
-    if name and "/" in name:
-        entry = index.get("by_remote", {}).get(name.casefold()) or index["by_key"].get(
-            name
+    if name and ("/" in name or name in index.get("by_supp_key", {})):
+        entry = (
+            index.get("by_remote", {}).get(name.casefold())
+            or index["by_key"].get(name)
+            or index.get("by_supp_key", {}).get(name)
         )
         if entry is not None:
             return {

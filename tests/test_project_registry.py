@@ -139,6 +139,20 @@ def test_supp_key_preserves_full_canonical_key_no_leaf_collision():
     assert a != b  # no leaf-segment collision
 
 
+def test_supp_key_round_trips_for_local_projects_with_same_leaf_name():
+    snapshot = _snapshot(
+        _ident("Local/Shared", "Shared", None),
+        _ident("Another/Shared", "Shared", None),
+    )
+    registry = build_project_registry(snapshot, overrides_config_path=None)
+    index = build_index(registry)
+
+    for project_key in ("Local/Shared", "Another/Shared"):
+        supplementary_key = index["by_key"][project_key]["supp_key"]
+        assert supplementary_key == f"supp:{project_key}"
+        assert resolve(supplementary_key, index)["canonical_key"] == project_key
+
+
 def test_resolve_joins_spelling_variants():
     registry = build_project_registry(SNAPSHOT, overrides_config_path=None)
     index = build_index(registry)
