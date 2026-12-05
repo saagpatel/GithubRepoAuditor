@@ -9,6 +9,10 @@ import pytest
 
 from github_repo_auditor.automation_executor import AutomationExecutionError
 from github_repo_auditor.automation_workflow import build_context_pr_plan
+from github_repo_auditor.portfolio_context_recovery import (
+    apply_context_recovery_plan,
+    build_context_recovery_plan,
+)
 from github_repo_auditor.portfolio_truth_reconcile import (
     build_portfolio_truth_snapshot,
 )
@@ -213,6 +217,31 @@ def test_owner_qualified_remote_keeps_same_repo_names_separate(
     }
 
 
+def test_remote_duplicates_stay_resolved_after_catalog_recovery(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "repos:\n  A/Shared: {owner: first}\n  B/Shared: {owner: second}\n"
+    )
+    _init_repo(workspace / "A/Shared", remote="https://github.com/alpha/Shared.git")
+    _init_repo(workspace / "B/Shared", remote="https://github.com/beta/Shared.git")
+
+    def read_snapshot():
+        return build_portfolio_truth_snapshot(
+            workspace_root=workspace, catalog_path=catalog, include_notion=False
+        ).snapshot
+
+    before = read_snapshot()
+    assert before.source_summary["duplicate_display_names"] == ["Shared"]
+    assert before.source_summary["unresolved_duplicate_display_names"] == []
+    plan = build_context_recovery_plan(before, workspace_root=workspace)
+    applied = apply_context_recovery_plan(
+        before, plan, workspace_root=workspace, catalog_path=catalog
+    )
+    assert set(applied.updated_projects) == {"A/Shared", "B/Shared"}
+    assert read_snapshot().source_summary["unresolved_duplicate_display_names"] == []
+
+
 def test_originless_owner_is_never_inferred_from_directory_name(
     tmp_path: Path,
 ) -> None:
@@ -233,6 +262,29 @@ def test_originless_owner_is_never_inferred_from_directory_name(
     project = result.snapshot.projects[0]
     assert project.identity.repo_full_name == ""
     assert project.declared.owner == ""
+
+
+def test_non_git_directory_inherits_group_owner(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    project_dir = workspace / "team" / "fixtures-demo"
+    project_dir.mkdir(parents=True)
+    (project_dir / "README.md").write_text("# Demo fixture\n")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "groups:\n  team:\n    path_prefixes: [team]\n    owner: fixture-team\n"
+    )
+
+    result = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        include_notion=False,
+    )
+
+    assert len(result.snapshot.projects) == 1
+    project = result.snapshot.projects[0]
+    assert project.identity.has_git is False
+    assert project.identity.repo_full_name == ""
+    assert project.declared.owner == "fixture-team"
 
 
 def test_equal_head_clones_are_display_only_without_selection_evidence(

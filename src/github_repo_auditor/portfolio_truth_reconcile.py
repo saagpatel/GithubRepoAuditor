@@ -1513,15 +1513,14 @@ def _build_truth_project(
         default_branch=str(raw_project.get("default_branch") or ""),
     )
 
+    originless_git = identity.has_git and not identity.repo_full_name
     declared_values = {
         "owner": _select_declared(
             "owner",
             repo_entry
-            if identity.repo_full_name
-            or not identity.has_git
-            or repo_entry["matched_by"] == "path"
+            if not originless_git or repo_entry["matched_by"] == "path"
             else {},
-            group_entry if identity.repo_full_name else {},
+            {} if originless_git else group_entry,
             provenance,
         ),
         "team": _select_declared("team", repo_entry, group_entry, provenance),
