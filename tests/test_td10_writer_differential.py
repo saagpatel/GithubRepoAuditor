@@ -15,6 +15,16 @@ import pytest
 BASELINE = "cf405a8356d1bbf52afdf8f6a53ef1711c6c16ef"
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = "https://github.com/upstream/project.git"
+CASES = (
+    "single",
+    "linked",
+    "fork",
+    "bare",
+    "historical-bare",
+    "originless",
+    "dirty",
+    "remote-fallback",
+)
 
 
 @pytest.fixture(scope="module")
@@ -166,19 +176,32 @@ def _files(root: Path) -> dict[Path, bytes]:
     }
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "single",
-        "linked",
-        "fork",
-        "bare",
-        "historical-bare",
-        "originless",
-        "dirty",
-        "remote-fallback",
-    ],
-)
+@pytest.mark.parametrize("case", CASES)
+def test_snapshot_round_trips_through_archived_validator(
+    tmp_path, baseline_source, case
+):
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    workspace = tmp_path / "workspace"
+    _fixture(workspace, case)
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace, catalog_path=catalog, include_notion=False
+    ).snapshot
+    subprocess.run(
+        [sys.executable, __file__, "--validate", case, str(catalog)],
+        cwd=baseline_source,
+        env={**os.environ, "PYTHONPATH": str(baseline_source / "src")},
+        input=json.dumps(snapshot.to_dict()),
+        text=True,
+        check=True,
+    )
+
+
+@pytest.mark.parametrize("case", CASES)
 def test_checkout_writers_match_archived_origin_main_or_refuse(
     tmp_path, baseline_source, case
 ):
@@ -219,7 +242,33 @@ def test_checkout_writers_match_archived_origin_main_or_refuse(
         assert set(actual["updated"]) == {"Repo"}
 
 
-if __name__ == "__main__":
+def _validate_emitted_payload(case: str, catalog: Path) -> None:
+    from datetime import datetime
+
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+    from github_repo_auditor.portfolio_truth_validate import (
+        canonicalize_truth_snapshot_payload,
+    )
+
+    payload = json.load(sys.stdin)
+    assert canonicalize_truth_snapshot_payload(payload) == payload
+    if case in {"single", "dirty"}:
+        previous = build_portfolio_truth_snapshot(
+            workspace_root=Path(payload["workspace_root"]),
+            catalog_path=catalog,
+            include_notion=False,
+            now=datetime.fromisoformat(payload["generated_at"]),
+        ).snapshot
+        assert json.dumps(previous.projects[0].repository_state) == json.dumps(
+            payload["projects"][0]["repository_state"]
+        )
+
+
+if __name__ == "__main__" and sys.argv[1] == "--validate":
+    _validate_emitted_payload(sys.argv[2], Path(sys.argv[3]))
+elif __name__ == "__main__":
     print(
         json.dumps(
             _evaluate(Path(sys.argv[1]), Path(sys.argv[2]), bool(int(sys.argv[3])))

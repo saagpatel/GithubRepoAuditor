@@ -1169,6 +1169,109 @@ def _commit_activity(project: Path, at: datetime) -> None:
     )
 
 
+def test_planned_departure_survives_receipt_selecting_an_active_sibling(
+    transition_workspace, monkeypatch
+):
+    from github_repo_auditor.github_security_coverage import (
+        _provider_result,
+        _remote_repository_result,
+    )
+    from github_repo_auditor.portfolio_cohort_plan import build_cohort_plan
+    from tests.test_project_identity_selection import _clone, _git
+
+    workspace, catalog, output = transition_workspace
+    representative = workspace / "Alpha"
+    origin = "d/Alpha"
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish.load_source_paths",
+        lambda _: dict(bridge_db=None, notion_snapshot=None, memory_dir=None),
+    )
+    _git(representative, "switch", "--orphan", "fixture-main")
+    _git(representative, "add", "README.md")
+    _commit_activity(representative, NOW - timedelta(days=365))
+    stale_tip = _git(representative, "rev-parse", "HEAD")
+    (representative / "AGENTS.md").write_text("# Current checkout context\n")
+    _git(representative, "add", "AGENTS.md")
+    _commit_activity(representative, NOW - timedelta(days=1))
+    recent_tip = _git(representative, "rev-parse", "HEAD")
+
+    alerts = _truth_alerts()
+    entry = alerts[origin]
+    entry["providers"]["dependabot"] = _provider_result(
+        "dependabot",
+        state="observed",
+        observed_at=NOW.isoformat(),
+        http_status=200,
+        pagination_complete=True,
+        counts={"critical": 0, "high": 0, "medium": 0, "low": 0},
+    )
+    entry["repository"] = _remote_repository_result(
+        state="observed",
+        observed_at=NOW.isoformat(),
+        default_branch="fixture-main",
+        head_sha=recent_tip,
+        archived=False,
+    )
+    prior = _publish(
+        workspace,
+        catalog,
+        output,
+        now=NOW,
+        security_alerts_by_name=alerts,
+        security_coverage_metadata=_metadata(NOW),
+    )
+    (prior_project,) = json.loads(prior.latest_path.read_text())["projects"]
+    assert prior_project["security"]["cohort_member"] is True
+    assert "AGENTS.md" in prior_project["derived"]["context_files"]
+
+    _clone(
+        representative, workspace / "Alpha-active", f"https://github.com/{origin}.git"
+    )
+    _git(representative, "switch", "--detach", stale_tip)
+    catalog.write_text(
+        catalog.read_text().replace(
+            "lifecycle_state: active", "lifecycle_state: maintenance"
+        )
+    )
+    plan = build_cohort_plan(
+        truth_path=prior.latest_path,
+        workspace_root=workspace,
+        catalog_path=catalog,
+        output_dir=output,
+        username="fixture",
+        producer_commit="a" * 40,
+        repo_root=workspace,
+        include_notion=False,
+        now=NOW,
+        repo_status_by_name={},
+    )
+    cohort = plan["cohort"]
+    assert cohort["required_repositories"] == []
+    assert cohort["outgoing_repositories"] == [origin]
+    result = _publish(
+        workspace,
+        catalog,
+        output,
+        now=NOW,
+        security_alerts_by_name=alerts,
+        security_coverage_metadata=_metadata(NOW),
+        security_cohort_required=tuple(cohort["required_repositories"]),
+        security_cohort_outgoing=tuple(cohort["outgoing_repositories"]),
+        security_cohort_transition=_transition(
+            kind=cohort["transition_kind"],
+            outgoing=tuple(cohort["outgoing_repositories"]),
+            plan_id=plan["plan_id"],
+            prior_truth_sha256=plan["source"]["prior_truth_sha256"],
+        ),
+    )
+    (project,) = json.loads(result.latest_path.read_text())["projects"]
+    selection = project["repository_state"]["checkout_authority"]["display_selection"]
+    assert selection["selected_path"] == "Alpha-active"
+    assert project["derived"]["activity_status"] == "stale"
+    assert project["derived"]["attention_state"] == "parked"
+    assert "AGENTS.md" not in project["derived"]["context_files"]
+
+
 def _clock_workspace(
     transition_workspace: tuple[Path, Path, Path],
     *,
