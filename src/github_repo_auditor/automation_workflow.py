@@ -138,25 +138,19 @@ def build_catalog_seeds_for(
 
 def _index_projects(
     snapshot: PortfolioTruthSnapshot,
-) -> tuple[dict[str, PortfolioTruthProject], dict[str, PortfolioTruthProject]]:
+) -> tuple[
+    dict[str, list[PortfolioTruthProject]], dict[str, list[PortfolioTruthProject]]
+]:
     """Index projects by GitHub slug and by display name (mirrors risk keying)."""
-    by_slug: dict[str, PortfolioTruthProject] = {}
-    by_name: dict[str, PortfolioTruthProject] = {}
+    by_slug: dict[str, list[PortfolioTruthProject]] = {}
+    by_name: dict[str, list[PortfolioTruthProject]] = {}
     for project in snapshot.projects:
         if project.identity.repo_full_name:
-            by_slug[project.identity.repo_full_name] = project
-        by_name[project.identity.display_name] = project
+            by_slug.setdefault(project.identity.repo_full_name.casefold(), []).append(
+                project
+            )
+        by_name.setdefault(project.identity.display_name, []).append(project)
     return by_slug, by_name
-
-
-def _resolve_project(
-    proposal: AutomationProposal,
-    by_slug: dict[str, PortfolioTruthProject],
-    by_name: dict[str, PortfolioTruthProject],
-) -> PortfolioTruthProject | None:
-    if proposal.repo_full_name and proposal.repo_full_name in by_slug:
-        return by_slug[proposal.repo_full_name]
-    return by_name.get(proposal.display_name)
 
 
 def execute_approved_proposals(
@@ -186,14 +180,22 @@ def execute_approved_proposals(
     results: list[ExecutionResult] = []
 
     for proposal in executable_proposals(proposals):
-        project = _resolve_project(proposal, by_slug, by_name)
+        matches = (
+            by_slug.get(proposal.repo_full_name.casefold(), [])
+            if proposal.repo_full_name
+            else by_name.get(proposal.display_name, [])
+        )
+        if len(matches) != 1:
+            reason = "ambiguous-project" if matches else "project-not-found"
+            results.append(ExecutionResult(proposal.proposal_id, "skipped", reason))
+            continue
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
         try:
             result = _dispatch_proposal(
                 proposal,
-                project,
+                matches[0],
                 workspace_root=workspace_root,
                 catalog_path=catalog_path,
                 dry_run=dry_run,
@@ -221,7 +223,7 @@ def execute_approved_proposals(
 
 def _dispatch_proposal(
     proposal: AutomationProposal,
-    project: PortfolioTruthProject | None,
+    project: PortfolioTruthProject,
     *,
     workspace_root: Path,
     catalog_path: Path,
@@ -232,13 +234,10 @@ def _dispatch_proposal(
 ) -> ExecutionResult:
     """Route one APPROVED proposal to the right executor entry point.
 
-    Returns a ``skipped`` result for the policy cases (no matching project, a
-    context-PR without a GitHub slug, an unknown action); otherwise it builds
+    Returns a ``skipped`` result for the policy cases (a context-PR without a
+    GitHub slug, an unknown action); otherwise it builds
     fresh content and calls the executor, whose own result/exception it surfaces.
     """
-    if project is None:
-        return ExecutionResult(proposal.proposal_id, "skipped", "project-not-found")
-
     if proposal.action_type in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
         authority_reason = checkout_authority_blocker(
             project,

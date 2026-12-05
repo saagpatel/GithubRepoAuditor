@@ -491,6 +491,8 @@ def legacy_repo_match(
         (project_path, "path"),
         (full_name, "full-name"),
         (repo_name, "bare-name"),
+        # Audit metadata uses the remote basename even when a checkout was renamed.
+        (full_name.rsplit("/", 1)[-1] if "/" in full_name else "", "bare-name"),
     ):
         normalized = _normalize_key(key)
         if normalized in repos and not normalized.startswith(("remote:", "local:")):

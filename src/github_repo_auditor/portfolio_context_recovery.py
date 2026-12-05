@@ -359,22 +359,19 @@ def _missing_fields_for_project(project: PortfolioTruthProject) -> list[str]:
 
 
 def _suggested_catalog_seed(project: PortfolioTruthProject) -> dict[str, str]:
-    seed = {
-        "owner": project.declared.owner
-        or ("d" if project.identity.repo_full_name else ""),
-        "lifecycle_state": project.declared.lifecycle_state or "active",
-        "review_cadence": project.declared.review_cadence
-        or ("weekly" if project.derived.activity_status == "active" else "monthly"),
-        "intended_disposition": project.declared.intended_disposition
-        or _infer_disposition(project),
-    }
-    category = project.declared.category or ""
-    tool_provenance = project.declared.tool_provenance or ""
-    if category and category != "unknown":
-        seed["category"] = category
-    if tool_provenance and tool_provenance != "unknown":
-        seed["tool_provenance"] = tool_provenance
-    return {key: value for key, value in seed.items() if value}
+    declared = project.declared
+    seed = {}
+    if not declared.owner and project.identity.repo_full_name:
+        seed["owner"] = "d"
+    if not declared.lifecycle_state:
+        seed["lifecycle_state"] = "active"
+    if not declared.review_cadence:
+        seed["review_cadence"] = (
+            "weekly" if project.derived.activity_status == "active" else "monthly"
+        )
+    if not (declared.operating_path or declared.intended_disposition):
+        seed["intended_disposition"] = _infer_disposition(project)
+    return seed
 
 
 def _infer_disposition(project: PortfolioTruthProject) -> str:
@@ -388,42 +385,13 @@ def _catalog_repo_key(project: PortfolioTruthProject) -> str:
     return recovery_catalog_key(project.identity.repo_full_name, project.identity.path)
 
 
-def _prior_declarations(
-    repo_key: str,
-    identity: IdentityFields | None,
-    index: dict[str, dict[str, Any]],
-    repos: dict[str, Any],
-) -> dict[str, Any]:
-    kind, _, value = repo_key.partition(":")
-    if kind not in {"remote", "local"}:
-        return {}
-    remote = value if kind == "remote" else ""
-    path = identity.path if identity else value
-    name = identity.display_name if identity else value.rsplit("/", 1)[-1]
-    match, reason = legacy_repo_match(index, path, remote, name)
-    if not match and remote:
-        # Audit metadata names the GitHub repo even when its checkout was renamed.
-        match, reason = legacy_repo_match(
-            index, path, remote, remote.rsplit("/", 1)[-1]
-        )
-    if not match:
-        return {}
-    declarations = dict(repos[match["catalog_key"]])
-    # Aliases remain attached to the operator's original entry. An originless
-    # Git checkout requires an exact path declaration for its owner.
-    declarations.pop("aliases", None)
-    if not remote and reason != "path" and (identity is None or identity.has_git):
-        declarations.pop("owner", None)
-    return declarations
-
-
 def _merge_catalog_seeds(
     catalog_path: Path,
     seeds: dict[str, dict[str, str]],
     *,
     identities: Iterable[IdentityFields] = (),
 ) -> None:
-    if yaml is None:
+    if yaml is None or not seeds:
         return
     data = yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
     if not isinstance(data, dict):
@@ -432,28 +400,31 @@ def _merge_catalog_seeds(
     if not isinstance(repos, dict):
         repos = {}
         data["repos"] = repos
-    stored_keys = {
-        normalize_catalog_repo_key(key): key for key in repos if isinstance(key, str)
-    }
-    # Resolve aliases and legacy keys against the catalog as it stood before the batch.
-    raw_entries = {str(key).strip(): entry for key, entry in repos.items()}
-    index = _normalize_repo_entries(raw_entries, {}, [], [])
+    # The normalized index maps literals and aliases to the owning catalog key.
+    index = _normalize_repo_entries(repos, {}, [], [])
+    stored_keys = {str(key).strip(): key for key in repos}
     by_key = {
         recovery_catalog_key(identity.repo_full_name, identity.path): identity
         for identity in identities
     }
     for repo_key, seed in seeds.items():
-        inherited = _prior_declarations(
-            repo_key, by_key.get(repo_key), index, raw_entries
-        )
-        repo_key = stored_keys.get(normalize_catalog_repo_key(repo_key), repo_key)
-        existing = repos.get(repo_key)
-        entry = dict(existing) if isinstance(existing, dict) else {}
-        for source in (inherited, seed):
-            for field_name, value in source.items():
-                if value not in (None, "") and entry.get(field_name) in (None, ""):
-                    entry[field_name] = value
-        repos[repo_key] = entry
+        key = normalize_catalog_repo_key(repo_key)
+        match = index.get(key)
+        kind, _, value = key.partition(":")
+        if not match and kind in {"remote", "local"}:
+            identity = by_key.get(key)
+            match, _ = legacy_repo_match(
+                index,
+                identity.path if identity else value,
+                value if kind == "remote" else "",
+                identity.display_name if identity else value.rsplit("/", 1)[-1],
+            )
+        target = stored_keys[match["catalog_key"]] if match else key
+        entry = dict(repos.get(target) or {})
+        for field_name, default in seed.items():
+            if default:
+                entry.setdefault(field_name, default)
+        repos[target] = entry
     catalog_path.write_text(yaml.safe_dump(data, sort_keys=False))
 
 
