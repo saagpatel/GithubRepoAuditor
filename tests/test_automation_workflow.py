@@ -416,6 +416,19 @@ def test_catalog_seeds_keyed_by_display_name() -> None:
     assert seeds["Signal & Noise"]["owner"]  # seed carries the derived owner field
 
 
+def test_catalog_seed_for_nested_originless_git_uses_workspace_path() -> None:
+    project = _project(
+        display_name="LocalRepo",
+        path="Team/LocalRepo",
+        repo_full_name="",
+        has_git=True,
+    )
+
+    seeds = build_catalog_seeds_for(project)
+
+    assert set(seeds) == {"Team/LocalRepo"}
+
+
 # --- execute_approved_proposals: gate + dry-run ----------------------------
 
 

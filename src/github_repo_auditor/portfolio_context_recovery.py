@@ -372,7 +372,10 @@ def _infer_disposition(project: PortfolioTruthProject) -> str:
 
 
 def _catalog_repo_key(project: PortfolioTruthProject) -> str:
-    return project.identity.display_name
+    identity = project.identity
+    if identity.has_git and not identity.repo_full_name:
+        return identity.path
+    return identity.display_name
 
 
 def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -> None:
