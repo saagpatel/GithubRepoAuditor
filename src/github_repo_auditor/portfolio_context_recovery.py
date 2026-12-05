@@ -3,11 +3,18 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.portfolio_catalog import (
+    _normalize_repo_entries,
+    legacy_repo_match,
+    normalize_catalog_repo_key,
+    recovery_catalog_key,
+)
 from github_repo_auditor.portfolio_context_contract import (
     MANAGED_CONTEXT_END,
     MANAGED_CONTEXT_START,
@@ -21,6 +28,7 @@ from github_repo_auditor.portfolio_checkout_authority import (
     checkout_authority_path,
 )
 from github_repo_auditor.portfolio_truth_types import (
+    IdentityFields,
     PortfolioTruthProject,
     PortfolioTruthSnapshot,
     display_activity_status,
@@ -56,6 +64,7 @@ class ContextRecoveryPlan:
     workspace_root: str
     target_project_count: int
     projects: list[ContextRecoveryTarget]
+    allow_dirty: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,6 +111,7 @@ def build_context_recovery_plan(
             authority_reason = checkout_authority_blocker(
                 project,
                 workspace_root=workspace_root,
+                allow_dirty_singleton=allow_dirty,
             )
             if authority_reason:
                 status = "skipped"
@@ -146,6 +156,7 @@ def build_context_recovery_plan(
         workspace_root=workspace_root.as_posix(),
         target_project_count=len(target_projects),
         projects=targets,
+        allow_dirty=allow_dirty,
     )
 
 
@@ -211,6 +222,7 @@ def apply_context_recovery_plan(
             authority_reason = checkout_authority_blocker(
                 project,
                 workspace_root=workspace_root,
+                allow_dirty_singleton=plan.allow_dirty,
             )
             if authority_reason:
                 raise RuntimeError(authority_reason)
@@ -224,7 +236,11 @@ def apply_context_recovery_plan(
             failed.append(target.project_key)
 
     if catalog_path and catalog_seeds:
-        _merge_catalog_seeds(catalog_path, catalog_seeds)
+        _merge_catalog_seeds(
+            catalog_path,
+            catalog_seeds,
+            identities=(project.identity for project in snapshot.projects),
+        )
 
     for target in plan.projects:
         if target.status in {"skipped", "excluded"}:
@@ -343,21 +359,19 @@ def _missing_fields_for_project(project: PortfolioTruthProject) -> list[str]:
 
 
 def _suggested_catalog_seed(project: PortfolioTruthProject) -> dict[str, str]:
-    seed = {
-        "owner": project.declared.owner or "d",
-        "lifecycle_state": project.declared.lifecycle_state or "active",
-        "review_cadence": project.declared.review_cadence
-        or ("weekly" if project.derived.activity_status == "active" else "monthly"),
-        "intended_disposition": project.declared.intended_disposition
-        or _infer_disposition(project),
-    }
-    category = project.declared.category or ""
-    tool_provenance = project.declared.tool_provenance or ""
-    if category and category != "unknown":
-        seed["category"] = category
-    if tool_provenance and tool_provenance != "unknown":
-        seed["tool_provenance"] = tool_provenance
-    return {key: value for key, value in seed.items() if value}
+    declared = project.declared
+    seed = {}
+    if not declared.owner and project.identity.repo_full_name:
+        seed["owner"] = "d"
+    if not declared.lifecycle_state:
+        seed["lifecycle_state"] = "active"
+    if not declared.review_cadence:
+        seed["review_cadence"] = (
+            "weekly" if project.derived.activity_status == "active" else "monthly"
+        )
+    if not (declared.operating_path or declared.intended_disposition):
+        seed["intended_disposition"] = _infer_disposition(project)
+    return seed
 
 
 def _infer_disposition(project: PortfolioTruthProject) -> str:
@@ -368,11 +382,16 @@ def _infer_disposition(project: PortfolioTruthProject) -> str:
 
 
 def _catalog_repo_key(project: PortfolioTruthProject) -> str:
-    return project.identity.display_name
+    return recovery_catalog_key(project.identity.repo_full_name, project.identity.path)
 
 
-def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -> None:
-    if yaml is None:
+def _merge_catalog_seeds(
+    catalog_path: Path,
+    seeds: dict[str, dict[str, str]],
+    *,
+    identities: Iterable[IdentityFields] = (),
+) -> None:
+    if yaml is None or not seeds:
         return
     data = yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
     if not isinstance(data, dict):
@@ -381,14 +400,31 @@ def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -
     if not isinstance(repos, dict):
         repos = {}
         data["repos"] = repos
+    # The normalized index maps literals and aliases to the owning catalog key.
+    index = _normalize_repo_entries(repos, {}, [], [])
+    stored_keys = {str(key).strip(): key for key in repos}
+    by_key = {
+        recovery_catalog_key(identity.repo_full_name, identity.path): identity
+        for identity in identities
+    }
     for repo_key, seed in seeds.items():
-        existing = repos.get(repo_key)
-        if not isinstance(existing, dict):
-            existing = {}
-        for field_name, value in seed.items():
-            if value and not existing.get(field_name):
-                existing[field_name] = value
-        repos[repo_key] = existing
+        key = normalize_catalog_repo_key(repo_key)
+        match = index.get(key)
+        kind, _, value = key.partition(":")
+        if not match and kind in {"remote", "local"}:
+            identity = by_key.get(key)
+            match, _ = legacy_repo_match(
+                index,
+                identity.path if identity else value,
+                value if kind == "remote" else "",
+                identity.display_name if identity else value.rsplit("/", 1)[-1],
+            )
+        target = stored_keys[match["catalog_key"]] if match else key
+        entry = dict(repos.get(target) or {})
+        for field_name, default in seed.items():
+            if default:
+                entry.setdefault(field_name, default)
+        repos[target] = entry
     catalog_path.write_text(yaml.safe_dump(data, sort_keys=False))
 
 

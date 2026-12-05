@@ -19,6 +19,10 @@ from github_repo_auditor.portfolio_truth_types import (
     CHECKOUT_COLLISION_SUMMARY_SCHEMA_VERSION,
     case_insensitive_sort_key,
 )
+from github_repo_auditor.portfolio_checkout_authority import (
+    checkout_group_requires_summary,
+)
+from github_repo_auditor.producer_preflight import ProducerEvidence
 from github_repo_auditor.registry_parser import _normalize
 
 logger = logging.getLogger(__name__)
@@ -111,7 +115,6 @@ IGNORE_NESTED_PROJECT_DIR_NAMES = frozenset({"packets", "prompts"})
 # Transient / generated working directories matched by regex on the dir name —
 # e.g. a `<repo>-tmp-<timestamp>` clone left behind by a tooling run.
 IGNORE_PROJECT_DIR_PATTERNS: tuple[re.Pattern[str], ...] = (re.compile(r"-tmp-\d+$"),)
-ARCHIVE_REMOTE_BASENAME_TOKENS = frozenset({"private-archive", "scrubbed-import"})
 
 
 WORKSPACE_DISCOVERY_POLICY_VERSION = "workspace_discovery.v3"
@@ -188,6 +191,8 @@ def discover_workspace_projects(
     now: datetime | None = None,
     exclusion_counts: dict[str, int] | None = None,
     checkout_collisions: list[dict[str, Any]] | None = None,
+    producer: dict[str, Any] | None = None,
+    security_alerts_by_name: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     discovered: list[dict[str, Any]] = []
     now = now or datetime.now(timezone.utc)
@@ -224,6 +229,8 @@ def discover_workspace_projects(
         workspace_root=workspace_root,
         catalog_data=catalog_data,
         now=now,
+        producer=producer,
+        security_alerts_by_name=security_alerts_by_name,
     )
 
 
@@ -234,69 +241,154 @@ def _dedupe_checkouts_by_origin(
     workspace_root: Path | None = None,
     catalog_data: dict[str, Any] | None = None,
     now: datetime | None = None,
+    producer: dict[str, Any] | None = None,
+    security_alerts_by_name: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Collapse multiple on-disk checkouts of the same repo to one canonical project.
-
-    Linked git worktrees and stray duplicate clones (e.g. ``<repo>-security-fix``
-    left behind by multi-repo sweeps) all resolve to the same origin
-    (``repo_full_name``), so without this they each count as a distinct project —
-    inflating the portfolio count and dragging catalog-completeness toward zero.
-
-    Keep one compatibility representative per origin without claiming checkout
-    authority when independent full clones disagree. Every non-representative
-    checkout remains visible in ``CheckoutCollisionV1`` evidence. Projects without
-    an origin are local-only and are never collapsed. Result is sorted by name
-    (case-insensitive), matching the prior discovery ordering.
-    """
-    by_origin: dict[str, list[dict[str, Any]]] = {}
+    """Group by qualified GitHub identity or, for local repos, Git common directory."""
+    by_identity: dict[str, list[dict[str, Any]]] = {}
     canonical: list[dict[str, Any]] = []
     for project in discovered:
-        origin = str(project.get("repo_full_name", "") or "").strip()
+        origin = str(project.get("repo_full_name") or "").strip()
+        common_dir = _checkout_observation(project).get("git_common_dir")
         if origin:
-            by_origin.setdefault(origin.lower(), []).append(project)
+            key = origin.casefold()
+        elif common_dir:
+            key = f"local:{Path(common_dir).resolve()}"
+        elif project.get("has_git"):
+            # An unreadable repository supplies no evidence to join another.
+            key = f"unobserved:{project['path']}"
         else:
             canonical.append(project)
+            continue
+        by_identity.setdefault(key, []).append(project)
 
-    for origin_key, group in by_origin.items():
-        identity_project = _checkout_identity_project(group, origin_key)
-        authority_group = _checkout_topology_group(
-            group,
-            workspace_root=workspace_root,
-            catalog_data=catalog_data,
-            now=now,
+    for key, group in by_identity.items():
+        identity = _checkout_identity_project(group, key)
+        origin = str(identity.get("repo_full_name") or "")
+        checkouts = _checkout_topology_group(
+            group, workspace_root=workspace_root, catalog_data=catalog_data, now=now
         )
-        representative = _checkout_representative(authority_group, origin_key)
-        canonical_project = _canonical_checkout_project(
-            identity_project=identity_project,
+        representative = _checkout_representative(checkouts, key)
+        declarations, unresolved = _declared_checkout_evidence(checkouts)
+        declared_paths = sorted(
+            {item["target_checkout_path"] for item in declarations},
+            key=case_insensitive_sort_key,
+        )
+        selected, reason = _checkout_selection(
+            checkouts,
+            origin=origin,
+            declared_paths=declared_paths,
+            unresolved=unresolved,
+            producer=producer,
+            security_alerts_by_name=security_alerts_by_name,
+        )
+        project = _canonical_checkout_project(
+            identity_project=identity, representative=selected or representative
+        )
+        authority = _checkout_collision_record(
+            origin=origin or f"local:{identity['path']}",
+            group=checkouts,
+            canonical_project_path=identity["path"],
             representative=representative,
+            selected=selected,
+            reason=reason,
+            declarations=declarations,
+            declared_paths=declared_paths,
+            unresolved=unresolved,
         )
-        has_checkout_declarations = any(
-            _checkout_observation(project).get("declared_paths")
-            for project in authority_group
-        )
-        has_topology_failure = any(
-            project.get("_worktree_enumeration_failed") is True
-            for project in authority_group
-        )
-        if (
-            len(authority_group) > 1
-            or has_checkout_declarations
-            or has_topology_failure
+        project["checkout_authority"] = authority
+        if checkout_collisions is not None and checkout_group_requires_summary(
+            authority
         ):
-            collision = _checkout_collision_record(
-                origin=str(representative.get("repo_full_name") or origin_key),
-                origin_key=origin_key,
-                group=authority_group,
-                representative=representative,
-                canonical_project_path=str(canonical_project.get("path") or ""),
-            )
-            canonical_project["checkout_authority"] = collision
-            if checkout_collisions is not None:
-                checkout_collisions.append(collision)
-        canonical.append(canonical_project)
+            checkout_collisions.append(authority)
+        canonical.append(project)
 
     canonical.sort(key=lambda p: case_insensitive_sort_key(str(p.get("name", ""))))
     return canonical
+
+
+def _checkout_selection(
+    group: list[dict[str, Any]],
+    *,
+    origin: str,
+    declared_paths: list[str],
+    unresolved: list[str],
+    producer: dict[str, Any] | None,
+    security_alerts_by_name: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    if any(project.get("_worktree_enumeration_failed") for project in group):
+        return None, "worktree_enumeration_failed"
+    if any(project.get("_external_worktree") for project in group):
+        return None, "external_linked_worktree_unobserved"
+    if any(p.get("_worktree_remote_conflict") for p in group):
+        return None, "worktree_remote_identity_conflict"
+    if any(_checkout_observation(p).get("state") != "observed" for p in group):
+        return None, "checkout_observation_failed"
+    editable = [p for p in group if _checkout_observation(p)["bare"] is False]
+    if not editable:
+        return None, "bare_representative_unusable"
+    if unresolved:
+        return None, "declared_checkout_path_unresolved"
+    if len(declared_paths) > 1:
+        return None, "conflicting_declared_checkout_paths"
+
+    if (
+        origin
+        and producer
+        and str(producer.get("repository")).casefold() == origin.casefold()
+    ):
+        try:
+            pin = ProducerEvidence.from_dict(producer)
+        except (TypeError, ValueError):
+            return None, "pinned_producer_invalid"
+        for project in editable:
+            if Path(pin.checkout_path).resolve() == Path(
+                project["project_path"]
+            ).resolve() and pin.commit == _checkout_observation(project).get("head"):
+                if declared_paths and project["path"] not in declared_paths:
+                    return None, "pinned_producer_declaration_conflict"
+                return project, "pinned_producer"
+        return None, "pinned_producer_missing"
+    if declared_paths:
+        for project in editable:
+            if project["path"] == declared_paths[0]:
+                return project, "declared"
+        return None, "declared_checkout_path_unusable"
+    if len(editable) == 1:
+        return editable[0], "sole_editable"
+
+    if len({_checkout_clone_key(p) for p in editable}) == 1:
+        return None, "selection_evidence_ambiguous"
+    # Local branch names and equal clone HEADs cannot attest the remote tip.
+    entry = qualified_repository_entry(security_alerts_by_name or {}, origin)
+    if entry and entry.get("receipt_state") == "fresh":
+        remote = entry.get("repository") or {}
+        if remote.get("state") == "observed" and remote.get("default_branch"):
+            on_main = [
+                p
+                for p in editable
+                if _checkout_observation(p).get("branch") == remote["default_branch"]
+            ]
+            if (
+                len(on_main) == 1
+                and remote.get("head_sha")
+                and _checkout_observation(on_main[0]).get("head") == remote["head_sha"]
+            ):
+                return on_main[0], "current_main_clone"
+    heads = {_checkout_observation(p).get("head") for p in editable}
+    if len(heads) == 1 and None not in heads:
+        return None, "equivalent_full_clones"
+    return None, "conflicting_full_clone_heads"
+
+
+def qualified_repository_entry(lookup: dict[str, dict], origin: str) -> dict | None:
+    """Match a receipt by the complete remote identity, preserving ambiguity."""
+    if not origin:
+        return None
+    matches = [
+        entry for name, entry in lookup.items() if name.casefold() == origin.casefold()
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _checkout_topology_group(
@@ -474,6 +566,7 @@ def _checkout_identity_project(
     return min(
         group,
         key=lambda project: (
+            _checkout_observation(project).get("linked_worktree") is True,
             "_archive" in Path(str(project.get("path", ""))).parts,
             str(project.get("name", "")).lower() != repo_base,
             len(Path(str(project.get("path", ""))).parts),
@@ -492,7 +585,14 @@ def _canonical_checkout_project(
     if identity_project is representative:
         return representative
     canonical = dict(representative)
-    for key in ("name", "path", "top_level_dir", "group_entry", "source"):
+    for key in (
+        "name",
+        "path",
+        "repo_full_name",
+        "top_level_dir",
+        "group_entry",
+        "source",
+    ):
         if key in identity_project:
             canonical[key] = identity_project[key]
     return canonical
@@ -501,136 +601,51 @@ def _canonical_checkout_project(
 def _checkout_collision_record(
     *,
     origin: str,
-    origin_key: str,
     group: list[dict[str, Any]],
     representative: dict[str, Any],
     canonical_project_path: str,
+    selected: dict[str, Any] | None,
+    reason: str,
+    declarations: list[dict[str, str]],
+    declared_paths: list[str],
+    unresolved: list[str],
 ) -> dict[str, Any]:
-    clone_groups: dict[str, list[dict[str, Any]]] = {}
-    for project in group:
-        clone_groups.setdefault(_checkout_clone_key(project), []).append(project)
-
     representative_clone = _checkout_clone_key(representative)
-    declarations, unresolved_declarations = _declared_checkout_evidence(group)
-    declared_checkout_paths = sorted(
-        {item["target_checkout_path"] for item in declarations},
-        key=case_insensitive_sort_key,
-    )
-    representative_path = str(representative.get("path") or "")
-
-    clone_representatives = [
-        _checkout_representative(members, origin_key)
-        for members in clone_groups.values()
-    ]
-    clone_heads = {
-        str(_checkout_observation(project).get("head") or "")
-        for project in clone_representatives
-    }
-    observations_complete = all(
-        _checkout_observation(project).get("state") == "observed"
-        and _checkout_observation(project).get("git_common_dir")
-        for project in group
-    )
-    has_external_worktree = any(
-        project.get("_external_worktree") is True for project in group
-    )
-    has_topology_failure = any(
-        project.get("_worktree_enumeration_failed") is True for project in group
-    )
-    conflicting_heads = len(clone_heads) > 1 or "" in clone_heads
-
-    state = "selected"
-    reason_code = "single_clone_topology"
-    reason = "all discovered checkouts share one Git common directory"
-    if has_topology_failure:
-        state = "unknown"
-        reason_code = "worktree_enumeration_failed"
-        reason = "linked-worktree topology could not be enumerated"
-    elif has_external_worktree:
-        state = "unknown"
-        reason_code = "external_linked_worktree_unobserved"
-        reason = "one or more linked worktrees are outside the observed workspace"
-    elif not observations_complete:
-        state = "unknown"
-        reason_code = "checkout_observation_failed"
-        reason = "one or more same-origin checkouts could not be observed completely"
-    elif _checkout_observation(representative).get("bare") is True:
-        state = "unknown"
-        reason_code = "bare_representative_unusable"
-        reason = "the only authoritative checkout is a bare repository"
-    elif len(declared_checkout_paths) > 1:
-        state = "unknown"
-        reason_code = "conflicting_declared_checkout_paths"
-        reason = "canonical path declarations resolve to multiple checkouts"
-    elif declared_checkout_paths and representative_path not in declared_checkout_paths:
-        state = "unknown"
-        reason_code = "declared_path_conflicts_with_representative"
-        reason = (
-            "canonical path declarations resolve to a different checkout than "
-            "the compatibility representative"
-        )
-    elif unresolved_declarations:
-        state = "unknown"
-        reason_code = "declared_checkout_path_unresolved"
-        reason = "one or more canonical path declarations do not resolve to a checkout"
-    elif len(clone_groups) > 1:
-        if conflicting_heads:
-            state = "unknown"
-            reason_code = "conflicting_full_clone_heads"
-            reason = (
-                "independent same-origin clones have different or unavailable heads"
-            )
-        elif any(
-            _checkout_observation(project).get("dirty") is True for project in group
-        ):
-            state = "unknown"
-            reason_code = "full_clone_local_work_present"
-            reason = "an independent same-origin clone contains local work"
-        else:
-            reason_code = "equivalent_full_clones"
-            reason = (
-                "independent same-origin clones have equivalent observed heads; "
-                "the deterministic compatibility representative is selected"
-            )
-    elif any(_checkout_observation(project).get("dirty") is True for project in group):
-        state = "unknown"
-        reason_code = "linked_worktree_local_work_present"
-        reason = "a linked same-origin worktree contains local work"
-
+    representative_path = representative["path"]
     checkouts = [
         _published_checkout(
             project,
             representative=representative,
             representative_clone=representative_clone,
         )
-        for project in sorted(
-            group, key=lambda item: case_insensitive_sort_key(str(item.get("path", "")))
+        for project in sorted(group, key=lambda p: case_insensitive_sort_key(p["path"]))
+    ]
+    discarded = [item for item in checkouts if item["path"] != representative_path]
+    selection = {
+        "state": "selected" if selected else "unknown",
+        "reason_code": reason,
+        "reason": reason.replace("_", " "),
+        "representative_path": representative_path,
+        "selected_path": selected["path"] if selected else None,
+        "selection_reason": reason if selected else None,
+        "rationale": "The representative is for display. The selected path requires checkout evidence.",
+    }
+    if selected and _checkout_clone_key(selected) != representative_clone:
+        selected_clone = _checkout_clone_key(selected)
+        selection["selected_clone_paths"] = sorted(
+            (p["path"] for p in group if _checkout_clone_key(p) == selected_clone),
+            key=case_insensitive_sort_key,
         )
-    ]
-    discarded = [
-        checkout for checkout in checkouts if checkout["path"] != representative_path
-    ]
     return {
         "schema_version": CHECKOUT_COLLISION_SCHEMA_VERSION,
         "origin": origin,
         "canonical_project_path": canonical_project_path,
         "checkout_count": len(group),
-        "full_clone_count": len(clone_groups),
-        "declared_checkout_paths": declared_checkout_paths,
+        "full_clone_count": len({_checkout_clone_key(project) for project in group}),
+        "declared_checkout_paths": declared_paths,
         "declared_path_evidence": declarations,
-        "unresolved_declared_paths": unresolved_declarations,
-        "selection": {
-            "state": state,
-            "reason_code": reason_code,
-            "reason": reason,
-            "representative_path": representative_path,
-            "selected_path": representative_path if state == "selected" else None,
-            "rationale": (
-                "Compatibility representative prefers a fully observed non-bare "
-                "checkout, then an origin-basename match, followed by the shallowest, "
-                "shortest, alphabetic workspace-relative path."
-            ),
-        },
+        "unresolved_declared_paths": unresolved,
+        "selection": selection,
         "checkouts": checkouts,
         "discarded_checkouts": discarded,
     }
@@ -1009,6 +1024,14 @@ def _inspect_project_dir(
         if git_facts.get("has_git")
         else {}
     )
+    remote = str(git_facts.get("repo_full_name") or "").strip()
+    identity_remote = remote
+    if checkout_observation.get("linked_worktree"):
+        # Worktree-local remotes may target a fork. Keep the common repository's
+        # identity and leave writes unresolved when the destinations disagree.
+        identity_remote = _git_remote_full_name(
+            Path(checkout_observation["git_common_dir"])
+        )
     last_activity = git_facts.get("last_commit_at") or _latest_meaningful_mtime(
         project_path
     )
@@ -1021,7 +1044,8 @@ def _inspect_project_dir(
         "top_level_dir": relative_path.split("/", 1)[0],
         "group_entry": group_entry,
         "has_git": bool(git_facts.get("has_git")),
-        "repo_full_name": str(git_facts.get("repo_full_name", "") or "").strip(),
+        "repo_full_name": identity_remote,
+        "_worktree_remote_conflict": identity_remote.casefold() != remote.casefold(),
         "default_branch": str(git_facts.get("default_branch", "") or "").strip(),
         "context_files": context_files,
         "context_quality": context_analysis.context_quality,
@@ -1196,6 +1220,8 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
 
 def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, Any]:
     """Observe one discovered checkout without fetching or exposing file names."""
+    common_dir = None
+    linked_worktree = None
     try:
         bare = _git_read(project_path, "rev-parse", "--is-bare-repository") == "true"
         common_dir = _git_read(
@@ -1204,6 +1230,8 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             "--path-format=absolute",
             "--git-common-dir",
         )
+        git_dir = _git_read(project_path, "rev-parse", "--absolute-git-dir")
+        linked_worktree = Path(git_dir).resolve() != Path(common_dir).resolve()
         head_candidate = _git_read_optional(project_path, "rev-parse", "HEAD")
         head = (
             head_candidate
@@ -1234,7 +1262,8 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             "branch": None,
             "dirty": None,
             "dirty_path_count": None,
-            "git_common_dir": None,
+            "git_common_dir": common_dir,
+            "linked_worktree": linked_worktree,
             "bare": None,
             "declared_paths": _declared_canonical_paths(
                 project_path, workspace_root=workspace_root
@@ -1247,6 +1276,7 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
         "dirty": dirty,
         "dirty_path_count": dirty_path_count,
         "git_common_dir": common_dir or None,
+        "linked_worktree": linked_worktree,
         "bare": bare,
         "declared_paths": _declared_canonical_paths(
             project_path, workspace_root=workspace_root
@@ -1410,10 +1440,8 @@ def _git_default_branch(project_path: Path) -> str:
 
 
 def _git_remote_full_name(project_path: Path) -> str:
-    remotes = _git_github_remotes(project_path)
-    if not remotes:
-        return ""
-    return _select_portfolio_identity_remote(project_path.name, remotes)
+    remotes = dict(_git_github_remotes(project_path))
+    return remotes.get("canonical") or remotes.get("origin", "")
 
 
 def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
@@ -1449,58 +1477,27 @@ def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
     return remotes
 
 
-def _select_portfolio_identity_remote(
-    checkout_name: str, remotes: list[tuple[str, str]]
-) -> str:
-    """Choose the GitHub repo identity used by portfolio truth.
-
-    ``origin`` remains the normal source of truth. An explicit ``canonical``
-    remote wins, and archive/import origins can yield to a remote whose repo
-    basename matches the local checkout directory.
-    """
-    for remote_name, full_name in remotes:
-        if remote_name == "canonical":
-            return full_name
-
-    origin = next(
-        (full_name for remote_name, full_name in remotes if remote_name == "origin"), ""
-    )
-    if not origin:
-        return remotes[0][1]
-    if not _is_archive_repo_identity(origin):
-        return origin
-
-    checkout_key = checkout_name.lower()
-    for remote_name, full_name in remotes:
-        if remote_name == "origin" or _is_archive_repo_identity(full_name):
-            continue
-        if full_name.rsplit("/", 1)[-1].lower() == checkout_key:
-            return full_name
-    return origin
-
-
-def _is_archive_repo_identity(full_name: str) -> bool:
-    repo_name = full_name.rsplit("/", 1)[-1].lower()
-    return any(token in repo_name for token in ARCHIVE_REMOTE_BASENAME_TOKENS)
-
-
 def _extract_github_full_name(remote_url: str) -> str:
-    cleaned = remote_url.strip()
+    cleaned = remote_url.strip().rstrip("/")
     if not cleaned:
         return ""
-    if cleaned.endswith(".git"):
+    if cleaned.lower().endswith(".git"):
         cleaned = cleaned[:-4]
-    if cleaned.startswith("git@github.com:"):
-        cleaned = cleaned.split("git@github.com:", 1)[1]
+    if cleaned.lower().startswith("git@github.com:"):
+        cleaned = cleaned.partition(":")[2]
     else:
-        parsed = urlparse(cleaned)
-        if parsed.hostname != "github.com":
+        try:
+            parsed = urlparse(cleaned)
+            host = parsed.hostname
+        except ValueError:
+            return ""
+        if host != "github.com":
             return ""
         cleaned = parsed.path.lstrip("/")
     parts = [part for part in cleaned.split("/") if part]
-    if len(parts) < 2:
+    if len(parts) != 2 or any(part in {".", ".."} for part in parts):
         return ""
-    return f"{parts[-2]}/{parts[-1]}"
+    return "/".join(parts)
 
 
 def _latest_meaningful_mtime(project_path: Path) -> datetime | None:

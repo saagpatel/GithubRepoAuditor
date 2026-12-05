@@ -14,9 +14,11 @@ injected ``FakeRunner``.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
@@ -37,6 +39,10 @@ from github_repo_auditor.automation_workflow import (
     build_catalog_seeds_for,
     build_context_pr_plan,
     execute_approved_proposals,
+)
+from github_repo_auditor.portfolio_catalog import (
+    catalog_entry_for_repo,
+    load_portfolio_catalog,
 )
 from github_repo_auditor.portfolio_context_contract import MANAGED_CONTEXT_START
 from github_repo_auditor.portfolio_truth_types import (
@@ -145,8 +151,15 @@ def _checkout_authority(
         "canonical_project_path": canonical_path,
         "checkout_count": 2,
         "full_clone_count": 1 if state == "selected" else 2,
-        "declared_checkout_paths": [],
-        "declared_path_evidence": [],
+        "declared_checkout_paths": [representative_path] if state == "selected" else [],
+        "declared_path_evidence": [
+            {
+                "source_path": "Repo/AGENTS.md",
+                "target_checkout_path": representative_path,
+            }
+        ]
+        if state == "selected"
+        else [],
         "unresolved_declared_paths": [],
         "selection": {
             "state": state,
@@ -373,14 +386,99 @@ def test_context_pr_plan_apply_change_preserves_existing_text(tmp_path: Path) ->
 # --- build_catalog_seeds_for -----------------------------------------------
 
 
-def test_catalog_seeds_keyed_by_display_name() -> None:
+def test_catalog_seeds_keyed_by_qualified_repository_name() -> None:
     project = _project(
         display_name="Signal & Noise", repo_full_name="owner/signal-noise"
     )
     seeds = build_catalog_seeds_for(project)
 
-    assert set(seeds) == {"Signal & Noise"}
-    assert seeds["Signal & Noise"]["owner"]  # seed carries the derived owner field
+    assert set(seeds) == {"remote:owner/signal-noise"}
+    assert seeds["remote:owner/signal-noise"]["owner"]
+
+
+def test_recovery_seed_omits_operator_declarations() -> None:
+    project = replace(
+        _project(),
+        declared=DeclaredFields(
+            owner="group-owner",
+            lifecycle_state="manual-only",
+            operating_path="archive",
+            category="learning",
+            tool_provenance="codex",
+            automation_eligible=True,
+        ),
+    )
+    assert build_catalog_seeds_for(project) == {
+        "remote:owner/myrepo": {"review_cadence": "weekly"}
+    }
+
+
+@pytest.mark.parametrize(
+    ("checkout_name", "operator_key", "aliases"),
+    [
+        ("Repo", "Repo", []),
+        ("RemoteCopy", "Repo", []),
+        ("Repo", "Group/Repo", []),
+        ("Repo", "REMOTE:Owner/Repo", []),
+        ("Repo", "OperatorEntry", ["REMOTE:OWNER/Repo"]),
+    ],
+)
+def test_qualified_seed_fills_gaps_on_the_operator_entry(
+    tmp_path: Path, checkout_name: str, operator_key: str, aliases: list[str]
+) -> None:
+    proposals = tmp_path / "proposals.json"
+    _write(
+        proposals,
+        _proposal(
+            action_type=ACTION_CATALOG_SEED,
+            display_name="Repo",
+            repo_full_name="owner/Repo",
+        ),
+    )
+    catalog_path = tmp_path / "catalog.yaml"
+    declaration = {
+        "aliases": aliases,
+        "notes": "operator notes",
+        "owner": "operator",
+        "automation_eligible": True,
+    }
+    catalog_path.write_text(yaml.safe_dump({"repos": {operator_key: declaration}}))
+    project = _project(
+        display_name=checkout_name,
+        path=f"Group/{checkout_name}",
+        repo_full_name="owner/Repo",
+    )
+    [result] = execute_approved_proposals(
+        proposals_path=proposals,
+        snapshot=_snapshot(project),
+        workspace_root=tmp_path,
+        catalog_path=catalog_path,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert result.outcome == "applied"
+
+    metadata = {
+        "path": project.identity.path,
+        "name": checkout_name,
+        "full_name": "owner/Repo",
+    }
+
+    def reload_entry() -> dict:
+        return catalog_entry_for_repo(metadata, load_portfolio_catalog(catalog_path))
+
+    entry = reload_entry()
+    assert entry["notes"] == "operator notes"
+    assert entry["automation_eligible"] is True
+    assert entry["owner"] == "operator"
+    assert entry["lifecycle_state"] == "active"
+
+    catalog = yaml.safe_load(catalog_path.read_text())
+    catalog["repos"][operator_key]["automation_eligible"] = False
+    catalog_path.write_text(yaml.safe_dump(catalog))
+    assert reload_entry()["automation_eligible"] is False
+    assert entry["catalog_key"] == operator_key
+    assert list(catalog["repos"]) == [operator_key]
 
 
 # --- execute_approved_proposals: gate + dry-run ----------------------------
@@ -544,7 +642,9 @@ def test_execute_resolves_spaced_repo_by_slug(tmp_path: Path) -> None:
     proposals_path = tmp_path / "pending-proposals.json"
     _write(
         proposals_path,
-        _proposal(display_name="Signal & Noise", repo_full_name="owner/signal-noise"),
+        _proposal(
+            display_name="Old checkout name", repo_full_name="OWNER/Signal-Noise"
+        ),
     )
 
     results = execute_approved_proposals(
@@ -599,6 +699,47 @@ def test_execute_skips_proposal_with_no_matching_project(tmp_path: Path) -> None
 
     assert results[0].outcome == "skipped"
     assert results[0].detail == "project-not-found"
+
+
+@pytest.mark.parametrize(
+    ("qualified_name", "available", "detail"),
+    [
+        ("alpha/Shared", ["beta/Shared"], "project-not-found"),
+        ("", ["alpha/Shared", "beta/Shared"], "ambiguous-project"),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_unresolved_catalog_proposal_skips_without_writing(
+    tmp_path: Path,
+    qualified_name: str,
+    available: list[str],
+    detail: str,
+    dry_run: bool,
+) -> None:
+    queue = tmp_path / "proposals.json"
+    catalog = tmp_path / "catalog.yaml"
+    proposal = _proposal(
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Shared",
+        repo_full_name=qualified_name,
+    )
+    _write(queue, proposal)
+    projects = [
+        _project(display_name="Shared", path=slug, repo_full_name=slug)
+        for slug in available
+    ]
+    [result] = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(*projects),
+        workspace_root=tmp_path,
+        catalog_path=catalog,
+        executed_at=NOW,
+        dry_run=dry_run,
+    )
+    assert result.proposal_id == proposal.proposal_id
+    assert (result.outcome, result.detail) == ("skipped", detail)
+    assert not catalog.exists()
+    assert load_proposals(queue) == [proposal]
 
 
 def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
