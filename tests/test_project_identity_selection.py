@@ -277,6 +277,53 @@ def test_current_main_clone_selects_only_qualified_remote_candidate(
     assert selection["state"] == "selected"
     assert selection["selected_path"] == "Repo"
     assert selection["selection_reason"] == "current_main_clone"
+    assert selection["write_ready"] is False
+    blocker = "checkout-authority-selection-not-write-authority"
+    assert checkout_authority_blocker(project, workspace_root=workspace) == blocker
+    with pytest.raises(AutomationExecutionError, match=blocker):
+        build_context_pr_plan(project, workspace_root=workspace)
+
+
+def test_forged_pinned_selection_cannot_plan_pr_without_receipt_or_declaration(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    source = workspace / "Repo"
+    head = _init_repo(source, remote="https://github.com/owner/repo.git")
+    second = workspace / "Repo-copy"
+    _clone(source, second, "https://github.com/owner/repo.git")
+    assert _git(second, "rev-parse", "HEAD") == head
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=tmp_path / "missing.yaml",
+        include_notion=False,
+    ).snapshot
+    (project,) = snapshot.projects
+    authority = project.repository_state["checkout_authority"]
+    selection = authority["selection"]
+    assert selection["state"] == "unknown"
+    assert authority["declared_checkout_paths"] == []
+    assert snapshot.producer == {}
+    selected_clone = next(
+        checkout
+        for checkout in authority["checkouts"]
+        if checkout["relation"] == "independent_full_clone"
+    )
+    selection.update(
+        state="selected",
+        reason_code="pinned_producer",
+        reason="producer checkout selected",
+        selected_path=selected_clone["path"],
+        selection_reason="pinned_producer",
+        selected_clone_paths=[selected_clone["path"]],
+        write_ready=True,
+        write_blocker=None,
+    )
+
+    blocker = "checkout-authority-selection-not-write-authority"
+    assert checkout_authority_blocker(project, workspace_root=workspace) == blocker
+    with pytest.raises(AutomationExecutionError, match=blocker):
+        build_context_pr_plan(project, workspace_root=workspace)
 
 
 @pytest.mark.parametrize("invalid_evidence", ["missing_remote", "two_on_main"])
@@ -297,7 +344,10 @@ def test_current_main_plan_rechecks_remote_evidence(
         security_alerts_by_name=_remote_default_evidence(head),
     ).snapshot
     (project,) = snapshot.projects
-    assert build_context_pr_plan(project, workspace_root=workspace).repo_path == repo
+    blocker = "checkout-authority-selection-not-write-authority"
+    assert checkout_authority_blocker(project, workspace_root=workspace) == blocker
+    with pytest.raises(AutomationExecutionError, match=blocker):
+        build_context_pr_plan(project, workspace_root=workspace)
 
     if invalid_evidence == "missing_remote":
         del project.repository_state["remote_default_branch"]
@@ -335,10 +385,14 @@ def test_pinned_producer_selects_exact_checkout_and_missing_pin_stays_unknown(
     pinned = project.repository_state["checkout_authority"]["selection"]
     assert pinned["representative_path"] == "Repo"
     assert pinned["selected_clone_paths"] == ["Linked", "Repo-copy"]
-    assert pinned["write_ready"] is True
+    assert pinned["write_ready"] is False
     assert pinned["state"] == "selected"
     assert pinned["selected_path"] == "Repo-copy"
     assert pinned["selection_reason"] == "pinned_producer"
+    blocker = "checkout-authority-selection-not-write-authority"
+    assert checkout_authority_blocker(project, workspace_root=workspace) == blocker
+    with pytest.raises(AutomationExecutionError, match=blocker):
+        build_context_pr_plan(project, workspace_root=workspace)
 
     receipt = _producer_receipt(workspace / "missing", head)
     missing_projects = discover_workspace_projects(

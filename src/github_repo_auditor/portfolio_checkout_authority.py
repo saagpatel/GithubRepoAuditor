@@ -421,11 +421,14 @@ def checkout_authority_blocker(
 
     checkouts = authority["checkouts"]
     editable = [item for item in checkouts if not item["bare"]]
-    if validated.selection_reason is None and len(editable) > 1:
+    write_selection_reason = validated.selection_reason
+    if write_selection_reason is None:
         if (
-            authority["declared_checkout_paths"] != [selected_path]
-            or authority["unresolved_declared_paths"]
+            authority["declared_checkout_paths"] == [selected_path]
+            and not authority["unresolved_declared_paths"]
         ):
+            write_selection_reason = "declared"
+        elif len(editable) > 1:
             if validated.reason_code == "equivalent_full_clones":
                 return (
                     "checkout-authority-unknown:equal_head_without_selection_evidence"
@@ -452,6 +455,8 @@ def checkout_authority_blocker(
         )
     ):
         return "checkout-authority-unknown:current_main_evidence_mismatch"
+    if write_selection_reason not in {"sole_editable", "declared"}:
+        return "checkout-authority-selection-not-write-authority"
 
     if workspace_root is not None:
         try:

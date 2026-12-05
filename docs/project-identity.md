@@ -39,9 +39,10 @@ on the project row. For a local Git identity the envelope's `origin` is
 `local:<identity path>`. The absolute common directory is used only for grouping.
 
 `write_ready` and `write_blocker` report the downstream checkout-authority
-predicate at observation time. A selected checkout can carry a blocker, for
-example when the topology contains local work. Consumers performing writes
-check the same predicate against their target workspace.
+predicate at observation time. Only `sole_editable` and `declared` selections
+can be write-ready. `pinned_producer` and `current_main_clone` select a path for
+display only. The PR planner and other writers check the same predicate against
+their target workspace, including blockers for local work.
 
 These fields extend the existing 0.12 checkout envelope. Readers can load
 snapshots produced before these fields existed. A historical selection among multiple working checkouts stays readable. Writes
