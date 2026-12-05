@@ -303,7 +303,7 @@ def _dedupe_checkouts_by_origin(
             security_alerts_by_name=security_alerts_by_name,
         )
         project = _canonical_checkout_project(
-            identity_project=identity, representative=selected or representative
+            identity_project=identity, representative=representative
         )
         authority = _checkout_collision_record(
             origin=origin or f"local:{identity['path']}",
@@ -770,7 +770,7 @@ def _canonical_checkout_project(
     identity_project: dict[str, Any],
     representative: dict[str, Any],
 ) -> dict[str, Any]:
-    """Keep discovered identity while observing the selected healthy checkout."""
+    """Keep discovered identity and use the representative for canonical facts."""
     if identity_project is representative:
         return representative
     canonical = dict(representative)
@@ -1021,7 +1021,7 @@ def load_legacy_registry_rows(path: Path | None) -> dict[str, dict[str, str]]:
         project = row.get("project", "").strip()
         if not project:
             continue
-        rows[_normalize(project)] = {
+        row_data = {
             "section": section,
             "project": project,
             "status": status,
@@ -1032,6 +1032,21 @@ def load_legacy_registry_rows(path: Path | None) -> dict[str, dict[str, str]]:
             "category": row.get("category", "").strip().lower(),
             "notes": row.get("notes", "").strip(),
         }
+        qualified = project.rsplit(" [", 1)
+        if len(qualified) == 2 and qualified[1].endswith("]"):
+            workspace_path = qualified[1][:-1]
+            if workspace_path:
+                rows[f"__path__:{workspace_path}"] = row_data
+            continue
+
+        normalized_name = _normalize(project)
+        ambiguous_key = f"__historical__:{normalized_name}"
+        if normalized_name in rows or ambiguous_key in rows:
+            rows.pop(normalized_name, None)
+            # Retain main's last match for the writer comparison only.
+            rows[ambiguous_key] = row_data
+        else:
+            rows[normalized_name] = row_data
 
     return rows
 

@@ -50,6 +50,7 @@ from github_repo_auditor.portfolio_context_recovery import (
 )
 from github_repo_auditor.portfolio_checkout_authority import (
     checkout_authority_blocker,
+    checkout_identity_changed,
     checkout_authority_path,
 )
 from github_repo_auditor.portfolio_truth_types import (
@@ -174,9 +175,7 @@ def execute_approved_proposals(
     by_slug, by_name = _index_projects(snapshot)
 
     # A regrouped row may have removed the historical match for a display name.
-    regrouped = any(
-        "write_identity_blocker" in p.repository_state for p in snapshot.projects
-    )
+    regrouped = any(checkout_identity_changed(p) for p in snapshot.projects)
     working = list(proposals)
     results: list[ExecutionResult] = []
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -387,6 +388,37 @@ def current_main_selection_matches(
     )
 
 
+def checkout_display_group(project: Any) -> dict[str, Any] | None:
+    """Read advisory selection without changing the historical writer decision."""
+    authority = _project_section(project, "repository_state").get("checkout_authority")
+    evidence = _project_section(project, "provenance").get("checkout.selection")
+    if authority is not None:
+        if evidence is not None:
+            raise ValueError("Checkout selection evidence has two locations.")
+        return {
+            **authority,
+            "selection": authority.get("display_selection", authority["selection"]),
+        }
+    if evidence is None:
+        return None
+    if (
+        not isinstance(evidence, Mapping)
+        or evidence.get("source") != "workspace_discovery"
+        or not isinstance(evidence.get("detail"), str)
+    ):
+        raise ValueError("Invalid checkout selection provenance.")
+    group = json.loads(evidence["detail"])
+    if not isinstance(group, dict):
+        raise ValueError("Invalid checkout selection evidence.")
+    return group
+
+
+def checkout_identity_changed(project: Any) -> bool:
+    return "checkout.write_identity" in _project_section(
+        project, "provenance"
+    ) or "write_identity_blocker" in _project_section(project, "repository_state")
+
+
 def checkout_authority_blocker(
     project: Any,
     *,
@@ -401,7 +433,7 @@ def checkout_authority_blocker(
     """
     identity = _project_section(project, "identity")
     repository_state = _project_section(project, "repository_state")
-    if "write_identity_blocker" in repository_state:
+    if checkout_identity_changed(project):
         return "checkout-authority-identity-changed"
     authority = repository_state.get("checkout_authority")
     if authority is None:

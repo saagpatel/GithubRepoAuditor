@@ -67,7 +67,7 @@ def test_nested_originless_recovery_keeps_legacy_catalog_destination(
     assert set(yaml.safe_load(catalog.read_text())["repos"]) == {"LocalRepo"}
     assert project.declared.owner == ""
     assert (
-        project.repository_state["write_identity_blocker"]
+        project.provenance["checkout.write_identity"]["detail"]
         == "checkout-authority-identity-changed"
     )
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +23,10 @@ from github_repo_auditor.portfolio_catalog import (
     group_entry_for_path,
     load_portfolio_catalog,
 )
-from github_repo_auditor.portfolio_checkout_authority import checkout_authority_blocker
+from github_repo_auditor.portfolio_checkout_authority import (
+    checkout_authority_blocker,
+    checkout_group_requires_summary,
+)
 from github_repo_auditor.portfolio_context_contract import (
     has_substantive_readme_support,
 )
@@ -823,7 +827,6 @@ class MaterializationContext:
     notion_context_carried_forward: bool
     workspace_projects: list[dict[str, Any]]
     exclusion_counts: dict[str, int]
-    checkout_collisions: list[dict[str, Any]]
     release_count_by_name: dict[str, int] | None
     degraded_dimensions_by_name: dict[str, list[str]] | None
 
@@ -833,6 +836,9 @@ class MaterializationContext:
         *,
         repo_status_lookup: dict[str, dict] | None,
     ) -> list[PortfolioTruthProject]:
+        normalized_name_counts = Counter(
+            _normalize(project["name"]) for project in self.workspace_projects
+        )
         return [
             _build_truth_project(
                 raw_project,
@@ -845,6 +851,9 @@ class MaterializationContext:
                 degraded_dimensions_by_name=self.degraded_dimensions_by_name,
                 security_alerts_by_name=security_lookup,
                 repo_status_by_name=repo_status_lookup,
+                legacy_name_is_unique=(
+                    normalized_name_counts[_normalize(raw_project["name"])] == 1
+                ),
             )
             for raw_project in self.workspace_projects
         ]
@@ -936,13 +945,11 @@ def build_materialization_context(
         )
 
     exclusion_counts: dict[str, int] = {}
-    checkout_collisions: list[dict[str, Any]] = []
     workspace_projects = discover_workspace_projects(
         workspace_root,
         catalog_data=catalog_data,
         now=now,
         exclusion_counts=exclusion_counts,
-        checkout_collisions=checkout_collisions,
         producer=producer,
         security_alerts_by_name=security_alerts_by_name,
     )
@@ -964,7 +971,6 @@ def build_materialization_context(
         notion_context_carried_forward=notion_context_carried_forward,
         workspace_projects=workspace_projects,
         exclusion_counts=exclusion_counts,
-        checkout_collisions=checkout_collisions,
         release_count_by_name=release_count_by_name,
         degraded_dimensions_by_name=degraded_dimensions_by_name,
     )
@@ -1140,12 +1146,6 @@ def build_portfolio_truth_snapshot(
         )
     )
 
-    # Use the final materialization's write decision in both published copies.
-    authorities = {
-        project.identity.path: project.repository_state["checkout_selection"]
-        for project in projects
-        if "checkout_selection" in project.repository_state
-    }
     source_summary = build_source_summary(
         workspace_root=workspace_root.as_posix(),
         projects=projects,
@@ -1155,8 +1155,9 @@ def build_portfolio_truth_snapshot(
         notion_context_rows=len(notion_context),
         notion_context_carried_forward=context.notion_context_carried_forward,
         checkout_collisions=[
-            authorities.get(group.get("canonical_project_path", ""), group)
-            for group in context.checkout_collisions
+            group
+            for project in projects
+            if (group := project.repository_state.get("checkout_authority")) is not None
         ],
     )
     if cohort_transition is not None and (
@@ -1505,6 +1506,7 @@ def _build_truth_project(
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
     security_alerts_by_name: dict[str, dict] | None = None,
     repo_status_by_name: dict[str, dict] | None = None,
+    legacy_name_is_unique: bool = True,
 ) -> PortfolioTruthProject:
     relative_path = raw_project["path"]
     group_entry = group_entry_for_path(relative_path, catalog_data)
@@ -1519,10 +1521,11 @@ def _build_truth_project(
         },
         catalog_data,
     )
-    # The registry render qualifies duplicate display names with their project path.
-    qualified_label = f"{raw_project['name']} [{relative_path}]"
-    legacy_by_name = legacy_rows.get(_normalize(raw_project["name"]), {})
-    legacy = legacy_rows.get(_normalize(qualified_label)) or legacy_by_name
+    legacy_by_path = legacy_rows.get(f"__path__:{relative_path}")
+    normalized_name = _normalize(raw_project["name"])
+    unique_row = legacy_rows.get(normalized_name, {})
+    legacy_by_name = legacy_rows.get(f"__historical__:{normalized_name}", unique_row)
+    legacy = legacy_by_path or (unique_row if legacy_name_is_unique else {})
     notion = notion_context.get(_normalize(raw_project["name"]), {})
 
     warnings: list[str] = []
@@ -1915,36 +1918,7 @@ def _build_truth_project(
             },
         }
     )
-    # Materialize the historical writer evidence independently of display selection.
-    if legacy_authority := raw_project.get("_legacy_checkout_authority"):
-        repository_state["checkout_authority"] = legacy_authority
-    if (
-        raw_project.get("_write_identity_blocker")
-        or legacy != legacy_by_name
-        or qualified_repository_entry(
-            security_alerts_by_name or {}, identity.repo_full_name
-        )
-        != (security_alerts_by_name or {}).get(identity.repo_full_name)
-        or (
-            originless_git
-            and declared.owner != _select_declared("owner", repo_entry, group_entry, {})
-        )
-    ):
-        repository_state["write_identity_blocker"] = (
-            "checkout-authority-identity-changed"
-        )
-    checkout_selection = raw_project.get("checkout_authority")
-    if isinstance(checkout_selection, dict):
-        selection = dict(checkout_selection["selection"])
-        repository_state["checkout_selection"] = {
-            **checkout_selection,
-            "selection": selection,
-        }
-        blocker = checkout_authority_blocker(
-            {"identity": identity, "repository_state": repository_state}
-        )
-        selection.update(write_ready=blocker is None, write_blocker=blocker)
-    return PortfolioTruthProject(
+    project = PortfolioTruthProject(
         identity=identity,
         declared=declared,
         derived=derived,
@@ -1955,6 +1929,92 @@ def _build_truth_project(
         provenance=provenance,
         warnings=warnings,
     )
+    identity_changed = (
+        raw_project.get("_write_identity_blocker")
+        or legacy != legacy_by_name
+        or qualified_repository_entry(
+            security_alerts_by_name or {}, identity.repo_full_name
+        )
+        != (security_alerts_by_name or {}).get(identity.repo_full_name)
+        or (
+            originless_git
+            and declared.owner != _select_declared("owner", repo_entry, group_entry, {})
+        )
+    )
+    _record_checkout_evidence(
+        project,
+        display=raw_project.get("checkout_authority"),
+        writer=raw_project.get("_legacy_checkout_authority"),
+        identity_changed=identity_changed,
+    )
+    return project
+
+
+def _record_checkout_evidence(
+    project: PortfolioTruthProject,
+    *,
+    display: dict | None,
+    writer: dict | None,
+    identity_changed: bool,
+) -> None:
+    """Keep 0.12 writer evidence intact and attach exceptional display evidence."""
+    if identity_changed:
+        project.provenance["checkout.write_identity"] = {
+            "source": "workspace_discovery",
+            "detail": "checkout-authority-identity-changed",
+        }
+        if (
+            display
+            and project.identity.repo_full_name
+            and (
+                display["checkout_count"] > 1
+                or display["declared_path_evidence"]
+                or display["unresolved_declared_paths"]
+            )
+        ):
+            # Express the refusal to historical readers of a GitHub collision too.
+            writer = {
+                **display,
+                "selection": {
+                    "state": "unknown",
+                    "selected_path": None,
+                    "representative_path": display["selection"]["representative_path"],
+                    "reason_code": "identity_changed",
+                    "reason": "Historical checkout identity or writer inputs changed.",
+                    "rationale": "The historical writer target cannot be reproduced.",
+                },
+            }
+    if writer:
+        project.repository_state["checkout_authority"] = writer
+    if not display or not (
+        writer or identity_changed or checkout_group_requires_summary(display)
+    ):
+        return
+    selection = dict(display["selection"])
+    if writer and all(
+        selection[key] == writer["selection"][key]
+        for key in ("state", "reason_code", "selected_path")
+    ):
+        return
+    if selection["state"] == "unknown":
+        project.warnings.append(
+            f"Checkout selection is UNKNOWN: {selection['reason_code']}."
+        )
+    blocker = checkout_authority_blocker(project)
+    selection.update(write_ready=blocker is None, write_blocker=blocker)
+    if writer:
+        project.repository_state["checkout_authority"] = {
+            **writer,
+            "display_selection": selection,
+        }
+    else:
+        # A pin-only singleton or local identity has no 0.12 writer group.
+        project.provenance["checkout.selection"] = {
+            "source": "workspace_discovery",
+            "detail": json.dumps(
+                {**display, "selection": selection}, separators=(",", ":")
+            ),
+        }
 
 
 def _select_declared(

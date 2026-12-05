@@ -22,7 +22,7 @@ from github_repo_auditor.github_security_coverage import (
     validate_normalized_security_provider,
 )
 from github_repo_auditor.portfolio_checkout_authority import (
-    checkout_group_requires_summary,
+    checkout_display_group,
     checkout_authority_blocker,
     current_main_selection_matches,
     validate_checkout_authority_envelope,
@@ -99,22 +99,24 @@ def validate_truth_snapshot(
     _validate_contract_envelope(snapshot.to_dict())
     _validate_checkout_collisions(snapshot)
     for project in snapshot.projects:
-        if (
-            "checkout_selection" in project.repository_state
-            and "checkout_authority" in project.repository_state
-        ):
-            validate_checkout_authority_envelope(
-                project.repository_state["checkout_authority"],
-                identity_path=project.identity.path,
-                repo_full_name=project.identity.repo_full_name or None,
-                for_write=True,
-            )
-        authority = _display_checkout_group(project)
-        if not isinstance(authority, Mapping):
+        refusal = project.provenance.get("checkout.write_identity")
+        if refusal is not None and refusal != {
+            "source": "workspace_discovery",
+            "detail": "checkout-authority-identity-changed",
+        }:
+            raise ValueError("Invalid write identity blocker.")
+        authority = checkout_display_group(project)
+        if authority is None:
             continue
-        selection = authority.get("selection")
-        if not isinstance(selection, Mapping):
-            continue
+        validate_checkout_authority_envelope(
+            authority,
+            identity_path=project.identity.path,
+            repo_full_name=project.identity.repo_full_name,
+        )
+        _validate_checkout_selection_evidence(
+            authority, project=project, snapshot=snapshot
+        )
+        selection = authority["selection"]
         has_write_ready = "write_ready" in selection
         has_write_blocker = "write_blocker" in selection
         if has_write_ready != has_write_blocker:
@@ -348,11 +350,6 @@ def validate_truth_snapshot(
         raise ValueError("PortfolioTruth coverage differs from the producer envelope.")
 
 
-def _display_checkout_group(project: PortfolioTruthProject) -> Any:
-    state = project.repository_state
-    return state.get("checkout_selection", state.get("checkout_authority"))
-
-
 def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
     summary = snapshot.source_summary.get("checkout_collisions")
     if not isinstance(summary, dict):
@@ -383,12 +380,7 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
 
     project_by_origin = {}
     for project in snapshot.projects:
-        repo_full_name = project.identity.repo_full_name
-        origin_key = (
-            repo_full_name.lower()
-            if repo_full_name
-            else f"local:{project.identity.path}"
-        )
+        origin_key = project.identity.repo_full_name.lower()
         if not origin_key:
             continue
         if origin_key in project_by_origin:
@@ -407,19 +399,15 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
         origin = group.get("origin")
         if not isinstance(origin, str) or not origin.strip():
             raise ValueError("Checkout collision origin must be non-empty.")
-        origin_key = origin if origin.startswith("local:") else origin.lower()
+        origin_key = origin.lower()
         project = project_by_origin.get(origin_key)
         if project is None:
             raise ValueError(f"Checkout collision has no canonical project: {origin}")
         validated = validate_checkout_authority_envelope(
             group,
+            for_write=True,
             identity_path=project.identity.path,
             repo_full_name=project.identity.repo_full_name,
-        )
-        _validate_checkout_selection_evidence(
-            group,
-            project=project,
-            snapshot=snapshot,
         )
         if origin_key in seen_origins:
             raise ValueError(f"Duplicate checkout collision origin: {origin}")
@@ -427,7 +415,7 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
         full_clone_groups += int(validated.full_clone_count > 1)
         ambiguous += int(validated.state == "unknown")
         discarded_count += validated.discarded_count
-        if _display_checkout_group(project) != group:
+        if project.repository_state.get("checkout_authority") != group:
             raise ValueError(
                 "Project checkout authority differs from collision summary."
             )
@@ -439,25 +427,9 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
     if summary["discarded_checkout_count"] != discarded_count:
         raise ValueError("Checkout discarded_checkout_count does not match groups.")
     for project in snapshot.projects:
-        authority = _display_checkout_group(project)
-        origin_key = (
-            project.identity.repo_full_name.lower()
-            if project.identity.repo_full_name
-            else f"local:{project.identity.path}"
-        )
-        if authority is None or origin_key in seen_origins:
-            continue
-        validate_checkout_authority_envelope(
-            authority,
-            identity_path=project.identity.path,
-            repo_full_name=project.identity.repo_full_name,
-        )
-        _validate_checkout_selection_evidence(
-            authority,
-            project=project,
-            snapshot=snapshot,
-        )
-        if checkout_group_requires_summary(authority):
+        authority = project.repository_state.get("checkout_authority")
+        origin_key = project.identity.repo_full_name.lower()
+        if authority is not None and origin_key not in seen_origins:
             raise ValueError(
                 "Project checkout authority is missing from the collision summary."
             )
@@ -683,7 +655,9 @@ def _validate_snapshot_metadata(
             for project in snapshot.projects
             if not project.identity.project_key.startswith("supp:")
         }
-        collision_groups = summary["checkout_collisions"]["groups"]
+        collision_groups = [
+            checkout_display_group(project) for project in snapshot.projects
+        ]
         current_project_paths.update(checkout_collision_paths(collision_groups))
         if (
             not isinstance(missing_project_keys, list)
@@ -1402,16 +1376,7 @@ def _validate_repository_state_shape(
     project_key: str,
     generated_at: datetime,
 ) -> None:
-    checkout_authority_key = {
-        "checkout_authority",
-        "checkout_selection",
-        "write_identity_blocker",
-    } & repository_state.keys()
-    if "write_identity_blocker" in repository_state and (
-        repository_state["write_identity_blocker"]
-        != "checkout-authority-identity-changed"
-    ):
-        raise ValueError("Invalid write identity blocker.")
+    checkout_authority_key = {"checkout_authority"} & repository_state.keys()
     state = repository_state.get("state")
     if state not in {"observed", "unknown", "not_a_repository"}:
         raise ValueError(f"Invalid repository state for {project_key}.")
@@ -2226,6 +2191,9 @@ def canonicalize_prior_security_truth_payload(
                     "checkout_selection",
                     "write_identity_blocker",
                 }.intersection(project.repository_state)
+                or {"checkout.selection", "checkout.write_identity"}.intersection(
+                    project.provenance
+                )
                 for project in snapshot.projects
             ):
                 raise ValueError(

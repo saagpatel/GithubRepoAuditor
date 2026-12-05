@@ -903,35 +903,17 @@ def test_collision_warning_uses_canonical_summary_order(
     portfolio_workspace: Path,
     portfolio_catalog: Path,
     legacy_registry: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    collisions = [
-        {
-            "origin": "owner/Zeta",
-            "selection": {"state": "unknown"},
-            "full_clone_count": 1,
-            "discarded_checkouts": [],
-        },
-        {
-            "origin": "owner/Alpha",
-            "selection": {"state": "unknown"},
-            "full_clone_count": 1,
-            "discarded_checkouts": [],
-        },
-    ]
+    from tests.test_project_identity_selection import _clone, _init_repo
 
-    def discover_with_unsorted_collisions(
-        _workspace_root: Path, **kwargs: object
-    ) -> list[dict[str, object]]:
-        observed = kwargs["checkout_collisions"]
-        assert isinstance(observed, list)
-        observed.extend(collisions)
-        return []
-
-    monkeypatch.setattr(
-        "github_repo_auditor.portfolio_truth_reconcile.discover_workspace_projects",
-        discover_with_unsorted_collisions,
-    )
+    # Workspace iteration encounters Zeta's clones before Alpha's.
+    for prefix, origin in [("A", "Zeta"), ("Z", "Alpha")]:
+        repo = portfolio_workspace / prefix
+        remote = f"https://github.com/owner/{origin}.git"
+        _init_repo(repo, remote=remote)
+        sibling = portfolio_workspace / f"{prefix}-copy"
+        _clone(repo, sibling, remote)
+        (sibling / "local.txt").write_text("fixture local work")
     result = build_portfolio_truth_snapshot(
         workspace_root=portfolio_workspace,
         catalog_path=portfolio_catalog,
@@ -1144,7 +1126,7 @@ def test_checkout_collision_flows_through_truth_validation_and_report(
     group = summary["groups"][0]
     assert group["selection"]["state"] == "unknown"
     assert group["selection"]["reason_code"] == "conflicting_full_clone_heads"
-    assert widget_projects[0].repository_state["checkout_selection"] == group
+    assert widget_projects[0].repository_state["checkout_authority"] == group
     validate_truth_snapshot(result.snapshot)
 
     payload = result.snapshot.to_dict()

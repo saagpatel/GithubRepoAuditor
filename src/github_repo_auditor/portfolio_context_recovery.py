@@ -18,6 +18,7 @@ from github_repo_auditor.portfolio_context_contract import (
 )
 from github_repo_auditor.portfolio_checkout_authority import (
     checkout_authority_blocker,
+    checkout_identity_changed,
     checkout_authority_path,
 )
 from github_repo_auditor.portfolio_truth_types import (
@@ -199,10 +200,7 @@ def apply_context_recovery_plan(
     if limit is not None:
         # A skipped or regrouped project may have occupied an earlier slot in
         # the historical cohort. Do not fill that slot with another checkout.
-        if any(
-            "write_identity_blocker" in project.repository_state
-            for project in snapshot.projects
-        ):
+        if any(checkout_identity_changed(project) for project in snapshot.projects):
             raise ValueError(
                 "checkout-authority-identity-changed: cannot reproduce limited recovery cohort"
             )

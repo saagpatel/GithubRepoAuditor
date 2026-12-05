@@ -32,6 +32,7 @@ from github_repo_auditor.portfolio_truth_reconcile import (
     load_prior_notion_context,
     normalize_report_clock,
 )
+from github_repo_auditor.portfolio_checkout_authority import checkout_display_group
 from github_repo_auditor.portfolio_truth_render import (
     render_portfolio_report_markdown,
     render_registry_markdown,
@@ -762,14 +763,12 @@ def _publish_portfolio_truth_locked(
         for project in build_result.snapshot.projects
         if not project.identity.project_key.startswith("supp:")
     }
-    collision_summary = build_result.snapshot.source_summary.get(
-        "checkout_collisions", {}
-    )
     current_project_paths.update(
         checkout_collision_paths(
-            collision_summary.get("groups")
-            if isinstance(collision_summary, dict)
-            else None
+            [
+                checkout_display_group(project)
+                for project in build_result.snapshot.projects
+            ]
         )
     )
     inventory_gap, inventory_comparison_unavailable = _workspace_inventory_gap(

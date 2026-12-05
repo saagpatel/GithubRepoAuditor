@@ -182,8 +182,10 @@ def test_display_selection_cannot_authorize_or_redirect_writer() -> None:
     project = {
         "identity": {"path": "Repo", "repo_full_name": "owner/Repo"},
         "repository_state": {
-            "checkout_authority": authority,
-            "checkout_selection": display_selection,
+            "checkout_authority": {
+                **authority,
+                "display_selection": display_selection["selection"],
+            },
         },
     }
 

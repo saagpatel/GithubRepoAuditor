@@ -4,6 +4,11 @@ from collections import Counter, defaultdict
 from datetime import timezone
 from typing import Any
 
+from github_repo_auditor.portfolio_checkout_authority import (
+    checkout_display_group,
+    checkout_authority_blocker,
+)
+from github_repo_auditor.portfolio_truth_sources import checkout_collision_summary
 from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthProject,
     PortfolioTruthSnapshot,
@@ -140,7 +145,22 @@ def render_portfolio_report_markdown(
     )
     risk_tier_counts = Counter(project.risk.risk_tier for project in snapshot.projects)
     security_overview = _security_overview(snapshot.projects)
-    checkout_collisions = snapshot.source_summary.get("checkout_collisions", {})
+    groups = []
+    for project in snapshot.projects:
+        group = checkout_display_group(project)
+        if group is not None:
+            blocker = checkout_authority_blocker(project)
+            groups.append(
+                {
+                    **group,
+                    "selection": {
+                        **group["selection"],
+                        "write_ready": blocker is None,
+                        "write_blocker": blocker,
+                    },
+                }
+            )
+    checkout_collisions = checkout_collision_summary(groups)
     lines = [
         GENERATED_MARKDOWN_PROVENANCE_MARKER,
         "",
