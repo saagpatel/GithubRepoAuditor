@@ -1387,7 +1387,12 @@ async def new_run_post(
 
     output_dir = _output_dir(request)
     try:
-        run_id = spawn_run(username=username, flags=flag_dict, output_dir=output_dir)
+        run_id = spawn_run(
+            username=username,
+            flags=flag_dict,
+            output_dir=output_dir,
+            workspace_root=request.app.state.workspace_root,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"run_id": run_id}

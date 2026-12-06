@@ -244,12 +244,25 @@ def validate_username(username: str) -> str:
     return candidate
 
 
-def spawn_run(username: str, flags: dict[str, str | bool], output_dir: Path) -> str:
+def spawn_run(
+    username: str,
+    flags: dict[str, str | bool],
+    output_dir: Path,
+    *,
+    workspace_root: Path | None = None,
+) -> str:
     """Validate flags, spawn audit subprocess, register session.  Returns run_id."""
     safe_username = validate_username(username)
     if any(name.replace("_", "-").lstrip("-") == "output-dir" for name in flags):
         raise ValueError("Flag '--output-dir' is controlled by the local server")
     flag_args = validate_flags(flags)
+    if "--portfolio-truth" in flag_args or "--portfolio-context-recovery" in flag_args:
+        if workspace_root is None or not workspace_root.is_dir():
+            raise ValueError(
+                "Portfolio runs require an existing project directory. "
+                "Start the server with audit serve --workspace-root PATH."
+            )
+        flag_args.extend(["--workspace-root", str(workspace_root.resolve())])
     run_id = uuid.uuid4().hex
     session = RunSession(
         run_id=run_id,

@@ -45,6 +45,7 @@ Full flag reference (`audit serve --help`):
 | `--port PORT` | `8080` | Port to listen on |
 | `--host HOST` | `127.0.0.1` | Interface to bind (do not change to `0.0.0.0`) |
 | `--output-dir DIR` | `./output` | Directory where audit output files live |
+| `--workspace-root DIR` | unset | Existing project directory required for Portfolio Truth and Portfolio Context Recovery from the run form |
 | `--config PATH` | unset | Accepted CLI option; not forwarded to triggered runs |
 | `--verbose` | off | Accepted CLI option; not used by the web launcher |
 | `--token TOKEN` | `$GITHUB_TOKEN` or `gh auth token` | Accepted CLI option; not forwarded to triggered runs, which resolve their own credentials |
@@ -70,7 +71,7 @@ as unavailable rather than converted to zero. The page identifies missing, malfo
 partial, stale, unknown, and unavailable evidence states explicitly.
 
 If `portfolio-truth-latest.json` is absent, the page shows a prompt to run
-`audit report <username> --portfolio-truth` first.
+`audit report <username> --portfolio-truth --workspace-root ./projects` first.
 
 ### `GET /repos/{name}`
 

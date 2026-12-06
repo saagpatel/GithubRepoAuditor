@@ -60,6 +60,7 @@ from github_repo_auditor.github_security_coverage import (
     DEFAULT_EXPECTED_GITHUB_COHORT_COUNT,
     DEFAULT_MAX_COHORT_SIZE,
 )
+from github_repo_auditor.portfolio_truth_types import DEFAULT_OUTPUT_DIR
 from github_repo_auditor.reckoning_overlay import (
     ReckoningOverlayError,
     load_reckoning_overlay,
@@ -180,7 +181,7 @@ def _add_global_flags(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--output-dir",
-        default="output",
+        default=DEFAULT_OUTPUT_DIR,
         help="Directory for output files (default: output/)",
     )
     parser.add_argument(
@@ -524,7 +525,8 @@ def _build_report_subparser(subparsers: argparse._SubParsersAction) -> None:  # 
         description=(
             "Portfolio truth, Excel workbooks, campaigns, writebacks, and context recovery.\n\n"
             "Supply --workspace-root PATH for portfolio truth, context recovery, or proposal execution.\n"
-            "Use --portfolio-truth-offline with --portfolio-truth to skip live GitHub and Notion lookups."
+            "Use --portfolio-truth-offline with --portfolio-truth and an explicit --output-dir "
+            "to skip live GitHub and Notion lookups."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -809,8 +811,13 @@ def _build_serve_subparser(subparsers: argparse._SubParsersAction) -> None:  # t
     )
     p.add_argument(
         "--output-dir",
-        default="output",
+        default=DEFAULT_OUTPUT_DIR,
         help="Directory for output files (default: output/)",
+    )
+    p.add_argument(
+        "--workspace-root",
+        type=Path,
+        help="Project root for Portfolio Truth and Portfolio Context Recovery runs",
     )
     p.add_argument("--config", default=None, help="Path to audit-config.yaml")
     p.add_argument("--verbose", action="store_true", help="Print detailed output")
@@ -837,7 +844,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-dir",
-        default="output",
         help="Directory for output files (default: output/)",
     )
     parser.add_argument(
@@ -965,7 +971,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--portfolio-truth-offline",
         action="store_true",
-        help="Generate portfolio truth without live GitHub or Notion lookups",
+        help="Skip live GitHub and Notion lookups for portfolio truth (requires --output-dir)",
     )
     parser.add_argument(
         "--registry-output",
@@ -2197,6 +2203,10 @@ def main() -> None:
 
     from github_repo_auditor.approval_ledger import default_approval_reviewer
 
+    cli_output_dir = getattr(args, "output_dir", None)
+    if cli_output_dir is None:
+        args.output_dir = DEFAULT_OUTPUT_DIR
+
     # ── Subcommand: serve ────────────────────────────────────────────
     subcommand = getattr(args, "_subcommand", None)
     if subcommand == "serve" or getattr(args, "serve", False):
@@ -2227,6 +2237,10 @@ def main() -> None:
     mode_state = validate_cli_mode_args(args, parser.error)
     portfolio_truth_mode = mode_state.portfolio_truth_mode
     portfolio_context_recovery_mode = mode_state.portfolio_context_recovery_mode
+    if portfolio_truth_mode and getattr(args, "portfolio_truth_offline", False):
+        if not cli_output_dir:
+            parser.error("--portfolio-truth-offline requires an explicit --output-dir.")
+        args.output_dir = cli_output_dir
 
     if getattr(args, "reset_prefs", False):
         from github_repo_auditor.operator_prefs import prefs_path, reset_prefs
