@@ -1503,6 +1503,17 @@ def _build_truth_project(
     generated = catalog_data.get("generated", {}).get(
         generated_identity_key(identity, observed_path), {}
     )
+    if generated and observed_path and observed_path != relative_path:
+        # The generated key follows the observed checkout. An operator group
+        # matching that checkout still outranks it, even though the declared
+        # values themselves resolve through the supplementary identity.
+        observed_group = group_entry_for_path(observed_path, catalog_data)
+        generated = {
+            field: value
+            for field, value in generated.items()
+            if field == "catalog_key"
+            or not str(observed_group.get(field, "") or "").strip()
+        }
     if generated and observed_path:
         provenance["identity.observed_path"] = {
             "source": "workspace",

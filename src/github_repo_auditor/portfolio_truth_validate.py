@@ -169,6 +169,8 @@ def validate_truth_snapshot(
                 field_name not in GENERATED_PROVENANCE_FIELDS
                 or not expected_key
                 or source["detail"] != expected_key
+                or not isinstance(snapshot.inputs, Mapping)
+                or "catalog_generated" not in snapshot.inputs
             ):
                 raise ValueError(
                     f"Invalid catalog_generated provenance for {key} {field_name}."

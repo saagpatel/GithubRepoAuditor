@@ -344,3 +344,73 @@ def test_malformed_generated_file_is_ignored_with_a_warning(tmp_path: Path) -> N
     (project,) = result.snapshot.projects
     assert project.declared.review_cadence == ""
     assert any("generated" in warning for warning in result.snapshot.warnings)
+
+
+def test_supplementary_generated_value_never_beats_observed_operator_group(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "DEFAULT_SUPPLEMENTARY",
+        [{"display_name": "Seen", "canonical_key": "supp:Seen"}],
+    )
+    workspace = tmp_path / "workspace"
+    _plain_dir(workspace / "Nested" / "Seen")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "groups:\n"
+        "  nested:\n"
+        "    path_prefixes: [Nested]\n"
+        "    review_cadence: quarterly\n"
+        "repos:\n"
+        "  Seen: {owner: operator}\n"
+    )
+    (tmp_path / "catalog.generated.yaml").write_text(
+        "repos: {dir:Nested/Seen: {review_cadence: weekly, category: fun}}"
+    )
+
+    snapshot = _build(workspace, catalog)
+    seen = {project.identity.path: project for project in snapshot.projects}[
+        "supp:Seen"
+    ]
+
+    # The operator group matching the observed checkout sets review_cadence, so
+    # the generated value must not supply it; category is unset by any operator
+    # layer, so the generated value still applies.
+    assert seen.declared.review_cadence != "weekly"
+    assert _source(seen, "review_cadence") != "catalog_generated"
+    assert seen.declared.category == "fun"
+    validate_truth_snapshot(snapshot)
+
+
+def test_generated_provenance_requires_the_generated_input_record(tmp_path):
+    workspace = tmp_path / "workspace"
+    _plain_dir(workspace / "Plain")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(OPERATOR_CATALOG)
+    (tmp_path / "catalog.generated.yaml").write_text(
+        "repos: {dir:Plain: {review_cadence: weekly}}"
+    )
+    snapshot = _build(workspace, catalog)
+    validate_truth_snapshot(snapshot)
+
+    del snapshot.inputs["catalog_generated"]
+
+    with pytest.raises(ValueError, match="catalog_generated"):
+        validate_truth_snapshot(snapshot)
+
+
+def test_invalid_enum_value_discards_the_whole_generated_file(tmp_path):
+    workspace = tmp_path / "workspace"
+    _plain_dir(workspace / "Plain")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(OPERATOR_CATALOG)
+    sidecar = tmp_path / "catalog.generated.yaml"
+    sidecar.write_text("repos: {dir:Plain: {category: fun, lifecycle_state: bogus}}")
+
+    snapshot = _build(workspace, catalog)
+
+    assert any(sidecar.name in warning for warning in snapshot.warnings)
+    (project,) = snapshot.projects
+    assert project.declared.category != "fun"
+    assert _source(project, "category") != "catalog_generated"

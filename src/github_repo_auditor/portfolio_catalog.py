@@ -251,10 +251,18 @@ def load_generated_defaults(
         entries[key] = {"catalog_key": key}
         for field, allowed in GENERATED_FIELD_ENUMS.items():
             value = entry.get(field)
-            if isinstance(value, str) and (
-                normalized := _normalize_enum(value, allowed)
-            ):
-                entries[key][field] = normalized
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            normalized = (
+                _normalize_enum(value, allowed) if isinstance(value, str) else ""
+            )
+            if not normalized:
+                warnings.append(
+                    f"Ignored generated catalog {path.name}: invalid {field} "
+                    f"for {key!r}."
+                )
+                return {}, evidence
+            entries[key][field] = normalized
     return entries, evidence
 
 
