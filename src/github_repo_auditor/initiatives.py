@@ -40,6 +40,36 @@ logger = logging.getLogger(__name__)
 
 _SCHEMA_VERSION = 1
 
+
+class AmbiguousProjectError(ValueError):
+    """More than one portfolio project matches the requested display name."""
+
+
+def resolve_unique_project(
+    projects: list[dict], repo_name: str, *, case_insensitive: bool
+) -> dict | None:
+    """Return the sole display-name match, raising on ambiguous writes."""
+    requested = repo_name.casefold() if case_insensitive else repo_name
+    matches = []
+    for project in projects:
+        name = project.get("identity", {}).get("display_name")
+        if (
+            isinstance(name, str)
+            and (name.casefold() if case_insensitive else name) == requested
+        ):
+            matches.append(project)
+    if len(matches) > 1:
+        labels = [
+            project["identity"].get("repo_full_name")
+            or project["identity"]["display_name"]
+            for project in matches
+        ]
+        raise AmbiguousProjectError(
+            f"Repo name {repo_name!r} is ambiguous in portfolio truth: {', '.join(labels)}."
+        )
+    return matches[0] if matches else None
+
+
 # ── Dataclass ────────────────────────────────────────────────────────────────
 
 

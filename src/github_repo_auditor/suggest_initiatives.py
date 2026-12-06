@@ -861,16 +861,13 @@ def accept_suggestion(
         Initiative,
         initiatives_path,
         operator_identity,
+        resolve_unique_project,
         upsert_initiative,
     )
     from github_repo_auditor.maturity_tiers import compute_tier
 
     # 1. Find project
-    project: dict | None = None
-    for p in projects:
-        if p.get("identity", {}).get("display_name") == repo_name:
-            project = p
-            break
+    project = resolve_unique_project(projects, repo_name, case_insensitive=False)
     if project is None:
         raise ValueError(f"repo '{repo_name}' not found in portfolio truth")
 

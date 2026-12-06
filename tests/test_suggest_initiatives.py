@@ -996,6 +996,33 @@ class TestAcceptSuggestion:
 
 
 class TestCLIAcceptSuggestion:
+    def test_ambiguous_acceptance_exits_before_upsert(self, tmp_path, capsys):
+        from types import SimpleNamespace
+
+        from github_repo_auditor.cli import _run_accept_suggestion_mode
+
+        projects = [_near_silver_repo("Shared"), _near_silver_repo("Shared")]
+        for project, owner in zip(projects, ("alpha", "beta"), strict=True):
+            project["identity"]["repo_full_name"] = f"{owner}/Shared"
+        self._write_truth(tmp_path, projects)
+        args = SimpleNamespace(
+            output_dir=tmp_path,
+            accept_suggestion="Shared",
+            target_tier=2,
+            deadline="2099-12-31",
+        )
+        with (
+            patch(
+                "github_repo_auditor.initiatives.upsert_initiative",
+                side_effect=AssertionError("ambiguous upsert"),
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            _run_accept_suggestion_mode(args)
+        assert exc.value.code == 2
+        error = capsys.readouterr().err
+        assert "alpha/Shared" in error and "beta/Shared" in error
+
     def _write_truth(self, tmp_path, projects: list[dict]) -> None:
         (tmp_path / "portfolio-truth-latest.json").write_text(
             json.dumps({"schema_version": SCHEMA_VERSION, "projects": projects})
