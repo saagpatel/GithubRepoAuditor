@@ -305,24 +305,24 @@ def _run_draft_readmes_mode(args) -> None:
     # ── Load audit results (portfolio-truth-latest.json or warehouse) ─────────
     audit_results: list[dict] = []
     truth_path = truth_latest_path(output_dir)
-    if truth_path.exists():
-        try:
-            raw = load_truth(truth_path, purpose="write")
-            audit_results = list(raw.get("repos", raw.get("results", [])))
-        except UnsupportedTruthSchemaError as exc:
-            print_info(str(exc))
-            return
-        except (OSError, ValueError) as exc:
-            # An existing snapshot that cannot be read is not the same as no
-            # snapshot: never fall back to drafting explicitly named repos.
-            print_info(f"Error reading portfolio-truth-latest.json: {exc}")
-            return
-    else:
+    try:
+        raw = load_truth(truth_path, purpose="write")
+        audit_results = list(raw.get("repos", raw.get("results", [])))
+    except UnsupportedTruthSchemaError as exc:
+        print_info(str(exc))
+        return
+    except FileNotFoundError:
+        # Only a genuinely absent snapshot allows the explicit-repo fallback.
         print_info(
             f"portfolio-truth-latest.json not found in {output_dir}. "
             "Run `audit report --portfolio-truth` first to populate repo data. "
             "Proceeding with empty repo list — only explicit --draft-readmes-repo repos will be drafted."
         )
+    except (OSError, ValueError) as exc:
+        # An unreadable snapshot, or an output path that is not a directory, is
+        # not the same as no snapshot: never fall back to explicitly named repos.
+        print_info(f"Error reading portfolio-truth-latest.json: {exc}")
+        return
 
     # ── Qualify repos ──────────────────────────────────────────────────────────
     repo_names = qualify_repos(

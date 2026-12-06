@@ -106,6 +106,28 @@ def test_draft_readmes_stops_on_unreadable_existing_truth(
     forbidden.assert_not_called()
 
 
+def test_draft_readmes_stops_when_output_dir_is_a_file(tmp_path, monkeypatch):
+    """A file where the output directory should be is not a missing snapshot."""
+    output_file = tmp_path / "README.md"
+    output_file.write_text("# not a directory\n")
+    forbidden = MagicMock(side_effect=AssertionError("unexpected call for a bad path"))
+    monkeypatch.setattr("github_repo_auditor.narrative._resolve_provider", forbidden)
+    monkeypatch.setattr(
+        "github_repo_auditor.draft_readmes.write_packets_to_ledger", forbidden
+    )
+
+    _run_draft_readmes_mode(
+        SimpleNamespace(
+            output_dir=output_file,
+            draft_readmes_all=False,
+            draft_readmes_repos=["Example"],
+            approval_reviewer="operator",
+        )
+    )
+
+    forbidden.assert_not_called()
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
