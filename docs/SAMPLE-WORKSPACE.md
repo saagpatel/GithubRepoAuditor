@@ -25,6 +25,12 @@ env -u GITHUB_TOKEN -u GH_TOKEN -u NOTION_TOKEN -u GHRA_NOTION_SNAPSHOT_PATH \
 
 Open `results/portfolio-truth-latest.json` and `results/project-registry.json` inside the temp directory. The truth snapshot should include `sample-greeter`. The workspace root also receives `project-registry.md` and `PORTFOLIO-AUDIT-REPORT.md`.
 
-`--portfolio-truth-offline` skips live GitHub and Notion lookups for this run. `GHRA_REQUIRE_PRODUCER_EVIDENCE=0` permits an unattested sample snapshot. Use a fresh sample output directory so the run stays separate from attested portfolio truth.
+`--portfolio-truth-offline` skips live GitHub and Notion lookups and requires an explicit `--output-dir`. It still uses a verified snapshot configured by `GHRA_NOTION_SNAPSHOT_PATH` or carries forward available Notion advisory from the previous truth in that output directory. `GHRA_REQUIRE_PRODUCER_EVIDENCE=0` permits an unattested sample snapshot. Use a fresh sample output directory so the run stays separate from attested portfolio truth.
 
-To opt into agent-memory discovery on an operator machine, set `sources.memory_dir` in a local copy of `config/project-registry-overrides.json` in your checkout. Keep the configured path private. The generated registry reports when memory discovery was skipped because the directory was unconfigured.
+To opt into agent-memory discovery, create the git-ignored file `config/project-registry-overrides.local.json` in the auditor checkout. Its `sources` entries override the corresponding tracked settings.
+
+```json
+{"sources": {"memory_dir": "/path/to/private/memory"}}
+```
+
+The generated registry reports when memory discovery was skipped because the directory was unconfigured.

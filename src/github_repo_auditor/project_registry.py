@@ -254,20 +254,25 @@ def load_overrides_config(
 
 
 def load_source_paths(config_path: Path | None) -> dict[str, object]:
-    """Resolve external-source locations, merging config over built-in defaults.
+    """Resolve external sources from defaults, config, and its local override.
 
     Returns a dict with ``bridge_db``/``notion_snapshot``/``memory_dir`` as
     expanded ``Path`` objects and ``scoring_data_source_id`` as a string.
     An unconfigured ``memory_dir`` is ``None``.
     """
     sources = dict(DEFAULT_SOURCES)
-    if config_path is not None and config_path.exists():
-        try:
-            configured = json.loads(config_path.read_text()).get("sources", {})
-            sources.update({k: v for k, v in configured.items() if v})
-        except (json.JSONDecodeError, OSError):
-            # Optional source overrides are best-effort; keep built-in defaults.
-            pass
+    if config_path is not None:
+        for path in (config_path, config_path.with_suffix(".local.json")):
+            try:
+                payload = json.loads(path.read_text())
+            except (json.JSONDecodeError, OSError):
+                # Optional source overrides are best-effort.
+                continue
+            configured = payload.get("sources") if isinstance(payload, dict) else None
+            if isinstance(configured, dict):
+                sources.update(
+                    {k: v for k, v in configured.items() if isinstance(v, str) and v}
+                )
     return {
         "bridge_db": Path(sources["bridge_db"]).expanduser(),
         "notion_snapshot": Path(sources["notion_snapshot"]).expanduser(),

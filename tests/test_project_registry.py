@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from github_repo_auditor.project_registry import (
     build_index,
@@ -653,6 +657,69 @@ def test_memory_source_path_is_opt_in(tmp_path: Path) -> None:
     memory_dir = tmp_path / "memory"
     config_path.write_text(json.dumps({"sources": {"memory_dir": str(memory_dir)}}))
     assert load_source_paths(config_path)["memory_dir"] == memory_dir
+
+
+def test_publisher_reads_local_memory_override_without_dirtying_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from github_repo_auditor import portfolio_truth_publish
+
+    checkout = tmp_path / "auditor"
+    config = checkout / "config"
+    config.mkdir(parents=True)
+    ignore = Path(__file__).resolve().parents[1] / ".gitignore"
+    (checkout / ".gitignore").write_bytes(ignore.read_bytes())
+    base = config / "project-registry-overrides.json"
+    base.write_text(
+        json.dumps(
+            {
+                "sources": {
+                    "bridge_db": str(tmp_path / "empty.db"),
+                    "notion_snapshot": str(tmp_path / "notion.json"),
+                }
+            }
+        )
+    )
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=checkout, text=True)
+
+    git("init", "-q")
+    git("add", ".gitignore", str(base.relative_to(checkout)))
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "Fixture config",
+    )
+
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    (memory / "project_sample.md").touch()
+    (config / "project-registry-overrides.local.json").write_text(
+        json.dumps({"sources": {"memory_dir": str(memory)}})
+    )
+    monkeypatch.setattr(portfolio_truth_publish, "_CONFIG_DIR", config)
+    snapshot = SimpleNamespace(
+        to_dict=lambda: _snapshot(_ident("sample", "sample")), generated_at=None
+    )
+    registry = json.loads(
+        portfolio_truth_publish._build_project_registry_json(
+            snapshot, include_notion=False
+        )
+    )
+
+    sample = next(
+        entry for entry in registry["entries"] if entry["canonical_key"] == "sample"
+    )
+    assert sample["memory_slug"] == "project_sample"
+    assert load_source_paths(base)["bridge_db"] == tmp_path / "empty.db"
+    assert git("status", "--porcelain", "--untracked-files=all") == ""
 
 
 def test_personal_ops_owns_its_own_notion_row(tmp_path: Path):
