@@ -1293,7 +1293,6 @@ def _merge_supplementary_discoveries(
         merged.append(
             {
                 **project,
-                "observed_path": project["path"],
                 "path": supplement["path"],
                 "top_level_dir": supplement["top_level_dir"],
                 "group_entry": supplement["group_entry"],
@@ -1499,26 +1498,9 @@ def _build_truth_project(
         default_branch=str(raw_project.get("default_branch") or ""),
     )
 
-    observed_path = raw_project.get("observed_path", "")
     generated = catalog_data.get("generated", {}).get(
-        generated_identity_key(identity, observed_path), {}
+        generated_identity_key(identity), {}
     )
-    if generated and observed_path and observed_path != relative_path:
-        # The generated key follows the observed checkout. An operator group
-        # matching that checkout still outranks it, even though the declared
-        # values themselves resolve through the supplementary identity.
-        observed_group = group_entry_for_path(observed_path, catalog_data)
-        generated = {
-            field: value
-            for field, value in generated.items()
-            if field == "catalog_key"
-            or not str(observed_group.get(field, "") or "").strip()
-        }
-    if generated and observed_path:
-        provenance["identity.observed_path"] = {
-            "source": "workspace",
-            "detail": observed_path,
-        }
     declared_values = {
         "owner": _select_declared("owner", repo_entry, group_entry, provenance),
         "team": _select_declared("team", repo_entry, group_entry, provenance),

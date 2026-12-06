@@ -260,41 +260,6 @@ def test_invalid_identity_discards_even_valid_generated_entries(tmp_path):
     assert _source(project, "category") != "catalog_generated"
 
 
-@pytest.mark.parametrize(
-    ("kind", "create"), [("dir", _plain_dir), ("local", _git_repo)]
-)
-def test_supplementary_generated_key_requires_observed_path(
-    tmp_path, monkeypatch, kind, create
-):
-    monkeypatch.setattr(
-        portfolio_truth_reconcile,
-        "DEFAULT_SUPPLEMENTARY",
-        [
-            {"display_name": name, "canonical_key": f"supp:{name}"}
-            for name in ("Seen", "Absent")
-        ],
-    )
-    workspace = tmp_path / "workspace"
-    create(workspace / "Nested" / "Seen")
-    catalog = tmp_path / "catalog.yaml"
-    catalog.write_text("repos: {Seen: {owner: operator}, Absent: {owner: operator}}")
-    (tmp_path / "catalog.generated.yaml").write_text(
-        f"repos: {{{kind}:Nested/Seen: {{category: fun}}, dir:Absent: {{category: fun}}, "
-        "dir:supp:Absent: {category: fun}}"
-    )
-    snapshot = _build(workspace, catalog)
-    projects = {project.identity.path: project for project in snapshot.projects}
-    seen = projects["supp:Seen"]
-    assert seen.declared.category == "fun"
-    assert seen.provenance["declared.category"]["detail"] == f"{kind}:Nested/Seen"
-    absent = projects["supp:Absent"]
-    assert _source(absent, "category") != "catalog_generated"
-    validate_truth_snapshot(snapshot)
-    seen.provenance["declared.category"]["detail"] = f"{kind}:Elsewhere/Seen"
-    with pytest.raises(ValueError, match="catalog_generated"):
-        validate_truth_snapshot(snapshot)
-
-
 def test_generated_input_hashes_the_bytes_parsed(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     _plain_dir(workspace / "Plain")
@@ -346,43 +311,6 @@ def test_malformed_generated_file_is_ignored_with_a_warning(tmp_path: Path) -> N
     assert any("generated" in warning for warning in result.snapshot.warnings)
 
 
-def test_supplementary_generated_value_never_beats_observed_operator_group(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setattr(
-        portfolio_truth_reconcile,
-        "DEFAULT_SUPPLEMENTARY",
-        [{"display_name": "Seen", "canonical_key": "supp:Seen"}],
-    )
-    workspace = tmp_path / "workspace"
-    _plain_dir(workspace / "Nested" / "Seen")
-    catalog = tmp_path / "catalog.yaml"
-    catalog.write_text(
-        "groups:\n"
-        "  nested:\n"
-        "    path_prefixes: [Nested]\n"
-        "    review_cadence: quarterly\n"
-        "repos:\n"
-        "  Seen: {owner: operator}\n"
-    )
-    (tmp_path / "catalog.generated.yaml").write_text(
-        "repos: {dir:Nested/Seen: {review_cadence: weekly, category: fun}}"
-    )
-
-    snapshot = _build(workspace, catalog)
-    seen = {project.identity.path: project for project in snapshot.projects}[
-        "supp:Seen"
-    ]
-
-    # The operator group matching the observed checkout sets review_cadence, so
-    # the generated value must not supply it; category is unset by any operator
-    # layer, so the generated value still applies.
-    assert seen.declared.review_cadence != "weekly"
-    assert _source(seen, "review_cadence") != "catalog_generated"
-    assert seen.declared.category == "fun"
-    validate_truth_snapshot(snapshot)
-
-
 def test_generated_provenance_requires_the_generated_input_record(tmp_path):
     workspace = tmp_path / "workspace"
     _plain_dir(workspace / "Plain")
@@ -414,3 +342,67 @@ def test_invalid_enum_value_discards_the_whole_generated_file(tmp_path):
     (project,) = snapshot.projects
     assert project.declared.category != "fun"
     assert _source(project, "category") != "catalog_generated"
+
+
+@pytest.mark.parametrize(
+    ("kind", "create"), [("dir", _plain_dir), ("local", _git_repo)]
+)
+def test_supplementary_projects_never_take_generated_defaults(
+    tmp_path, monkeypatch, kind, create
+):
+    """Under 0.12, a project that adopted a supplementary identity behaves as on main.
+
+    Its declared values resolve through the supp: identity while its checkout is
+    observed elsewhere, so no generated key can safely describe it: neither a
+    generated value keyed by the observed path nor one keyed by the supp: path
+    may apply, whatever the operator's repo entries and groups say.
+    """
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "DEFAULT_SUPPLEMENTARY",
+        [{"display_name": "Seen", "canonical_key": "supp:Seen"}],
+    )
+    workspace = tmp_path / "workspace"
+    create(workspace / "Nested" / "Seen")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "groups:\n"
+        "  nested:\n"
+        "    path_prefixes: [Nested]\n"
+        "    review_cadence: quarterly\n"
+        "repos:\n"
+        "  Seen: {owner: operator}\n"
+        "  Nested/Seen: {category: learning}\n"
+    )
+
+    def supplementary_project():
+        snapshot = _build(workspace, catalog)
+        projects = {project.identity.path: project for project in snapshot.projects}
+        return snapshot, projects["supp:Seen"]
+
+    _, baseline = supplementary_project()  # no sidecar: the main behavior
+    sidecar = tmp_path / "catalog.generated.yaml"
+    sidecar.write_text(
+        "repos:\n"
+        f"  {kind}:Nested/Seen: {{review_cadence: weekly, category: fun}}\n"
+        "  dir:Seen: {review_cadence: weekly, category: fun}\n"
+        "  dir:supp:Seen: {review_cadence: weekly, category: fun}\n"
+    )
+    snapshot, seen = supplementary_project()
+
+    assert seen.declared == baseline.declared
+    assert seen.provenance == baseline.provenance
+    assert seen.declared.category != "fun"
+    assert seen.declared.review_cadence != "weekly"
+    assert all(
+        source["source"] != "catalog_generated" for source in seen.provenance.values()
+    )
+    validate_truth_snapshot(snapshot)
+
+    # Forged generated provenance on a supplementary project is refused.
+    seen.provenance["declared.category"] = {
+        "source": "catalog_generated",
+        "detail": f"{kind}:Nested/Seen",
+    }
+    with pytest.raises(ValueError, match="catalog_generated"):
+        validate_truth_snapshot(snapshot)

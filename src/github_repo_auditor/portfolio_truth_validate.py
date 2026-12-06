@@ -155,15 +155,7 @@ def validate_truth_snapshot(
             for field_name, source in project.provenance.items()
         ):
             raise ValueError(f"Project provenance for {key} is invalid.")
-        observed_path = project.provenance.get("identity.observed_path", {})
-        expected_key = generated_identity_key(
-            project.identity,
-            observed_path.get("detail", "")
-            if observed_path.get("source") == "workspace"
-            and project.provenance.get("derived.stack", {}).get("source")
-            == "workspace+supplementary-registry"
-            else "",
-        )
+        expected_key = generated_identity_key(project.identity)
         for field_name, source in project.provenance.items():
             if source["source"] == "catalog_generated" and (
                 field_name not in GENERATED_PROVENANCE_FIELDS

@@ -199,15 +199,21 @@ def _normalize_generated_key(key: object) -> str:
     return ""
 
 
-def generated_identity_key(identity: IdentityFields, observed_path: str = "") -> str:
-    """Return the sidecar key for an observed identity, or empty for a synthetic row."""
+def generated_identity_key(identity: IdentityFields) -> str:
+    """Return the sidecar key for a project, or empty when it is ineligible.
+
+    Under the 0.12 contract a supplementary identity (``supp:`` path, whether it
+    adopted an observed checkout or exists only in the registry) never takes
+    generated defaults: its declared values resolve through the supplementary
+    identity while any checkout is observed elsewhere, so no generated key can
+    describe it safely. Such projects behave exactly as without a sidecar.
+    """
+    if identity.path.startswith("supp:"):
+        return ""
     if identity.repo_full_name:
         return _normalize_generated_key(f"remote:{identity.repo_full_name}")
-    path = identity.path
-    if identity.top_level_dir == "supplementary" and path.startswith("supp:"):
-        path = observed_path
     kind = "local" if identity.has_git else "dir"
-    return _normalize_generated_key(f"{kind}:{path}")
+    return _normalize_generated_key(f"{kind}:{identity.path}")
 
 
 def load_generated_defaults(
