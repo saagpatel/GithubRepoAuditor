@@ -74,7 +74,7 @@ def main() -> int:
                 age = (
                     args.today - date.fromisoformat(touch.last_substantive_date)
                 ).days
-                active = "true" if 0 <= age <= args.since_days else "false"
+                active = "true" if age <= args.since_days else "false"
             row.append(active)
         # Keep tabs and newlines in Git subjects or paths from splitting the row.
         print(

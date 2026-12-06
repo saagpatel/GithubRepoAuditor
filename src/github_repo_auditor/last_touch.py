@@ -196,7 +196,13 @@ def _remote_newest(repo_path: Path, head: str) -> str | None:
 
 
 def last_touch(repo_path: str | Path, *, max_commits: int = 500) -> LastTouch:
-    """Read up to max_commits non-merge commits reachable from the local HEAD."""
+    """Read up to max_commits non-merge commits reachable from the local HEAD.
+
+    ``behind-remote`` takes precedence. A newest housekeeping commit yields
+    ``stamp-only`` if the scan finds no substantive commit or finds one with a
+    strictly earlier date. Otherwise the scanned history yields ``real-change``.
+    Dates are calendar dates in each commit's own timezone.
+    """
     if max_commits < 1:
         raise ValueError("max_commits must be positive")
     repo_path = Path(repo_path)
@@ -265,10 +271,16 @@ def last_touch(repo_path: str | Path, *, max_commits: int = 500) -> LastTouch:
         reason = f"after skipping {skipped} housekeeping {commits} (for the newest, {newest}), {reason}"
 
     remote_newest = _remote_newest(repo_path, head)
-    bucket: Bucket = "stamp-only" if skipped else "real-change"
+    bucket: Bucket = "real-change"
     if remote_newest is not None:
         bucket = "behind-remote"
         reason = f"the local upstream has commits outside HEAD (tip dated {remote_newest}), and locally {reason}"
+    elif (
+        skipped
+        and last_date is not None
+        and (substantive_date is None or substantive_date < last_date)
+    ):
+        bucket = "stamp-only"
 
     return LastTouch(
         bucket=bucket,

@@ -362,12 +362,20 @@ bump needs a matching subject and can touch only lockfiles and their manifests.
 For a docs-only commit, the subject must begin with `docs:` or `docs(scope):`
 in any letter case, with an optional `!` before the colon. Every changed path
 must be a housekeeping path, a file ending in `.md`, `.mdx`, `.rst`, or `.txt`,
-or a file under the top-level `docs/` directory. A commit with a path outside
-its applicable housekeeping rule counts as activity. Upstream dates
-come from local remote-tracking refs. Shallow checkouts report the newest commit
-without estimating substantive activity. The optional `active` column is blank
-when a substantive date is unavailable. Activity analysis adds the local history
-as supplemental details while retaining the existing scoring rules.
+or a file under the top-level `docs/` directory. A `docs:` commit that meets
+these rules is skipped even if it delivers the project's real output, such as a
+research write-up, so a docs-first repo can appear older. A commit with a path
+outside its applicable housekeeping rule counts as activity.
+
+`behind-remote` takes precedence when the local upstream ref has commits outside
+HEAD. Otherwise, a newest housekeeping commit yields `stamp-only` if the scan
+finds no substantive commit or finds one with a strictly earlier date. Other
+scanned histories with commits yield `real-change`. Dates use each commit's own
+timezone. Shallow checkouts report the newest commit without estimating
+substantive activity. The optional `active` column is true for substantive dates
+on or after `--today` minus `--since-days`, and is blank when a substantive date
+is unavailable. Activity analysis adds the local history as supplemental details
+while retaining the existing scoring rules.
 
 ### Run tests
 

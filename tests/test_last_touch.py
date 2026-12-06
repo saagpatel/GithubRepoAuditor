@@ -100,6 +100,28 @@ def test_documentation_sweep_preserves_real_change(
 
 
 @pytest.mark.parametrize(
+    "substantive_date, expected_bucket",
+    [
+        (REAL_DATE, "stamp-only"),
+        (SWEEP_DATE, "real-change"),
+        (LATER_DATE, "real-change"),
+    ],
+)
+def test_housekeeping_bucket_compares_commit_dates(
+    checkout: Path, substantive_date: str, expected_bucket: str
+) -> None:
+    real = _commit(checkout, substantive_date, "feat: first change", "src/x.py")
+    _commit(checkout, SWEEP_DATE, SWEEP_SUBJECT, "docs/handover.md")
+
+    touch = last_touch(checkout)
+
+    assert touch.bucket == expected_bucket
+    assert touch.last_substantive_sha == real
+    assert touch.skipped == 1
+    assert "skipping 1 housekeeping commit" in touch.reason
+
+
+@pytest.mark.parametrize(
     "subject, paths",
     [
         (SWEEP_SUBJECT, ("README.md", "src/x.py")),
@@ -179,6 +201,8 @@ def test_behind_remote_uses_local_tracking_ref(checkout: Path, tmp_path: Path) -
     _commit(checkout, SWEEP_DATE, "feat: upstream change", "src/y.py")
 
     assert last_touch(clone).bucket == "real-change"
+    _commit(clone, SWEEP_DATE, SWEEP_SUBJECT, "README.md")
+    assert last_touch(clone).bucket == "stamp-only"
     _git(clone, "fetch", "origin")
     touch = last_touch(clone)
     assert touch.bucket == "behind-remote"
@@ -291,3 +315,30 @@ def test_cli_scans_immediate_checkouts_and_uses_substantive_date(
         checkout.name,
         nested.name,
     ]
+
+
+@pytest.mark.parametrize("substantive_date", ["2026-09-06", "2026-12-06"])
+def test_cli_active_includes_boundary_and_future_dates(
+    checkout: Path, substantive_date: str
+) -> None:
+    _commit(checkout, substantive_date, "feat: first change", "src/x.py")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "last_touch.py"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            str(checkout),
+            "--since-days",
+            "90",
+            "--today",
+            "2026-12-05",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    row = next(csv.DictReader(result.stdout.splitlines(), delimiter="\t"))
+    assert row["last_substantive"] == substantive_date
+    assert row["active"] == "true"
