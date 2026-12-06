@@ -57,7 +57,10 @@ class FakeRunner:
         self, results: dict[tuple[str, ...], CommandResult] | None = None
     ) -> None:
         self.calls: list[tuple[list[str], Path]] = []
-        self._results = results or {}
+        self._results = {
+            ("git", "remote"): CommandResult(0, "git@github.com:owner/MyRepo.git\n"),
+            **(results or {}),
+        }
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
@@ -554,7 +557,9 @@ def test_execute_resolves_spaced_repo_by_slug(tmp_path: Path) -> None:
         catalog_path=tmp_path / "catalog.yaml",
         executed_at=NOW,
         dry_run=False,
-        runner=FakeRunner(),
+        runner=FakeRunner(
+            {("git", "remote"): CommandResult(0, "git@github.com:owner/signal-noise")}
+        ),
     )
 
     assert results[0].outcome == "applied"
@@ -599,6 +604,28 @@ def test_execute_skips_proposal_with_no_matching_project(tmp_path: Path) -> None
 
     assert results[0].outcome == "skipped"
     assert results[0].detail == "project-not-found"
+
+
+@pytest.mark.parametrize("slug", ["OWNER/myrepo", ""])
+def test_execute_skips_ambiguous_project(tmp_path: Path, slug: str) -> None:
+    queue = tmp_path / "queue.json"
+    catalog = tmp_path / "catalog.yaml"
+    _write(queue, _proposal(action_type=ACTION_CATALOG_SEED, repo_full_name=slug))
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(), _project(path="other", repo_full_name="owner/myrepo")
+        ),
+        workspace_root=tmp_path,
+        catalog_path=catalog,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert [(r.outcome, r.detail) for r in results] == [
+        ("skipped", "project-ambiguous")
+    ]
+    assert not catalog.exists()
+    assert load_proposals(queue)[0].status == STATUS_APPROVED
 
 
 def test_execute_isolates_one_failure_from_the_rest_of_the_batch(

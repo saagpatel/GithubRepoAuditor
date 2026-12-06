@@ -122,6 +122,7 @@ def build_context_pr_plan(
         pr_body=pr_body,
         apply_change=partial(write_managed_context_block, project),
         has_git=project.identity.has_git,
+        target_repository=project.identity.repo_full_name,
     )
 
 
@@ -135,26 +136,31 @@ def build_catalog_seeds_for(
     return {_catalog_repo_key(project): seed}
 
 
+# A present key with no project denotes more than one match.
+_ProjectIndex = dict[str, PortfolioTruthProject | None]
+
+
 def _index_projects(
     snapshot: PortfolioTruthSnapshot,
-) -> tuple[dict[str, PortfolioTruthProject], dict[str, PortfolioTruthProject]]:
-    """Index projects by GitHub slug and by display name (mirrors risk keying)."""
-    by_slug: dict[str, PortfolioTruthProject] = {}
-    by_name: dict[str, PortfolioTruthProject] = {}
+) -> tuple[_ProjectIndex, _ProjectIndex]:
+    by_slug: _ProjectIndex = {}
+    by_name: _ProjectIndex = {}
     for project in snapshot.projects:
-        if project.identity.repo_full_name:
-            by_slug[project.identity.repo_full_name] = project
-        by_name[project.identity.display_name] = project
+        slug = project.identity.repo_full_name.casefold()
+        if slug:
+            by_slug[slug] = None if slug in by_slug else project
+        name = project.identity.display_name
+        by_name[name] = None if name in by_name else project
     return by_slug, by_name
 
 
 def _resolve_project(
     proposal: AutomationProposal,
-    by_slug: dict[str, PortfolioTruthProject],
-    by_name: dict[str, PortfolioTruthProject],
+    by_slug: _ProjectIndex,
+    by_name: _ProjectIndex,
 ) -> PortfolioTruthProject | None:
-    if proposal.repo_full_name and proposal.repo_full_name in by_slug:
-        return by_slug[proposal.repo_full_name]
+    if proposal.repo_full_name:
+        return by_slug.get(proposal.repo_full_name.casefold())
     return by_name.get(proposal.display_name)
 
 
@@ -186,6 +192,15 @@ def execute_approved_proposals(
 
     for proposal in executable_proposals(proposals):
         project = _resolve_project(proposal, by_slug, by_name)
+        if project is None:
+            ambiguous = (
+                proposal.repo_full_name.casefold() in by_slug
+                if proposal.repo_full_name
+                else proposal.display_name in by_name
+            )
+            detail = "project-ambiguous" if ambiguous else "project-not-found"
+            results.append(ExecutionResult(proposal.proposal_id, "skipped", detail))
+            continue
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
@@ -220,7 +235,7 @@ def execute_approved_proposals(
 
 def _dispatch_proposal(
     proposal: AutomationProposal,
-    project: PortfolioTruthProject | None,
+    project: PortfolioTruthProject,
     *,
     workspace_root: Path,
     catalog_path: Path,
@@ -231,13 +246,9 @@ def _dispatch_proposal(
 ) -> ExecutionResult:
     """Route one APPROVED proposal to the right executor entry point.
 
-    Returns a ``skipped`` result for the policy cases (no matching project, a
-    context-PR without a GitHub slug, an unknown action); otherwise it builds
-    fresh content and calls the executor, whose own result/exception it surfaces.
+    Returns a ``skipped`` result for a context-PR without a GitHub slug or an
+    unknown action. Otherwise it builds fresh content and calls the executor.
     """
-    if project is None:
-        return ExecutionResult(proposal.proposal_id, "skipped", "project-not-found")
-
     if proposal.action_type in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
         authority_reason = checkout_authority_blocker(
             project,
