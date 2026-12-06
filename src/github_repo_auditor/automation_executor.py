@@ -170,7 +170,7 @@ def execute_context_pr(
         "<apply managed-context change>",
         "git add -A",
         f"git commit -m {plan.commit_message!r}",
-        f"git push -u origin {branch}",
+        f"git push <verified push URL> refs/heads/{branch}:refs/heads/{branch}",
         f"gh pr create --repo {gh_repo} --base {default_branch} --head {branch} ...",
     ]
 
@@ -192,6 +192,9 @@ def execute_context_pr(
                 "skipped",
                 f"push-destination-mismatch:{destination or 'unknown'}",
             )
+    # Push to the URLs just verified, never to the remote name: a remote that
+    # changed after verification must not receive the push.
+    verified_urls = tuple(urls)
 
     if dry_run:
         return ExecutionResult(
@@ -224,10 +227,11 @@ def execute_context_pr(
             proposal.proposal_id, "failed", f"apply-change: {error}".strip()
         )
 
+    refspec = f"refs/heads/{branch}:refs/heads/{branch}"
     for args in (
         ["git", "add", "-A"],
         ["git", "commit", "-m", plan.commit_message],
-        ["git", "push", "-u", "origin", branch],
+        *(["git", "push", url, refspec] for url in verified_urls),
     ):
         result = runner(args, plan.repo_path)
         if result.returncode != 0:

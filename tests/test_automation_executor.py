@@ -289,7 +289,12 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
         ["git", "checkout", "-b", "auto/context-repo"],
         ["git", "add", "-A"],
         ["git", "commit", "-m", "docs: refresh managed context block"],
-        ["git", "push", "-u", "origin", "auto/context-repo"],
+        [
+            "git",
+            "push",
+            "https://github.com/owner/Repo.git",
+            "refs/heads/auto/context-repo:refs/heads/auto/context-repo",
+        ],
         [
             "gh",
             "pr",

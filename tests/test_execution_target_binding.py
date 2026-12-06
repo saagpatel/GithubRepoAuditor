@@ -275,3 +275,31 @@ def test_legacy_proposal_without_truth_version_still_runs(tmp_path: Path) -> Non
     )
 
     assert result.outcome == "applied"
+
+
+class ShiftingRunner(FakeRunner):
+    """Answers the first push-URL lookup with the approved repo, later ones with a fork."""
+
+    def __call__(self, args: list[str], cwd: Path) -> CommandResult:
+        if args[:3] == ["git", "remote", "get-url"] and self.ran(
+            "git", "remote", "get-url"
+        ):
+            self.calls.append(list(args))
+            return CommandResult(0, "https://github.com/fork-owner/Repo.git\n", "")
+        return super().__call__(args, cwd)
+
+
+def test_push_uses_the_verified_url_not_a_re_resolved_remote(tmp_path: Path) -> None:
+    runner = ShiftingRunner("https://github.com/owner/Repo.git")
+
+    result = execute_context_pr(
+        _proposal(), _plan(tmp_path), dry_run=False, runner=runner
+    )
+
+    assert result.outcome == "applied"
+    pushes = runner.ran("git", "push")
+    assert pushes, "expected a push"
+    for push in pushes:
+        assert "origin" not in push
+        assert "https://github.com/owner/Repo.git" in push
+    assert len(runner.ran("git", "remote", "get-url")) == 1
