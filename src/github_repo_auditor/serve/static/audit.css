@@ -413,6 +413,7 @@ code {
 }
 .state-banner--malformed,
 .state-banner--unavailable,
+.state-banner--unsupported,
 .state-message--error {
 	border-inline-start-color: var(--risk);
 	background: #fff5f5;

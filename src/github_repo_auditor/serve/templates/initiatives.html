@@ -34,7 +34,7 @@
 </div>
 
 {% if data_state != 'available' %}
-<p class="state-banner state-banner--{{ data_state }}" role="{% if data_state in ['malformed', 'unavailable'] %}alert{% else %}status{% endif %}">
+<p class="state-banner state-banner--{{ data_state }}" role="{% if data_state in ['malformed', 'unavailable', 'unsupported'] %}alert{% else %}status{% endif %}">
   <strong>Portfolio context: {{ data_state|title }}.</strong> {{ data_message }}
 </p>
 {% endif %}

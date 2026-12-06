@@ -14,6 +14,7 @@ pytest.importorskip("jinja2", reason="[serve] extra not installed")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION  # noqa: E402
 from github_repo_auditor.serve.app import create_app  # noqa: E402
 
 # ── Repo fixture helpers (mirror test_initiatives_routes.py) ────────────────
@@ -21,6 +22,10 @@ from github_repo_auditor.serve.app import create_app  # noqa: E402
 
 def _make_portfolio_truth(projects: list[dict]) -> dict:
     return {"generated_at": "2026-01-01T00:00:00", "projects": projects}
+
+
+def _make_current_portfolio_truth(projects: list[dict]) -> dict:
+    return {**_make_portfolio_truth(projects), "schema_version": SCHEMA_VERSION}
 
 
 def _bronze_repo(name: str) -> dict:
@@ -238,7 +243,7 @@ class TestInitiativesAcceptPost:
         """Valid form data → 200 HTML fragment containing '✓ Accepted'."""
         from github_repo_auditor.initiatives import Initiative
 
-        truth = _make_portfolio_truth([_bronze_repo("TargetRepo")])
+        truth = _make_current_portfolio_truth([_bronze_repo("TargetRepo")])
         (output_dir / "portfolio-truth-latest.json").write_text(json.dumps(truth))
 
         fake_initiative = Initiative(
@@ -278,7 +283,7 @@ class TestInitiativesAcceptPost:
         self, output_dir: Path, client: TestClient
     ) -> None:
         """repo_name not found in portfolio truth → 400 error fragment."""
-        truth = _make_portfolio_truth([_bronze_repo("ExistingRepo")])
+        truth = _make_current_portfolio_truth([_bronze_repo("ExistingRepo")])
         (output_dir / "portfolio-truth-latest.json").write_text(json.dumps(truth))
 
         resp = client.post(
@@ -297,7 +302,7 @@ class TestInitiativesAcceptPost:
         self, output_dir: Path, client: TestClient
     ) -> None:
         """Past deadline → 400 error fragment mentioning 'future'."""
-        truth = _make_portfolio_truth([_bronze_repo("RepoA")])
+        truth = _make_current_portfolio_truth([_bronze_repo("RepoA")])
         (output_dir / "portfolio-truth-latest.json").write_text(json.dumps(truth))
 
         resp = client.post(
@@ -317,7 +322,7 @@ class TestInitiativesAcceptPost:
     ) -> None:
         """target_tier <= current_tier → 400 error fragment."""
         # Silver repo is tier 2; setting target_tier=1 should fail
-        truth = _make_portfolio_truth([_silver_repo("SilverRepo")])
+        truth = _make_current_portfolio_truth([_silver_repo("SilverRepo")])
         (output_dir / "portfolio-truth-latest.json").write_text(json.dumps(truth))
 
         resp = client.post(
@@ -336,7 +341,7 @@ class TestInitiativesAcceptPost:
         self, output_dir: Path, client: TestClient
     ) -> None:
         """Successful accept writes the initiative to initiatives.json."""
-        truth = _make_portfolio_truth([_bronze_repo("PersistRepo")])
+        truth = _make_current_portfolio_truth([_bronze_repo("PersistRepo")])
         (output_dir / "portfolio-truth-latest.json").write_text(json.dumps(truth))
 
         resp = client.post(
@@ -359,7 +364,7 @@ class TestInitiativesAcceptPost:
         self, output_dir: Path, client: TestClient
     ) -> None:
         """Accepting the same repo twice overwrites the prior initiative (idempotent)."""
-        truth = _make_portfolio_truth([_bronze_repo("IdempotentRepo")])
+        truth = _make_current_portfolio_truth([_bronze_repo("IdempotentRepo")])
         (output_dir / "portfolio-truth-latest.json").write_text(json.dumps(truth))
 
         for _ in range(2):
@@ -383,7 +388,7 @@ class TestInitiativesAcceptPost:
         self, output_dir: Path, client: TestClient
     ) -> None:
         """XSS payload in repo_name is not reflected in the error response."""
-        truth = _make_portfolio_truth([_bronze_repo("SafeRepo")])
+        truth = _make_current_portfolio_truth([_bronze_repo("SafeRepo")])
         (output_dir / "portfolio-truth-latest.json").write_text(json.dumps(truth))
 
         xss = "<script>alert(1)</script>"

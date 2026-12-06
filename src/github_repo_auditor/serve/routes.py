@@ -14,6 +14,12 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
+from github_repo_auditor.portfolio_truth_io import (
+    TruthObjectError,
+    TruthPurpose,
+    UnsupportedTruthSchemaError,
+    load_truth,
+)
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 from github_repo_auditor.scoring_dimensions import display_dimension
 from github_repo_auditor.serve.runner import (
@@ -45,7 +51,9 @@ def _load_portfolio_truth(output_dir: Path) -> dict[str, Any]:
     return truth
 
 
-def _load_portfolio_truth_state(output_dir: Path) -> tuple[dict[str, Any], str, str]:
+def _load_portfolio_truth_state(
+    output_dir: Path, *, purpose: TruthPurpose = "read"
+) -> tuple[dict[str, Any], str, str]:
     """Load portfolio truth without collapsing failures into a clean empty state."""
     p = truth_latest_path(output_dir)
     if not p.exists():
@@ -55,8 +63,16 @@ def _load_portfolio_truth_state(output_dir: Path) -> tuple[dict[str, Any], str, 
             "No portfolio truth snapshot exists in this output directory.",
         )
     try:
-        payload = json.loads(p.read_text())
-    except json.JSONDecodeError:
+        payload = load_truth(p, purpose=purpose)
+    except UnsupportedTruthSchemaError as exc:
+        return {}, "unsupported", str(exc)
+    except TruthObjectError:
+        return (
+            {},
+            "malformed",
+            "The portfolio truth snapshot has an invalid root shape.",
+        )
+    except ValueError:
         return (
             {},
             "malformed",
@@ -64,12 +80,6 @@ def _load_portfolio_truth_state(output_dir: Path) -> tuple[dict[str, Any], str, 
         )
     except OSError:
         return {}, "unavailable", "The portfolio truth snapshot could not be read."
-    if not isinstance(payload, dict):
-        return (
-            {},
-            "malformed",
-            "The portfolio truth snapshot has an invalid root shape.",
-        )
     return payload, "loaded", ""
 
 
@@ -300,7 +310,8 @@ async def repo_detail(request: Request, name: str) -> HTMLResponse:
                 "repo": None,
                 "name": name,
                 "history": [],
-                "error": f"Repo '{name}' not found in portfolio truth snapshot.",
+                "error": load_message
+                or f"Repo '{name}' not found in portfolio truth snapshot.",
                 "data_state": load_state,
                 "data_message": load_message,
             },
@@ -1044,7 +1055,7 @@ async def initiatives_suggestions(
     )
 
     output_dir = _output_dir(request)
-    truth, truth_state, _truth_message = _load_portfolio_truth_state(output_dir)
+    truth, truth_state, truth_message = _load_portfolio_truth_state(output_dir)
 
     if truth_state == "missing":
         return templates.TemplateResponse(
@@ -1064,7 +1075,11 @@ async def initiatives_suggestions(
             {
                 "suggestions": [],
                 "cost_usd": 0.0,
-                "error": "The portfolio truth snapshot is unreadable or malformed. No suggestions were generated.",
+                "error": (
+                    f"{truth_message} No suggestions were generated."
+                    if truth_state == "unsupported"
+                    else "The portfolio truth snapshot is unreadable or malformed. No suggestions were generated."
+                ),
             },
         )
 
@@ -1123,7 +1138,9 @@ async def accept_initiative_route(
     from github_repo_auditor.suggest_initiatives import accept_suggestion
 
     output_dir = _output_dir(request)
-    truth, truth_state, _truth_message = _load_portfolio_truth_state(output_dir)
+    truth, truth_state, truth_message = _load_portfolio_truth_state(
+        output_dir, purpose="write"
+    )
 
     if truth_state == "missing":
         return HTMLResponse(
@@ -1132,8 +1149,13 @@ async def accept_initiative_route(
         )
 
     if truth_state != "loaded":
+        error_message = (
+            truth_message
+            if truth_state == "unsupported"
+            else "failed to read portfolio truth."
+        )
         return HTMLResponse(
-            '<div class="suggestion-card accept-error">Error: failed to read portfolio truth.</div>',
+            f'<div class="suggestion-card accept-error">Error: {_escape(error_message)}</div>',
             status_code=400,
         )
 
@@ -1312,22 +1334,18 @@ async def initiative_gap(
 
     # Load portfolio-truth
     projects_by_name: dict[str, dict[str, Any]] = {}
-    truth_path = truth_latest_path(output_dir)
-    if truth_path.exists():
-        try:
-            truth = json.loads(truth_path.read_text())
-            for p in truth.get("projects", []):
-                name = (p.get("identity") or {}).get("display_name") or ""
-                if name:
-                    projects_by_name[name] = p
-        except (json.JSONDecodeError, OSError):
-            # The route raises a 404 below when truth data cannot be loaded.
-            pass
+    truth, truth_state, truth_message = _load_portfolio_truth_state(output_dir)
+    if truth_state == "loaded":
+        for project in truth.get("projects", []):
+            name = (project.get("identity") or {}).get("display_name") or ""
+            if name:
+                projects_by_name[name] = project
 
     repo = projects_by_name.get(repo_name)
     if repo is None:
         raise HTTPException(
-            status_code=404, detail=f"Repo '{repo_name}' not found in portfolio-truth"
+            status_code=404,
+            detail=truth_message or f"Repo '{repo_name}' not found in portfolio-truth",
         )
 
     if target not in (1, 2, 3, 4):

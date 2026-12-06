@@ -17,7 +17,7 @@
 </div>
 
 <div id="dashboard-body">
-  <div class="state-banner state-banner--{{ data_state }}" role="{% if data_state in ['malformed', 'unavailable'] %}alert{% else %}status{% endif %}">
+  <div class="state-banner state-banner--{{ data_state }}" role="{% if data_state in ['malformed', 'unavailable', 'unsupported'] %}alert{% else %}status{% endif %}">
     <strong>Data status: {{ data_state|replace('-', ' ')|title }}.</strong>
     {{ data_message }}
     {% if coverage.scanned is not none %}
