@@ -418,8 +418,10 @@ def test_no_module_parses_truth_files_outside_the_loader() -> None:
     """
     import ast
 
-    src = Path(__file__).resolve().parents[1] / "src" / "github_repo_auditor"
+    root = Path(__file__).resolve().parents[1]
+    src = root / "src" / "github_repo_auditor"
     allowed = {
+        "build_demo_artifacts.py",  # Decodes the committed sample audit report.
         "portfolio_truth_io.py",
         "portfolio_truth_publish.py",
         "portfolio_truth_validate.py",
@@ -431,7 +433,7 @@ def test_no_module_parses_truth_files_outside_the_loader() -> None:
     }
     truth_markers = ("truth_latest_path", "TRUTH_LATEST_FILENAME", "portfolio-truth")
     offenders: list[str] = []
-    for path in sorted(src.rglob("*.py")):
+    for path in sorted([*src.rglob("*.py"), *(root / "scripts").rglob("*.py")]):
         if path.name in allowed:
             continue
         text = path.read_text()
@@ -446,13 +448,105 @@ def test_no_module_parses_truth_files_outside_the_loader() -> None:
                 and isinstance(node.func.value, ast.Name)
                 and node.func.value.id == "json"
             ):
-                offenders.append(f"{path.relative_to(src)}:{node.lineno}")
+                offenders.append(f"{path.relative_to(root)}:{node.lineno}")
     assert offenders == [], (
         "Truth files must be read through portfolio_truth_io.load_truth; "
         f"direct json parsing found at {offenders}. If a module parses an "
         "unrelated JSON file, route that read through a helper outside it or "
         "add a justified allowlist entry."
     )
+
+
+PRIVATE_LABEL = "example-private-project"
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        {"label": PRIVATE_LABEL},
+        [PRIVATE_LABEL],
+        PRIVATE_LABEL,
+        f"0.13.0-{PRIVATE_LABEL}",
+    ],
+)
+def test_unsupported_error_never_echoes_snapshot_content(
+    tmp_path: Path, version: object
+) -> None:
+    path = _write_latest(tmp_path, _truth(None, "Alpha") | {"schema_version": version})
+
+    for purpose in ("read", "write"):
+        with pytest.raises(UnsupportedTruthSchemaError) as excinfo:
+            load_truth(path, purpose=purpose)  # type: ignore[arg-type]
+        assert PRIVATE_LABEL not in str(excinfo.value)
+
+
+def test_unsupported_error_still_names_a_well_formed_version(tmp_path: Path) -> None:
+    path = _write_latest(tmp_path, _truth(FUTURE_VERSION, "Alpha"))
+
+    with pytest.raises(UnsupportedTruthSchemaError) as excinfo:
+        load_truth(path, purpose="write")
+    assert FUTURE_VERSION in str(excinfo.value)
+
+
+def test_security_gate_does_not_print_rejected_version_content(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from github_repo_auditor.app.security_modes import run_security_gate_mode
+
+    _write_latest(
+        tmp_path, _truth(None, "Alpha") | {"schema_version": {"label": PRIVATE_LABEL}}
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        run_security_gate_mode(SimpleNamespace(output_dir=str(tmp_path), json=False))
+
+    assert excinfo.value.code not in (0, None)
+    captured = capsys.readouterr()
+    assert PRIVATE_LABEL not in captured.out + captured.err
+
+
+def test_publisher_refusal_does_not_echo_prior_version_content(tmp_path: Path) -> None:
+    from github_repo_auditor.portfolio_truth_publish import (
+        PortfolioTruthPublishError,
+        publish_portfolio_truth,
+    )
+
+    workspace = tmp_path / "workspace"
+    (workspace / "Alpha").mkdir(parents=True)
+    output_dir = tmp_path / "output"
+    _write_latest(output_dir, _truth(None, "Alpha") | {"schema_version": PRIVATE_LABEL})
+
+    with pytest.raises(PortfolioTruthPublishError) as excinfo:
+        publish_portfolio_truth(
+            workspace_root=workspace,
+            output_dir=output_dir,
+            registry_output=workspace / "project-registry.md",
+            portfolio_report_output=workspace / "PORTFOLIO-AUDIT-REPORT.md",
+            include_notion=False,
+            now=datetime(2026, 12, 1, 12, tzinfo=timezone.utc),
+        )
+    assert PRIVATE_LABEL not in str(excinfo.value)
+
+
+def test_proof_package_validator_does_not_echo_version_content(tmp_path: Path) -> None:
+    import importlib.util
+
+    script = (
+        Path(__file__).resolve().parents[1] / "scripts" / "validate_proof_package.py"
+    )
+    spec = importlib.util.spec_from_file_location("validate_proof_package", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _write_latest(tmp_path, _truth(None, "Alpha") | {"schema_version": [PRIVATE_LABEL]})
+
+    errors = module.validate_truth_currency(
+        {"artifacts": [{"path": "portfolio-truth-latest.json"}]},
+        tmp_path / "proof-package.json",
+    )
+
+    assert errors
+    assert not any(PRIVATE_LABEL in error for error in errors)
 
 
 def test_subprocess_guard_fixture_is_active(no_subprocess: None) -> None:

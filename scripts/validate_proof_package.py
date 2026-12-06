@@ -8,7 +8,6 @@ references so proof packages stay easy to inspect without becoming a platform.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +24,12 @@ from github_repo_auditor.portfolio_truth_types import (  # noqa: E402
     SCHEMA_VERSION as PRODUCER_TRUTH_SCHEMA_VERSION,
 )
 from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME  # noqa: E402
+from github_repo_auditor.json_io import read_json  # noqa: E402
+from github_repo_auditor.portfolio_truth_io import (  # noqa: E402
+    TruthObjectError,
+    describe_schema_version,
+    read_truth_object,
+)
 
 ALLOWED_STATUSES = {"passed", "failed", "partial", "stale"}
 # Portfolio Command Center reads a snapshot older than this as aging, then
@@ -48,8 +53,7 @@ REQUIRED_CLAIM_FIELDS = {"id", "statement", "status", "evidence"}
 
 
 def _load_manifest(path: Path) -> dict[str, Any]:
-    with path.open(encoding="utf-8") as handle:
-        data = json.load(handle)
+    data = read_json(path)
     if not isinstance(data, dict):
         raise ValueError("manifest must be a JSON object")
     return data
@@ -120,18 +124,21 @@ def validate_truth_currency(manifest: dict[str, Any], path: Path) -> list[str]:
     now = datetime.now(timezone.utc)
     for declared_path, resolved in truth_artifacts:
         try:
-            snapshot = json.loads(resolved.read_text(encoding="utf-8"))
+            snapshot = read_truth_object(resolved)
+        except TruthObjectError:
+            errors.append(f"truth artifact is not a JSON object: {declared_path}")
+            continue
         except (OSError, ValueError) as exc:
             errors.append(f"truth artifact unreadable: {declared_path} ({exc})")
-            continue
-        if not isinstance(snapshot, dict):
-            errors.append(f"truth artifact is not a JSON object: {declared_path}")
             continue
 
         schema_version = snapshot.get("schema_version")
         if schema_version != PRODUCER_TRUTH_SCHEMA_VERSION:
+            declared = describe_schema_version(
+                schema_version, missing="schema_version" not in snapshot
+            )
             errors.append(
-                f"{declared_path} declares schema_version {schema_version!r}; "
+                f"{declared_path} declares schema_version {declared}; "
                 f"the producer currently emits {PRODUCER_TRUTH_SCHEMA_VERSION!r}"
             )
 
