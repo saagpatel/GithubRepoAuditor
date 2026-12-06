@@ -914,8 +914,8 @@ def build_materialization_context(
     """Load catalog, registry, Notion context, and workspace discovery once."""
     now = normalize_report_clock(now or datetime.now(timezone.utc))
     catalog_data = load_portfolio_catalog(catalog_path)
-    catalog_data["generated"] = load_generated_defaults(
-        Path(catalog_data["path"]), catalog_data["warnings"]
+    catalog_data["generated"], catalog_data["generated_input"] = (
+        load_generated_defaults(Path(catalog_data["path"]), catalog_data["warnings"])
     )
     legacy_rows = load_legacy_registry_rows(legacy_registry_path)
     notion_context = load_safe_notion_project_context(now=now) if include_notion else {}
@@ -1183,6 +1183,7 @@ def build_portfolio_truth_snapshot(
         inputs=build_input_envelope(
             workspace_root=workspace_root.as_posix(),
             catalog_path=catalog_data.get("path"),
+            generated_input=catalog_data.get("generated_input"),
             now=now,
             include_notion=include_notion,
             notion_context_rows=len(notion_context),
@@ -1292,6 +1293,7 @@ def _merge_supplementary_discoveries(
         merged.append(
             {
                 **project,
+                "observed_path": project["path"],
                 "path": supplement["path"],
                 "top_level_dir": supplement["top_level_dir"],
                 "group_entry": supplement["group_entry"],
@@ -1497,9 +1499,15 @@ def _build_truth_project(
         default_branch=str(raw_project.get("default_branch") or ""),
     )
 
+    observed_path = raw_project.get("observed_path", "")
     generated = catalog_data.get("generated", {}).get(
-        generated_identity_key(identity), {}
+        generated_identity_key(identity, observed_path), {}
     )
+    if generated and observed_path:
+        provenance["identity.observed_path"] = {
+            "source": "workspace",
+            "detail": observed_path,
+        }
     declared_values = {
         "owner": _select_declared("owner", repo_entry, group_entry, provenance),
         "team": _select_declared("team", repo_entry, group_entry, provenance),

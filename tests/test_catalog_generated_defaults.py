@@ -12,12 +12,21 @@ review_cadence, intended_disposition, category and tool_provenance.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+from github_repo_auditor import portfolio_truth_reconcile
+from github_repo_auditor.portfolio_truth_precedence import (
+    PRECEDENCE_MATRIX,
+    build_precedence_matrix,
+)
+from github_repo_auditor.portfolio_truth_validate import validate_truth_snapshot
 from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
 
 NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
@@ -168,28 +177,151 @@ def test_operator_group_wins_over_generated(snapshot) -> None:
     assert _source(inner, "review_cadence") == "catalog_group"
 
 
-def test_missing_generated_file_changes_nothing(tmp_path: Path) -> None:
-    def build(with_generated: bool):
-        root = tmp_path / ("with" if with_generated else "without")
-        workspace = root / "workspace"
-        workspace.mkdir(parents=True)
-        _plain_dir(workspace / "Plain")
-        config = root / "config"
-        config.mkdir()
-        catalog = config / "portfolio-catalog.yaml"
-        catalog.write_text(OPERATOR_CATALOG)
-        if with_generated:
-            (config / "portfolio-catalog.generated.yaml").write_text("repos: {}\n")
-        result = build_portfolio_truth_snapshot(
-            workspace_root=workspace,
-            catalog_path=catalog,
-            include_notion=False,
-            now=NOW,
-        )
-        (project,) = result.snapshot.projects
-        return project.declared, project.provenance
+def _build(workspace: Path, catalog: Path):
+    return build_portfolio_truth_snapshot(
+        workspace_root=workspace, catalog_path=catalog, include_notion=False, now=NOW
+    ).snapshot
 
-    assert build(True) == build(False)
+
+def test_missing_generated_file_changes_nothing(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    workspace = Path("workspace")
+    _plain_dir(workspace / "Plain")
+    os.utime(workspace / "Plain/README.md", (NOW.timestamp(), NOW.timestamp()))
+    catalog = Path("portfolio-catalog.yaml")
+    catalog.write_text(OPERATOR_CATALOG)
+
+    snapshot = _build(workspace, catalog)
+    serialized = (
+        json.dumps(snapshot.to_dict(), indent=2, sort_keys=True) + "\n"
+    ).encode()
+    assert b"catalog_generated" not in serialized
+    assert snapshot.precedence_matrix == PRECEDENCE_MATRIX
+    assert set(snapshot.inputs) == {"catalog", "workspace", "notion"}
+    # Complete publisher-format snapshot from origin/main (291efa7), same fixture.
+    assert hashlib.sha256(serialized).hexdigest() == (
+        "8aa4c38d8bdcafbc289a0f9f5e94938d3c34959858693d518dd26d08d7c3d5fb"
+    )
+    catalog.with_suffix(".generated.yaml").write_text("repos: {}\n")
+    assert _build(workspace, catalog).projects == snapshot.projects
+
+
+@pytest.mark.parametrize(
+    ("field", "detail"),
+    [("declared.owner", "dir:Plain"), ("declared.category", "dir:Other")],
+)
+def test_generated_provenance_is_bound_to_field_and_project(tmp_path, field, detail):
+    workspace = tmp_path / "workspace"
+    _plain_dir(workspace / "Plain")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(OPERATOR_CATALOG)
+    (tmp_path / "catalog.generated.yaml").write_text(
+        "repos: {dir:Plain: {category: fun}}"
+    )
+    snapshot = _build(workspace, catalog)
+    (project,) = snapshot.projects
+    validate_truth_snapshot(snapshot)
+    assert project.provenance["declared.category"] == {
+        "source": "catalog_generated",
+        "detail": "dir:Plain",
+    }
+
+    project.provenance[field] = {"source": "catalog_generated", "detail": detail}
+    with pytest.raises(ValueError, match="catalog_generated"):
+        validate_truth_snapshot(snapshot)
+
+
+def test_operator_only_provenance_cannot_enable_generated_matrix(tmp_path):
+    workspace = tmp_path / "workspace"
+    _plain_dir(workspace / "Plain")
+    snapshot = _build(workspace, tmp_path / "catalog.yaml")
+    (project,) = snapshot.projects
+    project.provenance["declared.owner"] = {
+        "source": "catalog_generated",
+        "detail": "dir:Plain",
+    }
+    assert build_precedence_matrix(snapshot.projects) == PRECEDENCE_MATRIX
+
+
+def test_invalid_identity_discards_even_valid_generated_entries(tmp_path):
+    workspace = tmp_path / "workspace"
+    _plain_dir(workspace / "Plain")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(OPERATOR_CATALOG)
+    sidecar = tmp_path / "catalog.generated.yaml"
+    sidecar.write_text("repos: {dir:Plain: {category: fun}, invalid: {category: fun}}")
+    snapshot = _build(workspace, catalog)
+    assert any(
+        sidecar.name in warning and "invalid identity" in warning
+        for warning in snapshot.warnings
+    )
+    (project,) = snapshot.projects
+    assert project.declared.category != "fun"
+    assert _source(project, "category") != "catalog_generated"
+
+
+@pytest.mark.parametrize(
+    ("kind", "create"), [("dir", _plain_dir), ("local", _git_repo)]
+)
+def test_supplementary_generated_key_requires_observed_path(
+    tmp_path, monkeypatch, kind, create
+):
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "DEFAULT_SUPPLEMENTARY",
+        [
+            {"display_name": name, "canonical_key": f"supp:{name}"}
+            for name in ("Seen", "Absent")
+        ],
+    )
+    workspace = tmp_path / "workspace"
+    create(workspace / "Nested" / "Seen")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {Seen: {owner: operator}, Absent: {owner: operator}}")
+    (tmp_path / "catalog.generated.yaml").write_text(
+        f"repos: {{{kind}:Nested/Seen: {{category: fun}}, dir:Absent: {{category: fun}}, "
+        "dir:supp:Absent: {category: fun}}"
+    )
+    snapshot = _build(workspace, catalog)
+    projects = {project.identity.path: project for project in snapshot.projects}
+    seen = projects["supp:Seen"]
+    assert seen.declared.category == "fun"
+    assert seen.provenance["declared.category"]["detail"] == f"{kind}:Nested/Seen"
+    absent = projects["supp:Absent"]
+    assert _source(absent, "category") != "catalog_generated"
+    validate_truth_snapshot(snapshot)
+    seen.provenance["declared.category"]["detail"] = f"{kind}:Elsewhere/Seen"
+    with pytest.raises(ValueError, match="catalog_generated"):
+        validate_truth_snapshot(snapshot)
+
+
+def test_generated_input_hashes_the_bytes_parsed(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    _plain_dir(workspace / "Plain")
+    catalog = tmp_path / "inventory.yaml"
+    catalog.write_text(OPERATOR_CATALOG)
+    sidecar = tmp_path / "inventory.generated.yaml"
+    original = b"repos: {dir:Plain: {category: fun}}\r\n"
+    sidecar.write_bytes(original)
+    discover = portfolio_truth_reconcile.discover_workspace_projects
+
+    def replace_after_catalog_load(*args, **kwargs):
+        sidecar.write_bytes(b"repos: {}\n")
+        return discover(*args, **kwargs)
+
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "discover_workspace_projects",
+        replace_after_catalog_load,
+    )
+    snapshot = _build(workspace, catalog)
+    (project,) = snapshot.projects
+    assert project.declared.category == "fun"
+    assert snapshot.inputs["catalog_generated"] == {
+        "path": sidecar.name,
+        "sha256": hashlib.sha256(original).hexdigest(),
+    }
+    validate_truth_snapshot(snapshot)
 
 
 def test_malformed_generated_file_is_ignored_with_a_warning(tmp_path: Path) -> None:

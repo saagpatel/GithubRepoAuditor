@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -60,7 +61,7 @@ def _declared_operating_path(entry: dict[str, Any]) -> str:
     ).lower()
 
 
-def _load_catalog_yaml(path: Path) -> Any:
+def _parse_catalog_yaml(text: str) -> Any:
     import yaml
 
     class UniqueKeyLoader(yaml.SafeLoader):
@@ -86,7 +87,7 @@ def _load_catalog_yaml(path: Path) -> Any:
         yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
     )
 
-    return yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+    return yaml.load(text, Loader=UniqueKeyLoader)
 
 
 def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
@@ -118,7 +119,7 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
         }
 
     try:
-        loaded = _load_catalog_yaml(catalog_path) or {}
+        loaded = _parse_catalog_yaml(catalog_path.read_text(encoding="utf-8")) or {}
     except UnicodeDecodeError as exc:
         return {
             "path": str(catalog_path),
@@ -198,50 +199,55 @@ def _normalize_generated_key(key: object) -> str:
     return ""
 
 
-def generated_identity_key(identity: IdentityFields) -> str:
+def generated_identity_key(identity: IdentityFields, observed_path: str = "") -> str:
     """Return the sidecar key for an observed identity, or empty for a synthetic row."""
     if identity.repo_full_name:
         return _normalize_generated_key(f"remote:{identity.repo_full_name}")
-    if identity.top_level_dir == "supplementary" and identity.path.startswith("supp:"):
-        return ""
+    path = identity.path
+    if identity.top_level_dir == "supplementary" and path.startswith("supp:"):
+        path = observed_path
     kind = "local" if identity.has_git else "dir"
-    return _normalize_generated_key(f"{kind}:{identity.path}")
+    return _normalize_generated_key(f"{kind}:{path}")
 
 
 def load_generated_defaults(
     catalog_path: Path, warnings: list[str]
-) -> dict[str, dict[str, str]]:
+) -> tuple[dict[str, dict[str, str]], dict[str, str] | None]:
     if not catalog_path.name:
-        return {}
+        return {}, None
     path = catalog_path.with_name(f"{catalog_path.stem}.generated.yaml")
     try:
-        loaded = _load_catalog_yaml(path)
+        contents = path.read_bytes()
+        loaded = _parse_catalog_yaml(contents.decode("utf-8"))
     except (FileNotFoundError, ImportError):
-        return {}
+        return {}, None
     except Exception as exc:
         # SafeLoader constructors can also raise built-in errors on malformed scalars.
         warnings.append(
             f"Ignored generated catalog {path.name} ({type(exc).__name__})."
         )
-        return {}
+        return {}, None
 
+    evidence = {"path": path.name, "sha256": hashlib.sha256(contents).hexdigest()}
     if not isinstance(loaded, dict) or not isinstance(loaded.get("repos"), dict):
         warnings.append(
             f"Ignored generated catalog {path.name}: expected a repos mapping."
         )
-        return {}
+        return {}, evidence
 
     entries: dict[str, dict[str, str]] = {}
     for raw_key, entry in loaded["repos"].items():
         key = _normalize_generated_key(raw_key)
         if not key:
-            warnings.append(f"Ignored invalid identity key {raw_key!r} in {path.name}.")
-            continue
+            warnings.append(
+                f"Ignored generated catalog {path.name}: invalid identity key {raw_key!r}."
+            )
+            return {}, evidence
         if key in entries or not isinstance(entry, dict):
             warnings.append(
                 f"Ignored generated catalog {path.name}: duplicate or invalid entry for {key!r}."
             )
-            return {}
+            return {}, evidence
         entries[key] = {"catalog_key": key}
         for field, allowed in GENERATED_FIELD_ENUMS.items():
             value = entry.get(field)
@@ -249,7 +255,7 @@ def load_generated_defaults(
                 normalized := _normalize_enum(value, allowed)
             ):
                 entries[key][field] = normalized
-    return entries
+    return entries, evidence
 
 
 def _normalize_defaults(defaults: Any, errors: list[str]) -> dict[str, str]:

@@ -21,6 +21,7 @@ from github_repo_auditor.github_security_coverage import (
     _validate_remote_repository,
     validate_normalized_security_provider,
 )
+from github_repo_auditor.portfolio_catalog import generated_identity_key
 from github_repo_auditor.portfolio_checkout_authority import (
     validate_checkout_authority_envelope,
 )
@@ -43,7 +44,10 @@ from github_repo_auditor.portfolio_truth_metadata import (
     build_source_summary,
     build_warnings,
 )
-from github_repo_auditor.portfolio_truth_precedence import build_precedence_matrix
+from github_repo_auditor.portfolio_truth_precedence import (
+    GENERATED_PROVENANCE_FIELDS,
+    build_precedence_matrix,
+)
 from github_repo_auditor.portfolio_truth_provenance import (
     REQUIRED_PROJECT_PROVENANCE_KEYS,
 )
@@ -151,6 +155,24 @@ def validate_truth_snapshot(
             for field_name, source in project.provenance.items()
         ):
             raise ValueError(f"Project provenance for {key} is invalid.")
+        observed_path = project.provenance.get("identity.observed_path", {})
+        expected_key = generated_identity_key(
+            project.identity,
+            observed_path.get("detail", "")
+            if observed_path.get("source") == "workspace"
+            and project.provenance.get("derived.stack", {}).get("source")
+            == "workspace+supplementary-registry"
+            else "",
+        )
+        for field_name, source in project.provenance.items():
+            if source["source"] == "catalog_generated" and (
+                field_name not in GENERATED_PROVENANCE_FIELDS
+                or not expected_key
+                or source["detail"] != expected_key
+            ):
+                raise ValueError(
+                    f"Invalid catalog_generated provenance for {key} {field_name}."
+                )
         missing_provenance = sorted(
             REQUIRED_PROJECT_PROVENANCE_KEYS - project.provenance.keys()
         )
@@ -712,7 +734,13 @@ def _validate_snapshot_inputs(
     allow_synthetic_security_matrix: bool,
 ) -> None:
     inputs = snapshot.inputs
-    allowed_input_keys = {"catalog", "workspace", "notion", "github_security"}
+    allowed_input_keys = {
+        "catalog",
+        "catalog_generated",
+        "workspace",
+        "notion",
+        "github_security",
+    }
     if (
         not isinstance(inputs, dict)
         or not {
@@ -741,6 +769,18 @@ def _validate_snapshot_inputs(
         )
     ):
         raise ValueError("PortfolioTruth catalog input is invalid.")
+    if "catalog_generated" in inputs:
+        generated = inputs["catalog_generated"]
+        if (
+            not isinstance(generated, dict)
+            or set(generated) != {"path", "sha256"}
+            or not isinstance(generated["path"], str)
+            or Path(generated["path"]).name != generated["path"]
+            or not generated["path"].endswith(".generated.yaml")
+            or not isinstance(generated["sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", generated["sha256"]) is None
+        ):
+            raise ValueError("PortfolioTruth generated catalog input is invalid.")
     if not isinstance(workspace, dict) or workspace != {
         "source_id": "projects-root",
         "observed_at": generated_at,

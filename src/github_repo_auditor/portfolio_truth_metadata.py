@@ -166,6 +166,7 @@ def build_input_envelope(
     *,
     workspace_root: str,
     catalog_path: str | Path | None,
+    generated_input: dict[str, str] | None = None,
     now: datetime,
     include_notion: bool,
     notion_context_rows: int,
@@ -208,6 +209,8 @@ def build_input_envelope(
             ),
         },
     }
+    if generated_input is not None:
+        inputs["catalog_generated"] = generated_input
     if security_coverage_metadata:
         github_security = dict(security_coverage_metadata)
         produced_at = github_security.get("produced_at")

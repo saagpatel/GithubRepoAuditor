@@ -7,6 +7,10 @@ from collections.abc import Sequence
 from github_repo_auditor.portfolio_catalog import GENERATED_FIELD_ENUMS
 from github_repo_auditor.portfolio_truth_types import PortfolioTruthProject
 
+GENERATED_PROVENANCE_FIELDS = frozenset(
+    f"declared.{field}" for field in GENERATED_FIELD_ENUMS
+)
+
 PRECEDENCE_MATRIX: dict[str, list[str]] = {
     "declared.owner": ["catalog_repo", "catalog_group"],
     "declared.team": ["catalog_repo", "catalog_group"],
@@ -65,9 +69,10 @@ def build_precedence_matrix(
     if any(
         source["source"] == "catalog_generated"
         for project in projects
-        for source in project.provenance.values()
+        for field, source in project.provenance.items()
+        if field in GENERATED_PROVENANCE_FIELDS
     ):
-        for field in GENERATED_FIELD_ENUMS:
-            sources = matrix[f"declared.{field}"]
+        for field in GENERATED_PROVENANCE_FIELDS:
+            sources = matrix[field]
             sources.insert(sources.index("catalog_group") + 1, "catalog_generated")
     return matrix
