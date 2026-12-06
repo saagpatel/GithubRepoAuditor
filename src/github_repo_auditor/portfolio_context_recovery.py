@@ -391,25 +391,15 @@ def _infer_disposition(project: PortfolioTruthProject) -> str:
 def generated_project_key(
     project: PortfolioTruthProject, workspace_root: Path | None = None
 ) -> str:
-    """Use the observed checkout path when discovery adopted a registry identity."""
-    identity = project.identity
-    observed_path = ""
-    if (
-        project.provenance.get("derived.stack", {}).get("source")
-        == "workspace+supplementary-registry"
-    ):
-        evidence = project.provenance.get("identity.observed_path", {})
-        if evidence.get("source") == "workspace":
-            observed_path = evidence.get("detail", "")
-        elif workspace_root is not None:
-            # Older snapshots only kept path provenance after a seed existed.
-            state = project.repository_state
-            topology = state.get("topology") or {}
-            local = state.get("local") or {}
-            path = topology.get("configured_path") or local.get("path")
-            if isinstance(path, str) and Path(path).is_relative_to(workspace_root):
-                observed_path = Path(path).relative_to(workspace_root).as_posix()
-    return generated_identity_key(identity, observed_path)
+    """Return the generated-defaults key the reader uses for ``project``.
+
+    Supplementary identities get no key under the 0.12 contract, so recovery and
+    proposals never write defaults for them (by design; they take defaults under
+    the 0.13 identity contract). ``workspace_root`` is accepted for callers'
+    convenience and not needed for the key.
+    """
+    del workspace_root
+    return generated_identity_key(project.identity)
 
 
 def check_generated_claims(

@@ -370,7 +370,12 @@ def test_queue_refuses_conflicting_seeds_only(env, second_slug, conflict):
 
 
 @pytest.mark.parametrize("kind", ["local", "dir"])
-def test_supplementary_seed_uses_observed_workspace_path(env, monkeypatch, kind):
+def test_supplementary_projects_are_never_seeded(env, monkeypatch, kind):
+    """By design under 0.12: supplementary identities take no generated defaults.
+
+    Recovery and approved catalog-seed proposals skip them, nothing is written,
+    and their snapshot stays exactly as it would be without a sidecar.
+    """
     workspace, catalog = env
     monkeypatch.setattr(
         "github_repo_auditor.portfolio_truth_reconcile.DEFAULT_SUPPLEMENTARY",
@@ -391,25 +396,25 @@ def test_supplementary_seed_uses_observed_workspace_path(env, monkeypatch, kind)
     original = catalog.read_bytes()
     projects = _build(workspace, catalog)
     assert {"supp:Seen", "supp:Absent"} <= projects.keys()
-    if kind == "local":
-        # Older snapshots only recorded this provenance if a seed already existed.
-        projects["supp:Seen"].provenance.pop("identity.observed_path", None)
+    baseline = projects["supp:Seen"]
+
+    merged = merge_generated_defaults(
+        catalog, [(projects["supp:Seen"], SEED), (projects["supp:Absent"], SEED)]
+    )
     proposals = [
         _proposal(action_type=ACTION_CATALOG_SEED, display_name=name, repo_full_name="")
         for name in ("Seen", "Absent")
     ]
     results, statuses = _apply_queue(workspace, catalog, projects.values(), proposals)
 
-    assert [r.outcome for r in results] == ["applied", "skipped"]
-    assert statuses == [STATUS_EXECUTED, STATUS_APPROVED]
-    key = f"{kind}:Team/Seen"
-    assert set(_generated_repos(catalog)) == {key}
-    seen = _build(workspace, catalog)["supp:Seen"]
-    assert seen.provenance["declared.review_cadence"] == {
-        "source": "catalog_generated",
-        "detail": key,
-    }
+    assert merged.written == []
+    assert [r.outcome for r in results] == ["skipped", "skipped"]
+    assert statuses == [STATUS_APPROVED, STATUS_APPROVED]
+    assert not _generated_path(catalog).exists()
     assert catalog.read_bytes() == original
+    reread = _build(workspace, catalog)["supp:Seen"]
+    assert reread.declared == baseline.declared
+    assert reread.provenance == baseline.provenance
 
 
 @pytest.mark.parametrize("old", ["null", "''", "sometimes"])
