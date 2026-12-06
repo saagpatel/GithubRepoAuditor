@@ -13,6 +13,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+- Report the last substantive change in local Git checkouts, with supplemental
+  activity details and a read-only TSV command.
+
 - Preserve missing workspace project keys as explicit inventory gaps across
   portfolio truth generations so consumers can surface incomplete scans.
 

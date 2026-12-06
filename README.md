@@ -352,6 +352,19 @@ decide whether each watch cycle should run full or incremental.
 For a full description of all flags grouped by workflow, see
 [docs/modes.md](docs/modes.md).
 
+### Last substantive change in local checkouts
+
+Run `python scripts/last_touch.py REPO [REPO ...]` or
+`python scripts/last_touch.py --root DIR --since-days 90` to print a TSV summary.
+The command examines up to 500 non-merge commits, skipping commits that only
+touch housekeeping files such as the root README or agent notes. A dependency
+bump needs a matching subject and can touch only lockfiles and their manifests.
+Mixed commits that touch a substantive file count as activity. Upstream dates
+come from local remote-tracking refs. Shallow checkouts report the newest commit
+without estimating substantive activity. The optional `active` column is blank
+when a substantive date is unavailable. Activity analysis adds the local history
+as supplemental details while retaining the existing scoring rules.
+
 ### Run tests
 
 Use the [contributor verification lanes](CONTRIBUTING.md#safe-smoke-and-focused-tests)
