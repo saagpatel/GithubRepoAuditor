@@ -126,22 +126,26 @@ Accepted aliases include:
 
 ## Catalog Seeding
 
-Phase 104 also seeds bounded repo-level catalog fields for recovered priority repos:
+Recovery with a catalog path and approved catalog-seed proposals write defaults
+only to `<catalog stem>.generated.yaml` beside the operator catalog. Ownership is
+operator-only. Automation can suggest these fields:
 
-- `owner`
 - `lifecycle_state`
 - `review_cadence`
 - `intended_disposition`
 - `category` only when obvious
 - `tool_provenance` only when obvious
 
-That keeps declared portfolio intent from drifting entirely into prose.
+Recovery and proposals fill missing generated fields. A batch skips and reports
+projects that share a typed identity or whose distinct identities resolve to
+the same operator catalog entry.
 
 ## Generated catalog defaults
 
-Portfolio truth reads an optional `<catalog stem>.generated.yaml` beside the operator
-catalog. For example, `config/portfolio-catalog.generated.yaml` contains a YAML
-`repos` mapping keyed by project identity. Key kinds are case-insensitive.
+Portfolio truth reads the optional generated file written by recovery and
+approved proposals. For example, `config/portfolio-catalog.generated.yaml`
+contains a YAML `repos` mapping keyed by project identity. Key kinds are
+case-insensitive.
 
 - `remote:<owner>/<name>` matches `repo_full_name` case-insensitively.
 - `local:<path>` matches the exact workspace-relative path of a Git checkout without a repository full name.
