@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 import subprocess
-from collections.abc import Iterable, Iterator, Mapping
+import tomllib
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from decimal import Decimal
+from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 CommitKind = Literal["housekeeping", "substantive"]
 Bucket = Literal["behind-remote", "stamp-only", "real-change", "empty"]
 SHALLOW_REASON = "shallow clone: history unavailable"
+
+logger = logging.getLogger(__name__)
 
 # Root paths are matched literally. Basenames also match in subdirectories.
 # Dependencies are a separate rule for the entire commit.
@@ -42,7 +49,6 @@ _HOUSEKEEPING = {
         ".dockerignore",
         ".editorconfig",
     ),
-    "dependency_subjects": ("chore(deps", "build(deps", "Bump ", "fix(deps"),
     "docs_suffixes": (".md", ".mdx", ".rst", ".txt"),
 }
 _MANIFEST_LOCKFILES = {
@@ -53,8 +59,19 @@ _MANIFEST_LOCKFILES = {
     "Gemfile": ("Gemfile.lock",),
 }
 _LOCKFILES = {"Package.resolved"}.union(*_MANIFEST_LOCKFILES.values())
-_MANIFEST_LINE_LIMIT = 20
+_FILE_MODES = {"100644", "100755"}
+_DEPENDENCY_SUBJECT = re.compile(
+    r"^(?:(?:chore|build|fix)\(deps(?:-[^()\s]+)?\)!?:|Bump \S)"
+)
 _DOCS_SUBJECT = re.compile(r"^docs(?:\([^()\r\n]+\))?!?:", re.IGNORECASE | re.ASCII)
+_GO_LINE = re.compile(
+    r'(?P<body>(?:"(?:[^"\\]|\\.)*"|[^"/]|/(?!/))*)(?P<comment>//.*)?'
+)
+_GO_REQUIRE = re.compile(r"require(?=[ \t(]|$)")
+_GO_REQUIRE_ENTRY = re.compile(
+    r'(?:"(?:[^"\\]|\\.)*"|[^ \t"()]+)[ \t]+(?:"(?:[^"\\]|\\.)*"|[^ \t"()]+)'
+)
+_CARGO_DEPENDENCY_KEYS = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
 @dataclass(frozen=True)
@@ -91,20 +108,11 @@ def _housekeeping_path(path: str) -> bool:
     )
 
 
-def _dependency_path(
-    path: str, changed: set[str], line_counts: Mapping[str, tuple[int, int] | None]
-) -> bool:
+def _dependency_path(path: str, changed: set[str]) -> bool:
     directory, separator, basename = path.rpartition("/")
-    if basename in _LOCKFILES:
-        return True
-    counts = line_counts.get(path)
-    return (
-        counts is not None
-        and max(counts) <= _MANIFEST_LINE_LIMIT
-        and any(
-            f"{directory}{separator}{lockfile}" in changed
-            for lockfile in _MANIFEST_LOCKFILES.get(basename, ())
-        )
+    return basename in _LOCKFILES or any(
+        f"{directory}{separator}{lockfile}" in changed
+        for lockfile in _MANIFEST_LOCKFILES.get(basename, ())
     )
 
 
@@ -112,18 +120,25 @@ def classify_commit(
     paths: Iterable[str],
     subject: str,
     *,
-    line_counts: Mapping[str, tuple[int, int] | None] | None = None,
+    verify_dependency_path: Callable[[str], bool] | None = None,
 ) -> tuple[CommitKind, str]:
-    """Classify a non-merge commit from paths and optional added/deleted counts."""
+    """Classify a non-merge commit, requiring verification for paired manifests."""
     changed = set(paths)
     if not changed:
         return "housekeeping", "the commit is empty"
 
     ordered_paths = sorted(changed)
-    counts = line_counts or {}
-    if subject.startswith(_HOUSEKEEPING["dependency_subjects"]) and all(
-        _dependency_path(path, changed, counts) for path in changed
+    if _DEPENDENCY_SUBJECT.match(subject) and all(
+        _dependency_path(path, changed) for path in changed
     ):
+        for path in ordered_paths:
+            verified = (
+                path.rsplit("/", 1)[-1] in _LOCKFILES
+                if verify_dependency_path is None
+                else verify_dependency_path(path)
+            )
+            if not verified:
+                return "substantive", f"it changes {path}"
         return (
             "housekeeping",
             f"the dependency update touches only {', '.join(ordered_paths)}",
@@ -147,7 +162,10 @@ def classify_commit(
 
 
 def _git(
-    repo_path: Path, *args: str, ok: tuple[int, ...] = (0,)
+    repo_path: Path,
+    *args: str,
+    ok: tuple[int, ...] = (0,),
+    stdout_errors: str = "replace",
 ) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(
@@ -174,27 +192,184 @@ def _git(
     return subprocess.CompletedProcess(
         result.args,
         result.returncode,
-        result.stdout.decode("utf-8", errors="replace"),
+        result.stdout.decode("utf-8", errors=stdout_errors),
         stderr,
     )
 
 
+def _table(value: object, *keys: str) -> dict[str, Any]:
+    for key in keys:
+        if not isinstance(value, dict):
+            return {}
+        value = value.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _drop_keys(table: dict[str, Any], *keys: str) -> None:
+    for key in keys:
+        table.pop(key, None)
+
+
+def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _invalid_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _go_non_dependency_lines(source: str) -> list[str]:
+    lines = []
+    block = None
+    for line in source.split("\n"):
+        line = line.removesuffix("\r")
+        match = _GO_LINE.fullmatch(line)
+        if match is None:
+            raise ValueError("invalid go.mod line")
+        comment = match.group("comment") or ""
+        body = match.group("body").strip(" \t")
+        if body == ")":
+            if block is None:
+                raise ValueError("unexpected go.mod block end")
+            closed = block
+            block = None
+            if closed == "require":
+                continue
+        elif block == "require":
+            if body and not _GO_REQUIRE_ENTRY.fullmatch(body):
+                raise ValueError("invalid go.mod require entry")
+            continue
+        elif block is None:
+            if _GO_REQUIRE.match(body):
+                entry = body.removeprefix("require").strip(" \t")
+                if entry == "(":
+                    block = "require"
+                elif not _GO_REQUIRE_ENTRY.fullmatch(entry):
+                    raise ValueError("invalid go.mod require directive")
+                continue
+            if body.endswith("("):
+                block = "other"
+
+        if comment[2:].strip(" \t") == "indirect":
+            line = line.removesuffix(comment).rstrip(" \t")
+        if line.strip(" \t"):
+            lines.append(line)
+
+    if block is not None:
+        raise ValueError("unterminated go.mod block")
+    return lines
+
+
+def _non_dependency_content(basename: str, source: str) -> object:
+    if basename == "go.mod":
+        return _go_non_dependency_lines(source)
+    if basename == "package.json":
+        document = json.loads(
+            source,
+            object_pairs_hook=_json_object,
+            parse_float=Decimal,
+            parse_constant=_invalid_json_constant,
+        )
+        if not isinstance(document, dict):
+            raise ValueError("package.json must contain an object")
+        _drop_keys(
+            document,
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+            "overrides",
+            "resolutions",
+        )
+        _drop_keys(_table(document, "pnpm"), "overrides")
+    else:
+        document = tomllib.loads(source, parse_float=Decimal)
+        if basename == "pyproject.toml":
+            _drop_keys(document, "dependency-groups")
+            _drop_keys(
+                _table(document, "project"), "dependencies", "optional-dependencies"
+            )
+            poetry = _table(document, "tool", "poetry")
+            _drop_keys(poetry, "dependencies", "dev-dependencies")
+            for group in _table(poetry, "group").values():
+                _drop_keys(_table(group), "dependencies")
+        else:  # Cargo.toml
+            _drop_keys(document, *_CARGO_DEPENDENCY_KEYS)
+            _drop_keys(_table(document, "workspace"), "dependencies")
+            for target in _table(document, "target").values():
+                _drop_keys(_table(target), *_CARGO_DEPENDENCY_KEYS)
+    return document
+
+
+def _same_content(before: Any, after: Any) -> bool:
+    # Python's default equality would also equate booleans and numbers.
+    if type(before) is not type(after):
+        return False
+    if isinstance(before, dict):
+        return before.keys() == after.keys() and all(
+            _same_content(value, after[key]) for key, value in before.items()
+        )
+    if isinstance(before, list):
+        return len(before) == len(after) and all(
+            _same_content(old, new) for old, new in zip(before, after, strict=True)
+        )
+    return bool(before == after)
+
+
+def _verify_dependency_change(
+    repo_path: Path, sha: str, changes: dict[str, tuple[str, str]], path: str
+) -> bool:
+    basename = path.rsplit("/", 1)[-1]
+    old_mode, new_mode = changes[path]
+    if basename in _LOCKFILES:
+        # Lockfiles may be added or deleted. A type or executable-bit change
+        # does not establish a dependency update.
+        modes = {old_mode, new_mode} - {"000000"}
+        return len(modes) == 1 and modes <= _FILE_MODES
+    if basename == "Gemfile" or old_mode != new_mode or old_mode not in _FILE_MODES:
+        return False
+    try:
+        before, after = (
+            _non_dependency_content(
+                basename,
+                _git(
+                    repo_path, "show", f"{rev}:{path}", "--", stdout_errors="strict"
+                ).stdout,
+            )
+            for rev in (f"{sha}^", sha)
+        )
+        return _same_content(before, after)
+    except (LastTouchError, ValueError, ArithmeticError, RecursionError) as exc:
+        logger.debug(
+            "Could not verify a dependency manifest edit: %s", type(exc).__name__
+        )
+        return False
+
+
 def _log_entries(
     output: str,
-) -> Iterator[tuple[str, str, str, dict[str, tuple[int, int] | None]]]:
-    # An empty NUL-delimited field marks each header. The first numstat record
-    # starts with a separator newline. Git emits '-' counts for binary files.
+) -> Iterator[tuple[str, str, str, dict[str, tuple[str, str]]]]:
+    # An empty NUL-delimited field marks each header. With rename detection
+    # disabled, each raw change has a metadata field followed by one path.
     fields = output.split("\0")
     index = 0
     while index < len(fields) - 1:
         sha, date, subject = fields[index + 1 : index + 4]
         index += 4
-        counts: dict[str, tuple[int, int] | None] = {}
+        changes: dict[str, tuple[str, str]] = {}
         while fields[index]:
-            added, deleted, path = fields[index].removeprefix("\n").split("\t", 2)
-            counts[path] = None if added == "-" else (int(added), int(deleted))
-            index += 1
-        yield sha, date, subject, counts
+            old_mode, new_mode, *_ = fields[index].lstrip("\n:").split()
+            changes[fields[index + 1]] = (old_mode, new_mode)
+            index += 2
+        yield sha, date, subject, changes
+
+
+def _display_text(value: str) -> str:
+    # Preserve exact path bytes for Git reads, while keeping results valid UTF-8.
+    return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 def _commit_date(repo_path: Path, sha: str) -> str:
@@ -279,7 +454,7 @@ def last_touch(repo_path: str | Path, *, max_commits: int = 500) -> LastTouch:
         "log.follow=false",
         "log",
         "--no-merges",
-        "--numstat",
+        "--raw",
         "-z",
         "--root",
         "--format=tformat:%x00%H%x00%cs%x00%s",
@@ -296,15 +471,20 @@ def last_touch(repo_path: str | Path, *, max_commits: int = 500) -> LastTouch:
         f"--max-count={max_commits}",
         head,
         "--",
+        stdout_errors="surrogateescape",
     ).stdout
     last_sha = last_date = substantive_sha = substantive_date = substantive_subject = (
         None
     )
     skipped = 0
     newest = ""
-    for sha, date, subject, line_counts in _log_entries(history):
+    for sha, date, subject, changes in _log_entries(history):
         kind, explanation = classify_commit(
-            line_counts, subject, line_counts=line_counts
+            changes,
+            subject,
+            verify_dependency_path=partial(
+                _verify_dependency_change, repo_path, sha, changes
+            ),
         )
         if last_sha is None:
             last_sha, last_date = sha, date
@@ -340,12 +520,16 @@ def last_touch(repo_path: str | Path, *, max_commits: int = 500) -> LastTouch:
 
     return LastTouch(
         bucket=bucket,
-        reason=f"{reason[0].upper()}{reason[1:]}.",
+        reason=_display_text(f"{reason[0].upper()}{reason[1:]}."),
         last_commit_date=last_date,
         last_commit_sha=last_sha,
         last_substantive_date=substantive_date,
         last_substantive_sha=substantive_sha,
-        last_substantive_subject=substantive_subject,
+        last_substantive_subject=(
+            _display_text(substantive_subject)
+            if substantive_subject is not None
+            else None
+        ),
         skipped=skipped,
         remote_newest_date=remote_newest,
     )

@@ -14,7 +14,7 @@ ensure_project_root()
 
 from github_repo_auditor.last_touch import LastTouchError, last_touch  # noqa: E402
 
-_TSV_CONTROL_ESCAPES = str.maketrans(
+_CONTROL_ESCAPES = str.maketrans(
     {code: f"\\x{code:02x}" for code in (*range(0x20), *range(0x7F, 0xA0))}
 )
 
@@ -40,7 +40,7 @@ def main() -> int:
                 path for path in args.root.iterdir() if (path / ".git").exists()
             )
         except OSError as exc:
-            parser.error(str(exc))
+            parser.error(str(exc).translate(_CONTROL_ESCAPES))
 
     columns = [
         "name",
@@ -59,8 +59,8 @@ def main() -> int:
     for path in paths:
         try:
             touch = last_touch(path)
-        except LastTouchError as exc:
-            print(str(exc), file=sys.stderr)
+        except (LastTouchError, OSError) as exc:
+            print(str(exc).translate(_CONTROL_ESCAPES), file=sys.stderr)
             exit_code = 1
             continue
         row = [
@@ -80,7 +80,7 @@ def main() -> int:
                 ).days
                 active = "true" if age <= args.since_days else "false"
             row.append(active)
-        print("\t".join(value.translate(_TSV_CONTROL_ESCAPES) for value in row))
+        print("\t".join(value.translate(_CONTROL_ESCAPES) for value in row))
     return exit_code
 
 

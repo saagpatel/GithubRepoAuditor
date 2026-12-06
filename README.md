@@ -360,7 +360,10 @@ The command examines up to 500 non-merge commits, skipping commits that only
 touch housekeeping files such as the root README or agent notes. A dependency
 bump needs a matching subject and can touch only lockfiles and paired manifests.
 Each changed manifest needs a changed lockfile from the same ecosystem in the
-same directory, with at most 20 lines added and 20 deleted in the manifest.
+same directory. The command compares the manifest with its first-parent
+version and skips the commit only when the comparison confirms that all
+manifest edits are confined to dependency declarations. Added, deleted, or
+unreadable manifests and changes to a Gemfile count as activity.
 For a docs-only commit, the subject must begin with `docs:` or `docs(scope):`
 in any letter case, with an optional `!` before the colon. Every changed path
 must be a housekeeping path, a file ending in `.md`, `.mdx`, `.rst`, or `.txt`,
