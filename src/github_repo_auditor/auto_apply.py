@@ -33,7 +33,10 @@ SAFE_MUTATION_TARGETS: frozenset[str] = frozenset(
 
 def _repo_key(identity: dict[str, Any]) -> str:
     full_name = identity.get("repo_full_name")
-    return full_name.lower() if isinstance(full_name, str) and full_name.strip() else ""
+    if not isinstance(full_name, str):
+        return ""
+    parts = [part.strip().lower() for part in full_name.split("/")]
+    return "/".join(parts) if len(parts) == 2 and all(parts) else ""
 
 
 def build_trust_bar_index(

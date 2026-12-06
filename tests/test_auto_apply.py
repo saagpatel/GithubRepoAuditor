@@ -275,6 +275,20 @@ def test_filter_trusted_repo_actions_passes_trusted_repos():
     assert result[0]["repo"] == "Alpha"
 
 
+@pytest.mark.parametrize(
+    "full_name", ["Repo", "a/b/c", "/Repo", "owner/ ", "owner/Repo"]
+)
+def test_matching_snapshot_and_action_require_qualified_repo(full_name):
+    project = _project("Repo", automation_eligible=True)
+    project["identity"]["repo_full_name"] = full_name
+    action = {**_action("Repo"), "repo_full_name": full_name}
+
+    index = build_trust_bar_index({"projects": [project]}, "trusted")
+    assert filter_trusted_repo_actions([action], index) == (
+        [action] if full_name == "owner/Repo" else []
+    )
+
+
 def test_filter_trusted_repo_actions_unknown_repo_excluded():
     trust_bar = {"owner/alpha": True}
     actions = [_action("Alpha"), _action("Unknown")]
