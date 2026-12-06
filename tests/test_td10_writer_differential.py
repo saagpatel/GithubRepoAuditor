@@ -32,9 +32,10 @@ def baseline_source(tmp_path_factory: pytest.TempPathFactory) -> Path:
     if subprocess.run(
         ["git", "cat-file", "-e", BASELINE], cwd=ROOT, capture_output=True
     ).returncode:
-        pytest.skip(
-            "archived writer comparison requires cf405a8 in the local Git history"
-        )
+        message = "archived writer comparison requires cf405a8 in the local Git history"
+        if "CI" in os.environ:
+            pytest.fail(message)
+        pytest.skip(message)
     source = tmp_path_factory.mktemp("main-source")
     archive = subprocess.check_output(
         ["git", "archive", BASELINE, "src", "config"], cwd=ROOT
@@ -42,6 +43,18 @@ def baseline_source(tmp_path_factory: pytest.TempPathFactory) -> Path:
     with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
         bundle.extractall(source, filter="data")
     return source
+
+
+@pytest.mark.parametrize("ci", [True, False])
+def test_missing_baseline_policy(monkeypatch, tmp_path_factory, ci):
+    monkeypatch.setattr(sys.modules[__name__], "BASELINE", "missing-fixture-revision")
+    if ci:
+        monkeypatch.setenv("CI", "true")
+    else:
+        monkeypatch.delenv("CI", raising=False)
+    with pytest.raises((pytest.fail.Exception, pytest.skip.Exception)) as outcome:
+        baseline_source.__wrapped__(tmp_path_factory)
+    assert outcome.type is (pytest.fail.Exception if ci else pytest.skip.Exception)
 
 
 def _fixture(workspace: Path, case: str) -> None:
