@@ -159,18 +159,18 @@ class ActivityAnalyzer(BaseAnalyzer):
         else:
             findings.append("Skipped API-based activity checks")
 
-        if repo_path is not None and (repo_path / ".git").exists():
-            try:
+        try:
+            if repo_path is not None and (repo_path / ".git").exists():
                 touch = last_touch(repo_path)
-            except LastTouchError as exc:
-                logger.warning(
-                    "Could not determine last touch for %s: %s", metadata.name, exc
-                )
-            else:
                 details["last_touch_reason"] = touch.reason
                 if touch.bucket is not None:
                     details["last_substantive_commit"] = touch.last_substantive_date
                     details["housekeeping_commits_skipped"] = touch.skipped
+        except (LastTouchError, OSError) as exc:
+            details["last_touch_reason"] = "Could not read local Git history."
+            logger.warning(
+                "Could not determine last touch for %s: %s", metadata.name, exc
+            )
 
         return self._result(score, findings, details)
 
