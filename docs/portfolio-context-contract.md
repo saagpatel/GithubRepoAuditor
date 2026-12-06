@@ -136,3 +136,20 @@ Phase 104 also seeds bounded repo-level catalog fields for recovered priority re
 - `tool_provenance` only when obvious
 
 That keeps declared portfolio intent from drifting entirely into prose.
+
+## Generated catalog defaults
+
+Portfolio truth reads an optional `<catalog stem>.generated.yaml` beside the operator
+catalog. For example, `config/portfolio-catalog.generated.yaml` contains a YAML
+`repos` mapping keyed by project identity. Key kinds are case-insensitive.
+
+- `remote:<owner>/<name>` matches `repo_full_name` case-insensitively.
+- `local:<path>` matches the exact workspace-relative path of a Git checkout without a repository full name.
+- `dir:<path>` matches the exact workspace-relative path of a non-Git directory.
+
+Each entry can supply `lifecycle_state`, `review_cadence`, `intended_disposition`,
+`category`, and `tool_provenance`. For each field, the operator repo entry (including
+inherited catalog defaults) and then its group take precedence. A generated value
+fills a remaining gap before legacy, inferred, or fallback values and records
+`catalog_generated` with its typed identity key as provenance. A missing file supplies
+no defaults. A malformed file produces a snapshot warning and is skipped.
