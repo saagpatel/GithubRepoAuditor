@@ -29,11 +29,11 @@ from github_repo_auditor.automation_proposals import (
     AutomationProposal,
     require_approved,
 )
-from github_repo_auditor.portfolio_catalog import (
-    generated_catalog_path,
-    generated_identity_key,
+from github_repo_auditor.portfolio_catalog import generated_catalog_path
+from github_repo_auditor.portfolio_context_recovery import (
+    generated_project_key,
+    merge_generated_defaults,
 )
-from github_repo_auditor.portfolio_context_recovery import merge_generated_defaults
 from github_repo_auditor.portfolio_truth_types import PortfolioTruthProject
 
 CONTRACT_VERSION = "automation_execution_v1"
@@ -238,11 +238,12 @@ def execute_catalog_seed(
     project: PortfolioTruthProject,
     seed: dict[str, str],
     dry_run: bool = True,
+    workspace_root: Path | None = None,
 ) -> ExecutionResult:
     """Fill generated defaults for the project resolved for an approved proposal."""
     require_approved(proposal)
     path = generated_catalog_path(catalog_path)
-    key = generated_identity_key(project.identity)
+    key = generated_project_key(project, workspace_root)
     if not key:
         return ExecutionResult(proposal.proposal_id, "skipped", "no-generated-identity")
     if dry_run:
@@ -253,7 +254,9 @@ def execute_catalog_seed(
         )
 
     try:
-        result = merge_generated_defaults(catalog_path, [(project, seed)])
+        result = merge_generated_defaults(
+            catalog_path, [(project, seed)], workspace_root=workspace_root
+        )
     except (ImportError, ValueError) as exc:
         raise AutomationExecutionError(str(exc)) from exc
     detail = (

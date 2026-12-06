@@ -45,6 +45,8 @@ from github_repo_auditor.automation_proposals import (
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _suggested_catalog_seed,
+    check_generated_claims,
+    generated_project_key,
     write_managed_context_block,
 )
 from github_repo_auditor.portfolio_truth_types import (
@@ -148,6 +150,38 @@ def _resolve_project(
     return by_name.get(proposal.display_name)
 
 
+def _catalog_seed_refusals(
+    resolved: list[tuple[AutomationProposal, PortfolioTruthProject | None]],
+    catalog_path: Path,
+    workspace_root: Path,
+) -> dict[str, ExecutionResult]:
+    candidates = [
+        (proposal.proposal_id, project)
+        for proposal, project in resolved
+        if proposal.action_type == ACTION_CATALOG_SEED
+        and project is not None
+        and decide(project, workspace_root=workspace_root).allowed
+        and generated_project_key(project, workspace_root)
+    ]
+    if len(candidates) < 2:
+        return {}
+    try:
+        claims = check_generated_claims(
+            catalog_path, (project for _, project in candidates), workspace_root
+        )
+    except (ValueError, OSError, ImportError) as exc:
+        return {
+            proposal_id: ExecutionResult(proposal_id, "failed", str(exc))
+            for proposal_id, _ in candidates
+        }
+    refusals = claims.refusals()
+    return {
+        proposal_id: ExecutionResult(proposal_id, "skipped", detail)
+        for proposal_id, project in candidates
+        if (detail := refusals.get(generated_project_key(project, workspace_root)))
+    }
+
+
 def execute_approved_proposals(
     *,
     proposals_path: Path,
@@ -170,12 +204,19 @@ def execute_approved_proposals(
     """
     proposals = load_proposals(proposals_path)
     by_slug, by_name = _index_projects(snapshot)
+    resolved = [
+        (proposal, _resolve_project(proposal, by_slug, by_name))
+        for proposal in executable_proposals(proposals)
+    ]
+    refusals = _catalog_seed_refusals(resolved, catalog_path, workspace_root)
 
     working = list(proposals)
     results: list[ExecutionResult] = []
 
-    for proposal in executable_proposals(proposals):
-        project = _resolve_project(proposal, by_slug, by_name)
+    for proposal, project in resolved:
+        if proposal.proposal_id in refusals:
+            results.append(refusals[proposal.proposal_id])
+            continue
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
@@ -253,6 +294,7 @@ def _dispatch_proposal(
             project=project,
             seed=build_catalog_seeds_for(project),
             dry_run=dry_run,
+            workspace_root=workspace_root,
         )
 
     return ExecutionResult(
