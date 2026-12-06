@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 from github_repo_auditor.report_enrichment import (
     build_risk_lookup,
     build_weekly_review_pack,
@@ -62,7 +63,7 @@ def _make_truth(elevated: int = 2, moderate: int = 1, baseline: int = 3) -> dict
                 },
             }
         )
-    return {"schema_version": "0.4.0", "projects": projects}
+    return {"schema_version": SCHEMA_VERSION, "projects": projects}
 
 
 def test_risk_posture_present_when_truth_available(tmp_path: Path) -> None:
@@ -116,7 +117,7 @@ def test_build_risk_lookup_also_keys_by_github_slug(tmp_path: Path) -> None:
     # GitHub repo name (audit metadata.name). When the truth identity carries the
     # repo_full_name, risk must also be findable by that GitHub slug.
     truth = {
-        "schema_version": "0.5.0",
+        "schema_version": SCHEMA_VERSION,
         "projects": [
             {
                 "identity": {

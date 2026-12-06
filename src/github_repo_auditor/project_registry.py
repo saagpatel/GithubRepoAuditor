@@ -25,6 +25,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor.json_io import read_json
+
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
 # 1.0 would otherwise accept the new document as the old contract and then fail
@@ -228,7 +230,7 @@ def load_overrides_config(
             dict(DEFAULT_NOTION_PROJECTION_ONLY_ROWS),
             dict(DEFAULT_NOTION_TRUTH_SHADOW_ROWS),
         )
-    data = json.loads(config_path.read_text())
+    data = read_json(config_path)
     overrides = data.get("overrides", DEFAULT_OVERRIDES)
     supplementary = data.get("supplementary", DEFAULT_SUPPLEMENTARY)
     memory_meta = data.get("memory_meta", DEFAULT_MEMORY_META)
@@ -263,7 +265,7 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
     sources = dict(DEFAULT_SOURCES)
     if config_path is not None and config_path.exists():
         try:
-            configured = json.loads(config_path.read_text()).get("sources", {})
+            configured = read_json(config_path).get("sources", {})
             sources.update({k: v for k, v in configured.items() if v})
         except (json.JSONDecodeError, OSError):
             # Optional source overrides are best-effort; keep built-in defaults.
@@ -321,7 +323,7 @@ def _read_notion_projects(
         projects, _ = verified
     else:
         try:
-            data = json.loads(notion_snapshot_path.read_text())
+            data = read_json(notion_snapshot_path)
         except (ValueError, OSError):
             return []
         if not isinstance(data, dict) or not isinstance(data.get("projects"), list):

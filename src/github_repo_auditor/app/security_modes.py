@@ -6,7 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from github_repo_auditor.cli_output import print_info
+from github_repo_auditor.json_io import read_json
 from github_repo_auditor.portfolio_security_gate import build_security_gate_report
+from github_repo_auditor.portfolio_truth_io import load_truth
 from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
 from github_repo_auditor.security_burndown import (
     build_security_burndown,
@@ -188,8 +190,7 @@ def run_security_burndown_mode(args: Any) -> None:
         raise SystemExit(1)
     ghas_path = ghas_files[-1]
     try:
-        with ghas_path.open() as fh:
-            ghas_data = json.load(fh)
+        ghas_data = read_json(ghas_path)
     except Exception as exc:  # noqa: BLE001
         print_info(f"Could not read {ghas_path}: {exc}")
         raise SystemExit(1)
@@ -230,13 +231,9 @@ def run_security_gate_mode(args: Any) -> None:
         )
         raise SystemExit(1)
     try:
-        with truth_path.open(encoding="utf-8") as fh:
-            portfolio_truth = json.load(fh)
+        portfolio_truth = load_truth(truth_path, purpose="read")
     except Exception as exc:  # noqa: BLE001
         print_info(f"Could not read {truth_path}: {exc}")
-        raise SystemExit(1)
-    if not isinstance(portfolio_truth, dict):
-        print_info(f"{truth_path} is not a portfolio-truth object.")
         raise SystemExit(1)
     report = build_security_gate_report(
         portfolio_truth,

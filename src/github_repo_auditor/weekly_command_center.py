@@ -8,6 +8,7 @@ from typing import Any
 
 from github_repo_auditor.portfolio_automation import select_automation_candidates
 from github_repo_auditor.portfolio_decision_queue import build_decision_digest
+from github_repo_auditor.portfolio_truth_io import TruthPurpose, load_truth
 from github_repo_auditor.portfolio_truth_types import (
     display_activity_status,
     truth_latest_path,
@@ -218,11 +219,15 @@ def latest_portfolio_truth_path(output_dir: Path) -> Path | None:
     return latest if latest.is_file() else None
 
 
-def load_latest_portfolio_truth(output_dir: Path) -> tuple[Path | None, dict[str, Any]]:
+def load_latest_portfolio_truth(
+    output_dir: Path,
+    *,
+    purpose: TruthPurpose = "read",
+) -> tuple[Path | None, dict[str, Any]]:
     path = latest_portfolio_truth_path(output_dir)
     if not path:
         return None, {}
-    return path, json.loads(path.read_text())
+    return path, load_truth(path, purpose=purpose)
 
 
 def build_weekly_command_center_digest(

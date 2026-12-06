@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import json
 import logging
 import re
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.portfolio_truth_io import load_truth
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 from github_repo_auditor.report_contracts import (
     RiskLookupEntry,
@@ -174,7 +174,7 @@ def build_risk_lookup(output_dir: Path | None) -> dict[str, RiskLookupEntry]:
     if not truth_path.is_file():
         return {}
     try:
-        truth = json.loads(truth_path.read_text())
+        truth = load_truth(truth_path, purpose="read")
     except (OSError, ValueError) as exc:
         # A corrupt/truncated truth snapshot is NOT the same as an absent one. Absence
         # is a legitimate "risk unavailable" (handled above). Silently swallowing a

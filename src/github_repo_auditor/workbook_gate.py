@@ -13,6 +13,7 @@ from github_repo_auditor.excel_template import (
     DEFAULT_TEMPLATE_PATH,
     load_workbook_allowing_native_sparklines,
 )
+from github_repo_auditor.json_io import read_json
 
 DEFAULT_GATE_DIR = Path("output") / "workbook-gate"
 RESULT_FILENAME = "workbook-gate-result.json"
@@ -1497,7 +1498,7 @@ def _load_gate_result(output_dir: Path) -> dict:
         raise FileNotFoundError(
             "No workbook gate result exists yet. Run workbook-gate first."
         )
-    return json.loads(result_path.read_text())
+    return read_json(result_path)
 
 
 def _validate_signoff_args(

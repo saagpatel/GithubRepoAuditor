@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from github_repo_auditor.cli_output import print_info, print_warning
+from github_repo_auditor.portfolio_truth_io import load_truth
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 
 
@@ -26,8 +27,8 @@ def _run_tier_gaps_export_mode(args) -> None:
         return
 
     try:
-        truth = json.loads(truth_path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        truth = load_truth(truth_path, purpose="read")
+    except (OSError, ValueError) as exc:
         print_warning(f"Failed to read portfolio-truth: {exc}")
         sys.exit(2)
 
@@ -111,8 +112,8 @@ def _run_tier_recalibration_report_mode(args) -> None:
         return
 
     try:
-        truth = json.loads(truth_path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        truth = load_truth(truth_path, purpose="read")
+    except (OSError, ValueError) as exc:
         print_warning(f"Failed to read portfolio-truth: {exc}")
         sys.exit(2)
 
@@ -151,8 +152,8 @@ def _run_context_triage_mode(args) -> None:
         return
 
     try:
-        truth = json.loads(truth_path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        truth = load_truth(truth_path, purpose="read")
+    except (OSError, ValueError) as exc:
         print_warning(f"Failed to read portfolio-truth: {exc}")
         sys.exit(2)
 

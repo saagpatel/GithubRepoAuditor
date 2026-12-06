@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 from github_repo_auditor.review_pack import export_review_pack
 
 
@@ -342,7 +343,7 @@ def test_export_review_pack_includes_risk_posture(tmp_path) -> None:
     import json
 
     truth = {
-        "schema_version": "0.4.0",
+        "schema_version": SCHEMA_VERSION,
         "projects": [
             {
                 "identity": {"display_name": "RiskyProject"},

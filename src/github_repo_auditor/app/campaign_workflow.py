@@ -5,10 +5,13 @@ Function-local imports deliberately preserve optional integration behavior.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from github_repo_auditor.cli_output import print_info
+from github_repo_auditor.portfolio_truth_io import (
+    UnsupportedTruthSchemaError,
+    load_truth,
+)
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 
 
@@ -159,7 +162,6 @@ def _run_plan_campaign_mode(args) -> None:
     output_dir = Path(args.output_dir)
     goal: str = str(args.plan_campaign).strip()
     max_repos: int = int(getattr(args, "max_repos", 50) or 50)
-    reviewer: str = getattr(args, "approval_reviewer", None) or _default_reviewer()
 
     # ── Load audit results from portfolio-truth-latest.json ───────────────────
     truth_path = truth_latest_path(output_dir)
@@ -172,11 +174,13 @@ def _run_plan_campaign_mode(args) -> None:
         return
 
     try:
-        raw = json.loads(truth_path.read_text(encoding="utf-8"))
+        raw = load_truth(truth_path, purpose="read")
         audit_results: list[dict] = list(raw.get("repos", raw.get("results", [])))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         print_info(f"Error reading portfolio-truth-latest.json: {exc}")
         return
+
+    reviewer: str = getattr(args, "approval_reviewer", None) or _default_reviewer()
 
     # ── Semantic index (optional — fallback to alphabetical if unavailable) ────
     semantic_index = None
@@ -290,7 +294,6 @@ def _run_draft_readmes_mode(args) -> None:
     output_dir = Path(args.output_dir)
     opt_in_repos: list[str] = list(getattr(args, "draft_readmes_repos", None) or [])
     all_qualifying: bool = bool(getattr(args, "draft_readmes_all", False))
-    reviewer: str = getattr(args, "approval_reviewer", None) or _default_reviewer()
 
     if not opt_in_repos and not all_qualifying:
         print_info(
@@ -304,9 +307,12 @@ def _run_draft_readmes_mode(args) -> None:
     truth_path = truth_latest_path(output_dir)
     if truth_path.exists():
         try:
-            raw = json.loads(truth_path.read_text(encoding="utf-8"))
+            raw = load_truth(truth_path, purpose="read")
             audit_results = list(raw.get("repos", raw.get("results", [])))
-        except (OSError, json.JSONDecodeError) as exc:
+        except UnsupportedTruthSchemaError as exc:
+            print_info(str(exc))
+            return
+        except (OSError, ValueError) as exc:
             print_info(f"Warning: could not read portfolio-truth-latest.json: {exc}")
     else:
         print_info(
@@ -331,6 +337,8 @@ def _run_draft_readmes_mode(args) -> None:
     for name in repo_names:
         if name not in repo_by_name:
             repo_by_name[name] = {"repo_name": name, "name": name}
+
+    reviewer: str = getattr(args, "approval_reviewer", None) or _default_reviewer()
 
     # ── Semantic index (optional — proceed without neighbors if unavailable) ────
     semantic_index = None

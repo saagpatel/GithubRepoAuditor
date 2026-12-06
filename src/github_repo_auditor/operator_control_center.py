@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +13,10 @@ from github_repo_auditor.operator_acknowledgments import (
 )
 from github_repo_auditor.operator_effectiveness import (
     build_operator_effectiveness_bundle,
+)
+from github_repo_auditor.portfolio_truth_io import (
+    UnsupportedTruthSchemaError,
+    load_truth,
 )
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 from github_repo_auditor.recurring_review import build_review_bundle
@@ -959,7 +962,10 @@ def _latest_truth_cleared_security_repos(output_dir: Path) -> set[str]:
     if not truth_path.is_file():
         return set()
     try:
-        truth = json.loads(truth_path.read_text())
+        truth = load_truth(truth_path, purpose="read")
+    except UnsupportedTruthSchemaError as exc:
+        logger.error("security truth lookup: %s", exc)
+        return set()
     except Exception:
         return set()
     repos: set[str] = set()

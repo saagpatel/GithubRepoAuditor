@@ -7,15 +7,21 @@ scores, verdicts, rollups, or the producer's output contract.
 
 from __future__ import annotations
 
-import json
+import logging
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+from github_repo_auditor.portfolio_truth_io import (
+    UnsupportedTruthSchemaError,
+    load_truth,
+)
 
 DEFAULT_HISTORY_DIR = Path("output/history")
 DEFAULT_MAX_SNAPSHOTS = 8
 CONTRACT_VERSION = "portfolio_truth_trends_v1"
 _TREND_FIELDS = ("attention_state", "activity_status", "risk_tier")
+logger = logging.getLogger(__name__)
 
 
 def load_portfolio_truth_history(
@@ -372,10 +378,14 @@ def _movement_verb(previous: str, current: str) -> str:
 
 def _read_mapping(path: Path) -> dict[str, Any] | None:
     try:
-        payload = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        return load_truth(path, purpose="read")
+    except UnsupportedTruthSchemaError as exc:
+        logger.warning(
+            "Skipping unsupported portfolio truth history at %s: %s", path, exc
+        )
         return None
-    return payload if isinstance(payload, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:

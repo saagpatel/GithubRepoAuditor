@@ -1,8 +1,13 @@
 from __future__ import annotations
 
-import json
+import logging
 from pathlib import Path
 from typing import Any
+
+from github_repo_auditor.portfolio_truth_io import (
+    UnsupportedTruthSchemaError,
+    load_truth,
+)
 
 
 def resolve_notion_origin(artifact_path: Path) -> str | None:
@@ -59,10 +64,12 @@ def _find_artifact_by_generated_at(
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:
     try:
-        payload = json.loads(path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return load_truth(path, purpose="read")
+    except UnsupportedTruthSchemaError as exc:
+        logging.getLogger(__name__).warning("Skipping Notion lineage input: %s", exc)
         return None
-    return payload if isinstance(payload, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def _text(value: object) -> str | None:

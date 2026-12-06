@@ -9,7 +9,10 @@ from github_repo_auditor.codex_restart_packet import (
     discover_git_repos,
     render_markdown,
 )
-from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
+from github_repo_auditor.portfolio_truth_types import (
+    SCHEMA_VERSION,
+    TRUTH_LATEST_FILENAME,
+)
 
 
 def _run(args: list[str], cwd: Path) -> None:
@@ -118,7 +121,7 @@ def test_restart_packet_prioritizes_dirty_operating_repos(tmp_path: Path) -> Non
     truth_path.write_text(
         json.dumps(
             {
-                "schema_version": "0.5.0",
+                "schema_version": SCHEMA_VERSION,
                 "generated_at": "2026-06-07T08:32:03+00:00",
                 "warnings": [],
                 "projects": [],

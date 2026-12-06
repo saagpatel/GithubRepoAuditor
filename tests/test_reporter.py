@@ -9,6 +9,7 @@ from github_repo_auditor.models import (
     RepoAudit,
     RepoMetadata,
 )
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 from github_repo_auditor.report_enrichment import (
     build_queue_pressure_summary,
     build_top_recommendation_summary,
@@ -137,7 +138,7 @@ class TestMarkdownReport:
         (tmp_path / "portfolio-truth-latest.json").write_text(
             json.dumps(
                 {
-                    "schema_version": "0.5.0",
+                    "schema_version": SCHEMA_VERSION,
                     "projects": [
                         {
                             "identity": {"display_name": "test-repo"},

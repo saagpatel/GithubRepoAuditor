@@ -2,34 +2,44 @@
 
 from __future__ import annotations
 
-import json
+import logging
 from pathlib import Path
 from typing import Any
 
-from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION, truth_latest_path
+from github_repo_auditor.portfolio_truth_io import (
+    TruthObjectError,
+    UnsupportedTruthSchemaError,
+    load_truth,
+)
+from github_repo_auditor.portfolio_truth_types import (
+    SCHEMA_VERSION,
+    truth_latest_path,
+)
 from github_repo_auditor.portfolio_truth_validate import (
     canonicalize_truth_snapshot_payload,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def load_reckoning_truth(truth_dir: Path) -> dict[str, Any]:
     """Require a saved truth snapshot before a requested Reckoning export."""
     truth_path = truth_latest_path(truth_dir)
     try:
-        truth = json.loads(truth_path.read_text(encoding="utf-8"))
+        truth = load_truth(truth_path, purpose="write")
+    except UnsupportedTruthSchemaError as exc:
+        raise ValueError(
+            f"Reckoning requires valid {truth_path.name}: unsupported schema_version "
+            f"{exc.version!r}; expected {SCHEMA_VERSION}"
+        ) from exc
+    except TruthObjectError as exc:
+        raise ValueError(
+            f"Reckoning requires valid {truth_path.name}: root must be an object"
+        ) from exc
     except (OSError, ValueError) as exc:
         raise ValueError(
             f"Reckoning requires a readable {truth_path.name} in truth_dir (or beside the report)"
         ) from exc
-    if not isinstance(truth, dict):
-        raise ValueError(
-            f"Reckoning requires valid {truth_path.name}: root must be an object"
-        )
-    if truth.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError(
-            f"Reckoning requires valid {truth_path.name}: unsupported schema_version "
-            f"{truth.get('schema_version')!r}; expected {SCHEMA_VERSION}"
-        )
     try:
         # The portable validator pins /demo-workspace; saved operator truth may
         # use any workspace root, so use its shared model-validation entrypoint.
@@ -47,7 +57,10 @@ def load_risk_truth(truth_dir: Path | None) -> tuple[dict[str, str], dict[str, i
         return {}, {}
 
     try:
-        truth_data = json.loads(truth_path.read_text())
+        truth_data = load_truth(truth_path, purpose="read")
+    except UnsupportedTruthSchemaError as exc:
+        logger.warning("Could not load workbook risk truth at %s: %s", truth_path, exc)
+        return {}, {}
     except Exception:
         truth_data = {}
 

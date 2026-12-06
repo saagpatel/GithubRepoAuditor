@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import re
 from dataclasses import dataclass, replace
@@ -29,6 +28,10 @@ from github_repo_auditor.portfolio_pathing import build_operating_path_entry
 from github_repo_auditor.portfolio_repository_state import observe_repository_state
 from github_repo_auditor.portfolio_truth_coverage import build_coverage_envelope
 from github_repo_auditor.portfolio_truth_decisions import build_project_decision
+from github_repo_auditor.portfolio_truth_io import (
+    UnsupportedTruthSchemaError,
+    load_truth,
+)
 from github_repo_auditor.portfolio_truth_metadata import (
     build_exclusions,
     build_input_envelope,
@@ -1313,8 +1316,11 @@ def load_prior_notion_context(latest_path: Path) -> dict[str, dict[str, str]]:
     when the artifact is missing or malformed.
     """
     try:
-        data = json.loads(latest_path.read_text())
-    except (OSError, json.JSONDecodeError):
+        data = load_truth(latest_path, purpose="read")
+    except UnsupportedTruthSchemaError as exc:
+        logger.warning("Skipping prior Notion context: %s", exc)
+        return {}
+    except (OSError, ValueError):
         return {}
     projects = data.get("projects")
     if not isinstance(projects, list):

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from github_repo_auditor.portfolio_truth_io import load_truth
 from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
 
 DEFAULT_WORKSPACE_ROOT = Path.home() / "Projects"
@@ -222,7 +223,7 @@ def load_truth_summary(truth_path: Path) -> dict[str, Any]:
             "project_count": 0,
             "warnings": [f"{TRUTH_LATEST_FILENAME} not found"],
         }
-    data = json.loads(truth_path.read_text())
+    data = load_truth(truth_path, purpose="read")
     projects = data.get("projects", [])
     return {
         "path": str(truth_path),
