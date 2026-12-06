@@ -992,7 +992,10 @@ def test_auto_apply_dry_run_prints_automation_trust_bar(
             {
                 "projects": [
                     {
-                        "identity": {"display_name": "Alpha"},
+                        "identity": {
+                            "display_name": "Alpha",
+                            "repo_full_name": "testuser/Alpha",
+                        },
                         "declared": {"automation_eligible": True},
                         "risk": {"risk_tier": "baseline"},
                     },
@@ -1069,7 +1072,10 @@ def test_auto_apply_dry_run_does_not_call_github_writeback(
             {
                 "projects": [
                     {
-                        "identity": {"display_name": "test-repo"},
+                        "identity": {
+                            "display_name": "test-repo",
+                            "repo_full_name": "testuser/test-repo",
+                        },
                         "declared": {"automation_eligible": True},
                         "risk": {"risk_tier": "baseline"},
                     }
