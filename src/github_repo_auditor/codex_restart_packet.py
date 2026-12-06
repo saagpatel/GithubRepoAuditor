@@ -10,7 +10,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
+from github_repo_auditor.portfolio_truth_types import (
+    DEFAULT_OUTPUT_DIR,
+    TRUTH_LATEST_FILENAME,
+    truth_latest_path,
+)
 
 EXCLUDED_DIR_NAMES = {
     ".build",
@@ -258,7 +262,7 @@ def build_restart_packet(
     operating_repos: Iterable[Path] = (),
 ) -> dict[str, Any]:
     workspace_root = workspace_root.expanduser().resolve()
-    truth_path = truth_path or workspace_root / "output" / TRUTH_LATEST_FILENAME
+    truth_path = truth_path or truth_latest_path(Path(DEFAULT_OUTPUT_DIR))
     truth_path = truth_path.expanduser().resolve()
     operating_repo_paths = {
         repo.expanduser().resolve()
@@ -360,7 +364,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--workspace-root", type=Path, required=True, help="Project root to scan"
     )
-    parser.add_argument("--truth-path", type=Path, default=None)
+    parser.add_argument(
+        "--truth-path", type=Path, help="Override ./output/portfolio-truth-latest.json"
+    )
     parser.add_argument(
         "--operating-repo",
         type=Path,

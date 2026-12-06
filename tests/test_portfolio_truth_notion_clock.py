@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import sys
 import time
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
@@ -9,7 +10,10 @@ from pathlib import Path
 import pytest
 
 from github_repo_auditor import portfolio_truth_sources
+from github_repo_auditor.cli import main
+from github_repo_auditor.codex_restart_packet import build_restart_packet
 from github_repo_auditor.portfolio_truth_publish import publish_portfolio_truth
+from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
 
 
 @pytest.fixture(autouse=True)
@@ -26,6 +30,163 @@ def _restore_host_timezone() -> Iterator[None]:
 def _set_host_timezone(name: str) -> None:
     os.environ["TZ"] = name
     time.tzset()
+
+
+@pytest.fixture
+def report_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    checkout = tmp_path / "auditor"
+    checkout.mkdir()
+    workspace = tmp_path / "projects"
+    project = workspace / "sample"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("# Sample\n")
+    monkeypatch.chdir(checkout)
+    monkeypatch.setenv("GHRA_REQUIRE_PRODUCER_EVIDENCE", "0")
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
+    for name in (
+        "GHRA_NOTION_SNAPSHOT_PATH",
+        "GHRA_PRODUCER_EVIDENCE",
+        "GHRA_PRODUCER_REPO_ROOT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish._CONFIG_DIR", checkout / "config"
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish.load_source_paths",
+        lambda _: {
+            "bridge_db": None,
+            "notion_snapshot": None,
+            "memory_dir": None,
+            "scoring_data_source_id": "fixture-data-source",
+        },
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "report",
+            "sample-user",
+            "--portfolio-truth",
+            "--workspace-root",
+            str(workspace),
+        ],
+    )
+    return checkout, workspace
+
+
+def _reject_live_lookup(*args: object, **kwargs: object) -> None:
+    pytest.fail("Offline portfolio truth attempted a live lookup")
+
+
+@pytest.fixture
+def offline_report(
+    report_workspace: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    checkout, _ = report_workspace
+    sys.argv.append("--portfolio-truth-offline")
+    monkeypatch.setattr(
+        portfolio_truth_sources, "load_notion_project_context", _reject_live_lookup
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.notion_client.get_notion_token", _reject_live_lookup
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.app.portfolio_truth.load_live_repo_status_by_name",
+        _reject_live_lookup,
+    )
+    return checkout / "output"
+
+
+def test_offline_truth_requires_an_explicit_output_dir(
+    offline_report: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "--output-dir" in capsys.readouterr().err
+    assert not offline_report.exists()
+
+
+def test_offline_truth_uses_verified_snapshot_then_prior_context(
+    offline_report: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An explicit spelling of the default directory is a valid opt-in.
+    Path("audit-config.yaml").write_text("output_dir: configured-output\n")
+    sys.argv.extend(["--output-dir", "output"])
+    snapshot = tmp_path / "notion.json"
+    _write_verified_snapshot(snapshot, datetime.now(timezone.utc))
+    monkeypatch.setenv("GHRA_NOTION_SNAPSHOT_PATH", str(snapshot))
+
+    latest = offline_report / TRUTH_LATEST_FILENAME
+    main()
+    published = json.loads(latest.read_text())
+    assert published["inputs"]["notion"]["mode"] == "verified-snapshot"
+    assert published["projects"][0]["advisory"]["notion_portfolio_call"] == "Maintain"
+
+    snapshot.unlink()
+    main()
+    published = json.loads(latest.read_text())
+    assert published["inputs"]["notion"]["mode"] == "carried-forward"
+    assert published["projects"][0]["advisory"]["notion_portfolio_call"] == "Maintain"
+
+
+def test_offline_truth_guards_against_uncarryable_notion_drop(
+    offline_report: Path,
+) -> None:
+    sys.argv.extend(["--output-dir", str(offline_report)])
+    offline_report.mkdir()
+    latest = offline_report / TRUTH_LATEST_FILENAME
+    prior = json.dumps({"source_summary": {"notion_context_rows": 1}, "projects": []})
+    latest.write_text(prior)
+    with pytest.raises(SystemExit, match="0 Notion context rows"):
+        main()
+    assert latest.read_text() == prior
+
+
+def test_restart_packet_finds_default_report_publication(
+    report_workspace: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout, workspace = report_workspace
+    monkeypatch.setattr(
+        portfolio_truth_sources, "load_notion_project_context", lambda _: {}
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.notion_client.get_notion_token", lambda: None
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.app.portfolio_truth.load_live_repo_status_by_name",
+        lambda **_: None,
+    )
+    main()
+
+    truth = build_restart_packet(workspace_root=workspace)["truth"]
+    assert truth["available"] is True
+    assert Path(truth["path"]) == checkout.resolve() / "output" / TRUTH_LATEST_FILENAME
+
+
+def _write_verified_snapshot(snapshot: Path, receipt_time: datetime) -> None:
+    projects = [
+        {"title": "sample", "portfolio_call": "Maintain", "page_id": "fixture-page"}
+    ]
+    snapshot.write_text(
+        json.dumps(
+            {
+                "schema_version": "2.0.0",
+                "generated_at": receipt_time.isoformat(),
+                "project_count": 1,
+                "projects": projects,
+                "content_sha256": hashlib.sha256(
+                    json.dumps(projects, separators=(",", ":")).encode()
+                ).hexdigest(),
+                "live_read_receipt": {"state": "verified", "page_count": 1},
+                "attention_authority_receipt": {"state": "verified"},
+            }
+        )
+    )
 
 
 @pytest.mark.parametrize(
@@ -56,24 +217,7 @@ def test_pinned_publication_clock_controls_cached_notion_freshness(
     project.mkdir(parents=True)
     (project / "README.md").write_text("# Sample\n")
     snapshot = tmp_path / "advisory.json"
-    projects = [
-        {"title": "sample", "portfolio_call": "Maintain", "page_id": "fixture-page"}
-    ]
-    snapshot.write_text(
-        json.dumps(
-            {
-                "schema_version": "2.0.0",
-                "generated_at": receipt_time.isoformat(),
-                "project_count": 1,
-                "projects": projects,
-                "content_sha256": hashlib.sha256(
-                    json.dumps(projects, separators=(",", ":")).encode()
-                ).hexdigest(),
-                "live_read_receipt": {"state": "verified", "page_count": 1},
-                "attention_authority_receipt": {"state": "verified"},
-            }
-        )
-    )
+    _write_verified_snapshot(snapshot, receipt_time)
     monkeypatch.setenv("GHRA_NOTION_SNAPSHOT_PATH", str(snapshot))
     monkeypatch.setattr(
         portfolio_truth_sources, "load_notion_project_context", lambda _: {}

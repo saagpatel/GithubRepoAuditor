@@ -532,6 +532,7 @@ def publish_portfolio_truth(
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
+    include_live_notion: bool = True,
     allow_empty_notion: bool = False,
     release_count_by_name: dict[str, int] | None = None,
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
@@ -594,6 +595,7 @@ def publish_portfolio_truth(
             catalog_path=catalog_path,
             legacy_registry_path=legacy_registry_path,
             include_notion=include_notion,
+            include_live_notion=include_live_notion,
             allow_empty_notion=allow_empty_notion,
             release_count_by_name=release_count_by_name,
             degraded_dimensions_by_name=degraded_dimensions_by_name,
@@ -621,6 +623,7 @@ def _publish_portfolio_truth_locked(
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
+    include_live_notion: bool = True,
     allow_empty_notion: bool = False,
     release_count_by_name: dict[str, int] | None = None,
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
@@ -679,7 +682,9 @@ def _publish_portfolio_truth_locked(
     }
     _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
     notion_context_fallback = (
-        load_prior_notion_context(latest_path) if allow_empty_notion else None
+        load_prior_notion_context(latest_path)
+        if include_notion and (allow_empty_notion or not include_live_notion)
+        else None
     )
     prior_notion_generated_at = resolve_notion_origin(latest_path)
     prior_security_evidence = (
@@ -709,6 +714,7 @@ def _publish_portfolio_truth_locked(
             catalog_path=catalog_path,
             legacy_registry_path=legacy_registry_path,
             include_notion=include_notion,
+            include_live_notion=include_live_notion,
             notion_context_fallback=notion_context_fallback,
             release_count_by_name=release_count_by_name,
             degraded_dimensions_by_name=degraded_dimensions_by_name,
@@ -800,6 +806,7 @@ def _publish_portfolio_truth_locked(
         build_result.snapshot.source_summary,
         latest_path=latest_path,
         include_notion=include_notion,
+        include_live_notion=include_live_notion,
         allow_empty_notion=allow_empty_notion,
     )
     latest_name = latest_path.name
@@ -807,7 +814,7 @@ def _publish_portfolio_truth_locked(
         json.dumps(build_result.snapshot.to_dict(), indent=2, sort_keys=True) + "\n"
     )
     project_registry_json = _build_project_registry_json(
-        build_result.snapshot, include_notion=include_notion
+        build_result.snapshot, include_notion=include_notion and include_live_notion
     )
     registry_markdown = render_registry_markdown(build_result.snapshot)
     report_markdown = render_portfolio_report_markdown(
@@ -1136,6 +1143,7 @@ def _guard_against_notion_context_drop(
     *,
     latest_path: Path,
     include_notion: bool,
+    include_live_notion: bool,
     allow_empty_notion: bool = False,
 ) -> None:
     """Avoid overwriting local truth when Notion bootstrap silently disappears."""
@@ -1143,7 +1151,9 @@ def _guard_against_notion_context_drop(
         # Operator explicitly opted into publishing without live Notion (a headless or
         # scheduled refresh); prior advisory is carried forward where available.
         return
-    if not include_notion or not _notion_project_context_configured():
+    if not include_notion or (
+        include_live_notion and not _notion_project_context_configured()
+    ):
         return
     current_rows = _int_value(source_summary.get("notion_context_rows"))
     if current_rows != 0:
@@ -1151,10 +1161,15 @@ def _guard_against_notion_context_drop(
     previous_rows = _previous_notion_context_rows(latest_path)
     if previous_rows is None or previous_rows <= 0:
         return
+    recovery = (
+        "Load NOTION_TOKEN"
+        if include_live_notion
+        else "Provide a verified local Notion snapshot"
+    )
     raise PortfolioTruthPublishError(
         "Refusing to publish portfolio truth with 0 Notion context rows because "
-        f"{latest_path} currently has {previous_rows}. Load NOTION_TOKEN or run "
-        "with an explicit no-Notion path before replacing local portfolio truth."
+        f"{latest_path} currently has {previous_rows}. {recovery} or explicitly "
+        "allow empty Notion context with --portfolio-truth-allow-empty-notion."
     )
 
 

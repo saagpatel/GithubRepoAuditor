@@ -190,7 +190,7 @@ def run_portfolio_truth_mode(args: Any) -> None:
             portfolio_report_output=portfolio_report_output,
             catalog_path=Path(args.catalog) if args.catalog else None,
             legacy_registry_path=legacy_registry_path,
-            include_notion=not offline,
+            include_live_notion=not offline,
             allow_empty_notion=getattr(
                 args, "portfolio_truth_allow_empty_notion", False
             ),

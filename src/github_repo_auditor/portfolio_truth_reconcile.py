@@ -903,6 +903,7 @@ def build_materialization_context(
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
+    include_live_notion: bool = True,
     notion_context_fallback: dict[str, dict[str, str]] | None = None,
     now: datetime | None = None,
     release_count_by_name: dict[str, int] | None = None,
@@ -913,14 +914,16 @@ def build_materialization_context(
     now = normalize_report_clock(now or datetime.now(timezone.utc))
     catalog_data = load_portfolio_catalog(catalog_path)
     legacy_rows = load_legacy_registry_rows(legacy_registry_path)
-    notion_context = load_safe_notion_project_context(now=now) if include_notion else {}
+    notion_context = (
+        load_safe_notion_project_context(now=now, include_live=include_live_notion)
+        if include_notion
+        else {}
+    )
     notion_source_mode = str(getattr(notion_context, "source_mode", "live") or "live")
     notion_observed_at = getattr(notion_context, "observed_at", None)
     notion_context_carried_forward = False
     if include_notion and not notion_context and notion_context_fallback:
-        # Live Notion was unavailable; carry forward the prior published context so
-        # a headless refresh updates risk/activity signals without dropping advisory
-        # data to zero. The caller opts in via publish_portfolio_truth(allow_empty_notion=True).
+        # Preserve prior advisory when the available Notion sources yield no rows.
         notion_context = notion_context_fallback
         notion_source_mode = "carried-forward"
         notion_observed_at = prior_notion_generated_at
@@ -1009,6 +1012,7 @@ def build_portfolio_truth_snapshot(
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
+    include_live_notion: bool = True,
     notion_context_fallback: dict[str, dict[str, str]] | None = None,
     now: datetime | None = None,
     release_count_by_name: dict[str, int] | None = None,
@@ -1030,6 +1034,7 @@ def build_portfolio_truth_snapshot(
         catalog_path=catalog_path,
         legacy_registry_path=legacy_registry_path,
         include_notion=include_notion,
+        include_live_notion=include_live_notion,
         notion_context_fallback=notion_context_fallback,
         now=now,
         release_count_by_name=release_count_by_name,

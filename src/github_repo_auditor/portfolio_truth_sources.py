@@ -837,8 +837,9 @@ def load_safe_notion_project_context(
     snapshot_path: Path | None = None,
     *,
     now: datetime | None = None,
+    include_live: bool = True,
 ) -> dict[str, dict[str, str]]:
-    raw_context = load_notion_project_context(config_dir)
+    raw_context = load_notion_project_context(config_dir) if include_live else {}
     source_mode = "live"
     observed_at: str | None = None
     if not raw_context:
