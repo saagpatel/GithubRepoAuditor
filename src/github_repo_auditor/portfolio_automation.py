@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from github_repo_auditor.portfolio_checkout_authority import checkout_authority_blocker
+from github_repo_auditor.write_authority import decide
 
 CONTRACT_VERSION = "automation_candidates_v1"
 
@@ -88,7 +88,7 @@ def evaluate_automation_eligibility(
         blockers.append("path-confidence-not-high")
     if _text(derived.get("context_quality")) not in ELIGIBLE_CONTEXT_QUALITY:
         blockers.append("context-quality-too-weak")
-    authority_reason = checkout_authority_blocker(project)
+    authority_reason = decide(project).blocker
     if authority_reason:
         blockers.append(authority_reason)
     return AutomationEligibility(eligible=not blockers, blockers=tuple(blockers))
