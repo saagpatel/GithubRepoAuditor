@@ -17,7 +17,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
+from github_repo_auditor.automation_proposals import (
+    ACTION_CATALOG_SEED,
+    STATUS_APPROVED,
+    STATUS_EXECUTED,
+    load_proposals,
+)
 from github_repo_auditor.automation_workflow import execute_approved_proposals
 from github_repo_auditor.portfolio_context_recovery import (
     apply_context_recovery_plan,
@@ -25,7 +30,13 @@ from github_repo_auditor.portfolio_context_recovery import (
     merge_generated_defaults,
 )
 from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
-from tests.test_automation_workflow import _project, _proposal, _snapshot, _write
+from tests.test_automation_workflow import (
+    FakeRunner,
+    _project,
+    _proposal,
+    _snapshot,
+    _write,
+)
 
 NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 SEED = {
@@ -307,3 +318,141 @@ def test_catalog_seed_proposal_writes_only_the_generated_file(tmp_path: Path) ->
     assert results[0].outcome == "applied"
     assert catalog.read_bytes() == original
     assert "remote:owner/myrepo" in _generated_repos(catalog)
+
+
+def _apply_queue(workspace, catalog, projects, proposals):
+    queue = workspace.parent / "proposals.json"
+    _write(queue, *proposals)
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(*projects),
+        workspace_root=workspace,
+        catalog_path=catalog,
+        executed_at=NOW.isoformat(),
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+    return results, [p.status for p in load_proposals(queue)]
+
+
+@pytest.mark.parametrize(
+    ("second_slug", "conflict"),
+    [
+        ("beta/Shared", "operator entry shared"),
+        ("ALPHA/SHARED", "remote:alpha/shared"),
+        ("alpha/Shared", "remote:alpha/shared"),
+    ],
+)
+def test_queue_refuses_conflicting_seeds_only(env, second_slug, conflict):
+    workspace, catalog = env
+    catalog.write_text(OPERATOR_CATALOG + "  Shared:\n    owner: operator\n")
+    original = catalog.read_bytes()
+    projects = [
+        _project(display_name="Shared", path="A/Shared", repo_full_name="alpha/Shared"),
+        _project(display_name="Shared", path="B/Shared", repo_full_name=second_slug),
+        _project(),
+    ]
+    proposals = [
+        _proposal(
+            action_type=ACTION_CATALOG_SEED,
+            display_name=p.identity.display_name,
+            repo_full_name=p.identity.repo_full_name,
+        )
+        for p in projects
+    ]
+    results, statuses = _apply_queue(workspace, catalog, projects, proposals)
+
+    assert [r.outcome for r in results] == ["skipped", "skipped", "applied"]
+    assert all(conflict.lower() in r.detail.lower() for r in results[:2])
+    assert statuses == [STATUS_APPROVED, STATUS_APPROVED, STATUS_EXECUTED]
+    assert set(_generated_repos(catalog)) == {"remote:owner/myrepo"}
+    assert catalog.read_bytes() == original
+
+
+@pytest.mark.parametrize("kind", ["local", "dir"])
+def test_supplementary_seed_uses_observed_workspace_path(env, monkeypatch, kind):
+    workspace, catalog = env
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.DEFAULT_SUPPLEMENTARY",
+        [
+            {"display_name": name, "canonical_key": f"supp:{name}"}
+            for name in ("Seen", "Absent")
+        ],
+    )
+    observed = workspace / "Team" / "Seen"
+    if kind == "local":
+        _git_repo(observed)
+    else:
+        observed.mkdir(parents=True)
+        (observed / "README.md").write_text("# Seen\n")
+    catalog.write_text(
+        OPERATOR_CATALOG + "  Seen: {owner: operator}\n  Absent: {owner: operator}\n"
+    )
+    original = catalog.read_bytes()
+    projects = _build(workspace, catalog)
+    assert {"supp:Seen", "supp:Absent"} <= projects.keys()
+    if kind == "local":
+        # Older snapshots only recorded this provenance if a seed already existed.
+        projects["supp:Seen"].provenance.pop("identity.observed_path", None)
+    proposals = [
+        _proposal(action_type=ACTION_CATALOG_SEED, display_name=name, repo_full_name="")
+        for name in ("Seen", "Absent")
+    ]
+    results, statuses = _apply_queue(workspace, catalog, projects.values(), proposals)
+
+    assert [r.outcome for r in results] == ["applied", "skipped"]
+    assert statuses == [STATUS_EXECUTED, STATUS_APPROVED]
+    key = f"{kind}:Team/Seen"
+    assert set(_generated_repos(catalog)) == {key}
+    seen = _build(workspace, catalog)["supp:Seen"]
+    assert seen.provenance["declared.review_cadence"] == {
+        "source": "catalog_generated",
+        "detail": key,
+    }
+    assert catalog.read_bytes() == original
+
+
+@pytest.mark.parametrize("old", ["null", "''", "sometimes"])
+def test_unusable_generated_cadence_is_filled(env, old):
+    workspace, catalog = env
+    (workspace / "Plain").mkdir()
+    (workspace / "Plain" / "README.md").write_text("# Plain\n")
+    _generated_path(catalog).write_text(
+        f"repos: {{dir:Plain: {{review_cadence: {old}}}}}"
+    )
+    project = _build(workspace, catalog)["Plain"]
+
+    result = merge_generated_defaults(
+        catalog, [(project, {"review_cadence": "weekly"})]
+    )
+
+    assert result.written == ["dir:Plain"]
+    reread = _build(workspace, catalog)["Plain"]
+    assert reread.declared.review_cadence == "weekly"
+    assert reread.provenance["declared.review_cadence"]["source"] == "catalog_generated"
+
+
+def test_malformed_sidecar_preserves_applies_on_both_sides(env):
+    workspace, catalog = env
+    original = catalog.read_bytes()
+    bad = b"repos:\n  ? [sequence, key]\n  : {}\n"
+    _generated_path(catalog).write_bytes(bad)
+    proposals = [
+        _proposal(),
+        _proposal(action_type=ACTION_CATALOG_SEED),
+        _proposal(display_name="Later", repo_full_name="owner/Later"),
+    ]
+    projects = [
+        _project(),
+        _project(display_name="Later", path="Later", repo_full_name="owner/Later"),
+    ]
+    for project in projects:
+        (workspace / project.identity.path).mkdir()
+
+    results, statuses = _apply_queue(workspace, catalog, projects, proposals)
+
+    assert [r.outcome for r in results] == ["applied", "failed", "applied"]
+    assert _generated_path(catalog).name in results[1].detail
+    assert statuses == [STATUS_EXECUTED, STATUS_APPROVED, STATUS_EXECUTED]
+    assert _generated_path(catalog).read_bytes() == bad
+    assert catalog.read_bytes() == original
