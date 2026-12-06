@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.last_touch import LastTouchError, last_touch
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 if TYPE_CHECKING:
     from github_repo_auditor.github_client import GitHubClient
+
+logger = logging.getLogger(__name__)
 
 MONTHS_6 = 180  # days
 MONTHS_12 = 365
@@ -20,7 +24,7 @@ class ActivityAnalyzer(BaseAnalyzer):
 
     def analyze(
         self,
-        repo_path: Path,
+        repo_path: Path | None,
         metadata: RepoMetadata,
         github_client: GitHubClient | None = None,
     ) -> AnalyzerResult:
@@ -154,6 +158,19 @@ class ActivityAnalyzer(BaseAnalyzer):
                     findings.append("No releases found")
         else:
             findings.append("Skipped API-based activity checks")
+
+        try:
+            if repo_path is not None and (repo_path / ".git").exists():
+                touch = last_touch(repo_path)
+                details["last_touch_reason"] = touch.reason
+                if touch.bucket is not None:
+                    details["last_substantive_commit"] = touch.last_substantive_date
+                    details["housekeeping_commits_skipped"] = touch.skipped
+        except (LastTouchError, OSError) as exc:
+            details["last_touch_reason"] = "Could not read local Git history."
+            logger.warning(
+                "Could not determine last touch for %s: %s", metadata.name, exc
+            )
 
         return self._result(score, findings, details)
 

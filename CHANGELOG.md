@@ -13,6 +13,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+- Report the last substantive change in local Git checkouts, with supplemental
+  activity details and a read-only TSV command. Dependency bumps count as
+  housekeeping only when they touch lockfiles alone (commits that touch only
+  housekeeping paths such as `.claude/` are skipped whatever their subject).
+  Other bumps that also edit a manifest count as real work and can make a repository look more recently
+  active than it is.
+
 - Preserve missing workspace project keys as explicit inventory gaps across
   portfolio truth generations so consumers can surface incomplete scans.
 

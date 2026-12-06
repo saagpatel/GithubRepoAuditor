@@ -78,6 +78,36 @@ def _release(
 
 
 class TestActivityAnalyze:
+    def test_git_probe_permission_error_preserves_activity_result(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        analyzer = ActivityAnalyzer()
+        metadata = _make_metadata()
+        client = _make_client(
+            contributor_stats=[{"total": 12}],
+            commit_activity=_weeks([1] * 13),
+            releases=[_release("v1.0.0")],
+        )
+        baseline = analyzer.analyze(None, metadata, github_client=client)
+        exists = Path.exists
+
+        def deny_git_probe(path: Path, *, follow_symlinks: bool = True) -> bool:
+            if path == tmp_path / ".git":
+                raise PermissionError("denied")
+            if follow_symlinks:
+                return exists(path)
+            return exists(path, follow_symlinks=False)
+
+        monkeypatch.setattr(Path, "exists", deny_git_probe)
+        result = analyzer.analyze(tmp_path, metadata, github_client=client)
+
+        assert result.score == baseline.score > 0
+        assert result.findings == baseline.findings
+        assert result.details == {
+            **baseline.details,
+            "last_touch_reason": "Could not read local Git history.",
+        }
+
     def test_within_one_year_push_scores_recent_branch(self, tmp_path: Path) -> None:
         metadata = _make_metadata(
             pushed_at=datetime.now(timezone.utc) - timedelta(days=240),

@@ -352,6 +352,40 @@ decide whether each watch cycle should run full or incremental.
 For a full description of all flags grouped by workflow, see
 [docs/modes.md](docs/modes.md).
 
+### Last substantive change in local checkouts
+
+Run `python scripts/last_touch.py REPO [REPO ...]` or
+`python scripts/last_touch.py --root DIR --since-days 90` to print a TSV summary.
+The command examines up to 500 non-merge commits, skipping commits that only
+touch housekeeping files such as the root README or agent notes. A dependency
+bump counts as housekeeping on dependency grounds only if its subject is
+`chore(deps):`, `build(deps):` or `fix(deps):` (or the same with `deps-dev`, and
+an optional `!`), or Dependabot's `Bump X from A to B` or `Bump the X group ...`,
+and every changed path is a lockfile. Lockfiles may appear in any directory
+except under a `test`, `tests`, `testdata`, `fixtures` or `__fixtures__`
+directory, where they count as real work. Commits that touch only housekeeping
+paths, such as files under `.claude/`, are skipped whatever their subject.
+Lockfile type or executable-bit changes count as real work. A bump that also
+edits a manifest counts as real work, so a repository whose latest commits are
+such bumps can look more recently active than it is.
+For a docs-only commit, the subject must begin with `docs:` or `docs(scope):`
+in any letter case, with an optional `!` before the colon. Every changed path
+must be a housekeeping path, a file ending in `.md`, `.mdx`, or `.rst`, or a
+file under the top-level `docs/` directory. A `docs:` commit that meets
+these rules is skipped even if it delivers the project's real output, such as a
+research write-up, so a docs-first repo can appear older. A commit with a path
+outside its applicable housekeeping rule counts as activity.
+
+`behind-remote` takes precedence when the local upstream ref has commits outside
+HEAD. Otherwise, a newest housekeeping commit yields `stamp-only` if the scan
+finds no substantive commit or finds one with a strictly earlier date. Other
+scanned histories with commits yield `real-change`. Dates use each commit's own
+timezone. Shallow checkouts report the newest commit without estimating
+substantive activity. The optional `active` column is true for substantive dates
+on or after `--today` minus `--since-days`, and is blank when a substantive date
+is unavailable. Activity analysis adds the local history as supplemental details
+while retaining the existing scoring rules.
+
 ### Run tests
 
 Use the [contributor verification lanes](CONTRIBUTING.md#safe-smoke-and-focused-tests)
