@@ -113,6 +113,26 @@ class TestLoadTruth:
         # Existing reader error paths catch ValueError for malformed truth.
         assert issubclass(UnsupportedTruthSchemaError, ValueError)
 
+    def test_missing_version_is_distinct_from_non_string_versions(
+        self, tmp_path: Path
+    ) -> None:
+        path = _write_latest(tmp_path, {})
+        assert load_truth(path, purpose="read") == {}
+        for version in (None, 12, [], {}):
+            _write_latest(tmp_path, {"schema_version": version})
+            for purpose in ("read", "write"):
+                with pytest.raises(UnsupportedTruthSchemaError, match=SCHEMA_VERSION):
+                    load_truth(path, purpose=purpose)
+
+    def test_invalid_json_and_non_object_roots(self, tmp_path: Path) -> None:
+        path = tmp_path / "snapshot.json"
+        path.write_text("[")
+        with pytest.raises(json.JSONDecodeError):
+            load_truth(path, purpose="read")
+        path.write_text("[]")
+        with pytest.raises(ValueError, match="object"):
+            load_truth(path, purpose="read")
+
 
 # ── Writer entrypoints refuse a newer snapshot ───────────────────────────────
 
@@ -311,6 +331,7 @@ def test_security_collector_refuses_future_snapshot(
 
     assert excinfo.value.code not in (0, None)
     assert not receipt_path.exists()
+    assert not receipt_path.with_name(f".{receipt_path.name}.lock").exists()
 
 
 def test_publisher_refuses_to_replace_a_newer_latest_without_security_inputs(
@@ -376,6 +397,16 @@ def test_weekly_loader_refuses_future_snapshot(tmp_path: Path) -> None:
         load_latest_portfolio_truth(tmp_path)
 
 
+def test_unsupported_workbook_risk_is_unavailable(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from github_repo_auditor.excel_export_truth_helpers import load_risk_truth
+
+    _write_latest(tmp_path, _truth(FUTURE_VERSION, "Alpha"))
+    assert load_risk_truth(tmp_path) == ({}, {})
+    assert FUTURE_VERSION in caplog.text
+
+
 # ── Guard: nothing parses a truth file outside the loader ────────────────────
 
 
@@ -393,6 +424,10 @@ def test_no_module_parses_truth_files_outside_the_loader() -> None:
         "portfolio_truth_publish.py",
         "portfolio_truth_validate.py",
         "operator_os_seam_linter.py",
+        "briefing.py",  # Decodes the model response for a briefing.
+        "suggest_initiatives.py",  # Decodes suggestion caches, dismissals and model responses.
+        "github_security_coverage.py",  # Decodes receipt bytes and the cohort plan.
+        "portfolio_generation.py",  # Decodes non-symlink manifests, receipts and pointers.
     }
     truth_markers = ("truth_latest_path", "TRUTH_LATEST_FILENAME", "portfolio-truth")
     offenders: list[str] = []
