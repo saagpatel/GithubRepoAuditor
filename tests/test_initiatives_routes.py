@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -90,6 +91,24 @@ def client(output_dir: Path) -> TestClient:
 
 
 class TestInitiativesRoute:
+    def test_unsupported_truth_lists_unknown_status(self, output_dir, client):
+        (output_dir / "portfolio-truth-latest.json").write_text(
+            '{"schema_version":"0.99.0"}'
+        )
+        _write_initiatives(
+            output_dir,
+            [{"repo_name": "Example", "target_tier": 3, "deadline": _past_deadline()}],
+        )
+        resp = client.get("/initiatives")
+        assert resp.status_code == 200
+        visible_text = " ".join(re.sub(r"<[^>]+>", " ", resp.text).split())
+        assert (
+            f"Example unknown Gold unknown {_past_deadline()} unknown" in visible_text
+        )
+        assert 'role="progressbar"' not in resp.text
+        for status in ("on-track", "at-risk", "overdue", "met"):
+            assert f"0 {status}" in resp.text
+
     def test_no_initiatives_returns_200(self, client: TestClient) -> None:
         """GET /initiatives with no file → 200 with empty state."""
         resp = client.get("/initiatives")

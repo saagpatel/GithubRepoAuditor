@@ -64,12 +64,16 @@
       <td><span class="badge badge-tier">{{ row.current_tier_name }}</span></td>
       <td><span class="badge badge-tier">{{ row.target_tier_name }}</span></td>
       <td>
+        {% if row.progress_pct is none %}
+        unknown
+        {% else %}
         <div class="progress-track" role="progressbar"
           aria-label="{{ row.repo_name }} maturity progress from {{ row.current_tier_name }} to {{ row.target_tier_name }}"
           aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ row.progress_pct }}">
           <div class="progress-fill" style="width: {{ row.progress_pct }}%;"></div>
         </div>
         <span class="visually-hidden">{{ row.progress_pct }} percent</span>
+        {% endif %}
       </td>
       <td>{{ row.deadline or "—" }}</td>
       <td>

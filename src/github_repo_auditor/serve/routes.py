@@ -997,14 +997,25 @@ async def initiatives(request: Request) -> HTMLResponse:
     rows: list[dict[str, Any]] = []
     for init in open_initiatives:
         repo = projects_by_name.get(init.repo_name, {})
-        current = compute_tier(repo) if repo else 0
+        if load_state == "unsupported":
+            current = progress_pct = None
+            status = "unknown"
+        else:
+            current = compute_tier(repo) if repo else 0
+            progress_pct = (
+                min(100, int(100 * current / init.target_tier))
+                if init.target_tier
+                else 0
+            )
+            status = derive_status(init, repo)
         gap = tier_gap(repo, init.target_tier) if repo else None
-        status = derive_status(init, repo)
         rows.append(
             {
                 "repo_name": init.repo_name,
                 "current_tier": current,
-                "current_tier_name": tier_name(current),
+                "current_tier_name": tier_name(current)
+                if current is not None
+                else "unknown",
                 "target_tier": init.target_tier,
                 "target_tier_name": tier_name(init.target_tier),
                 "deadline": init.deadline,
@@ -1013,11 +1024,7 @@ async def initiatives(request: Request) -> HTMLResponse:
                 "status": status,
                 "missing_requirements": gap.missing_requirements if gap else [],
                 "requirement_sources": gap.requirement_sources if gap else [],
-                "progress_pct": (
-                    min(100, int(100 * current / init.target_tier))
-                    if init.target_tier
-                    else 0
-                ),
+                "progress_pct": progress_pct,
             }
         )
 
@@ -1135,6 +1142,7 @@ async def accept_initiative_route(
     deadline: str = Form(...),
 ) -> HTMLResponse:
     """HTMX endpoint: convert suggestion into initiative. Returns updated card partial."""
+    from github_repo_auditor.initiatives import AmbiguousProjectError
     from github_repo_auditor.suggest_initiatives import accept_suggestion
 
     output_dir = _output_dir(request)
@@ -1168,6 +1176,11 @@ async def accept_initiative_route(
             output_dir=output_dir,
             deadline=deadline,
             target_tier=target_tier,
+        )
+    except AmbiguousProjectError as exc:
+        return HTMLResponse(
+            f'<div class="suggestion-card accept-error">Error: {_escape(exc)}</div>',
+            status_code=400,
         )
     except ValueError:
         return HTMLResponse(

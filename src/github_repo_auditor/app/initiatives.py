@@ -17,9 +17,11 @@ from github_repo_auditor.portfolio_truth_types import truth_latest_path
 def run_set_initiative_mode(args) -> None:
     """Validate and persist a tier-upgrade initiative for a repo."""
     from github_repo_auditor.initiatives import (
+        AmbiguousProjectError,
         Initiative,
         initiatives_path,
         operator_identity,
+        resolve_unique_project,
         upsert_initiative,
     )
     from github_repo_auditor.maturity_tiers import TIER_DEFINITIONS, compute_tier
@@ -57,28 +59,18 @@ def run_set_initiative_mode(args) -> None:
     except (OSError, ValueError) as exc:
         print_warning(f"Could not read portfolio truth: {exc}")
         sys.exit(2)
-    matching_projects = [
-        project
-        for project in pt_data.get("projects", [])
-        if project.get("identity", {}).get("display_name", "").casefold()
-        == repo_name.casefold()
-    ]
-    if not matching_projects:
+    try:
+        repo_dict = resolve_unique_project(
+            pt_data.get("projects", []), repo_name, case_insensitive=True
+        )
+    except AmbiguousProjectError as exc:
+        print_warning(str(exc))
+        sys.exit(2)
+    if repo_dict is None:
         print_warning(
             f"Repo {repo_name!r} not found in portfolio truth. Run `audit report --portfolio-truth` first."
         )
         sys.exit(2)
-    if len(matching_projects) > 1:
-        labels = [
-            project["identity"].get("repo_full_name")
-            or project["identity"]["display_name"]
-            for project in matching_projects
-        ]
-        print_warning(
-            f"Repo name {repo_name!r} is ambiguous in portfolio truth: {', '.join(labels)}."
-        )
-        sys.exit(2)
-    repo_dict = matching_projects[0]
     current_tier = compute_tier(repo_dict)
     if target_tier <= current_tier:
         target_name = TIER_DEFINITIONS[target_tier].name
@@ -117,6 +109,7 @@ def run_list_initiatives_mode(args) -> None:
 
     output_dir = Path(args.output_dir)
     initiatives = load_initiatives(initiatives_path(output_dir))
+    unsupported_schema = False
     projects_by_name: dict[str, dict] = {}
     pt_path = truth_latest_path(output_dir)
     if pt_path.exists():
@@ -127,6 +120,7 @@ def run_list_initiatives_mode(args) -> None:
                 if name:
                     projects_by_name[name.lower()] = project
         except UnsupportedTruthSchemaError as exc:
+            unsupported_schema = True
             print_warning(str(exc))
         except (OSError, ValueError):
             # Listing remains useful without optional portfolio-truth tier context.
@@ -145,15 +139,18 @@ def run_list_initiatives_mode(args) -> None:
         print_info("-" * len(header))
         for initiative in open_initiatives:
             repo_dict = projects_by_name.get(initiative.repo_name.lower(), {})
-            current = compute_tier(repo_dict) if repo_dict else 0
-            status = derive_status(initiative, repo_dict)
+            if unsupported_schema:
+                current_label = status = "unknown"
+            else:
+                current = compute_tier(repo_dict) if repo_dict else 0
+                current_label = (
+                    f"{tier_name(current)}({current})" if current > 0 else "Untracked"
+                )
+                status = derive_status(initiative, repo_dict)
             target_label = (
                 f"{TIER_DEFINITIONS[initiative.target_tier].name}({initiative.target_tier})"
                 if initiative.target_tier in TIER_DEFINITIONS
                 else str(initiative.target_tier)
-            )
-            current_label = (
-                f"{tier_name(current)}({current})" if current > 0 else "Untracked"
             )
             status_detail = status
             if status == "at-risk":

@@ -468,6 +468,21 @@ def test_cli_list_initiatives_empty_exits_cleanly(tmp_path: Path):
     assert exit_code == 0
 
 
+def test_cli_unsupported_truth_lists_unknown_status(tmp_path: Path, capsys):
+    (tmp_path / "portfolio-truth-latest.json").write_text('{"schema_version":"0.99.0"}')
+    deadline = _past(3)
+    save_initiatives(
+        initiatives_path(tmp_path),
+        [_sample_initiative("Example", target_tier=3, deadline=deadline)],
+    )
+    assert (
+        _run_cli(["triage", "operator", "--initiatives", "--output-dir", str(tmp_path)])
+        == 0
+    )
+    output = " ".join(capsys.readouterr().err.split())
+    assert f"Example Gold(3) unknown {deadline} unknown" in output
+
+
 def test_cli_list_initiatives_shows_entries(tmp_path: Path, capsys):
     _build_portfolio_truth(tmp_path, "TideEngine", tier=1)
     p = tmp_path / "initiatives.json"

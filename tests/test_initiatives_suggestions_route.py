@@ -237,6 +237,30 @@ class TestInitiativesAcceptPost:
         assert "failed to read portfolio truth" in resp.text
         assert not (output_dir / "initiatives.json").exists()
 
+    def test_ambiguous_acceptance_names_candidates_before_upsert(
+        self, output_dir, client
+    ):
+        projects = [_bronze_repo("Shared") for _ in range(3)]
+        for project, owner in zip(projects, ("alpha", "beta", "<third>"), strict=True):
+            project["identity"]["repo_full_name"] = f"{owner}/Shared"
+        truth = _make_current_portfolio_truth(projects)
+        (output_dir / "portfolio-truth-latest.json").write_text(json.dumps(truth))
+        with patch(
+            "github_repo_auditor.initiatives.upsert_initiative",
+            side_effect=AssertionError("ambiguous upsert"),
+        ):
+            resp = client.post(
+                "/initiatives/accept",
+                data={
+                    "repo_name": "Shared",
+                    "target_tier": "2",
+                    "deadline": _future_deadline(),
+                },
+            )
+        assert resp.status_code == 400
+        assert "alpha/Shared" in resp.text and "beta/Shared" in resp.text
+        assert "&lt;third&gt;/Shared" in resp.text and "<third>" not in resp.text
+
     def test_happy_path_returns_accepted_fragment(
         self, output_dir: Path, client: TestClient
     ) -> None:
