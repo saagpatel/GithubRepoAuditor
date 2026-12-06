@@ -1503,7 +1503,7 @@ def _build_truth_project(
     generated = catalog_data.get("generated", {}).get(
         generated_identity_key(identity, observed_path), {}
     )
-    if generated and observed_path:
+    if observed_path:
         provenance["identity.observed_path"] = {
             "source": "workspace",
             "detail": observed_path,

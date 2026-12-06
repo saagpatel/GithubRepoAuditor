@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 
 from github_repo_auditor.portfolio_catalog import (
     GENERATED_FIELD_ENUMS,
+    _normalize_enum,
     _parse_catalog_yaml,
     catalog_entry_for_repo,
     generated_catalog_path,
@@ -77,6 +79,15 @@ class GeneratedDefaultsResult:
     written: list[str] = field(default_factory=list)
     ambiguous: list[str] = field(default_factory=list)
     shared_operator_entries: dict[str, list[str]] = field(default_factory=dict)
+
+    def refusals(self) -> dict[str, str]:
+        details = {key: f"Ambiguous generated identity {key}" for key in self.ambiguous}
+        for operator_key, keys in self.shared_operator_entries.items():
+            for key in keys:
+                details[key] = (
+                    f"Shared operator entry {operator_key} claimed by {', '.join(keys)}"
+                )
+        return details
 
 
 @dataclass(frozen=True)
@@ -231,7 +242,9 @@ def apply_context_recovery_plan(
 
     merged = GeneratedDefaultsResult()
     if catalog_path and catalog_seeds:
-        merged = merge_generated_defaults(catalog_path, catalog_seeds)
+        merged = merge_generated_defaults(
+            catalog_path, catalog_seeds, workspace_root=workspace_root
+        )
 
     for target in plan.projects:
         if target.status in {"skipped", "excluded"}:
@@ -375,28 +388,50 @@ def _infer_disposition(project: PortfolioTruthProject) -> str:
     return "maintain"
 
 
-def merge_generated_defaults(
+def generated_project_key(
+    project: PortfolioTruthProject, workspace_root: Path | None = None
+) -> str:
+    """Use the observed checkout path when discovery adopted a registry identity."""
+    identity = project.identity
+    observed_path = ""
+    if (
+        project.provenance.get("derived.stack", {}).get("source")
+        == "workspace+supplementary-registry"
+    ):
+        evidence = project.provenance.get("identity.observed_path", {})
+        if evidence.get("source") == "workspace":
+            observed_path = evidence.get("detail", "")
+        elif workspace_root is not None:
+            # Older snapshots only kept path provenance after a seed existed.
+            state = project.repository_state
+            topology = state.get("topology") or {}
+            local = state.get("local") or {}
+            path = topology.get("configured_path") or local.get("path")
+            if isinstance(path, str) and Path(path).is_relative_to(workspace_root):
+                observed_path = Path(path).relative_to(workspace_root).as_posix()
+    return generated_identity_key(identity, observed_path)
+
+
+def check_generated_claims(
     catalog_path: Path,
-    entries: list[tuple[PortfolioTruthProject, dict[str, str]]],
-    *,
-    refresh: bool = False,
+    projects: Iterable[PortfolioTruthProject],
+    workspace_root: Path | None = None,
 ) -> GeneratedDefaultsResult:
-    """Resolve all claims before merging unambiguous defaults into the sibling file."""
     catalog = load_portfolio_catalog(catalog_path)
     if catalog["errors"]:
         raise ValueError("; ".join(catalog["errors"]))
-    seeds: dict[str, dict[str, str]] = {}
+    seen: set[str] = set()
     duplicates: set[str] = set()
     claims: dict[str, set[str]] = defaultdict(set)
-    for project, seed in entries:
+    for project in projects:
         identity = project.identity
-        key = generated_identity_key(identity)
+        key = generated_project_key(project, workspace_root)
         if not key:
             logger.warning("No generated catalog identity for %s", identity.project_key)
             continue
-        if key in seeds:
+        if key in seen:
             duplicates.add(key)
-        seeds[key] = seed
+        seen.add(key)
         operator_entry = catalog_entry_for_repo(
             {
                 "name": identity.display_name,
@@ -409,18 +444,35 @@ def merge_generated_defaults(
             claims[operator_key].add(key)
 
     shared = {k: sorted(keys) for k, keys in claims.items() if len(keys) > 1}
-    refused = duplicates.copy()
     for key in sorted(duplicates):
         logger.warning("Refusing ambiguous generated identity %s", key)
     for operator_key, keys in shared.items():
         logger.warning(
             "Refusing shared operator entry %s claimed by %s", operator_key, keys
         )
-        refused.update(keys)
-    result = GeneratedDefaultsResult(
+    return GeneratedDefaultsResult(
         ambiguous=sorted(duplicates), shared_operator_entries=shared
     )
-    eligible = {key: seeds[key] for key in sorted(seeds.keys() - refused)}
+
+
+def merge_generated_defaults(
+    catalog_path: Path,
+    entries: list[tuple[PortfolioTruthProject, dict[str, str]]],
+    *,
+    refresh: bool = False,
+    workspace_root: Path | None = None,
+) -> GeneratedDefaultsResult:
+    """Resolve all claims before merging unambiguous defaults into the sibling file."""
+    result = check_generated_claims(
+        catalog_path, (project for project, _ in entries), workspace_root
+    )
+    refused = result.refusals()
+    eligible = {
+        key: seed
+        for project, seed in entries
+        if (key := generated_project_key(project, workspace_root))
+        and key not in refused
+    }
     if eligible:
         path = generated_catalog_path(catalog_path)
         if path.resolve() == catalog_path.resolve():
@@ -443,10 +495,13 @@ def _write_generated_defaults(
     import yaml
 
     try:
-        data = _parse_catalog_yaml(path.read_text(encoding="utf-8"))
+        contents = path.read_bytes()
     except FileNotFoundError:
-        data = {"repos": {}}
-    except yaml.YAMLError as exc:
+        contents = b"repos: {}"
+    try:
+        data = _parse_catalog_yaml(contents.decode("utf-8"))
+    except Exception as exc:
+        # SafeLoader constructors can raise built-in exceptions for malformed YAML.
         raise ValueError(f"Invalid generated catalog {path.name}: {exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
         raise ValueError(f"Expected a repos mapping in {path.name}")
@@ -463,14 +518,24 @@ def _write_generated_defaults(
         repos[raw_key] = {k: v for k, v in entry.items() if k in GENERATED_FIELD_ENUMS}
 
     written = []
-    for key, seed in seeds.items():
+    for key in sorted(seeds):
+        seed = seeds[key]
         raw_key = spellings.get(key, key)
         existing = repos.get(raw_key, {})
-        additions = {
-            k: v
-            for k, v in seed.items()
-            if k in GENERATED_FIELD_ENUMS and v and (refresh or k not in existing)
-        }
+        additions = {}
+        for field_name, allowed in GENERATED_FIELD_ENUMS.items():
+            previous = existing.get(field_name)
+            if (
+                not refresh
+                and isinstance(previous, str)
+                and _normalize_enum(previous, allowed)
+            ):
+                continue
+            value = seed.get(field_name)
+            if isinstance(value, str) and (
+                normalized := _normalize_enum(value, allowed)
+            ):
+                additions[field_name] = normalized
         merged = {**existing, **additions}
         if merged != existing:
             repos[raw_key] = merged
