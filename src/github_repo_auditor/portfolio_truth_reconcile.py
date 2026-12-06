@@ -19,7 +19,9 @@ from github_repo_auditor.portfolio_cohort_plan_contract import (
 )
 from github_repo_auditor.portfolio_catalog import (
     catalog_entry_for_repo,
+    generated_identity_key,
     group_entry_for_path,
+    load_generated_defaults,
     load_portfolio_catalog,
 )
 from github_repo_auditor.portfolio_context_contract import (
@@ -912,6 +914,9 @@ def build_materialization_context(
     """Load catalog, registry, Notion context, and workspace discovery once."""
     now = normalize_report_clock(now or datetime.now(timezone.utc))
     catalog_data = load_portfolio_catalog(catalog_path)
+    catalog_data["generated"] = load_generated_defaults(
+        Path(catalog_data["path"]), catalog_data["warnings"]
+    )
     legacy_rows = load_legacy_registry_rows(legacy_registry_path)
     notion_context = load_safe_notion_project_context(now=now) if include_notion else {}
     notion_source_mode = str(getattr(notion_context, "source_mode", "live") or "live")
@@ -1170,7 +1175,7 @@ def build_portfolio_truth_snapshot(
         generated_at=now,
         workspace_root=workspace_root.as_posix(),
         source_summary=source_summary,
-        precedence_matrix=build_precedence_matrix(),
+        precedence_matrix=build_precedence_matrix(projects),
         warnings=warnings,
         projects=projects,
         derivation_policy_version=DERIVATION_POLICY_VERSION,
@@ -1492,18 +1497,21 @@ def _build_truth_project(
         default_branch=str(raw_project.get("default_branch") or ""),
     )
 
+    generated = catalog_data.get("generated", {}).get(
+        generated_identity_key(identity), {}
+    )
     declared_values = {
         "owner": _select_declared("owner", repo_entry, group_entry, provenance),
         "team": _select_declared("team", repo_entry, group_entry, provenance),
         "purpose": _select_declared("purpose", repo_entry, group_entry, provenance),
         "lifecycle_state": _select_declared(
-            "lifecycle_state", repo_entry, group_entry, provenance
+            "lifecycle_state", repo_entry, group_entry, provenance, generated
         ),
         "criticality": _select_declared(
             "criticality", repo_entry, group_entry, provenance
         ),
         "review_cadence": _select_declared(
-            "review_cadence", repo_entry, group_entry, provenance
+            "review_cadence", repo_entry, group_entry, provenance, generated
         ),
         "operating_path": _select_declared(
             "operating_path", repo_entry, group_entry, provenance
@@ -1512,7 +1520,7 @@ def _build_truth_project(
         # release; resolve_declared_operating_path consumes both with operating_path
         # taking precedence.
         "intended_disposition": _select_declared(
-            "intended_disposition", repo_entry, group_entry, provenance
+            "intended_disposition", repo_entry, group_entry, provenance, generated
         ),
         "maturity_program": _select_declared_with_default(
             "maturity_program",
@@ -1529,10 +1537,16 @@ def _build_truth_project(
             provenance=provenance,
         ),
         "category": _select_with_legacy(
-            "category", repo_entry, group_entry, legacy, raw_project, provenance
+            "category",
+            repo_entry,
+            group_entry,
+            legacy,
+            raw_project,
+            provenance,
+            generated,
         ),
         "tool_provenance": _select_tool_provenance(
-            repo_entry, group_entry, legacy, raw_project, provenance
+            repo_entry, group_entry, legacy, raw_project, provenance, generated
         ),
         "notes": _select_with_legacy(
             "notes", repo_entry, group_entry, legacy, raw_project, provenance
@@ -1881,10 +1895,12 @@ def _select_declared(
     repo_entry: dict[str, Any],
     group_entry: dict[str, Any],
     provenance: dict[str, dict[str, str]],
+    generated: dict[str, str] | None = None,
 ) -> str:
     for source_name, source in (
         ("catalog_repo", repo_entry),
         ("catalog_group", group_entry),
+        ("catalog_generated", generated or {}),
     ):
         value = str(source.get(field, "") or "").strip()
         if value:
@@ -1927,8 +1943,9 @@ def _select_with_legacy(
     legacy: dict[str, str],
     raw_project: dict[str, Any],
     provenance: dict[str, dict[str, str]],
+    generated: dict[str, str] | None = None,
 ) -> str:
-    value = _select_declared(field, repo_entry, group_entry, provenance)
+    value = _select_declared(field, repo_entry, group_entry, provenance, generated)
     if value:
         return value
     legacy_value = str(legacy.get(field, "") or "").strip()
@@ -2003,10 +2020,12 @@ def _select_tool_provenance(
     legacy: dict[str, str],
     raw_project: dict[str, Any],
     provenance: dict[str, dict[str, str]],
+    generated: dict[str, str],
 ) -> str:
     for source_name, value in (
         ("catalog_repo", repo_entry.get("tool_provenance")),
         ("catalog_group", group_entry.get("tool_provenance")),
+        ("catalog_generated", generated.get("tool_provenance")),
         ("inference", raw_project.get("inferred_tool_provenance")),
         ("legacy_registry", legacy.get("tool")),
     ):
@@ -2014,7 +2033,9 @@ def _select_tool_provenance(
         if normalized:
             provenance["declared.tool_provenance"] = {
                 "source": source_name,
-                "detail": normalized,
+                "detail": generated["catalog_key"]
+                if source_name == "catalog_generated"
+                else normalized,
             }
             return normalized
     provenance["declared.tool_provenance"] = {"source": "fallback", "detail": "unknown"}

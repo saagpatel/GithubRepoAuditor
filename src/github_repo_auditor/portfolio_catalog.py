@@ -3,9 +3,13 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Set as AbstractSet
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from github_repo_auditor.portfolio_pathing import VALID_OPERATING_PATHS
+
+if TYPE_CHECKING:
+    from github_repo_auditor.portfolio_truth_types import IdentityFields
+
 
 VALID_LIFECYCLE_STATES = {
     "active",
@@ -56,6 +60,35 @@ def _declared_operating_path(entry: dict[str, Any]) -> str:
     ).lower()
 
 
+def _load_catalog_yaml(path: Path) -> Any:
+    import yaml
+
+    class UniqueKeyLoader(yaml.SafeLoader):
+        pass
+
+    def construct_unique_mapping(
+        loader: Any, node: Any, deep: bool = False
+    ) -> dict[Any, Any]:
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"duplicate mapping key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    UniqueKeyLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
+    )
+
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+
+
 def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
     catalog_path = path or DEFAULT_CATALOG_PATH
     if not catalog_path.is_file():
@@ -84,32 +117,8 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
             "repos": {},
         }
 
-    class UniqueKeyLoader(yaml.SafeLoader):
-        pass
-
-    def construct_unique_mapping(
-        loader: Any, node: Any, deep: bool = False
-    ) -> dict[Any, Any]:
-        mapping: dict[Any, Any] = {}
-        for key_node, value_node in node.value:
-            key = loader.construct_object(key_node, deep=deep)
-            if key in mapping:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"duplicate mapping key {key!r}",
-                    key_node.start_mark,
-                )
-            mapping[key] = loader.construct_object(value_node, deep=deep)
-        return mapping
-
-    UniqueKeyLoader.add_constructor(
-        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
-    )
-
     try:
-        raw = catalog_path.read_text(encoding="utf-8")
-        loaded = yaml.load(raw, Loader=UniqueKeyLoader) or {}
+        loaded = _load_catalog_yaml(catalog_path) or {}
     except UnicodeDecodeError as exc:
         return {
             "path": str(catalog_path),
@@ -163,6 +172,84 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
         "groups": groups,
         "repos": repos,
     }
+
+
+GENERATED_FIELD_ENUMS: dict[str, AbstractSet[str]] = {
+    "lifecycle_state": VALID_LIFECYCLE_STATES,
+    "review_cadence": VALID_REVIEW_CADENCE,
+    "intended_disposition": VALID_INTENDED_DISPOSITIONS,
+    "category": VALID_CATEGORY_TAGS,
+    "tool_provenance": VALID_TOOL_PROVENANCE,
+}
+
+
+def _normalize_generated_key(key: object) -> str:
+    if not isinstance(key, str):
+        return ""
+    kind, _, value = key.partition(":")
+    kind = kind.lower()
+    parts = value.split("/")
+    if any(part in {"", ".", ".."} for part in parts) or "\x00" in value:
+        return ""
+    if kind == "remote" and len(parts) == 2 and not any(c.isspace() for c in value):
+        return f"remote:{value.casefold()}"
+    if kind in {"local", "dir"}:
+        return f"{kind}:{value}"
+    return ""
+
+
+def generated_identity_key(identity: IdentityFields) -> str:
+    """Return the sidecar key for an observed identity, or empty for a synthetic row."""
+    if identity.repo_full_name:
+        return _normalize_generated_key(f"remote:{identity.repo_full_name}")
+    if identity.top_level_dir == "supplementary" and identity.path.startswith("supp:"):
+        return ""
+    kind = "local" if identity.has_git else "dir"
+    return _normalize_generated_key(f"{kind}:{identity.path}")
+
+
+def load_generated_defaults(
+    catalog_path: Path, warnings: list[str]
+) -> dict[str, dict[str, str]]:
+    if not catalog_path.name:
+        return {}
+    path = catalog_path.with_name(f"{catalog_path.stem}.generated.yaml")
+    try:
+        loaded = _load_catalog_yaml(path)
+    except (FileNotFoundError, ImportError):
+        return {}
+    except Exception as exc:
+        # SafeLoader constructors can also raise built-in errors on malformed scalars.
+        warnings.append(
+            f"Ignored generated catalog {path.name} ({type(exc).__name__})."
+        )
+        return {}
+
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("repos"), dict):
+        warnings.append(
+            f"Ignored generated catalog {path.name}: expected a repos mapping."
+        )
+        return {}
+
+    entries: dict[str, dict[str, str]] = {}
+    for raw_key, entry in loaded["repos"].items():
+        key = _normalize_generated_key(raw_key)
+        if not key:
+            warnings.append(f"Ignored invalid identity key {raw_key!r} in {path.name}.")
+            continue
+        if key in entries or not isinstance(entry, dict):
+            warnings.append(
+                f"Ignored generated catalog {path.name}: duplicate or invalid entry for {key!r}."
+            )
+            return {}
+        entries[key] = {"catalog_key": key}
+        for field, allowed in GENERATED_FIELD_ENUMS.items():
+            value = entry.get(field)
+            if isinstance(value, str) and (
+                normalized := _normalize_enum(value, allowed)
+            ):
+                entries[key][field] = normalized
+    return entries
 
 
 def _normalize_defaults(defaults: Any, errors: list[str]) -> dict[str, str]:

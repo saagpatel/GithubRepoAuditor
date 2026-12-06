@@ -43,7 +43,7 @@ from github_repo_auditor.portfolio_truth_metadata import (
     build_source_summary,
     build_warnings,
 )
-from github_repo_auditor.portfolio_truth_precedence import PRECEDENCE_MATRIX
+from github_repo_auditor.portfolio_truth_precedence import build_precedence_matrix
 from github_repo_auditor.portfolio_truth_provenance import (
     REQUIRED_PROJECT_PROVENANCE_KEYS,
 )
@@ -511,7 +511,7 @@ def _validate_snapshot_metadata(
     security_max_age_hours: int,
     allow_synthetic_security_matrix: bool,
 ) -> tuple[int, bool]:
-    if snapshot.precedence_matrix != PRECEDENCE_MATRIX:
+    if snapshot.precedence_matrix != build_precedence_matrix(snapshot.projects):
         raise ValueError(
             "PortfolioTruth precedence matrix differs from the producer contract."
         )

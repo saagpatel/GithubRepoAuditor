@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
+from github_repo_auditor.portfolio_catalog import GENERATED_FIELD_ENUMS
+from github_repo_auditor.portfolio_truth_types import PortfolioTruthProject
+
 PRECEDENCE_MATRIX: dict[str, list[str]] = {
     "declared.owner": ["catalog_repo", "catalog_group"],
     "declared.team": ["catalog_repo", "catalog_group"],
@@ -52,6 +57,17 @@ PRECEDENCE_MATRIX: dict[str, list[str]] = {
 }
 
 
-def build_precedence_matrix() -> dict[str, list[str]]:
-    """Return an independent serializable copy of the authority contract."""
-    return {field: list(sources) for field, sources in PRECEDENCE_MATRIX.items()}
+def build_precedence_matrix(
+    projects: Sequence[PortfolioTruthProject] = (),
+) -> dict[str, list[str]]:
+    """Include the optional catalog layer only in snapshots that use it."""
+    matrix = {field: list(sources) for field, sources in PRECEDENCE_MATRIX.items()}
+    if any(
+        source["source"] == "catalog_generated"
+        for project in projects
+        for source in project.provenance.values()
+    ):
+        for field in GENERATED_FIELD_ENUMS:
+            sources = matrix[f"declared.{field}"]
+            sources.insert(sources.index("catalog_group") + 1, "catalog_generated")
+    return matrix
