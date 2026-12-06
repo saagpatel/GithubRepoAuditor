@@ -55,11 +55,17 @@ from github_repo_auditor.portfolio_truth_types import (
     SecurityFields,
     display_activity_status,
 )
-from github_repo_auditor.project_registry import DEFAULT_SUPPLEMENTARY
+from github_repo_auditor.project_registry import (
+    DEFAULT_SUPPLEMENTARY,
+    load_overrides_config,
+)
 from github_repo_auditor.registry_parser import _normalize
 from github_repo_auditor.security_admission import derive_security_admission
 
 logger = logging.getLogger(__name__)
+_REGISTRY_OVERRIDES = (
+    Path(__file__).resolve().parents[2] / "config" / "project-registry-overrides.json"
+)
 
 # ── Strict signal constants (mirror src/github_repo_auditor/analyzers/testing.py and cicd.py) ──
 _TEST_DIRS = frozenset(("test", "tests", "__tests__", "spec", "test_suite"))
@@ -1203,12 +1209,24 @@ def build_portfolio_truth_snapshot(
 
 
 def _cataloged_supplementary_projects(
-    *, catalog_data: dict[str, Any], now: datetime
+    *,
+    catalog_data: dict[str, Any],
+    now: datetime,
+    overrides_config_path: Path = _REGISTRY_OVERRIDES,
 ) -> list[dict[str, Any]]:
     """Promote explicitly cataloged repo-less Operator OS identities into truth."""
 
     projects: list[dict[str, Any]] = []
-    for supplementary in DEFAULT_SUPPLEMENTARY:
+    _, configured, *_ = load_overrides_config(overrides_config_path)
+    # Preserve existing catalog enrollments; configured rows supply replacement
+    # declarations and may enroll additional cataloged repo-less projects.
+    enrollments = {row["canonical_key"]: row for row in DEFAULT_SUPPLEMENTARY}
+    enrollments.update(
+        {row["canonical_key"]: row for row in configured if row.get("canonical_key")}
+    )
+    for supplementary in enrollments.values():
+        if supplementary.get("repo_full_name"):
+            continue
         name = str(supplementary.get("display_name") or "").strip()
         canonical_key = str(supplementary.get("canonical_key") or "").strip()
         if not name or not canonical_key:
@@ -1241,6 +1259,9 @@ def _cataloged_supplementary_projects(
                 },
                 "has_git": False,
                 "repo_full_name": "",
+                "replaced_by_repo_full_name": supplementary.get(
+                    "replaced_by_repo_full_name"
+                ),
                 "default_branch": "",
                 "context_files": [],
                 "context_quality": "none",
@@ -1272,18 +1293,21 @@ def _merge_supplementary_discoveries(
     supplementary_by_name = {
         _normalize(str(project.get("name") or "")): project for project in supplementary
     }
-    used: set[str] = set()
+    adopted_paths: set[str] = set()
+    discovered_remotes: set[tuple[str, str]] = set()
     merged: list[dict[str, Any]] = []
     for project in discovered:
         normalized_name = _normalize(str(project.get("name") or ""))
+        remote = str(project.get("repo_full_name") or "").strip().casefold()
+        if remote:
+            discovered_remotes.add((normalized_name, remote))
+            merged.append(project)
+            continue
         supplement = supplementary_by_name.get(normalized_name)
         if supplement is None:
             merged.append(project)
             continue
-        used.add(normalized_name)
-        if str(project.get("repo_full_name") or "").strip():
-            merged.append(project)
-            continue
+        adopted_paths.add(supplement["path"])
         merged.append(
             {
                 **project,
@@ -1293,11 +1317,16 @@ def _merge_supplementary_discoveries(
                 "source": "workspace+supplementary-registry",
             }
         )
-    merged.extend(
-        project
-        for normalized_name, project in supplementary_by_name.items()
-        if normalized_name not in used
-    )
+    for project in supplementary:
+        name = _normalize(str(project.get("name") or ""))
+        replacement = (
+            str(project.get("replaced_by_repo_full_name") or "").strip().casefold()
+        )
+        if (
+            project["path"] not in adopted_paths
+            and (name, replacement) not in discovered_remotes
+        ):
+            merged.append(project)
     return merged
 
 

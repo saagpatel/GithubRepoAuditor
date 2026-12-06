@@ -42,7 +42,11 @@ from github_repo_auditor.producer_preflight import (
     ProducerEvidence,
     producer_evidence_receipt_id,
 )
-from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
+from github_repo_auditor.portfolio_truth_reconcile import (
+    _cataloged_supplementary_projects,
+    _merge_supplementary_discoveries,
+    build_portfolio_truth_snapshot,
+)
 from github_repo_auditor.portfolio_truth_render import (
     render_portfolio_report_markdown,
     render_registry_markdown,
@@ -2248,6 +2252,40 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_egress_alias(
     assert derive_default_attention_cohort(
         result.snapshot.to_dict(), expected_count=9
     ) == tuple(sorted(expected_repositories.values(), key=str.lower))
+
+
+def test_cataloged_replacement_consumes_only_its_enrollment(tmp_path: Path) -> None:
+    overrides = tmp_path / "overrides.json"
+    overrides.write_text(
+        json.dumps(
+            {
+                "supplementary": [
+                    {
+                        "canonical_key": "supp:A/Shared",
+                        "display_name": "Shared",
+                        "replaced_by_repo_full_name": "Owner/Shared",
+                    },
+                    {"canonical_key": "supp:B/Shared", "display_name": "Shared"},
+                ]
+            }
+        )
+    )
+    supplementary = _cataloged_supplementary_projects(
+        catalog_data={"repos": {"shared": {"has_explicit_entry": True}}},
+        now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        overrides_config_path=overrides,
+    )
+    assert [project["path"] for project in supplementary] == [
+        "supp:A/Shared",
+        "supp:B/Shared",
+    ]
+    merged = _merge_supplementary_discoveries(
+        discovered=[
+            {"name": "Shared", "path": "Shared", "repo_full_name": "owner/shared"}
+        ],
+        supplementary=supplementary,
+    )
+    assert [project["path"] for project in merged] == ["Shared", "supp:B/Shared"]
 
 
 def test_discovered_personal_ops_replaces_supplementary_registry_identity(
