@@ -12,6 +12,7 @@ from github_repo_auditor import cli
 from github_repo_auditor.app import auto_apply, run_audit
 from github_repo_auditor.baseline_context import build_baseline_context
 from github_repo_auditor.models import AnalyzerResult, AuditReport, RepoAudit
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 from github_repo_auditor.report_scorecards import apply_scorecards
 from github_repo_auditor.report_state import audit_from_dict, report_from_dict
 from github_repo_auditor.scorer import WEIGHTS
@@ -990,6 +991,7 @@ def test_auto_apply_dry_run_prints_automation_trust_bar(
     truth_path.write_text(
         json.dumps(
             {
+                "schema_version": SCHEMA_VERSION,
                 "projects": [
                     {
                         "identity": {"display_name": "Alpha"},
@@ -1006,7 +1008,7 @@ def test_auto_apply_dry_run_prints_automation_trust_bar(
                         "declared": {"automation_eligible": False},
                         "risk": {"risk_tier": "baseline"},
                     },
-                ]
+                ],
             }
         )
     )
@@ -1067,13 +1069,14 @@ def test_auto_apply_dry_run_does_not_call_github_writeback(
     (tmp_path / "portfolio-truth-latest.json").write_text(
         json.dumps(
             {
+                "schema_version": SCHEMA_VERSION,
                 "projects": [
                     {
                         "identity": {"display_name": "test-repo"},
                         "declared": {"automation_eligible": True},
                         "risk": {"risk_tier": "baseline"},
                     }
-                ]
+                ],
             }
         )
     )

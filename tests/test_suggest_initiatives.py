@@ -10,6 +10,7 @@ import pytest
 
 import github_repo_auditor.suggest_initiatives as _si_mod
 from github_repo_auditor.llm_cost import BudgetExceededError
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 
 DismissedSuggestion = _si_mod.DismissedSuggestion
 DismissalEvent = _si_mod.DismissalEvent
@@ -997,7 +998,7 @@ class TestAcceptSuggestion:
 class TestCLIAcceptSuggestion:
     def _write_truth(self, tmp_path, projects: list[dict]) -> None:
         (tmp_path / "portfolio-truth-latest.json").write_text(
-            json.dumps({"projects": projects})
+            json.dumps({"schema_version": SCHEMA_VERSION, "projects": projects})
         )
 
     def test_no_portfolio_truth_prints_warning(self, tmp_path, capsys):

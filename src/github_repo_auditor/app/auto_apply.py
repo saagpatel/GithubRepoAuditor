@@ -6,11 +6,14 @@ existing mode-specific loading behavior.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from github_repo_auditor.cli_output import print_info
 from github_repo_auditor.control_center_report_state import refresh_latest_report_state
+from github_repo_auditor.portfolio_truth_io import (
+    UnsupportedTruthSchemaError,
+    load_truth,
+)
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 
 
@@ -32,12 +35,15 @@ def run_auto_apply_approved_mode(args, output_dir: Path) -> None:
     )
     from github_repo_auditor.warehouse import load_latest_campaign_state
 
-    cache = None if getattr(args, "no_cache", False) else None
-    client: GitHubClient | None = (
-        GitHubClient(token=args.token, cache=cache)
-        if getattr(args, "token", None)
-        else None
-    )
+    truth_path = truth_latest_path(output_dir)
+    if not truth_path.exists():
+        print_info("No portfolio truth snapshot found. Run --portfolio-truth first.")
+        return
+    try:
+        truth_snapshot = load_truth(truth_path, purpose="write")
+    except UnsupportedTruthSchemaError as exc:
+        print_info(str(exc))
+        return
 
     try:
         _report_path, _diff_dict, report = refresh_latest_report_state(output_dir, args)
@@ -47,12 +53,12 @@ def run_auto_apply_approved_mode(args, output_dir: Path) -> None:
         )
         return
 
-    truth_path = truth_latest_path(output_dir)
-    if not truth_path.exists():
-        print_info("No portfolio truth snapshot found. Run --portfolio-truth first.")
-        return
-
-    truth_snapshot = json.loads(truth_path.read_text())
+    cache = None if getattr(args, "no_cache", False) else None
+    client: GitHubClient | None = (
+        GitHubClient(token=args.token, cache=cache)
+        if getattr(args, "token", None)
+        else None
+    )
     decision_quality_status = (
         (report.operator_summary or {})
         .get("decision_quality_v1", {})

@@ -22,6 +22,10 @@ from github_repo_auditor.portfolio_context_contract import (
     analyze_project_context,
     choose_primary_context_file,
 )
+from github_repo_auditor.portfolio_truth_io import (
+    UnsupportedTruthSchemaError,
+    load_truth,
+)
 from github_repo_auditor.portfolio_truth_sources import _collect_context_files
 
 # The six presence claims the snapshot derives per repo, in logical reading order.
@@ -136,7 +140,7 @@ def compute_drifted(abs_path: str, generated_at: str) -> bool:
 def prepare_pilot(
     snapshot_path: str, *, per_tier: dict[str, int] = DEFAULT_PER_TIER
 ) -> dict:
-    snapshot = json.loads(Path(snapshot_path).read_text())
+    snapshot = load_truth(Path(snapshot_path), purpose="write")
     workspace_root = snapshot["workspace_root"]
     generated_at = snapshot["generated_at"]
     records: list[dict] = []
@@ -186,7 +190,11 @@ def main() -> None:
     snapshot_path = (
         sys.argv[1] if len(sys.argv) > 1 else "output/portfolio-truth-latest.json"
     )
-    result = prepare_pilot(snapshot_path)
+    try:
+        result = prepare_pilot(snapshot_path)
+    except UnsupportedTruthSchemaError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(2) from exc
     print(json.dumps(result, indent=2))
     if result["state"] == "blocked":
         raise SystemExit(2)

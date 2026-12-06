@@ -15,6 +15,7 @@ from github_repo_auditor.run_instructions_audit import (
     prepare_pilot,
     select_pilot,
 )
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 
 
 def test_is_fork_junk_flags_known_patterns():
@@ -279,6 +280,7 @@ def test_prepare_pilot_builds_records_and_reports_missing_dirs(tmp_path):
     )
 
     snapshot = {
+        "schema_version": SCHEMA_VERSION,
         "workspace_root": str(workspace),
         "generated_at": "2026-05-17T05:01:39+00:00",
         "projects": [
@@ -341,6 +343,7 @@ def test_prepare_pilot_blocks_unknown_checkout_authority(tmp_path):
     safe_repo.mkdir()
     (safe_repo / "AGENTS.md").write_text("# SafeRepo\n")
     snapshot = {
+        "schema_version": SCHEMA_VERSION,
         "workspace_root": str(workspace),
         "generated_at": "2026-08-03T12:00:00+00:00",
         "projects": [
@@ -435,6 +438,7 @@ def test_prepare_pilot_malformed_authority_never_redirects_error_path(tmp_path):
     variants.append(malformed_record)
 
     snapshot = {
+        "schema_version": SCHEMA_VERSION,
         "workspace_root": str(workspace),
         "generated_at": "2026-08-03T12:00:00+00:00",
         "projects": [],

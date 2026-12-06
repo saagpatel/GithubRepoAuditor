@@ -20,6 +20,7 @@ from github_repo_auditor.initiatives import (
     save_initiatives,
     upsert_initiative,
 )
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -353,7 +354,7 @@ def _build_portfolio_truth(
             "doctor_gap": False,
         },
     }
-    pt = {"version": 1, "projects": [project]}
+    pt = {"schema_version": SCHEMA_VERSION, "version": 1, "projects": [project]}
     pt_path = tmp_path / "portfolio-truth-latest.json"
     pt_path.write_text(json.dumps(pt), encoding="utf-8")
     return pt_path

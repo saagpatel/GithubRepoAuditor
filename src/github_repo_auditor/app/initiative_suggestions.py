@@ -6,11 +6,11 @@ the established error behavior.
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 from github_repo_auditor.cli_output import print_info, print_warning
+from github_repo_auditor.portfolio_truth_io import load_truth
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 
 
@@ -30,7 +30,11 @@ def _run_suggest_initiatives_mode(args) -> None:
         )
         return
 
-    truth = json.loads(truth_path.read_text())
+    try:
+        truth = load_truth(truth_path, purpose="read")
+    except (OSError, ValueError) as exc:
+        print_warning(f"Failed to read portfolio-truth: {exc}")
+        return
     projects = truth.get("projects", [])
 
     # 0 is the const sentinel meaning "use per-repo next tier"
@@ -80,8 +84,8 @@ def _run_accept_suggestion_mode(args) -> None:
         return
 
     try:
-        truth = json.loads(truth_path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        truth = load_truth(truth_path, purpose="write")
+    except (OSError, ValueError) as exc:
         print_warning(f"Failed to read portfolio-truth: {exc}")
         return
 

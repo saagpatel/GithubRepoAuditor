@@ -10,6 +10,7 @@ from pathlib import Path
 
 from github_repo_auditor.cli_output import print_info, print_warning
 from github_repo_auditor.control_center_report_state import refresh_latest_report_state
+from github_repo_auditor.portfolio_truth_io import UnsupportedTruthSchemaError
 
 DEFAULT_PORTFOLIO_WORKSPACE = Path.home() / "Projects"
 
@@ -77,7 +78,13 @@ def run_automation_proposals_mode(args) -> None:
             load_latest_portfolio_truth,
         )
 
-        _truth_path, truth = load_latest_portfolio_truth(output_dir)
+        try:
+            _truth_path, truth = load_latest_portfolio_truth(
+                output_dir, purpose="write"
+            )
+        except UnsupportedTruthSchemaError as exc:
+            print_warning(str(exc))
+            return
         if not truth:
             print_warning(
                 "No portfolio truth snapshot found. Run --portfolio-truth first."

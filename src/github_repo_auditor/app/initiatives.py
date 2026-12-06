@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from github_repo_auditor.cli_output import print_info, print_warning
-from github_repo_auditor.portfolio_truth_types import (
-    TRUTH_LATEST_FILENAME,
-    truth_latest_path,
+from github_repo_auditor.portfolio_truth_io import (
+    UnsupportedTruthSchemaError,
+    load_truth,
 )
+from github_repo_auditor.portfolio_truth_types import truth_latest_path
 
 
 def run_set_initiative_mode(args) -> None:
@@ -46,36 +46,39 @@ def run_set_initiative_mode(args) -> None:
             f"--deadline {deadline_str} is in the past. Provide a future date."
         )
         sys.exit(2)
-    pt_candidates = sorted(output_dir.glob(TRUTH_LATEST_FILENAME))
-    if not pt_candidates:
-        pt_candidates = sorted(output_dir.glob("portfolio-truth-*.json"))
-    if not pt_candidates:
+    pt_path = truth_latest_path(output_dir)
+    if not pt_path.exists():
         print_warning(
             f"Portfolio truth not found in {output_dir}. Run `audit report --portfolio-truth` first."
         )
         sys.exit(2)
-    pt_path = truth_latest_path(output_dir)
-    if not pt_path.exists():
-        pt_path = pt_candidates[-1]
     try:
-        pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
+        pt_data = load_truth(pt_path, purpose="write")
     except (OSError, ValueError) as exc:
         print_warning(f"Could not read portfolio truth: {exc}")
         sys.exit(2)
-    repo_dict = next(
-        (
-            project
-            for project in pt_data.get("projects", [])
-            if project.get("identity", {}).get("display_name", "").lower()
-            == repo_name.lower()
-        ),
-        None,
-    )
-    if repo_dict is None:
+    matching_projects = [
+        project
+        for project in pt_data.get("projects", [])
+        if project.get("identity", {}).get("display_name", "").casefold()
+        == repo_name.casefold()
+    ]
+    if not matching_projects:
         print_warning(
             f"Repo {repo_name!r} not found in portfolio truth. Run `audit report --portfolio-truth` first."
         )
         sys.exit(2)
+    if len(matching_projects) > 1:
+        labels = [
+            project["identity"].get("repo_full_name")
+            or project["identity"]["display_name"]
+            for project in matching_projects
+        ]
+        print_warning(
+            f"Repo name {repo_name!r} is ambiguous in portfolio truth: {', '.join(labels)}."
+        )
+        sys.exit(2)
+    repo_dict = matching_projects[0]
     current_tier = compute_tier(repo_dict)
     if target_tier <= current_tier:
         target_name = TIER_DEFINITIONS[target_tier].name
@@ -118,12 +121,13 @@ def run_list_initiatives_mode(args) -> None:
     pt_path = truth_latest_path(output_dir)
     if pt_path.exists():
         try:
-            for project in json.loads(pt_path.read_text(encoding="utf-8")).get(
-                "projects", []
-            ):
+            truth = load_truth(pt_path, purpose="read")
+            for project in truth.get("projects", []):
                 name = project.get("identity", {}).get("display_name", "")
                 if name:
                     projects_by_name[name.lower()] = project
+        except UnsupportedTruthSchemaError as exc:
+            print_warning(str(exc))
         except (OSError, ValueError):
             # Listing remains useful without optional portfolio-truth tier context.
             pass
