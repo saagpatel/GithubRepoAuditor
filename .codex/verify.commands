@@ -1,4 +1,4 @@
 # codex-os-managed
-PYTHONPATH=src uv run python -m github_repo_auditor.cli report saagpatel --portfolio-truth
+PYTHONPATH=src uv run python -m github_repo_auditor.cli report saagpatel --portfolio-truth --workspace-root "${WORKSPACE_ROOT:?Set WORKSPACE_ROOT to your project directory}"
 uv run --extra dev ruff check .
 PYTHONPATH=src uv run --extra dev --extra serve --extra semantic --extra config pytest -q
