@@ -6,6 +6,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from github_repo_auditor.project_registry import (
     build_index,
     build_project_registry,
@@ -101,6 +103,18 @@ def test_build_does_not_duplicate_supplementary_project_promoted_into_truth():
 
     assert len(personal_ops) == 1
     assert personal_ops[0]["source"] == "auditor"
+
+
+def test_registry_retires_default_enrollment_by_declared_remote():
+    remote = "saagpatel/personal-ops"
+    registry = build_project_registry(
+        _snapshot(_ident("Clone", "Clone", remote.upper())), overrides_config_path=None
+    )
+
+    assert "supp:personal-ops" not in {e["canonical_key"] for e in registry["entries"]}
+    assert registry["warnings"]["supplementary_superseded"] == [
+        {"canonical_key": "supp:personal-ops", "by": "Clone"}
+    ]
 
 
 def test_supp_key_is_emitted_for_repo_less_entries_only():
@@ -507,6 +521,50 @@ def test_ambiguous_notion_title_binds_to_nothing(tmp_path: Path):
     for entry in registry["entries"]:
         assert entry["notion_local_title"] is None
         assert entry["notion_local_page_id"] is None
+
+
+@pytest.mark.parametrize("keys", [("A/Shared", "B/Shared"), ("B/Shared", "A/Shared")])
+def test_duplicate_remote_needs_explicit_override(tmp_path, monkeypatch, caplog, keys):
+    remote = "Owner/Shared"
+    snapshot = _snapshot(*[_ident(key, "Shared", remote) for key in keys])
+    sources = {
+        "notion_snapshot_path": _pid_snapshot(
+            tmp_path, [{"title": remote, "page_id": "local"}]
+        ),
+        "scoring_pageids": {remote: "score"},
+        "bridge_db_path": _bridge_db(tmp_path, [remote]),
+    }
+    monkeypatch.setattr(
+        "github_repo_auditor.project_registry._read_memory_slugs", lambda _: [remote]
+    )
+    registry = build_project_registry(snapshot, **sources)
+
+    assert resolve(remote, build_index(registry)) is None
+    (row,) = registry["unmatched"]["notion_local_ambiguous"]
+    assert row["title"] == remote
+    assert row["candidates"] == ["A/Shared", "B/Shared"]
+    assert registry["unmatched"]["bridge"] == [remote]
+    assert [r["slug"] for r in registry["unmatched"]["memory"]] == [remote]
+    assert any(
+        remote in message and "scoring" in message.lower()
+        for message in caplog.messages
+    )
+    for entry in registry["entries"]:
+        assert entry["notion_local_title"] is None
+        assert entry["notion_local_page_id"] is None
+        assert entry["notion_scoring_page_id"] is None
+        assert entry["memory_slug"] is None
+        assert entry["bridge_project_names"] == []
+
+    config = tmp_path / "overrides.json"
+    config.write_text(json.dumps({"overrides": {remote: "B/Shared"}}))
+    registry = build_project_registry(snapshot, overrides_config_path=config, **sources)
+    assert resolve(remote, build_index(registry))["canonical_key"] == "B/Shared"
+    chosen = next(e for e in registry["entries"] if e["canonical_key"] == "B/Shared")
+    assert chosen["notion_local_page_id"] == "local"
+    assert chosen["notion_scoring_page_id"] == "score"
+    assert chosen["memory_slug"] == f"project_{remote}"
+    assert chosen["bridge_project_names"] == [remote]
 
 
 def test_refused_notion_title_is_reported_with_its_candidates(tmp_path: Path):

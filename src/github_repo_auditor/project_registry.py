@@ -20,10 +20,14 @@ memory dir degrades to reduced coverage rather than failing the run.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
+
+logger = logging.getLogger(__name__)
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
@@ -494,7 +498,8 @@ def build_project_registry(
             )
     superseded = []
     for supp in supplementary:
-        winner = discovered_remotes.get((supp.get("repo_full_name") or "").casefold())
+        remote = supp.get("repo_full_name") or supp.get("replaced_by_repo_full_name")
+        winner = discovered_remotes.get((remote or "").casefold())
         if winner is not None:
             superseded.append({"canonical_key": supp["canonical_key"], "by": winner})
             continue
@@ -560,7 +565,7 @@ def build_project_registry(
     ) -> _Entry | None:
         match = exact.get(raw.casefold())
         if match:
-            return by_key[match[0]]
+            return by_key.get(match.key)
         if "/" in raw:
             return None
         norm = normalize(raw)
@@ -579,7 +584,7 @@ def build_project_registry(
 
     def resolve_entry(raw: str, *, refuse_ambiguous: bool = False) -> _Entry | None:
         entry = resolve_entry_direct(raw, refuse_ambiguous=refuse_ambiguous)
-        if entry is not None or "/" in raw:
+        if entry is not None or "/" in raw or raw.casefold() in exact:
             return entry
         alias_target = title_alias_norm.get(normalize(raw))
         if alias_target:
@@ -594,18 +599,21 @@ def build_project_registry(
     # notion_export's repo-name keyspace and is not read here.
     for title, page_id in _read_notion_projects(notion_snapshot_path, now=generated_at):
         entry = resolve_entry(title, refuse_ambiguous=True)
-        policy_key = title.casefold() if "/" in title else normalize(title)
+        match = exact.get(title.casefold())
+        policy_key = title.casefold() if match or "/" in title else normalize(title)
         if entry is not None:
             entry.notion_local_title = title
             if page_id:
                 entry.notion_local_page_id = page_id
             entry.add_alias(f"notion:{title}")
-        elif policy_key in collision_norms:
+        elif match or policy_key in collision_norms:
             notion_ambiguous.append(
                 {
                     "title": title,
                     "normalized_form": policy_key,
-                    "candidates": sorted(
+                    "candidates": sorted(match.keys)
+                    if match
+                    else sorted(
                         e.canonical_key for e in entries if policy_key in e.matchset
                     ),
                     "reason": (
@@ -631,6 +639,12 @@ def build_project_registry(
         entry = resolve_entry(project_name)
         if entry is not None:
             entry.notion_scoring_page_id = page_id
+        elif match := exact.get(project_name.casefold()):
+            logger.warning(
+                "Ambiguous scoring project %s has candidates %s",
+                project_name,
+                ", ".join(sorted(match.keys)),
+            )
 
     memory_orphans: list[dict] = []
     for slug in _read_memory_slugs(memory_dir):
@@ -640,7 +654,10 @@ def build_project_registry(
                 memory_orphans.append({"slug": slug, "kind": "meta-epic-note"})
                 continue
             match = exact.get(parent.casefold())
-            parent_entry = by_key.get(match[0] if match else parent)
+            if match and match.key is None:
+                memory_orphans.append({"slug": slug, "kind": "unmatched"})
+                continue
+            parent_entry = by_key.get(match.key if match else parent)
             if parent_entry is not None:
                 parent_entry.memory_meta.append(f"project_{slug}")
                 continue
@@ -707,32 +724,59 @@ def build_project_registry(
     }
 
 
+class _ExactMatch(NamedTuple):
+    keys: set[str]
+    via: str
+
+    @property
+    def key(self) -> str | None:
+        return next(iter(self.keys)) if len(self.keys) == 1 else None
+
+
 def _exact_matches(
     entries: list[dict], overrides: dict[str, str], title_aliases: dict[str, str]
-) -> dict[str, tuple[str, str]]:
-    """Index qualified names and published supp keys in resolution priority order."""
-    canonical = {e["canonical_key"].casefold(): e["canonical_key"] for e in entries}
-    identities: dict[str, str] = {}
-    for field in ("repo_full_name", "canonical_key", "supp_key"):
+) -> dict[str, _ExactMatch]:
+    """Keep all distinct claimants at the highest priority for each exact form."""
+    canonical: dict[str, set[str]] = {}
+    for entry in entries:
+        key = entry["canonical_key"]
+        canonical.setdefault(key.casefold(), set()).add(key)
+    identities: dict[str, set[str]] = {}
+    for field in ("supp_key", "canonical_key", "repo_full_name"):
+        claims: dict[str, set[str]] = {}
         for entry in entries:
             value = entry.get(field)
             if value and ("/" in value or field == "supp_key"):
-                identities.setdefault(value.casefold(), entry["canonical_key"])
-    matches = {name: (key, "exact") for name, key in identities.items()}
-    for alias, target in overrides.items():
-        key = canonical.get(target.casefold())
-        if "/" in alias and key is not None:
-            matches[alias.casefold()] = (key, "override")
-    for alias, target in title_aliases.items():
-        if "/" in alias:
-            key = identities.get(target.casefold()) or canonical.get(target.casefold())
-            if key is not None:
-                matches.setdefault(alias.casefold(), (key, "alias"))
+                claims.setdefault(value.casefold(), set()).add(entry["canonical_key"])
+        identities.update(claims)
+
+    aliases: dict[str, set[str]] = {}
     for entry in entries:
         for alias in entry.get("aliases", []):
             name = _strip_alias_prefix(alias)
             if "/" in name:
-                matches.setdefault(name.casefold(), (entry["canonical_key"], "alias"))
+                aliases.setdefault(name.casefold(), set()).add(entry["canonical_key"])
+    titles: dict[str, set[str]] = {}
+    for alias, target in title_aliases.items():
+        keys = identities.get(target.casefold()) or canonical.get(target.casefold())
+        if "/" in alias and keys:
+            titles.setdefault(alias.casefold(), set()).update(keys)
+    explicit: dict[str, set[str]] = {}
+    for alias, target in overrides.items():
+        keys = canonical.get(target.casefold())
+        form = alias.casefold()
+        if keys and ("/" in alias or len(identities.get(form, ())) > 1):
+            explicit.setdefault(form, set()).update(
+                {target} if target in keys else keys
+            )
+    matches = {}
+    for tier, via in (
+        (aliases, "alias"),
+        (titles, "alias"),
+        (identities, "exact"),
+        (explicit, "override"),
+    ):
+        matches.update({name: _ExactMatch(keys, via) for name, keys in tier.items()})
     return matches
 
 
@@ -772,11 +816,13 @@ def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
     match = index["exact"].get((name or "").casefold())
     if match:
-        key, via = match
+        key = match.key
+        if key is None:
+            return None
         return {
             "canonical_key": key,
             "display_name": index["by_key"][key]["display_name"],
-            "matched_via": via,
+            "matched_via": match.via,
         }
     if name and "/" in name:
         return None
