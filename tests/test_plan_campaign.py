@@ -80,6 +80,32 @@ def test_draft_readmes_without_truth_uses_only_explicit_repos(tmp_path, explicit
     assert provider.call_count == len(explicit_repos)
 
 
+@pytest.mark.parametrize("content", ["[]", '"text"', "{not json"])
+def test_draft_readmes_stops_on_unreadable_existing_truth(
+    tmp_path, content, monkeypatch
+):
+    """An existing snapshot that cannot be read never falls back to explicit repos."""
+    (tmp_path / "portfolio-truth-latest.json").write_text(content)
+    forbidden = MagicMock(
+        side_effect=AssertionError("unexpected call after read failure")
+    )
+    monkeypatch.setattr("github_repo_auditor.narrative._resolve_provider", forbidden)
+    monkeypatch.setattr(
+        "github_repo_auditor.draft_readmes.write_packets_to_ledger", forbidden
+    )
+
+    _run_draft_readmes_mode(
+        SimpleNamespace(
+            output_dir=tmp_path,
+            draft_readmes_all=False,
+            draft_readmes_repos=["Example"],
+            approval_reviewer="operator",
+        )
+    )
+
+    forbidden.assert_not_called()
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 

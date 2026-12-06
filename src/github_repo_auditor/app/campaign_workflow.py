@@ -313,7 +313,10 @@ def _run_draft_readmes_mode(args) -> None:
             print_info(str(exc))
             return
         except (OSError, ValueError) as exc:
-            print_info(f"Warning: could not read portfolio-truth-latest.json: {exc}")
+            # An existing snapshot that cannot be read is not the same as no
+            # snapshot: never fall back to drafting explicitly named repos.
+            print_info(f"Error reading portfolio-truth-latest.json: {exc}")
+            return
     else:
         print_info(
             f"portfolio-truth-latest.json not found in {output_dir}. "
