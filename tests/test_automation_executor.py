@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
@@ -30,6 +31,8 @@ from github_repo_auditor.automation_proposals import (
     ProposalNotFoundError,
     mark_executed,
 )
+
+from tests.test_automation_workflow import _project
 
 NOW = "2026-04-14T12:00:00+00:00"
 
@@ -364,7 +367,8 @@ def test_catalog_seed_requires_approved(tmp_path: Path) -> None:
         execute_catalog_seed(
             pending,
             catalog_path=tmp_path / "catalog.yaml",
-            seeds={"repo": {"path_confidence": "high"}},
+            project=_project(repo_full_name="owner/Repo"),
+            seed={"review_cadence": "weekly"},
             dry_run=False,
         )
 
@@ -374,26 +378,39 @@ def test_catalog_seed_dry_run_does_not_write(tmp_path: Path) -> None:
     result = execute_catalog_seed(
         _approved(ACTION_CATALOG_SEED),
         catalog_path=catalog,
-        seeds={"repo": {"path_confidence": "high"}},
+        project=_project(repo_full_name="owner/Repo"),
+        seed={"review_cadence": "weekly"},
     )  # dry_run defaults True
     assert result.outcome == "dry-run"
     assert not catalog.exists()
+    generated = tmp_path / "catalog.generated.yaml"
+    assert str(generated) in result.detail
+    assert not generated.exists()
 
 
 def test_catalog_seed_apply_writes_only_missing_fields(tmp_path: Path) -> None:
     catalog = tmp_path / "catalog.yaml"
     catalog.write_text("repos:\n  repo:\n    purpose: existing\n")
+    original = catalog.read_bytes()
+    generated = tmp_path / "catalog.generated.yaml"
+    generated.write_text("repos:\n  remote:owner/repo:\n    review_cadence: monthly\n")
     result = execute_catalog_seed(
         _approved(ACTION_CATALOG_SEED),
         catalog_path=catalog,
-        seeds={"repo": {"path_confidence": "high", "purpose": "should-not-overwrite"}},
+        project=_project(display_name="Repo", path="Repo", repo_full_name="owner/Repo"),
+        seed={
+            "category": "fun",
+            "review_cadence": "weekly",
+            "path_confidence": "high",
+            "purpose": "should-not-overwrite",
+        },
         dry_run=False,
     )
     assert result.outcome == "applied"
-    text = catalog.read_text()
-    assert "path_confidence: high" in text
-    assert "purpose: existing" in text  # never overwritten
-    assert "should-not-overwrite" not in text
+    assert catalog.read_bytes() == original
+    assert yaml.safe_load(generated.read_text())["repos"] == {
+        "remote:owner/repo": {"review_cadence": "monthly", "category": "fun"}
+    }
 
 
 # --- mark_executed lifecycle ----------------------------------------------

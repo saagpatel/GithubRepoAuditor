@@ -373,14 +373,17 @@ def test_context_pr_plan_apply_change_preserves_existing_text(tmp_path: Path) ->
 # --- build_catalog_seeds_for -----------------------------------------------
 
 
-def test_catalog_seeds_keyed_by_display_name() -> None:
+def test_catalog_seeds_suggest_only_generated_fields() -> None:
     project = _project(
         display_name="Signal & Noise", repo_full_name="owner/signal-noise"
     )
     seeds = build_catalog_seeds_for(project)
 
-    assert set(seeds) == {"Signal & Noise"}
-    assert seeds["Signal & Noise"]["owner"]  # seed carries the derived owner field
+    assert seeds == {
+        "lifecycle_state": "active",
+        "review_cadence": "weekly",
+        "intended_disposition": "maintain",
+    }
 
 
 # --- execute_approved_proposals: gate + dry-run ----------------------------
@@ -495,10 +498,12 @@ def test_execute_catalog_seed_applies_and_persists_executed(tmp_path: Path) -> N
     )
 
     assert results[0].outcome == "applied"
-    assert catalog_path.exists()  # seed merged into a real (reversible) catalog file
+    generated = tmp_path / "catalog.generated.yaml"
+    assert generated.is_file()
+    assert not catalog_path.exists()
     persisted = load_proposals(proposals_path)[0]
     assert persisted.status == STATUS_EXECUTED
-    assert persisted.execution_ref == str(catalog_path)
+    assert persisted.execution_ref == str(generated)
 
 
 def test_execute_catalog_seed_blocks_unknown_checkout_authority(tmp_path: Path) -> None:
@@ -528,6 +533,7 @@ def test_execute_catalog_seed_blocks_unknown_checkout_authority(tmp_path: Path) 
         "checkout-authority-unknown:conflicting_full_clone_heads"
     )
     assert not catalog_path.exists()
+    assert not (tmp_path / "catalog.generated.yaml").exists()
     assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
 
 

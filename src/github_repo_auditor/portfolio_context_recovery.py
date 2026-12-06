@@ -1,13 +1,27 @@
 from __future__ import annotations
 
+import fcntl
 import json
+import logging
+import os
 import re
 import subprocess
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
+from github_repo_auditor.portfolio_catalog import (
+    GENERATED_FIELD_ENUMS,
+    _load_catalog_yaml,
+    catalog_entry_for_repo,
+    generated_catalog_path,
+    generated_identity_key,
+    load_portfolio_catalog,
+    normalize_generated_key,
+)
 from github_repo_auditor.portfolio_context_contract import (
     MANAGED_CONTEXT_END,
     MANAGED_CONTEXT_START,
@@ -23,12 +37,7 @@ from github_repo_auditor.portfolio_truth_types import (
 )
 from github_repo_auditor.write_authority import checkout_authority_path, decide
 
-try:
-    import yaml
-except (
-    ImportError
-):  # pragma: no cover - repo already depends on PyYAML for catalog tests
-    yaml = None
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -64,11 +73,20 @@ class ContextRecoveryPlan:
 
 
 @dataclass(frozen=True)
+class GeneratedDefaultsResult:
+    written: list[str] = field(default_factory=list)
+    ambiguous: list[str] = field(default_factory=list)
+    shared_operator_entries: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class ContextRecoveryApplyResult:
     updated_projects: list[str]
     skipped_projects: list[str]
     failed_projects: list[str]
     catalog_updated: bool
+    ambiguous: list[str] = field(default_factory=list)
+    shared_operator_entries: dict[str, list[str]] = field(default_factory=dict)
 
 
 def build_context_recovery_plan(
@@ -196,7 +214,7 @@ def apply_context_recovery_plan(
     updated: list[str] = []
     skipped: list[str] = []
     failed: list[str] = []
-    catalog_seeds: dict[str, dict[str, str]] = {}
+    catalog_seeds: list[tuple[PortfolioTruthProject, dict[str, str]]] = []
 
     for target in eligible_targets:
         project = project_index[target.project_key]
@@ -207,15 +225,13 @@ def apply_context_recovery_plan(
                 raise RuntimeError(authority_reason)
             write_managed_context_block(project, project_path)
             updated.append(target.project_key)
-            if target.suggested_catalog_seed:
-                catalog_seeds[_catalog_repo_key(project)] = (
-                    target.suggested_catalog_seed
-                )
+            catalog_seeds.append((project, target.suggested_catalog_seed))
         except Exception:
             failed.append(target.project_key)
 
+    merged = GeneratedDefaultsResult()
     if catalog_path and catalog_seeds:
-        _merge_catalog_seeds(catalog_path, catalog_seeds)
+        merged = merge_generated_defaults(catalog_path, catalog_seeds)
 
     for target in plan.projects:
         if target.status in {"skipped", "excluded"}:
@@ -225,7 +241,9 @@ def apply_context_recovery_plan(
         updated_projects=updated,
         skipped_projects=skipped,
         failed_projects=failed,
-        catalog_updated=bool(catalog_path and catalog_seeds),
+        catalog_updated=bool(merged.written),
+        ambiguous=merged.ambiguous,
+        shared_operator_entries=merged.shared_operator_entries,
     )
 
 
@@ -335,7 +353,6 @@ def _missing_fields_for_project(project: PortfolioTruthProject) -> list[str]:
 
 def _suggested_catalog_seed(project: PortfolioTruthProject) -> dict[str, str]:
     seed = {
-        "owner": project.declared.owner or "d",
         "lifecycle_state": project.declared.lifecycle_state or "active",
         "review_cadence": project.declared.review_cadence
         or ("weekly" if project.derived.activity_status == "active" else "monthly"),
@@ -358,29 +375,121 @@ def _infer_disposition(project: PortfolioTruthProject) -> str:
     return "maintain"
 
 
-def _catalog_repo_key(project: PortfolioTruthProject) -> str:
-    return project.identity.display_name
+def merge_generated_defaults(
+    catalog_path: Path,
+    entries: list[tuple[PortfolioTruthProject, dict[str, str]]],
+    *,
+    refresh: bool = False,
+) -> GeneratedDefaultsResult:
+    """Resolve all claims before merging unambiguous defaults into the sibling file."""
+    catalog = load_portfolio_catalog(catalog_path)
+    if catalog["errors"]:
+        raise ValueError("; ".join(catalog["errors"]))
+    seeds: dict[str, dict[str, str]] = {}
+    duplicates: set[str] = set()
+    claims: dict[str, set[str]] = defaultdict(set)
+    for project, seed in entries:
+        identity = project.identity
+        key = generated_identity_key(identity)
+        if not key:
+            logger.warning("No generated catalog identity for %s", identity.project_key)
+            continue
+        if key in seeds:
+            duplicates.add(key)
+        seeds[key] = seed
+        operator_entry = catalog_entry_for_repo(
+            {
+                "name": identity.display_name,
+                "full_name": identity.repo_full_name or identity.display_name,
+                "path": identity.path,
+            },
+            catalog,
+        )
+        if operator_key := operator_entry["catalog_key"]:
+            claims[operator_key].add(key)
+
+    shared = {k: sorted(keys) for k, keys in claims.items() if len(keys) > 1}
+    refused = duplicates.copy()
+    for key in sorted(duplicates):
+        logger.warning("Refusing ambiguous generated identity %s", key)
+    for operator_key, keys in shared.items():
+        logger.warning(
+            "Refusing shared operator entry %s claimed by %s", operator_key, keys
+        )
+        refused.update(keys)
+    result = GeneratedDefaultsResult(
+        ambiguous=sorted(duplicates), shared_operator_entries=shared
+    )
+    eligible = {key: seeds[key] for key in sorted(seeds.keys() - refused)}
+    if eligible:
+        path = generated_catalog_path(catalog_path)
+        if path.resolve() == catalog_path.resolve():
+            raise ValueError(
+                "Generated defaults and operator catalog resolve to the same file"
+            )
+        # Lock the directory across read and replace without creating another file.
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            result.written.extend(_write_generated_defaults(path, eligible, refresh))
+        finally:
+            os.close(directory)
+    return result
 
 
-def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -> None:
-    if yaml is None:
-        return
-    data = yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
-    if not isinstance(data, dict):
-        data = {}
-    repos = data.setdefault("repos", {})
-    if not isinstance(repos, dict):
-        repos = {}
-        data["repos"] = repos
-    for repo_key, seed in seeds.items():
-        existing = repos.get(repo_key)
-        if not isinstance(existing, dict):
-            existing = {}
-        for field_name, value in seed.items():
-            if value and not existing.get(field_name):
-                existing[field_name] = value
-        repos[repo_key] = existing
-    catalog_path.write_text(yaml.safe_dump(data, sort_keys=False))
+def _write_generated_defaults(
+    path: Path, seeds: dict[str, dict[str, str]], refresh: bool
+) -> list[str]:
+    import yaml
+
+    try:
+        data = _load_catalog_yaml(path)
+    except FileNotFoundError:
+        data = {"repos": {}}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid generated catalog {path.name}: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
+        raise ValueError(f"Expected a repos mapping in {path.name}")
+
+    repos = data["repos"]
+    spellings: dict[str, str] = {}
+    for raw_key, entry in repos.items():
+        key = normalize_generated_key(raw_key)
+        if not key or key in spellings or not isinstance(entry, dict):
+            raise ValueError(
+                f"Invalid or duplicate generated catalog entry {raw_key!r}"
+            )
+        spellings[key] = raw_key
+        repos[raw_key] = {k: v for k, v in entry.items() if k in GENERATED_FIELD_ENUMS}
+
+    written = []
+    for key, seed in seeds.items():
+        raw_key = spellings.get(key, key)
+        existing = repos.get(raw_key, {})
+        additions = {
+            k: v
+            for k, v in seed.items()
+            if k in GENERATED_FIELD_ENUMS and v and (refresh or k not in existing)
+        }
+        merged = {**existing, **additions}
+        if merged != existing:
+            repos[raw_key] = merged
+            written.append(key)
+
+    if written:
+        temp = NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        )
+        try:
+            with temp:
+                temp.write(
+                    "# Machine-written by catalog recovery. The operator catalog always wins.\n"
+                )
+                yaml.safe_dump(data, temp, sort_keys=False)
+            Path(temp.name).replace(path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+    return written
 
 
 def _build_context_sections(

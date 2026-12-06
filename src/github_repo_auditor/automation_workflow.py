@@ -44,7 +44,6 @@ from github_repo_auditor.automation_proposals import (
     save_proposals,
 )
 from github_repo_auditor.portfolio_context_recovery import (
-    _catalog_repo_key,
     _suggested_catalog_seed,
     write_managed_context_block,
 )
@@ -121,12 +120,9 @@ def build_context_pr_plan(
 
 def build_catalog_seeds_for(
     project: PortfolioTruthProject,
-) -> dict[str, dict[str, str]]:
-    """Build the catalog-seed payload (keyed by catalog repo key) for one project."""
-    seed = _suggested_catalog_seed(project)
-    if not seed:
-        return {}
-    return {_catalog_repo_key(project): seed}
+) -> dict[str, str]:
+    """Suggest generated defaults for the resolved project."""
+    return _suggested_catalog_seed(project)
 
 
 def _index_projects(
@@ -254,7 +250,8 @@ def _dispatch_proposal(
         return execute_catalog_seed(
             proposal,
             catalog_path=catalog_path,
-            seeds=build_catalog_seeds_for(project),
+            project=project,
+            seed=build_catalog_seeds_for(project),
             dry_run=dry_run,
         )
 
