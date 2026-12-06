@@ -111,3 +111,9 @@ A small number of advanced flags (e.g. `--watch-interval`, `--preflight-mode`,
 to keep the per-subcommand flag list short. They are still accepted when passed via
 the flat form or when passed after the subcommand (the underlying parser accepts all
 flags). Run `audit <username> --help` for the full flat-form flag reference.
+
+## The workspace root is now required
+
+Workspace commands no longer default to a folder on one particular machine: `audit report --portfolio-truth`, context recovery, proposal execution, the cohort planner, restart packets and the seam linter all need `--workspace-root PATH`, and exit 2 with a clear message without it.
+
+**Pinned automation:** older versions of `audit report` reject `--workspace-root`, and this version requires it. Any job pinned to an older auditor must add `--workspace-root` in the same change that bumps its pin, never one without the other.
