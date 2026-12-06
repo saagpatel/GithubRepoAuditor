@@ -1290,23 +1290,41 @@ def _merge_supplementary_discoveries(
     supplementary: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Keep one canonical identity while retaining local checkout observations."""
-    supplementary_by_name = {
-        _normalize(str(project.get("name") or "")): project for project in supplementary
+    discovered_remotes = {
+        str(project["repo_full_name"]).strip().casefold()
+        for project in discovered
+        if project.get("repo_full_name")
     }
+    discovered_remotes.discard("")
+    remaining = [
+        project
+        for project in supplementary
+        if str(project.get("replaced_by_repo_full_name") or "").strip().casefold()
+        not in discovered_remotes
+    ]
+    supplementary_by_name: dict[str, list[dict[str, Any]]] = {}
+    for project in remaining:
+        name = _normalize(str(project.get("name") or ""))
+        supplementary_by_name.setdefault(name, []).append(project)
     adopted_paths: set[str] = set()
-    discovered_remotes: set[tuple[str, str]] = set()
     merged: list[dict[str, Any]] = []
     for project in discovered:
         normalized_name = _normalize(str(project.get("name") or ""))
         remote = str(project.get("repo_full_name") or "").strip().casefold()
         if remote:
-            discovered_remotes.add((normalized_name, remote))
             merged.append(project)
             continue
-        supplement = supplementary_by_name.get(normalized_name)
-        if supplement is None:
+        candidates = supplementary_by_name.get(normalized_name, [])
+        if len(candidates) != 1:
+            if candidates:
+                logger.warning(
+                    "Ambiguous supplementary enrollments for %s: %s",
+                    project["path"],
+                    ", ".join(sorted(candidate["path"] for candidate in candidates)),
+                )
             merged.append(project)
             continue
+        supplement = candidates[0]
         adopted_paths.add(supplement["path"])
         merged.append(
             {
@@ -1317,16 +1335,9 @@ def _merge_supplementary_discoveries(
                 "source": "workspace+supplementary-registry",
             }
         )
-    for project in supplementary:
-        name = _normalize(str(project.get("name") or ""))
-        replacement = (
-            str(project.get("replaced_by_repo_full_name") or "").strip().casefold()
-        )
-        if (
-            project["path"] not in adopted_paths
-            and (name, replacement) not in discovered_remotes
-        ):
-            merged.append(project)
+    merged.extend(
+        project for project in remaining if project["path"] not in adopted_paths
+    )
     return merged
 
 

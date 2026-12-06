@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from github_repo_auditor.portfolio_truth_reconcile import (
     _merge_supplementary_discoveries,
 )
@@ -220,6 +222,39 @@ def test_declared_replacement_retires_supplementary() -> None:
     )
 
     assert [project["path"] for project in merged] == ["personal-ops"]
+
+
+def test_renamed_checkout_retires_only_the_declared_enrollment() -> None:
+    merged = _merge_supplementary_discoveries(
+        discovered=[_discovered("Clone", "Clone", "owner/Shared")],
+        supplementary=[
+            _supplementary(
+                "Shared", path="supp:old", replaced_by_repo_full_name="Owner/Shared"
+            ),
+            _supplementary("Shared", path="supp:other"),
+        ],
+    )
+
+    assert [project["path"] for project in merged] == ["Clone", "supp:other"]
+
+
+@pytest.mark.parametrize("names", [("My-Tool", "My_Tool"), ("My_Tool", "My-Tool")])
+def test_originless_checkout_keeps_ambiguous_enrollments(names, caplog) -> None:
+    checkout = _discovered("MyTool", "Tools/MyTool", "")
+    enrollments = [_supplementary(name) for name in names]
+    merged = _merge_supplementary_discoveries(
+        discovered=[checkout], supplementary=enrollments
+    )
+
+    assert merged == [checkout, *enrollments]
+    assert any(
+        record.levelname == "WARNING"
+        and all(
+            path in record.getMessage()
+            for path in ("Tools/MyTool", "supp:My-Tool", "supp:My_Tool")
+        )
+        for record in caplog.records
+    )
 
 
 def test_originless_checkout_still_adopts_supplementary_identity() -> None:
