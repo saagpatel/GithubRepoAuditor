@@ -34,6 +34,7 @@ from github_repo_auditor.portfolio_truth_reconcile import _select_security_entry
 from github_repo_auditor.portfolio_truth_status import (
     load_security_coverage_by_full_name,
 )
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 
 NOW = datetime(2026, 7, 16, 12, tzinfo=timezone.utc)
 OUTCOME_FIXTURES = json.loads(
@@ -603,7 +604,7 @@ def _truth(count: int = 16) -> dict[str, Any]:
             "derived": {"attention_state": "parked"},
         }
     )
-    return {"projects": projects}
+    return {"schema_version": SCHEMA_VERSION, "projects": projects}
 
 
 class _Response:
@@ -1578,7 +1579,7 @@ def test_written_receipt_binds_semantic_identity_and_exact_bytes(
     assert canonical.with_name(f".{canonical.name}.lock").is_file()
 
 
-def test_collector_cli_holds_writer_intent_before_truth_read_and_replacement(
+def test_collector_cli_preflights_truth_then_holds_writer_intent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1601,16 +1602,26 @@ def test_collector_cli_holds_writer_intent_before_truth_read_and_replacement(
     observed: dict[str, object] = {}
     from github_repo_auditor import github_security_coverage as coverage_module
 
-    original_load_json_object = coverage_module._load_json_object
+    original_load_truth = coverage_module.load_truth
+    original_parse_truth = coverage_module.parse_truth
 
-    def load_json_with_truth_read_probe(path: Path) -> dict[str, Any]:
-        if path == truth_path:
-            _assert_binding_revalidation_fails_in_child(
-                binding,
-                expected="security coverage receipt collection is active",
-            )
-            observed["publisher_blocked_during_truth_read"] = True
-        return original_load_json_object(path)
+    def load_truth_with_writer_probes(path: Path, *, purpose: str) -> dict[str, Any]:
+        _assert_binding_revalidation_fails_in_child(
+            binding,
+            expected="security coverage receipt freshness changed after it was loaded",
+        )
+        observed["truth_preflight_before_writer"] = True
+        return original_load_truth(path, purpose=purpose)
+
+    def parse_truth_with_writer_probe(
+        content: str | bytes, *, path: Path, purpose: str
+    ) -> dict[str, Any]:
+        _assert_binding_revalidation_fails_in_child(
+            binding,
+            expected="security coverage receipt collection is active",
+        )
+        observed["truth_revalidated_under_writer"] = True
+        return original_parse_truth(content, path=path, purpose=purpose)
 
     def fake_collect_security_coverage(
         _truth_payload: dict[str, Any],
@@ -1627,8 +1638,12 @@ def test_collector_cli_holds_writer_intent_before_truth_read_and_replacement(
         return second
 
     monkeypatch.setattr(
-        "github_repo_auditor.github_security_coverage._load_json_object",
-        load_json_with_truth_read_probe,
+        "github_repo_auditor.github_security_coverage.load_truth",
+        load_truth_with_writer_probes,
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.github_security_coverage.parse_truth",
+        parse_truth_with_writer_probe,
     )
     monkeypatch.setattr(
         "github_repo_auditor.github_security_coverage.collect_security_coverage",
@@ -1654,7 +1669,8 @@ def test_collector_cli_holds_writer_intent_before_truth_read_and_replacement(
     )
 
     assert observed == {
-        "publisher_blocked_during_truth_read": True,
+        "truth_preflight_before_writer": True,
+        "truth_revalidated_under_writer": True,
         "prior_receipt_id": binding.receipt_id,
         "publisher_blocked_during_collection": True,
     }

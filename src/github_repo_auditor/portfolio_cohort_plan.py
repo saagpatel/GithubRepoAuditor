@@ -84,7 +84,7 @@ def build_cohort_plan(
     catalog_path: Path,
     output_dir: Path,
     username: str,
-    producer_commit: str,
+    producer_commit: str | None,
     repo_root: Path,
     security_max_age_hours: int = 24,
     include_notion: bool = True,
@@ -94,22 +94,19 @@ def build_cohort_plan(
     """Return a signed `PortfolioCohortPlanV1` payload for the next collection."""
     generated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     try:
-        truth_bytes = truth_path.read_bytes()
-    except OSError as exc:
-        raise CohortPlanDerivationError(
-            f"prior PortfolioTruth is unreadable: {truth_path}: {exc}"
-        ) from exc
-    prior_truth_sha256 = hashlib.sha256(truth_bytes).hexdigest()
-
-    try:
         prior_evidence = load_prior_security_evidence(
             truth_path,
+            purpose="write",
             security_max_age_hours=security_max_age_hours,
         )
     except PortfolioTruthPublishError as exc:
         raise CohortPlanDerivationError(
             f"prior PortfolioTruth cannot authorize cohort planning: {exc}"
         ) from exc
+    if prior_evidence.content_sha256 is None:
+        raise CohortPlanDerivationError(
+            f"prior PortfolioTruth is unreadable: {truth_path}"
+        )
     if prior_evidence.final_cohort_repositories is None:
         raise CohortPlanDerivationError(
             "prior PortfolioTruth carries no published default-attention cohort"
@@ -119,6 +116,7 @@ def build_cohort_plan(
             "prior PortfolioTruth carries no generated_at provenance"
         )
 
+    producer_commit = _resolve_producer_commit(repo_root, producer_commit)
     if repo_status_by_name is None:
         # Credential-posture parity with the producer: no token is passed here,
         # and the collector keeps GITHUB_TOKEN out of this step's environment, so
@@ -161,7 +159,7 @@ def build_cohort_plan(
         catalog_sha256=hashlib.sha256(catalog_bytes).hexdigest(),
         workspace_root=workspace_root.as_posix(),
         prior_truth_path=str(truth_path),
-        prior_truth_sha256=prior_truth_sha256,
+        prior_truth_sha256=prior_evidence.content_sha256,
         prior_truth_generated_at=prior_evidence.generated_at.isoformat(),
         policy=DEFAULT_COHORT_POLICY,
         prospective_repositories=candidate.repositories,
@@ -238,14 +236,13 @@ def main() -> None:
 
     catalog_path = args.catalog or (args.repo_root / "config/portfolio-catalog.yaml")
     try:
-        producer_commit = _resolve_producer_commit(args.repo_root, args.producer_commit)
         payload = build_cohort_plan(
             truth_path=args.truth,
             workspace_root=args.workspace_root,
             catalog_path=catalog_path,
             output_dir=args.output_dir,
             username=args.username,
-            producer_commit=producer_commit,
+            producer_commit=args.producer_commit,
             repo_root=args.repo_root,
             security_max_age_hours=args.security_max_age_hours,
             include_notion=not args.no_notion,
@@ -262,7 +259,7 @@ def main() -> None:
                 "path": str(args.output),
                 "plan_id": payload["plan_id"],
                 "content_sha256": content_sha256,
-                "producer_commit": producer_commit,
+                "producer_commit": payload["producer"]["commit"],
                 "prior_truth_sha256": payload["source"]["prior_truth_sha256"],
                 "transition_kind": cohort["transition_kind"],
                 "required_count": len(cohort["required_repositories"]),

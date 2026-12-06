@@ -24,6 +24,13 @@ from github_repo_auditor.github_security_coverage import (
 from github_repo_auditor.portfolio_cohort_plan_contract import (
     COHORT_TRANSITION_PROTOCOL,
 )
+from github_repo_auditor.portfolio_truth_io import (
+    TruthObjectError,
+    TruthPurpose,
+    UnsupportedTruthSchemaError,
+    parse_publication_prior,
+    parse_truth,
+)
 from github_repo_auditor.portfolio_truth_lineage import resolve_notion_origin
 from github_repo_auditor.portfolio_truth_reconcile import (
     CohortR3Error,
@@ -40,7 +47,7 @@ from github_repo_auditor.portfolio_truth_sources import (
     checkout_collision_paths,
     workspace_exclusion_reason,
 )
-from github_repo_auditor.portfolio_truth_types import truth_latest_path
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION, truth_latest_path
 from github_repo_auditor.portfolio_truth_validate import (
     canonicalize_prior_security_truth_payload,
     validate_portfolio_report_markdown,
@@ -91,6 +98,24 @@ class _PriorSecurityEvidence:
 
 class PortfolioTruthPublishError(RuntimeError):
     """Raised when publishing would corrupt or misrepresent portfolio truth."""
+
+
+def _read_publication_prior(path: Path) -> dict:
+    try:
+        return parse_publication_prior(path.read_bytes(), path=path)
+    except UnsupportedTruthSchemaError as exc:
+        raise PortfolioTruthPublishError(
+            f"Cannot replace prior PortfolioTruth schema version {exc.version!r} "
+            f"with producer schema version {SCHEMA_VERSION!r}."
+        ) from exc
+
+
+def _refuse_unsupported_prior_schema(latest_path: Path) -> None:
+    try:
+        _read_publication_prior(latest_path)
+    except (OSError, ValueError):
+        # Publication has its own existing missing/malformed prior handling.
+        return
 
 
 def _parse_bound_datetime(value: object, *, field: str) -> datetime:
@@ -153,6 +178,7 @@ def load_prior_security_evidence(
     latest_path: Path,
     *,
     security_max_age_hours: int,
+    purpose: TruthPurpose = "read",
 ) -> _PriorSecurityEvidence:
     """Load validated prior receipt and final-cohort evidence.
 
@@ -174,13 +200,16 @@ def load_prior_security_evidence(
         ) from exc
 
     try:
-        payload = json.loads(content)
-        if not isinstance(payload, dict):
-            raise ValueError("snapshot must be an object")
+        payload = parse_truth(content, path=latest_path, purpose=purpose)
         canonical = canonicalize_prior_security_truth_payload(
             payload,
             security_max_age_hours=security_max_age_hours,
         )
+    except TruthObjectError as exc:
+        raise PortfolioTruthPublishError(
+            "Prior PortfolioTruth cannot authorize security cohort derivation: "
+            "snapshot must be an object"
+        ) from exc
     except (json.JSONDecodeError, ValueError) as exc:
         raise PortfolioTruthPublishError(
             f"Prior PortfolioTruth cannot authorize security cohort derivation: {exc}"
@@ -361,13 +390,13 @@ def _workspace_inventory_gap(
     missing keys can share that earlier baseline until the chain fully clears.
     """
     try:
-        prior = json.loads(latest_path.read_text(encoding="utf-8"))
+        prior = _read_publication_prior(latest_path)
     except FileNotFoundError:
         return None, "prior_snapshot_missing"
+    except TruthObjectError:
+        return None, "prior_snapshot_malformed"
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None, "prior_snapshot_unreadable"
-    if not isinstance(prior, dict):
-        return None, "prior_snapshot_malformed"
 
     prior_root = prior.get("workspace_root")
     if not isinstance(prior_root, str) or not prior_root:
@@ -668,6 +697,7 @@ def _publish_portfolio_truth_locked(
         else 24
     )
     latest_path = truth_latest_path(output_dir)
+    _refuse_unsupported_prior_schema(latest_path)
     project_registry_path = output_dir / "project-registry.json"
     cohort_transition_path = output_dir / PORTFOLIO_COHORT_TRANSITION_FILENAME
     allowed_targets = {
@@ -677,7 +707,8 @@ def _publish_portfolio_truth_locked(
         project_registry_path,
         cohort_transition_path,
     }
-    _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
+    if _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets):
+        _refuse_unsupported_prior_schema(latest_path)
     notion_context_fallback = (
         load_prior_notion_context(latest_path) if allow_empty_notion else None
     )
@@ -1046,10 +1077,10 @@ def _allowed_recovery_target(
 
 def _recover_interrupted_publication(
     output_dir: Path, *, allowed_targets: set[Path]
-) -> None:
+) -> bool:
     journal_path = output_dir / _PUBLISH_JOURNAL_NAME
     if not journal_path.exists():
-        return
+        return False
     try:
         payload = json.loads(journal_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1105,6 +1136,7 @@ def _recover_interrupted_publication(
         _fsync_directory(target.parent)
 
     _cleanup_publish_transaction(journal_path, staged_paths, backup_paths)
+    return True
 
 
 def _cleanup_publish_transaction(
@@ -1169,8 +1201,8 @@ def _notion_project_context_configured() -> bool:
 
 def _previous_notion_context_rows(latest_path: Path) -> int | None:
     try:
-        data = json.loads(latest_path.read_text())
-    except (OSError, json.JSONDecodeError):
+        data = _read_publication_prior(latest_path)
+    except (OSError, json.JSONDecodeError, TruthObjectError):
         return None
     source_summary = data.get("source_summary", {})
     if not isinstance(source_summary, dict):

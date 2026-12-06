@@ -30,6 +30,7 @@ from github_repo_auditor.portfolio_cohort_plan_contract import (
     derive_transition_kind,
     validate_cohort_plan,
 )
+from github_repo_auditor.portfolio_truth_io import load_truth, parse_truth
 
 GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION = "GitHubSecurityCoverageReceiptV1"
 GITHUB_SECURITY_RECEIPT_FILENAME = "github-security-coverage-latest.json"
@@ -3116,22 +3117,35 @@ def main() -> None:
             )
             return
         plan: CohortPlan | None = None
-        truth_sha256: str | None = None
+        try:
+            load_truth(args.truth, purpose="write")
+        except (OSError, ValueError) as exc:
+            raise SecurityCoverageError(str(exc)) from exc
         if args.cohort_plan is not None:
             try:
                 plan = validate_cohort_plan(_load_json_object(args.cohort_plan))
             except CohortPlanError as exc:
                 raise SecurityCoverageError(str(exc)) from exc
-            truth_sha256 = hashlib.sha256(args.truth.read_bytes()).hexdigest()
         with security_coverage_receipt_writer(
             args.output,
             expected_cohort_count=expected_cohort_count,
             max_cohort_size=max_cohort_size,
         ) as writer:
-            truth = _load_json_object(args.truth)
+            try:
+                locked_truth_bytes = args.truth.read_bytes()
+                locked_truth = parse_truth(
+                    locked_truth_bytes, path=args.truth, purpose="write"
+                )
+            except (OSError, ValueError) as exc:
+                raise SecurityCoverageError(str(exc)) from exc
+            truth_sha256 = (
+                hashlib.sha256(locked_truth_bytes).hexdigest()
+                if plan is not None
+                else None
+            )
             prior = writer.load_prior()
             receipt = collect_security_coverage(
-                truth,
+                locked_truth,
                 token=os.environ.get("GITHUB_TOKEN"),
                 expected_cohort_count=expected_cohort_count,
                 cohort_plan=plan,

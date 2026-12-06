@@ -579,6 +579,11 @@ def _validate_staged_truth_security(
     This publication-only check deliberately leaves historical generation
     readback compatible with truth written before immutable input identities.
     """
+    from github_repo_auditor.portfolio_truth_io import (
+        TruthObjectError,
+        UnsupportedTruthSchemaError,
+        parse_truth,
+    )
     from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 
     truth_record = next(
@@ -596,17 +601,18 @@ def _validate_staged_truth_security(
         or truth_record["contract_version"] != f"ghra.portfolio_truth@{SCHEMA_VERSION}"
     ):
         raise PortfolioGenerationError("portfolio truth artifact contract mismatch")
-    content = _read_regular(
-        stage / "portfolio-truth.json", label="artifact portfolio-truth.json"
-    )
+    path = stage / "portfolio-truth.json"
+    content = _read_regular(path, label="artifact portfolio-truth.json")
     try:
-        truth = json.loads(content)
+        truth = parse_truth(content, path=path, purpose="write")
+    except UnsupportedTruthSchemaError as exc:
+        raise PortfolioGenerationError(
+            f"portfolio truth schema mismatch: {exc}"
+        ) from exc
+    except TruthObjectError as exc:
+        raise PortfolioGenerationError("portfolio truth must be a JSON object") from exc
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise PortfolioGenerationError("portfolio truth is not valid JSON") from exc
-    if not isinstance(truth, dict):
-        raise PortfolioGenerationError("portfolio truth must be a JSON object")
-    if truth.get("schema_version") != SCHEMA_VERSION:
-        raise PortfolioGenerationError("portfolio truth schema mismatch")
     inputs = truth.get("inputs")
     if not isinstance(inputs, dict):
         raise PortfolioGenerationError("portfolio truth inputs must be a JSON object")
