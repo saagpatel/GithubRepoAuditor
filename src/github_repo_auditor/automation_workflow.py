@@ -22,6 +22,7 @@ Design rules carried from the earlier phases:
 from __future__ import annotations
 
 import re
+from collections import Counter
 from functools import partial
 from pathlib import Path
 
@@ -186,6 +187,7 @@ def execute_approved_proposals(
     """
     proposals = load_proposals(proposals_path)
     by_slug, by_name = _index_projects(snapshot)
+    catalog_key_counts = Counter(_catalog_repo_key(p) for p in snapshot.projects)
 
     working = list(proposals)
     results: list[ExecutionResult] = []
@@ -201,6 +203,15 @@ def execute_approved_proposals(
             detail = "project-ambiguous" if ambiguous else "project-not-found"
             results.append(ExecutionResult(proposal.proposal_id, "skipped", detail))
             continue
+        if proposal.action_type == ACTION_CATALOG_SEED:
+            key = _catalog_repo_key(project)
+            if catalog_key_counts[key] > 1:
+                results.append(
+                    ExecutionResult(
+                        proposal.proposal_id, "skipped", f"catalog-key-ambiguous:{key}"
+                    )
+                )
+                continue
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.

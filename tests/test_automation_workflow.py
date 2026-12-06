@@ -504,6 +504,35 @@ def test_execute_catalog_seed_applies_and_persists_executed(tmp_path: Path) -> N
     assert persisted.execution_ref == str(catalog_path)
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
+def test_qualified_catalog_seed_skips_shared_key(tmp_path: Path, dry_run: bool) -> None:
+    proposals_path = tmp_path / "pending-proposals.json"
+    proposal = _proposal(action_type=ACTION_CATALOG_SEED, repo_full_name="alpha/MyRepo")
+    _write(proposals_path, proposal)
+    original_queue = proposals_path.read_bytes()
+    catalog_path = tmp_path / "catalog.yaml"
+    snapshot = _snapshot(
+        _project(path="alpha/MyRepo", repo_full_name="alpha/MyRepo"),
+        _project(path="beta/MyRepo", repo_full_name="beta/MyRepo"),
+    )
+
+    (result,) = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=snapshot,
+        workspace_root=tmp_path,
+        catalog_path=catalog_path,
+        executed_at=NOW,
+        dry_run=dry_run,
+        runner=FakeRunner(),
+    )
+
+    assert result.outcome == "skipped"
+    assert result.detail == "catalog-key-ambiguous:MyRepo"
+    assert not catalog_path.exists()
+    assert proposals_path.read_bytes() == original_queue
+    assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
+
+
 def test_execute_catalog_seed_blocks_unknown_checkout_authority(tmp_path: Path) -> None:
     proposals_path = tmp_path / "pending-proposals.json"
     _write(proposals_path, _proposal(action_type=ACTION_CATALOG_SEED))
