@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import subprocess
@@ -311,8 +312,6 @@ def test_plan_refuses_a_missing_prior_truth(tmp_path: Path) -> None:
 def test_plan_binds_the_prior_truth_digest(
     planner_workspace: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import hashlib
-
     _workspace, _catalog, output_dir = planner_workspace
     truth = output_dir / "portfolio-truth-latest.json"
     payload = _plan_for(planner_workspace, monkeypatch=monkeypatch)
@@ -321,3 +320,21 @@ def test_plan_binds_the_prior_truth_digest(
         == hashlib.sha256(truth.read_bytes()).hexdigest()
     )
     assert payload["producer"]["commit"] == "a" * 40
+
+
+def test_catalog_fingerprint_binds_generated_file(planner_workspace, monkeypatch):
+    _, catalog, _ = planner_workspace
+
+    def fingerprint():
+        return _plan_for(planner_workspace, monkeypatch=monkeypatch)["source"][
+            "catalog_sha256"
+        ]
+
+    operator_digest = hashlib.sha256(catalog.read_bytes()).hexdigest()
+    assert fingerprint() == operator_digest
+    sidecar = catalog.with_suffix(".generated.yaml")
+    sidecar.write_text("repos: {}\n")
+    empty_digest = fingerprint()
+    assert empty_digest != operator_digest
+    sidecar.write_text("# regenerated\nrepos: {}\n")
+    assert fingerprint() != empty_digest

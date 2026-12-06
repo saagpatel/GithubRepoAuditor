@@ -154,11 +154,23 @@ def build_cohort_plan(
         if catalog_source and Path(str(catalog_source)).is_file()
         else b""
     )
+    catalog_sha256 = hashlib.sha256(catalog_bytes).hexdigest()
+    generated_input = context.catalog_data.get("generated_input")
+    if generated_input is not None:
+        catalog_sources = {
+            "catalog": catalog_sha256,
+            "catalog_generated": generated_input,
+        }
+        catalog_sha256 = hashlib.sha256(
+            json.dumps(catalog_sources, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        ).hexdigest()
     payload = build_cohort_plan_payload(
         generated_at=generated_at,
         producer_commit=producer_commit,
         producer_repository=PRODUCER_REPOSITORY,
-        catalog_sha256=hashlib.sha256(catalog_bytes).hexdigest(),
+        catalog_sha256=catalog_sha256,
         workspace_root=workspace_root.as_posix(),
         prior_truth_path=str(truth_path),
         prior_truth_sha256=prior_truth_sha256,
