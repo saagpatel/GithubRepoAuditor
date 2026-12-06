@@ -39,18 +39,19 @@ _HOUSEKEEPING = {
         "ARCHIVED.md",
         "ARCHIVE.md",
         "DEPRECATED.md",
-        "LICENSE",
-        "LICENSE.md",
-        "LICENSE.txt",
-        "COPYING.LIB",
-        "COPYING.LESSER",
         ".gitignore",
         ".gitattributes",
         ".dockerignore",
         ".editorconfig",
     ),
-    "docs_suffixes": (".md", ".mdx", ".rst", ".txt"),
+    "docs_suffixes": (".md", ".mdx", ".rst"),
 }
+# In suffixed license names, allow dots in version numbers and treat other
+# dotted endings as file extensions.
+_LICENSE_BASENAME = re.compile(
+    r"(?:LICENSE|LICENCE|COPYING(?:\.LIB|\.LESSER)?)(?:\.md|\.txt)?"
+    r"|(?:LICENSE|LICENCE)-[A-Za-z0-9]+(?:\.[0-9]+)*"
+)
 _MANIFEST_LOCKFILES = {
     "package.json": ("package-lock.json", "pnpm-lock.yaml", "yarn.lock"),
     "pyproject.toml": ("uv.lock", "poetry.lock"),
@@ -99,12 +100,7 @@ def _housekeeping_path(path: str) -> bool:
         path in _HOUSEKEEPING["root_paths"]
         or path.startswith(_HOUSEKEEPING["root_directories"])
         or basename in _HOUSEKEEPING["basenames"]
-        or (
-            basename.startswith(("LICENCE", "COPYING"))
-            and (
-                "." not in basename or basename.endswith(_HOUSEKEEPING["docs_suffixes"])
-            )
-        )
+        or _LICENSE_BASENAME.fullmatch(basename) is not None
     )
 
 
@@ -173,7 +169,11 @@ def _git(
             capture_output=True,
             # Partial clones can otherwise fetch missing objects on a read.
             env={
-                **os.environ,
+                **{
+                    key: value
+                    for key, value in os.environ.items()
+                    if not key.startswith("GIT_")
+                },
                 "GIT_OPTIONAL_LOCKS": "0",
                 "GIT_NO_LAZY_FETCH": "1",
                 "GIT_ALLOW_PROTOCOL": "",
@@ -367,8 +367,8 @@ def _log_entries(
         yield sha, date, subject, changes
 
 
-def _display_text(value: str) -> str:
-    # Preserve exact path bytes for Git reads, while keeping results valid UTF-8.
+def display_text(value: str) -> str:
+    """Replace undecodable Git or filesystem bytes for display."""
     return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
@@ -520,13 +520,13 @@ def last_touch(repo_path: str | Path, *, max_commits: int = 500) -> LastTouch:
 
     return LastTouch(
         bucket=bucket,
-        reason=_display_text(f"{reason[0].upper()}{reason[1:]}."),
+        reason=display_text(f"{reason[0].upper()}{reason[1:]}."),
         last_commit_date=last_date,
         last_commit_sha=last_sha,
         last_substantive_date=substantive_date,
         last_substantive_sha=substantive_sha,
         last_substantive_subject=(
-            _display_text(substantive_subject)
+            display_text(substantive_subject)
             if substantive_subject is not None
             else None
         ),

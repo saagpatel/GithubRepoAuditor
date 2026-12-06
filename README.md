@@ -366,8 +366,8 @@ manifest edits are confined to dependency declarations. Added, deleted, or
 unreadable manifests and changes to a Gemfile count as activity.
 For a docs-only commit, the subject must begin with `docs:` or `docs(scope):`
 in any letter case, with an optional `!` before the colon. Every changed path
-must be a housekeeping path, a file ending in `.md`, `.mdx`, `.rst`, or `.txt`,
-or a file under the top-level `docs/` directory. A `docs:` commit that meets
+must be a housekeeping path, a file ending in `.md`, `.mdx`, or `.rst`, or a
+file under the top-level `docs/` directory. A `docs:` commit that meets
 these rules is skipped even if it delivers the project's real output, such as a
 research write-up, so a docs-first repo can appear older. A commit with a path
 outside its applicable housekeeping rule counts as activity.

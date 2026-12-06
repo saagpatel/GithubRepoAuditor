@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -19,13 +20,17 @@ LATER_DATE = "2026-10-04"
 SWEEP_SUBJECT = "docs: correct stale agent-doc claims"
 
 
-def _git(repo: Path, *args: str, date: str = REAL_DATE) -> str:
+def _git(
+    repo: Path, *args: str, date: str = REAL_DATE, input_text: str | None = None
+) -> str:
     timestamp = f"{date}T12:00:00+00:00"
     result = subprocess.run(
         ["git", "-C", str(repo), *args],
         check=True,
         capture_output=True,
-        text=True,
+        input=input_text,
+        encoding="utf-8",
+        errors="surrogateescape",
         env={
             **os.environ,
             "GIT_CONFIG_GLOBAL": os.devnull,
@@ -73,6 +78,7 @@ def _commit(repo: Path, date: str, subject: str, *paths: str) -> str:
     [
         (SWEEP_SUBJECT, ("slack-bots/standup/README.md", "docs/x.md", ".gitignore")),
         ("DoCs(readme)!: update docs", ("guide/setup.rst", "docs/diagram.svg")),
+        (SWEEP_SUBJECT, ("docs/notes.txt",)),
     ],
 )
 def test_documentation_sweep_preserves_real_change(
@@ -128,6 +134,11 @@ def test_housekeeping_bucket_compares_commit_dates(
         (SWEEP_SUBJECT, ("README.md", "src/x.py")),
         (SWEEP_SUBJECT, ("docs/x.md", "Makefile")),
         (SWEEP_SUBJECT, ("src/docs/x.py",)),
+        (SWEEP_SUBJECT, ("requirements.txt",)),
+        (SWEEP_SUBJECT, ("constraints.txt",)),
+        (SWEEP_SUBJECT, ("CMakeLists.txt",)),
+        (SWEEP_SUBJECT, ("src/CMakeLists.txt",)),
+        (SWEEP_SUBJECT, ("robots.txt",)),
         ("feat: add design notes", ("docs/x.md",)),
     ],
 )
@@ -143,6 +154,28 @@ def test_substantive_sweep_paths(
 
 def test_root_readme_is_housekeeping_without_docs_subject() -> None:
     assert classify_commit(["README.md"], "update README")[0] == "housekeeping"
+
+
+def test_log_preserves_nul_delimited_path_bytes(checkout: Path) -> None:
+    real = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py")
+    # Write through the index so this also runs on filesystems that reject
+    # non-UTF-8 names.
+    blob = _git(checkout, "hash-object", "-w", "--stdin", input_text="notes\n")
+    path = "docs/guide\nstart\tend-\udcff.txt"
+    _git(
+        checkout,
+        "update-index",
+        "-z",
+        "--index-info",
+        input_text=f"100644 {blob}\t{path}\0",
+    )
+    newest = _commit(checkout, SWEEP_DATE, SWEEP_SUBJECT)
+
+    touch = last_touch(checkout)
+
+    assert (touch.last_commit_sha, touch.last_substantive_sha) == (newest, real)
+    assert (touch.bucket, touch.skipped) == ("stamp-only", 1)
+    assert "docs/guide\nstart\tend-\ufffd.txt" in touch.reason
 
 
 def test_dependency_bump_requires_matching_subject(checkout: Path) -> None:
@@ -382,6 +415,22 @@ def test_unverified_manifest_change_is_substantive(
     assert (touch.last_substantive_sha, touch.skipped) == (bump, 0)
 
 
+def test_root_commit_adding_manifest_and_lockfile_is_substantive(
+    checkout: Path,
+) -> None:
+    (checkout / "package.json").write_text(PACKAGE, encoding="utf-8")
+    _git(checkout, "add", "--", "package.json")
+    root = _commit(checkout, REAL_DATE, "chore(deps): add package", "package-lock.json")
+
+    touch = last_touch(checkout)
+
+    assert (touch.bucket, touch.last_substantive_sha, touch.skipped) == (
+        "real-change",
+        root,
+        0,
+    )
+
+
 def test_manifest_type_change_is_substantive(checkout: Path) -> None:
     _manifest_bump(checkout, "package.json", "package-lock.json", "{}", "{}\n")
     path = checkout / "package.json"
@@ -422,10 +471,21 @@ def test_unreadable_manifest_is_substantive(
         ("src/LICENSE_CHECK.py", "substantive"),
         ("src/LICENCE_CHECK.py", "substantive"),
         ("src/COPYING.js", "substantive"),
+        ("bin/COPYING-check", "substantive"),
+        ("scripts/LICENCE_audit", "substantive"),
+        ("COPYINGtool", "substantive"),
+        ("src/LICENSE-MIT.py", "substantive"),
+        ("src/LICENCE-APACHE.js", "substantive"),
         ("LICENSE", "housekeeping"),
+        ("LICENSE-MIT", "housekeeping"),
+        ("LICENSE-APACHE", "housekeeping"),
+        ("LICENSE-GPL2.0", "housekeeping"),
+        ("vendor/LICENCE.txt", "housekeeping"),
         ("vendor/LICENSE.md", "housekeeping"),
         ("vendor/LICENSE.txt", "housekeeping"),
         ("vendor/LICENCE-MIT", "housekeeping"),
+        ("vendor/COPYING.md", "housekeeping"),
+        ("vendor/COPYING.LIB.txt", "housekeeping"),
         ("vendor/COPYING.LESSER", "housekeeping"),
         ("vendor/COPYING.LESSER.txt", "housekeeping"),
     ],
@@ -516,6 +576,64 @@ def test_log_ignores_missing_order_file(checkout: Path) -> None:
 
     assert touch.bucket == "stamp-only"
     assert touch.last_substantive_sha == real
+
+
+def test_hostile_log_config_does_not_change_result(checkout: Path) -> None:
+    real = _commit(checkout, REAL_DATE, "feat: café", "src/x.py")
+    _commit(checkout, SWEEP_DATE, SWEEP_SUBJECT, "docs/x.md", "README.md")
+    expected = last_touch(checkout)
+    assert expected.last_substantive_sha == real
+    assert expected.skipped == 1
+
+    for key, value in {
+        "log.showSignature": "true",
+        "color.ui": "always",
+        "format.pretty": "oneline",
+        "log.decorate": "full",
+        "diff.renames": "copies",
+        "i18n.logOutputEncoding": "ISO-8859-1",
+        "diff.relative": "true",
+        "core.quotePath": "true",
+        "diff.noprefix": "true",
+        "log.showRoot": "false",
+    }.items():
+        _git(checkout, "config", "--local", key, value)
+
+    assert last_touch(checkout) == expected
+
+
+@pytest.mark.parametrize("variable", ["GIT_OBJECT_DIRECTORY", "GIT_REPLACE_REF_BASE"])
+def test_git_ignores_inherited_repository_overrides(
+    checkout: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    replacement = _commit(checkout, REAL_DATE, SWEEP_SUBJECT, "README.md")
+    real = _commit(checkout, SWEEP_DATE, "feat: substantive change", "src/x.py")
+    replacement_base = "refs/test-replacements/"
+    _git(checkout, "update-ref", replacement_base + real, replacement)
+    expected = last_touch(checkout)
+    assert expected.last_substantive_sha == real
+
+    if variable == "GIT_OBJECT_DIRECTORY":
+        value = str(checkout / "missing-objects")
+    else:
+        value = replacement_base
+    monkeypatch.setenv(variable, value)
+
+    assert last_touch(checkout) == expected
+
+
+def test_git_timeout_raises_last_touch_error(
+    checkout: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timeout = subprocess.TimeoutExpired(cmd="git rev-parse", timeout=15)
+
+    def fail_git(*args: object, **kwargs: object) -> None:
+        raise timeout
+
+    monkeypatch.setattr(last_touch_module.subprocess, "run", fail_git)
+    with pytest.raises(LastTouchError, match="Could not run git rev-parse") as error:
+        last_touch(checkout)
+    assert error.value.__cause__ is timeout
 
 
 def test_empty_checkout_and_non_repo(checkout: Path) -> None:
@@ -644,6 +762,46 @@ def test_cli_escapes_terminal_controls_in_names_and_reasons(checkout: Path) -> N
     assert row["name"] == r"repo-\x1b[31m-\x7f-\x85"
     assert r"docs/guide\x09\x0d\x0a.md" in row["reason"]
     assert r"docs: \x1b[31m" in row["reason"]
+
+
+def test_cli_replaces_undecodable_bytes_in_repo_name(
+    checkout: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "last_touch.py"
+    touch = last_touch(checkout)
+    monkeypatch.setattr(last_touch_module, "last_touch", lambda path: touch)
+    monkeypatch.syspath_prepend(str(script.parent))
+    monkeypatch.setattr(sys, "argv", [str(script), "repo-\udcff"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(script), run_name="__main__")
+
+    assert exit_info.value.code == 0
+    row = next(csv.DictReader(capsys.readouterr().out.splitlines(), delimiter="\t"))
+    assert row["name"] == "repo-\ufffd"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can traverse chmod 000 directories")
+def test_cli_root_continues_past_unreadable_child(checkout: Path) -> None:
+    unreadable = checkout.with_name("a-unreadable-\x1b[31m")
+    unreadable.mkdir()
+    unreadable.chmod(0o000)
+    script = Path(__file__).resolve().parents[1] / "scripts" / "last_touch.py"
+    try:
+        result = subprocess.run(
+            [sys.executable, str(script), "--root", str(checkout.parent)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        unreadable.chmod(0o700)
+
+    assert result.returncode == 1
+    assert "\x1b" not in result.stderr
+    assert r"a-unreadable-\x1b[31m" in result.stderr
+    rows = list(csv.DictReader(result.stdout.splitlines(), delimiter="\t"))
+    assert [row["name"] for row in rows] == [checkout.name]
 
 
 @pytest.mark.parametrize("root_scan", [False, True])

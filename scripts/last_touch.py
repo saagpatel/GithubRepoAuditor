@@ -12,11 +12,19 @@ from _bootstrap import ensure_project_root
 
 ensure_project_root()
 
-from github_repo_auditor.last_touch import LastTouchError, last_touch  # noqa: E402
+from github_repo_auditor.last_touch import (  # noqa: E402
+    LastTouchError,
+    display_text,
+    last_touch,
+)
 
 _CONTROL_ESCAPES = str.maketrans(
     {code: f"\\x{code:02x}" for code in (*range(0x20), *range(0x7F, 0xA0))}
 )
+
+
+def _escape_display(value: str) -> str:
+    return display_text(value).translate(_CONTROL_ESCAPES)
 
 
 def main() -> int:
@@ -36,11 +44,9 @@ def main() -> int:
     paths = args.paths
     if args.root is not None:
         try:
-            paths = sorted(
-                path for path in args.root.iterdir() if (path / ".git").exists()
-            )
+            paths = sorted(args.root.iterdir())
         except OSError as exc:
-            parser.error(str(exc).translate(_CONTROL_ESCAPES))
+            parser.error(_escape_display(str(exc)))
 
     columns = [
         "name",
@@ -58,9 +64,14 @@ def main() -> int:
     exit_code = 0
     for path in paths:
         try:
+            if args.root is not None:
+                try:
+                    (path / ".git").stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
             touch = last_touch(path)
         except (LastTouchError, OSError) as exc:
-            print(str(exc).translate(_CONTROL_ESCAPES), file=sys.stderr)
+            print(_escape_display(str(exc)), file=sys.stderr)
             exit_code = 1
             continue
         row = [
@@ -80,7 +91,7 @@ def main() -> int:
                 ).days
                 active = "true" if age <= args.since_days else "false"
             row.append(active)
-        print("\t".join(value.translate(_CONTROL_ESCAPES) for value in row))
+        print("\t".join(_escape_display(value) for value in row))
     return exit_code
 
 
