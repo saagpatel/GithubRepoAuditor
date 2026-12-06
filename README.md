@@ -359,7 +359,11 @@ Run `python scripts/last_touch.py REPO [REPO ...]` or
 The command examines up to 500 non-merge commits, skipping commits that only
 touch housekeeping files such as the root README or agent notes. A dependency
 bump needs a matching subject and can touch only lockfiles and their manifests.
-Mixed commits that touch a substantive file count as activity. Upstream dates
+For a docs-only commit, the subject must begin with `docs:` or `docs(scope):`
+in any letter case, with an optional `!` before the colon. Every changed path
+must be a housekeeping path, a file ending in `.md`, `.mdx`, `.rst`, or `.txt`,
+or a file under the top-level `docs/` directory. A commit with a path outside
+its applicable housekeeping rule counts as activity. Upstream dates
 come from local remote-tracking refs. Shallow checkouts report the newest commit
 without estimating substantive activity. The optional `active` column is blank
 when a substantive date is unavailable. Activity analysis adds the local history

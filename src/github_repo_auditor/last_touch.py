@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ SHALLOW_REASON = "shallow clone: history unavailable"
 
 # Root paths are matched literally. Basenames (including LICENSE*) also match
 # in subdirectories. Dependencies are a separate rule for the entire commit.
+# A docs-only commit needs a conventional docs subject and can touch only
+# housekeeping paths, documentation suffixes, or files under top-level docs/.
 _HOUSEKEEPING = {
     "root_paths": ("README.md", ".cursorrules", ".github/copilot-instructions.md"),
     "root_directories": (".claude/", ".codex/", ".cursor/", ".agents/"),
@@ -48,7 +51,9 @@ _HOUSEKEEPING = {
     ),
     "manifests": ("package.json", "pyproject.toml", "Cargo.toml", "go.mod", "Gemfile"),
     "dependency_subjects": ("chore(deps", "build(deps", "Bump ", "fix(deps"),
+    "docs_suffixes": (".md", ".mdx", ".rst", ".txt"),
 }
+_DOCS_SUBJECT = re.compile(r"^docs(?:\([^()\r\n]+\))?!?:", re.IGNORECASE | re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -97,6 +102,14 @@ def classify_commit(paths: Iterable[str], subject: str) -> tuple[CommitKind, str
             "housekeeping",
             f"the dependency update touches only {', '.join(changed)}",
         )
+
+    if _DOCS_SUBJECT.match(subject) and all(
+        _housekeeping_path(path)
+        or path.startswith("docs/")
+        or path.endswith(_HOUSEKEEPING["docs_suffixes"])
+        for path in changed
+    ):
+        return "housekeeping", f"the docs-only commit touches only {', '.join(changed)}"
 
     for path in changed:
         if not _housekeeping_path(path):

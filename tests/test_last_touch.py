@@ -67,9 +67,18 @@ def _commit(repo: Path, date: str, subject: str, *paths: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def test_documentation_sweep_preserves_real_change(checkout: Path) -> None:
+@pytest.mark.parametrize(
+    "subject, paths",
+    [
+        (SWEEP_SUBJECT, ("slack-bots/standup/README.md", "docs/x.md", ".gitignore")),
+        ("DoCs(readme)!: update docs", ("guide/setup.rst", "docs/diagram.svg")),
+    ],
+)
+def test_documentation_sweep_preserves_real_change(
+    checkout: Path, subject: str, paths: tuple[str, ...]
+) -> None:
     real = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py")
-    newest = _commit(checkout, SWEEP_DATE, SWEEP_SUBJECT, "README.md", "CLAUDE.md")
+    newest = _commit(checkout, SWEEP_DATE, subject, *paths)
 
     touch = last_touch(checkout)
 
@@ -81,21 +90,36 @@ def test_documentation_sweep_preserves_real_change(checkout: Path) -> None:
     assert touch.last_substantive_subject == "feat: first change"
     assert touch.bucket == "stamp-only"
     assert touch.skipped == 1
-    assert "README.md" in touch.reason and "CLAUDE.md" in touch.reason
-    assert SWEEP_SUBJECT in touch.reason and real[:7] in touch.reason
+    assert "docs-only commit" in touch.reason
+    assert all(path in touch.reason for path in paths)
+    assert subject in touch.reason and real[:7] in touch.reason
 
     limited = last_touch(checkout, max_commits=1)
     assert limited.skipped == 1 and limited.last_substantive_sha is None
     assert "no substantive commit" in limited.reason.lower()
 
 
-@pytest.mark.parametrize("paths", [("README.md", "src/x.py"), ("docs/README.md",)])
-def test_substantive_sweep_paths(checkout: Path, paths: tuple[str, ...]) -> None:
-    sha = _commit(checkout, SWEEP_DATE, SWEEP_SUBJECT, *paths)
+@pytest.mark.parametrize(
+    "subject, paths",
+    [
+        (SWEEP_SUBJECT, ("README.md", "src/x.py")),
+        (SWEEP_SUBJECT, ("docs/x.md", "Makefile")),
+        (SWEEP_SUBJECT, ("src/docs/x.py",)),
+        ("feat: add design notes", ("docs/x.md",)),
+    ],
+)
+def test_substantive_sweep_paths(
+    checkout: Path, subject: str, paths: tuple[str, ...]
+) -> None:
+    sha = _commit(checkout, SWEEP_DATE, subject, *paths)
     touch = last_touch(checkout)
     assert touch.bucket == "real-change"
     assert touch.last_substantive_sha == sha
     assert touch.skipped == 0
+
+
+def test_root_readme_is_housekeeping_without_docs_subject() -> None:
+    assert classify_commit(["README.md"], "update README")[0] == "housekeeping"
 
 
 def test_dependency_bump_requires_matching_subject(checkout: Path) -> None:
