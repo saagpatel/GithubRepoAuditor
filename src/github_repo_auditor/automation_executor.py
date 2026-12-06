@@ -29,6 +29,7 @@ from github_repo_auditor.automation_proposals import (
     AutomationProposal,
     require_approved,
 )
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 
 CONTRACT_VERSION = "automation_execution_v1"
 
@@ -38,6 +39,12 @@ PROTECTED_BRANCHES = frozenset({"main", "master"})
 # A safe feature-branch name: alphanumeric/dot/underscore first char (never a
 # leading '-', which git/gh would parse as a flag), then word/./_/-/ characters.
 _SAFE_BRANCH = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]*$")
+
+_GITHUB_PUSH_URL = re.compile(
+    r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([a-z0-9_-]+)/([a-z0-9._-]+)/*",
+    re.ASCII | re.IGNORECASE,
+)
 
 _GIT_TIMEOUT_SECONDS = 120
 
@@ -86,6 +93,7 @@ class ExecutionPlan:
     pr_body: str
     apply_change: Callable[[Path], None]
     has_git: bool = True
+    target_repository: str = ""
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,24 @@ def _dirty_worktree(repo_path: Path, runner: CommandRunner) -> bool:
     return bool(result.stdout.strip())
 
 
+def _unsupported_truth_schema(proposal: AutomationProposal) -> ExecutionResult | None:
+    version = proposal.truth_schema_version
+    if version and version != SCHEMA_VERSION:
+        return ExecutionResult(
+            proposal.proposal_id, "skipped", f"truth-schema-unsupported:{version}"
+        )
+    return None
+
+
+def _github_push_repository(url: str) -> str:
+    match = _GITHUB_PUSH_URL.fullmatch(url)
+    if not match:
+        return ""
+    owner, repo = match.groups()
+    repo = repo.removesuffix(".git")
+    return f"{owner}/{repo}" if repo not in {"", ".", ".."} else ""
+
+
 def execute_context_pr(
     proposal: AutomationProposal,
     plan: ExecutionPlan,
@@ -114,6 +140,12 @@ def execute_context_pr(
 ) -> ExecutionResult:
     """Open a context-improvement PR for an APPROVED proposal, behind every rail."""
     require_approved(proposal)  # hard gate — raises if not approved
+    if skipped := _unsupported_truth_schema(proposal):
+        return skipped
+
+    target = plan.target_repository
+    if not target or target.lower() != proposal.repo_full_name.lower():
+        raise AutomationExecutionError("plan target must match the approved repository")
 
     branch = plan.branch_name.strip()
     default_branch = plan.default_branch.strip()
@@ -138,11 +170,27 @@ def execute_context_pr(
         "git add -A",
         f"git commit -m {plan.commit_message!r}",
         f"git push -u origin {branch}",
-        f"gh pr create --base {default_branch} --head {branch} ...",
+        f"gh pr create --repo {target} --base {default_branch} --head {branch} ...",
     ]
 
     if _dirty_worktree(plan.repo_path, runner):
         return ExecutionResult(proposal.proposal_id, "skipped", "dirty-worktree")
+
+    # Git pushes to every configured push URL, even when the first one matches.
+    remote = runner(
+        ["git", "remote", "get-url", "--push", "origin", "--all"], plan.repo_path
+    )
+    urls = (
+        remote.stdout.removesuffix("\n").split("\n") if remote.returncode == 0 else [""]
+    )
+    for url in urls:
+        destination = _github_push_repository(url)
+        if destination.lower() != target.lower():
+            return ExecutionResult(
+                proposal.proposal_id,
+                "skipped",
+                f"push-destination-mismatch:{destination or 'unknown'}",
+            )
 
     if dry_run:
         return ExecutionResult(
@@ -191,6 +239,8 @@ def execute_context_pr(
             "gh",
             "pr",
             "create",
+            "--repo",
+            target,
             "--base",
             default_branch,
             "--head",
@@ -235,6 +285,8 @@ def execute_catalog_seed(
 ) -> ExecutionResult:
     """Apply catalog seed updates for an APPROVED proposal (local + reversible)."""
     require_approved(proposal)  # hard gate
+    if skipped := _unsupported_truth_schema(proposal):
+        return skipped
 
     repo_keys = ", ".join(sorted(seeds)) or "(none)"
     if dry_run:

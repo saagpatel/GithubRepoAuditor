@@ -8,6 +8,7 @@ no real repository or network involved.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -41,7 +42,10 @@ class FakeRunner:
         self, results: dict[tuple[str, ...], CommandResult] | None = None
     ) -> None:
         self.calls: list[tuple[list[str], Path]] = []
-        self._results = results or {}
+        self._results = {
+            ("git", "remote"): CommandResult(0, "https://github.com/owner/Repo.git\n"),
+            **(results or {}),
+        }
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
@@ -75,6 +79,7 @@ def _plan(tmp_path: Path, applied: list[Path], **overrides) -> ExecutionPlan:
         pr_body="Automated context improvement.",
         apply_change=lambda path: applied.append(path),
         has_git=True,
+        target_repository="owner/Repo",
     )
     defaults.update(overrides)
     return ExecutionPlan(**defaults)
@@ -252,9 +257,11 @@ def test_context_pr_dry_run_is_default_and_mutates_nothing(tmp_path: Path) -> No
     )  # no dry_run arg
     assert result.outcome == "dry-run"
     assert applied == []
-    # Only the read-only dirty check ran; planned commands are reported, not run.
-    assert runner.command_args == [["git", "status", "--porcelain"]]
-    assert any("gh pr create" in cmd for cmd in result.commands)
+    assert runner.command_args == [
+        ["git", "status", "--porcelain"],
+        ["git", "remote", "get-url", "--push", "origin", "--all"],
+    ]
+    assert any("gh pr create --repo owner/Repo" in cmd for cmd in result.commands)
     assert any("checkout -b auto/context-repo" in cmd for cmd in result.commands)
 
 
@@ -276,6 +283,7 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
     cmds = runner.command_args
     assert cmds == [
         ["git", "status", "--porcelain"],
+        ["git", "remote", "get-url", "--push", "origin", "--all"],
         ["git", "checkout", "-b", "auto/context-repo"],
         ["git", "add", "-A"],
         ["git", "commit", "-m", "docs: refresh managed context block"],
@@ -284,6 +292,8 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
             "gh",
             "pr",
             "create",
+            "--repo",
+            "owner/Repo",
             "--base",
             "main",
             "--head",
@@ -320,10 +330,11 @@ def test_context_pr_never_uses_force(tmp_path: Path) -> None:
 
 def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) -> None:
     order: list[str] = []
+    runner = FakeRunner()
 
     def record_runner(args: list[str], cwd: Path) -> CommandResult:
         order.append(" ".join(args[:2]))
-        return CommandResult(0, "")
+        return runner(args, cwd)
 
     plan = _plan(tmp_path, [], apply_change=lambda path: order.append("APPLY"))
     execute_context_pr(_approved(), plan, dry_run=False, runner=record_runner)
@@ -348,7 +359,40 @@ def test_context_pr_aborts_on_commit_failure(tmp_path: Path) -> None:
     assert not any(args[:2] == ["gh", "pr"] for args in runner.command_args)
 
 
+def test_context_pr_skips_when_a_second_push_url_targets_a_fork(tmp_path: Path) -> None:
+    urls = "https://github.com/owner/Repo.git/\ngit@github.com:fork/Repo.git/\n"
+    runner = FakeRunner({("git", "remote"): CommandResult(0, urls)})
+    applied: list[Path] = []
+    result = execute_context_pr(
+        _approved(), _plan(tmp_path, applied), dry_run=False, runner=runner
+    )
+    assert result.outcome == "skipped"
+    assert result.detail == "push-destination-mismatch:fork/Repo"
+    assert not applied
+    assert runner.command_args[-1] == [
+        "git",
+        "remote",
+        "get-url",
+        "--push",
+        "origin",
+        "--all",
+    ]
+
+
 # --- catalog seed (local, reversible) --------------------------------------
+
+
+def test_catalog_seed_skips_unsupported_truth_before_writing(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.yaml"
+    result = execute_catalog_seed(
+        replace(_approved(ACTION_CATALOG_SEED), truth_schema_version="future"),
+        catalog_path=catalog,
+        seeds={"repo": {"purpose": "example"}},
+        dry_run=False,
+    )
+    assert result.outcome == "skipped"
+    assert result.detail == "truth-schema-unsupported:future"
+    assert not catalog.exists()
 
 
 def test_catalog_seed_requires_approved(tmp_path: Path) -> None:
