@@ -174,7 +174,7 @@ def _run_plan_campaign_mode(args) -> None:
         return
 
     try:
-        raw = load_truth(truth_path, purpose="read")
+        raw = load_truth(truth_path, purpose="write")
         audit_results: list[dict] = list(raw.get("repos", raw.get("results", [])))
     except (OSError, ValueError) as exc:
         print_info(f"Error reading portfolio-truth-latest.json: {exc}")
@@ -307,7 +307,7 @@ def _run_draft_readmes_mode(args) -> None:
     truth_path = truth_latest_path(output_dir)
     if truth_path.exists():
         try:
-            raw = load_truth(truth_path, purpose="read")
+            raw = load_truth(truth_path, purpose="write")
             audit_results = list(raw.get("repos", raw.get("results", [])))
         except UnsupportedTruthSchemaError as exc:
             print_info(str(exc))

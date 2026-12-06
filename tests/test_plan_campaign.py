@@ -6,11 +6,16 @@ import json
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from github_repo_auditor.app.campaign_workflow import (
+    _run_draft_readmes_mode,
+    _run_plan_campaign_mode,
+)
 from github_repo_auditor.llm_cost import BudgetExceededError, CostTracker
 from github_repo_auditor.plan_campaign import (
     ACTION_TYPES,
@@ -25,6 +30,55 @@ from github_repo_auditor.plan_campaign import (
     record_campaign_apply_failure,
     write_packet_to_ledger,
 )
+
+
+@pytest.mark.parametrize("handler", [_run_plan_campaign_mode, _run_draft_readmes_mode])
+@pytest.mark.parametrize("version", ["0.11.0", None, "0.12.0"])
+def test_campaign_writer_policy(handler, version, tmp_path, monkeypatch, capsys):
+    payload: dict = {"repos": [{"repo_name": "Example"}]}
+    if version is not None:
+        payload["schema_version"] = version
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(payload))
+    forbidden = MagicMock(side_effect=AssertionError("unexpected call before refusal"))
+    provider = MagicMock(return_value=None) if version == "0.12.0" else forbidden
+    monkeypatch.setattr("github_repo_auditor.narrative._resolve_provider", provider)
+    monkeypatch.setattr(
+        "github_repo_auditor.plan_campaign.write_packet_to_ledger", forbidden
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.draft_readmes.write_packets_to_ledger", forbidden
+    )
+
+    handler(
+        SimpleNamespace(
+            output_dir=tmp_path,
+            plan_campaign="test goal",
+            draft_readmes_repos=["Example"],
+            approval_reviewer="operator",
+        )
+    )
+
+    if version == "0.12.0":
+        provider.assert_called_once()
+    else:
+        assert "unsupported schema_version" in " ".join(capsys.readouterr().err.split())
+
+
+@pytest.mark.parametrize("explicit_repos", [[], ["Example"]])
+def test_draft_readmes_without_truth_uses_only_explicit_repos(tmp_path, explicit_repos):
+    with patch(
+        "github_repo_auditor.narrative._resolve_provider", return_value=None
+    ) as provider:
+        _run_draft_readmes_mode(
+            SimpleNamespace(
+                output_dir=tmp_path,
+                draft_readmes_all=True,
+                draft_readmes_repos=explicit_repos,
+                approval_reviewer="operator",
+            )
+        )
+    assert provider.call_count == len(explicit_repos)
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
