@@ -105,7 +105,7 @@ def _read_publication_prior(path: Path) -> dict:
         return parse_publication_prior(path.read_bytes(), path=path)
     except UnsupportedTruthSchemaError as exc:
         raise PortfolioTruthPublishError(
-            f"Cannot replace prior PortfolioTruth schema version {exc.version!r} "
+            f"Cannot replace prior PortfolioTruth schema version {exc.version_description} "
             f"with producer schema version {SCHEMA_VERSION!r}."
         ) from exc
 

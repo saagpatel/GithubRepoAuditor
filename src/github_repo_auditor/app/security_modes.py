@@ -8,7 +8,10 @@ from typing import Any
 from github_repo_auditor.cli_output import print_info
 from github_repo_auditor.json_io import read_json
 from github_repo_auditor.portfolio_security_gate import build_security_gate_report
-from github_repo_auditor.portfolio_truth_io import load_truth
+from github_repo_auditor.portfolio_truth_io import (
+    UnsupportedTruthSchemaError,
+    load_truth,
+)
 from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
 from github_repo_auditor.security_burndown import (
     build_security_burndown,
@@ -232,6 +235,13 @@ def run_security_gate_mode(args: Any) -> None:
         raise SystemExit(1)
     try:
         portfolio_truth = load_truth(truth_path, purpose="read")
+    except UnsupportedTruthSchemaError as exc:
+        # Fixed diagnostic: never echo snapshot content to the terminal.
+        print_info(
+            f"{TRUTH_LATEST_FILENAME} declares an unsupported schema_version "
+            f"({exc.version_description}); the security gate cannot evaluate it."
+        )
+        raise SystemExit(1) from exc
     except Exception as exc:  # noqa: BLE001
         print_info(f"Could not read {truth_path}: {exc}")
         raise SystemExit(1)

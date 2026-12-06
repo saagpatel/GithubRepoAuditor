@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,14 +15,34 @@ from github_repo_auditor.portfolio_truth_types import (
 TruthPurpose = Literal["read", "write"]
 
 
+_VERSION_SHAPE = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,4}")
+
+
+def describe_schema_version(value: object, *, missing: bool = False) -> str:
+    """Describe a declared version without echoing arbitrary snapshot content.
+
+    Only a well-formed ``MAJOR.MINOR.PATCH`` string is repeated; anything else
+    is described by its kind, so a rejected field can't leak repository names or
+    other snapshot text into terminal output, logs or web responses.
+    """
+    if missing:
+        return "missing"
+    if isinstance(value, str) and _VERSION_SHAPE.fullmatch(value):
+        return repr(value)
+    if isinstance(value, str):
+        return "an unrecognized string"
+    return f"a non-string value ({type(value).__name__})"
+
+
 class UnsupportedTruthSchemaError(ValueError):
     def __init__(
         self, path: Path, version: object, *, missing: bool, accepted: str
     ) -> None:
         self.version = version
-        declared = "missing" if missing else repr(version)
+        self.version_description = describe_schema_version(version, missing=missing)
         super().__init__(
-            f"{path}: unsupported schema_version {declared}; accepted: {accepted}"
+            f"{path}: unsupported schema_version {self.version_description}; "
+            f"accepted: {accepted}"
         )
 
 
@@ -74,3 +95,12 @@ def parse_publication_prior(content: str | bytes, *, path: Path) -> dict[str, An
 
 def load_truth(path: Path, *, purpose: TruthPurpose) -> dict[str, Any]:
     return parse_truth(path.read_text(encoding="utf-8"), path=path, purpose=purpose)
+
+
+def read_truth_object(path: Path) -> dict[str, Any]:
+    """Parse a truth file as a JSON object without a version policy.
+
+    For callers that apply their own exact version rule (the proof-package
+    validator); they should report versions with ``describe_schema_version``.
+    """
+    return _parse_object(path.read_text(encoding="utf-8"), path)

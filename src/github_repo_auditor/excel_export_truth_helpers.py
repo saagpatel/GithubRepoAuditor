@@ -30,7 +30,7 @@ def load_reckoning_truth(truth_dir: Path) -> dict[str, Any]:
     except UnsupportedTruthSchemaError as exc:
         raise ValueError(
             f"Reckoning requires valid {truth_path.name}: unsupported schema_version "
-            f"{exc.version!r}; expected {SCHEMA_VERSION}"
+            f"{exc.version_description}; expected {SCHEMA_VERSION}"
         ) from exc
     except TruthObjectError as exc:
         raise ValueError(
