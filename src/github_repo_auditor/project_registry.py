@@ -101,6 +101,9 @@ DEFAULT_SUPPLEMENTARY: list[dict] = [
         "canonical_key": "supp:personal-ops",
         "display_name": "personal-ops",
         "repo_full_name": None,
+        # Retired once the auditor discovered the checkout directly (see the
+        # personal-ops catalog notes): the discovered remote replaces it.
+        "replaced_by_repo_full_name": "saagpatel/personal-ops",
         "group_key": "operator_infra",
         "group_label": "Operator Infrastructure",
         "section_marker": "Supplementary Projects",

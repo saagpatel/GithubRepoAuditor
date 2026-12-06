@@ -25,6 +25,7 @@ from github_repo_auditor.github_security_coverage import (
     write_security_coverage_receipt,
 )
 from github_repo_auditor.portfolio_decision_queue import build_decision_queue
+from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
 from github_repo_auditor.portfolio_context_recovery import (
     apply_context_recovery_plan,
     build_context_recovery_plan,
@@ -2319,6 +2320,29 @@ def test_discovered_personal_ops_replaces_supplementary_registry_identity(
     by_source = {row["source"]: row for row in result.snapshot.coverage}
     assert by_source["workspace"]["project_count"] == 0
     assert by_source["supplementary_registry"]["project_count"] == 1
+
+
+def test_discovered_canonical_personal_ops_retires_supplementary_identity() -> None:
+    """The shipped catalog and enrollment must not reintroduce supp:personal-ops."""
+    catalog = load_portfolio_catalog(
+        Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
+    )
+    supplementary = _cataloged_supplementary_projects(
+        catalog_data=catalog,
+        now=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    merged = _merge_supplementary_discoveries(
+        discovered=[
+            {
+                "name": "personal-ops",
+                "path": "personal-ops",
+                "repo_full_name": "saagpatel/personal-ops",
+            }
+        ],
+        supplementary=supplementary,
+    )
+
+    assert [project["path"] for project in merged] == ["personal-ops"]
 
 
 def test_workspace_supplementary_directory_stays_in_coverage_denominators(
