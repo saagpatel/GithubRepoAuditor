@@ -542,6 +542,36 @@ def test_qualified_catalog_seed_skips_shared_key(
     assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
+def test_catalog_seed_refuses_case_only_existing_key(
+    tmp_path: Path, dry_run: bool
+) -> None:
+    # The writer looks keys up literally but the reader matches them
+    # case-insensitively: seeding "MyRepo" next to an operator's "myrepo" row
+    # would add a second row that hides the operator's metadata.
+    proposals_path = tmp_path / "pending-proposals.json"
+    _write(proposals_path, _proposal(action_type=ACTION_CATALOG_SEED))
+    original_queue = proposals_path.read_bytes()
+    catalog_path = tmp_path / "catalog.yaml"
+    catalog_path.write_text("repos:\n  myrepo:\n    purpose: retained\n")
+    original_catalog = catalog_path.read_bytes()
+
+    (result,) = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=catalog_path,
+        executed_at=NOW,
+        dry_run=dry_run,
+        runner=FakeRunner(),
+    )
+
+    assert result.outcome == "skipped"
+    assert result.detail == "catalog-key-case-conflict:myrepo"
+    assert catalog_path.read_bytes() == original_catalog
+    assert proposals_path.read_bytes() == original_queue
+
+
 def test_execute_catalog_seed_blocks_unknown_checkout_authority(tmp_path: Path) -> None:
     proposals_path = tmp_path / "pending-proposals.json"
     _write(proposals_path, _proposal(action_type=ACTION_CATALOG_SEED))

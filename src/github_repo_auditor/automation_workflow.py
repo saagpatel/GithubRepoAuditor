@@ -61,6 +61,11 @@ from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthSnapshot,
 )
 
+try:
+    import yaml
+except ImportError:  # pragma: no cover - the config extra provides PyYAML
+    yaml = None  # type: ignore[assignment]
+
 CONTRACT_VERSION = "automation_workflow_v1"
 
 # Auto-PR branch defaults. ``default_branch`` is the PR base / the branch the
@@ -168,6 +173,30 @@ def _resolve_project(
     return by_name.get(proposal.display_name)
 
 
+def _catalog_case_conflict(catalog_path: Path, key: str) -> str | None:
+    """Return an existing catalog key that differs from ``key`` only in case.
+
+    The seed writer looks keys up literally, but the catalog reader matches them
+    case-insensitively, so writing next to such a row would add a second row
+    that hides the operator's metadata.
+    """
+    if yaml is None or not catalog_path.is_file():
+        return None
+    data = yaml.safe_load(catalog_path.read_text())
+    repos = data.get("repos") if isinstance(data, dict) else None
+    if not isinstance(repos, dict):
+        return None
+    normalized = _normalize_catalog_key(key)
+    for existing in repos:
+        if (
+            isinstance(existing, str)
+            and existing != key
+            and _normalize_catalog_key(existing) == normalized
+        ):
+            return existing
+    return None
+
+
 def execute_approved_proposals(
     *,
     proposals_path: Path,
@@ -216,6 +245,16 @@ def execute_approved_proposals(
                 results.append(
                     ExecutionResult(
                         proposal.proposal_id, "skipped", f"catalog-key-ambiguous:{key}"
+                    )
+                )
+                continue
+            conflict = _catalog_case_conflict(catalog_path, key)
+            if conflict is not None:
+                results.append(
+                    ExecutionResult(
+                        proposal.proposal_id,
+                        "skipped",
+                        f"catalog-key-case-conflict:{conflict}",
                     )
                 )
                 continue
