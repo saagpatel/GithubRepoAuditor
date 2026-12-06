@@ -157,13 +157,15 @@ def test_existing_generated_values_are_kept_unless_refreshed(env) -> None:
 def test_two_projects_with_one_identity_key_write_neither(env) -> None:
     workspace, catalog = env
     remote = "https://github.com/owner/Shared.git"
+    # Reconciliation groups same-origin checkouts within one workspace. Read
+    # them separately so both observed projects reach the writer in one batch.
+    other_workspace = workspace.parent / "other-workspace"
     _git_repo(workspace / "First", remote=remote)
-    _git_repo(workspace / "Second", remote=remote)
-    projects = _build(workspace, catalog)
+    _git_repo(other_workspace / "Second", remote=remote)
+    first = _build(workspace, catalog)["First"]
+    second = _build(other_workspace, catalog)["Second"]
 
-    result = merge_generated_defaults(
-        catalog, [(projects["First"], SEED), (projects["Second"], SEED)]
-    )
+    result = merge_generated_defaults(catalog, [(first, SEED), (second, SEED)])
 
     assert _generated_repos(catalog) == {}
     assert result.written == []
