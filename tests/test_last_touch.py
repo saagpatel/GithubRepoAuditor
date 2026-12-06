@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-import github_repo_auditor.last_touch as last_touch_module
+from github_repo_auditor import last_touch as last_touch_module
 from github_repo_auditor.analyzers.activity import ActivityAnalyzer
 from github_repo_auditor.last_touch import LastTouchError, classify_commit, last_touch
 from github_repo_auditor.models import RepoMetadata
