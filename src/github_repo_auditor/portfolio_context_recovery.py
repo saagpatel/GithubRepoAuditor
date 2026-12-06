@@ -15,7 +15,7 @@ from typing import Any
 
 from github_repo_auditor.portfolio_catalog import (
     GENERATED_FIELD_ENUMS,
-    _load_catalog_yaml,
+    _parse_catalog_yaml,
     catalog_entry_for_repo,
     generated_catalog_path,
     generated_identity_key,
@@ -443,7 +443,7 @@ def _write_generated_defaults(
     import yaml
 
     try:
-        data = _load_catalog_yaml(path)
+        data = _parse_catalog_yaml(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         data = {"repos": {}}
     except yaml.YAMLError as exc:
