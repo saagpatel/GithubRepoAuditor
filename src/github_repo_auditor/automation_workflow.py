@@ -44,6 +44,9 @@ from github_repo_auditor.automation_proposals import (
     mark_executed,
     save_proposals,
 )
+from github_repo_auditor.portfolio_catalog import (
+    _normalize_key as _normalize_catalog_key,
+)
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
     _suggested_catalog_seed,
@@ -187,7 +190,11 @@ def execute_approved_proposals(
     """
     proposals = load_proposals(proposals_path)
     by_slug, by_name = _index_projects(snapshot)
-    catalog_key_counts = Counter(_catalog_repo_key(p) for p in snapshot.projects)
+    # Count keys the way the catalog reader matches them (case-insensitively),
+    # so a case-only difference still counts as one shared catalog row.
+    catalog_key_counts = Counter(
+        _normalize_catalog_key(_catalog_repo_key(p)) for p in snapshot.projects
+    )
 
     working = list(proposals)
     results: list[ExecutionResult] = []
@@ -205,7 +212,7 @@ def execute_approved_proposals(
             continue
         if proposal.action_type == ACTION_CATALOG_SEED:
             key = _catalog_repo_key(project)
-            if catalog_key_counts[key] > 1:
+            if catalog_key_counts[_normalize_catalog_key(key)] > 1:
                 results.append(
                     ExecutionResult(
                         proposal.proposal_id, "skipped", f"catalog-key-ambiguous:{key}"

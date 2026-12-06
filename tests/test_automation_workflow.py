@@ -504,8 +504,13 @@ def test_execute_catalog_seed_applies_and_persists_executed(tmp_path: Path) -> N
     assert persisted.execution_ref == str(catalog_path)
 
 
+@pytest.mark.parametrize("other_name", ["MyRepo", "myrepo"], ids=["same", "case-only"])
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
-def test_qualified_catalog_seed_skips_shared_key(tmp_path: Path, dry_run: bool) -> None:
+def test_qualified_catalog_seed_skips_shared_key(
+    tmp_path: Path, dry_run: bool, other_name: str
+) -> None:
+    # The catalog reader matches keys case-insensitively, so a case-only
+    # difference in display names still shares one catalog row.
     proposals_path = tmp_path / "pending-proposals.json"
     proposal = _proposal(action_type=ACTION_CATALOG_SEED, repo_full_name="alpha/MyRepo")
     _write(proposals_path, proposal)
@@ -513,7 +518,11 @@ def test_qualified_catalog_seed_skips_shared_key(tmp_path: Path, dry_run: bool) 
     catalog_path = tmp_path / "catalog.yaml"
     snapshot = _snapshot(
         _project(path="alpha/MyRepo", repo_full_name="alpha/MyRepo"),
-        _project(path="beta/MyRepo", repo_full_name="beta/MyRepo"),
+        _project(
+            display_name=other_name,
+            path=f"beta/{other_name}",
+            repo_full_name=f"beta/{other_name}",
+        ),
     )
 
     (result,) = execute_approved_proposals(
