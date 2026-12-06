@@ -164,13 +164,14 @@ def execute_context_pr(
     if not plan.has_git:
         return ExecutionResult(proposal.proposal_id, "skipped", "no-git-repo")
 
+    gh_repo = f"github.com/{target}"
     planned = [
         f"git checkout -b {branch}",
         "<apply managed-context change>",
         "git add -A",
         f"git commit -m {plan.commit_message!r}",
         f"git push -u origin {branch}",
-        f"gh pr create --repo {target} --base {default_branch} --head {branch} ...",
+        f"gh pr create --repo {gh_repo} --base {default_branch} --head {branch} ...",
     ]
 
     if _dirty_worktree(plan.repo_path, runner):
@@ -240,7 +241,7 @@ def execute_context_pr(
             "pr",
             "create",
             "--repo",
-            target,
+            gh_repo,
             "--base",
             default_branch,
             "--head",

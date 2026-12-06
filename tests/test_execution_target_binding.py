@@ -97,7 +97,7 @@ def test_matching_push_destination_opens_pr_against_the_approved_repo(
 
     assert result.outcome == "applied"
     (pr_create,) = runner.ran("gh", "pr", "create")
-    assert pr_create[pr_create.index("--repo") + 1] == "owner/Repo"
+    assert pr_create[pr_create.index("--repo") + 1] == "github.com/owner/Repo"
     assert runner.ran("git", "push")
 
 
@@ -143,7 +143,7 @@ def test_dry_run_reports_the_explicit_pr_target(tmp_path: Path) -> None:
     result = execute_context_pr(_proposal(), _plan(tmp_path), runner=runner)
 
     assert result.outcome == "dry-run"
-    assert any("--repo owner/Repo" in command for command in result.commands)
+    assert any("--repo github.com/owner/Repo" in command for command in result.commands)
 
 
 def test_dry_run_also_refuses_a_mismatched_destination(tmp_path: Path) -> None:

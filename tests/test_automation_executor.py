@@ -261,7 +261,9 @@ def test_context_pr_dry_run_is_default_and_mutates_nothing(tmp_path: Path) -> No
         ["git", "status", "--porcelain"],
         ["git", "remote", "get-url", "--push", "origin", "--all"],
     ]
-    assert any("gh pr create --repo owner/Repo" in cmd for cmd in result.commands)
+    assert any(
+        "gh pr create --repo github.com/owner/Repo" in cmd for cmd in result.commands
+    )
     assert any("checkout -b auto/context-repo" in cmd for cmd in result.commands)
 
 
@@ -293,7 +295,7 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
             "pr",
             "create",
             "--repo",
-            "owner/Repo",
+            "github.com/owner/Repo",
             "--base",
             "main",
             "--head",
