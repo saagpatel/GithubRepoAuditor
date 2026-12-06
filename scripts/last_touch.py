@@ -14,6 +14,10 @@ ensure_project_root()
 
 from github_repo_auditor.last_touch import LastTouchError, last_touch  # noqa: E402
 
+_TSV_CONTROL_ESCAPES = str.maketrans(
+    {code: f"\\x{code:02x}" for code in (*range(0x20), *range(0x7F, 0xA0))}
+)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -76,13 +80,7 @@ def main() -> int:
                 ).days
                 active = "true" if age <= args.since_days else "false"
             row.append(active)
-        # Keep tabs and newlines in Git subjects or paths from splitting the row.
-        print(
-            "\t".join(
-                value.replace("\t", " ").replace("\n", " ").replace("\r", " ")
-                for value in row
-            )
-        )
+        print("\t".join(value.translate(_TSV_CONTROL_ESCAPES) for value in row))
     return exit_code
 
 

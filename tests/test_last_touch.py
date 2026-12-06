@@ -162,6 +162,59 @@ def test_dependency_subject_alone_is_insufficient(paths: tuple[str, ...]) -> Non
     assert classify_commit(paths, "chore(deps): bump package")[0] == "substantive"
 
 
+@pytest.mark.parametrize(
+    "lockfile, manifest, added, deleted, expected_bucket",
+    [
+        ("frontend/uv.lock", "backend/pyproject.toml", 1, 1, "real-change"),
+        ("frontend/pnpm-lock.yaml", "frontend/package.json", 20, 20, "stamp-only"),
+        ("uv.lock", "pyproject.toml", 21, 1, "real-change"),
+        ("Cargo.lock", "Cargo.toml", 1, 21, "real-change"),
+        ("frontend/package-lock.json", "frontend/pyproject.toml", 1, 1, "real-change"),
+    ],
+)
+def test_dependency_manifest_requires_small_change_and_matching_lockfile(
+    checkout: Path,
+    lockfile: str,
+    manifest: str,
+    added: int,
+    deleted: int,
+    expected_bucket: str,
+) -> None:
+    manifest_path = checkout / manifest
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text("old\n" * deleted, encoding="utf-8")
+    _git(checkout, "add", "--", manifest)
+    real = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py")
+    manifest_path.write_text("new\n" * added, encoding="utf-8")
+    _git(checkout, "add", "--", manifest)
+    bump = _commit(checkout, SWEEP_DATE, "chore(deps): bump package", lockfile)
+
+    touch = last_touch(checkout)
+
+    assert touch.bucket == expected_bucket
+    assert touch.last_substantive_sha == (
+        real if expected_bucket == "stamp-only" else bump
+    )
+
+
+@pytest.mark.parametrize(
+    "path, expected_kind",
+    [
+        ("src/LICENSE_CHECK.py", "substantive"),
+        ("src/LICENCE_CHECK.py", "substantive"),
+        ("src/COPYING.js", "substantive"),
+        ("LICENSE", "housekeeping"),
+        ("vendor/LICENSE.md", "housekeeping"),
+        ("vendor/LICENSE.txt", "housekeeping"),
+        ("vendor/LICENCE-MIT", "housekeeping"),
+        ("vendor/COPYING.LESSER", "housekeeping"),
+        ("vendor/COPYING.LESSER.txt", "housekeeping"),
+    ],
+)
+def test_license_housekeeping_matches_documents(path: str, expected_kind: str) -> None:
+    assert classify_commit([path], "update license")[0] == expected_kind
+
+
 def test_merge_uses_the_commits_it_brings(checkout: Path) -> None:
     real = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py")
     _git(checkout, "switch", "-c", "docs")
@@ -194,10 +247,16 @@ def test_rename_from_source_to_root_readme_is_substantive(checkout: Path) -> Non
     assert last_touch(checkout).last_substantive_date == SWEEP_DATE
 
 
-def test_behind_remote_uses_local_tracking_ref(checkout: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "destination", ["refs/remotes/origin/*", "refs/mirror/origin/*"]
+)
+def test_behind_remote_uses_local_tracking_ref(
+    checkout: Path, tmp_path: Path, destination: str
+) -> None:
     local_sha = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py")
     clone = tmp_path / "clone"
     _git(tmp_path, "clone", str(checkout), str(clone))
+    _git(clone, "config", "remote.origin.fetch", f"+refs/heads/*:{destination}")
     _commit(checkout, SWEEP_DATE, "feat: upstream change", "src/y.py")
 
     assert last_touch(clone).bucket == "real-change"
@@ -208,6 +267,36 @@ def test_behind_remote_uses_local_tracking_ref(checkout: Path, tmp_path: Path) -
     assert touch.bucket == "behind-remote"
     assert touch.remote_newest_date == SWEEP_DATE
     assert touch.last_substantive_sha == local_sha
+
+
+def test_local_upstream_ref_does_not_count_as_remote(checkout: Path) -> None:
+    local = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py")
+    _git(checkout, "switch", "-c", "local-upstream")
+    upstream = _commit(checkout, SWEEP_DATE, "feat: local change", "src/y.py")
+    _git(checkout, "update-ref", "refs/remotes/local/main", upstream)
+    _git(checkout, "switch", "main")
+    _git(checkout, "config", "branch.main.remote", ".")
+    _git(checkout, "config", "branch.main.merge", "refs/remotes/local/main")
+
+    touch = last_touch(checkout)
+
+    assert _git(checkout, "rev-parse", "--symbolic-full-name", "@{upstream}") == (
+        "refs/remotes/local/main"
+    )
+    assert touch.bucket == "real-change"
+    assert touch.last_substantive_sha == local
+
+
+def test_log_ignores_missing_order_file(checkout: Path) -> None:
+    real = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py")
+    _commit(checkout, SWEEP_DATE, SWEEP_SUBJECT, "docs/x.md", "README.md")
+    _git(checkout, "config", "diff.orderFile", "missing-order-file")
+    _git(checkout, "config", "log.follow", "true")
+
+    touch = last_touch(checkout)
+
+    assert touch.bucket == "stamp-only"
+    assert touch.last_substantive_sha == real
 
 
 def test_empty_checkout_and_non_repo(checkout: Path) -> None:
@@ -297,7 +386,7 @@ def test_cli_scans_immediate_checkouts_and_uses_substantive_date(
             "skipped": "1",
             "bucket": "stamp-only",
             "remote_newest": "",
-            "reason": last_touch(checkout).reason.replace("\t", " "),
+            "reason": last_touch(checkout).reason.replace("\t", r"\x09"),
             "active": "false",
         }
     ]
@@ -315,6 +404,27 @@ def test_cli_scans_immediate_checkouts_and_uses_substantive_date(
         checkout.name,
         nested.name,
     ]
+
+
+def test_cli_escapes_terminal_controls_in_names_and_reasons(checkout: Path) -> None:
+    named = checkout.with_name("repo-\x1b[31m-\x7f-\u0085")
+    checkout.rename(named)
+    _commit(named, REAL_DATE, "feat: first change", "src/x.py")
+    _commit(named, SWEEP_DATE, "docs: \x1b[31m", "docs/guide\t\r\n.md")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "last_touch.py"
+
+    result = subprocess.run(
+        [sys.executable, str(script), str(named)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert not any(char in result.stdout for char in ("\x1b", "\x7f", "\u0085"))
+    row = next(csv.DictReader(result.stdout.splitlines(), delimiter="\t"))
+    assert row["name"] == r"repo-\x1b[31m-\x7f-\x85"
+    assert r"docs/guide\x09\x0d\x0a.md" in row["reason"]
+    assert r"docs: \x1b[31m" in row["reason"]
 
 
 @pytest.mark.parametrize("substantive_date", ["2026-09-06", "2026-12-06"])

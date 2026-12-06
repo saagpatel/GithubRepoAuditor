@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -14,8 +14,8 @@ CommitKind = Literal["housekeeping", "substantive"]
 Bucket = Literal["behind-remote", "stamp-only", "real-change", "empty"]
 SHALLOW_REASON = "shallow clone: history unavailable"
 
-# Root paths are matched literally. Basenames (including LICENSE*) also match
-# in subdirectories. Dependencies are a separate rule for the entire commit.
+# Root paths are matched literally. Basenames also match in subdirectories.
+# Dependencies are a separate rule for the entire commit.
 # A docs-only commit needs a conventional docs subject and can touch only
 # housekeeping paths, documentation suffixes, or files under top-level docs/.
 _HOUSEKEEPING = {
@@ -32,27 +32,28 @@ _HOUSEKEEPING = {
         "ARCHIVED.md",
         "ARCHIVE.md",
         "DEPRECATED.md",
+        "LICENSE",
+        "LICENSE.md",
+        "LICENSE.txt",
+        "COPYING.LIB",
+        "COPYING.LESSER",
         ".gitignore",
         ".gitattributes",
         ".dockerignore",
         ".editorconfig",
     ),
-    "basename_prefixes": ("LICENSE",),
-    "lockfiles": (
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "uv.lock",
-        "poetry.lock",
-        "Cargo.lock",
-        "Gemfile.lock",
-        "go.sum",
-        "Package.resolved",
-    ),
-    "manifests": ("package.json", "pyproject.toml", "Cargo.toml", "go.mod", "Gemfile"),
     "dependency_subjects": ("chore(deps", "build(deps", "Bump ", "fix(deps"),
     "docs_suffixes": (".md", ".mdx", ".rst", ".txt"),
 }
+_MANIFEST_LOCKFILES = {
+    "package.json": ("package-lock.json", "pnpm-lock.yaml", "yarn.lock"),
+    "pyproject.toml": ("uv.lock", "poetry.lock"),
+    "Cargo.toml": ("Cargo.lock",),
+    "go.mod": ("go.sum",),
+    "Gemfile": ("Gemfile.lock",),
+}
+_LOCKFILES = {"Package.resolved"}.union(*_MANIFEST_LOCKFILES.values())
+_MANIFEST_LINE_LIMIT = 20
 _DOCS_SUBJECT = re.compile(r"^docs(?:\([^()\r\n]+\))?!?:", re.IGNORECASE | re.ASCII)
 
 
@@ -81,40 +82,68 @@ def _housekeeping_path(path: str) -> bool:
         path in _HOUSEKEEPING["root_paths"]
         or path.startswith(_HOUSEKEEPING["root_directories"])
         or basename in _HOUSEKEEPING["basenames"]
-        or basename.startswith(_HOUSEKEEPING["basename_prefixes"])
+        or (
+            basename.startswith(("LICENCE", "COPYING"))
+            and (
+                "." not in basename or basename.endswith(_HOUSEKEEPING["docs_suffixes"])
+            )
+        )
     )
 
 
-def classify_commit(paths: Iterable[str], subject: str) -> tuple[CommitKind, str]:
-    """Classify a non-merge commit using its repo-relative Git paths."""
-    changed = sorted(set(paths))
+def _dependency_path(
+    path: str, changed: set[str], line_counts: Mapping[str, tuple[int, int] | None]
+) -> bool:
+    directory, separator, basename = path.rpartition("/")
+    if basename in _LOCKFILES:
+        return True
+    counts = line_counts.get(path)
+    return (
+        counts is not None
+        and max(counts) <= _MANIFEST_LINE_LIMIT
+        and any(
+            f"{directory}{separator}{lockfile}" in changed
+            for lockfile in _MANIFEST_LOCKFILES.get(basename, ())
+        )
+    )
+
+
+def classify_commit(
+    paths: Iterable[str],
+    subject: str,
+    *,
+    line_counts: Mapping[str, tuple[int, int] | None] | None = None,
+) -> tuple[CommitKind, str]:
+    """Classify a non-merge commit from paths and optional added/deleted counts."""
+    changed = set(paths)
     if not changed:
         return "housekeeping", "the commit is empty"
 
-    basenames = {path.rsplit("/", 1)[-1] for path in changed}
-    lockfiles = set(_HOUSEKEEPING["lockfiles"])
-    if (
-        subject.startswith(_HOUSEKEEPING["dependency_subjects"])
-        and basenames & lockfiles
-        and basenames <= lockfiles.union(_HOUSEKEEPING["manifests"])
+    ordered_paths = sorted(changed)
+    counts = line_counts or {}
+    if subject.startswith(_HOUSEKEEPING["dependency_subjects"]) and all(
+        _dependency_path(path, changed, counts) for path in changed
     ):
         return (
             "housekeeping",
-            f"the dependency update touches only {', '.join(changed)}",
+            f"the dependency update touches only {', '.join(ordered_paths)}",
         )
 
     if _DOCS_SUBJECT.match(subject) and all(
         _housekeeping_path(path)
         or path.startswith("docs/")
         or path.endswith(_HOUSEKEEPING["docs_suffixes"])
-        for path in changed
+        for path in ordered_paths
     ):
-        return "housekeeping", f"the docs-only commit touches only {', '.join(changed)}"
+        return (
+            "housekeeping",
+            f"the docs-only commit touches only {', '.join(ordered_paths)}",
+        )
 
-    for path in changed:
+    for path in ordered_paths:
         if not _housekeeping_path(path):
             return "substantive", f"it changes {path}"
-    return "housekeeping", f"it touches only {', '.join(changed)}"
+    return "housekeeping", f"it touches only {', '.join(ordered_paths)}"
 
 
 def _git(
@@ -124,8 +153,6 @@ def _git(
         result = subprocess.run(
             ["git", "-C", str(repo_path), "--git-dir=.git", "--work-tree=.", *args],
             capture_output=True,
-            encoding="utf-8",
-            errors="replace",
             # Partial clones can otherwise fetch missing objects on a read.
             env={
                 **os.environ,
@@ -138,27 +165,36 @@ def _git(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LastTouchError(f"Could not run git {args[0]} in {repo_path}") from exc
+    stderr = result.stderr.decode("utf-8", errors="replace")
     if result.returncode not in ok:
         raise LastTouchError(
-            f"Could not read Git history in {repo_path} ({result.stderr.strip()})"
+            f"Could not read Git history in {repo_path} ({stderr.strip()})"
         )
-    return result
+    # Decode without universal newline conversion, which can change Git paths.
+    return subprocess.CompletedProcess(
+        result.args,
+        result.returncode,
+        result.stdout.decode("utf-8", errors="replace"),
+        stderr,
+    )
 
 
-def _log_entries(output: str) -> Iterator[tuple[str, str, str, list[str]]]:
-    # An empty NUL-delimited field marks each header. Git prefixes the first
-    # path with a newline, which is separate from any newline in the filename.
+def _log_entries(
+    output: str,
+) -> Iterator[tuple[str, str, str, dict[str, tuple[int, int] | None]]]:
+    # An empty NUL-delimited field marks each header. The first numstat record
+    # starts with a separator newline. Git emits '-' counts for binary files.
     fields = output.split("\0")
     index = 0
     while index < len(fields) - 1:
         sha, date, subject = fields[index + 1 : index + 4]
         index += 4
-        paths: list[str] = []
+        counts: dict[str, tuple[int, int] | None] = {}
         while fields[index]:
-            path = fields[index]
-            paths.append(path if paths else path.removeprefix("\n"))
+            added, deleted, path = fields[index].removeprefix("\n").split("\t", 2)
+            counts[path] = None if added == "-" else (int(added), int(deleted))
             index += 1
-        yield sha, date, subject, paths
+        yield sha, date, subject, counts
 
 
 def _commit_date(repo_path: Path, sha: str) -> str:
@@ -175,6 +211,17 @@ def _commit_date(repo_path: Path, sha: str) -> str:
 
 
 def _remote_newest(repo_path: Path, head: str) -> str | None:
+    branch_ref = _git(
+        repo_path, "symbolic-ref", "--quiet", "HEAD", ok=(0, 1)
+    ).stdout.strip()
+    if not branch_ref.startswith("refs/heads/"):
+        return None
+    branch = branch_ref.removeprefix("refs/heads/")
+    remote = _git(
+        repo_path, "config", "--get", f"branch.{branch}.remote", ok=(0, 1)
+    ).stdout.strip()
+    if not remote or remote == ".":
+        return None
     upstream = _git(
         repo_path,
         "rev-parse",
@@ -184,7 +231,7 @@ def _remote_newest(repo_path: Path, head: str) -> str | None:
         "@{upstream}",
         ok=(0, 1, 128),
     ).stdout.strip()
-    if not upstream.startswith("refs/remotes/"):
+    if not upstream:
         return None
     upstream_sha = _git(repo_path, "rev-parse", "--verify", upstream).stdout.strip()
     contained = _git(
@@ -226,14 +273,21 @@ def last_touch(repo_path: str | Path, *, max_commits: int = 500) -> LastTouch:
 
     history = _git(
         repo_path,
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "log.follow=false",
         "log",
         "--no-merges",
-        "--name-only",
+        "--numstat",
         "-z",
         "--root",
         "--format=tformat:%x00%H%x00%cs%x00%s",
         "--no-renames",
         "--no-relative",
+        "--no-textconv",
+        "--no-ext-diff",
+        "-O/dev/null",
         "--ignore-submodules=none",
         "--no-notes",
         "--no-show-signature",
@@ -248,8 +302,10 @@ def last_touch(repo_path: str | Path, *, max_commits: int = 500) -> LastTouch:
     )
     skipped = 0
     newest = ""
-    for sha, date, subject, paths in _log_entries(history):
-        kind, explanation = classify_commit(paths, subject)
+    for sha, date, subject, line_counts in _log_entries(history):
+        kind, explanation = classify_commit(
+            line_counts, subject, line_counts=line_counts
+        )
         if last_sha is None:
             last_sha, last_date = sha, date
             newest = f"{explanation} ({subject})" if subject else explanation
