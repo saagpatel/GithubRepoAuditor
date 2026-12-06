@@ -243,7 +243,6 @@ def test_dependency_bump_editing_a_manifest_and_lockfile_is_substantive(
     [
         ("chore(deps): bump package", ("package.json",)),
         ("chore(deps): bump package", ("uv.lock", "README.md")),
-        ("chore(deps): bump package", (".claude/uv.lock", ".claude/pyproject.toml")),
         ("chore(depscheck): run audit", ("package-lock.json",)),
     ],
 )
@@ -251,6 +250,14 @@ def test_dependency_subject_and_paths_must_both_match(
     subject: str, paths: tuple[str, ...]
 ) -> None:
     assert classify_commit(paths, subject)[0] == "substantive"
+
+
+def test_dependency_bump_inside_agent_notes_stays_housekeeping() -> None:
+    kind, reason = classify_commit(
+        (".claude/uv.lock", ".claude/pyproject.toml"), "chore(deps): bump package"
+    )
+    assert kind == "housekeeping"
+    assert "touches only" in reason
 
 
 def test_root_commit_adding_manifest_and_lockfile_is_substantive(

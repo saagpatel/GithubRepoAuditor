@@ -106,10 +106,9 @@ def classify_commit(
     ordered_paths = sorted(changed)
     if _DEPENDENCY_SUBJECT.match(subject):
         lockfiles = {path for path in changed if path.rsplit("/", 1)[-1] in _LOCKFILES}
-        if lockfiles:
-            ineligible = (changed - lockfiles) | changed.intersection(non_regular_paths)
-            if ineligible:
-                return "substantive", f"it changes {min(ineligible)}"
+        if lockfiles and not (
+            (changed - lockfiles) or changed.intersection(non_regular_paths)
+        ):
             return (
                 "housekeeping",
                 f"the dependency update touches only {', '.join(ordered_paths)}",
