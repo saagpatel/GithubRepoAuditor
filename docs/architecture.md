@@ -61,7 +61,7 @@ Phase 107 extends that same read-only path. A control-center refresh now also wr
 
 ### `--portfolio-context-recovery`
 
-`--portfolio-context-recovery` is the bounded workspace write path for Phase 104. It freezes the active/recent weak-context cohort from the truth snapshot, writes dry-run recovery plan artifacts into `output/`, skips dirty and temporary repos automatically, and can apply managed context blocks plus bounded catalog seeds before regenerating the truth snapshot and compatibility outputs.
+`--portfolio-context-recovery` freezes the active/recent weak-context cohort from the truth snapshot, writes dry-run recovery plans into `output/`, and skips dirty and temporary repos. Applying recovery writes managed context blocks and, when a catalog path is supplied, seeds defaults only in `<catalog stem>.generated.yaml` before regenerating the truth snapshot and compatibility outputs. Approved catalog-seed proposals use the same writer.
 
 ## Source Of Truth Modules
 

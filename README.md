@@ -440,7 +440,7 @@ The since window applies only to timestamped local stores: bridge-db activity,
 session-costs, and notification-hub durable events. Untimestamped Notion
 snapshot rows are skipped in since-window mode.
 
-Phase 104 added a second standalone workspace mode: `--portfolio-context-recovery`. That mode freezes the active/recent weak-context cohort from the live truth snapshot, writes dry-run recovery plan artifacts into `output/`, skips dirty or temporary repos automatically, and can apply bounded minimum-context upgrades plus repo-level catalog seeds before regenerating the truth snapshot and compatibility outputs.
+`--portfolio-context-recovery` freezes the active/recent weak-context cohort from the live truth snapshot, writes dry-run recovery plans into `output/`, and skips dirty or temporary repos. Applying a plan updates eligible context files and, when a catalog path is supplied, writes seeds only to `<catalog stem>.generated.yaml` before regenerating truth and compatibility outputs. The operator catalog takes precedence.
 
 Watch mode now uses that same baseline contract in live execution. Each cycle records the requested watch strategy, the chosen mode, and the reason a full refresh was required or an incremental rerun remained safe.
 
