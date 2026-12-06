@@ -483,7 +483,18 @@ def build_project_registry(
         for p in snapshot.get("projects", [])
     ]
     existing_keys = {entry.canonical_key for entry in entries}
+    discovered_remotes = {}
+    for entry in entries:
+        if entry.repo_full_name:
+            discovered_remotes.setdefault(
+                entry.repo_full_name.casefold(), entry.canonical_key
+            )
+    superseded = []
     for supp in supplementary:
+        winner = discovered_remotes.get((supp.get("repo_full_name") or "").casefold())
+        if winner is not None:
+            superseded.append({"canonical_key": supp["canonical_key"], "by": winner})
+            continue
         if supp["canonical_key"] in existing_keys:
             continue
         entries.append(
@@ -502,6 +513,9 @@ def build_project_registry(
         existing_keys.add(supp["canonical_key"])
 
     by_key = {e.canonical_key: e for e in entries}
+    exact = _exact_matches(
+        [e.to_dict() for e in entries], overrides, notion_title_aliases
+    )
     index: dict[str, _Entry] = {}
     collisions: list[dict] = []
     for entry in entries:
@@ -524,7 +538,11 @@ def build_project_registry(
     title_alias_norm = {
         normalize(raw): target for raw, target in notion_title_aliases.items()
     }
-    projection_only_norm = {normalize(raw): raw for raw in notion_projection_only_rows}
+    projection_only = {}
+    for raw, reason in notion_projection_only_rows.items():
+        projection_only[normalize(raw)] = reason
+        if "/" in raw:
+            projection_only[raw.casefold()] = reason
 
     # Normalized forms two or more distinct projects share. The index keeps the
     # first and shadows the rest, so an implicit lookup on one of these forms
@@ -537,6 +555,11 @@ def build_project_registry(
     def resolve_entry_direct(
         raw: str, *, refuse_ambiguous: bool = False
     ) -> _Entry | None:
+        match = exact.get(raw.casefold())
+        if match:
+            return by_key[match[0]]
+        if "/" in raw:
+            return None
         norm = normalize(raw)
         if not norm:
             return None
@@ -553,7 +576,7 @@ def build_project_registry(
 
     def resolve_entry(raw: str, *, refuse_ambiguous: bool = False) -> _Entry | None:
         entry = resolve_entry_direct(raw, refuse_ambiguous=refuse_ambiguous)
-        if entry is not None:
+        if entry is not None or "/" in raw:
             return entry
         alias_target = title_alias_norm.get(normalize(raw))
         if alias_target:
@@ -568,20 +591,19 @@ def build_project_registry(
     # notion_export's repo-name keyspace and is not read here.
     for title, page_id in _read_notion_projects(notion_snapshot_path, now=generated_at):
         entry = resolve_entry(title, refuse_ambiguous=True)
+        policy_key = title.casefold() if "/" in title else normalize(title)
         if entry is not None:
             entry.notion_local_title = title
             if page_id:
                 entry.notion_local_page_id = page_id
             entry.add_alias(f"notion:{title}")
-        elif normalize(title) in collision_norms:
+        elif policy_key in collision_norms:
             notion_ambiguous.append(
                 {
                     "title": title,
-                    "normalized_form": normalize(title),
+                    "normalized_form": policy_key,
                     "candidates": sorted(
-                        e.canonical_key
-                        for e in entries
-                        if normalize(title) in e.matchset
+                        e.canonical_key for e in entries if policy_key in e.matchset
                     ),
                     "reason": (
                         "Two or more distinct projects share this normalized form, so no "
@@ -590,14 +612,12 @@ def build_project_registry(
                     ),
                 }
             )
-        elif normalize(title) in projection_only_norm:
+        elif policy_key in projection_only:
             notion_projection_only.append(
                 {
                     "title": title,
                     "reason": notion_projection_only_rows.get(title)
-                    or notion_projection_only_rows.get(
-                        projection_only_norm[normalize(title)]
-                    )
+                    or projection_only[policy_key]
                     or "",
                 }
             )
@@ -613,11 +633,13 @@ def build_project_registry(
     for slug in _read_memory_slugs(memory_dir):
         if slug in memory_meta:
             parent = memory_meta[slug]
-            if parent and parent in by_key:
-                by_key[parent].memory_meta.append(f"project_{slug}")
-                continue
             if not parent:
                 memory_orphans.append({"slug": slug, "kind": "meta-epic-note"})
+                continue
+            match = exact.get(parent.casefold())
+            parent_entry = by_key.get(match[0] if match else parent)
+            if parent_entry is not None:
+                parent_entry.memory_meta.append(f"project_{slug}")
                 continue
         entry = resolve_entry(slug)
         if entry is not None:
@@ -677,8 +699,38 @@ def build_project_registry(
         },
         "warnings": {
             "normalized_key_collisions": collisions,
+            **({"supplementary_superseded": superseded} if superseded else {}),
         },
     }
+
+
+def _exact_matches(
+    entries: list[dict], overrides: dict[str, str], title_aliases: dict[str, str]
+) -> dict[str, tuple[str, str]]:
+    """Index qualified names and published supp keys in resolution priority order."""
+    canonical = {e["canonical_key"].casefold(): e["canonical_key"] for e in entries}
+    identities: dict[str, str] = {}
+    for field in ("repo_full_name", "canonical_key", "supp_key"):
+        for entry in entries:
+            value = entry.get(field)
+            if value and ("/" in value or field == "supp_key"):
+                identities.setdefault(value.casefold(), entry["canonical_key"])
+    matches = {name: (key, "exact") for name, key in identities.items()}
+    for alias, target in overrides.items():
+        key = canonical.get(target.casefold())
+        if "/" in alias and key is not None:
+            matches[alias.casefold()] = (key, "override")
+    for alias, target in title_aliases.items():
+        if "/" in alias:
+            key = identities.get(target.casefold()) or canonical.get(target.casefold())
+            if key is not None:
+                matches.setdefault(alias.casefold(), (key, "alias"))
+    for entry in entries:
+        for alias in entry.get("aliases", []):
+            name = _strip_alias_prefix(alias)
+            if "/" in name:
+                matches.setdefault(name.casefold(), (entry["canonical_key"], "alias"))
+    return matches
 
 
 def build_index(registry: dict) -> dict:
@@ -700,11 +752,31 @@ def build_index(registry: dict) -> dict:
         for raw, key in registry.get("resolution_overrides", {}).items()
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    return {"norm2entry": norm2entry, "override_norm": override_norm, "by_key": by_key}
+    exact = _exact_matches(
+        registry["entries"],
+        registry.get("resolution_overrides", {}),
+        registry.get("projection_policy", {}).get("notion_title_aliases", {}),
+    )
+    return {
+        "norm2entry": norm2entry,
+        "override_norm": override_norm,
+        "by_key": by_key,
+        "exact": exact,
+    }
 
 
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
+    match = index["exact"].get((name or "").casefold())
+    if match:
+        key, via = match
+        return {
+            "canonical_key": key,
+            "display_name": index["by_key"][key]["display_name"],
+            "matched_via": via,
+        }
+    if name and "/" in name:
+        return None
     norm = normalize(name)
     if not norm:
         return None

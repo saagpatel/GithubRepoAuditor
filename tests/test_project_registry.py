@@ -148,6 +148,49 @@ def test_resolve_joins_spelling_variants():
         assert result["canonical_key"] == "MCPAudit", spelling
 
 
+def test_qualified_override_remote_and_alias_precedence(tmp_path: Path):
+    config = tmp_path / "registry.json"
+    config.write_text(
+        json.dumps(
+            {
+                "overrides": {"Old/Shared": "local"},
+                "notion_title_aliases": {
+                    "Owner/Shared": "Local",
+                    "Legacy/Shared": "Local",
+                },
+                "supplementary": [
+                    {"canonical_key": "Retired", "repo_full_name": "OWNER/shared"}
+                ],
+            }
+        )
+    )
+    snapshot = _snapshot(
+        _ident("Owner/Shared", "Shared", "Old/Shared"),
+        _ident("Remote", "Shared", "Owner/Shared"),
+        _ident("Local", "Shared"),
+    )
+    cases = {
+        "OLD/shared": "Local",  # override wins over remote
+        "OWNER/shared": "Remote",  # remote wins over canonical key and alias
+        "Legacy/Shared": "Local",
+        "supp:LOCAL": "Local",
+    }
+    for name, expected in cases.items():
+        registry = build_project_registry(
+            snapshot, overrides_config_path=config, scoring_pageids={name: "page"}
+        )
+        assert registry["warnings"]["supplementary_superseded"] == [
+            {"canonical_key": "Retired", "by": "Remote"}
+        ]
+        bound = [
+            e["canonical_key"]
+            for e in registry["entries"]
+            if e["notion_scoring_page_id"]
+        ]
+        assert bound == [expected]
+        assert resolve(name, build_index(registry))["canonical_key"] == expected
+
+
 def test_configured_notion_title_aliases_cover_operating_spellings():
     snapshot = _snapshot(
         _ident("GithubRepoAuditor", "GithubRepoAuditor", "saagpatel/GithubRepoAuditor"),
