@@ -6975,6 +6975,7 @@ def test_context_recovery_apply_writes_primary_context_and_catalog_seed(
     plan = build_context_recovery_plan(
         result.snapshot, workspace_root=portfolio_workspace
     )
+    operator_catalog = portfolio_catalog.read_bytes()
     apply_result = apply_context_recovery_plan(
         result.snapshot,
         plan,
@@ -6987,7 +6988,10 @@ def test_context_recovery_apply_writes_primary_context_and_catalog_seed(
     assert "<!-- portfolio-context:start -->" in agents_text
     assert "## What This Project Is" in agents_text
     assert "## Next Recommended Move" in agents_text
-    assert "FreshRecover:" in portfolio_catalog.read_text()
+    assert apply_result.catalog_updated
+    assert portfolio_catalog.read_bytes() == operator_catalog
+    generated = portfolio_catalog.with_name("portfolio-catalog.generated.yaml")
+    assert "dir:FreshRecover:" in generated.read_text()
 
 
 def test_context_recovery_preserves_fenced_run_commands(

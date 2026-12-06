@@ -184,7 +184,7 @@ GENERATED_FIELD_ENUMS: dict[str, AbstractSet[str]] = {
 }
 
 
-def _normalize_generated_key(key: object) -> str:
+def normalize_generated_key(key: object) -> str:
     if not isinstance(key, str):
         return ""
     kind, _, value = key.partition(":")
@@ -211,9 +211,13 @@ def generated_identity_key(identity: IdentityFields) -> str:
     if identity.path.startswith("supp:"):
         return ""
     if identity.repo_full_name:
-        return _normalize_generated_key(f"remote:{identity.repo_full_name}")
+        return normalize_generated_key(f"remote:{identity.repo_full_name}")
     kind = "local" if identity.has_git else "dir"
-    return _normalize_generated_key(f"{kind}:{identity.path}")
+    return normalize_generated_key(f"{kind}:{identity.path}")
+
+
+def generated_catalog_path(catalog_path: Path) -> Path:
+    return catalog_path.with_name(f"{catalog_path.stem}.generated.yaml")
 
 
 def load_generated_defaults(
@@ -221,7 +225,7 @@ def load_generated_defaults(
 ) -> tuple[dict[str, dict[str, str]], dict[str, str] | None]:
     if not catalog_path.name:
         return {}, None
-    path = catalog_path.with_name(f"{catalog_path.stem}.generated.yaml")
+    path = generated_catalog_path(catalog_path)
     try:
         contents = path.read_bytes()
         loaded = _parse_catalog_yaml(contents.decode("utf-8"))
@@ -243,7 +247,7 @@ def load_generated_defaults(
 
     entries: dict[str, dict[str, str]] = {}
     for raw_key, entry in loaded["repos"].items():
-        key = _normalize_generated_key(raw_key)
+        key = normalize_generated_key(raw_key)
         if not key:
             warnings.append(
                 f"Ignored generated catalog {path.name}: invalid identity key {raw_key!r}."

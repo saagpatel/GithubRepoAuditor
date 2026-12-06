@@ -11,6 +11,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 BASELINE = "cf405a8356d1bbf52afdf8f6a53ef1711c6c16ef"
 ROOT = Path(__file__).resolve().parents[1]
@@ -241,11 +242,13 @@ def test_checkout_writers_match_archived_cf405a8(tmp_path, baseline_source, case
     root.mkdir()
     workspace = root / "workspace"
     _fixture(workspace, case)
-    (root / "catalog.yaml").write_text("repos: {}\n")
+    catalog = root / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
     saved_snapshot = tmp_path / "snapshot.json"
     before = _files(root)
 
     expected = _run(baseline_source, workspace, saved_snapshot)
+    archived_projects = json.loads(saved_snapshot.read_text())["projects"]
     after_baseline = _files(root)
     for path in before.keys() | after_baseline.keys():
         if before.get(path) == after_baseline.get(path):
@@ -263,7 +266,32 @@ def test_checkout_writers_match_archived_cf405a8(tmp_path, baseline_source, case
         assert any("target" in plan for plan in expected["plans"].values())
     if case == "single":
         assert expected["updated_projects"] == ["Repo"]
+
+    # The archive keyed operator entries by display name. Compare the same
+    # seeds under their observed identities, excluding the operator-only owner.
+    from github_repo_auditor.portfolio_catalog import generated_identity_key
+    from github_repo_auditor.portfolio_truth_types import IdentityFields
+
+    archived_seeds = yaml.safe_load(after_baseline.pop(catalog))["repos"]
+    assert after_candidate.pop(catalog) == before[catalog]
+    generated = after_candidate.pop(root / "catalog.generated.yaml", None)
     assert after_candidate == after_baseline
+    if archived_seeds:
+        keys_by_name = {
+            row["identity"]["display_name"]: generated_identity_key(
+                IdentityFields(**row["identity"])
+            )
+            for row in archived_projects
+        }
+        assert generated is not None
+        assert yaml.safe_load(generated) == {
+            "repos": {
+                keys_by_name[name]: {k: v for k, v in seed.items() if k != "owner"}
+                for name, seed in archived_seeds.items()
+            }
+        }
+    else:
+        assert generated is None
 
 
 def _validate_emitted_payload(case: str, catalog: Path) -> None:

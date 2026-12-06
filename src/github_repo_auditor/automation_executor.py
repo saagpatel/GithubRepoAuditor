@@ -13,7 +13,7 @@ construction:
 * catalog-seed work is local + reversible and only fills missing fields.
 
 Content generation (the managed block, the catalog seed dict) is supplied by the
-caller via ``ExecutionPlan.apply_change`` / the ``seeds`` argument, computed fresh
+caller via ``ExecutionPlan.apply_change`` / the ``seed`` argument, computed fresh
 at execution time — phase-3b wires those to the existing recovery primitives.
 """
 
@@ -29,6 +29,12 @@ from github_repo_auditor.automation_proposals import (
     AutomationProposal,
     require_approved,
 )
+from github_repo_auditor.portfolio_catalog import (
+    generated_catalog_path,
+    generated_identity_key,
+)
+from github_repo_auditor.portfolio_context_recovery import merge_generated_defaults
+from github_repo_auditor.portfolio_truth_types import PortfolioTruthProject
 
 CONTRACT_VERSION = "automation_execution_v1"
 
@@ -229,29 +235,30 @@ def execute_catalog_seed(
     proposal: AutomationProposal,
     *,
     catalog_path: Path,
-    seeds: dict[str, dict[str, str]],
+    project: PortfolioTruthProject,
+    seed: dict[str, str],
     dry_run: bool = True,
-    apply_seeds: Callable[[Path, dict[str, dict[str, str]]], None] | None = None,
 ) -> ExecutionResult:
-    """Apply catalog seed updates for an APPROVED proposal (local + reversible)."""
-    require_approved(proposal)  # hard gate
-
-    repo_keys = ", ".join(sorted(seeds)) or "(none)"
+    """Fill generated defaults for the project resolved for an approved proposal."""
+    require_approved(proposal)
+    path = generated_catalog_path(catalog_path)
+    key = generated_identity_key(project.identity)
+    if not key:
+        return ExecutionResult(proposal.proposal_id, "skipped", "no-generated-identity")
     if dry_run:
         return ExecutionResult(
             proposal.proposal_id,
             "dry-run",
-            f"Would fill missing catalog fields for: {repo_keys}.",
+            f"Would fill missing defaults for {key} in {path}.",
         )
 
-    if apply_seeds is None:
-        from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
-
-        apply_seeds = _merge_catalog_seeds
-    apply_seeds(catalog_path, seeds)
-    return ExecutionResult(
-        proposal.proposal_id,
-        "applied",
-        f"Filled missing catalog fields for: {repo_keys}.",
-        reference=str(catalog_path),
+    try:
+        result = merge_generated_defaults(catalog_path, [(project, seed)])
+    except (ImportError, ValueError) as exc:
+        raise AutomationExecutionError(str(exc)) from exc
+    detail = (
+        f"Filled missing defaults for {key}."
+        if result.written
+        else f"No missing defaults for {key}."
     )
+    return ExecutionResult(proposal.proposal_id, "applied", detail, reference=str(path))
