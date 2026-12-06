@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import os
 import runpy
 import subprocess
@@ -559,6 +560,34 @@ def test_shallow_clone_only_reports_newest_and_reason(
         **analyzer.analyze(None, sample_metadata).details,
         "last_touch_reason": touch.reason,
     }
+
+
+def test_cli_rows_survive_quote_tab_and_newline_names(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    names = ['"quoted', "tab\tname", "new\nline", "plain"]
+    for name in names:
+        repo = root / name
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        _commit(repo, REAL_DATE, "feat: first", "src/x.py")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "last_touch.py"
+
+    result = subprocess.run(
+        [sys.executable, str(script), "--root", str(root)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    rows = list(csv.DictReader(io.StringIO(result.stdout), delimiter="\t"))
+    assert sorted(row["name"] for row in rows) == sorted(
+        ['"quoted', "tab\\x09name", "new\\x0aline", "plain"]
+    )
+    for row in rows:
+        assert None not in row
+        assert (row["last_commit"], row["last_substantive"]) == (REAL_DATE, REAL_DATE)
+        assert row["bucket"] == "real-change"
 
 
 def test_cli_scans_immediate_checkouts_and_uses_substantive_date(

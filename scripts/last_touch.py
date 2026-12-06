@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import sys
 from datetime import date
 from pathlib import Path
@@ -59,7 +60,10 @@ def main() -> int:
     ]
     if args.since_days is not None:
         columns.append("active")
-    print("\t".join(columns))
+    # csv.writer quotes fields that start with or contain a double quote, so a
+    # standard tab-delimited csv reader gets every row back intact.
+    writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    writer.writerow(columns)
 
     exit_code = 0
     for path in paths:
@@ -91,7 +95,7 @@ def main() -> int:
                 ).days
                 active = "true" if age <= args.since_days else "false"
             row.append(active)
-        print("\t".join(_escape_display(value) for value in row))
+        writer.writerow([_escape_display(value) for value in row])
     return exit_code
 
 
