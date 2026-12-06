@@ -14,15 +14,12 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from github_repo_auditor.portfolio_checkout_authority import (
-    checkout_authority_blocker,
-    checkout_authority_path,
-)
 from github_repo_auditor.portfolio_context_contract import (
     analyze_project_context,
     choose_primary_context_file,
 )
 from github_repo_auditor.portfolio_truth_sources import _collect_context_files
+from github_repo_auditor.write_authority import checkout_authority_path, decide
 
 # The six presence claims the snapshot derives per repo, in logical reading order.
 # These names match both snapshot `derived.<field>` and ContextAnalysis attributes.
@@ -144,10 +141,7 @@ def prepare_pilot(
     authority_blocked = False
     for project in select_pilot(snapshot["projects"], per_tier=per_tier):
         record = build_record(project, workspace_root)
-        authority_reason = checkout_authority_blocker(
-            project,
-            workspace_root=Path(workspace_root),
-        )
+        authority_reason = decide(project, workspace_root=Path(workspace_root)).blocker
         if authority_reason:
             authority_blocked = True
             errors.append(

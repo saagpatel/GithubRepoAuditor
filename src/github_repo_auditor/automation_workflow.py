@@ -48,14 +48,11 @@ from github_repo_auditor.portfolio_context_recovery import (
     _suggested_catalog_seed,
     write_managed_context_block,
 )
-from github_repo_auditor.portfolio_checkout_authority import (
-    checkout_authority_blocker,
-    checkout_authority_path,
-)
 from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthProject,
     PortfolioTruthSnapshot,
 )
+from github_repo_auditor.write_authority import checkout_authority_path, decide
 
 CONTRACT_VERSION = "automation_workflow_v1"
 
@@ -94,10 +91,7 @@ def build_context_pr_plan(
     precedence order: explicit ``default_branch`` arg, the repo's detected
     default branch, then the portfolio-wide fallback.
     """
-    authority_reason = checkout_authority_blocker(
-        project,
-        workspace_root=workspace_root,
-    )
+    authority_reason = decide(project, workspace_root=workspace_root).blocker
     if authority_reason:
         raise AutomationExecutionError(authority_reason)
     repo_path = workspace_root / checkout_authority_path(project)
@@ -239,10 +233,7 @@ def _dispatch_proposal(
         return ExecutionResult(proposal.proposal_id, "skipped", "project-not-found")
 
     if proposal.action_type in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
-        authority_reason = checkout_authority_blocker(
-            project,
-            workspace_root=workspace_root,
-        )
+        authority_reason = decide(project, workspace_root=workspace_root).blocker
         if authority_reason:
             raise AutomationExecutionError(authority_reason)
 

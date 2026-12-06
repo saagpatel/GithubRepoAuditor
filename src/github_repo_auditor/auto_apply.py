@@ -8,13 +8,16 @@ Trust bar for a repo to receive automated writes:
   1. automation_eligible: true  (catalog opt-in, per-repo)
   2. risk_tier: "baseline"       (truth snapshot, per-repo)
   3. decision_quality_status: "trusted"  (portfolio-level, from operator summary)
+  4. the snapshot grants checkout write authority
 
-All three must pass. Any failure excludes the repo from auto-apply.
+Every row for a qualified repository must pass before its actions can run.
 """
 
 from __future__ import annotations
 
 from typing import Any
+
+from github_repo_auditor.write_authority import decide
 
 # Mutation target types safe for unattended execution.
 # Excluded: github-project-item, github-project-fields (modify shared project boards).
@@ -28,11 +31,19 @@ SAFE_MUTATION_TARGETS: frozenset[str] = frozenset(
 )
 
 
+def _repo_key(identity: dict[str, Any]) -> str:
+    full_name = identity.get("repo_full_name")
+    if not isinstance(full_name, str):
+        return ""
+    parts = [part.strip().lower() for part in full_name.split("/")]
+    return "/".join(parts) if len(parts) == 2 and all(parts) else ""
+
+
 def build_trust_bar_index(
     truth_snapshot: dict[str, Any],
     decision_quality_status: str,
 ) -> dict[str, bool]:
-    """Return {display_name: passes_trust_bar} for every project in the snapshot.
+    """Index trust by lowercased repository full name across all matching rows.
 
     If the portfolio-level decision_quality_status is not "trusted", every repo
     fails (the index is populated but all values are False).
@@ -40,8 +51,9 @@ def build_trust_bar_index(
     portfolio_trusted = decision_quality_status == "trusted"
     index: dict[str, bool] = {}
     for project in truth_snapshot.get("projects", []):
-        repo_name = str(project.get("identity", {}).get("display_name", "") or "")
-        if not repo_name:
+        identity = project.get("identity", {})
+        repo_key = _repo_key(identity)
+        if not repo_key:
             continue
         automation_eligible = bool(
             (project.get("declared") or {}).get("automation_eligible", False)
@@ -49,8 +61,14 @@ def build_trust_bar_index(
         risk_tier = str(
             (project.get("risk") or {}).get("risk_tier", "elevated") or "elevated"
         )
-        passes = portfolio_trusted and automation_eligible and risk_tier == "baseline"
-        index[repo_name] = passes
+        passes = (
+            portfolio_trusted
+            and bool(identity.get("display_name"))
+            and automation_eligible
+            and risk_tier == "baseline"
+            and decide(project).allowed
+        )
+        index[repo_key] = index.get(repo_key, True) and passes
     return index
 
 
@@ -73,7 +91,7 @@ def summarize_trust_bar(
             automation_eligible.append(repo_name)
             if str(risk.get("risk_tier") or "elevated") == "baseline":
                 baseline_eligible.append(repo_name)
-        if index.get(repo_name, False):
+        if index.get(_repo_key(project["identity"]), False):
             trusted_repos.append(repo_name)
 
     return {
@@ -136,5 +154,5 @@ def filter_trusted_repo_actions(
     return [
         action
         for action in actions
-        if trust_bar_index.get(str(action.get("repo") or ""), False)
+        if (repo_key := _repo_key(action)) and trust_bar_index.get(repo_key, False)
     ]

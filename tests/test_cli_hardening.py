@@ -5,6 +5,7 @@ from argparse import Namespace
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -992,7 +993,10 @@ def test_auto_apply_dry_run_prints_automation_trust_bar(
             {
                 "projects": [
                     {
-                        "identity": {"display_name": "Alpha"},
+                        "identity": {
+                            "display_name": "Alpha",
+                            "repo_full_name": "testuser/Alpha",
+                        },
                         "declared": {"automation_eligible": True},
                         "risk": {"risk_tier": "baseline"},
                     },
@@ -1069,7 +1073,10 @@ def test_auto_apply_dry_run_does_not_call_github_writeback(
             {
                 "projects": [
                     {
-                        "identity": {"display_name": "test-repo"},
+                        "identity": {
+                            "display_name": "test-repo",
+                            "repo_full_name": "testuser/test-repo",
+                        },
                         "declared": {"automation_eligible": True},
                         "risk": {"risk_tier": "baseline"},
                     }
@@ -1134,6 +1141,93 @@ def test_auto_apply_dry_run_does_not_call_github_writeback(
     normalized = " ".join((captured.out + captured.err).split())
     assert "1 eligible actions but dry-run mode is enabled" in normalized
     assert "Auto-apply complete: 0 applied, 0 skipped." in normalized
+
+
+def test_auto_apply_reconciles_only_trusted_repositories(monkeypatch, tmp_path):
+    from tests.test_ops_writeback import _FakeGitHubClient
+
+    campaign = "promotion-push"
+    fake = _FakeGitHubClient()
+    client = Mock(wraps=fake)
+    actions, projects, previous_actions = [], [], {}
+    for number, owner in enumerate(("trusted", "untrusted"), start=1):
+        full_name = f"{owner}/Repo"
+        projects.append(
+            {
+                "identity": {"repo_full_name": full_name, "display_name": "Repo"},
+                "declared": {"automation_eligible": owner == "trusted"},
+                "risk": {"risk_tier": "baseline"},
+            }
+        )
+        actions.append(
+            {
+                "action_id": owner,
+                "repo_full_name": full_name,
+                "repo": "Repo",
+                "campaign_type": campaign,
+                "mutation_target": "github-issue",
+                "primary_lens": "showcase_value",
+                "title": "Update README",
+                "priority": "high",
+                "effort": "small",
+                "body": "Document setup",
+                "expected_lift": 0.1,
+            }
+        )
+        previous_actions[owner] = {
+            "action_id": owner,
+            "repo_full_name": full_name,
+            "campaign_type": campaign,
+            "snapshots": {"github-issue": {"external_key": str(number)}},
+        }
+        # The stored issue number still identifies a manually retitled issue.
+        fake.issues[full_name] = [
+            {"number": number, "state": "open", "title": "Edited", "body": ""}
+        ]
+
+    (tmp_path / "portfolio-truth-latest.json").write_text(
+        json.dumps({"projects": projects})
+    )
+    report = Mock(
+        operator_queue=[],
+        operator_summary={
+            "decision_quality_v1": {"decision_quality_status": "trusted"}
+        },
+    )
+    monkeypatch.setattr(
+        auto_apply, "refresh_latest_report_state", lambda *_: (None, {}, report)
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.github_client.GitHubClient", lambda **_: client
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.approval_ledger.load_approval_ledger_bundle",
+        lambda *args, **kwargs: {
+            "approval_ledger": [
+                {
+                    "subject_key": campaign,
+                    "approval_subject_type": "campaign",
+                    "approval_state": "approved-manual",
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.ops_writeback.build_campaign_bundle",
+        lambda *args, **kwargs: ({}, actions),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.warehouse.load_latest_campaign_state",
+        lambda *_: {"actions": previous_actions},
+    )
+
+    auto_apply.run_auto_apply_approved_mode(_make_args(token="fixture"), tmp_path)
+
+    assert [
+        (issue["number"], issue["title"], issue["state"])
+        for issue in fake.issues["trusted/Repo"]
+    ] == [(1, "[Repo Auditor] Promotion Push", "open")]
+    assert {call.args[:2] for call in client.method_calls} == {("trusted", "Repo")}
 
 
 def test_main_approve_governance_captures_local_approval(

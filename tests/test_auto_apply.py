@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from github_repo_auditor.auto_apply import (
     SAFE_MUTATION_TARGETS,
     build_trust_bar_index,
@@ -23,14 +25,18 @@ def _project(
     risk_tier: str = "baseline",
 ) -> dict:
     return {
-        "identity": {"display_name": name},
+        "identity": {"display_name": name, "repo_full_name": f"owner/{name}"},
         "declared": {"automation_eligible": automation_eligible},
         "risk": {"risk_tier": risk_tier},
     }
 
 
 def _action(repo: str, mutation_target: str = "github-topics") -> dict:
-    return {"repo": repo, "mutation_target": mutation_target}
+    return {
+        "repo": repo,
+        "repo_full_name": f"owner/{repo}",
+        "mutation_target": mutation_target,
+    }
 
 
 def _ledger_record(campaign_type: str, state: str = "approved-manual") -> dict:
@@ -52,7 +58,7 @@ def test_trust_bar_index_trusted_portfolio_eligible_baseline_passes():
         "projects": [_project("Alpha", automation_eligible=True, risk_tier="baseline")]
     }
     index = build_trust_bar_index(snapshot, "trusted")
-    assert index["Alpha"] is True
+    assert index["owner/alpha"] is True
 
 
 def test_trust_bar_index_not_automation_eligible_fails():
@@ -60,7 +66,7 @@ def test_trust_bar_index_not_automation_eligible_fails():
         "projects": [_project("Beta", automation_eligible=False, risk_tier="baseline")]
     }
     index = build_trust_bar_index(snapshot, "trusted")
-    assert index["Beta"] is False
+    assert index["owner/beta"] is False
 
 
 def test_trust_bar_index_elevated_risk_fails():
@@ -68,7 +74,7 @@ def test_trust_bar_index_elevated_risk_fails():
         "projects": [_project("Gamma", automation_eligible=True, risk_tier="elevated")]
     }
     index = build_trust_bar_index(snapshot, "trusted")
-    assert index["Gamma"] is False
+    assert index["owner/gamma"] is False
 
 
 def test_trust_bar_index_portfolio_not_trusted_all_fail():
@@ -80,8 +86,8 @@ def test_trust_bar_index_portfolio_not_trusted_all_fail():
     }
     # Portfolio-level gate: not trusted → all repos fail
     index = build_trust_bar_index(snapshot, "use-with-review")
-    assert index["Alpha"] is False
-    assert index["Beta"] is False
+    assert index["owner/alpha"] is False
+    assert index["owner/beta"] is False
 
 
 def test_trust_bar_index_empty_snapshot():
@@ -89,10 +95,34 @@ def test_trust_bar_index_empty_snapshot():
     assert index == {}
 
 
-def test_trust_bar_index_skips_projects_without_display_name():
+def test_trust_bar_index_skips_projects_without_identity():
     snapshot = {"projects": [{"identity": {}, "declared": {}, "risk": {}}]}
     index = build_trust_bar_index(snapshot, "trusted")
     assert index == {}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("second_eligible", [False, True])
+def test_duplicate_full_names_require_every_row_to_pass(reverse, second_eligible):
+    first = _project("First", automation_eligible=True)
+    second = _project("Second", automation_eligible=second_eligible)
+    second["identity"]["repo_full_name"] = "OWNER/FIRST"
+    snapshot = {"projects": [second, first] if reverse else [first, second]}
+
+    assert build_trust_bar_index(snapshot, "trusted") == {
+        "owner/first": second_eligible
+    }
+    summary = summarize_trust_bar(snapshot, "trusted")
+    assert summary["trusted_repos"] == (["First", "Second"] if second_eligible else [])
+    assert summary["trusted_repo_count"] == (2 if second_eligible else 0)
+
+
+def test_trust_bar_index_refuses_qualified_row_without_display_name():
+    project = _project("Alpha", automation_eligible=True)
+    del project["identity"]["display_name"]
+    assert build_trust_bar_index({"projects": [project]}, "trusted") == {
+        "owner/alpha": False
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -238,15 +268,29 @@ def test_filter_safe_actions_empty():
 
 
 def test_filter_trusted_repo_actions_passes_trusted_repos():
-    trust_bar = {"Alpha": True, "Beta": False}
+    trust_bar = {"owner/alpha": True, "owner/beta": False}
     actions = [_action("Alpha"), _action("Beta")]
     result = filter_trusted_repo_actions(actions, trust_bar)
     assert len(result) == 1
     assert result[0]["repo"] == "Alpha"
 
 
+@pytest.mark.parametrize(
+    "full_name", ["Repo", "a/b/c", "/Repo", "owner/ ", "owner/Repo"]
+)
+def test_matching_snapshot_and_action_require_qualified_repo(full_name):
+    project = _project("Repo", automation_eligible=True)
+    project["identity"]["repo_full_name"] = full_name
+    action = {**_action("Repo"), "repo_full_name": full_name}
+
+    index = build_trust_bar_index({"projects": [project]}, "trusted")
+    assert filter_trusted_repo_actions([action], index) == (
+        [action] if full_name == "owner/Repo" else []
+    )
+
+
 def test_filter_trusted_repo_actions_unknown_repo_excluded():
-    trust_bar = {"Alpha": True}
+    trust_bar = {"owner/alpha": True}
     actions = [_action("Alpha"), _action("Unknown")]
     result = filter_trusted_repo_actions(actions, trust_bar)
     assert len(result) == 1
@@ -254,14 +298,14 @@ def test_filter_trusted_repo_actions_unknown_repo_excluded():
 
 
 def test_filter_trusted_repo_actions_no_repo_field_excluded():
-    trust_bar = {"Alpha": True}
+    trust_bar = {"owner/alpha": True}
     actions = [{"mutation_target": "github-topics"}, _action("Alpha")]
     result = filter_trusted_repo_actions(actions, trust_bar)
     assert len(result) == 1
 
 
 def test_filter_trusted_repo_actions_all_excluded():
-    trust_bar = {"Alpha": False}
+    trust_bar = {"owner/alpha": False}
     assert filter_trusted_repo_actions([_action("Alpha")], trust_bar) == []
 
 
@@ -287,17 +331,16 @@ def test_safe_mutation_targets_exact_members():
 
 
 def test_trust_bar_index_continue_skips_only_empty_name():
-    # Kills continue→break mutation: a project with no display_name should skip,
-    # NOT stop the loop — the next project with a valid name should still be processed.
+    # A row without a qualified identity must not hide the next row.
     snapshot = {
         "projects": [
-            {"identity": {}, "declared": {}, "risk": {}},  # no display_name
+            {"identity": {}, "declared": {}, "risk": {}},  # no identity
             _project("Alpha", automation_eligible=True, risk_tier="baseline"),
         ]
     }
     index = build_trust_bar_index(snapshot, "trusted")
-    assert "Alpha" in index
-    assert index["Alpha"] is True
+    assert "owner/alpha" in index
+    assert index["owner/alpha"] is True
 
 
 def test_trust_bar_index_missing_declared_key_defaults_to_not_eligible():
@@ -305,28 +348,28 @@ def test_trust_bar_index_missing_declared_key_defaults_to_not_eligible():
     snapshot = {
         "projects": [
             {
-                "identity": {"display_name": "Alpha"},
+                "identity": {"display_name": "Alpha", "repo_full_name": "owner/Alpha"},
                 "risk": {"risk_tier": "baseline"},
                 # No "declared" key at all
             }
         ]
     }
     index = build_trust_bar_index(snapshot, "trusted")
-    assert index["Alpha"] is False
+    assert index["owner/alpha"] is False
 
 
 def test_trust_bar_index_none_declared_defaults_to_not_eligible():
     snapshot = {
         "projects": [
             {
-                "identity": {"display_name": "Alpha"},
+                "identity": {"display_name": "Alpha", "repo_full_name": "owner/Alpha"},
                 "declared": None,
                 "risk": {"risk_tier": "baseline"},
             }
         ]
     }
     index = build_trust_bar_index(snapshot, "trusted")
-    assert index["Alpha"] is False
+    assert index["owner/alpha"] is False
 
 
 def test_trust_bar_index_none_risk_tier_defaults_to_elevated():
@@ -334,28 +377,28 @@ def test_trust_bar_index_none_risk_tier_defaults_to_elevated():
     snapshot = {
         "projects": [
             {
-                "identity": {"display_name": "Alpha"},
+                "identity": {"display_name": "Alpha", "repo_full_name": "owner/Alpha"},
                 "declared": {"automation_eligible": True},
                 "risk": {"risk_tier": None},
             }
         ]
     }
     index = build_trust_bar_index(snapshot, "trusted")
-    assert index["Alpha"] is False  # None risk_tier → elevated → fails
+    assert index["owner/alpha"] is False  # None risk_tier → elevated → fails
 
 
 def test_trust_bar_index_missing_risk_tier_defaults_to_elevated():
     snapshot = {
         "projects": [
             {
-                "identity": {"display_name": "Alpha"},
+                "identity": {"display_name": "Alpha", "repo_full_name": "owner/Alpha"},
                 "declared": {"automation_eligible": True},
                 "risk": {},
             }
         ]
     }
     index = build_trust_bar_index(snapshot, "trusted")
-    assert index["Alpha"] is False
+    assert index["owner/alpha"] is False
 
 
 def test_trust_bar_index_display_name_none_or_string():
@@ -521,7 +564,7 @@ def test_filter_safe_actions_notion_writeback_and_github_not_in_unsafe():
 
 def test_filter_trusted_repo_actions_none_repo_field():
     # Kills "XXXX" fallback mutation for repo field in filter_trusted_repo_actions
-    trust_bar = {"": False}
+    trust_bar = {"": True}
     action_no_repo = {"mutation_target": "github-topics"}  # no repo key
     result = filter_trusted_repo_actions([action_no_repo], trust_bar)
     assert result == []
@@ -529,8 +572,8 @@ def test_filter_trusted_repo_actions_none_repo_field():
 
 def test_filter_trusted_repo_actions_repo_key_fallback_empty_string():
     # Kills "XXXX" repo fallback — empty string maps to missing entry → excluded
-    trust_bar = {"Alpha": True}
-    action_none_repo = {"repo": None, "mutation_target": "github-topics"}
+    trust_bar = {"owner/alpha": True}
+    action_none_repo = {"repo_full_name": None, "mutation_target": "github-topics"}
     result = filter_trusted_repo_actions([action_none_repo], trust_bar)
     assert result == []
 
@@ -546,7 +589,7 @@ def test_trust_bar_index_missing_risk_key_has_no_baseline_chance():
     snapshot = {
         "projects": [
             {
-                "identity": {"display_name": "Alpha"},
+                "identity": {"display_name": "Alpha", "repo_full_name": "owner/Alpha"},
                 "declared": {"automation_eligible": True},
                 "risk": {},  # risk key exists, risk_tier key missing
             }
@@ -554,7 +597,7 @@ def test_trust_bar_index_missing_risk_key_has_no_baseline_chance():
     }
     index = build_trust_bar_index(snapshot, "trusted")
     # Must be False because no risk_tier → defaults to "elevated" → fails
-    assert index["Alpha"] is False
+    assert index["owner/alpha"] is False
 
 
 def test_trust_bar_index_risk_none_fallback_chain():
@@ -563,14 +606,14 @@ def test_trust_bar_index_risk_none_fallback_chain():
     snapshot = {
         "projects": [
             {
-                "identity": {"display_name": "Alpha"},
+                "identity": {"display_name": "Alpha", "repo_full_name": "owner/Alpha"},
                 "declared": {"automation_eligible": True},
                 "risk": {"risk_tier": None},
             }
         ]
     }
     index = build_trust_bar_index(snapshot, "trusted")
-    assert index["Alpha"] is False  # None → fallback "elevated" → not baseline
+    assert index["owner/alpha"] is False  # None → fallback "elevated" → not baseline
 
 
 # ---------------------------------------------------------------------------

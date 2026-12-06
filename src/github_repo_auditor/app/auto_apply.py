@@ -128,6 +128,13 @@ def run_auto_apply_approved_mode(args, output_dir: Path) -> None:
             continue
 
         previous_state = load_latest_campaign_state(output_dir, campaign_type)
+        # Reconciliation also writes to repositories found only in campaign history.
+        previous_state["actions"] = {
+            action["action_id"]: action
+            for action in filter_trusted_repo_actions(
+                list(previous_state["actions"].values()), trust_bar_index
+            )
+        }
         github_results, _refs, _drift, _closure = apply_github_writeback(
             client,
             trusted_actions,

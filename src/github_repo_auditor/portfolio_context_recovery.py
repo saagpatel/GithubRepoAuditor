@@ -16,15 +16,12 @@ from github_repo_auditor.portfolio_context_contract import (
     temporary_project_reason,
     upsert_managed_context_block,
 )
-from github_repo_auditor.portfolio_checkout_authority import (
-    checkout_authority_blocker,
-    checkout_authority_path,
-)
 from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthProject,
     PortfolioTruthSnapshot,
     display_activity_status,
 )
+from github_repo_auditor.write_authority import checkout_authority_path, decide
 
 try:
     import yaml
@@ -99,10 +96,7 @@ def build_context_recovery_plan(
         if reason:
             status = "excluded"
         else:
-            authority_reason = checkout_authority_blocker(
-                project,
-                workspace_root=workspace_root,
-            )
+            authority_reason = decide(project, workspace_root=workspace_root).blocker
             if authority_reason:
                 status = "skipped"
                 reason = authority_reason
@@ -208,10 +202,7 @@ def apply_context_recovery_plan(
         project = project_index[target.project_key]
         project_path = workspace_root / checkout_authority_path(project)
         try:
-            authority_reason = checkout_authority_blocker(
-                project,
-                workspace_root=workspace_root,
-            )
+            authority_reason = decide(project, workspace_root=workspace_root).blocker
             if authority_reason:
                 raise RuntimeError(authority_reason)
             write_managed_context_block(project, project_path)
