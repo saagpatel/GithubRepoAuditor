@@ -63,6 +63,8 @@ class AutomationProposal:
     rejected_at: str = ""
     executed_at: str = ""
     execution_ref: str = ""
+    truth_schema_version: str = ""
+    truth_generated_at: str = ""
 
     def to_dict(self) -> dict[str, str]:
         return asdict(self)
@@ -97,6 +99,8 @@ class AutomationProposal:
             rejected_at=str(data.get("rejected_at", "")),
             executed_at=str(data.get("executed_at", "")),
             execution_ref=str(data.get("execution_ref", "")),
+            truth_schema_version=str(data.get("truth_schema_version", "")),
+            truth_generated_at=str(data.get("truth_generated_at", "")),
         )
 
 
@@ -116,7 +120,12 @@ def make_proposal_id(action_type: str, candidate: AutomationCandidate) -> str:
 
 
 def proposal_for_candidate(
-    candidate: AutomationCandidate, action_type: str, *, created_at: str
+    candidate: AutomationCandidate,
+    action_type: str,
+    *,
+    created_at: str,
+    truth_schema_version: str = "",
+    truth_generated_at: str = "",
 ) -> AutomationProposal:
     """Build a fresh PENDING proposal for one candidate + action type."""
     _require_action_type(action_type)
@@ -130,6 +139,8 @@ def proposal_for_candidate(
         ),
         status=STATUS_PENDING,
         created_at=created_at,
+        truth_schema_version=truth_schema_version,
+        truth_generated_at=truth_generated_at,
     )
 
 
@@ -139,6 +150,8 @@ def build_automation_proposals(
     action_type: str,
     created_at: str,
     existing: Iterable[AutomationProposal] = (),
+    truth_schema_version: str = "",
+    truth_generated_at: str = "",
 ) -> list[AutomationProposal]:
     """Merge fresh candidate proposals into an existing queue, id-deduplicated.
 
@@ -151,7 +164,13 @@ def build_automation_proposals(
     merged: list[AutomationProposal] = list(existing)
     seen = {proposal.proposal_id for proposal in merged}
     for candidate in candidates:
-        proposal = proposal_for_candidate(candidate, action_type, created_at=created_at)
+        proposal = proposal_for_candidate(
+            candidate,
+            action_type,
+            created_at=created_at,
+            truth_schema_version=truth_schema_version,
+            truth_generated_at=truth_generated_at,
+        )
         if proposal.proposal_id in seen:
             continue
         merged.append(proposal)

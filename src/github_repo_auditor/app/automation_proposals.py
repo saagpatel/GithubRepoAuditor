@@ -96,12 +96,16 @@ def run_automation_proposals_mode(args) -> None:
             truth, decision_quality_status=decision_quality_status
         )
         existing = load_proposals(proposals_path)
-        merged = build_automation_proposals(
-            candidates, action_type=ACTION_CONTEXT_PR, created_at=now, existing=existing
-        )
-        merged = build_automation_proposals(
-            candidates, action_type=ACTION_CATALOG_SEED, created_at=now, existing=merged
-        )
+        merged = existing
+        for action_type in (ACTION_CONTEXT_PR, ACTION_CATALOG_SEED):
+            merged = build_automation_proposals(
+                candidates,
+                action_type=action_type,
+                created_at=now,
+                existing=merged,
+                truth_schema_version=truth.get("schema_version", ""),
+                truth_generated_at=truth.get("generated_at", ""),
+            )
         save_proposals(proposals_path, merged)
         print_info(
             f"Proposal queue: {len(merged)} total ({len(merged) - len(existing)} new) "

@@ -9,12 +9,15 @@ exercise the CLI seams that don't require building a real portfolio snapshot.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from github_repo_auditor.automation_proposals import (
+    ACTION_CATALOG_SEED,
     ACTION_CONTEXT_PR,
     STATUS_APPROVED,
     STATUS_PENDING,
@@ -58,6 +61,40 @@ def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *flags: str) -> None:
 def test_list_proposals_empty(monkeypatch, tmp_path, capsys) -> None:
     _run(monkeypatch, tmp_path, "--list-proposals")
     assert "No bounded-automation proposals in the queue." in capsys.readouterr().err
+
+
+def test_propose_records_source_snapshot_on_both_actions(monkeypatch, tmp_path) -> None:
+    truth = {
+        "schema_version": "fixture-version",
+        "generated_at": NOW,
+        "projects": [
+            {
+                "identity": {"display_name": "Repo", "repo_full_name": "owner/Repo"},
+                "derived": {
+                    "activity_status": "active",
+                    "path_confidence": "high",
+                    "context_quality": "standard",
+                },
+            }
+        ],
+    }
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(truth))
+    report = SimpleNamespace(
+        operator_summary={"decision_quality_v1": {"decision_quality_status": "trusted"}}
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.app.automation_proposals.refresh_latest_report_state",
+        lambda *_: (None, {}, report),
+    )
+    _run(monkeypatch, tmp_path, "--propose-automation")
+
+    proposals = load_proposals(tmp_path / "pending-proposals.json")
+    assert [p.action_type for p in proposals] == [
+        ACTION_CONTEXT_PR,
+        ACTION_CATALOG_SEED,
+    ]
+    assert all(p.truth_schema_version == "fixture-version" for p in proposals)
+    assert all(p.truth_generated_at == NOW for p in proposals)
 
 
 def test_list_proposals_populated(monkeypatch, tmp_path, capsys) -> None:
