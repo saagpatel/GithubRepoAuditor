@@ -45,11 +45,14 @@ _UniqueKeyLoader.add_constructor(
 def _path_key(value: str, workspace_root: Path | None) -> str:
     # Normalize lexically: overlay validation must not read or resolve checkouts.
     path = posixpath.normpath(Path(value).expanduser().as_posix()).casefold()
-    root = posixpath.normpath(
-        (workspace_root or Path.home() / "Projects").expanduser().as_posix()
-    ).casefold()
-    if path.startswith(root + "/"):
-        path = path[len(root) + 1 :]
+    if workspace_root is not None:
+        root = (
+            posixpath.normpath(workspace_root.expanduser().as_posix())
+            .casefold()
+            .rstrip("/")
+        )
+        if path.startswith(root + "/"):
+            path = path[len(root) + 1 :]
     return path
 
 

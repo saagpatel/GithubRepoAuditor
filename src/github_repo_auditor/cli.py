@@ -102,7 +102,6 @@ def _prepare_reckoning_export(
 
 DEFAULT_ANALYSIS_WORKERS = 1
 MAX_ANALYSIS_WORKERS = 8
-DEFAULT_PORTFOLIO_WORKSPACE = Path.home() / "Projects"
 CLI_MODE_GUIDE = """GitHub portfolio operating system with four product modes:
   First Run     setup, baseline creation, first workbook, first control-center read
   Weekly Review normal workbook-first operator loop
@@ -123,7 +122,7 @@ Subcommand form (preferred):
   audit run   <github-username> --repos <repo-name>
   audit triage <github-username> --control-center
   audit triage <github-username> --approval-center
-  audit report <github-username> --portfolio-truth
+  audit report <github-username> --portfolio-truth --workspace-root ./projects
   audit report <github-username> --campaign security-review --writeback-target github
   audit security-gate --output-dir output
   audit pr-evidence path/to/pr-head-evidence.json
@@ -522,7 +521,11 @@ def _build_report_subparser(subparsers: argparse._SubParsersAction) -> None:  # 
     p = subparsers.add_parser(
         "report",
         help="Generate exports, campaign packets, and writeback actions",
-        description="Portfolio truth, Excel workbooks, campaigns, writebacks, and context recovery.",
+        description=(
+            "Portfolio truth, Excel workbooks, campaigns, writebacks, and context recovery.\n\n"
+            "Supply --workspace-root PATH for portfolio truth, context recovery, or proposal execution.\n"
+            "Use --portfolio-truth-offline with --portfolio-truth to skip live GitHub and Notion lookups."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _add_global_flags(p)
@@ -957,8 +960,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--workspace-root",
         type=Path,
-        default=DEFAULT_PORTFOLIO_WORKSPACE,
-        help="Workspace root to scan for portfolio truth generation (default: ~/Projects)",
+        help="Project root required for portfolio truth, context recovery, and proposal execution",
+    )
+    parser.add_argument(
+        "--portfolio-truth-offline",
+        action="store_true",
+        help="Generate portfolio truth without live GitHub or Notion lookups",
     )
     parser.add_argument(
         "--registry-output",

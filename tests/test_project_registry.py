@@ -9,6 +9,7 @@ from pathlib import Path
 from github_repo_auditor.project_registry import (
     build_index,
     build_project_registry,
+    load_source_paths,
     normalize,
     resolve,
 )
@@ -638,7 +639,20 @@ def test_registry_schema_version_pins_the_published_shape():
         "notion_local",
         "notion_local_ambiguous",
     }
-    assert set(registry["warnings"]) == {"normalized_key_collisions"}
+    assert set(registry["warnings"]) == {"normalized_key_collisions", "memory_source"}
+    assert (
+        registry["warnings"]["memory_source"]
+        == "Skipped: memory_dir is not configured."
+    )
+
+
+def test_memory_source_path_is_opt_in(tmp_path: Path) -> None:
+    config_path = tmp_path / "project-registry-overrides.json"
+    assert load_source_paths(config_path)["memory_dir"] is None
+
+    memory_dir = tmp_path / "memory"
+    config_path.write_text(json.dumps({"sources": {"memory_dir": str(memory_dir)}}))
+    assert load_source_paths(config_path)["memory_dir"] == memory_dir
 
 
 def test_personal_ops_owns_its_own_notion_row(tmp_path: Path):

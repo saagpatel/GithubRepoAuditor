@@ -241,22 +241,18 @@ def test_validation_lists_all_schema_rule_problems(tmp_path) -> None:
 @pytest.mark.parametrize(
     "first,second",
     [
-        ({"key": "Foo"}, {"key": "~/Projects/Foo"}),
+        ({"key": "/workspace/projects/Foo"}, {"key": "/workspace/projects/./Foo"}),
         ({"key": "Foo"}, {"key": "foo"}),
-        ({"key": "~/Projects/Foo"}, {"key": "foo"}),
+        ({"key": "/workspace/projects/Foo"}, {"key": "/workspace/projects/foo"}),
         ({"key": "owner/first", "local_paths": ["Foo"]}, {"key": "foo"}),
-        ({"key": "Foo"}, {"key": "owner/second", "local_paths": ["~/Projects/foo"]}),
+        ({"key": "Foo"}, {"key": "owner/second", "local_paths": ["./foo/"]}),
         (
-            {"key": "owner/first", "local_paths": ["./Foo/"]},
-            {"key": "owner/second", "local_paths": ["~/Projects/foo"]},
+            {"key": "owner/first", "local_paths": ["/workspace/projects/./Foo/"]},
+            {"key": "owner/second", "local_paths": ["/workspace/projects/foo"]},
         ),
     ],
 )
 def test_folder_aliases_cannot_belong_to_two_families(tmp_path, first, second) -> None:
-    # Exercise an absolute home path as well as a relative, case-folded alias.
-    first = copy.deepcopy(first)
-    if first["key"].startswith("~/"):
-        first["key"] = str(Path(first["key"]).expanduser())
     path = _write_overlay(
         tmp_path / "duplicate.yaml",
         {
@@ -272,9 +268,9 @@ def test_path_matching_uses_casefolded_workspace_relative_aliases(tmp_path) -> N
     overlay = load_reckoning_overlay(
         _write_overlay(tmp_path / "paths.yaml", {"local": _family("Foo")})
     )
-    assert (
-        overlay.lookup(local_path=str(Path.home() / "Projects" / "foo"))[0] == "local"
-    )
+    local_path = str(tmp_path / "foo")
+    assert overlay.lookup(local_path=local_path) is None
+    assert overlay.lookup(local_path=local_path, workspace_root=tmp_path)[0] == "local"
 
 
 @pytest.mark.parametrize(
@@ -298,7 +294,7 @@ def test_truth_workspace_path_collisions_fail_matching(tmp_path, first, second) 
             },
         )
     )
-    # Early validation retains the default root; the saved truth supplies this one.
+    # The saved truth supplies the root used to compare absolute and relative aliases.
     with pytest.raises(ReckoningOverlayError, match="families 'first' and 'second'"):
         build_reckoning_rows(
             {

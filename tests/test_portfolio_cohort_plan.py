@@ -34,7 +34,7 @@ def _payload(prospective: tuple[str, ...], prior: tuple[str, ...]) -> dict:
         producer_commit="a" * 40,
         producer_repository="saagpatel/GithubRepoAuditor",
         catalog_sha256="c" * 64,
-        workspace_root="/Users/d/Projects",
+        workspace_root="/workspace/projects",
         prior_truth_path="/tmp/portfolio-truth-latest.json",
         prior_truth_sha256="b" * 64,
         prior_truth_generated_at=NOW.isoformat(),

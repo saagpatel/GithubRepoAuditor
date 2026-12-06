@@ -1382,7 +1382,7 @@ def _delete_nested_repository_value(
 
 
 def _replace_all_repository_paths(repository_state: dict[str, object]) -> None:
-    private_path = "/Users/example/private-repository"
+    private_path = "/home/sample-author/private-repository"
     repository_state["local"]["path"] = private_path
     repository_state["worktrees"][0]["path"] = private_path
     repository_state["topology"]["configured_path"] = private_path
@@ -1435,13 +1435,13 @@ def _replace_all_repository_paths_with_other_demo_path(
         ),
         (
             lambda state: _set_nested_repository_value(
-                state, ("local", "path"), "/Users/example/private-local"
+                state, ("local", "path"), "/home/sample-author/private-local"
             ),
             "[Rr]epository",
         ),
         (
             lambda state: _set_nested_repository_value(
-                state, ("worktrees", 0, "path"), "/Users/example/private-worktree"
+                state, ("worktrees", 0, "path"), "/home/sample-author/private-worktree"
             ),
             "[Rr]epository",
         ),
@@ -1449,7 +1449,7 @@ def _replace_all_repository_paths_with_other_demo_path(
             lambda state: _set_nested_repository_value(
                 state,
                 ("topology", "selection", "path"),
-                "/Users/example/private-selection",
+                "/home/sample-author/private-selection",
             ),
             "[Rr]epository",
         ),
@@ -1457,7 +1457,7 @@ def _replace_all_repository_paths_with_other_demo_path(
             lambda state: _set_nested_repository_value(
                 state,
                 ("topology", "configured_path"),
-                "/Users/example/private-topology",
+                "/home/sample-author/private-topology",
             ),
             "[Rr]epository",
         ),
@@ -1575,7 +1575,7 @@ def _replace_all_repository_paths_with_other_demo_path(
         ),
         (
             lambda state: _set_nested_repository_value(
-                state, ("local", "upstream"), "/Users/example/private"
+                state, ("local", "upstream"), "/workspace/private"
             ),
             "upstream",
         ),
@@ -1710,7 +1710,7 @@ def test_portable_repository_state_rejects_private_observation_failure_reason() 
         "state": "unknown",
         "observed_at": GENERATED_AT.isoformat(),
         "reason_code": "repository_observation_failed",
-        "reason": "/Users/example/private-repository",
+        "reason": "/home/sample-author/private-repository",
         "remote_default_branch": repository_state["remote_default_branch"],
     }
 
@@ -1737,7 +1737,7 @@ def test_portable_repository_state_rejects_private_observation_failure_reason() 
         (("declared", "notes"), "owner@example.com"),
         (("declared", "notes"), "owner@localhost"),
         (("declared", "notes"), "/root/private-note"),
-        (("warnings",), ["/Users/example/private-warning"]),
+        (("warnings",), ["/home/sample-author/private-warning"]),
     ),
 )
 def test_portable_payload_rejects_private_identity_patterns(

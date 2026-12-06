@@ -67,7 +67,6 @@ from github_repo_auditor.terminology import ACTION_SYNC_CANONICAL_LABELS
 
 DEFAULT_ANALYSIS_WORKERS = 1
 MAX_ANALYSIS_WORKERS = 8
-DEFAULT_PORTFOLIO_WORKSPACE = Path.home() / "Projects"
 _SCORING_PROFILE_RESERVED_KEYS = frozenset(
     {"stale_threshold_days", "grade_thresholds", "completeness_tiers"}
 )

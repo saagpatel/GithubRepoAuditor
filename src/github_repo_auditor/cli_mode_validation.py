@@ -47,6 +47,12 @@ def validate_cli_mode_args(args, error) -> CliModeState:
         error(
             "Portfolio truth and context recovery are standalone workspace modes and cannot be combined with control-center, doctor, or Action Sync flags."
         )
+    if (
+        standalone_portfolio_modes or getattr(args, "execute_proposals", False)
+    ) and getattr(args, "workspace_root", None) is None:
+        error(
+            "Specify your project root with --workspace-root (example: --workspace-root ./projects)."
+        )
 
     if args.upload_badges:
         args.badges = True

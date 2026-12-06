@@ -12,20 +12,6 @@ from typing import Any, Iterable
 
 from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
 
-DEFAULT_WORKSPACE_ROOT = Path.home() / "Projects"
-DEFAULT_OPERATING_REPOS = (
-    Path.home() / ".local/share/personal-ops",
-    Path.home() / ".codex/codexkit",
-    Path.home() / "Projects/GithubRepoAuditor",
-    Path.home() / "Projects/PortfolioCommandCenter",
-    Path.home() / "Projects/Notion",
-    Path.home() / "Projects/bridge-db",
-    Path.home() / "Projects/notification-hub",
-    Path.home() / "Projects/cross-system-smoke",
-    Path.home() / "Projects/mcpforge",
-    Path.home() / "Projects/portfolio-index",
-)
-
 EXCLUDED_DIR_NAMES = {
     ".build",
     ".cache",
@@ -46,17 +32,6 @@ EXCLUDED_DIR_NAMES = {
     "node_modules",
     "target",
     "venv",
-}
-
-PRIMARY_OPERATING_REPOS = {
-    "personal-ops",
-    "codexkit",
-    "GithubRepoAuditor",
-    "PortfolioCommandCenter",
-    "Notion",
-    "bridge-db",
-    "notification-hub",
-    "mcpforge",
 }
 
 
@@ -261,9 +236,7 @@ def _active_working_set(
 ) -> list[GitRepoState]:
     selected: dict[str, GitRepoState] = {}
     for repo in states:
-        if repo.operating_repo and (
-            repo.label in PRIMARY_OPERATING_REPOS or repo.dirty_count
-        ):
+        if repo.operating_repo:
             selected[repo.path] = repo
     for repo in sorted(
         states, key=lambda item: (-item.attention_score, item.label.lower())
@@ -280,15 +253,12 @@ def _active_working_set(
 
 def build_restart_packet(
     *,
-    workspace_root: Path = DEFAULT_WORKSPACE_ROOT,
+    workspace_root: Path,
     truth_path: Path | None = None,
-    operating_repos: Iterable[Path] = DEFAULT_OPERATING_REPOS,
+    operating_repos: Iterable[Path] = (),
 ) -> dict[str, Any]:
     workspace_root = workspace_root.expanduser().resolve()
-    truth_path = (
-        truth_path
-        or workspace_root / "GithubRepoAuditor/output" / TRUTH_LATEST_FILENAME
-    )
+    truth_path = truth_path or workspace_root / "output" / TRUTH_LATEST_FILENAME
     truth_path = truth_path.expanduser().resolve()
     operating_repo_paths = {
         repo.expanduser().resolve()
@@ -321,10 +291,8 @@ def build_restart_packet(
             for repo in active_set
         ],
         "next_commands": [
-            'python -m github_repo_auditor.codex_restart_packet --workspace-root "$HOME/Projects"',
-            'git -C "$HOME/.local/share/personal-ops" status --short --branch',
-            'git -C "$HOME/.codex/codexkit" status --short --branch',
-            "audit report saagpatel --portfolio-truth --portfolio-truth-include-security",
+            "python -m github_repo_auditor.codex_restart_packet --workspace-root ./projects",
+            "audit report <github-username> --portfolio-truth --workspace-root ./projects",
         ],
     }
 
@@ -389,8 +357,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build a compact, archive-aware Codex restart packet from live repo state."
     )
-    parser.add_argument("--workspace-root", type=Path, default=DEFAULT_WORKSPACE_ROOT)
+    parser.add_argument(
+        "--workspace-root", type=Path, required=True, help="Project root to scan"
+    )
     parser.add_argument("--truth-path", type=Path, default=None)
+    parser.add_argument(
+        "--operating-repo",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional repository path to prioritize (repeatable)",
+    )
     parser.add_argument(
         "--json", action="store_true", help="Emit JSON instead of Markdown"
     )
@@ -399,7 +376,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     packet = build_restart_packet(
-        workspace_root=args.workspace_root, truth_path=args.truth_path
+        workspace_root=args.workspace_root,
+        truth_path=args.truth_path,
+        operating_repos=args.operating_repo,
     )
     rendered = (
         json.dumps(packet, indent=2, sort_keys=True) + "\n"
