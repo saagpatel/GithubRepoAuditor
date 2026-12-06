@@ -178,16 +178,64 @@ def test_log_preserves_nul_delimited_path_bytes(checkout: Path) -> None:
     assert "docs/guide\nstart\tend-\ufffd.txt" in touch.reason
 
 
-def test_dependency_bump_requires_matching_subject(checkout: Path) -> None:
-    _commit(
-        checkout,
-        REAL_DATE,
-        "build(deps-dev): bump package",
-        "package-lock.json",
+@pytest.mark.parametrize(
+    "lockfile", ["package-lock.json", "frontend/pnpm-lock.yaml", "go.sum"]
+)
+def test_dependency_bump_touching_only_a_lockfile_is_housekeeping(
+    checkout: Path, lockfile: str
+) -> None:
+    real = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py", lockfile)
+    bump = _commit(checkout, SWEEP_DATE, "build(deps-dev): bump package", lockfile)
+
+    touch = last_touch(checkout)
+
+    assert (touch.last_commit_sha, touch.last_substantive_sha) == (bump, real)
+    assert (touch.bucket, touch.skipped) == ("stamp-only", 1)
+    assert lockfile in touch.reason
+
+
+def test_lockfile_only_commit_requires_dependency_subject(checkout: Path) -> None:
+    _commit(checkout, REAL_DATE, "feat: first change", "src/x.py", "package-lock.json")
+    refresh = _commit(checkout, SWEEP_DATE, "refresh lockfile", "package-lock.json")
+
+    touch = last_touch(checkout)
+
+    assert (touch.bucket, touch.last_substantive_sha, touch.skipped) == (
+        "real-change",
+        refresh,
+        0,
     )
-    assert last_touch(checkout).bucket == "stamp-only"
-    sha = _commit(checkout, SWEEP_DATE, "refresh lockfile", "package-lock.json")
-    assert last_touch(checkout).last_substantive_sha == sha
+
+
+@pytest.mark.parametrize(
+    "manifest, lockfile, before",
+    [
+        ("package.json", "package-lock.json", '{"dependencies": {"a": "1.0.0"}}\n'),
+        (
+            "go.mod",
+            "go.sum",
+            "module example.org/demo\n\ngo 1.22\nrequire example.org/a v1.0.0\n",
+        ),
+    ],
+)
+def test_dependency_bump_editing_a_manifest_and_lockfile_is_substantive(
+    checkout: Path, manifest: str, lockfile: str, before: str
+) -> None:
+    path = checkout / manifest
+    path.write_text(before, encoding="utf-8")
+    _git(checkout, "add", "--", manifest)
+    _commit(checkout, REAL_DATE, "feat: first change", "src/x.py", lockfile)
+    path.write_text(before.replace("1.0.0", "1.1.0"), encoding="utf-8")
+    _git(checkout, "add", "--", manifest)
+    bump = _commit(checkout, SWEEP_DATE, "chore(deps): bump package", lockfile)
+
+    touch = last_touch(checkout)
+
+    assert (touch.bucket, touch.last_substantive_sha, touch.skipped) == (
+        "real-change",
+        bump,
+        0,
+    )
 
 
 @pytest.mark.parametrize(
@@ -195,232 +243,26 @@ def test_dependency_bump_requires_matching_subject(checkout: Path) -> None:
     [
         ("chore(deps): bump package", ("package.json",)),
         ("chore(deps): bump package", ("uv.lock", "README.md")),
-        ("chore(deps): bump package", ("package-lock.json", "package.json")),
+        ("chore(deps): bump package", (".claude/uv.lock", ".claude/pyproject.toml")),
         ("chore(depscheck): run audit", ("package-lock.json",)),
     ],
 )
-def test_dependency_path_classification_needs_evidence(
+def test_dependency_subject_and_paths_must_both_match(
     subject: str, paths: tuple[str, ...]
 ) -> None:
     assert classify_commit(paths, subject)[0] == "substantive"
 
 
-def _manifest_bump(
-    checkout: Path, manifest: str, lockfile: str, before: str | None, after: str | None
-) -> tuple[str, str]:
-    path = checkout / manifest
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if before is not None:
-        path.write_text(before, encoding="utf-8")
-        _git(checkout, "add", "--", manifest)
-    real = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py", lockfile)
-    if after is None:
-        _git(checkout, "rm", "--", manifest)
-    else:
-        path.write_text(after, encoding="utf-8")
-        _git(checkout, "add", "--", manifest)
-    bump = _commit(checkout, SWEEP_DATE, "chore(deps): bump package", lockfile)
-    return real, bump
-
-
-@pytest.mark.parametrize(
-    "lockfile, expected_bucket",
-    [
-        ("backend/pnpm-lock.yaml", "real-change"),
-        ("frontend/uv.lock", "real-change"),
-        ("frontend/pnpm-lock.yaml", "stamp-only"),
-    ],
-)
-def test_dependency_manifest_requires_matching_lockfile(
-    checkout: Path, lockfile: str, expected_bucket: str
-) -> None:
-    real, bump = _manifest_bump(
-        checkout,
-        "frontend/package.json",
-        lockfile,
-        '{"dependencies": {"a": "1"}}',
-        '{"dependencies": {"a": "2"}}',
-    )
-
-    touch = last_touch(checkout)
-    assert touch.bucket == expected_bucket
-    assert touch.last_substantive_sha == (
-        real if expected_bucket == "stamp-only" else bump
-    )
-
-
-PACKAGE = """{
-  "name": "example",
-  "scripts": {"build": "compile"},
-  "dependencies": {"a": "1.0.0"},
-  "devDependencies": {"b": "1.0.0"},
-  "peerDependencies": {"c": "1.0.0"},
-  "optionalDependencies": {"d": "1.0.0"},
-  "overrides": {"e": "1.0.0"},
-  "resolutions": {"f": "1.0.0"},
-  "pnpm": {"overrides": {"g": "1.0.0"}, "onlyBuiltDependencies": ["keep"]}
-}
-"""
-PYPROJECT = """\
-[project]
-name = "example"
-dependencies = ["a==1.0.0"]
-[project.optional-dependencies]
-bench = ["b==1.0.0"]
-[dependency-groups]
-test = ["c==1.0.0"]
-[tool.poetry.dependencies]
-d = "1.0.0"
-[tool.poetry.dev-dependencies]
-e = "1.0.0"
-[tool.poetry.group.docs]
-optional = true
-[tool.poetry.group.docs.dependencies]
-f = "1.0.0"
-[tool.uv.sources]
-example = { path = "../one" }
-[build-system]
-build-backend = "backend.one"
-"""
-CARGO = """\
-[package]
-version = "0.1.0"
-[dependencies]
-a = "1.0.0"
-[dev-dependencies]
-b = "1.0.0"
-[build-dependencies]
-c = "1.0.0"
-[workspace.dependencies]
-d = "1.0.0"
-[target.'cfg(unix)'.dependencies]
-e = "1.0.0"
-[target.'cfg(unix)'.dev-dependencies]
-f = "1.0.0"
-[target.'cfg(unix)'.build-dependencies]
-g = "1.0.0"
-"""
-GO_MOD = """\
-module example.org/demo
-
-go 1.22
-require example.org/one v1.0.0
-require (
-    example.org/two v1.0.0 // indirect
-)
-replace example.org/local => ../local
-"""
-
-
-@pytest.mark.parametrize(
-    "manifest, lockfile, before, extra_edit",
-    [
-        pytest.param("package.json", "package-lock.json", PACKAGE, None, id="npm-deps"),
-        pytest.param(
-            "package.json",
-            "package-lock.json",
-            '{"dependencies":{"a":"1.0.0"},"scripts":{"build":"compile"}}\n',
-            ("compile", "other"),
-            id="npm-script-one-line",
-        ),
-        pytest.param(
-            "package.json",
-            "package-lock.json",
-            '{ "dependencies": {\n'
-            + ",\n".join(f'"pkg-{i}": "1.0.0"' for i in range(25))
-            + "\n}}\n",
-            None,
-            id="npm-more-than-20-lines",
-        ),
-        pytest.param("pyproject.toml", "uv.lock", PYPROJECT, None, id="python-deps"),
-        pytest.param(
-            "pyproject.toml",
-            "uv.lock",
-            PYPROJECT,
-            ("backend.one", "backend.two"),
-            id="python-backend",
-        ),
-        pytest.param(
-            "pyproject.toml",
-            "uv.lock",
-            PYPROJECT,
-            ("../one", "../two"),
-            id="python-uv-source",
-        ),
-        pytest.param(
-            "pyproject.toml",
-            "poetry.lock",
-            PYPROJECT,
-            ("optional = true", "optional = false"),
-            id="poetry-group-setting",
-        ),
-        pytest.param("Cargo.toml", "Cargo.lock", CARGO, None, id="cargo-deps"),
-        pytest.param(
-            "Cargo.toml", "Cargo.lock", CARGO, ("0.1.0", "0.2.0"), id="cargo-version"
-        ),
-        pytest.param("go.mod", "go.sum", GO_MOD, None, id="go-requires"),
-        pytest.param(
-            "go.mod", "go.sum", GO_MOD, ("go 1.22", "go 1.23"), id="go-version"
-        ),
-        pytest.param(
-            "go.mod", "go.sum", GO_MOD, ("../local", "../other"), id="go-replace"
-        ),
-    ],
-)
-def test_dependency_manifest_allows_only_declared_keys(
-    checkout: Path,
-    manifest: str,
-    lockfile: str,
-    before: str,
-    extra_edit: tuple[str, str] | None,
-) -> None:
-    after = before.replace("1.0.0", "2.0.0")
-    if manifest == "go.mod":
-        after = after.replace("\n\n", "\n").replace(" // indirect", "")
-    if extra_edit is not None:
-        after = after.replace(*extra_edit)
-    real, bump = _manifest_bump(checkout, manifest, lockfile, before, after)
-
-    # The check should read committed content, even when the worktree disagrees.
-    (checkout / manifest).write_text("uncommitted change\n", encoding="utf-8")
-    touch = last_touch(checkout)
-    assert touch.last_substantive_sha == (real if extra_edit is None else bump)
-    assert touch.bucket == ("stamp-only" if extra_edit is None else "real-change")
-
-
-@pytest.mark.parametrize(
-    "manifest, lockfile, before, after",
-    [
-        ("package.json", "package-lock.json", PACKAGE, '{"dependencies": '),
-        ("package.json", "package-lock.json", '{"dependencies": ', PACKAGE),
-        ("package.json", "package-lock.json", PACKAGE, None),
-        ("package.json", "package-lock.json", None, PACKAGE),
-        ("package.json", "package-lock.json", '{"flag": true}', '{"flag": 1}'),
-        ("package.json", "package-lock.json", '{"x": 1}', '{"x": 2, "x": 1}'),
-        ("pyproject.toml", "uv.lock", PYPROJECT, "[project\n"),
-        ("go.mod", "go.sum", GO_MOD, GO_MOD.replace(")\n", "")),
-        ("go.mod", "go.sum", GO_MOD, GO_MOD.replace("v1.0.0", "v1.0.0 extra")),
-        ("Gemfile", "Gemfile.lock", 'gem "a", "1"', 'gem "a", "2"'),
-    ],
-)
-def test_unverified_manifest_change_is_substantive(
-    checkout: Path,
-    manifest: str,
-    lockfile: str,
-    before: str | None,
-    after: str | None,
-) -> None:
-    _, bump = _manifest_bump(checkout, manifest, lockfile, before, after)
-    touch = last_touch(checkout)
-    assert (touch.last_substantive_sha, touch.skipped) == (bump, 0)
-
-
 def test_root_commit_adding_manifest_and_lockfile_is_substantive(
     checkout: Path,
 ) -> None:
-    (checkout / "package.json").write_text(PACKAGE, encoding="utf-8")
-    _git(checkout, "add", "--", "package.json")
-    root = _commit(checkout, REAL_DATE, "chore(deps): add package", "package-lock.json")
+    root = _commit(
+        checkout,
+        REAL_DATE,
+        "chore(deps): add package",
+        "package.json",
+        "package-lock.json",
+    )
 
     touch = last_touch(checkout)
 
@@ -431,38 +273,28 @@ def test_root_commit_adding_manifest_and_lockfile_is_substantive(
     )
 
 
-def test_manifest_type_change_is_substantive(checkout: Path) -> None:
-    _manifest_bump(checkout, "package.json", "package-lock.json", "{}", "{}\n")
-    path = checkout / "package.json"
-    path.unlink()
-    path.symlink_to('{"dependencies": {"a": "1"}}')
-    _git(checkout, "add", "--", "package.json")
-    bump = _commit(
-        checkout, LATER_DATE, "chore(deps): bump package", "package-lock.json"
-    )
-    assert last_touch(checkout).last_substantive_sha == bump
-
-
-def test_unreadable_manifest_is_substantive(
-    checkout: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("change", ["executable-bit", "symlink"])
+def test_lockfile_mode_or_type_change_is_substantive(
+    checkout: Path, change: str
 ) -> None:
-    _, bump = _manifest_bump(
-        checkout, "package.json", "package-lock.json", "{}", PACKAGE
+    lockfile = "package-lock.json"
+    _commit(checkout, REAL_DATE, "feat: first change", lockfile)
+    if change == "executable-bit":
+        _git(checkout, "update-index", "--chmod=+x", lockfile)
+    else:
+        path = checkout / lockfile
+        path.unlink()
+        path.symlink_to("other-file")
+        _git(checkout, "add", "--", lockfile)
+    bump = _commit(checkout, SWEEP_DATE, "chore(deps): bump package")
+
+    touch = last_touch(checkout)
+
+    assert (touch.bucket, touch.last_substantive_sha, touch.skipped) == (
+        "real-change",
+        bump,
+        0,
     )
-    git = last_touch_module._git
-
-    def fail_manifest(
-        repo_path: Path,
-        *args: str,
-        ok: tuple[int, ...] = (0,),
-        stdout_errors: str = "replace",
-    ) -> subprocess.CompletedProcess[str]:
-        if args[:2] == ("show", f"{bump}:package.json"):
-            raise LastTouchError("missing blob")
-        return git(repo_path, *args, ok=ok, stdout_errors=stdout_errors)
-
-    monkeypatch.setattr(last_touch_module, "_git", fail_manifest)
-    assert last_touch(checkout).last_substantive_sha == bump
 
 
 @pytest.mark.parametrize(

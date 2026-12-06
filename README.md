@@ -358,12 +358,11 @@ Run `python scripts/last_touch.py REPO [REPO ...]` or
 `python scripts/last_touch.py --root DIR --since-days 90` to print a TSV summary.
 The command examines up to 500 non-merge commits, skipping commits that only
 touch housekeeping files such as the root README or agent notes. A dependency
-bump needs a matching subject and can touch only lockfiles and paired manifests.
-Each changed manifest needs a changed lockfile from the same ecosystem in the
-same directory. The command compares the manifest with its first-parent
-version and skips the commit only when the comparison confirms that all
-manifest edits are confined to dependency declarations. Added, deleted, or
-unreadable manifests and changes to a Gemfile count as activity.
+bump counts as housekeeping only if its subject matches the dependency pattern
+and every changed path is a lockfile. Lockfiles may appear in any directory.
+Lockfile type or executable-bit changes count as real work. A bump that also
+edits a manifest counts as real work, so a repository whose latest commits are
+such bumps can look more recently active than it is.
 For a docs-only commit, the subject must begin with `docs:` or `docs(scope):`
 in any letter case, with an optional `!` before the colon. Every changed path
 must be a housekeeping path, a file ending in `.md`, `.mdx`, or `.rst`, or a
