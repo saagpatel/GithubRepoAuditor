@@ -244,6 +244,12 @@ def test_dependency_bump_editing_a_manifest_and_lockfile_is_substantive(
         ("chore(deps): bump package", ("package.json",)),
         ("chore(deps): bump package", ("uv.lock", "README.md")),
         ("chore(depscheck): run audit", ("package-lock.json",)),
+        ("bump lodash from 4.17.20 to 4.17.21", ("package-lock.json",)),
+        ("Bump version to 1.2.3", ("Cargo.lock",)),
+        ("Bump the copyright year", ("package-lock.json",)),
+        ("fix(deps-resolver): handle cycles", ("yarn.lock",)),
+        ("fix(deps): parse yarn berry fixtures", ("tests/fixtures/yarn.lock",)),
+        ("chore(deps): refresh testdata", ("pkg/testdata/go.sum",)),
     ],
 )
 def test_dependency_subject_and_paths_must_both_match(
@@ -258,6 +264,27 @@ def test_dependency_bump_inside_agent_notes_stays_housekeeping() -> None:
     )
     assert kind == "housekeeping"
     assert "touches only" in reason
+
+
+@pytest.mark.parametrize(
+    "subject, paths",
+    [
+        (
+            "Bump lodash from 4.17.20 to 4.17.21 in /frontend",
+            ("frontend/package-lock.json",),
+        ),
+        (
+            "Bump the npm_and_yarn group across 1 directory with 2 updates",
+            ("package-lock.json",),
+        ),
+        ("chore(deps-dev): bump vitest", ("pnpm-lock.yaml",)),
+        ("build(deps)!: bump next", ("package-lock.json", "backend/uv.lock")),
+    ],
+)
+def test_dependabot_style_lockfile_bumps_are_housekeeping(
+    subject: str, paths: tuple[str, ...]
+) -> None:
+    assert classify_commit(paths, subject)[0] == "housekeeping"
 
 
 def test_root_commit_adding_manifest_and_lockfile_is_substantive(

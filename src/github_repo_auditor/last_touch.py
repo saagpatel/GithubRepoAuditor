@@ -58,7 +58,12 @@ _LOCKFILES = {
 }
 _FILE_MODES = {"100644", "100755"}
 _DEPENDENCY_SUBJECT = re.compile(
-    r"^(?:(?:chore|build|fix)\(deps(?:-[^()\s]+)?\)!?:|Bump \S)"
+    r"^(?:(?:chore|build|fix)\(deps(?:-dev)?\)!?:"
+    r"|Bump \S+ from \S+ to \S+|Bump the \S+ group )"
+)
+# Lockfiles inside test fixtures are test data, not dependency state.
+_FIXTURE_DIRECTORIES = frozenset(
+    {"test", "tests", "testdata", "fixtures", "__fixtures__"}
 )
 _DOCS_SUBJECT = re.compile(r"^docs(?:\([^()\r\n]+\))?!?:", re.IGNORECASE | re.ASCII)
 
@@ -105,7 +110,12 @@ def classify_commit(
 
     ordered_paths = sorted(changed)
     if _DEPENDENCY_SUBJECT.match(subject):
-        lockfiles = {path for path in changed if path.rsplit("/", 1)[-1] in _LOCKFILES}
+        lockfiles = {
+            path
+            for path in changed
+            if path.rsplit("/", 1)[-1] in _LOCKFILES
+            and _FIXTURE_DIRECTORIES.isdisjoint(path.split("/")[:-1])
+        }
         if lockfiles and not (
             (changed - lockfiles) or changed.intersection(non_regular_paths)
         ):

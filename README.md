@@ -358,8 +358,13 @@ Run `python scripts/last_touch.py REPO [REPO ...]` or
 `python scripts/last_touch.py --root DIR --since-days 90` to print a TSV summary.
 The command examines up to 500 non-merge commits, skipping commits that only
 touch housekeeping files such as the root README or agent notes. A dependency
-bump counts as housekeeping only if its subject matches the dependency pattern
-and every changed path is a lockfile. Lockfiles may appear in any directory.
+bump counts as housekeeping on dependency grounds only if its subject is
+`chore(deps):`, `build(deps):` or `fix(deps):` (or the same with `deps-dev`, and
+an optional `!`), or Dependabot's `Bump X from A to B` or `Bump the X group ...`,
+and every changed path is a lockfile. Lockfiles may appear in any directory
+except under a `test`, `tests`, `testdata`, `fixtures` or `__fixtures__`
+directory, where they count as real work. Commits that touch only housekeeping
+paths, such as files under `.claude/`, are skipped whatever their subject.
 Lockfile type or executable-bit changes count as real work. A bump that also
 edits a manifest counts as real work, so a repository whose latest commits are
 such bumps can look more recently active than it is.
