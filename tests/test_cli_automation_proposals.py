@@ -26,6 +26,7 @@ from github_repo_auditor.automation_proposals import (
     load_proposals,
     save_proposals,
 )
+from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
 
 NOW = "2026-04-14T12:00:00+00:00"
 
@@ -63,9 +64,16 @@ def test_list_proposals_empty(monkeypatch, tmp_path, capsys) -> None:
     assert "No bounded-automation proposals in the queue." in capsys.readouterr().err
 
 
-def test_propose_records_source_snapshot_on_both_actions(monkeypatch, tmp_path) -> None:
-    truth = {
-        "schema_version": "fixture-version",
+@pytest.fixture
+def eligible_truth(monkeypatch):
+    report = SimpleNamespace(
+        operator_summary={"decision_quality_v1": {"decision_quality_status": "trusted"}}
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.app.automation_proposals.refresh_latest_report_state",
+        lambda *_: (None, {}, report),
+    )
+    return {
         "generated_at": NOW,
         "projects": [
             {
@@ -78,14 +86,13 @@ def test_propose_records_source_snapshot_on_both_actions(monkeypatch, tmp_path) 
             }
         ],
     }
-    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(truth))
-    report = SimpleNamespace(
-        operator_summary={"decision_quality_v1": {"decision_quality_status": "trusted"}}
-    )
-    monkeypatch.setattr(
-        "github_repo_auditor.app.automation_proposals.refresh_latest_report_state",
-        lambda *_: (None, {}, report),
-    )
+
+
+def test_propose_records_source_snapshot_on_both_actions(
+    monkeypatch, tmp_path, eligible_truth
+) -> None:
+    eligible_truth["schema_version"] = SCHEMA_VERSION
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(eligible_truth))
     _run(monkeypatch, tmp_path, "--propose-automation")
 
     proposals = load_proposals(tmp_path / "pending-proposals.json")
@@ -93,8 +100,28 @@ def test_propose_records_source_snapshot_on_both_actions(monkeypatch, tmp_path) 
         ACTION_CONTEXT_PR,
         ACTION_CATALOG_SEED,
     ]
-    assert all(p.truth_schema_version == "fixture-version" for p in proposals)
+    assert all(p.truth_schema_version == SCHEMA_VERSION for p in proposals)
     assert all(p.truth_generated_at == NOW for p in proposals)
+
+
+@pytest.mark.parametrize(
+    "version_field",
+    [{}, {"schema_version": ""}, {"schema_version": 1}, {"schema_version": "0.99.0"}],
+    ids=["missing", "empty", "non-string", "unknown"],
+)
+def test_propose_refuses_unsupported_snapshot(
+    monkeypatch, tmp_path, capsys, eligible_truth, version_field
+) -> None:
+    queue = _seed(tmp_path, STATUS_APPROVED)
+    original_queue = queue.read_bytes()
+    (tmp_path / "portfolio-truth-latest.json").write_text(
+        json.dumps(eligible_truth | version_field)
+    )
+
+    _run(monkeypatch, tmp_path, "--propose-automation")
+
+    assert queue.read_bytes() == original_queue
+    assert "schema_version" in capsys.readouterr().err
 
 
 def test_list_proposals_populated(monkeypatch, tmp_path, capsys) -> None:

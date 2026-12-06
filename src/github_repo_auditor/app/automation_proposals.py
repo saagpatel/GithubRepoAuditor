@@ -73,6 +73,7 @@ def run_automation_proposals_mode(args) -> None:
         return
 
     if getattr(args, "propose_automation", False):
+        from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION
         from github_repo_auditor.weekly_command_center import (
             load_latest_portfolio_truth,
         )
@@ -81,6 +82,12 @@ def run_automation_proposals_mode(args) -> None:
         if not truth:
             print_warning(
                 "No portfolio truth snapshot found. Run --portfolio-truth first."
+            )
+            return
+        version = truth.get("schema_version")
+        if version != SCHEMA_VERSION:
+            print_warning(
+                f"Proposal generation requires portfolio truth schema_version {SCHEMA_VERSION}."
             )
             return
         try:
@@ -103,7 +110,7 @@ def run_automation_proposals_mode(args) -> None:
                 action_type=action_type,
                 created_at=now,
                 existing=merged,
-                truth_schema_version=truth.get("schema_version", ""),
+                truth_schema_version=version,
                 truth_generated_at=truth.get("generated_at", ""),
             )
         save_proposals(proposals_path, merged)
