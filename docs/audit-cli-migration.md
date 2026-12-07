@@ -117,4 +117,6 @@ flags). Run `audit <username> --help` for the full flat-form flag reference.
 
 Workspace commands no longer default to a folder on one particular machine: `audit report --portfolio-truth`, context recovery, proposal execution, the cohort planner, restart packets and the seam linter all need `--workspace-root PATH`, and exit 2 with a clear message without it.
 
+The README examples will be updated to include `--workspace-root` after the other open PR lands.
+
 **Pinned automation:** older versions of `audit report` reject `--workspace-root`, and this version requires it. Any job pinned to an older auditor must add `--workspace-root` in the same change that bumps its pin, never one without the other.

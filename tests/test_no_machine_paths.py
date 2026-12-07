@@ -12,6 +12,22 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_sample_workspace_guide_documents_offline_markdown_behavior() -> None:
+    guide = (REPO_ROOT / "docs/SAMPLE-WORKSPACE.md").read_text(encoding="utf-8")
+    assert (
+        "Offline mode skips the Markdown reports `project-registry.md` and "
+        "`PORTFOLIO-AUDIT-REPORT.md`."
+    ) in guide
+
+
+def test_cli_migration_guide_records_readme_follow_up() -> None:
+    guide = (REPO_ROOT / "docs/audit-cli-migration.md").read_text(encoding="utf-8")
+    assert (
+        "The README examples will be updated to include `--workspace-root` after "
+        "the other open PR lands."
+    ) in guide
+
+
 def test_source_text_has_no_machine_paths() -> None:
     forbidden = re.compile(r'/Users/|-Users-|Path\.home\(\)\s*/\s*"Projects"')
     matches = []
