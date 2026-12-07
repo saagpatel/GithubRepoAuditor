@@ -2213,6 +2213,9 @@ def main() -> None:
     cli_output_dir = getattr(args, "output_dir", None)
     if cli_output_dir is None:
         args.output_dir = DEFAULT_OUTPUT_DIR
+    offline = getattr(args, "portfolio_truth_offline", False)
+    if offline and not getattr(args, "portfolio_truth", False):
+        parser.error("--portfolio-truth-offline requires --portfolio-truth.")
 
     # ── Subcommand: serve ────────────────────────────────────────────
     subcommand = getattr(args, "_subcommand", None)
@@ -2244,11 +2247,13 @@ def main() -> None:
     mode_state = validate_cli_mode_args(args, parser.error)
     portfolio_truth_mode = mode_state.portfolio_truth_mode
     portfolio_context_recovery_mode = mode_state.portfolio_context_recovery_mode
-    if portfolio_truth_mode and getattr(args, "portfolio_truth_offline", False):
+    if offline:
+        from github_repo_auditor.portfolio_truth_publish import CANONICAL_OUTPUT_DIR
+
         if not cli_output_dir:
             parser.error("--portfolio-truth-offline requires an explicit --output-dir.")
         output_dir = Path(cli_output_dir).expanduser().resolve()
-        canonical_dir = Path(DEFAULT_OUTPUT_DIR).resolve()
+        canonical_dir = CANONICAL_OUTPUT_DIR.resolve()
         if output_dir == canonical_dir or (
             canonical_dir.exists()
             and output_dir.exists()

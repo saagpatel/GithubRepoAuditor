@@ -124,11 +124,43 @@ def test_offline_truth_requires_an_explicit_output_dir(
     assert not offline_report.exists()
 
 
+@pytest.mark.parametrize("subcommand", ["report", None], ids=["report", "flat"])
+def test_offline_flag_requires_portfolio_truth(
+    offline_report: Path,
+    subcommand: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        "github_repo_auditor.cli._run_main_audit_cycle", _reject_live_lookup
+    )
+    argv = ["audit", "sample-user", "--portfolio-truth-offline"]
+    if subcommand is not None:
+        argv.insert(1, subcommand)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 2
+    assert "--portfolio-truth-offline requires --portfolio-truth." in (
+        capsys.readouterr().err
+    )
+    assert not offline_report.exists()
+
+
 @pytest.mark.parametrize("output_arg", ["output", "./output", "absolute", "alias"])
 def test_offline_truth_refuses_canonical_output_dir(
-    offline_report: Path, output_arg: str, capsys: pytest.CaptureFixture[str]
+    offline_report: Path,
+    output_arg: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     canonical_dir = offline_report.with_name("output")
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish.CANONICAL_OUTPUT_DIR",
+        canonical_dir,
+    )
     canonical_dir.mkdir()
     latest = canonical_dir / TRUTH_LATEST_FILENAME
     latest.write_text("canonical truth\n")
@@ -146,6 +178,28 @@ def test_offline_truth_refuses_canonical_output_dir(
     assert "canonical output directory" in capsys.readouterr().err
     assert latest.read_text() == "canonical truth\n"
     assert not Path("configured-output").exists()
+
+
+def test_offline_truth_refuses_real_canonical_output_from_another_cwd(
+    offline_report: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    canonical_dir = Path(__file__).resolve().parents[1] / "output"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "github_repo_auditor.cli._run_portfolio_truth_mode",
+        lambda _: pytest.fail("Dispatch would publish into the canonical directory"),
+    )
+    sys.argv.extend(["--output-dir", str(canonical_dir)])
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 2
+    assert "canonical output directory" in capsys.readouterr().err
+    assert not offline_report.exists()
 
 
 def test_offline_truth_skips_workspace_markdown(
@@ -235,6 +289,43 @@ def test_offline_truth_uses_verified_snapshot_then_prior_context(
     published = json.loads(latest.read_text())
     assert published["inputs"]["notion"]["mode"] == "carried-forward"
     assert published["projects"][0]["advisory"]["notion_portfolio_call"] == "Maintain"
+
+
+def test_offline_truth_drops_prior_notion_context_from_another_workspace(
+    offline_report: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sys.argv.extend(["--output-dir", str(offline_report)])
+    snapshot = tmp_path / "notion.json"
+    _write_verified_snapshot(snapshot, datetime.now(timezone.utc))
+    monkeypatch.setenv("GHRA_NOTION_SNAPSHOT_PATH", str(snapshot))
+    other_workspace = tmp_path / "other-projects"
+    other_project = other_workspace / "sample"
+    other_project.mkdir(parents=True)
+    (other_project / "README.md").write_text("# Another sample\n")
+
+    latest = offline_report / TRUTH_LATEST_FILENAME
+    main()
+    prior = json.loads(latest.read_text())
+    assert prior["projects"][0]["advisory"]["notion_portfolio_call"] == "Maintain"
+    snapshot.unlink()
+    sys.argv.extend(["--workspace-root", str(other_workspace)])
+
+    main()
+
+    published = json.loads(latest.read_text())
+    assert published["workspace_root"] == str(other_workspace.resolve())
+    assert published["projects"][0]["identity"]["display_name"] == "sample"
+    assert not published["projects"][0]["advisory"]["notion_portfolio_call"]
+    assert published["inputs"]["notion"] == {
+        "mode": "unavailable",
+        "observed_at": None,
+        "carried_from_generated_at": None,
+    }
+    assert "Skipped prior Notion advisory" in caplog.text
+    assert "different workspace" in caplog.text
 
 
 def test_offline_truth_guards_against_uncarryable_notion_drop(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import stat
 import tempfile
@@ -40,7 +41,10 @@ from github_repo_auditor.portfolio_truth_sources import (
     checkout_collision_paths,
     workspace_exclusion_reason,
 )
-from github_repo_auditor.portfolio_truth_types import truth_latest_path
+from github_repo_auditor.portfolio_truth_types import (
+    DEFAULT_OUTPUT_DIR,
+    truth_latest_path,
+)
 from github_repo_auditor.portfolio_truth_validate import (
     canonicalize_prior_security_truth_payload,
     validate_portfolio_report_markdown,
@@ -56,6 +60,8 @@ from github_repo_auditor.project_registry import (
     build_project_registry,
     load_source_paths,
 )
+
+logger = logging.getLogger(__name__)
 
 _PORTFOLIO_TRUTH_IN_PROCESS_LOCK = threading.Lock()
 
@@ -303,6 +309,7 @@ def _portfolio_truth_publication_lock(latest_path: Path) -> Iterator[None]:
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+CANONICAL_OUTPUT_DIR = _REPO_ROOT / DEFAULT_OUTPUT_DIR
 _CONFIG_DIR = _REPO_ROOT / "config"
 _PUBLISH_JOURNAL_NAME = ".portfolio-truth-publish-journal.json"
 
@@ -342,6 +349,36 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
     return json.dumps(registry, indent=2) + "\n"
 
 
+def _workspace_root_comparison_issue(
+    prior_root: object, workspace_root: Path
+) -> str | None:
+    if not isinstance(prior_root, str) or not prior_root.strip():
+        return "prior_workspace_unknown"
+    try:
+        if (
+            Path(prior_root).expanduser().resolve()
+            != workspace_root.expanduser().resolve()
+        ):
+            return "workspace_root_changed"
+    except (OSError, RuntimeError, ValueError):
+        return "workspace_root_unavailable"
+    return None
+
+
+def _prior_notion_workspace_issue(
+    latest_path: Path, workspace_root: Path
+) -> str | None:
+    try:
+        prior = json.loads(latest_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "prior_snapshot_missing"
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return "prior_snapshot_unreadable"
+    if not isinstance(prior, dict):
+        return "prior_snapshot_unreadable"
+    return _workspace_root_comparison_issue(prior.get("workspace_root"), workspace_root)
+
+
 def _workspace_inventory_gap(
     latest_path: Path,
     *,
@@ -369,17 +406,11 @@ def _workspace_inventory_gap(
     if not isinstance(prior, dict):
         return None, "prior_snapshot_malformed"
 
-    prior_root = prior.get("workspace_root")
-    if not isinstance(prior_root, str) or not prior_root:
-        return None, "prior_workspace_unknown"
-    try:
-        if (
-            Path(prior_root).expanduser().resolve()
-            != workspace_root.expanduser().resolve()
-        ):
-            return None, "workspace_root_changed"
-    except (OSError, RuntimeError):
-        return None, "workspace_root_unavailable"
+    workspace_issue = _workspace_root_comparison_issue(
+        prior.get("workspace_root"), workspace_root
+    )
+    if workspace_issue is not None:
+        return None, workspace_issue
 
     generated_at = prior.get("generated_at")
     prior_projects = prior.get("projects")
@@ -681,12 +712,34 @@ def _publish_portfolio_truth_locked(
         path for path in (registry_output, portfolio_report_output) if path is not None
     )
     _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
-    notion_context_fallback = (
-        load_prior_notion_context(latest_path)
-        if include_notion and (allow_empty_notion or not include_live_notion)
+    prior_notion_workspace_issue = (
+        _prior_notion_workspace_issue(latest_path, workspace_root)
+        if include_notion and not include_live_notion
         else None
     )
-    prior_notion_generated_at = resolve_notion_origin(latest_path)
+    if prior_notion_workspace_issue == "workspace_root_changed":
+        logger.warning(
+            "Skipped prior Notion advisory because the prior snapshot is from "
+            "a different workspace."
+        )
+    elif prior_notion_workspace_issue not in (None, "prior_snapshot_missing"):
+        logger.warning(
+            "Skipped prior Notion advisory because the prior workspace root "
+            "could not be verified (%s).",
+            prior_notion_workspace_issue,
+        )
+    notion_context_fallback = (
+        load_prior_notion_context(latest_path)
+        if prior_notion_workspace_issue is None
+        and include_notion
+        and (allow_empty_notion or not include_live_notion)
+        else None
+    )
+    prior_notion_generated_at = (
+        resolve_notion_origin(latest_path)
+        if prior_notion_workspace_issue is None
+        else None
+    )
     prior_security_evidence = (
         _load_prior_security_alerts(
             latest_path,
@@ -803,13 +856,15 @@ def _publish_portfolio_truth_locked(
 
     snapshot_stamp = build_result.snapshot.generated_at.strftime("%Y-%m-%dT%H%M%SZ")
     snapshot_path = output_dir / f"portfolio-truth-{snapshot_stamp}.json"
-    _guard_against_notion_context_drop(
-        build_result.snapshot.source_summary,
-        latest_path=latest_path,
-        include_notion=include_notion,
-        include_live_notion=include_live_notion,
-        allow_empty_notion=allow_empty_notion,
-    )
+    # Notion rows from a different workspace are outside this run's drop guard.
+    if prior_notion_workspace_issue != "workspace_root_changed":
+        _guard_against_notion_context_drop(
+            build_result.snapshot.source_summary,
+            latest_path=latest_path,
+            include_notion=include_notion,
+            include_live_notion=include_live_notion,
+            allow_empty_notion=allow_empty_notion,
+        )
     latest_name = latest_path.name
     snapshot_json = (
         json.dumps(build_result.snapshot.to_dict(), indent=2, sort_keys=True) + "\n"
