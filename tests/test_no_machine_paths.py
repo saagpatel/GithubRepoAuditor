@@ -96,13 +96,13 @@ def test_sample_portfolio_truth_with_empty_home(
         registry["warnings"]["memory_source"]
         == "Skipped: memory_dir is not configured."
     )
-    markdown_outputs = [
-        workspace_root / "project-registry.md",
-        workspace_root / "PORTFOLIO-AUDIT-REPORT.md",
-    ]
-    for path in [*output_dir.rglob("*"), *markdown_outputs]:
+    assert not (workspace_root / "project-registry.md").exists()
+    assert not (workspace_root / "PORTFOLIO-AUDIT-REPORT.md").exists()
+    for path in output_dir.rglob("*"):
         if path.is_dir():
             continue
         content = path.read_text(encoding="utf-8")
+        # The synthetic workspace itself may live under the real home in a sandbox.
+        content = content.replace(str(workspace_root.resolve()), "./projects")
         for forbidden in (real_home, ".claude/projects", "-Users-"):
             assert forbidden not in content, path.name

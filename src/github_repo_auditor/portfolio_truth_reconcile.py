@@ -904,6 +904,7 @@ def build_materialization_context(
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
     include_live_notion: bool = True,
+    allow_empty_workspace: bool = True,
     notion_context_fallback: dict[str, dict[str, str]] | None = None,
     now: datetime | None = None,
     release_count_by_name: dict[str, int] | None = None,
@@ -943,6 +944,11 @@ def build_materialization_context(
         exclusion_counts=exclusion_counts,
         checkout_collisions=checkout_collisions,
     )
+    if not workspace_projects and not allow_empty_workspace:
+        raise ValueError(
+            f"No projects discovered in workspace {workspace_root}. "
+            "Pass --allow-empty-workspace to publish anyway."
+        )
     workspace_projects = _merge_supplementary_discoveries(
         discovered=workspace_projects,
         supplementary=_cataloged_supplementary_projects(
@@ -1013,6 +1019,7 @@ def build_portfolio_truth_snapshot(
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
     include_live_notion: bool = True,
+    allow_empty_workspace: bool = True,
     notion_context_fallback: dict[str, dict[str, str]] | None = None,
     now: datetime | None = None,
     release_count_by_name: dict[str, int] | None = None,
@@ -1035,6 +1042,7 @@ def build_portfolio_truth_snapshot(
         legacy_registry_path=legacy_registry_path,
         include_notion=include_notion,
         include_live_notion=include_live_notion,
+        allow_empty_workspace=allow_empty_workspace,
         notion_context_fallback=notion_context_fallback,
         now=now,
         release_count_by_name=release_count_by_name,

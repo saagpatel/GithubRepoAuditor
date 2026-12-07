@@ -64,8 +64,8 @@ _PORTFOLIO_TRUTH_IN_PROCESS_LOCK = threading.Lock()
 class PortfolioTruthPublishResult:
     snapshot_path: Path
     latest_path: Path
-    registry_output: Path
-    portfolio_report_output: Path
+    registry_output: Path | None
+    portfolio_report_output: Path | None
     project_count: int
     registry_changed: bool
     report_changed: bool
@@ -527,12 +527,13 @@ def publish_portfolio_truth(
     *,
     workspace_root: Path,
     output_dir: Path,
-    registry_output: Path,
-    portfolio_report_output: Path,
+    registry_output: Path | None,
+    portfolio_report_output: Path | None,
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
     include_live_notion: bool = True,
+    allow_empty_workspace: bool = False,
     allow_empty_notion: bool = False,
     release_count_by_name: dict[str, int] | None = None,
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
@@ -596,6 +597,7 @@ def publish_portfolio_truth(
             legacy_registry_path=legacy_registry_path,
             include_notion=include_notion,
             include_live_notion=include_live_notion,
+            allow_empty_workspace=allow_empty_workspace,
             allow_empty_notion=allow_empty_notion,
             release_count_by_name=release_count_by_name,
             degraded_dimensions_by_name=degraded_dimensions_by_name,
@@ -618,12 +620,13 @@ def _publish_portfolio_truth_locked(
     *,
     workspace_root: Path,
     output_dir: Path,
-    registry_output: Path,
-    portfolio_report_output: Path,
+    registry_output: Path | None,
+    portfolio_report_output: Path | None,
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
     include_live_notion: bool = True,
+    allow_empty_workspace: bool = False,
     allow_empty_notion: bool = False,
     release_count_by_name: dict[str, int] | None = None,
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
@@ -673,13 +676,10 @@ def _publish_portfolio_truth_locked(
     latest_path = truth_latest_path(output_dir)
     project_registry_path = output_dir / "project-registry.json"
     cohort_transition_path = output_dir / PORTFOLIO_COHORT_TRANSITION_FILENAME
-    allowed_targets = {
-        latest_path,
-        registry_output,
-        portfolio_report_output,
-        project_registry_path,
-        cohort_transition_path,
-    }
+    allowed_targets = {latest_path, project_registry_path, cohort_transition_path}
+    allowed_targets.update(
+        path for path in (registry_output, portfolio_report_output) if path is not None
+    )
     _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
     notion_context_fallback = (
         load_prior_notion_context(latest_path)
@@ -715,6 +715,7 @@ def _publish_portfolio_truth_locked(
             legacy_registry_path=legacy_registry_path,
             include_notion=include_notion,
             include_live_notion=include_live_notion,
+            allow_empty_workspace=allow_empty_workspace,
             notion_context_fallback=notion_context_fallback,
             release_count_by_name=release_count_by_name,
             degraded_dimensions_by_name=degraded_dimensions_by_name,
@@ -816,30 +817,24 @@ def _publish_portfolio_truth_locked(
     project_registry_json = _build_project_registry_json(
         build_result.snapshot, include_notion=include_notion and include_live_notion
     )
-    registry_markdown = render_registry_markdown(build_result.snapshot)
-    report_markdown = render_portfolio_report_markdown(
-        build_result.snapshot, latest_name
-    )
-
-    validate_registry_markdown(registry_markdown, build_result.snapshot)
-    validate_portfolio_report_markdown(report_markdown)
-
     targets = {
         snapshot_path: snapshot_json,
         latest_path: snapshot_json,
-        registry_output: registry_markdown,
-        portfolio_report_output: report_markdown,
-        project_registry_path: project_registry_json,
     }
-    changed: dict[Path, bool] = {
-        registry_output: _content_changed(registry_output, registry_markdown),
-        portfolio_report_output: _content_changed(
-            portfolio_report_output, report_markdown
-        ),
-        snapshot_path: True,
-        latest_path: True,
-        project_registry_path: True,
-    }
+    registry_changed = report_changed = False
+    if registry_output is not None:
+        registry_markdown = render_registry_markdown(build_result.snapshot)
+        validate_registry_markdown(registry_markdown, build_result.snapshot)
+        targets[registry_output] = registry_markdown
+        registry_changed = _content_changed(registry_output, registry_markdown)
+    if portfolio_report_output is not None:
+        report_markdown = render_portfolio_report_markdown(
+            build_result.snapshot, latest_name
+        )
+        validate_portfolio_report_markdown(report_markdown)
+        targets[portfolio_report_output] = report_markdown
+        report_changed = _content_changed(portfolio_report_output, report_markdown)
+    targets[project_registry_path] = project_registry_json
     if build_result.cohort_transition is not None:
         targets[cohort_transition_path] = _build_cohort_transition_json(
             build_result.cohort_transition,
@@ -852,7 +847,6 @@ def _publish_portfolio_truth_locked(
                 else None
             ),
         )
-        changed[cohort_transition_path] = True
     temp_files = {path: _stage_text(path, content) for path, content in targets.items()}
     backups = {
         path: (_stage_bytes(path, path.read_bytes()) if path.exists() else None)
@@ -882,9 +876,8 @@ def _publish_portfolio_truth_locked(
             if prior_security_evidence is not None:
                 _verify_prior_security_evidence_current(prior_security_evidence)
             for path, staged in temp_files.items():
-                if (
-                    path in {registry_output, portfolio_report_output}
-                    and not changed[path]
+                if (path == registry_output and not registry_changed) or (
+                    path == portfolio_report_output and not report_changed
                 ):
                     continue
                 staged.replace(path)
@@ -904,8 +897,8 @@ def _publish_portfolio_truth_locked(
         registry_output=registry_output,
         portfolio_report_output=portfolio_report_output,
         project_count=len(build_result.snapshot.projects),
-        registry_changed=changed[registry_output],
-        report_changed=changed[portfolio_report_output],
+        registry_changed=registry_changed,
+        report_changed=report_changed,
         project_registry_path=project_registry_path,
         checkout_collision_group_count=int(collision_summary["group_count"]),
         checkout_authority_unknown_count=int(

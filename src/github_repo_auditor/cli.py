@@ -524,9 +524,11 @@ def _build_report_subparser(subparsers: argparse._SubParsersAction) -> None:  # 
         help="Generate exports, campaign packets, and writeback actions",
         description=(
             "Portfolio truth, Excel workbooks, campaigns, writebacks, and context recovery.\n\n"
-            "Supply --workspace-root PATH for portfolio truth, context recovery, or proposal execution.\n"
-            "Use --portfolio-truth-offline with --portfolio-truth and an explicit --output-dir "
-            "to skip live GitHub and Notion lookups."
+            "Supply an existing directory with --workspace-root PATH for portfolio truth, "
+            "context recovery, or proposal execution.\n"
+            "Use --portfolio-truth-offline with a separate --output-dir to skip live GitHub "
+            "and Notion lookups and Markdown outputs.\n"
+            "Use --allow-empty-workspace to publish when discovery finds no projects."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -971,7 +973,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--portfolio-truth-offline",
         action="store_true",
-        help="Skip live GitHub and Notion lookups for portfolio truth (requires --output-dir)",
+        help="Skip live GitHub and Notion lookups and Markdown outputs (requires a separate --output-dir)",
+    )
+    parser.add_argument(
+        "--allow-empty-workspace",
+        action="store_true",
+        help="Allow portfolio truth publication when workspace discovery finds no projects",
     )
     parser.add_argument(
         "--registry-output",
@@ -2240,7 +2247,18 @@ def main() -> None:
     if portfolio_truth_mode and getattr(args, "portfolio_truth_offline", False):
         if not cli_output_dir:
             parser.error("--portfolio-truth-offline requires an explicit --output-dir.")
-        args.output_dir = cli_output_dir
+        output_dir = Path(cli_output_dir).expanduser().resolve()
+        canonical_dir = Path(DEFAULT_OUTPUT_DIR).resolve()
+        if output_dir == canonical_dir or (
+            canonical_dir.exists()
+            and output_dir.exists()
+            and output_dir.samefile(canonical_dir)
+        ):
+            parser.error(
+                f"--portfolio-truth-offline cannot write to the canonical output directory {canonical_dir}. "
+                "Choose a separate --output-dir."
+            )
+        args.output_dir = str(output_dir)
 
     if getattr(args, "reset_prefs", False):
         from github_repo_auditor.operator_prefs import prefs_path, reset_prefs

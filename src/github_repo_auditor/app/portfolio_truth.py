@@ -186,11 +186,12 @@ def run_portfolio_truth_mode(args: Any) -> None:
         result = publish_portfolio_truth(
             workspace_root=workspace_root,
             output_dir=output_dir,
-            registry_output=registry_output,
-            portfolio_report_output=portfolio_report_output,
+            registry_output=None if offline else registry_output,
+            portfolio_report_output=None if offline else portfolio_report_output,
             catalog_path=Path(args.catalog) if args.catalog else None,
             legacy_registry_path=legacy_registry_path,
             include_live_notion=not offline,
+            allow_empty_workspace=getattr(args, "allow_empty_workspace", False),
             allow_empty_notion=getattr(
                 args, "portfolio_truth_allow_empty_notion", False
             ),
@@ -213,15 +214,19 @@ def run_portfolio_truth_mode(args: Any) -> None:
         raise SystemExit(str(exc)) from exc
     print_info(f"Portfolio truth snapshot: {result.latest_path}")
     print_info(f"Portfolio truth history snapshot: {result.snapshot_path}")
-    print_info(f"Project registry compatibility output: {result.registry_output}")
-    print_info(
-        f"Portfolio audit compatibility output: {result.portfolio_report_output}"
-    )
-    print_info(
-        f"Portfolio truth generated for {result.project_count} projects "
-        f"(registry {'updated' if result.registry_changed else 'unchanged'}, "
-        f"report {'updated' if result.report_changed else 'unchanged'})"
-    )
+    if offline:
+        print_info("Skipped Markdown compatibility outputs in offline mode.")
+        print_info(f"Portfolio truth generated for {result.project_count} projects")
+    else:
+        print_info(f"Project registry compatibility output: {result.registry_output}")
+        print_info(
+            f"Portfolio audit compatibility output: {result.portfolio_report_output}"
+        )
+        print_info(
+            f"Portfolio truth generated for {result.project_count} projects "
+            f"(registry {'updated' if result.registry_changed else 'unchanged'}, "
+            f"report {'updated' if result.report_changed else 'unchanged'})"
+        )
     print_info(
         "Checkout authority: "
         f"{getattr(result, 'checkout_collision_group_count', 0)} same-origin groups, "

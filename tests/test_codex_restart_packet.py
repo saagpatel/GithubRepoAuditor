@@ -120,6 +120,7 @@ def test_restart_packet_prioritizes_dirty_operating_repos(tmp_path: Path) -> Non
             {
                 "schema_version": "0.5.0",
                 "generated_at": "2026-06-07T08:32:03+00:00",
+                "workspace_root": str(workspace),
                 "warnings": [],
                 "projects": [],
             }

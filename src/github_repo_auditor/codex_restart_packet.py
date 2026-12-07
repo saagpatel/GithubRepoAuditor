@@ -192,16 +192,33 @@ def _truth_counts(
     return dict(sorted(counts.items()))
 
 
-def load_truth_summary(truth_path: Path) -> dict[str, Any]:
+def load_truth_summary(truth_path: Path, *, workspace_root: Path) -> dict[str, Any]:
+    unavailable = {
+        "path": str(truth_path),
+        "available": False,
+        "generated_at": "",
+        "project_count": 0,
+    }
     if not truth_path.exists():
         return {
-            "path": str(truth_path),
-            "available": False,
-            "generated_at": "",
-            "project_count": 0,
+            **unavailable,
             "warnings": [f"{TRUTH_LATEST_FILENAME} not found"],
         }
     data = json.loads(truth_path.read_text())
+    recorded_root = data.get("workspace_root")
+    resolved_root = (
+        Path(recorded_root).expanduser().resolve()
+        if isinstance(recorded_root, str) and recorded_root.strip()
+        else None
+    )
+    if resolved_root != workspace_root:
+        return {
+            **unavailable,
+            "warnings": [
+                f"Truth workspace_root is {resolved_root or '(missing)'}, "
+                f"requested workspace root is {workspace_root}."
+            ],
+        }
     projects = data.get("projects", [])
     return {
         "path": str(truth_path),
@@ -284,7 +301,7 @@ def build_restart_packet(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "workspace_root": str(workspace_root),
         "archive_exclusions": sorted(EXCLUDED_DIR_NAMES),
-        "truth": load_truth_summary(truth_path),
+        "truth": load_truth_summary(truth_path, workspace_root=workspace_root),
         "git_summary": _state_counts(states),
         "active_working_set": [
             {
@@ -323,7 +340,8 @@ def render_markdown(packet: dict[str, Any]) -> str:
             ]
         )
     else:
-        lines.append(f"- Missing: `{truth.get('path', '')}`")
+        lines.append(f"- Truth unavailable at `{truth.get('path', '')}`")
+        lines.extend(f"- {warning}" for warning in truth.get("warnings", []))
     lines.extend(
         [
             "",

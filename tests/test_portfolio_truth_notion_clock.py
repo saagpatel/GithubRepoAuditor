@@ -11,7 +11,10 @@ import pytest
 
 from github_repo_auditor import portfolio_truth_sources
 from github_repo_auditor.cli import main
-from github_repo_auditor.codex_restart_packet import build_restart_packet
+from github_repo_auditor.codex_restart_packet import (
+    build_restart_packet,
+    render_markdown,
+)
 from github_repo_auditor.portfolio_truth_publish import publish_portfolio_truth
 from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
 
@@ -64,6 +67,16 @@ def report_workspace(
         },
     )
     monkeypatch.setattr(
+        portfolio_truth_sources, "load_notion_project_context", lambda _: {}
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.notion_client.get_notion_token", lambda: None
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.app.portfolio_truth.load_live_repo_status_by_name",
+        lambda **_: None,
+    )
+    monkeypatch.setattr(
         sys,
         "argv",
         [
@@ -98,7 +111,7 @@ def offline_report(
         "github_repo_auditor.app.portfolio_truth.load_live_repo_status_by_name",
         _reject_live_lookup,
     )
-    return checkout / "output"
+    return checkout / "offline-output"
 
 
 def test_offline_truth_requires_an_explicit_output_dir(
@@ -111,12 +124,102 @@ def test_offline_truth_requires_an_explicit_output_dir(
     assert not offline_report.exists()
 
 
+@pytest.mark.parametrize("output_arg", ["output", "./output", "absolute", "alias"])
+def test_offline_truth_refuses_canonical_output_dir(
+    offline_report: Path, output_arg: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    canonical_dir = offline_report.with_name("output")
+    canonical_dir.mkdir()
+    latest = canonical_dir / TRUTH_LATEST_FILENAME
+    latest.write_text("canonical truth\n")
+    Path("audit-config.yaml").write_text("output_dir: configured-output\n")
+    if output_arg == "absolute":
+        output_arg = str(canonical_dir)
+    elif output_arg == "alias":
+        Path(output_arg).symlink_to(canonical_dir, target_is_directory=True)
+    sys.argv.extend(["--output-dir", output_arg])
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 2
+    assert "canonical output directory" in capsys.readouterr().err
+    assert latest.read_text() == "canonical truth\n"
+    assert not Path("configured-output").exists()
+
+
+def test_offline_truth_skips_workspace_markdown(
+    report_workspace: tuple[Path, Path],
+    offline_report: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, workspace = report_workspace
+    registry = workspace / "project-registry.md"
+    report = workspace / "PORTFOLIO-AUDIT-REPORT.md"
+    registry.write_text("live registry\n")
+    report.write_text("live report\n")
+    sys.argv.extend(["--output-dir", str(offline_report)])
+
+    main()
+
+    assert (offline_report / TRUTH_LATEST_FILENAME).is_file()
+    assert registry.read_text() == "live registry\n"
+    assert report.read_text() == "live report\n"
+    assert "Skipped Markdown" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("is_file", [False, True], ids=["missing", "file"])
+def test_portfolio_truth_requires_existing_workspace_directory(
+    report_workspace: tuple[Path, Path],
+    is_file: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    checkout, workspace = report_workspace
+    typo = workspace.with_name("projecst")
+    if is_file:
+        typo.write_text("not a directory\n")
+    sys.argv.extend(["--workspace-root", str(typo)])
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "--workspace-root must name an existing directory" in error
+    assert str(typo.resolve()) in error
+    assert typo.is_file() is is_file
+    assert not typo.is_dir()
+    assert not (checkout / "output").exists()
+
+
+def test_portfolio_truth_requires_opt_in_for_empty_workspace(
+    report_workspace: tuple[Path, Path],
+) -> None:
+    checkout, workspace = report_workspace
+    main()
+    latest = checkout / "output" / TRUTH_LATEST_FILENAME
+    prior = latest.read_bytes()
+    empty = workspace.with_name("empty")
+    empty.mkdir()
+    sys.argv.extend(["--workspace-root", str(empty)])
+
+    with pytest.raises(SystemExit, match="--allow-empty-workspace"):
+        main()
+
+    assert latest.read_bytes() == prior
+    assert not list(empty.iterdir())
+
+    sys.argv.append("--allow-empty-workspace")
+    main()
+    published = json.loads(latest.read_text())
+    assert published["workspace_root"] == str(empty.resolve())
+    assert published["projects"] == []
+
+
 def test_offline_truth_uses_verified_snapshot_then_prior_context(
     offline_report: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # An explicit spelling of the default directory is a valid opt-in.
-    Path("audit-config.yaml").write_text("output_dir: configured-output\n")
-    sys.argv.extend(["--output-dir", "output"])
+    sys.argv.extend(["--output-dir", str(offline_report)])
     snapshot = tmp_path / "notion.json"
     _write_verified_snapshot(snapshot, datetime.now(timezone.utc))
     monkeypatch.setenv("GHRA_NOTION_SNAPSHOT_PATH", str(snapshot))
@@ -148,24 +251,34 @@ def test_offline_truth_guards_against_uncarryable_notion_drop(
 
 
 def test_restart_packet_finds_default_report_publication(
-    report_workspace: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    report_workspace: tuple[Path, Path],
 ) -> None:
     checkout, workspace = report_workspace
-    monkeypatch.setattr(
-        portfolio_truth_sources, "load_notion_project_context", lambda _: {}
-    )
-    monkeypatch.setattr(
-        "github_repo_auditor.notion_client.get_notion_token", lambda: None
-    )
-    monkeypatch.setattr(
-        "github_repo_auditor.app.portfolio_truth.load_live_repo_status_by_name",
-        lambda **_: None,
-    )
     main()
 
     truth = build_restart_packet(workspace_root=workspace)["truth"]
     assert truth["available"] is True
     assert Path(truth["path"]) == checkout.resolve() / "output" / TRUTH_LATEST_FILENAME
+
+
+def test_restart_packet_rejects_truth_from_another_workspace(
+    report_workspace: tuple[Path, Path],
+) -> None:
+    checkout, workspace = report_workspace
+    other_workspace = workspace.with_name("other-projects")
+    other_workspace.mkdir()
+    main()
+
+    for truth_path in (None, checkout / "output" / TRUTH_LATEST_FILENAME):
+        packet = build_restart_packet(
+            workspace_root=other_workspace, truth_path=truth_path
+        )
+        truth = packet["truth"]
+        assert truth["available"] is False
+        assert truth["project_count"] == 0
+        assert str(workspace.resolve()) in truth["warnings"][0]
+        assert str(other_workspace.resolve()) in truth["warnings"][0]
+        assert truth["warnings"][0] in render_markdown(packet)
 
 
 def _write_verified_snapshot(snapshot: Path, receipt_time: datetime) -> None:

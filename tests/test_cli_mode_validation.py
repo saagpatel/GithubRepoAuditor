@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from pathlib import Path
 
 import pytest
 
@@ -41,8 +42,10 @@ def _raising_error(message: str) -> None:
     raise ValueError(message)
 
 
-def test_validate_cli_mode_args_returns_portfolio_state() -> None:
-    args = _make_args(portfolio_truth=True, workspace_root="./projects")
+def test_validate_cli_mode_args_returns_portfolio_state(tmp_path: Path) -> None:
+    args = _make_args(
+        portfolio_truth=True, workspace_root=tmp_path / ".." / tmp_path.name
+    )
 
     state = validate_cli_mode_args(args, _raising_error)
 
@@ -51,6 +54,7 @@ def test_validate_cli_mode_args_returns_portfolio_state() -> None:
         portfolio_context_recovery_mode=False,
         standalone_portfolio_modes=True,
     )
+    assert args.workspace_root == tmp_path.resolve()
 
 
 @pytest.mark.parametrize(
