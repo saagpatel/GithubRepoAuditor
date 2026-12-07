@@ -4,12 +4,34 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from github_repo_auditor.codex_restart_packet import (
     build_restart_packet,
     discover_git_repos,
+    main,
     render_markdown,
 )
 from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
+
+
+@pytest.mark.parametrize("is_file", [False, True], ids=["missing", "file"])
+def test_restart_packet_requires_existing_workspace_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], is_file: bool
+) -> None:
+    workspace = tmp_path / "projecst"
+    if is_file:
+        workspace.touch()
+    output = tmp_path / "restart-packet.json"
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--workspace-root", str(workspace), "--json", "--output", str(output)])
+
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "--workspace-root must name an existing directory" in error
+    assert str(workspace.resolve()) in error
+    assert not output.exists()
 
 
 def _run(args: list[str], cwd: Path) -> None:

@@ -399,8 +399,13 @@ def main(argv: list[str] | None = None) -> int:
         "--output", type=Path, default=None, help="Optional file to write"
     )
     args = parser.parse_args(argv)
+    workspace_root = args.workspace_root.expanduser().resolve()
+    if not workspace_root.is_dir():
+        parser.error(
+            f"--workspace-root must name an existing directory: {workspace_root}"
+        )
     packet = build_restart_packet(
-        workspace_root=args.workspace_root,
+        workspace_root=workspace_root,
         truth_path=args.truth_path,
         operating_repos=args.operating_repo,
     )
