@@ -186,7 +186,7 @@ def build_worklist_payload(result: SeamLintResult) -> dict[str, Any]:
                 "created_at": result.generated_at.isoformat(),
                 "suggested_command": (
                     "uv run python -m github_repo_auditor.operator_os_seam_linter "
-                    "--truth output/portfolio-truth-latest.json"
+                    "--truth output/portfolio-truth-latest.json --workspace-root ./projects"
                 ),
                 "metadata_json": json.dumps(finding.to_dict(), sort_keys=True),
             }
@@ -203,13 +203,17 @@ def build_worklist_payload(result: SeamLintResult) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    workspace_root = Path(args.workspace_root).expanduser()
     output_dir = Path(args.output_dir).expanduser()
     truth_path = (
         Path(args.truth).expanduser() if args.truth else truth_latest_path(output_dir)
     )
     markdown_paths = [Path(path).expanduser() for path in args.markdown]
     if not markdown_paths:
+        if args.workspace_root is None:
+            parser.error(
+                "Specify your project root with --workspace-root (example: --workspace-root ./projects) or pass --markdown paths."
+            )
+        workspace_root = args.workspace_root.expanduser()
         markdown_paths = [
             workspace_root / "project-registry.md",
             workspace_root / "PORTFOLIO-AUDIT-REPORT.md",
@@ -248,7 +252,11 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Lint the small Operator-OS seam contract owned by GithubRepoAuditor.",
     )
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
-    parser.add_argument("--workspace-root", type=Path, default=Path.home() / "Projects")
+    parser.add_argument(
+        "--workspace-root",
+        type=Path,
+        help="Project root for the default Markdown paths",
+    )
     parser.add_argument("--truth", type=Path, default=None)
     parser.add_argument("--markdown", action="append", default=[])
     parser.add_argument("--worklist-output", type=Path, default=None)

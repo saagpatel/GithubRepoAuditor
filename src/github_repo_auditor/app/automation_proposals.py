@@ -11,8 +11,6 @@ from pathlib import Path
 from github_repo_auditor.cli_output import print_info, print_warning
 from github_repo_auditor.control_center_report_state import refresh_latest_report_state
 
-DEFAULT_PORTFOLIO_WORKSPACE = Path.home() / "Projects"
-
 
 def run_automation_proposals_mode(args) -> None:
     """Triage the durable bounded-automation proposal queue (Arc D phase 3b)."""
@@ -120,9 +118,7 @@ def run_automation_proposals_mode(args) -> None:
             print_info("No approved bounded-automation proposals to execute.")
             return
 
-        workspace_root = Path(
-            getattr(args, "workspace_root", None) or DEFAULT_PORTFOLIO_WORKSPACE
-        )
+        workspace_root = Path(args.workspace_root).expanduser().resolve()
         catalog_path = (
             Path(args.catalog)
             if getattr(args, "catalog", None)

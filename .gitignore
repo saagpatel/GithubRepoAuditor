@@ -36,6 +36,7 @@ output/tmp*.md.bak
 output/PORTFOLIO.md
 !output/.gitkeep
 config/notion-config.json
+/config/project-registry-overrides.local.json
 HANDOFF.md
 proof-pr.json
 sprint*.png

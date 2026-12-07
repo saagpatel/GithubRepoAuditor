@@ -17,4 +17,5 @@ def run_serve_mode(args: object) -> None:
         port=getattr(args, "port", 8080),
         host=getattr(args, "host", "127.0.0.1"),
         output_dir=output_dir,
+        workspace_root=getattr(args, "workspace_root", None),
     )

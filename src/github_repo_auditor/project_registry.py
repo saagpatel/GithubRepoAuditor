@@ -150,7 +150,7 @@ DEFAULT_NOTION_PROJECTION_ONLY_ROWS: dict[str, str] = {
     "app": "local runtime/app shell placeholder; not a portfolio-truth repo",
     "claude-code-harness": "local agent harness projection; outside repo-root truth",
     "Sandbox Local Portfolio Project": "actuation sandbox fixture row",
-    "SecondBrain": "knowledge vault under ~/Documents; not a ~/Projects repo",
+    "SecondBrain": "knowledge vault outside the project workspace",
     "RAG Knowledge Base": "notion planning row; not a portfolio-truth repo",
 }
 
@@ -164,7 +164,6 @@ DEFAULT_NOTION_TRUTH_SHADOW_ROWS: dict[str, str] = {
 DEFAULT_SOURCES: dict[str, str] = {
     "bridge_db": "~/.local/share/bridge-db/bridge.db",
     "notion_snapshot": "~/.local/share/notion-os/project-snapshot.json",
-    "memory_dir": "~/.claude/projects/-Users-d/memory",
     "scoring_data_source_id": "35e04e4d-bcd8-45c0-b783-238edef210f7",
 }
 
@@ -255,23 +254,31 @@ def load_overrides_config(
 
 
 def load_source_paths(config_path: Path | None) -> dict[str, object]:
-    """Resolve external-source locations, merging config over built-in defaults.
+    """Resolve external sources from defaults, config, and its local override.
 
     Returns a dict with ``bridge_db``/``notion_snapshot``/``memory_dir`` as
     expanded ``Path`` objects and ``scoring_data_source_id`` as a string.
+    An unconfigured ``memory_dir`` is ``None``.
     """
     sources = dict(DEFAULT_SOURCES)
-    if config_path is not None and config_path.exists():
-        try:
-            configured = json.loads(config_path.read_text()).get("sources", {})
-            sources.update({k: v for k, v in configured.items() if v})
-        except (json.JSONDecodeError, OSError):
-            # Optional source overrides are best-effort; keep built-in defaults.
-            pass
+    if config_path is not None:
+        for path in (config_path, config_path.with_suffix(".local.json")):
+            try:
+                payload = json.loads(path.read_text())
+            except (json.JSONDecodeError, OSError):
+                # Optional source overrides are best-effort.
+                continue
+            configured = payload.get("sources") if isinstance(payload, dict) else None
+            if isinstance(configured, dict):
+                sources.update(
+                    {k: v for k, v in configured.items() if isinstance(v, str) and v}
+                )
     return {
         "bridge_db": Path(sources["bridge_db"]).expanduser(),
         "notion_snapshot": Path(sources["notion_snapshot"]).expanduser(),
-        "memory_dir": Path(sources["memory_dir"]).expanduser(),
+        "memory_dir": Path(sources["memory_dir"]).expanduser()
+        if "memory_dir" in sources
+        else None,
         "scoring_data_source_id": sources.get("scoring_data_source_id"),
     }
 
@@ -677,6 +684,11 @@ def build_project_registry(
         },
         "warnings": {
             "normalized_key_collisions": collisions,
+            **(
+                {"memory_source": "Skipped: memory_dir is not configured."}
+                if memory_dir is None
+                else {}
+            ),
         },
     }
 

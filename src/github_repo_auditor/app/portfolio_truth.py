@@ -35,7 +35,8 @@ from github_repo_auditor.producer_preflight import load_producer_evidence
 def run_portfolio_truth_mode(args: Any) -> None:
     evaluation_at: datetime | None = None
     output_dir = Path(args.output_dir)
-    workspace_root = Path(args.workspace_root)
+    workspace_root = Path(args.workspace_root).expanduser().resolve()
+    offline = getattr(args, "portfolio_truth_offline", False)
     registry_output = (
         Path(args.registry_output)
         if args.registry_output
@@ -166,14 +167,16 @@ def run_portfolio_truth_mode(args: Any) -> None:
                 "Canonical PortfolioTruth publication requires a cohort-transition "
                 "receipt; the collector wrote a legacy-shaped receipt."
             )
-    repo_status_by_name = load_live_repo_status_by_name(
-        username=args.username,
-        token=getattr(args, "token", None),
-        # Lifecycle state is reconciled against the fresh security receipt.
-        # Do not let the general API response cache masquerade as a newer
-        # repository-status observation.
-        cache=None,
-    )
+    repo_status_by_name = None
+    if not offline:
+        repo_status_by_name = load_live_repo_status_by_name(
+            username=args.username,
+            token=getattr(args, "token", None),
+            # Lifecycle state is reconciled against the fresh security receipt.
+            # Do not let the general API response cache masquerade as a newer
+            # repository-status observation.
+            cache=None,
+        )
     if repo_status_by_name is None:
         repo_status_by_name = load_repo_status_from_audit_by_name(
             output_dir=output_dir,
@@ -183,11 +186,12 @@ def run_portfolio_truth_mode(args: Any) -> None:
         result = publish_portfolio_truth(
             workspace_root=workspace_root,
             output_dir=output_dir,
-            registry_output=registry_output,
-            portfolio_report_output=portfolio_report_output,
+            registry_output=None if offline else registry_output,
+            portfolio_report_output=None if offline else portfolio_report_output,
             catalog_path=Path(args.catalog) if args.catalog else None,
             legacy_registry_path=legacy_registry_path,
-            include_notion=True,
+            include_live_notion=not offline,
+            allow_empty_workspace=getattr(args, "allow_empty_workspace", False),
             allow_empty_notion=getattr(
                 args, "portfolio_truth_allow_empty_notion", False
             ),
@@ -210,15 +214,19 @@ def run_portfolio_truth_mode(args: Any) -> None:
         raise SystemExit(str(exc)) from exc
     print_info(f"Portfolio truth snapshot: {result.latest_path}")
     print_info(f"Portfolio truth history snapshot: {result.snapshot_path}")
-    print_info(f"Project registry compatibility output: {result.registry_output}")
-    print_info(
-        f"Portfolio audit compatibility output: {result.portfolio_report_output}"
-    )
-    print_info(
-        f"Portfolio truth generated for {result.project_count} projects "
-        f"(registry {'updated' if result.registry_changed else 'unchanged'}, "
-        f"report {'updated' if result.report_changed else 'unchanged'})"
-    )
+    if offline:
+        print_info("Skipped Markdown compatibility outputs in offline mode.")
+        print_info(f"Portfolio truth generated for {result.project_count} projects")
+    else:
+        print_info(f"Project registry compatibility output: {result.registry_output}")
+        print_info(
+            f"Portfolio audit compatibility output: {result.portfolio_report_output}"
+        )
+        print_info(
+            f"Portfolio truth generated for {result.project_count} projects "
+            f"(registry {'updated' if result.registry_changed else 'unchanged'}, "
+            f"report {'updated' if result.report_changed else 'unchanged'})"
+        )
     print_info(
         "Checkout authority: "
         f"{getattr(result, 'checkout_collision_group_count', 0)} same-origin groups, "
@@ -229,7 +237,7 @@ def run_portfolio_truth_mode(args: Any) -> None:
 
 def run_portfolio_context_recovery_mode(args: Any) -> None:
     output_dir = Path(args.output_dir)
-    workspace_root = Path(args.workspace_root)
+    workspace_root = Path(args.workspace_root).expanduser().resolve()
     registry_output = (
         Path(args.registry_output)
         if args.registry_output

@@ -213,7 +213,7 @@ def main() -> None:
     )
     parser.add_argument("--catalog", type=Path, default=None)
     parser.add_argument(
-        "--workspace-root", type=Path, default=Path("/Users/d/Projects")
+        "--workspace-root", type=Path, required=True, help="Project root to scan"
     )
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument(
@@ -241,7 +241,7 @@ def main() -> None:
         producer_commit = _resolve_producer_commit(args.repo_root, args.producer_commit)
         payload = build_cohort_plan(
             truth_path=args.truth,
-            workspace_root=args.workspace_root,
+            workspace_root=args.workspace_root.expanduser().resolve(),
             catalog_path=catalog_path,
             output_dir=args.output_dir,
             username=args.username,

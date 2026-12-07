@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,16 @@ def validate_cli_mode_args(args, error) -> CliModeState:
         error(
             "Portfolio truth and context recovery are standalone workspace modes and cannot be combined with control-center, doctor, or Action Sync flags."
         )
+    if standalone_portfolio_modes or getattr(args, "execute_proposals", False):
+        workspace_root = getattr(args, "workspace_root", None)
+        if workspace_root is None:
+            error(
+                "Specify your project root with --workspace-root (example: --workspace-root ./projects)."
+            )
+        workspace_root = Path(workspace_root).expanduser().resolve()
+        if not workspace_root.is_dir():
+            error(f"--workspace-root must name an existing directory: {workspace_root}")
+        args.workspace_root = workspace_root
 
     if args.upload_badges:
         args.badges = True

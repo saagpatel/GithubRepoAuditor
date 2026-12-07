@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import stat
 import tempfile
@@ -40,7 +41,10 @@ from github_repo_auditor.portfolio_truth_sources import (
     checkout_collision_paths,
     workspace_exclusion_reason,
 )
-from github_repo_auditor.portfolio_truth_types import truth_latest_path
+from github_repo_auditor.portfolio_truth_types import (
+    DEFAULT_OUTPUT_DIR,
+    truth_latest_path,
+)
 from github_repo_auditor.portfolio_truth_validate import (
     canonicalize_prior_security_truth_payload,
     validate_portfolio_report_markdown,
@@ -57,6 +61,8 @@ from github_repo_auditor.project_registry import (
     load_source_paths,
 )
 
+logger = logging.getLogger(__name__)
+
 _PORTFOLIO_TRUTH_IN_PROCESS_LOCK = threading.Lock()
 
 
@@ -64,8 +70,8 @@ _PORTFOLIO_TRUTH_IN_PROCESS_LOCK = threading.Lock()
 class PortfolioTruthPublishResult:
     snapshot_path: Path
     latest_path: Path
-    registry_output: Path
-    portfolio_report_output: Path
+    registry_output: Path | None
+    portfolio_report_output: Path | None
     project_count: int
     registry_changed: bool
     report_changed: bool
@@ -303,6 +309,7 @@ def _portfolio_truth_publication_lock(latest_path: Path) -> Iterator[None]:
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+CANONICAL_OUTPUT_DIR = _REPO_ROOT / DEFAULT_OUTPUT_DIR
 _CONFIG_DIR = _REPO_ROOT / "config"
 _PUBLISH_JOURNAL_NAME = ".portfolio-truth-publish-journal.json"
 
@@ -342,6 +349,36 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
     return json.dumps(registry, indent=2) + "\n"
 
 
+def _workspace_root_comparison_issue(
+    prior_root: object, workspace_root: Path
+) -> str | None:
+    if not isinstance(prior_root, str) or not prior_root.strip():
+        return "prior_workspace_unknown"
+    try:
+        if (
+            Path(prior_root).expanduser().resolve()
+            != workspace_root.expanduser().resolve()
+        ):
+            return "workspace_root_changed"
+    except (OSError, RuntimeError, ValueError):
+        return "workspace_root_unavailable"
+    return None
+
+
+def _prior_notion_workspace_issue(
+    latest_path: Path, workspace_root: Path
+) -> str | None:
+    try:
+        prior = json.loads(latest_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "prior_snapshot_missing"
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return "prior_snapshot_unreadable"
+    if not isinstance(prior, dict):
+        return "prior_snapshot_unreadable"
+    return _workspace_root_comparison_issue(prior.get("workspace_root"), workspace_root)
+
+
 def _workspace_inventory_gap(
     latest_path: Path,
     *,
@@ -369,17 +406,11 @@ def _workspace_inventory_gap(
     if not isinstance(prior, dict):
         return None, "prior_snapshot_malformed"
 
-    prior_root = prior.get("workspace_root")
-    if not isinstance(prior_root, str) or not prior_root:
-        return None, "prior_workspace_unknown"
-    try:
-        if (
-            Path(prior_root).expanduser().resolve()
-            != workspace_root.expanduser().resolve()
-        ):
-            return None, "workspace_root_changed"
-    except (OSError, RuntimeError):
-        return None, "workspace_root_unavailable"
+    workspace_issue = _workspace_root_comparison_issue(
+        prior.get("workspace_root"), workspace_root
+    )
+    if workspace_issue is not None:
+        return None, workspace_issue
 
     generated_at = prior.get("generated_at")
     prior_projects = prior.get("projects")
@@ -527,11 +558,13 @@ def publish_portfolio_truth(
     *,
     workspace_root: Path,
     output_dir: Path,
-    registry_output: Path,
-    portfolio_report_output: Path,
+    registry_output: Path | None,
+    portfolio_report_output: Path | None,
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
+    include_live_notion: bool = True,
+    allow_empty_workspace: bool = False,
     allow_empty_notion: bool = False,
     release_count_by_name: dict[str, int] | None = None,
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
@@ -594,6 +627,8 @@ def publish_portfolio_truth(
             catalog_path=catalog_path,
             legacy_registry_path=legacy_registry_path,
             include_notion=include_notion,
+            include_live_notion=include_live_notion,
+            allow_empty_workspace=allow_empty_workspace,
             allow_empty_notion=allow_empty_notion,
             release_count_by_name=release_count_by_name,
             degraded_dimensions_by_name=degraded_dimensions_by_name,
@@ -616,11 +651,13 @@ def _publish_portfolio_truth_locked(
     *,
     workspace_root: Path,
     output_dir: Path,
-    registry_output: Path,
-    portfolio_report_output: Path,
+    registry_output: Path | None,
+    portfolio_report_output: Path | None,
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
     include_notion: bool = True,
+    include_live_notion: bool = True,
+    allow_empty_workspace: bool = False,
     allow_empty_notion: bool = False,
     release_count_by_name: dict[str, int] | None = None,
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
@@ -670,18 +707,39 @@ def _publish_portfolio_truth_locked(
     latest_path = truth_latest_path(output_dir)
     project_registry_path = output_dir / "project-registry.json"
     cohort_transition_path = output_dir / PORTFOLIO_COHORT_TRANSITION_FILENAME
-    allowed_targets = {
-        latest_path,
-        registry_output,
-        portfolio_report_output,
-        project_registry_path,
-        cohort_transition_path,
-    }
-    _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
-    notion_context_fallback = (
-        load_prior_notion_context(latest_path) if allow_empty_notion else None
+    allowed_targets = {latest_path, project_registry_path, cohort_transition_path}
+    allowed_targets.update(
+        path for path in (registry_output, portfolio_report_output) if path is not None
     )
-    prior_notion_generated_at = resolve_notion_origin(latest_path)
+    _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
+    prior_notion_workspace_issue = (
+        _prior_notion_workspace_issue(latest_path, workspace_root)
+        if include_notion and not include_live_notion
+        else None
+    )
+    if prior_notion_workspace_issue == "workspace_root_changed":
+        logger.warning(
+            "Skipped prior Notion advisory because the prior snapshot is from "
+            "a different workspace."
+        )
+    elif prior_notion_workspace_issue not in (None, "prior_snapshot_missing"):
+        logger.warning(
+            "Skipped prior Notion advisory because the prior workspace root "
+            "could not be verified (%s).",
+            prior_notion_workspace_issue,
+        )
+    notion_context_fallback = (
+        load_prior_notion_context(latest_path)
+        if prior_notion_workspace_issue is None
+        and include_notion
+        and (allow_empty_notion or not include_live_notion)
+        else None
+    )
+    prior_notion_generated_at = (
+        resolve_notion_origin(latest_path)
+        if prior_notion_workspace_issue is None
+        else None
+    )
     prior_security_evidence = (
         _load_prior_security_alerts(
             latest_path,
@@ -709,6 +767,8 @@ def _publish_portfolio_truth_locked(
             catalog_path=catalog_path,
             legacy_registry_path=legacy_registry_path,
             include_notion=include_notion,
+            include_live_notion=include_live_notion,
+            allow_empty_workspace=allow_empty_workspace,
             notion_context_fallback=notion_context_fallback,
             release_count_by_name=release_count_by_name,
             degraded_dimensions_by_name=degraded_dimensions_by_name,
@@ -796,43 +856,40 @@ def _publish_portfolio_truth_locked(
 
     snapshot_stamp = build_result.snapshot.generated_at.strftime("%Y-%m-%dT%H%M%SZ")
     snapshot_path = output_dir / f"portfolio-truth-{snapshot_stamp}.json"
-    _guard_against_notion_context_drop(
-        build_result.snapshot.source_summary,
-        latest_path=latest_path,
-        include_notion=include_notion,
-        allow_empty_notion=allow_empty_notion,
-    )
+    # Notion rows from a different workspace are outside this run's drop guard.
+    if prior_notion_workspace_issue != "workspace_root_changed":
+        _guard_against_notion_context_drop(
+            build_result.snapshot.source_summary,
+            latest_path=latest_path,
+            include_notion=include_notion,
+            include_live_notion=include_live_notion,
+            allow_empty_notion=allow_empty_notion,
+        )
     latest_name = latest_path.name
     snapshot_json = (
         json.dumps(build_result.snapshot.to_dict(), indent=2, sort_keys=True) + "\n"
     )
     project_registry_json = _build_project_registry_json(
-        build_result.snapshot, include_notion=include_notion
+        build_result.snapshot, include_notion=include_notion and include_live_notion
     )
-    registry_markdown = render_registry_markdown(build_result.snapshot)
-    report_markdown = render_portfolio_report_markdown(
-        build_result.snapshot, latest_name
-    )
-
-    validate_registry_markdown(registry_markdown, build_result.snapshot)
-    validate_portfolio_report_markdown(report_markdown)
-
     targets = {
         snapshot_path: snapshot_json,
         latest_path: snapshot_json,
-        registry_output: registry_markdown,
-        portfolio_report_output: report_markdown,
-        project_registry_path: project_registry_json,
     }
-    changed: dict[Path, bool] = {
-        registry_output: _content_changed(registry_output, registry_markdown),
-        portfolio_report_output: _content_changed(
-            portfolio_report_output, report_markdown
-        ),
-        snapshot_path: True,
-        latest_path: True,
-        project_registry_path: True,
-    }
+    registry_changed = report_changed = False
+    if registry_output is not None:
+        registry_markdown = render_registry_markdown(build_result.snapshot)
+        validate_registry_markdown(registry_markdown, build_result.snapshot)
+        targets[registry_output] = registry_markdown
+        registry_changed = _content_changed(registry_output, registry_markdown)
+    if portfolio_report_output is not None:
+        report_markdown = render_portfolio_report_markdown(
+            build_result.snapshot, latest_name
+        )
+        validate_portfolio_report_markdown(report_markdown)
+        targets[portfolio_report_output] = report_markdown
+        report_changed = _content_changed(portfolio_report_output, report_markdown)
+    targets[project_registry_path] = project_registry_json
     if build_result.cohort_transition is not None:
         targets[cohort_transition_path] = _build_cohort_transition_json(
             build_result.cohort_transition,
@@ -845,7 +902,6 @@ def _publish_portfolio_truth_locked(
                 else None
             ),
         )
-        changed[cohort_transition_path] = True
     temp_files = {path: _stage_text(path, content) for path, content in targets.items()}
     backups = {
         path: (_stage_bytes(path, path.read_bytes()) if path.exists() else None)
@@ -875,9 +931,8 @@ def _publish_portfolio_truth_locked(
             if prior_security_evidence is not None:
                 _verify_prior_security_evidence_current(prior_security_evidence)
             for path, staged in temp_files.items():
-                if (
-                    path in {registry_output, portfolio_report_output}
-                    and not changed[path]
+                if (path == registry_output and not registry_changed) or (
+                    path == portfolio_report_output and not report_changed
                 ):
                     continue
                 staged.replace(path)
@@ -897,8 +952,8 @@ def _publish_portfolio_truth_locked(
         registry_output=registry_output,
         portfolio_report_output=portfolio_report_output,
         project_count=len(build_result.snapshot.projects),
-        registry_changed=changed[registry_output],
-        report_changed=changed[portfolio_report_output],
+        registry_changed=registry_changed,
+        report_changed=report_changed,
         project_registry_path=project_registry_path,
         checkout_collision_group_count=int(collision_summary["group_count"]),
         checkout_authority_unknown_count=int(
@@ -1136,6 +1191,7 @@ def _guard_against_notion_context_drop(
     *,
     latest_path: Path,
     include_notion: bool,
+    include_live_notion: bool,
     allow_empty_notion: bool = False,
 ) -> None:
     """Avoid overwriting local truth when Notion bootstrap silently disappears."""
@@ -1143,7 +1199,9 @@ def _guard_against_notion_context_drop(
         # Operator explicitly opted into publishing without live Notion (a headless or
         # scheduled refresh); prior advisory is carried forward where available.
         return
-    if not include_notion or not _notion_project_context_configured():
+    if not include_notion or (
+        include_live_notion and not _notion_project_context_configured()
+    ):
         return
     current_rows = _int_value(source_summary.get("notion_context_rows"))
     if current_rows != 0:
@@ -1151,10 +1209,15 @@ def _guard_against_notion_context_drop(
     previous_rows = _previous_notion_context_rows(latest_path)
     if previous_rows is None or previous_rows <= 0:
         return
+    recovery = (
+        "Load NOTION_TOKEN"
+        if include_live_notion
+        else "Provide a verified local Notion snapshot"
+    )
     raise PortfolioTruthPublishError(
         "Refusing to publish portfolio truth with 0 Notion context rows because "
-        f"{latest_path} currently has {previous_rows}. Load NOTION_TOKEN or run "
-        "with an explicit no-Notion path before replacing local portfolio truth."
+        f"{latest_path} currently has {previous_rows}. {recovery} or explicitly "
+        "allow empty Notion context with --portfolio-truth-allow-empty-notion."
     )
 
 

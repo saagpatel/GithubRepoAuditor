@@ -464,12 +464,12 @@ class TestNewRunRoute:
         ) as spawn:
             resp = client.post(
                 "/runs/new",
-                data={"username": "testuser", "flags": ["portfolio-truth", "html"]},
+                data={"username": "testuser", "flags": ["briefing", "html"]},
             )
 
         assert resp.status_code == 200
         assert spawn.call_args.kwargs["flags"] == {
-            "portfolio-truth": True,
+            "briefing": True,
             "html": True,
         }
 
@@ -477,12 +477,67 @@ class TestNewRunRoute:
         with patch("github_repo_auditor.serve.routes.spawn_run", return_value="abc123"):
             resp = client.post(
                 "/runs/new",
-                data={"username": "testuser", "flags": "--portfolio-truth"},
+                data={"username": "testuser", "flags": "--html"},
             )
         assert resp.status_code == 200
         body = resp.json()
         assert "run_id" in body
         assert body["run_id"] == "abc123"
+
+    @pytest.mark.parametrize("flag", ["portfolio-truth", "portfolio-context-recovery"])
+    def test_workspace_runs_use_server_root(
+        self,
+        output_dir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        flag: str,
+    ) -> None:
+        from io import StringIO
+
+        from github_repo_auditor.serve import runner, worker
+
+        root = tmp_path / "portfolio workspace"
+        root.mkdir()
+        client = TestClient(create_app(output_dir=output_dir, workspace_root=root))
+        with patch.object(runner.RunSession, "start", autospec=True) as start:
+            response = client.post(
+                "/runs/new",
+                data={
+                    "username": "testuser",
+                    "flags": flag,
+                    "workspace_root": "/other",
+                },
+            )
+        assert response.status_code == 200
+        session = runner.get_session(response.json()["run_id"])
+        start.assert_called_once_with(session)
+        assert session is not None
+
+        monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(session._request)))
+        monkeypatch.setattr(sys, "argv", [])
+        with patch("github_repo_auditor.cli.main"):
+            worker.main()
+        assert sys.argv == [
+            "audit",
+            "testuser",
+            "--output-dir",
+            str(output_dir.resolve()),
+            f"--{flag}",
+            "--workspace-root",
+            str(root.resolve()),
+        ]
+
+    @pytest.mark.parametrize("flag", ["portfolio-truth", "portfolio-context-recovery"])
+    def test_workspace_run_without_root_returns_form_error(
+        self, client: TestClient, flag: str
+    ) -> None:
+        with patch("github_repo_auditor.serve.runner.RunSession.start") as start:
+            response = client.post(
+                "/runs/new", data={"username": "testuser", "flags": flag}
+            )
+        assert response.status_code == 422
+        assert "audit serve --workspace-root" in response.json()["detail"]
+        start.assert_not_called()
 
     def test_post_invalid_flag_returns_422(self, client: TestClient) -> None:
         resp = client.post(
@@ -846,6 +901,7 @@ class TestRunnerCommandBoundary:
                 username="octo-org",
                 flags={"portfolio-truth": True},
                 output_dir=output_dir,
+                workspace_root=output_dir.parent,
             )
 
         session = runner_mod.get_session(run_id)
@@ -857,6 +913,7 @@ class TestRunnerCommandBoundary:
         )
         assert "octo-org" not in session.cmd
         assert str(output_dir) not in session.cmd
+        assert str(output_dir.parent) not in session.cmd
 
     def test_form_cannot_override_server_output_dir(self, output_dir: Path) -> None:
         from github_repo_auditor.serve.runner import spawn_run

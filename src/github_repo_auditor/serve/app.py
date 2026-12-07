@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 
-def create_app(output_dir: Path | None = None) -> "FastAPI":  # noqa: F821
+def create_app(
+    output_dir: Path | None = None, *, workspace_root: Path | None = None
+) -> "FastAPI":  # noqa: F821
     """Create and configure the FastAPI application."""
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware
@@ -38,6 +40,9 @@ def create_app(output_dir: Path | None = None) -> "FastAPI":  # noqa: F821
 
     # Resolve output dir — default to ./output relative to cwd
     app.state.output_dir = output_dir or (Path.cwd() / "output")
+    app.state.workspace_root = (
+        workspace_root.expanduser().resolve() if workspace_root is not None else None
+    )
 
     # Hosting guards for the public report endpoint: one shared KV store backs
     # both the report cache and the per-IP throttle (in-memory unless a Redis
@@ -56,11 +61,15 @@ def create_app(output_dir: Path | None = None) -> "FastAPI":  # noqa: F821
 
 
 def run_serve(
-    port: int = 8080, host: str = "127.0.0.1", output_dir: Path | None = None
+    port: int = 8080,
+    host: str = "127.0.0.1",
+    output_dir: Path | None = None,
+    *,
+    workspace_root: Path | None = None,
 ) -> None:
     """Launch uvicorn with the audit serve app."""
     import uvicorn
 
-    app = create_app(output_dir=output_dir)
+    app = create_app(output_dir=output_dir, workspace_root=workspace_root)
     print(f"audit serve → http://{host}:{port}/")
     uvicorn.run(app, host=host, port=port)

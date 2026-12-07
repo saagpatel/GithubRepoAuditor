@@ -57,7 +57,8 @@ Flags that belong here: `--portfolio-truth`, `--portfolio-context-recovery`,
 
 ### audit serve
 
-Flags that belong here: `--port`, `--host`. Plus the shared globals above.
+Flags that belong here: `--port`, `--host`, `--workspace-root`. Set the workspace
+root to enable Portfolio Truth and Portfolio Context Recovery from the run form.
 
 ## Before → after examples
 
@@ -68,7 +69,7 @@ The eight most common invocations:
 | `audit <user> --doctor` | `audit run <user> --doctor` (or keep flat — `--doctor` still works) |
 | `audit <user> --html` | `audit run <user> --html` |
 | `audit <user> --control-center` | `audit triage <user> --control-center` |
-| `audit <user> --portfolio-truth` | `audit report <user> --portfolio-truth` |
+| `audit <user> --portfolio-truth` | `audit report <user> --portfolio-truth --workspace-root ./projects` |
 | `audit <user> --repos my-repo --html` | `audit run <user> --repos my-repo --html` |
 | `audit <user> --briefing` | `audit run <user> --briefing` |
 | `audit <user> --campaign security-review --writeback-target github` | `audit report <user> --campaign security-review --writeback-target github` |
@@ -84,7 +85,7 @@ audit run <username> --html
 audit triage <username> --control-center
 
 # 3. Refresh portfolio truth
-audit report <username> --portfolio-truth
+audit report <username> --portfolio-truth --workspace-root ./projects
 
 # 4. Browse results in the browser
 audit serve
@@ -111,3 +112,11 @@ A small number of advanced flags (e.g. `--watch-interval`, `--preflight-mode`,
 to keep the per-subcommand flag list short. They are still accepted when passed via
 the flat form or when passed after the subcommand (the underlying parser accepts all
 flags). Run `audit <username> --help` for the full flat-form flag reference.
+
+## The workspace root is now required
+
+Workspace commands no longer default to a folder on one particular machine: `audit report --portfolio-truth`, context recovery, proposal execution, the cohort planner, restart packets and the seam linter all need `--workspace-root PATH`, and exit 2 with a clear message without it.
+
+The README examples will be updated to include `--workspace-root` after the other open PR lands.
+
+**Pinned automation:** older versions of `audit report` reject `--workspace-root`, and this version requires it. Any job pinned to an older auditor must add `--workspace-root` in the same change that bumps its pin, never one without the other.

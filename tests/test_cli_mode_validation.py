@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from pathlib import Path
 
 import pytest
 
@@ -41,8 +42,10 @@ def _raising_error(message: str) -> None:
     raise ValueError(message)
 
 
-def test_validate_cli_mode_args_returns_portfolio_state() -> None:
-    args = _make_args(portfolio_truth=True)
+def test_validate_cli_mode_args_returns_portfolio_state(tmp_path: Path) -> None:
+    args = _make_args(
+        portfolio_truth=True, workspace_root=tmp_path / ".." / tmp_path.name
+    )
 
     state = validate_cli_mode_args(args, _raising_error)
 
@@ -51,6 +54,17 @@ def test_validate_cli_mode_args_returns_portfolio_state() -> None:
         portfolio_context_recovery_mode=False,
         standalone_portfolio_modes=True,
     )
+    assert args.workspace_root == tmp_path.resolve()
+
+
+@pytest.mark.parametrize(
+    "mode", ["portfolio_truth", "portfolio_context_recovery", "execute_proposals"]
+)
+def test_workspace_modes_require_project_root(mode: str) -> None:
+    with pytest.raises(
+        ValueError, match="Specify your project root with --workspace-root"
+    ):
+        validate_cli_mode_args(_make_args(**{mode: True}), _raising_error)
 
 
 def test_validate_cli_mode_args_applies_implied_flags() -> None:

@@ -2461,15 +2461,24 @@ def validate_publish_targets(
     *,
     workspace_root: Path,
     output_dir: Path,
-    registry_output: Path,
-    portfolio_report_output: Path,
+    registry_output: Path | None,
+    portfolio_report_output: Path | None,
 ) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    if not _is_within(workspace_root, registry_output):
+    if not workspace_root.is_dir():
+        raise ValueError(
+            f"Workspace root must be an existing directory: {workspace_root}"
+        )
+    if registry_output is not None and not _is_within(workspace_root, registry_output):
         raise ValueError("Registry output must stay within the workspace root.")
-    if not _is_within(workspace_root, portfolio_report_output):
+    if portfolio_report_output is not None and not _is_within(
+        workspace_root, portfolio_report_output
+    ):
         raise ValueError("Portfolio report output must stay within the workspace root.")
-    for path in (output_dir, registry_output.parent, portfolio_report_output.parent):
+    markdown_paths = (registry_output, portfolio_report_output)
+    for path in (
+        output_dir,
+        *(target.parent for target in markdown_paths if target is not None),
+    ):
         path.mkdir(parents=True, exist_ok=True)
         if not path.exists():
             raise ValueError(f"Publish target is not available: {path}")

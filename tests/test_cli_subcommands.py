@@ -6,16 +6,19 @@ These tests exercise:
   3. --help flag counts stay within spec limits.
   4. audit serve / --serve still resolves without a username.
 
-All tests use parser.parse_args() directly — no subprocess, no I/O.
 Legacy invocation tests go through _rewrite_legacy_argv + parse_args to
-mirror what main() does at runtime.
+mirror what main() does at runtime. The serve dispatch test stubs the launcher.
 """
 
 from __future__ import annotations
 
 import io
 import re
+import shlex
+import sys
 import warnings
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -60,6 +63,31 @@ def _count_flags_in_help(text: str) -> int:
     flags = set(re.findall(r"  (--[a-z][a-z0-9-]*)", text))
     non_global = flags - global_flags
     return len(non_global)
+
+
+def test_migration_guide_passes_workspace_root_to_portfolio_truth() -> None:
+    guide = Path(__file__).resolve().parents[1] / "docs" / "audit-cli-migration.md"
+    daily_flow = guide.read_text().split("## Daily flow in subcommand form", 1)[1]
+    command = next(
+        line for line in daily_flow.splitlines() if line.startswith("audit report ")
+    )
+    args = build_parser().parse_args(shlex.split(command)[2:])
+    assert args.portfolio_truth
+    assert args.workspace_root is not None
+
+
+def test_serve_cli_passes_workspace_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
+    monkeypatch.setattr(
+        sys, "argv", ["audit", "serve", "--workspace-root", str(tmp_path)]
+    )
+    with patch("github_repo_auditor.serve.app.run_serve") as run:
+        cli_module.main()
+
+    assert run.call_args.kwargs["workspace_root"] == tmp_path
+    assert "--workspace-root" in _help_text("serve")
 
 
 # ── 1. `audit run username --flag` dispatches correctly ──────────────

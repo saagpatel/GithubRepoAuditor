@@ -10,20 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
-
-DEFAULT_WORKSPACE_ROOT = Path.home() / "Projects"
-DEFAULT_OPERATING_REPOS = (
-    Path.home() / ".local/share/personal-ops",
-    Path.home() / ".codex/codexkit",
-    Path.home() / "Projects/GithubRepoAuditor",
-    Path.home() / "Projects/PortfolioCommandCenter",
-    Path.home() / "Projects/Notion",
-    Path.home() / "Projects/bridge-db",
-    Path.home() / "Projects/notification-hub",
-    Path.home() / "Projects/cross-system-smoke",
-    Path.home() / "Projects/mcpforge",
-    Path.home() / "Projects/portfolio-index",
+from github_repo_auditor.portfolio_truth_types import (
+    DEFAULT_OUTPUT_DIR,
+    TRUTH_LATEST_FILENAME,
+    truth_latest_path,
 )
 
 EXCLUDED_DIR_NAMES = {
@@ -46,17 +36,6 @@ EXCLUDED_DIR_NAMES = {
     "node_modules",
     "target",
     "venv",
-}
-
-PRIMARY_OPERATING_REPOS = {
-    "personal-ops",
-    "codexkit",
-    "GithubRepoAuditor",
-    "PortfolioCommandCenter",
-    "Notion",
-    "bridge-db",
-    "notification-hub",
-    "mcpforge",
 }
 
 
@@ -213,16 +192,33 @@ def _truth_counts(
     return dict(sorted(counts.items()))
 
 
-def load_truth_summary(truth_path: Path) -> dict[str, Any]:
+def load_truth_summary(truth_path: Path, *, workspace_root: Path) -> dict[str, Any]:
+    unavailable = {
+        "path": str(truth_path),
+        "available": False,
+        "generated_at": "",
+        "project_count": 0,
+    }
     if not truth_path.exists():
         return {
-            "path": str(truth_path),
-            "available": False,
-            "generated_at": "",
-            "project_count": 0,
+            **unavailable,
             "warnings": [f"{TRUTH_LATEST_FILENAME} not found"],
         }
     data = json.loads(truth_path.read_text())
+    recorded_root = data.get("workspace_root")
+    resolved_root = (
+        Path(recorded_root).expanduser().resolve()
+        if isinstance(recorded_root, str) and recorded_root.strip()
+        else None
+    )
+    if resolved_root != workspace_root:
+        return {
+            **unavailable,
+            "warnings": [
+                f"Truth workspace_root is {resolved_root or '(missing)'}, "
+                f"requested workspace root is {workspace_root}."
+            ],
+        }
     projects = data.get("projects", [])
     return {
         "path": str(truth_path),
@@ -261,9 +257,7 @@ def _active_working_set(
 ) -> list[GitRepoState]:
     selected: dict[str, GitRepoState] = {}
     for repo in states:
-        if repo.operating_repo and (
-            repo.label in PRIMARY_OPERATING_REPOS or repo.dirty_count
-        ):
+        if repo.operating_repo:
             selected[repo.path] = repo
     for repo in sorted(
         states, key=lambda item: (-item.attention_score, item.label.lower())
@@ -280,15 +274,12 @@ def _active_working_set(
 
 def build_restart_packet(
     *,
-    workspace_root: Path = DEFAULT_WORKSPACE_ROOT,
+    workspace_root: Path,
     truth_path: Path | None = None,
-    operating_repos: Iterable[Path] = DEFAULT_OPERATING_REPOS,
+    operating_repos: Iterable[Path] = (),
 ) -> dict[str, Any]:
     workspace_root = workspace_root.expanduser().resolve()
-    truth_path = (
-        truth_path
-        or workspace_root / "GithubRepoAuditor/output" / TRUTH_LATEST_FILENAME
-    )
+    truth_path = truth_path or truth_latest_path(Path(DEFAULT_OUTPUT_DIR))
     truth_path = truth_path.expanduser().resolve()
     operating_repo_paths = {
         repo.expanduser().resolve()
@@ -310,7 +301,7 @@ def build_restart_packet(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "workspace_root": str(workspace_root),
         "archive_exclusions": sorted(EXCLUDED_DIR_NAMES),
-        "truth": load_truth_summary(truth_path),
+        "truth": load_truth_summary(truth_path, workspace_root=workspace_root),
         "git_summary": _state_counts(states),
         "active_working_set": [
             {
@@ -321,10 +312,8 @@ def build_restart_packet(
             for repo in active_set
         ],
         "next_commands": [
-            'python -m github_repo_auditor.codex_restart_packet --workspace-root "$HOME/Projects"',
-            'git -C "$HOME/.local/share/personal-ops" status --short --branch',
-            'git -C "$HOME/.codex/codexkit" status --short --branch',
-            "audit report saagpatel --portfolio-truth --portfolio-truth-include-security",
+            "python -m github_repo_auditor.codex_restart_packet --workspace-root ./projects",
+            "audit report <github-username> --portfolio-truth --workspace-root ./projects",
         ],
     }
 
@@ -351,7 +340,8 @@ def render_markdown(packet: dict[str, Any]) -> str:
             ]
         )
     else:
-        lines.append(f"- Missing: `{truth.get('path', '')}`")
+        lines.append(f"- Truth unavailable at `{truth.get('path', '')}`")
+        lines.extend(f"- {warning}" for warning in truth.get("warnings", []))
     lines.extend(
         [
             "",
@@ -389,8 +379,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build a compact, archive-aware Codex restart packet from live repo state."
     )
-    parser.add_argument("--workspace-root", type=Path, default=DEFAULT_WORKSPACE_ROOT)
-    parser.add_argument("--truth-path", type=Path, default=None)
+    parser.add_argument(
+        "--workspace-root", type=Path, required=True, help="Project root to scan"
+    )
+    parser.add_argument(
+        "--truth-path", type=Path, help="Override ./output/portfolio-truth-latest.json"
+    )
+    parser.add_argument(
+        "--operating-repo",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional repository path to prioritize (repeatable)",
+    )
     parser.add_argument(
         "--json", action="store_true", help="Emit JSON instead of Markdown"
     )
@@ -398,8 +399,15 @@ def main(argv: list[str] | None = None) -> int:
         "--output", type=Path, default=None, help="Optional file to write"
     )
     args = parser.parse_args(argv)
+    workspace_root = args.workspace_root.expanduser().resolve()
+    if not workspace_root.is_dir():
+        parser.error(
+            f"--workspace-root must name an existing directory: {workspace_root}"
+        )
     packet = build_restart_packet(
-        workspace_root=args.workspace_root, truth_path=args.truth_path
+        workspace_root=workspace_root,
+        truth_path=args.truth_path,
+        operating_repos=args.operating_repo,
     )
     rendered = (
         json.dumps(packet, indent=2, sort_keys=True) + "\n"
