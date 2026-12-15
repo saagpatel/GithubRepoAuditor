@@ -4,11 +4,15 @@ updates:
     directory: "/web"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
   - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     ignore:
       # pyproject.toml intentionally keeps Ruff on the reviewed 0.15 line until
@@ -19,6 +23,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 3
     groups:
       # init and analyze must run the same CodeQL version or analysis fails.
       codeql-action:
