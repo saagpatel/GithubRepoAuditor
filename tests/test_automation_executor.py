@@ -402,6 +402,8 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
         "remote.ghra-approved-push.url=https://github.com/owner/Repo.git",
         "-c",
         "remote.ghra-approved-push.mirror=false",
+        "-c",
+        "http.followRedirects=false",
         "push",
         "--porcelain",
         "--no-follow-tags",
