@@ -38,6 +38,7 @@ from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
     ACTION_CONTEXT_PR,
     AutomationProposal,
+    ProposalApprovalError,
     executable_proposals,
     load_proposals,
     mark_executed,
@@ -194,7 +195,7 @@ def execute_approved_proposals(
                 branch_prefix=branch_prefix,
                 default_branch=default_branch,
             )
-        except (AutomationExecutionError, OSError) as error:
+        except (AutomationExecutionError, OSError, ProposalApprovalError, ValueError) as error:
             result = ExecutionResult(proposal.proposal_id, "failed", str(error).strip())
 
         results.append(result)
