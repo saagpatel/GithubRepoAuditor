@@ -489,9 +489,9 @@ def _merge_catalog_seeds_locked(
     )
     try:
         with os.fdopen(fd, "w") as stream:
-            metadata = copy_replacement_metadata(catalog_path, stream.fileno())
             stream.write(content)
             stream.flush()
+            metadata = copy_replacement_metadata(catalog_path, stream.fileno())
             os.fsync(stream.fileno())
         if _catalog_snapshot(catalog_path)[1] != identity:
             raise ValueError("Portfolio catalog changed while preparing the update.")

@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 _BOUNDED_DISCOVERY = ContextVar("bounded_proposal_discovery", default=False)
 
 
+def bounded_discovery_active() -> bool:
+    return _BOUNDED_DISCOVERY.get()
+
+
 @contextmanager
 def bounded_proposal_discovery():
     """Observe Git topology without worktree helpers or network access."""
@@ -1287,7 +1291,10 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             )
             dirty = bool(status)
             dirty_path_count = len(status.splitlines()) if status else 0
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        declared_paths = _declared_canonical_paths(
+            project_path, workspace_root=workspace_root
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
         return {
             "state": "unknown",
             "head": None,
@@ -1296,9 +1303,7 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             "dirty_path_count": None,
             "git_common_dir": None,
             "bare": None,
-            "declared_paths": _declared_canonical_paths(
-                project_path, workspace_root=workspace_root
-            ),
+            "declared_paths": [],
         }
     return {
         "state": "observed",
@@ -1308,9 +1313,7 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
         "dirty_path_count": dirty_path_count,
         "git_common_dir": common_dir or None,
         "bare": bare,
-        "declared_paths": _declared_canonical_paths(
-            project_path, workspace_root=workspace_root
-        ),
+        "declared_paths": declared_paths,
     }
 
 
@@ -1347,22 +1350,17 @@ def _declared_canonical_paths(
     resolved_workspace = workspace_root.resolve()
     for source_file in ("AGENTS.md", "CLAUDE.md"):
         if _BOUNDED_DISCOVERY.get():
-            try:
-                entry = _git_read_optional(
-                    project_path, "ls-tree", "HEAD", "--", source_file
-                )
-                if not entry.startswith(("100644 blob ", "100755 blob ")):
-                    continue
-                size = int(
-                    _git_read(project_path, "cat-file", "-s", f"HEAD:{source_file}")
-                )
-                if size > MAX_CONTEXT_BYTES:
-                    continue
-                lines = _git_read(
-                    project_path, "cat-file", "blob", f"HEAD:{source_file}"
-                ).splitlines()
-            except (OSError, ValueError, subprocess.SubprocessError):
+            entry = _git_read(project_path, "ls-tree", "HEAD", "--", source_file)
+            if not entry:
                 continue
+            if not entry.startswith(("100644 blob ", "100755 blob ")):
+                raise ValueError("Unsupported tracked context file.")
+            size = int(_git_read(project_path, "cat-file", "-s", f"HEAD:{source_file}"))
+            if size > MAX_CONTEXT_BYTES:
+                raise ValueError("Tracked context file exceeds the inspection limit.")
+            lines = _git_read(
+                project_path, "cat-file", "blob", f"HEAD:{source_file}"
+            ).splitlines()
         else:
             path = project_path / source_file
             try:

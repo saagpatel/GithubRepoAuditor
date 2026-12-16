@@ -69,6 +69,22 @@ def test_replacement_refuses_linked_or_changed_source(tmp_path):
         os.close(fd)
 
 
+@pytest.mark.parametrize("kind", ["queue", "catalog"])
+def test_replacement_preserves_special_mode_bits_after_writing(tmp_path, kind):
+    path = tmp_path / ("queue.json" if kind == "queue" else "catalog.yaml")
+    if kind == "queue":
+        save_proposals(path, [])
+    else:
+        path.write_text("repos: {}\n")
+    path.chmod(0o2640)
+    assert path.stat().st_mode & 0o7777 == 0o2640
+    if kind == "queue":
+        save_proposals(path, [])
+    else:
+        _merge_catalog_seeds(path, {"Repo": {"purpose": "fixture"}})
+    assert path.stat().st_mode & 0o7777 == 0o2640
+
+
 @pytest.mark.skipif(os.getuid() == 0, reason="Root bypasses file write permissions")
 @pytest.mark.parametrize("kind", ["queue", "catalog"])
 def test_replacement_refuses_read_only_file(tmp_path, kind):

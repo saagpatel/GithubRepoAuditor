@@ -701,9 +701,9 @@ def save_proposals(
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as stream:
-            metadata = copy_replacement_metadata(path, stream.fileno())
             stream.write(json.dumps(payload, indent=2) + "\n")
             stream.flush()
+            metadata = copy_replacement_metadata(path, stream.fileno())
             os.fsync(stream.fileno())
         if not resolve_path and proposal_queue_identity(path) != expected_identity:
             raise ProposalApprovalError(

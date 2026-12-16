@@ -356,6 +356,13 @@ def _repository_topology_blocker(
 ) -> str | None:
     state = str(repository_state.get("state") or "")
     if state == "unknown":
+        if (
+            repository_state.get("reason_code") == "topology_only"
+            and authority is not None
+            and authority.get("observation_scope") == "git-topology-only"
+        ):
+            # The caller already validated this envelope with explicit opt-in.
+            return None
         reason_code = str(
             repository_state.get("reason_code") or "repository_observation_failed"
         )

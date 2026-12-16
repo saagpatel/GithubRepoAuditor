@@ -37,6 +37,7 @@ from github_repo_auditor.portfolio_truth_metadata import (
 )
 from github_repo_auditor.portfolio_truth_precedence import build_precedence_matrix
 from github_repo_auditor.portfolio_truth_sources import (
+    bounded_discovery_active,
     discover_workspace_projects,
     load_legacy_registry_rows,
     load_safe_notion_project_context,
@@ -1835,8 +1836,21 @@ def _build_truth_project(
         if security_entry is not None
         else None
     )
+    checkout_authority = raw_project.get("checkout_authority")
+    topology_only = bounded_discovery_active()
+    # Proposal discovery deliberately excludes worktree observations. In particular,
+    # git status can invoke repository-configured filters and filesystem monitors.
+    # Do not expand a bounded observation while materializing its snapshot.
     repository_state = (
-        observe_repository_state(
+        {
+            "state": "unknown",
+            "observed_at": now.isoformat(),
+            "reason_code": "topology_only",
+            "remote_default_branch": remote_default_branch
+            or {"state": "unknown", "reason_code": "not_requested"},
+        }
+        if topology_only
+        else observe_repository_state(
             project_path,
             observed_at=now,
             remote_default_branch=remote_default_branch,
@@ -1857,7 +1871,6 @@ def _build_truth_project(
             },
         }
     )
-    checkout_authority = raw_project.get("checkout_authority")
     if isinstance(checkout_authority, dict):
         repository_state = {
             **repository_state,

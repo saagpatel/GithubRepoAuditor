@@ -282,20 +282,29 @@ def run_automation_proposals_mode(args) -> None:
 
         try:
             validate_checkout_git_environment()
-            for proposal in executable_proposals(preflight_proposals):
+        except (OSError, ValueError, RuntimeError) as exc:
+            print_warning(str(exc))
+            raise SystemExit(2) from exc
+        available = 0
+        preflight_failed = False
+        for proposal in executable_proposals(preflight_proposals):
+            try:
                 require_recorded_approval(
                     proposals_path, proposal, catalog_path=catalog_path
                 )
                 require_available_approval(proposals_path, proposal.proposal_id)
-        except (OSError, ValueError, ProposalApprovalError, RuntimeError) as exc:
-            print_warning(str(exc))
-            raise SystemExit(2) from exc
+                available += 1
+            except (OSError, ValueError, ProposalApprovalError) as exc:
+                print_warning(f"{proposal.proposal_id}: {exc}")
+                preflight_failed = True
+        if not available:
+            raise SystemExit(2)
         with bounded_proposal_discovery():
             build_result = build_portfolio_truth_snapshot(
                 workspace_root=workspace_root,
                 catalog_path=catalog_path if catalog_path.exists() else None,
                 legacy_registry_path=legacy_registry_path,
-                include_notion=True,
+                include_notion=False,
             )
         apply = bool(getattr(args, "apply", False))
         try:
@@ -317,6 +326,8 @@ def run_automation_proposals_mode(args) -> None:
             raise
         if not results:
             print_info("No approved bounded-automation proposals to execute.")
+            if preflight_failed:
+                raise SystemExit(2)
             return
         for result in results:
             print_info(f"  {result.outcome}: {result.proposal_id} — {result.detail}")
@@ -326,8 +337,11 @@ def run_automation_proposals_mode(args) -> None:
             print(summary, file=sys.stderr)
         else:
             print_info(summary)
-        if (expected_digest is not None or apply) and any(
-            result.outcome not in ({"dry-run"} if not apply else {"applied"})
-            for result in results
+        if preflight_failed or (
+            (expected_digest is not None or apply)
+            and any(
+                result.outcome not in ({"dry-run"} if not apply else {"applied"})
+                for result in results
+            )
         ):
             raise SystemExit(2)

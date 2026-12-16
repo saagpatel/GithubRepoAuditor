@@ -706,9 +706,9 @@ def test_execute_discovery_never_runs_checkout_helpers(
     monkeypatch, tmp_path, approved_receipt
 ):
     import subprocess
-    from types import SimpleNamespace
-
-    from github_repo_auditor.portfolio_truth_sources import discover_workspace_projects
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
 
     monkeypatch.setenv("GITHUB_TOKEN", "fixture-only")
     workspace = tmp_path / "workspace"
@@ -728,6 +728,30 @@ def test_execute_discovery_never_runs_checkout_helpers(
     (repo / "tracked.txt").write_text("original")
     git("add", ".gitattributes", "tracked.txt")
     git("commit", "-m", "base")
+    other = workspace / "OtherRepo"
+    other.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=other, check=True, capture_output=True
+    )
+    (other / "README.md").write_text("Unrelated local repository\n")
+    subprocess.run(
+        ["git", "add", "README.md"], cwd=other, check=True, capture_output=True
+    )
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "base",
+        ],
+        cwd=other,
+        check=True,
+        capture_output=True,
+    )
     sentinel = tmp_path / "helper-ran"
     helper = tmp_path / "filter.sh"
     helper.write_text(f"touch '{sentinel}'\ncat\n")
@@ -754,14 +778,18 @@ def test_execute_discovery_never_runs_checkout_helpers(
     def discover(**kwargs):
         if not approved_receipt:
             pytest.fail("Discovery must not run before receipt verification")
-        found = discover_workspace_projects(workspace, catalog_data={})
-        assert len(found) == 1
+        assert kwargs["include_notion"] is False
+        result = build_portfolio_truth_snapshot(**kwargs)
+        found = next(
+            p for p in result.snapshot.projects if p.identity.display_name == "MyRepo"
+        )
         from github_repo_auditor.write_authority import decide
         from github_repo_auditor.portfolio_checkout_authority import (
             validate_checkout_authority_envelope,
         )
 
-        authority = found[0]["checkout_authority"]
+        assert found.repository_state["reason_code"] == "topology_only"
+        authority = found.repository_state["checkout_authority"]
         assert authority["observation_scope"] == "git-topology-only"
         assert authority["checkouts"][0]["dirty"] is None
         assert authority["declared_checkout_paths"] == []
@@ -779,7 +807,21 @@ def test_execute_discovery_never_runs_checkout_helpers(
         assert decide(
             project, workspace_root=workspace, allow_topology_only=True
         ).allowed
-        return SimpleNamespace(snapshot=None)
+        assert not decide(found, workspace_root=workspace).allowed
+        assert decide(found, workspace_root=workspace, allow_topology_only=True).allowed
+        return result
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unbounded materialization must not run during proposal discovery")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.observe_repository_state",
+        forbidden,
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.load_safe_notion_project_context",
+        forbidden,
+    )
 
     monkeypatch.setattr(
         "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
@@ -808,3 +850,120 @@ def test_execute_discovery_never_runs_checkout_helpers(
             )
         assert exc.value.code == 2
     assert not sentinel.exists()
+
+
+def test_bounded_discovery_refuses_missing_tracked_context_blob(tmp_path, monkeypatch):
+    import subprocess
+
+    from github_repo_auditor.portfolio_truth_sources import (
+        bounded_proposal_discovery,
+        discover_workspace_projects,
+    )
+
+    workspace = tmp_path / "workspace"
+    repo = workspace / "MyRepo"
+    repo.mkdir(parents=True)
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("remote", "add", "origin", "git@github.com:owner/MyRepo.git")
+    (repo / "AGENTS.md").write_text("## Canonical paths\n")
+    git("add", "AGENTS.md")
+    git("commit", "-m", "base")
+    blob = git("rev-parse", "HEAD:AGENTS.md")
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    sentinel = tmp_path / "remote-ran"
+    helper = tmp_path / "ssh.sh"
+    helper.write_text(f"touch '{sentinel}'\nexit 1\n")
+    git("config", "core.sshCommand", f"sh '{helper}'")
+    git("config", "remote.origin.promisor", "true")
+    git("config", "extensions.partialClone", "origin")
+    with bounded_proposal_discovery():
+        found = discover_workspace_projects(workspace, catalog_data={})
+    authority = found[0]["checkout_authority"]
+    assert authority["selection"]["state"] == "unknown"
+    assert authority["checkouts"][0]["state"] == "unknown"
+    assert not sentinel.exists()
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_execute_processes_valid_sibling_but_reports_unbound_approval(
+    monkeypatch, tmp_path, apply
+):
+    from dataclasses import replace
+
+    from github_repo_auditor.automation_executor import ExecutionResult
+    from github_repo_auditor.portfolio_truth_types import (
+        DeclaredFields,
+        DerivedFields,
+        IdentityFields,
+        PortfolioTruthProject,
+    )
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    valid = load_proposals(queue)[0]
+    unbound = replace(
+        valid,
+        proposal_id="context-pr:owner/Other",
+        repo_full_name="owner/Other",
+        display_name="Other",
+    )
+    save_proposals(queue, [unbound, valid])
+    record_approval(queue, valid)
+    project = PortfolioTruthProject(
+        identity=IdentityFields(
+            project_key="myrepo",
+            display_name="MyRepo",
+            path="MyRepo",
+            top_level_dir="MyRepo",
+            group_key="g",
+            group_label="G",
+            section_marker="m",
+            section_label="M",
+            has_git=True,
+            repo_full_name="owner/MyRepo",
+        ),
+        declared=DeclaredFields(purpose="fixture"),
+        derived=DerivedFields(
+            context_quality="minimum-viable",
+            primary_context_file="AGENTS.md",
+            activity_status="active",
+            archived=False,
+            path_confidence="high",
+        ),
+        repository_state={},
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        lambda **kwargs: SimpleNamespace(snapshot=SimpleNamespace(projects=[project])),
+    )
+    effects = []
+
+    def dispatch(proposal, *args, **kwargs):
+        if not kwargs["dry_run"]:
+            kwargs["before_mutation"]()
+            effects.append(proposal.proposal_id)
+        return ExecutionResult(
+            proposal.proposal_id, "applied" if apply else "dry-run", "fixture"
+        )
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._dispatch_proposal", dispatch
+    )
+    digest = hashlib.sha256(queue.read_bytes()).hexdigest()
+    flags = ["--execute-proposals", "--expected-proposals-sha256", digest]
+    if apply:
+        flags.append("--apply")
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, *flags)
+    assert exc.value.code == 2
+    assert effects == ([valid.proposal_id] if apply else [])
+    statuses = {p.proposal_id: p.status for p in load_proposals(queue)}
+    assert statuses[unbound.proposal_id] == STATUS_APPROVED
+    assert statuses[valid.proposal_id] == ("executed" if apply else STATUS_APPROVED)
