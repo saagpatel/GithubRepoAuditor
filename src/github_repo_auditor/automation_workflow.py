@@ -1056,11 +1056,14 @@ def verify_expected_truth(proposals_path: Path, expected: str) -> None:
         name, directory_fd = queue_location(
             proposals_path.parent / TRUTH_LATEST_FILENAME
         )
-        fd = os.open(
-            name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd
-        )
-        try:
-            before = os.fstat(fd)
+
+        def open_truth(path, flags):
+            return os.open(
+                path, flags | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd
+            )
+
+        with open(name, "rb", opener=open_truth) as stream:
+            before = os.fstat(stream.fileno())
             if (
                 not stat.S_ISREG(before.st_mode)
                 or before.st_nlink != 1
@@ -1072,14 +1075,13 @@ def verify_expected_truth(proposals_path: Path, expected: str) -> None:
             digest = hashlib.sha256()
             chunks = []
             size = 0
-            with os.fdopen(fd, "rb", closefd=False) as stream:
-                while chunk := stream.read(1024 * 1024):
-                    size += len(chunk)
-                    if size > MAX_PORTFOLIO_TRUTH_BYTES:
-                        raise ValueError("Portfolio truth exceeds the size limit.")
-                    digest.update(chunk)
-                    chunks.append(chunk)
-            after = os.fstat(fd)
+            while chunk := stream.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_PORTFOLIO_TRUTH_BYTES:
+                    raise ValueError("Portfolio truth exceeds the size limit.")
+                digest.update(chunk)
+                chunks.append(chunk)
+            after = os.fstat(stream.fileno())
             named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
 
             def identity(info):
@@ -1102,8 +1104,6 @@ def verify_expected_truth(proposals_path: Path, expected: str) -> None:
                 )
             if not isinstance(load_unique_json(b"".join(chunks)), dict):
                 raise ValueError("Portfolio truth must be an object.")
-        finally:
-            os.close(fd)
     except (OSError, ValueError, RecursionError, UnicodeError) as error:
         raise ProposalDigestRejected(str(error)) from error
 
