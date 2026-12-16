@@ -169,9 +169,16 @@ def test_partial_recovery_retains_journal_and_reports_uncertainty(
                 Path("."), allowed_targets=set(targets)
             )
         monkeypatch.setattr(publish, "_fsync_directory", real_sync)
-        assert journal.exists() and all(p.exists() for p in backups.values())
-    assert targets[0].read_text() == "old"
-    assert targets[1].read_text() == "new"
+        assert journal.exists()
+        assert not backups[targets[0]].exists()
+        assert backups[targets[1]].exists()
+        assert targets[0].read_text() == "old"
+        assert targets[1].read_text() == "new"
+        publish._recover_interrupted_publication(
+            Path("."), allowed_targets=set(targets)
+        )
+        assert not journal.exists()
+    assert all(target.read_text() == "old" for target in targets)
 
 
 @pytest.mark.parametrize("failure", ["archive-sync", "index-write"])

@@ -477,60 +477,70 @@ def _publish_context_commit(
     object_format = format_result.stdout.strip()
     if format_result.returncode or object_format not in {"sha1", "sha256"}:
         return CommandResult(1, stderr="Could not identify source Git object format.")
-    with tempfile.TemporaryDirectory(prefix="ghra-publish-") as temporary:
-        git_dir = Path(temporary) / "repo.git"
-        init = runner(
-            [
-                "git",
-                "--git-dir",
-                str(git_dir),
-                "init",
-                "--bare",
-                "--template=",
-                f"--object-format={object_format}",
-            ],
-            Path(temporary),
-        )
-        if init.returncode:
-            return CommandResult(1, stderr="Could not initialize isolated publication.")
-        info = git_dir / "objects" / "info"
-        info.mkdir(parents=True, exist_ok=True)
-        (info / "alternates").write_text(object_path + "\n", encoding="utf-8")
-
-        def isolated(args: list[str], cwd: Path) -> CommandResult:
-            return runner(
-                ["git", "--git-dir", str(git_dir), *credential_options, *args[1:]],
+    attempted = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="ghra-publish-") as temporary:
+            git_dir = Path(temporary) / "repo.git"
+            init = runner(
+                [
+                    "git",
+                    "--git-dir",
+                    str(git_dir),
+                    "init",
+                    "--bare",
+                    "--template=",
+                    f"--object-format={object_format}",
+                ],
                 Path(temporary),
             )
+            if init.returncode:
+                return CommandResult(
+                    1, stderr="Could not initialize isolated publication."
+                )
+            info = git_dir / "objects" / "info"
+            info.mkdir(parents=True, exist_ok=True)
+            (info / "alternates").write_text(object_path + "\n", encoding="utf-8")
 
-        if not _effective_push_matches(repo, destination, isolated):
-            return CommandResult(1, stderr="Effective Git push destination changed.")
-        if not _advertised_base_matches(
-            repo, destination, default_branch, base, isolated
-        ):
-            return CommandResult(
-                1, stderr="Approved remote default branch differs or is unavailable."
-            )
-        if reserve is not None:
-            reserve()
-        if not _advertised_base_matches(
-            repo, destination, default_branch, base, isolated
-        ):
-            return CommandResult(
-                1,
-                stderr="Approved remote base changed after reservation; reconcile before retrying.",
-            )
-        if verify_remote is None:
-            return CommandResult(
-                1, stderr="Publication requires final repository identity verification."
-            )
-        verify_remote()
-        from github_repo_auditor.queue_directory import verify_pinned_queue_directory
+            def isolated(args: list[str], cwd: Path) -> CommandResult:
+                return runner(
+                    ["git", "--git-dir", str(git_dir), *credential_options, *args[1:]],
+                    Path(temporary),
+                )
 
-        verify_pinned_queue_directory()
-        if verify_before_write is not None:
-            verify_before_write()
-        try:
+            if not _effective_push_matches(repo, destination, isolated):
+                return CommandResult(
+                    1, stderr="Effective Git push destination changed."
+                )
+            if not _advertised_base_matches(
+                repo, destination, default_branch, base, isolated
+            ):
+                return CommandResult(
+                    1,
+                    stderr="Approved remote default branch differs or is unavailable.",
+                )
+            if reserve is not None:
+                reserve()
+            if not _advertised_base_matches(
+                repo, destination, default_branch, base, isolated
+            ):
+                return CommandResult(
+                    1,
+                    stderr="Approved remote base changed after reservation; reconcile before retrying.",
+                )
+            if verify_remote is None:
+                return CommandResult(
+                    1,
+                    stderr="Publication requires final repository identity verification.",
+                )
+            verify_remote()
+            from github_repo_auditor.queue_directory import (
+                verify_pinned_queue_directory,
+            )
+
+            verify_pinned_queue_directory()
+            if verify_before_write is not None:
+                verify_before_write()
+            attempted = True
             result = isolated(
                 [
                     *_push_git_prefix(destination),
@@ -544,15 +554,18 @@ def _publish_context_commit(
                 ],
                 repo,
             )
-        except (OSError, subprocess.SubprocessError) as error:
+            if result.returncode != 0:
+                raise ProposalPublicationUncertain(
+                    "Push outcome is unknown; reconcile before retrying."
+                )
+            return result
+
+    except Exception as error:
+        if attempted and not isinstance(error, ProposalPublicationUncertain):
             raise ProposalPublicationUncertain(
                 "Push outcome is unknown; reconcile before retrying."
             ) from error
-        if result.returncode != 0:
-            raise ProposalPublicationUncertain(
-                "Push outcome is unknown; reconcile before retrying."
-            )
-        return result
+        raise
 
 
 def _inspect_context_inputs(
@@ -1124,81 +1137,95 @@ def _execute_context_pr(
         return ExecutionResult(
             proposal.proposal_id, "failed", f"push: {push.stderr}".strip()
         )
-    created = f"*\t{commit_oid}:refs/heads/{branch}\t"
-    if not any(line.startswith(created) for line in push.stdout.splitlines()):
-        raise ProposalPublicationUncertain(
-            "Push did not report creation of the requested branch; reconcile before retrying.",
-        )
-
     try:
-        require_github_ref(
-            proposal.repo_full_name, branch, commit_oid, plan.repo_path, runner
-        )
-        require_github_ref(
-            proposal.repo_full_name, default_branch, base_commit, plan.repo_path, runner
-        )
-        verify_publication_repository()
-        from github_repo_auditor.queue_directory import verify_pinned_queue_directory
+        created = f"*\t{commit_oid}:refs/heads/{branch}\t"
+        if not any(line.startswith(created) for line in push.stdout.splitlines()):
+            raise ProposalPublicationUncertain(
+                "Push did not report creation of the requested branch; reconcile before retrying.",
+            )
 
-        verify_pinned_queue_directory()
-        if verify_before_write is not None:
-            verify_before_write()
-        pr = runner(
-            [
-                "gh",
-                "pr",
-                "create",
-                "--repo",
-                f"github.com/{proposal.repo_full_name}",
-                "--base",
+        try:
+            require_github_ref(
+                proposal.repo_full_name, branch, commit_oid, plan.repo_path, runner
+            )
+            require_github_ref(
+                proposal.repo_full_name,
                 default_branch,
-                "--head",
-                branch,
-                "--title",
-                plan.pr_title,
-                "--body",
-                plan.pr_body,
-            ],
-            plan.repo_path,
+                base_commit,
+                plan.repo_path,
+                runner,
+            )
+            verify_publication_repository()
+            from github_repo_auditor.queue_directory import (
+                verify_pinned_queue_directory,
+            )
+
+            verify_pinned_queue_directory()
+            if verify_before_write is not None:
+                verify_before_write()
+            pr = runner(
+                [
+                    "gh",
+                    "pr",
+                    "create",
+                    "--repo",
+                    f"github.com/{proposal.repo_full_name}",
+                    "--base",
+                    default_branch,
+                    "--head",
+                    branch,
+                    "--title",
+                    plan.pr_title,
+                    "--body",
+                    plan.pr_body,
+                ],
+                plan.repo_path,
+            )
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            raise ProposalPublicationUncertain(
+                "Publication authority or outcome changed after push; reconcile before retrying."
+            ) from error
+        if pr.returncode != 0:
+            raise ProposalPublicationUncertain(
+                "Pull request creation outcome is unknown; reconcile before retrying."
+            )
+
+        pr_url = pr.stdout.strip()
+        match = re.fullmatch(
+            rf"https://github\.com/{re.escape(proposal.repo_full_name)}/pull/([1-9][0-9]{{0,19}})",
+            pr_url,
         )
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        raise ProposalPublicationUncertain(
-            "Publication authority or outcome changed after push; reconcile before retrying."
-        ) from error
-    if pr.returncode != 0:
-        raise ProposalPublicationUncertain(
-            "Pull request creation outcome is unknown; reconcile before retrying."
+        try:
+            if not match:
+                raise ValueError("Missing or unexpected pull request URL.")
+            require_github_pull(
+                proposal.repo_full_name,
+                match[1],
+                proposal.github_repository_id,
+                default_branch,
+                base_commit,
+                branch,
+                commit_oid,
+                plan.repo_path,
+                runner,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise ProposalPublicationUncertain(
+                "Pull request outcome could not be verified; reconcile before retrying.",
+            ) from None
+        return ExecutionResult(
+            proposal.proposal_id,
+            "applied",
+            f"Opened PR on branch {branch}.",
+            reference=pr_url,
         )
 
-    pr_url = pr.stdout.strip()
-    match = re.fullmatch(
-        rf"https://github\.com/{re.escape(proposal.repo_full_name)}/pull/([1-9][0-9]{{0,19}})",
-        pr_url,
-    )
-    try:
-        if not match:
-            raise ValueError("Missing or unexpected pull request URL.")
-        require_github_pull(
-            proposal.repo_full_name,
-            match[1],
-            proposal.github_repository_id,
-            default_branch,
-            base_commit,
-            branch,
-            commit_oid,
-            plan.repo_path,
-            runner,
-        )
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except Exception as error:
+        if isinstance(error, ProposalPublicationUncertain):
+            raise
         raise ProposalPublicationUncertain(
-            "Pull request outcome could not be verified; reconcile before retrying.",
-        ) from None
-    return ExecutionResult(
-        proposal.proposal_id,
-        "applied",
-        f"Opened PR on branch {branch}.",
-        reference=pr_url,
-    )
+            "Publication outcome is unknown after push; reconcile before retrying."
+        ) from error
 
 
 def _execute_catalog_seed(

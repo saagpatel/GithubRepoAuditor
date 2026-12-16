@@ -132,7 +132,9 @@ def test_bound_burndown_partial_write_exits_79(tmp_path, monkeypatch, capsys):
     ).write_text(
         '{"repo":{"dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}'
     )
-    stem = f"security-burndown-user-{datetime.date.today().isoformat()}"
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    monkeypatch.setenv("GHRA_REFRESH_RUN_DATE", today)
+    stem = f"security-burndown-user-{today}"
     md, js = Path(stem + ".md"), Path(stem + ".json")
     md.write_text("old markdown")
     js.write_text("old json")

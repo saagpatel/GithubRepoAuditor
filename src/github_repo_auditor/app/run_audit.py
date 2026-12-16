@@ -372,6 +372,10 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
 
         return
 
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    if refresh_directory() is not None:
+        raise ValueError("Bound report requires at least one audited repository.")
     raw_path = _write_json(
         args.username,
         repos,
@@ -1346,47 +1350,45 @@ def _write_report_outputs(
         from github_repo_auditor.refresh_directory import refresh_directory
 
         bound = refresh_directory() is not None
-        required = (
-            {
-                name
-                for name, entry in ghas_data.items()
-                if isinstance(entry.get("dependabot"), dict)
-                and entry["dependabot"].get("available") is True
-            }
-            if bound
-            else set()
-        )
-        if bound and not required:
-            raise ValueError("Bound report requires available Dependabot detail.")
-        detail_options = {"strict_repositories": required} if bound else {}
-        dep_details = fetch_dependabot_details(
-            report_data.get("audits", []),
-            token=ghas_token,
-            cache=cache,
-            **detail_options,
-        )
         if bound:
-            for name in required:
-                counts = ghas_data[name]["dependabot"]
-                total = sum(
-                    counts.get(level, 0)
-                    for level in ("critical", "high", "medium", "low")
+            from github_repo_auditor.ghas_alert_details import (
+                fetch_bound_dependabot_evidence,
+            )
+
+            evidence = fetch_bound_dependabot_evidence(
+                report_data.get("audits", []), token=ghas_token
+            )
+            if set(evidence) != set(ghas_data):
+                raise ValueError("Bound GHAS repository evidence is incomplete.")
+            if any(not counts["available"] for counts, _ in evidence.values()):
+                print_info(
+                    "Dependabot coverage is incomplete; burndown requires complete evidence."
                 )
-                if name not in dep_details or len(dep_details[name]) != total:
-                    raise ValueError(
-                        "Bound report Dependabot counts and details disagree."
-                    )
-        for repo_name in ghas_data:
-            if not bound or repo_name in required:
+            for name, (counts, details) in evidence.items():
+                ghas_data[name]["dependabot"] = counts
+                ghas_data[name].pop("dependabot_details", None)
+                if details is not None:
+                    ghas_data[name]["dependabot_details"] = details
+        else:
+            dep_details = fetch_dependabot_details(
+                report_data.get("audits", []),
+                token=ghas_token,
+                cache=cache,
+            )
+            for repo_name in ghas_data:
                 ghas_data[repo_name]["dependabot_details"] = dep_details.get(
                     repo_name, []
                 )
         print_info(format_ghas_summary(ghas_data))
         if ghas_data:
-            ghas_path = (
-                output_dir
-                / f"ghas-alerts-{report.username}-{_date_str(report.generated_at)}.json"
+            from github_repo_auditor.refresh_directory import refresh_run_date
+
+            report_date = (
+                refresh_run_date().isoformat()
+                if bound
+                else _date_str(report.generated_at)
             )
+            ghas_path = output_dir / f"ghas-alerts-{report.username}-{report_date}.json"
             from github_repo_auditor.refresh_directory import write_refresh_text
 
             content = json.dumps(ghas_data, indent=2, default=str)

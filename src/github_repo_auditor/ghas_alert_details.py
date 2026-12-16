@@ -15,6 +15,7 @@ CodeQL-avoidance contract (enforced in every except handler):
 from __future__ import annotations
 
 import logging
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 
@@ -118,24 +119,154 @@ def fetch_dependabot_details(
     return results
 
 
-def validate_bound_ghas_details(data: dict) -> None:
-    """Require explicit complete detail for each available Dependabot result."""
+def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -> None:
+    """Require explicit complete detail matching every severity bucket."""
     found = False
+    severities = ("critical", "high", "medium", "low")
     for entry in data.values():
         if not isinstance(entry, dict):
             raise ValueError("Bound GHAS evidence is malformed.")
         counts = entry.get("dependabot")
-        if not isinstance(counts, dict) or counts.get("available") is not True:
+        if not isinstance(counts, dict) or type(counts.get("available")) is not bool:
+            raise ValueError("Bound Dependabot availability is missing.")
+        if not counts["available"]:
+            if require_complete:
+                raise ValueError(
+                    "Bound burndown cannot report unavailable Dependabot evidence."
+                )
+            if "dependabot_details" in entry:
+                raise ValueError(
+                    "Unavailable Dependabot evidence cannot contain details."
+                )
             continue
         found = True
-        levels = [counts.get(level) for level in ("critical", "high", "medium", "low")]
+        if any(
+            type(counts.get(level)) is not int or counts[level] < 0
+            for level in severities
+        ):
+            raise ValueError("Bound Dependabot counts are invalid.")
         details = entry.get("dependabot_details")
-        if (
-            any(type(count) is not int or count < 0 for count in levels)
-            or not isinstance(details, list)
-            or any(not isinstance(detail, dict) for detail in details)
-            or sum(levels) != len(details)
+        if not isinstance(details, list) or any(
+            not isinstance(detail, dict) or detail.get("severity") not in severities
+            for detail in details
+        ):
+            raise ValueError("Bound Dependabot detail severity is missing or invalid.")
+        for detail in details:
+            if detail["severity"] in {"critical", "high"}:
+                scope = detail.get("scope")
+                patch = detail.get("first_patched_version")
+                if (
+                    scope not in {"runtime", "development"}
+                    or "first_patched_version" not in detail
+                    or patch is not None
+                    and (not isinstance(patch, str) or not patch)
+                    or scope == "runtime"
+                    and patch is not None
+                    and any(
+                        not isinstance(detail.get(key), str) or not detail[key]
+                        for key in ("package", "ecosystem")
+                    )
+                ):
+                    raise ValueError(
+                        "Bound Dependabot remediation evidence is incomplete."
+                    )
+        if any(
+            sum(detail["severity"] == level for detail in details) != counts[level]
+            for level in severities
         ):
             raise ValueError("Bound Dependabot counts and details disagree.")
     if not found:
         raise ValueError("Bound GHAS evidence has no available Dependabot details.")
+
+
+_SEVERITIES = ("critical", "high", "medium", "low")
+
+
+def fetch_bound_dependabot_evidence(
+    audits: list[dict], *, token: str | None, session=None
+) -> dict:
+    """Collect counts and details from the same complete, validated alert pages."""
+    if not token:
+        raise ValueError("Bound Dependabot evidence requires authentication.")
+    client = _make_session(token, session)
+    result = {}
+    for audit in audits:
+        metadata = audit.get("metadata") or {}
+        name, full_name = metadata.get("name"), metadata.get("full_name")
+        if not name or not full_name or full_name.count("/") != 1 or name in result:
+            raise ValueError("Bound Dependabot repository identity is invalid.")
+        url = f"{GITHUB_API_BASE_URL}/repos/{full_name}/dependabot/alerts"
+        original = urlsplit(url)
+        next_url, params = url, {"state": "open", "per_page": "100"}
+        visited, details = set(), []
+        available = True
+        while next_url:
+            if next_url in visited or len(visited) >= 1000:
+                raise ValueError("Bound Dependabot pagination is invalid.")
+            visited.add(next_url)
+            parsed = urlsplit(next_url)
+            if (parsed.scheme, parsed.netloc, parsed.path) != (
+                original.scheme,
+                original.netloc,
+                original.path,
+            ):
+                raise ValueError("Bound Dependabot pagination changed destination.")
+            if len(visited) > 1 and parse_qs(parsed.query).get("state") != ["open"]:
+                raise ValueError(
+                    "Bound Dependabot pagination changed the requested state."
+                )
+            response = client.get(
+                next_url, params=params, timeout=30, allow_redirects=False
+            )
+            if (
+                response.status_code in _EXPECTED_UNAVAILABLE_STATUSES
+                and len(visited) == 1
+            ):
+                available = False
+                break
+            if response.status_code != 200:
+                raise ValueError("Bound Dependabot page is unavailable.")
+            page = response.json()
+            if not isinstance(page, list):
+                raise ValueError("Bound Dependabot page must be a list.")
+            for alert in page:
+                if not isinstance(alert, dict) or alert.get("state") != "open":
+                    raise ValueError("Bound Dependabot alert is malformed.")
+                try:
+                    detail = _extract_detail(alert)
+                except (AttributeError, TypeError) as error:
+                    raise ValueError("Bound Dependabot alert is malformed.") from error
+                if detail["severity"] not in _SEVERITIES:
+                    raise ValueError("Bound Dependabot severity is unsupported.")
+                if detail["severity"] in {"critical", "high"}:
+                    vulnerability = alert.get("security_vulnerability")
+                    if (
+                        not isinstance(vulnerability, dict)
+                        or "first_patched_version" not in vulnerability
+                    ):
+                        raise ValueError(
+                            "Bound Dependabot remediation evidence is incomplete."
+                        )
+                    patch = vulnerability["first_patched_version"]
+                    if patch is not None and (
+                        not isinstance(patch, dict) or not patch.get("identifier")
+                    ):
+                        raise ValueError(
+                            "Bound Dependabot remediation evidence is incomplete."
+                        )
+                details.append(detail)
+                if len(details) > 100000:
+                    raise ValueError("Bound Dependabot evidence exceeds the limit.")
+            next_url = response.links.get("next", {}).get("url")
+            params = {}
+        counts = {
+            severity: sum(d["severity"] == severity for d in details)
+            for severity in _SEVERITIES
+        }
+        counts["available"] = available
+        if available:
+            validate_bound_ghas_details(
+                {name: {"dependabot": counts, "dependabot_details": details}}
+            )
+        result[name] = (counts, details if available else None)
+    return result

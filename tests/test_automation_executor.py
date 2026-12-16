@@ -2429,3 +2429,32 @@ def test_standalone_unchanged_context_skips_without_reservation(
     assert result.outcome == "skipped"
     assert result.plan_sha256 is None
     assert not any("push" in args or "-w" in args for args in runner.command_args)
+
+
+@pytest.mark.parametrize("stage", ["push", "pr"])
+def test_decode_failure_after_dispatch_is_uncertain(tmp_path, stage):
+    from github_repo_auditor.automation_executor import ProposalPublicationUncertain
+
+    calls = []
+    reservations = []
+    fake = FakeRunner()
+
+    def runner(args, cwd):
+        calls.append(list(args))
+        if (stage == "push" and "push" in args) or (
+            stage == "pr" and args[:3] == ["gh", "pr", "create"]
+        ):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
+        return fake(args, cwd)
+
+    with pytest.raises(ProposalPublicationUncertain, match="reconcile"):
+        execute_context_pr(
+            _approved(),
+            _plan(tmp_path, []),
+            dry_run=False,
+            runner=runner,
+            before_mutation=lambda: reservations.append(True),
+        )
+    assert reservations == [True]
+    assert any("push" in args for args in calls)
+    assert any(args[:3] == ["gh", "pr", "create"] for args in calls) == (stage == "pr")

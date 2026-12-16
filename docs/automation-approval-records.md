@@ -64,7 +64,7 @@ Multiple checkouts with unknown worktree state remain blocked. Context output
 is rendered from the pinned Git tree and publication verifies the repository and
 base before reserving the approval. Git environment overrides are refused.
 
-Deploy the producer with digest-bound proposal actions v7 before a client that
+Deploy the producer with digest-bound proposal actions v8 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository and explicitly select github.com for PR creation. The checkout must
@@ -168,7 +168,7 @@ and inspect the queue, receipt, and target again.
 
 ## Bound portfolio refresh
 
-Capability v7 also supports `--expected-refresh-output-identity
+Capability v8 also supports `--expected-refresh-output-identity
 DEV:INO:BIRTH_NS`. The caller must start each phase with the reviewed output
 directory as its working directory and pass `--output-dir .`. The supported
 phases are `report USER --ghas-alerts`, `security-burndown USER`, and
@@ -213,7 +213,7 @@ validate the same pinned tree and local publication prerequisites as applies.
 ### Private publication stages and recovery
 
 Bound truth publication keeps each stage in a private, descriptor-pinned
-`.ghra-publish-<random>` directory. The V3 journal records directory and file
+`.ghra-publish-<random>` directory. The V4 journal records directory and file
 identities and content hashes. The publisher verifies these before replacement
 or recovery. Git ignores only the publisher's narrow directory namespace, and
 producer preflight separately rejects any inactive or unexpected entry in that
@@ -227,8 +227,10 @@ stage or use a replacement directory. A missing, damaged, or legacy V1 journal
 requires manual reconciliation from retained evidence. An unexplained stage
 without a journal also requires operator inspection.
 
-For a valid V2 or V3 journal, the bound publisher's recovery helper can be run
-locally without producer preflight. Use the matching checkout and its Python
+For a valid V4 journal, the bound publisher's recovery helper can be run
+locally without producer preflight. V3 recovery is limited to states with
+verifiable installed or restored file identities. V2 lacks those identities
+and requires manual reconciliation. Use the matching checkout and its Python
 environment. Run from the original output directory, supplying the independently
 verified output identity and canonical workspace path. The helper validates the
 journal and its targets before restoring backups. If it refuses, preserve the
@@ -260,3 +262,14 @@ with pin_refresh_directory(os.environ["OUTPUT_ID"]), pin_refresh_workspace(works
 Check the restored outputs and journal retirement before starting a fresh
 preview. This procedure only handles a validated local truth transaction. It
 does not establish any remote outcome or authorize another publication.
+
+
+Full refresh captures one UTC date in `GHRA_REFRESH_RUN_DATE` for the report and
+burndown processes. The bound CLI accepts the current or preceding UTC date and
+uses it for both artifact names. Direct bound calls without the variable capture
+the UTC date at entry. Fast truth refresh does not use this date.
+
+Bound Dependabot evidence is collected from complete, validated pages. Counts
+and details must agree in each severity bucket. Missing remediation evidence for
+high or critical alerts is refused. Unavailable repositories remain marked
+unavailable in the GHAS artifact and prevent bound burndown publication.

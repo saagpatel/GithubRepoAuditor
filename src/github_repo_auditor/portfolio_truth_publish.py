@@ -1096,6 +1096,7 @@ def _write_publish_journal(
     from github_repo_auditor.refresh_directory import (
         refresh_directory,
         verified_stage_binding,
+        stage_original_identity,
     )
 
     pin = refresh_directory()
@@ -1126,9 +1127,14 @@ def _write_publish_journal(
             row["backup_sha256"] = backup_digest
             row["staged_identity"] = staged_identity
             row["backup_identity"] = backup_identity
+            row["target_identity"] = stage_original_identity(temp_files[target])
+            if backup and stage_original_identity(backup) != row["target_identity"]:
+                raise ValueError(
+                    "Publication backup belongs to a different target identity."
+                )
         journal_targets.append(row)
     payload = {
-        "schema": "PortfolioTruthPublishJournalV3"
+        "schema": "PortfolioTruthPublishJournalV4"
         if pin is not None
         else "PortfolioTruthPublishJournalV1",
         "targets": journal_targets,
@@ -1205,6 +1211,7 @@ def _recover_interrupted_publication_impl(
         "PortfolioTruthPublishJournalV1",
         "PortfolioTruthPublishJournalV2",
         "PortfolioTruthPublishJournalV3",
+        "PortfolioTruthPublishJournalV4",
     }:
         raise PortfolioTruthPublishError(
             f"Cannot recover interrupted publication: unsupported journal {journal_path}"
@@ -1213,6 +1220,7 @@ def _recover_interrupted_publication_impl(
     if payload["schema"] in {
         "PortfolioTruthPublishJournalV2",
         "PortfolioTruthPublishJournalV3",
+        "PortfolioTruthPublishJournalV4",
     } and (
         pin is None
         or payload.get("output_identity") != pin[2]
@@ -1227,11 +1235,20 @@ def _recover_interrupted_publication_impl(
             "operator reconciliation is required."
         )
     rows = payload.get("targets")
-    version3 = payload["schema"] == "PortfolioTruthPublishJournalV3"
+    version4 = payload["schema"] == "PortfolioTruthPublishJournalV4"
+    version3 = payload["schema"] in {
+        "PortfolioTruthPublishJournalV3",
+        "PortfolioTruthPublishJournalV4",
+    }
     version2 = payload["schema"] in {
         "PortfolioTruthPublishJournalV2",
         "PortfolioTruthPublishJournalV3",
+        "PortfolioTruthPublishJournalV4",
     }
+    if pin is not None and not version3:
+        raise PortfolioTruthPublishError(
+            "Legacy journal lacks file identities; operator reconciliation is required."
+        )
     if (
         not isinstance(rows, list)
         or not rows
@@ -1280,6 +1297,8 @@ def _recover_interrupted_publication_impl(
             fields |= {"staged_sha256", "backup_sha256"}
         if version3:
             fields |= {"staged_identity", "backup_identity"}
+        if version4:
+            fields.add("target_identity")
         if (
             not isinstance(row, dict)
             or set(row) != fields
@@ -1347,7 +1366,7 @@ def _recover_interrupted_publication_impl(
                     "Publication journal contains colliding paths."
                 )
             used_paths.add(resolved)
-        if backup is not None and not publication_exists(backup):
+        if not version3 and backup is not None and not publication_exists(backup):
             raise PortfolioTruthPublishError(
                 f"Cannot recover interrupted publication: backup missing for {target}"
             )
@@ -1391,18 +1410,64 @@ def _recover_interrupted_publication_impl(
                     raise PortfolioTruthPublishError(
                         "Publication temporary content changed."
                     )
-            if publication_exists(target) and hashlib.sha256(
-                publication_read(target)
-            ).hexdigest() not in {row["staged_sha256"], row["backup_sha256"]}:
-                raise PortfolioTruthPublishError("Publication target content changed.")
-            if not publication_exists(target) and row["existed"]:
-                raise PortfolioTruthPublishError("Publication target disappeared.")
-        validated.append((target, staged, backup))
+            if version3:
+                if version4:
+                    original = row["target_identity"]
+                    if (
+                        row["existed"]
+                        and (
+                            not isinstance(original, list)
+                            or len(original) != 7
+                            or any(type(value) is not int for value in original)
+                        )
+                    ) or (not row["existed"] and original is not None):
+                        raise PortfolioTruthPublishError(
+                            "Invalid original target identity."
+                        )
+                action = _bound_recovery_action(
+                    row, target, staged, backup, version4=version4
+                )
+            else:
+                if publication_exists(target) and hashlib.sha256(
+                    publication_read(target)
+                ).hexdigest() not in {row["staged_sha256"], row["backup_sha256"]}:
+                    raise PortfolioTruthPublishError(
+                        "Publication target content changed."
+                    )
+                if not publication_exists(target) and row["existed"]:
+                    raise PortfolioTruthPublishError("Publication target disappeared.")
+                action = None
+        else:
+            action = None
+        validated.append((target, staged, backup, row, action))
     mutated = False
     try:
-        for target, staged, backup in validated:
+        for target, staged, backup, row, action in validated:
             require_refresh_directory()
-            if backup is None:
+            if version3:
+                observed_action = _bound_recovery_action(
+                    row, target, staged, backup, version4=version4
+                )
+                if observed_action != action:
+                    raise PortfolioTruthPublishError(
+                        "Publication state changed during recovery."
+                    )
+                if action == "remove":
+                    publication_unlink(target)
+                    mutated = True
+                elif action == "restore":
+                    from github_repo_auditor.refresh_directory import (
+                        restore_verified_backup,
+                    )
+
+                    restore_verified_backup(backup, target)
+                    mutated = True
+                    _fsync_directory(backup.parent)
+                if action != "none":
+                    _fsync_directory(target.parent)
+                if backup is not None:
+                    backup_paths.append(backup)
+            elif backup is None:
                 publication_unlink(target)
                 mutated = True
             else:
@@ -1429,6 +1494,71 @@ def _recover_interrupted_publication_impl(
                 f"Publication recovery is incomplete; preserve recovery material: {error}"
             ) from error
         raise
+
+
+def _bound_recovery_action(row, target, staged, backup, *, version4):
+    """Classify ownership without treating equal bytes as proof of installation."""
+    from github_repo_auditor.refresh_directory import (
+        publication_file_identity,
+        stage_fingerprint,
+    )
+
+    def digest(path):
+        return hashlib.sha256(publication_read(path)).hexdigest()
+
+    stage_present = publication_exists(staged)
+    backup_present = backup is not None and publication_exists(backup)
+    target_id = publication_file_identity(target)
+    target_digest = digest(target) if target_id is not None else None
+    staged_id = row["staged_identity"]
+    backup_id = row["backup_identity"]
+    if stage_present and digest(staged) != row["staged_sha256"]:
+        raise PortfolioTruthPublishError("Publication stage content changed.")
+    if backup_present and digest(backup) != row["backup_sha256"]:
+        raise PortfolioTruthPublishError("Publication backup content changed.")
+    if stage_present and stage_fingerprint(staged) != staged_id:
+        raise PortfolioTruthPublishError("Publication stage identity changed.")
+    if backup_present and stage_fingerprint(backup) != backup_id:
+        raise PortfolioTruthPublishError("Publication backup identity changed.")
+
+    # A rename may change ctime. The file identity and access controls remain.
+    def installed(identity):
+        return (
+            target_id is not None
+            and identity is not None
+            and target_id[:6] == identity[2:8]
+        )
+
+    if stage_present:
+        if row["existed"]:
+            if (
+                not version4
+                or target_id != row["target_identity"]
+                or not backup_present
+                or target_digest != row["backup_sha256"]
+            ):
+                raise PortfolioTruthPublishError(
+                    "Uninstalled publication target is ambiguous."
+                )
+        elif target_id is not None:
+            raise PortfolioTruthPublishError(
+                "Uninstalled publication target is ambiguous."
+            )
+        return "none"
+    if target_digest == row["staged_sha256"] and installed(staged_id):
+        if row["existed"] and not backup_present:
+            raise PortfolioTruthPublishError("Publication backup is missing.")
+        return "restore" if row["existed"] else "remove"
+    if (
+        row["existed"]
+        and not backup_present
+        and installed(backup_id)
+        and target_digest == row["backup_sha256"]
+    ):
+        return "none"
+    if not row["existed"] and target_id is None:
+        return "none"
+    raise PortfolioTruthPublishError("Publication target ownership is ambiguous.")
 
 
 def _cleanup_publish_transaction(

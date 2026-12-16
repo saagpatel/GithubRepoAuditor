@@ -21,11 +21,49 @@ _REFRESH = ContextVar("refresh_output_directory", default=None)
 _STAGED = ContextVar("refresh_staged_metadata", default=None)
 _STAGE_DIRS = ContextVar("refresh_stage_directories", default=None)
 _HISTORY = ContextVar("refresh_history_directory", default=None)
+_RUN_DATE = ContextVar("refresh_run_date", default=None)
 _REPORT_EFFECTS = ContextVar("refresh_report_effects", default=None)
 
 
 class RefreshOutputUncertain(RuntimeError):
     """A replacement occurred but durability could not be confirmed."""
+
+
+def _utc_today():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).date()
+
+
+def refresh_run_date():
+    return _RUN_DATE.get() or _utc_today()
+
+
+@contextmanager
+def pin_refresh_run_date():
+    from datetime import date, timedelta
+
+    today = _utc_today()
+    supplied = os.environ.get("GHRA_REFRESH_RUN_DATE")
+    if supplied is None:
+        selected = today
+    else:
+        try:
+            selected = date.fromisoformat(supplied)
+        except ValueError as error:
+            raise ValueError("Invalid bound refresh date.") from error
+        if selected.isoformat() != supplied or selected not in {
+            today,
+            today - timedelta(days=1),
+        }:
+            raise ValueError(
+                "Bound refresh date must be today or the previous UTC day."
+            )
+    token = _RUN_DATE.set(selected)
+    try:
+        yield selected
+    finally:
+        _RUN_DATE.reset(token)
 
 
 @contextmanager
@@ -40,11 +78,7 @@ def guard_refresh_report_outputs(username: str | None = None):
     def verify_ghas():
         if username is None:
             return
-        from datetime import datetime, timezone
-
-        expected = Path(
-            f"ghas-alerts-{username}-{datetime.now(timezone.utc).date().isoformat()}.json"
-        )
+        expected = Path(f"ghas-alerts-{username}-{refresh_run_date().isoformat()}.json")
         if (
             state[1] is None
             or state[1][0] != expected
@@ -290,6 +324,37 @@ def stage_fingerprint(path: Path) -> list[int] | None:
         info.st_nlink,
         info.st_ctime_ns,
     ]
+
+
+def publication_file_identity(path: Path) -> list[int] | None:
+    name, fd = publication_location(path)
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Publication target is not a regular single-link file.")
+    return [
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        info.st_gid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_ctime_ns,
+    ]
+
+
+def stage_original_identity(path: Path) -> list[int] | None:
+    staged = _STAGED.get()
+    if staged is None or path not in staged:
+        raise ValueError("Publication stage has no original binding.")
+    target, metadata, *_ = staged[path]
+    if publication_file_identity(target) != (
+        list(metadata) if metadata is not None else None
+    ):
+        raise ValueError("Publication target identity changed before journaling.")
+    return list(metadata) if metadata is not None else None
 
 
 def verified_stage_binding(path: Path) -> tuple[list[int], str]:
@@ -633,6 +698,18 @@ def publication_replace(source: Path, target: Path) -> None:
             name, fd = publication_location(metadata_source)
             verify_replacement_metadata(name, source_metadata, dir_fd=fd)
     os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+    if staged is not None:
+        staged.pop(source, None)
+
+
+def restore_verified_backup(source: Path, target: Path) -> None:
+    """Move a journal-verified backup, preserving its inode for recovery retries."""
+    source_name, source_fd = publication_location(source)
+    target_name, target_fd = publication_location(target)
+    if source_fd is None or target_fd is None:
+        raise ValueError("Recovery requires pinned publication directories.")
+    os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+    staged = _STAGED.get()
     if staged is not None:
         staged.pop(source, None)
 

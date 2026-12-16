@@ -2310,6 +2310,7 @@ def main() -> None:
             RefreshOutputUncertain,
             pin_refresh_directory,
             validate_refresh_output_tree,
+            pin_refresh_run_date,
         )
 
         try:
@@ -2322,7 +2323,15 @@ def main() -> None:
             if index + 1 >= len(argv) or out + 1 >= len(argv) or argv[out + 1] != ".":
                 raise ValueError("Bound refresh requires --output-dir .")
             bound_argv = _validate_refresh_arguments(argv)
-            with pin_refresh_directory(argv[index + 1]):
+            from contextlib import nullcontext
+
+            dated = (
+                "--ghas-alerts" in bound_argv or bound_argv[0] == "security-burndown"
+            )
+            with (
+                pin_refresh_directory(argv[index + 1]),
+                pin_refresh_run_date() if dated else nullcontext(),
+            ):
                 validate_refresh_output_tree()
                 _main(bound_argv)
         except RefreshOutputUncertain as error:

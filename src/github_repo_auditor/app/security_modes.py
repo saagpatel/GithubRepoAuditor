@@ -183,9 +183,10 @@ def run_security_burndown_mode(args: Any) -> None:
 
     bound = refresh_directory() is not None
     if bound:
+        from github_repo_auditor.refresh_directory import refresh_run_date
+
         expected = (
-            output_dir
-            / f"ghas-alerts-{username}-{datetime.datetime.now(datetime.timezone.utc).date().isoformat()}.json"
+            output_dir / f"ghas-alerts-{username}-{refresh_run_date().isoformat()}.json"
         )
         ghas_files = [expected]
     else:
@@ -216,7 +217,7 @@ def run_security_burndown_mode(args: Any) -> None:
         from github_repo_auditor.ghas_alert_details import validate_bound_ghas_details
 
         try:
-            validate_bound_ghas_details(ghas_data)
+            validate_bound_ghas_details(ghas_data, require_complete=True)
         except ValueError as error:
             print_info(str(error))
             raise SystemExit(2) from error
@@ -237,11 +238,7 @@ def run_security_burndown_mode(args: Any) -> None:
     report = build_security_burndown(ghas_data)
     markdown = render_burndown_markdown(report)
     print(markdown)
-    today = (
-        datetime.datetime.now(datetime.timezone.utc).date()
-        if bound
-        else datetime.date.today()
-    ).isoformat()
+    today = (refresh_run_date() if bound else datetime.date.today()).isoformat()
     out_path = output_dir / f"security-burndown-{username}-{today}.md"
     json_path = output_dir / f"security-burndown-{username}-{today}.json"
     from github_repo_auditor.refresh_directory import (
