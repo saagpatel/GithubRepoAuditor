@@ -363,6 +363,7 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
             group,
             identity_path=project.identity.path,
             repo_full_name=project.identity.repo_full_name,
+            allow_topology_only=True,
         )
         if origin_key in seen_origins:
             raise ValueError(f"Duplicate checkout collision origin: {origin}")

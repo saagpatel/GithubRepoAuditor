@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,48 @@ from github_repo_auditor.portfolio_truth_types import (
 from github_repo_auditor.registry_parser import _normalize
 
 logger = logging.getLogger(__name__)
+
+_BOUNDED_DISCOVERY = ContextVar("bounded_proposal_discovery", default=False)
+
+
+@contextmanager
+def bounded_proposal_discovery():
+    """Observe Git topology without worktree helpers or network access."""
+    token = _BOUNDED_DISCOVERY.set(True)
+    try:
+        yield
+    finally:
+        _BOUNDED_DISCOVERY.reset(token)
+
+
+def _discovery_run(args, **kwargs):
+    if _BOUNDED_DISCOVERY.get():
+        if args[0] != "git":
+            raise ValueError("Unexpected discovery command.")
+        args = [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "log.showSignature=false",
+            *args[1:],
+        ]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        if os.environ.get("GIT_CONFIG_NOSYSTEM") == "1":
+            env["GIT_CONFIG_NOSYSTEM"] = "1"
+        if os.environ.get("GIT_CONFIG_GLOBAL") == os.devnull:
+            env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env.update(
+            GIT_OPTIONAL_LOCKS="0",
+            GIT_NO_LAZY_FETCH="1",
+            GIT_NO_REPLACE_OBJECTS="1",
+            GIT_ALLOW_PROTOCOL="",
+        )
+        kwargs["env"] = env
+    return subprocess.run(args, **kwargs)
+
 
 MAX_CONTEXT_DEPTH = 2
 MAX_CONTEXT_BYTES = 32_000
@@ -279,7 +323,8 @@ def _dedupe_checkouts_by_origin(
             for project in authority_group
         )
         if (
-            len(authority_group) > 1
+            _BOUNDED_DISCOVERY.get()
+            or len(authority_group) > 1
             or has_checkout_declarations
             or has_topology_failure
         ):
@@ -554,6 +599,16 @@ def _checkout_collision_record(
         state = "unknown"
         reason_code = "checkout_observation_failed"
         reason = "one or more same-origin checkouts could not be observed completely"
+    elif (
+        _BOUNDED_DISCOVERY.get()
+        and len(group) > 1
+        and any(
+            _checkout_observation(project).get("dirty") is None for project in group
+        )
+    ):
+        state = "unknown"
+        reason_code = "checkout_worktree_state_unobserved"
+        reason = "multiple checkouts have unobserved worktree state"
     elif _checkout_observation(representative).get("bare") is True:
         state = "unknown"
         reason_code = "bare_representative_unusable"
@@ -612,6 +667,11 @@ def _checkout_collision_record(
     ]
     return {
         "schema_version": CHECKOUT_COLLISION_SCHEMA_VERSION,
+        **(
+            {"observation_scope": "git-topology-only"}
+            if _BOUNDED_DISCOVERY.get()
+            else {}
+        ),
         "origin": origin,
         "canonical_project_path": canonical_project_path,
         "checkout_count": len(group),
@@ -1170,7 +1230,7 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
     }
 
     try:
-        result = subprocess.run(
+        result = _discovery_run(
             ["git", "-C", str(project_path), "log", "-1", "--format=%cI"],
             capture_output=True,
             text=True,
@@ -1215,7 +1275,7 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             if bare
             else _git_read_optional(project_path, "branch", "--show-current")
         )
-        if bare:
+        if bare or _BOUNDED_DISCOVERY.get():
             dirty: bool | None = None
             dirty_path_count: int | None = None
         else:
@@ -1255,7 +1315,7 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
 
 
 def _git_read(project_path: Path, *args: str) -> str:
-    result = subprocess.run(
+    result = _discovery_run(
         ["git", "--no-optional-locks", "-C", str(project_path), *args],
         capture_output=True,
         text=True,
@@ -1286,13 +1346,31 @@ def _declared_canonical_paths(
     declarations: list[dict[str, str]] = []
     resolved_workspace = workspace_root.resolve()
     for source_file in ("AGENTS.md", "CLAUDE.md"):
-        path = project_path / source_file
-        try:
-            if not path.is_file() or path.stat().st_size > MAX_CONTEXT_BYTES:
+        if _BOUNDED_DISCOVERY.get():
+            try:
+                entry = _git_read_optional(
+                    project_path, "ls-tree", "HEAD", "--", source_file
+                )
+                if not entry.startswith(("100644 blob ", "100755 blob ")):
+                    continue
+                size = int(
+                    _git_read(project_path, "cat-file", "-s", f"HEAD:{source_file}")
+                )
+                if size > MAX_CONTEXT_BYTES:
+                    continue
+                lines = _git_read(
+                    project_path, "cat-file", "blob", f"HEAD:{source_file}"
+                ).splitlines()
+            except (OSError, ValueError, subprocess.SubprocessError):
                 continue
-            lines = path.read_text(errors="replace").splitlines()
-        except OSError:
-            continue
+        else:
+            path = project_path / source_file
+            try:
+                if not path.is_file() or path.stat().st_size > MAX_CONTEXT_BYTES:
+                    continue
+                lines = path.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
 
         section_level: int | None = None
         for line in lines:
@@ -1352,7 +1430,7 @@ def _path_is_within(candidate: Path, root: Path) -> bool:
 def _is_bare_repository_root(project_path: Path) -> bool:
     """Recognize a conventional bare repository without climbing into parents."""
     try:
-        result = subprocess.run(
+        result = _discovery_run(
             [
                 "git",
                 "-C",
@@ -1385,7 +1463,7 @@ def _git_default_branch(project_path: Path) -> str:
     cloned) — callers fall back to the portfolio default.
     """
     try:
-        result = subprocess.run(
+        result = _discovery_run(
             [
                 "git",
                 "-C",
@@ -1418,7 +1496,7 @@ def _git_remote_full_name(project_path: Path) -> str:
 
 def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
     try:
-        result = subprocess.run(
+        result = _discovery_run(
             ["git", "-C", str(project_path), "remote", "-v"],
             capture_output=True,
             text=True,

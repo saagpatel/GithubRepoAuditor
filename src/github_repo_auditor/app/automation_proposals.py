@@ -269,12 +269,34 @@ def run_automation_proposals_mode(args) -> None:
         legacy_registry_path = (
             Path(args.registry) if getattr(args, "registry", None) else registry_output
         )
-        build_result = build_portfolio_truth_snapshot(
-            workspace_root=workspace_root,
-            catalog_path=catalog_path if catalog_path.exists() else None,
-            legacy_registry_path=legacy_registry_path,
-            include_notion=True,
+        from github_repo_auditor.automation_proposals import (
+            require_available_approval,
+            require_recorded_approval,
         )
+        from github_repo_auditor.automation_executor import (
+            validate_checkout_git_environment,
+        )
+        from github_repo_auditor.portfolio_truth_sources import (
+            bounded_proposal_discovery,
+        )
+
+        try:
+            validate_checkout_git_environment()
+            for proposal in executable_proposals(preflight_proposals):
+                require_recorded_approval(
+                    proposals_path, proposal, catalog_path=catalog_path
+                )
+                require_available_approval(proposals_path, proposal.proposal_id)
+        except (OSError, ValueError, ProposalApprovalError, RuntimeError) as exc:
+            print_warning(str(exc))
+            raise SystemExit(2) from exc
+        with bounded_proposal_discovery():
+            build_result = build_portfolio_truth_snapshot(
+                workspace_root=workspace_root,
+                catalog_path=catalog_path if catalog_path.exists() else None,
+                legacy_registry_path=legacy_registry_path,
+                include_notion=True,
+            )
         apply = bool(getattr(args, "apply", False))
         try:
             results = execute_approved_proposals(

@@ -699,3 +699,112 @@ def test_approve_unknown_proposal_warns_and_leaves_queue(
     # Unknown id is surfaced, not a crash; the queue is untouched.
     capsys.readouterr()
     assert load_proposals(proposals_path)[0].status == STATUS_PENDING
+
+
+@pytest.mark.parametrize("approved_receipt", [False, True])
+def test_execute_discovery_never_runs_checkout_helpers(
+    monkeypatch, tmp_path, approved_receipt
+):
+    import subprocess
+    from types import SimpleNamespace
+
+    from github_repo_auditor.portfolio_truth_sources import discover_workspace_projects
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-only")
+    workspace = tmp_path / "workspace"
+    repo = workspace / "MyRepo"
+    repo.mkdir(parents=True)
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+        )
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("remote", "add", "origin", "git@github.com:owner/MyRepo.git")
+    (repo / ".gitattributes").write_text("tracked.txt filter=spy\n")
+    (repo / "tracked.txt").write_text("original")
+    git("add", ".gitattributes", "tracked.txt")
+    git("commit", "-m", "base")
+    sentinel = tmp_path / "helper-ran"
+    helper = tmp_path / "filter.sh"
+    helper.write_text(f"touch '{sentinel}'\ncat\n")
+    git("config", "filter.spy.clean", f"sh '{helper}'")
+    import os
+    import time
+
+    (repo / "AGENTS.md").write_text(
+        "## Canonical paths\n- `/outside-workspace/private`\n"
+    )
+    (repo / "tracked.txt").write_text("changed!")
+    stamp = time.time() + 30
+    os.utime(repo / "tracked.txt", (stamp, stamp))
+    git("status", "--porcelain")
+    assert sentinel.exists()
+    sentinel.unlink()
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    if approved_receipt:
+        record_approval(queue, proposal)
+
+    def discover(**kwargs):
+        if not approved_receipt:
+            pytest.fail("Discovery must not run before receipt verification")
+        found = discover_workspace_projects(workspace, catalog_data={})
+        assert len(found) == 1
+        from github_repo_auditor.write_authority import decide
+        from github_repo_auditor.portfolio_checkout_authority import (
+            validate_checkout_authority_envelope,
+        )
+
+        authority = found[0]["checkout_authority"]
+        assert authority["observation_scope"] == "git-topology-only"
+        assert authority["checkouts"][0]["dirty"] is None
+        assert authority["declared_checkout_paths"] == []
+        project = {
+            "identity": {"path": "MyRepo", "repo_full_name": "owner/MyRepo"},
+            "repository_state": {"checkout_authority": authority},
+        }
+        validate_checkout_authority_envelope(
+            authority,
+            identity_path="MyRepo",
+            repo_full_name="owner/MyRepo",
+            allow_topology_only=True,
+        )
+        assert not decide(project, workspace_root=workspace).allowed
+        assert decide(
+            project, workspace_root=workspace, allow_topology_only=True
+        ).allowed
+        return SimpleNamespace(snapshot=None)
+
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        discover,
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_approved_proposals",
+        lambda **kwargs: [],
+    )
+    if approved_receipt:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--workspace-root",
+            str(workspace),
+        )
+    else:
+        with pytest.raises(SystemExit) as exc:
+            _run(
+                monkeypatch,
+                tmp_path,
+                "--execute-proposals",
+                "--workspace-root",
+                str(workspace),
+            )
+        assert exc.value.code == 2
+    assert not sentinel.exists()

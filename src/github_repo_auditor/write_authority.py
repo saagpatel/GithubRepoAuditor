@@ -21,7 +21,16 @@ class WriteDecision:
         return self.blocker is None
 
 
-def decide(project: Any, *, workspace_root: Path | None = None) -> WriteDecision:
+def decide(
+    project: Any,
+    *,
+    workspace_root: Path | None = None,
+    allow_topology_only: bool = False,
+) -> WriteDecision:
     return WriteDecision(
-        checkout_authority_blocker(project, workspace_root=workspace_root)
+        checkout_authority_blocker(
+            project,
+            workspace_root=workspace_root,
+            allow_topology_only=allow_topology_only,
+        )
     )

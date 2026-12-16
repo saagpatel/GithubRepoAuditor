@@ -38,6 +38,14 @@ Approval and rejection cannot be combined with `--dry-run`.
 Callers that omit the digest retain the local CLI's existing approval and
 reservation gates.
 
+Proposal discovery verifies receipts first and observes Git topology without
+running worktree status, hooks, filesystem monitors, or Git transports. Worktree
+dirtiness remains unknown. Only the proposal workflow may use this observation
+for a single checkout; other writers require their normal authority evidence.
+Multiple checkouts with unknown worktree state remain blocked. Context output
+is rendered from the pinned Git tree and publication verifies the repository and
+base before reserving the approval. Git environment overrides are refused.
+
 Deploy the producer with digest-bound proposal actions v1 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
@@ -70,6 +78,10 @@ serialize on the canonical catalog path and replace the file atomically.
 Writers outside that lock are checked by file identity and digest before
 reservation and replacement. An external writer can still race the final
 check and rename; coordinate edits with the operator during apply.
+
+Queue and catalog replacement require a writable regular file owned by the
+current user, with one link and no special file flags. Existing ownership, mode,
+ACLs, and extended attributes are preserved or the replacement is refused.
 
 The receipt protects against accidental or queue-only edits and replay by
 separate processes. It is local operator-owned state, not a cryptographic

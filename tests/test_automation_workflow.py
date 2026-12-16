@@ -2255,3 +2255,42 @@ def test_read_only_queue_refuses_apply_before_dispatch(tmp_path):
     assert queue.read_bytes() == original
     assert not runner.calls
     assert not list((tmp_path / "private-state").rglob("*.use"))
+
+
+def test_writable_linked_queue_refuses_apply_before_dispatch(tmp_path):
+    import os
+
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal())
+    os.link(queue, tmp_path / "linked-queue.json")
+    original = queue.read_bytes()
+    runner = FakeRunner()
+    with pytest.raises(OSError, match="ownership, links, or flags"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=runner,
+        )
+    assert queue.read_bytes() == original
+    assert not runner.calls
+    assert not list((tmp_path / "private-state").rglob("*.use"))
+
+
+def test_direct_context_writer_uses_umask_for_new_file(tmp_path):
+    import os
+    import stat
+
+    from github_repo_auditor.portfolio_context_recovery import (
+        write_managed_context_block,
+    )
+
+    previous = os.umask(0o022)
+    try:
+        write_managed_context_block(_project(), tmp_path)
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE((tmp_path / "AGENTS.md").stat().st_mode) == 0o644

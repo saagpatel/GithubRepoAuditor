@@ -239,7 +239,7 @@ def write_managed_context_block(
         fd = os.open(
             name,
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o600,
+            0o666,
             dir_fd=directory,
         )
         with os.fdopen(fd, "r+", errors="replace") as stream:

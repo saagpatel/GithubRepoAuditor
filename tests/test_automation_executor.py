@@ -1717,3 +1717,27 @@ def test_missing_promisor_blob_never_contacts_remote(tmp_path, monkeypatch):
     result = default_command_runner(["git", "cat-file", "blob", oid], tmp_path)
     assert result.returncode != 0
     assert not sentinel.exists()
+
+
+def test_context_executor_rejects_foreign_git_dir_before_checkout_commands(
+    tmp_path, monkeypatch
+):
+    import subprocess
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    for repo in (first, second):
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    monkeypatch.setenv("GIT_DIR", str(second / ".git"))
+    before = sorted((second / ".git" / "objects").rglob("*"))
+    result = _execute_context_pr(
+        _approved(),
+        _plan(first, []),
+        dry_run=False,
+        runner=lambda *args: pytest.fail("No checkout commands may run"),
+        before_mutation=lambda: pytest.fail("Must not reserve"),
+    )
+    after = sorted((second / ".git" / "objects").rglob("*"))
+    assert result.outcome == "failed"
+    assert before == after

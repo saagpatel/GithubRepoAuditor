@@ -115,13 +115,22 @@ def _copy_attributes(source: int, destination: int) -> None:
         raise OSError("File access controls cannot be preserved on this platform.")
 
 
+def _require_replaceable(info: os.stat_result) -> None:
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_uid != os.getuid()
+        or getattr(info, "st_flags", 0)
+    ):
+        raise OSError("Unsupported file ownership, links, or flags for replacement.")
+
+
 def require_writable_regular_file(path: Path) -> None:
     """Check write permission without truncating or replacing the file."""
     fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise OSError("Expected a writable regular unlinked file.")
+        _require_replaceable(info)
     finally:
         os.close(fd)
 
@@ -134,15 +143,7 @@ def copy_replacement_metadata(path: Path, destination: int) -> tuple[int, ...] |
         return None
     try:
         info = os.fstat(source)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
-            or info.st_uid != os.getuid()
-            or getattr(info, "st_flags", 0)
-        ):
-            raise OSError(
-                "Unsupported file ownership, links, or flags for replacement."
-            )
+        _require_replaceable(info)
         target = os.fstat(destination)
         if (target.st_uid, target.st_gid) != (info.st_uid, info.st_gid):
             os.fchown(destination, info.st_uid, info.st_gid)

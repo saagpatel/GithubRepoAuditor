@@ -256,17 +256,8 @@ def _advertised_base_matches(
     return result.returncode == 0 and len(lines) == 3 and set(lines) == expected
 
 
-def _publish_context_commit(
-    repo: Path,
-    destination: str,
-    default_branch: str,
-    base: str,
-    commit: str,
-    branch: str,
-    runner: CommandRunner,
-    reserve: Callable[[], None] | None,
-) -> CommandResult:
-    """Publish from private Git metadata, independent of checkout configuration."""
+def validate_checkout_git_environment() -> None:
+    """Reject inherited Git settings before inspecting or writing any checkout."""
     allowed_git_environment = {
         "GIT_PAGER": None,
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -284,9 +275,24 @@ def _publish_context_commit(
         )
         for key, value in os.environ.items()
     ):
-        return CommandResult(
-            1, stderr="Git transport environment overrides are not supported."
-        )
+        raise AutomationExecutionError("Git environment overrides are not supported.")
+
+
+def _publish_context_commit(
+    repo: Path,
+    destination: str,
+    default_branch: str,
+    base: str,
+    commit: str,
+    branch: str,
+    runner: CommandRunner,
+    reserve: Callable[[], None] | None,
+) -> CommandResult:
+    """Publish from private Git metadata, independent of checkout configuration."""
+    try:
+        validate_checkout_git_environment()
+    except AutomationExecutionError as error:
+        return CommandResult(1, stderr=str(error))
     protocol = runner(["git", "config", "--get-regexp", r"^protocol\."], repo)
     if protocol.returncode != 1:
         return CommandResult(
@@ -533,6 +539,10 @@ def _execute_context_pr(
     before_mutation: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Open a context-improvement PR for an APPROVED proposal, behind every rail."""
+    try:
+        validate_checkout_git_environment()
+    except AutomationExecutionError as error:
+        return ExecutionResult(proposal.proposal_id, "failed", str(error))
     require_approved(
         proposal, expected_action=ACTION_CONTEXT_PR
     )  # hard gate — raises if not approved

@@ -136,7 +136,9 @@ def build_context_pr_plan(
     precedence order: explicit ``default_branch`` arg, the repo's detected
     default branch, then the portfolio-wide fallback.
     """
-    authority_reason = decide(project, workspace_root=workspace_root).blocker
+    authority_reason = decide(
+        project, workspace_root=workspace_root, allow_topology_only=True
+    ).blocker
     if authority_reason:
         raise AutomationExecutionError(authority_reason)
     repo_path = workspace_root / checkout_authority_path(project)
@@ -551,7 +553,9 @@ def _preflight_proposal(
     if project is None:
         return ExecutionResult(proposal.proposal_id, "skipped", "project-not-found")
     if proposal.action_type in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
-        authority_reason = decide(project, workspace_root=workspace_root).blocker
+        authority_reason = decide(
+            project, workspace_root=workspace_root, allow_topology_only=True
+        ).blocker
         if authority_reason:
             return ExecutionResult(proposal.proposal_id, "failed", authority_reason)
     if proposal.action_type == ACTION_CATALOG_SEED:
@@ -619,7 +623,9 @@ def _dispatch_proposal(
         return ExecutionResult(proposal.proposal_id, "skipped", "project-not-found")
 
     if proposal.action_type in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
-        authority_reason = decide(project, workspace_root=workspace_root).blocker
+        authority_reason = decide(
+            project, workspace_root=workspace_root, allow_topology_only=True
+        ).blocker
         if authority_reason:
             raise AutomationExecutionError(authority_reason)
 

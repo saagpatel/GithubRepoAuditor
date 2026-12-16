@@ -30,6 +30,7 @@ def validate_checkout_authority_envelope(
     *,
     identity_path: str | None = None,
     repo_full_name: str | None = None,
+    allow_topology_only: bool = False,
 ) -> ValidatedCheckoutAuthority:
     """Validate the complete CheckoutCollisionV1 group and its path binding."""
     if not isinstance(authority, Mapping):
@@ -50,6 +51,9 @@ def validate_checkout_authority_envelope(
     missing = sorted(required_group - authority.keys())
     if missing:
         raise ValueError(f"Checkout collision group is missing fields: {missing}")
+    topology_only = authority.get("observation_scope") == "git-topology-only"
+    if topology_only and not allow_topology_only:
+        raise ValueError("Topology-only observations cannot authorize this writer.")
     if authority.get("schema_version") != CHECKOUT_COLLISION_SCHEMA_VERSION:
         raise ValueError("Unexpected checkout collision schema version.")
 
@@ -170,7 +174,17 @@ def validate_checkout_authority_envelope(
                 raise ValueError(
                     "Selected checkout authority requires complete observations."
                 )
-            if bare is False and (dirty is not False or dirty_count != 0):
+            unobserved = (
+                topology_only
+                and checkout_count == 1
+                and dirty is None
+                and dirty_count is None
+            )
+            if (
+                bare is False
+                and not unobserved
+                and (dirty is not False or dirty_count != 0)
+            ):
                 raise ValueError(
                     "Selected checkout authority cannot contain local work."
                 )
@@ -233,7 +247,7 @@ def validate_checkout_authority_envelope(
         and selection.get("reason_code") == "worktree_enumeration_failed"
     )
     if checkout_count == 1 and not (
-        declared_evidence or unresolved_paths or topology_failure
+        declared_evidence or unresolved_paths or topology_failure or topology_only
     ):
         raise ValueError(
             "Single-checkout authority groups require declaration or "
@@ -273,6 +287,7 @@ def checkout_authority_blocker(
     project: Any,
     *,
     workspace_root: Path | None = None,
+    allow_topology_only: bool = False,
 ) -> str | None:
     """Return a stable automation blocker for unresolved checkout authority.
 
@@ -293,6 +308,7 @@ def checkout_authority_blocker(
             authority,
             identity_path=project_path,
             repo_full_name=repo_full_name or None,
+            allow_topology_only=allow_topology_only,
         )
     except ValueError:
         return "checkout-authority-malformed"
@@ -324,6 +340,7 @@ def checkout_authority_path(project: Any) -> str:
             authority,
             identity_path=project_path,
             repo_full_name=repo_full_name or None,
+            allow_topology_only=True,
         )
     except ValueError:
         return project_path
