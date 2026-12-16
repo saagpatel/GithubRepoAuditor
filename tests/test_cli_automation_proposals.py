@@ -1235,3 +1235,129 @@ def test_catalog_seed_refuses_local_git_with_linked_worktree(monkeypatch, tmp_pa
     assert exc.value.code == 2
     assert not catalog.exists()
     require_available_approval(queue, proposal.proposal_id)
+
+
+@pytest.mark.parametrize("external_edit", [False, True])
+def test_catalog_batch_advances_only_its_own_digest(
+    monkeypatch, tmp_path, external_edit
+):
+    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
+    from github_repo_auditor.automation_executor import _execute_catalog_seed
+
+    workspace = tmp_path / "workspace"
+    for name in ("Alpha", "Beta"):
+        project = workspace / name
+        project.mkdir(parents=True)
+        (project / "README.md").write_text("Local project\n")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    queue = tmp_path / "pending-proposals.json"
+    proposals = [
+        AutomationProposal(
+            proposal_id=f"catalog-seed:{name}",
+            action_type=ACTION_CATALOG_SEED,
+            display_name=name,
+            repo_full_name="",
+            description="fixture",
+            status=STATUS_APPROVED,
+            approved_by="local-operator",
+            approved_at=NOW,
+        )
+        for name in ("Alpha", "Beta")
+    ]
+    save_proposals(queue, proposals)
+    for proposal in proposals:
+        record_approval(queue, proposal, catalog_path=catalog)
+
+    def after_first(proposal, **kwargs):
+        result = _execute_catalog_seed(proposal, **kwargs)
+        if external_edit and proposal.proposal_id == "catalog-seed:Alpha":
+            with catalog.open("a") as stream:
+                stream.write("# external edit\n")
+        return result
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._execute_catalog_seed", after_first
+    )
+    flags = (
+        "--execute-proposals",
+        "--apply",
+        "--catalog",
+        str(catalog),
+        "--workspace-root",
+        str(workspace),
+    )
+    if external_edit:
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, tmp_path, *flags)
+        assert exc.value.code == 2
+    else:
+        _run(monkeypatch, tmp_path, *flags)
+    statuses = {p.proposal_id: p.status for p in load_proposals(queue)}
+    assert statuses["catalog-seed:Alpha"] == "executed"
+    assert statuses["catalog-seed:Beta"] == (
+        STATUS_APPROVED if external_edit else "executed"
+    )
+    assert ("Beta" in catalog.read_text()) is not external_edit
+    if external_edit:
+        from github_repo_auditor.automation_proposals import require_available_approval
+
+        require_available_approval(queue, "catalog-seed:Beta")
+
+
+def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_path):
+    import subprocess
+
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    (project / "README.md").write_text("Replacement\n")
+    git("add", "README.md")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-m",
+        "base",
+    )
+    git("remote", "add", "origin", "git@github.com:owner/Local.git")
+    catalog = tmp_path / "catalog.yaml"
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--apply",
+            "--catalog",
+            str(catalog),
+            "--workspace-root",
+            str(workspace),
+        )
+    assert exc.value.code == 2
+    assert not catalog.exists()
+    require_available_approval(queue, proposal.proposal_id)

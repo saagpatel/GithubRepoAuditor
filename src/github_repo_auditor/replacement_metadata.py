@@ -125,6 +125,30 @@ def _require_replaceable(info: os.stat_result) -> None:
         raise OSError("Unsupported file ownership, links, or flags for replacement.")
 
 
+def require_private_access(fd: int, *, directory: bool, parent: bool = False) -> None:
+    """Reject access controls that could expose or modify private approval state."""
+    info = os.fstat(fd)
+    kind_ok = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    forbidden_mode = 0o022 if parent else 0o077
+    if (
+        not kind_ok
+        or info.st_uid != os.getuid()
+        or (not directory and info.st_nlink != 1)
+        or stat.S_IMODE(info.st_mode) & forbidden_mode
+    ):
+        raise OSError("Private approval state has unsafe ownership or permissions.")
+    if sys.platform == "darwin":
+        if _darwin_acl_text(ctypes.CDLL(None, use_errno=True), fd) is not None:
+            raise OSError("Private approval state must not have an ACL.")
+    elif hasattr(os, "listxattr"):
+        if {"system.posix_acl_access", "system.posix_acl_default"} & set(
+            os.listxattr(fd)
+        ):
+            raise OSError("Private approval state must not have an ACL.")
+    else:
+        raise OSError("Cannot verify private approval access controls.")
+
+
 def require_writable_regular_file(path: Path) -> None:
     """Check write permission without truncating or replacing the file."""
     fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))

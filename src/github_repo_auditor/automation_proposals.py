@@ -29,6 +29,7 @@ from typing import Any, Iterable
 from github_repo_auditor.portfolio_automation import AutomationCandidate
 from github_repo_auditor.replacement_metadata import (
     copy_replacement_metadata,
+    require_private_access,
     verify_replacement_metadata,
 )
 
@@ -180,18 +181,28 @@ def _approval_subject(
     return hashlib.sha256(material.encode()).hexdigest()
 
 
+@contextmanager
+def _private_path(path: Path, *, directory: bool = False, parent: bool = False):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK
+    if directory:
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(path, flags)
+    try:
+        require_private_access(fd, directory=directory, parent=parent)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def _read_approval_records(path: Path) -> dict[str, str]:
-    records: dict[str, str] = {}
-    if not path.exists():
-        return records
-    info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise ProposalApprovalError(
-            "Approval root must be a regular private directory."
-        )
-    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-        raise ProposalApprovalError("Approval root owner or permissions are unsafe.")
-    return records
+    try:
+        with _private_path(path.parent, directory=True, parent=True):
+            pass
+        with _private_path(path, directory=True):
+            pass
+    except FileNotFoundError:
+        pass
+    return {}
 
 
 def _read_approval(
@@ -205,14 +216,11 @@ def _read_approval(
     _read_approval_records(root)
     receipt = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
     try:
-        info = receipt.lstat()
+        with _private_path(receipt) as fd:
+            with os.fdopen(fd, "r", closefd=False) as stream:
+                payload = json.load(stream)
     except FileNotFoundError:
         return None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ProposalApprovalError("Approval receipt must be a regular private file.")
-    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-        raise ProposalApprovalError("Approval receipt owner or permissions are unsafe.")
-    payload = json.loads(receipt.read_text())
     if not isinstance(payload, dict):
         raise ProposalApprovalError("Approval receipt is malformed.")
     if payload.get("proposal_id") != proposal_id:
@@ -223,11 +231,15 @@ def _read_approval(
 @contextmanager
 def _approval_lock(root: Path):
     root.parent.mkdir(parents=True, exist_ok=True)
+    with _private_path(root.parent, directory=True, parent=True):
+        pass
+    _read_approval_records(root)
     lock_path = root.parent / f".{root.name}.lock"
     fd = os.open(
         lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
     )
     try:
+        require_private_access(fd, directory=False)
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
@@ -312,6 +324,7 @@ def record_approval(
             0o600,
         )
         with os.fdopen(fd, "w") as stream:
+            require_private_access(stream.fileno(), directory=False)
             json.dump({"proposal_id": proposal.proposal_id, "subject": subject}, stream)
             stream.write("\n")
             stream.flush()
@@ -354,17 +367,10 @@ def require_available_approval(
     _read_approval_records(root)
     reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
     try:
-        info = reservation.lstat()
+        with _private_path(reservation):
+            pass
     except FileNotFoundError:
         return
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ProposalApprovalError(
-            "Approval reservation is not a regular private file."
-        )
-    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-        raise ProposalApprovalError(
-            "Approval reservation owner or permissions are unsafe."
-        )
     raise ProposalApprovalError(
         "Approval is already reserved or consumed; reconcile before retry."
     )
@@ -397,6 +403,7 @@ def reserve_approval(
             ) from error
         try:
             with os.fdopen(fd, "w") as stream:
+                require_private_access(stream.fileno(), directory=False)
                 stream.write(
                     _approval_subject(
                         queue_path,
@@ -428,6 +435,8 @@ def release_approval_reservation(
     with _approval_lock(root):
         reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
         if reservation.exists():
+            with _private_path(reservation):
+                pass
             reservation.unlink()
             try:
                 _sync_directory(root)
@@ -446,13 +455,8 @@ def withdraw_reserved_approval(
         _read_approval_records(root)
         stem = hashlib.sha256(proposal_id.encode()).hexdigest()
         reservation = root / f"{stem}.use"
-        info = reservation.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) & 0o077
-        ):
-            raise ProposalApprovalError("Approval reservation is unsafe.")
+        with _private_path(reservation):
+            pass
         receipt = root / f"{stem}.json"
         # Validate the receipt if present. It may already have been removed by
         # an interrupted withdrawal while the reservation remained intact.
@@ -480,6 +484,7 @@ def revoke_approval(
                 "Approval is reserved or consumed; reconcile the prior outcome before revocation."
             )
         if path.exists():
+            _read_approval(queue_path, proposal_id, queue_key=queue_key)
             _read_approval_records(root)
             path.unlink()
             try:
@@ -498,18 +503,11 @@ def read_approval_receipt(
     with _approval_lock(root):
         _read_approval_records(root)
         try:
-            info = path.lstat()
+            with _private_path(path) as fd:
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    return stream.read()
         except FileNotFoundError:
             return None
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise ProposalApprovalError(
-                "Approval receipt must be a regular private file."
-            )
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-            raise ProposalApprovalError(
-                "Approval receipt owner or permissions are unsafe."
-            )
-        return path.read_bytes()
 
 
 def restore_approval_receipt(
@@ -524,6 +522,7 @@ def restore_approval_receipt(
     with _approval_lock(root):
         if receipt_bytes is None:
             if path.exists():
+                _read_approval(queue_path, proposal_id, queue_key=queue_key)
                 path.unlink()
                 _sync_directory(root)
             return
@@ -533,6 +532,7 @@ def restore_approval_receipt(
         fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=root)
         try:
             with os.fdopen(fd, "wb") as stream:
+                require_private_access(stream.fileno(), directory=False)
                 stream.write(receipt_bytes)
                 stream.flush()
                 os.fsync(stream.fileno())

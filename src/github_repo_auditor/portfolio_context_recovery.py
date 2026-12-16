@@ -454,7 +454,7 @@ def _merge_catalog_seeds(
     before_write: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
     catalog_is_pinned: bool = False,
-) -> None:
+) -> str:
     if yaml is None:
         raise ValueError("YAML support is required to update the portfolio catalog")
     from github_repo_auditor.automation_proposals import (
@@ -470,7 +470,7 @@ def _merge_catalog_seeds(
     if not catalog_path.parent.is_dir():
         raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
     with proposal_queue_lock(catalog_path, pinned=True) as (catalog_path, _):
-        _merge_catalog_seeds_locked(
+        return _merge_catalog_seeds_locked(
             catalog_path,
             seeds,
             before_write=before_write,
@@ -484,7 +484,7 @@ def _merge_catalog_seeds_locked(
     *,
     before_write: Callable[[], None] | None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None,
-) -> None:
+) -> str:
     content, mode, identity = _prepare_catalog_seeds(
         catalog_path, seeds, catalog_projects=catalog_projects
     )
@@ -492,8 +492,9 @@ def _merge_catalog_seeds_locked(
         prefix=f".{catalog_path.name}.", dir=catalog_path.parent
     )
     try:
-        with os.fdopen(fd, "w") as stream:
-            stream.write(content)
+        encoded = content.encode("utf-8")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
             stream.flush()
             metadata = copy_replacement_metadata(catalog_path, stream.fileno())
             os.fsync(stream.fileno())
@@ -512,6 +513,7 @@ def _merge_catalog_seeds_locked(
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+        return hashlib.sha256(encoded).hexdigest()
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

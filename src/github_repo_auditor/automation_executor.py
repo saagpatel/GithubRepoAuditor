@@ -127,6 +127,7 @@ class ExecutionResult:
     detail: str
     reference: str = ""
     commands: tuple[str, ...] = ()
+    catalog_sha256: str | None = None
 
 
 def _dirty_worktree(repo_path: Path, runner: CommandRunner) -> bool:
@@ -815,10 +816,11 @@ def _execute_catalog_seed(
             f"Would fill missing catalog fields for: {repo_keys}.",
         )
 
+    installed_digest = None
     if apply_seeds is None:
         from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
 
-        _merge_catalog_seeds(
+        installed_digest = _merge_catalog_seeds(
             catalog_path,
             seeds,
             before_write=before_mutation,
@@ -834,6 +836,7 @@ def _execute_catalog_seed(
         "applied",
         f"Filled missing catalog fields for: {repo_keys}.",
         reference=str(catalog_path),
+        catalog_sha256=installed_digest,
     )
 
 

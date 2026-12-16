@@ -206,7 +206,13 @@ def _resolve_project(
         return by_slug[proposal.repo_full_name]
     if proposal.repo_full_name:
         return None
-    return by_name.get(proposal.display_name)
+    candidate = by_name.get(proposal.display_name)
+    # A name-only approval cannot authorize a subsequently discovered remote.
+    return (
+        candidate
+        if candidate is not None and not candidate.identity.repo_full_name
+        else None
+    )
 
 
 def execute_approved_proposals(
@@ -463,6 +469,8 @@ def _execute_approved_proposals_locked(
             result = ExecutionResult(proposal.proposal_id, "failed", detail)
 
         results.append(result)
+        if result.outcome == "applied" and result.catalog_sha256 is not None:
+            expected_catalog_sha256 = result.catalog_sha256
         if not dry_run and reservation_created and result.outcome == "skipped":
             try:
                 release_approval_reservation(

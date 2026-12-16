@@ -9,6 +9,8 @@ is a real enforcement check: nothing is executable until an operator approves.
 from __future__ import annotations
 
 from pathlib import Path
+import sys
+import subprocess
 
 import pytest
 
@@ -44,6 +46,35 @@ from github_repo_auditor.automation_proposals import (
 from github_repo_auditor.portfolio_automation import AutomationCandidate
 
 NOW = "2026-04-14T12:00:00+00:00"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin inherited ACL fixture")
+def test_approval_refuses_inheritable_acl_on_state_parent(tmp_path):
+    parent = tmp_path / "private-approvals"
+    parent.mkdir(mode=0o700)
+    subprocess.run(
+        [
+            "chmod",
+            "+a",
+            "everyone allow list,search,delete_child,file_inherit,directory_inherit",
+            str(parent),
+        ],
+        check=True,
+    )
+    queue = tmp_path / "queue.json"
+    proposal = AutomationProposal(
+        proposal_id="context-pr:owner/Repo",
+        action_type=ACTION_CONTEXT_PR,
+        display_name="Repo",
+        repo_full_name="owner/Repo",
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="operator",
+        approved_at=NOW,
+    )
+    with pytest.raises(OSError, match="ACL"):
+        record_approval(queue, proposal, state_root=parent)
+    assert list(parent.iterdir()) == []
 
 
 @pytest.fixture(autouse=True)
