@@ -41,6 +41,8 @@ except (
 ):  # pragma: no cover - repo already depends on PyYAML for catalog tests
     yaml = None
 
+_UNBOUND_CATALOG = object()
+
 
 @dataclass(frozen=True)
 class ContextRecoveryTarget:
@@ -80,6 +82,7 @@ class ContextRecoveryApplyResult:
     skipped_projects: list[str]
     failed_projects: list[str]
     catalog_updated: bool
+    catalog_error: str | None = None
 
 
 def build_context_recovery_plan(
@@ -280,9 +283,36 @@ def apply_context_recovery_plan(
     skipped: list[str] = []
     failed: list[str] = []
     catalog_seeds: dict[str, dict[str, str]] = {}
+    candidates = []
 
     for target in eligible_targets:
         project = project_index[target.project_key]
+        try:
+            authority_reason = decide(project, workspace_root=workspace_root).blocker
+            if authority_reason:
+                raise RuntimeError(authority_reason)
+            candidates.append((target, project))
+        except Exception:
+            failed.append(target.project_key)
+
+    catalog_parent_identity = None
+    catalog_identity = _UNBOUND_CATALOG
+    if catalog_path:
+        from github_repo_auditor.automation_proposals import canonical_queue_path
+
+        catalog_path = canonical_queue_path(catalog_path)
+        proposed = {
+            _catalog_repo_key(project): target.suggested_catalog_seed
+            for target, project in candidates
+            if target.suggested_catalog_seed
+        }
+        if proposed:
+            with pin_catalog_parent(catalog_path) as (fd, catalog_parent_identity):
+                _, _, catalog_identity = _prepare_catalog_seeds(
+                    catalog_path, proposed, dir_fd=fd
+                )
+
+    for target, project in candidates:
         project_path = workspace_root / checkout_authority_path(project)
         try:
             authority_reason = decide(project, workspace_root=workspace_root).blocker
@@ -297,8 +327,22 @@ def apply_context_recovery_plan(
         except Exception:
             failed.append(target.project_key)
 
+    catalog_updated = False
+    catalog_error = None
     if catalog_path and catalog_seeds:
-        _merge_catalog_seeds(catalog_path, catalog_seeds)
+        try:
+            catalog_updated = (
+                _merge_catalog_seeds(
+                    catalog_path,
+                    catalog_seeds,
+                    catalog_is_pinned=True,
+                    expected_parent_identity=catalog_parent_identity,
+                    expected_catalog_identity=catalog_identity,
+                )
+                is not None
+            )
+        except Exception as error:
+            catalog_error = str(error)
 
     for target in plan.projects:
         if target.status in {"skipped", "excluded"}:
@@ -308,7 +352,8 @@ def apply_context_recovery_plan(
         updated_projects=updated,
         skipped_projects=skipped,
         failed_projects=failed,
-        catalog_updated=bool(catalog_path and catalog_seeds),
+        catalog_updated=catalog_updated,
+        catalog_error=catalog_error,
     )
 
 
@@ -458,6 +503,7 @@ def _merge_catalog_seeds(
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
     catalog_is_pinned: bool = False,
     expected_parent_identity: dict | None = None,
+    expected_catalog_identity=_UNBOUND_CATALOG,
 ) -> str | None:
     if yaml is None:
         raise ValueError("YAML support is required to update the portfolio catalog")
@@ -486,6 +532,7 @@ def _merge_catalog_seeds(
                 before_write=before_write,
                 verify_before_write=verify_before_write,
                 catalog_projects=catalog_projects,
+                expected_catalog_identity=expected_catalog_identity,
             )
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -519,6 +566,7 @@ def _merge_catalog_seeds_locked(
     before_write: Callable[[], None] | None,
     verify_before_write: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None,
+    expected_catalog_identity=_UNBOUND_CATALOG,
 ) -> str | None:
     def verify_parent() -> None:
         if not os.path.samestat(
@@ -532,6 +580,12 @@ def _merge_catalog_seeds_locked(
         content, mode, identity = _prepare_catalog_seeds(
             catalog_path, seeds, catalog_projects=catalog_projects, dir_fd=parent_fd
         )
+        if expected_catalog_identity is not _UNBOUND_CATALOG and (
+            identity != expected_catalog_identity
+        ):
+            raise ValueError(
+                "Portfolio catalog changed after preflight; reconcile the update."
+            )
         verify_parent()
         if _catalog_snapshot(catalog_path, dir_fd=parent_fd)[1] != identity:
             raise ValueError("Portfolio catalog changed while preparing the update.")

@@ -97,8 +97,10 @@ def guard_refresh_report_outputs(username: str | None = None):
         except SystemExit as error:
             if error.code in (None, 0):
                 verify_ghas()
+                verify_bound_report_input()
             raise
         verify_ghas()
+        verify_bound_report_input()
     except (Exception, SystemExit, BoundOriginViolation) as error:
         if isinstance(error, SystemExit) and error.code in (None, 0):
             raise
@@ -143,11 +145,27 @@ def capture_report_destinations(*, history: bool = False) -> None:
                 info.st_nlink,
                 info.st_ctime_ns,
             ]
+    workspace = _WORKSPACE.get()
+    if not history and workspace is not None:
+        for name in ("project-registry.md", "PORTFOLIO-AUDIT-REPORT.md"):
+            path = workspace[0] / name
+            identity = publication_file_identity(path)
+            if identity is not None:
+                state[2][_report_destination_key(path)] = identity
+
+
+def _report_destination_key(path: Path) -> Path:
+    output = _REFRESH.get()
+    if output is not None and path.is_absolute() and path.parent == output[0]:
+        return Path(path.name)
+    return path
 
 
 def verify_report_destination(path: Path) -> None:
     state = _REPORT_EFFECTS.get()
-    if state is not None and publication_file_identity(path) != state[2].get(path):
+    if state is not None and publication_file_identity(path) != state[2].get(
+        _report_destination_key(path)
+    ):
         raise ValueError("Bound report destination changed during analysis.")
 
 
@@ -155,7 +173,7 @@ def record_refresh_destination(path: Path) -> None:
     """Record the new identity after a verified in-place publication."""
     state = _REPORT_EFFECTS.get()
     if state is not None:
-        state[2][path] = publication_file_identity(path)
+        state[2][_report_destination_key(path)] = publication_file_identity(path)
 
 
 def bind_refresh_report(path: Path, content: bytes) -> None:
@@ -188,6 +206,24 @@ def mark_refresh_report_outputs_started() -> None:
     state = _REPORT_EFFECTS.get()
     if state is not None:
         state[0] = True
+
+
+def report_effect_checkpoint():
+    state = _REPORT_EFFECTS.get()
+    return (state[0], state[2].copy()) if state is not None else None
+
+
+def record_verified_report_rollback(checkpoint, restored_paths) -> None:
+    """Forget only effects of a transaction whose rollback was fully verified."""
+    state = _REPORT_EFFECTS.get()
+    if state is None or checkpoint is None:
+        return
+    prior_effect, prior_destinations = checkpoint
+    for path in restored_paths:
+        key = _report_destination_key(path)
+        if key in prior_destinations:
+            prior_destinations[key] = publication_file_identity(path)
+    state[0], state[2] = prior_effect, prior_destinations
 
 
 @contextmanager
@@ -816,7 +852,13 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
 
 
 def _verified_file_replace(
-    source: Path, target: Path, *, fingerprint: list[int], digest: str, access: str
+    source: Path,
+    target: Path,
+    *,
+    fingerprint: list[int],
+    digest: str,
+    access: str,
+    verify_destination=None,
 ) -> tuple[list[int], str]:
     """Rename a verified open file and prove the installed inode was that file."""
     from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
@@ -871,13 +913,15 @@ def _verified_file_replace(
 
     try:
         verify_file(installed=False)
+        if verify_destination is not None:
+            verify_destination()
         os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
         replaced = True
         mark_refresh_report_outputs_started()
         installed_identity = verify_file(installed=True)
         state = _REPORT_EFFECTS.get()
         if state is not None:
-            state[2][target] = installed_identity
+            state[2][_report_destination_key(target)] = installed_identity
         return installed_identity, access
     except (OSError, ValueError) as error:
         if replaced:
@@ -913,26 +957,47 @@ def publication_replace(source: Path, target: Path) -> tuple[list[int], str] | N
     if expected_target != target:
         raise ValueError("Publication stage belongs to another target.")
     target_name, target_fd = publication_location(target)
-    verify_replacement_metadata(target_name, target_metadata, dir_fd=target_fd)
-    if metadata_source is not None:
-        name, fd = publication_location(metadata_source)
-        verify_replacement_metadata(name, source_metadata, dir_fd=fd)
     access = publication_access_fingerprint(source)
-    verify_bound_report_input()
-    verify_report_destination(target)
+
+    def verify_destination():
+        verify_bound_report_input()
+        if metadata_source is not None:
+            name, fd = publication_location(metadata_source)
+            verify_replacement_metadata(name, source_metadata, dir_fd=fd)
+        verify_replacement_metadata(target_name, target_metadata, dir_fd=target_fd)
+        verify_report_destination(target)
+
     binding = _verified_file_replace(
-        source, target, fingerprint=fingerprint, digest=digest, access=access
+        source,
+        target,
+        fingerprint=fingerprint,
+        digest=digest,
+        access=access,
+        verify_destination=verify_destination,
     )
     staged.pop(source, None)
     return binding
 
 
 def restore_verified_backup(
-    source: Path, target: Path, *, fingerprint, digest, access
+    source: Path, target: Path, *, fingerprint, digest, access, verify_recovery=None
 ) -> None:
     """Move a journal-verified backup without adopting a replacement file."""
+    original = publication_file_identity(target)
+
+    def verify_destination():
+        if verify_recovery is not None:
+            verify_recovery()
+        if publication_file_identity(target) != original:
+            raise ValueError("Recovery destination changed before replacement.")
+
     _verified_file_replace(
-        source, target, fingerprint=fingerprint, digest=digest, access=access
+        source,
+        target,
+        fingerprint=fingerprint,
+        digest=digest,
+        access=access,
+        verify_destination=verify_destination,
     )
     staged = _STAGED.get()
     if staged is not None:

@@ -4,12 +4,53 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from pathlib import Path
 
 from github_repo_auditor.models import AuditReport
 
 WAREHOUSE_FILENAME = "portfolio-warehouse.db"
 WAREHOUSE_SCHEMA_VERSION = 17
+
+
+def _require_delete_warehouse(db_path: Path) -> list[int]:
+    """Reject WAL before SQLite can create sidecars even on a read-only open."""
+    from github_repo_auditor.refresh_directory import (
+        publication_exists,
+        publication_file_identity,
+        publication_location,
+        require_refresh_directory,
+        verify_report_destination,
+    )
+
+    require_refresh_directory()
+    verify_report_destination(db_path)
+    name, parent_fd = publication_location(db_path)
+    if parent_fd is None or name != WAREHOUSE_FILENAME:
+        raise ValueError("Bound warehouse requires the pinned output.")
+    if any(
+        publication_exists(Path(str(db_path) + suffix))
+        for suffix in ("-wal", "-shm", "-journal")
+    ):
+        raise ValueError("Bound warehouse requires a quiescent database.")
+    original = publication_file_identity(db_path)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    try:
+        info = os.fstat(fd)
+        header = os.pread(fd, 100, 0)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or original is None
+            or [info.st_dev, info.st_ino] != original[:2]
+            or len(header) != 100
+            or header[:16] != b"SQLite format 3\x00"
+            or header[18:20] != b"\x01\x01"
+            or publication_file_identity(db_path) != original
+        ):
+            raise ValueError("Bound warehouse requires a stable DELETE-mode database.")
+    finally:
+        os.close(fd)
+    return original
 
 
 def write_warehouse_snapshot(
@@ -66,6 +107,8 @@ def write_warehouse_snapshot(
         mark_refresh_report_outputs_started()
         os.close(fd)
         created = True
+    else:
+        _require_delete_warehouse(db_path)
     original = publication_file_identity(db_path)
     if original is None:
         raise ValueError("Bound warehouse identity is unavailable.")
@@ -1881,6 +1924,37 @@ def _row_dict(cursor: sqlite3.Cursor, row: sqlite3.Row) -> dict:
 
 def _connect(output_dir: Path) -> sqlite3.Connection | None:
     db_path = output_dir / WAREHOUSE_FILENAME
+    from github_repo_auditor.refresh_directory import (
+        publication_exists,
+        publication_file_identity,
+        publication_location,
+        refresh_directory,
+        require_refresh_directory,
+        verify_report_destination,
+    )
+
+    if refresh_directory() is not None:
+        require_refresh_directory()
+        verify_report_destination(db_path)
+        name, parent_fd = publication_location(db_path)
+        if parent_fd is None or name != WAREHOUSE_FILENAME:
+            raise ValueError("Bound warehouse reads require the pinned output.")
+        if not publication_exists(db_path):
+            return None
+        original = _require_delete_warehouse(db_path)
+        conn = sqlite3.connect(
+            "file:portfolio-warehouse.db?mode=ro", uri=True, timeout=0.25
+        )
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA schema_version").fetchone()
+            if publication_file_identity(db_path) != original:
+                raise ValueError("Bound warehouse identity changed during read.")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
     if not db_path.exists():
         return None
     conn = sqlite3.connect(db_path)

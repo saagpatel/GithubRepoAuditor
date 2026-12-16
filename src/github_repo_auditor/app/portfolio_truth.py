@@ -276,7 +276,19 @@ def run_portfolio_context_recovery_mode(args: Any) -> None:
     )
     if apply_result.failed_projects:
         raise SystemExit(
-            "Context recovery failed for: " + ", ".join(apply_result.failed_projects)
+            f"Context recovery updated {len(apply_result.updated_projects)} projects; "
+            "failed for: "
+            + ", ".join(apply_result.failed_projects)
+            + (
+                f"; catalog update failed: {apply_result.catalog_error}"
+                if apply_result.catalog_error
+                else ""
+            )
+        )
+    if apply_result.catalog_error:
+        raise SystemExit(
+            f"Context recovery updated {len(apply_result.updated_projects)} projects; "
+            f"catalog update failed: {apply_result.catalog_error}"
         )
     truth_result = publish_portfolio_truth(
         workspace_root=workspace_root,

@@ -919,6 +919,12 @@ def _publish_portfolio_truth_locked(
     temp_files: dict[Path, Path] = {}
     backups: dict[Path, Path | None] = {}
     journal_path = output_dir / _PUBLISH_JOURNAL_NAME
+    from github_repo_auditor.refresh_directory import (
+        record_verified_report_rollback,
+        report_effect_checkpoint,
+    )
+
+    checkpoint = report_effect_checkpoint()
     try:
         for path, content in targets.items():
             temp_files[path] = _stage_text(path, content)
@@ -1003,7 +1009,7 @@ def _publish_portfolio_truth_locked(
                 verify_publication_binding(path, binding)
     except BaseException as exc:
         try:
-            _recover_interrupted_publication(
+            recovered = _recover_interrupted_publication(
                 output_dir,
                 allowed_targets=allowed_targets,
                 require_production=refresh_directory() is not None,
@@ -1017,6 +1023,16 @@ def _publish_portfolio_truth_locked(
                 "Publication outcome is uncertain; preserve the journal and reconcile "
                 f"before retrying: {recovery_error}"
             ) from exc
+        if not recovered and refresh_directory() is not None:
+            raise RefreshOutputUncertain(
+                "Publication journal disappeared; rollback cannot be established."
+            ) from exc
+        if recovered and refresh_directory() is not None:
+            record_verified_report_rollback(checkpoint, targets)
+            if isinstance(exc, RefreshOutputUncertain):
+                raise PortfolioTruthPublishError(
+                    "Publication failed and was fully rolled back."
+                ) from exc
         if isinstance(exc, (SecurityCoverageError, ValueError)):
             raise PortfolioTruthPublishError(str(exc)) from exc
         raise
@@ -1330,9 +1346,9 @@ def _allowed_recovery_target(
 
 def _recover_interrupted_publication(
     output_dir: Path, *, allowed_targets: set[Path], require_production: bool = False
-) -> None:
+) -> bool:
     try:
-        _recover_interrupted_publication_impl(
+        return _recover_interrupted_publication_impl(
             output_dir,
             allowed_targets=allowed_targets,
             require_production=require_production,
@@ -1347,7 +1363,7 @@ def _recover_interrupted_publication(
 
 def _recover_interrupted_publication_impl(
     output_dir: Path, *, allowed_targets: set[Path], require_production: bool = False
-) -> None:
+) -> bool:
     from github_repo_auditor.refresh_directory import (
         refresh_directory,
     )
@@ -1357,7 +1373,7 @@ def _recover_interrupted_publication_impl(
     pin = refresh_directory()
     journal_path = output_dir / _PUBLISH_JOURNAL_NAME
     if not publication_exists(journal_path):
-        return
+        return False
     try:
         payload = load_unique_json(publication_read(journal_path))
     except (OSError, ValueError, RecursionError) as exc:
@@ -1704,6 +1720,9 @@ def _recover_interrupted_publication_impl(
                         fingerprint=row["backup_identity"],
                         digest=row["backup_sha256"],
                         access=row["backup_access_sha256"],
+                        verify_recovery=lambda: _verify_restore_action(
+                            row, target, staged, backup, version4
+                        ),
                     )
                     mutated = True
                     _fsync_directory(backup.parent)
@@ -1738,6 +1757,15 @@ def _recover_interrupted_publication_impl(
                 f"Publication recovery is incomplete; preserve recovery material: {error}"
             ) from error
         raise
+    return True
+
+
+def _verify_restore_action(row, target, staged, backup, version4):
+    if (
+        _bound_recovery_action(row, target, staged, backup, version4=version4)
+        != "restore"
+    ):
+        raise PortfolioTruthPublishError("Publication recovery target changed.")
 
 
 def _bound_recovery_action(row, target, staged, backup, *, version4):

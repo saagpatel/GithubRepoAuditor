@@ -6992,6 +6992,66 @@ def test_context_recovery_apply_writes_primary_context_and_catalog_seed(
     assert "FreshRecover" in load_catalog_yaml(portfolio_catalog.read_text())["repos"]
 
 
+@pytest.mark.parametrize("case", ["unsupported", "valid", "changed", "parent-changed"])
+def test_direct_context_recovery_preflights_and_binds_catalog(
+    tmp_path, monkeypatch, case
+):
+    from github_repo_auditor import portfolio_context_recovery as recovery
+
+    workspace = tmp_path / "workspace"
+    repo = workspace / "FreshRecover"
+    repo.mkdir(parents=True)
+    (repo / "README.md").write_text("# FreshRecover\n\nA small active repo.\n")
+    (repo / "package.json").write_text('{"dependencies":{"react":"19.0.0"}}')
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir()
+    catalog = catalog_dir / "portfolio-catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    result = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        include_notion=False,
+        now=datetime(2026, 12, 16, tzinfo=timezone.utc),
+    )
+    plan = build_context_recovery_plan(result.snapshot, workspace_root=workspace)
+    assert any(
+        p.status == "eligible" and p.suggested_catalog_seed for p in plan.projects
+    )
+    if case == "unsupported":
+        catalog.write_text("other: &anchor value\nrepos: {}\n")
+    if case in {"changed", "parent-changed"}:
+        write = recovery.write_managed_context_block
+
+        def change_after_write(project, path, **kwargs):
+            write(project, path, **kwargs)
+            if case == "changed":
+                catalog.write_text("repos: {}\n# operator edit\n")
+            else:
+                catalog_dir.rename(tmp_path / "old-catalog")
+                catalog_dir.mkdir()
+                catalog.write_text("repos: {}\n# replacement directory\n")
+
+        monkeypatch.setattr(recovery, "write_managed_context_block", change_after_write)
+    if case == "unsupported":
+        with pytest.raises(ValueError, match="anchors"):
+            apply_context_recovery_plan(
+                result.snapshot, plan, workspace_root=workspace, catalog_path=catalog
+            )
+        assert not (repo / "AGENTS.md").exists()
+        assert not (repo / "CLAUDE.md").exists()
+    else:
+        applied = apply_context_recovery_plan(
+            result.snapshot, plan, workspace_root=workspace, catalog_path=catalog
+        )
+        assert "FreshRecover" in applied.updated_projects
+        if case == "valid":
+            assert applied.catalog_updated and not applied.catalog_error
+            assert "FreshRecover" in catalog.read_text()
+        else:
+            assert not applied.catalog_updated and applied.catalog_error
+            assert "FreshRecover" not in catalog.read_text()
+
+
 def test_context_recovery_preserves_fenced_run_commands(
     portfolio_workspace: Path,
     portfolio_catalog: Path,
