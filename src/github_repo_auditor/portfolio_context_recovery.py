@@ -7,7 +7,6 @@ import os
 import re
 import stat
 import subprocess
-import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +22,7 @@ from github_repo_auditor.portfolio_context_contract import (
 )
 from github_repo_auditor.replacement_metadata import (
     copy_replacement_metadata,
+    private_replacement_file,
     verify_replacement_metadata,
 )
 from github_repo_auditor.portfolio_truth_types import (
@@ -488,12 +488,9 @@ def _merge_catalog_seeds_locked(
     content, mode, identity = _prepare_catalog_seeds(
         catalog_path, seeds, catalog_projects=catalog_projects
     )
-    fd, temporary = tempfile.mkstemp(
-        prefix=f".{catalog_path.name}.", dir=catalog_path.parent
-    )
-    try:
+    with private_replacement_file(catalog_path.parent) as (fd, directory_fd):
         encoded = content.encode("utf-8")
-        with os.fdopen(fd, "wb") as stream:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(encoded)
             stream.flush()
             metadata = copy_replacement_metadata(catalog_path, stream.fileno())
@@ -507,16 +504,13 @@ def _merge_catalog_seeds_locked(
                 "Portfolio catalog changed before replacement; reconcile before retrying."
             )
         verify_replacement_metadata(catalog_path, metadata)
-        os.replace(temporary, catalog_path)
+        os.replace("replacement", catalog_path, src_dir_fd=directory_fd)
         directory_fd = os.open(catalog_path.parent, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
         return hashlib.sha256(encoded).hexdigest()
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 def _catalog_snapshot(

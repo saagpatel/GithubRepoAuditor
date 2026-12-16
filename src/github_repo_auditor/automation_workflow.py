@@ -142,6 +142,22 @@ def build_context_pr_plan(
     if authority_reason:
         raise AutomationExecutionError(authority_reason)
     repo_path = workspace_root / checkout_authority_path(project)
+    state = project.repository_state
+    authority = state.get("checkout_authority") or {}
+    selected = authority.get("selection", {}).get("selected_path")
+    if selected:
+        candidates = [
+            c for c in authority.get("checkouts", []) if c.get("path") == selected
+        ]
+    else:
+        candidates = [
+            c
+            for c in state.get("worktrees", [])
+            if c.get("state") == "observed"
+            and not c.get("bare")
+            and (workspace_root / c.get("path", "")).resolve() == repo_path.resolve()
+        ]
+    checkout_head = str(candidates[0].get("head") or "") if len(candidates) == 1 else ""
     resolved_branch = (
         default_branch or project.identity.default_branch or DEFAULT_DEFAULT_BRANCH
     )
@@ -165,6 +181,7 @@ def build_context_pr_plan(
         has_git=project.identity.has_git,
         repo_full_name=project.identity.repo_full_name,
         context_file=project.derived.primary_context_file,
+        checkout_head=checkout_head,
     )
 
 
@@ -227,7 +244,10 @@ def _resolve_project(
 
 
 def _verify_catalog_project(
-    project: PortfolioTruthProject | None, workspace_root: Path
+    project: PortfolioTruthProject | None,
+    workspace_root: Path,
+    *,
+    approved_local_path: str | None = None,
 ) -> None:
     """Recheck the bounded identity immediately before a catalog effect."""
     from github_repo_auditor.portfolio_truth_sources import (
@@ -246,6 +266,8 @@ def _verify_catalog_project(
         path = root / project.identity.path
         if path.resolve(strict=True) != path or not path.is_dir():
             raise ValueError("project path changed")
+        if approved_local_path is not None and str(path) != approved_local_path:
+            raise ValueError("approved local path changed")
         path.relative_to(root)
         with bounded_proposal_discovery():
             facts = _gather_git_facts(path)
@@ -273,6 +295,8 @@ def _verify_catalog_project(
             if expected_slug:
                 authority = state.get("checkout_authority") or {}
                 checkouts = authority.get("checkouts") or []
+                if not authority:
+                    checkouts = state.get("worktrees") or []
                 expected_head = (
                     checkouts[0].get("head") if len(checkouts) == 1 else None
                 )
@@ -463,7 +487,15 @@ def _execute_approved_proposals_locked(
             check_queue()
             if proposal.action_type == ACTION_CATALOG_SEED:
                 check_catalog_snapshot()
-                _verify_catalog_project(project, workspace_root)
+                _verify_catalog_project(
+                    project,
+                    workspace_root,
+                    approved_local_path=(
+                        proposal.local_project_path
+                        if not proposal.repo_full_name
+                        else None
+                    ),
+                )
             require_writable_regular_file(proposals_path)
             reserve_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
@@ -500,7 +532,15 @@ def _execute_approved_proposals_locked(
                         "Portfolio catalog target changed before dispatch."
                     )
                 check_catalog_snapshot()
-                _verify_catalog_project(project, workspace_root)
+                _verify_catalog_project(
+                    project,
+                    workspace_root,
+                    approved_local_path=(
+                        proposal.local_project_path
+                        if not proposal.repo_full_name
+                        else None
+                    ),
+                )
             require_recorded_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
             )

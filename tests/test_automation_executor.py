@@ -188,6 +188,16 @@ def _approved(action_type: str = ACTION_CONTEXT_PR) -> AutomationProposal:
 
 
 def _plan(tmp_path: Path, applied: list[Path], **overrides) -> ExecutionPlan:
+    import subprocess
+
+    head = BASE_OID
+    if (tmp_path / ".git").exists():
+        head = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(tmp_path), "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        ).stdout.strip() or BASE_OID
     defaults = dict(
         repo_path=tmp_path,
         default_branch="main",
@@ -198,6 +208,7 @@ def _plan(tmp_path: Path, applied: list[Path], **overrides) -> ExecutionPlan:
         apply_change=lambda path: applied.append(path),
         has_git=True,
         repo_full_name="owner/Repo",
+        checkout_head=head,
     )
     defaults.update(overrides)
     return ExecutionPlan(**defaults)
@@ -744,6 +755,54 @@ def test_context_pr_refuses_new_linked_worktree_before_reserving(
         )
     assert not reserved
     assert not any("push" in args or "create" in args for args in runner.command_args)
+
+
+def test_context_pr_refuses_advanced_checkout_before_render(tmp_path: Path) -> None:
+    runner = FakeRunner({("git", "rev-parse"): CommandResult(0, ("c" * 40 + "\n") * 2)})
+    reserved = []
+    result = execute_context_pr(
+        _approved(),
+        _plan(tmp_path, []),
+        dry_run=False,
+        runner=runner,
+        before_mutation=lambda: reserved.append(True),
+    )
+    assert result.outcome == "failed" and "since discovery" in result.detail
+    assert not reserved
+    assert not any(
+        "commit-tree" in args or "push" in args for args in runner.command_args
+    )
+
+
+def test_context_pr_refuses_advanced_real_head_and_tracking_ref(tmp_path: Path) -> None:
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    (tmp_path / "AGENTS.md").write_text("original authority\n")
+    git("add", "AGENTS.md")
+    git("commit", "-m", "original")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    plan = _plan(tmp_path, [])
+    (tmp_path / "AGENTS.md").write_text("changed canonical path declaration\n")
+    git("add", "AGENTS.md")
+    git("commit", "-m", "change authority")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    result = _execute_context_pr(
+        _approved(),
+        plan,
+        dry_run=False,
+        runner=default_command_runner,
+        before_mutation=lambda: pytest.fail("must not reserve"),
+    )
+    assert result.outcome == "failed" and "since discovery" in result.detail
 
 
 def test_context_pr_skips_when_no_git(tmp_path: Path) -> None:

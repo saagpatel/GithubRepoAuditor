@@ -133,7 +133,7 @@ def isolated_approval_state(monkeypatch, tmp_path):
     # checkout revalidation is exercised by the CLI integration tests.
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow._verify_catalog_project",
-        lambda *args: None,
+        lambda *args, **kwargs: None,
     )
 
 
@@ -218,7 +218,15 @@ def _project(
             archived=False,
             path_confidence="high",
         ),
-        repository_state=repository_state or {},
+        repository_state=(
+            repository_state
+            if repository_state is not None
+            else {
+                "worktrees": [
+                    {"state": "observed", "path": path, "head": BASE_OID, "bare": False}
+                ]
+            }
+        ),
     )
 
 

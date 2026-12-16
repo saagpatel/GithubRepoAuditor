@@ -1587,6 +1587,121 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
     require_available_approval(queue, proposal.proposal_id)
 
 
+def test_catalog_seed_accepts_normal_observed_checkout_snapshot(tmp_path):
+    import subprocess
+
+    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
+    from github_repo_auditor.automation_workflow import execute_approved_proposals
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Local"
+    repo.mkdir(parents=True)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("remote", "add", "origin", "git@github.com:owner/Local.git")
+    (repo / "README.md").write_text("Local project\n")
+    git("add", "README.md")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-m",
+        "base",
+    )
+    catalog = tmp_path / "catalog.yaml"
+    queue = tmp_path / "pending-proposals.json"
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace, catalog_path=catalog, include_notion=False
+    ).snapshot
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:owner/Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="owner/Local",
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    options = dict(
+        proposals_path=queue,
+        catalog_path=catalog,
+        workspace_root=workspace,
+        snapshot=snapshot,
+        executed_at=NOW,
+    )
+    assert execute_approved_proposals(**options, dry_run=True)[0].outcome == "dry-run"
+    assert execute_approved_proposals(**options, dry_run=False)[0].outcome == "applied"
+    assert catalog.exists()
+
+
+def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
+    from github_repo_auditor import automation_workflow
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+    from github_repo_auditor.portfolio_truth_sources import bounded_proposal_discovery
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    for root in (first, second):
+        (root / "Local").mkdir(parents=True)
+    alias = tmp_path / "workspace"
+    alias.symlink_to(first, target_is_directory=True)
+    catalog, queue = tmp_path / "catalog.yaml", tmp_path / "pending-proposals.json"
+    with bounded_proposal_discovery():
+        snapshot = build_portfolio_truth_snapshot(
+            workspace_root=alias, catalog_path=catalog, include_notion=False
+        ).snapshot
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(first / "Local"),
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    resolve = automation_workflow._resolve_project
+
+    def retarget(*args):
+        result = resolve(*args)
+        alias.unlink()
+        alias.symlink_to(second, target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(automation_workflow, "_resolve_project", retarget)
+    results = automation_workflow.execute_approved_proposals(
+        proposals_path=queue,
+        catalog_path=catalog,
+        workspace_root=alias,
+        snapshot=snapshot,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert results[0].outcome == "failed"
+    assert not catalog.exists()
+    assert load_proposals(queue)[0].status == STATUS_APPROVED
+    require_available_approval(queue, proposal.proposal_id)
+
+
 def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp_path):
     from github_repo_auditor.portfolio_automation import AutomationCandidate
     from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED

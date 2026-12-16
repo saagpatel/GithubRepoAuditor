@@ -52,6 +52,47 @@ def test_replacement_preserves_acl_and_extended_attributes(tmp_path, kind):
     assert path.stat().st_mode & 0o777 == 0o640
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin ACL fixture")
+@pytest.mark.parametrize("kind", ["queue", "catalog"])
+def test_replacement_stages_restrictive_acl_in_private_directory(
+    tmp_path, monkeypatch, kind
+):
+    import pwd
+    import github_repo_auditor.automation_proposals as proposals
+    import github_repo_auditor.portfolio_context_recovery as catalog
+
+    path = tmp_path / ("queue.json" if kind == "queue" else "catalog.yaml")
+    if kind == "queue":
+        save_proposals(path, [])
+    else:
+        path.write_text("repos: {}\n")
+    path.chmod(0o644)
+    owner = pwd.getpwuid(os.getuid()).pw_name
+    subprocess.run(["chmod", "+a", "everyone deny read", str(path)], check=True)
+    subprocess.run(
+        ["chmod", "+a#", "0", f"user:{owner} allow read,write", str(path)], check=True
+    )
+    copied = []
+
+    def observe(source, fd):
+        result = copy_replacement_metadata(source, fd)
+        directories = list(tmp_path.glob(".replacement-*"))
+        assert len(directories) == 1
+        assert directories[0].stat().st_mode & 0o777 == 0o700
+        assert os.fstat(fd).st_mode & 0o777 == 0o644
+        copied.append(True)
+        return result
+
+    monkeypatch.setattr(
+        proposals if kind == "queue" else catalog, "copy_replacement_metadata", observe
+    )
+    if kind == "queue":
+        save_proposals(path, [])
+    else:
+        _merge_catalog_seeds(path, {"Repo": {"purpose": "fixture"}})
+    assert copied == [True]
+
+
 def test_replacement_refuses_linked_or_changed_source(tmp_path):
     path = tmp_path / "source"
     path.write_text("source")

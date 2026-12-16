@@ -31,6 +31,7 @@ from typing import Any, Iterable
 from github_repo_auditor.portfolio_automation import AutomationCandidate
 from github_repo_auditor.replacement_metadata import (
     copy_replacement_metadata,
+    private_replacement_file,
     require_private_access,
     verify_replacement_metadata,
 )
@@ -757,9 +758,8 @@ def save_proposals(
         "contract_version": CONTRACT_VERSION,
         "proposals": [proposal.to_dict() for proposal in proposals],
     }
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as stream:
+    with private_replacement_file(path.parent) as (fd, directory_fd):
+        with os.fdopen(fd, "w", closefd=False) as stream:
             stream.write(json.dumps(payload, indent=2) + "\n")
             stream.flush()
             metadata = copy_replacement_metadata(path, stream.fileno())
@@ -769,15 +769,13 @@ def save_proposals(
                 "Proposal queue identity changed during write; refusing to replace it."
             )
         verify_replacement_metadata(path, metadata)
-        os.replace(temporary, path)
+        os.replace("replacement", path, src_dir_fd=directory_fd)
         try:
             _sync_directory(path.parent)
         except OSError as error:
             raise CommitUncertain(
                 "Proposal queue replacement durability is uncertain; reconcile before retry."
             ) from error
-    finally:
-        Path(temporary).unlink(missing_ok=True)
 
 
 # --- status transitions ----------------------------------------------------

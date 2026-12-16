@@ -143,6 +143,7 @@ class ExecutionPlan:
     has_git: bool = True
     repo_full_name: str = ""
     context_file: str = "AGENTS.md"
+    checkout_head: str = ""
 
 
 @dataclass(frozen=True)
@@ -664,6 +665,12 @@ def _execute_context_pr(
             "checkout must match the remote-tracking default branch before opening a context PR",
         )
     base_commit = base_lines[0]
+    if not plan.checkout_head or base_commit != plan.checkout_head:
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "Checkout changed since discovery; refresh the proposal.",
+        )
     context_tree = runner(
         [
             "git",

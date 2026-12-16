@@ -7,7 +7,35 @@ import errno
 import os
 import stat
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+
+
+@contextmanager
+def private_replacement_file(parent: Path):
+    """Stage on the destination filesystem without exposing copied access controls."""
+    directory = Path(tempfile.mkdtemp(prefix=".replacement-", dir=parent))
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = None
+    try:
+        require_private_access(directory_fd, directory=True)
+        fd = os.open(
+            "replacement",
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory_fd,
+        )
+        yield fd, directory_fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+            try:
+                os.unlink("replacement", dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        os.close(directory_fd)
+        directory.rmdir()
 
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
