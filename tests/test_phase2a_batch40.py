@@ -162,12 +162,17 @@ def test_bound_burndown_partial_write_exits_79(tmp_path, monkeypatch, capsys):
     assert js.read_text() == "old json"
 
 
-def test_report_guard_only_marks_potential_publication(tmp_path, monkeypatch):
+def test_report_guard_preserves_prepublication_failure(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with refresh.pin_refresh_directory(identity(tmp_path)):
         with pytest.raises(OSError):
             with refresh.guard_refresh_report_outputs():
                 raise OSError("before output")
+
+
+def test_report_guard_marks_partial_publication(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
         with pytest.raises(refresh.RefreshOutputUncertain):
             with refresh.guard_refresh_report_outputs():
                 refresh.mark_refresh_report_outputs_started()
