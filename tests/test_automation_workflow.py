@@ -1986,7 +1986,9 @@ def test_writable_linked_queue_refuses_apply_before_dispatch(tmp_path):
     assert not list((tmp_path / "private-state").rglob("*.use"))
 
 
-def test_direct_context_writer_uses_umask_for_new_file(tmp_path):
+def test_direct_context_writer_creates_private_file_and_preserves_existing_mode(
+    tmp_path,
+):
     import os
     import stat
 
@@ -1999,4 +2001,8 @@ def test_direct_context_writer_uses_umask_for_new_file(tmp_path):
         write_managed_context_block(_project(), tmp_path)
     finally:
         os.umask(previous)
-    assert stat.S_IMODE((tmp_path / "AGENTS.md").stat().st_mode) == 0o644
+    target = tmp_path / "AGENTS.md"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    target.chmod(0o640)
+    write_managed_context_block(_project(), tmp_path)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640

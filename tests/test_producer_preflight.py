@@ -524,3 +524,47 @@ def test_currentness_rechecks_origin_and_reports_missing_ref(
     _git(repo, "update-ref", "-d", evidence.ref)
     with pytest.raises(ValueError, match="Unable to verify producer ref"):
         verify_evidence_still_current(repo, evidence)
+
+
+def test_status_cannot_run_filter_added_after_attribute_check(tmp_path, monkeypatch):
+    repo, _ = _repo(tmp_path)
+    marker = tmp_path / "executed"
+    helper = tmp_path / "filter"
+    helper.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n")
+    helper.chmod(0o700)
+    _git(repo, "config", "filter.fixture.clean", str(helper))
+    run = subprocess.run
+    changed = False
+
+    def race(args, **kwargs):
+        nonlocal changed
+        if "--work-tree" in args and "status" in args:
+            changed = True
+            (repo / ".gitattributes").write_text("README.md filter=fixture\n")
+            (repo / "README.md").write_text("changed\n")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", race)
+    result = inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert changed
+    assert result.state != "pass"
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_hidden_index_flags_cannot_hide_producer_changes(tmp_path, flag):
+    repo, _ = _repo(tmp_path)
+    _git(repo, "update-index", flag, "README.md")
+    (repo / "README.md").write_text("changed\n")
+    result = inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert result.state != "pass"

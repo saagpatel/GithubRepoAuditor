@@ -447,6 +447,95 @@ def _git(repo_root: Path, *args: str) -> str:
             repo_root.resolve()
         ):
             raise ValueError("Producer worktree root differs from the checkout.")
+        # The checkout's attributes can change after check-attr. Run status
+        # against private metadata with no checkout filter configuration, so
+        # even a racing attribute change cannot launch a configured helper.
+        import shutil
+        import stat
+        import tempfile
+
+        head = run("rev-parse", "--verify", "HEAD").stdout.strip()
+        index = run(
+            "rev-parse", "--path-format=absolute", "--git-path", "index"
+        ).stdout.strip()
+        objects = run(
+            "rev-parse", "--path-format=absolute", "--git-path", "objects"
+        ).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) or any(
+            not Path(p).is_absolute() or "\n" in p for p in (index, objects)
+        ):
+            raise ValueError("Could not isolate producer worktree status.")
+        isolated_env = dict(
+            env,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_ATTR_NOSYSTEM="1",
+        )
+        with tempfile.TemporaryDirectory(prefix="ghra-status-") as temporary:
+            git_dir = Path(temporary) / "repo.git"
+            subprocess.run(
+                ["git", "init", "--bare", "--template=", str(git_dir)],
+                check=True,
+                capture_output=True,
+                env=isolated_env,
+                timeout=30,
+            )
+            (git_dir / "HEAD").write_text(head + "\n", encoding="ascii")
+            (git_dir / "objects" / "info" / "alternates").write_text(
+                objects + "\n", encoding="utf-8"
+            )
+            (git_dir / "info").mkdir(exist_ok=True)
+            (git_dir / "info" / "attributes").write_text(
+                "* -filter -text -eol -ident -working-tree-encoding\n", encoding="ascii"
+            )
+            fd = os.open(index, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Producer index must be a regular unlinked file.")
+                with (
+                    os.fdopen(fd, "rb", closefd=False) as source,
+                    (git_dir / "index").open("wb") as target,
+                ):
+                    shutil.copyfileobj(source, target)
+            finally:
+                os.close(fd)
+            flags = subprocess.run(
+                ["git", "--git-dir", str(git_dir), "ls-files", "-v", "-z"],
+                check=True,
+                capture_output=True,
+                env=isolated_env,
+                timeout=30,
+            ).stdout.split(b"\0")
+            if any(not entry.startswith(b"H ") for entry in filter(None, flags)):
+                raise ValueError("Producer index uses unsupported tracked-file flags.")
+            result = subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(git_dir),
+                    "--work-tree",
+                    str(repo_root),
+                    "-c",
+                    "core.bare=false",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    f"core.hooksPath={os.devnull}",
+                    "-c",
+                    f"core.excludesFile={os.devnull}",
+                    "-c",
+                    f"core.attributesFile={os.devnull}",
+                    *args,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=isolated_env,
+                timeout=30,
+            )
+            return result.stdout.strip()
+
     return run(*args).stdout.strip()
 
 

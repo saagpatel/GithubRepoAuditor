@@ -238,6 +238,8 @@ def run_automation_proposals_mode(args) -> None:
         from github_repo_auditor.automation_proposals import (
             MultipleProposalTargetsRefused,
             executable_proposals,
+            parse_proposals_bytes,
+            read_regular_queue_snapshot,
             require_single_apply_target,
         )
         from github_repo_auditor.automation_workflow import (
@@ -250,12 +252,28 @@ def run_automation_proposals_mode(args) -> None:
         )
 
         expected_digest = getattr(args, "expected_proposals_sha256", None)
+        execution_digest = expected_digest
         try:
-            preflight_proposals = (
-                _capture_expected_proposals(proposals_path, expected_digest)[1]
-                if expected_digest is not None
-                else load_proposals(proposals_path)
-            )
+            if expected_digest is not None:
+                _, preflight_proposals = _capture_expected_proposals(
+                    proposals_path, expected_digest
+                )
+            elif getattr(args, "apply", False):
+                import hashlib
+
+                try:
+                    payload, _ = read_regular_queue_snapshot(proposals_path.resolve())
+                except FileNotFoundError:
+                    payload = None
+                preflight_proposals = (
+                    parse_proposals_bytes(payload, path=proposals_path)
+                    if payload is not None
+                    else []
+                )
+                if payload is not None:
+                    execution_digest = hashlib.sha256(payload).hexdigest()
+            else:
+                preflight_proposals = load_proposals(proposals_path)
         except ProposalDigestRejected as exc:
             _reject_proposal_digest(exc)
         except (OSError, ValueError) as exc:
@@ -335,7 +353,7 @@ def run_automation_proposals_mode(args) -> None:
                 catalog_path=catalog_path,
                 executed_at=now,
                 dry_run=not apply,
-                expected_proposals_sha256=expected_digest,
+                expected_proposals_sha256=execution_digest,
                 expected_catalog_sha256=getattr(build_result, "catalog_data", {}).get(
                     "source_sha256", "unavailable"
                 ),

@@ -712,6 +712,13 @@ def _execute_approved_proposals_locked(
             require_available_approval(
                 proposals_path, proposal.proposal_id, queue_key=queue_key
             )
+            if project is None:
+                results.append(
+                    ExecutionResult(
+                        proposal.proposal_id, "skipped", "project-not-found"
+                    )
+                )
+                continue
             if proposal.action_type == ACTION_CATALOG_SEED:
                 if catalog_error is not None:
                     raise AutomationExecutionError(str(catalog_error))

@@ -1813,7 +1813,7 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
         executed_at=NOW,
         dry_run=False,
     )
-    assert results[0].outcome == "failed"
+    assert results[0].outcome == "skipped"
     assert not catalog.exists()
     assert load_proposals(queue)[0].status == STATUS_APPROVED
     require_available_approval(queue, proposal.proposal_id)
@@ -2046,3 +2046,102 @@ def test_alias_preview_reports_manual_handling_without_mutation(
     assert catalog.read_text() == catalog_text
     assert queue.read_bytes() == original
     require_available_approval(queue, proposal.proposal_id)
+
+
+@pytest.mark.parametrize("add", [False, True])
+def test_legacy_apply_binds_preflight_queue_before_discovery(
+    monkeypatch, tmp_path, add
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    first = load_proposals(queue)[0]
+    second = replace(
+        first,
+        proposal_id="context-pr:owner/Other",
+        repo_full_name="owner/Other",
+        display_name="Other",
+    )
+    record_approval(queue, first)
+    record_approval(queue, second)
+
+    def change_queue(**kwargs):
+        save_proposals(queue, [first, second] if add else [second])
+        return SimpleNamespace(snapshot=None, catalog_data={})
+
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        change_queue,
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._dispatch_proposal",
+        lambda *a, **kw: pytest.fail("No effects after queue change"),
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--apply",
+            "--workspace-root",
+            str(tmp_path),
+        )
+    assert exc.value.code == 78
+    from github_repo_auditor.automation_proposals import require_available_approval
+
+    for proposal in (first, second):
+        require_available_approval(queue, proposal.proposal_id)
+
+
+def test_missing_catalog_project_does_not_abort_sibling_preview(
+    monkeypatch, tmp_path, capsys
+):
+    from dataclasses import replace
+    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
+
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("Local project\n")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    queue = tmp_path / "pending-proposals.json"
+    valid = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(project.resolve()),
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    missing = replace(
+        valid,
+        proposal_id="catalog-seed:Missing",
+        display_name="Missing",
+        local_project_path=str((workspace / "Missing").resolve()),
+    )
+    save_proposals(queue, [missing, valid])
+    for proposal in (missing, valid):
+        record_approval(queue, proposal, catalog_path=catalog)
+    original = queue.read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--catalog",
+            str(catalog),
+            "--workspace-root",
+            str(workspace),
+            "--expected-proposals-sha256",
+            hashlib.sha256(original).hexdigest(),
+        )
+    assert exc.value.code == 2
+    output = capsys.readouterr().err
+    assert '"proposal_id": "catalog-seed:Missing", "outcome": "skipped"' in output
+    assert '"proposal_id": "catalog-seed:Local", "outcome": "dry-run"' in output
+    assert queue.read_bytes() == original
