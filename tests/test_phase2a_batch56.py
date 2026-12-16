@@ -142,6 +142,7 @@ def test_same_day_different_ghas_cannot_publish_burndown(tmp_path, monkeypatch):
         {
             "repo": {
                 "repository_full_name": "owner/repo",
+                "repository_id": 101,
                 "dependabot": {
                     "available": True,
                     "critical": 0,
@@ -296,7 +297,7 @@ def test_bound_ghas_pagination_cannot_send_to_foreign_origin(monkeypatch):
         session.headers["Authorization"] = "token synthetic"
         with pytest.raises(bound_github.BoundOriginViolation):
             _paginate(
-                session, "https://api.github.com/repos/owner/repo/dependabot/alerts"
+                session, "https://api.github.com/repositories/101/dependabot/alerts"
             )
     assert len(sent) == 1 and sent[0].startswith("https://api.github.com/")
 

@@ -312,6 +312,7 @@ class GitHubClient:
                     "Bound discovery requires the authenticated owner."
                 )
             repos = self._list_bound_owner_repos()
+            self.bound_repository_ids = {}
             seen = set()
             seen_ids = set()
             for repo in repos:
@@ -332,13 +333,12 @@ class GitHubClient:
                     )
                 seen.add(full_name.casefold())
                 repo_id = repo.get("id")
-                if repo_id is not None:
-                    if type(repo_id) is not int or repo_id <= 0 or repo_id in seen_ids:
-                        raise GitHubClientError(
-                            "Bound discovery returned an invalid repository ID."
-                        )
-                    seen_ids.add(repo_id)
-                    self.bound_repository_ids[full_name.casefold()] = repo_id
+                if type(repo_id) is not int or repo_id <= 0 or repo_id in seen_ids:
+                    raise GitHubClientError(
+                        "Bound discovery returned an invalid repository ID."
+                    )
+                seen_ids.add(repo_id)
+                self.bound_repository_ids[full_name.casefold()] = repo_id
             return repos
         # Check cache for the complete repo list
         cache_key = (

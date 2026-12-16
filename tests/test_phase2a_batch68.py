@@ -65,7 +65,9 @@ def test_catalog_preview_binds_parent_directory(tmp_path, existing):
 
 
 def test_bound_alert_pagination_is_single_pass_and_rejects_missing_next():
-    audits = [{"metadata": {"name": "repo", "full_name": "owner/repo"}}]
+    audits = [
+        {"metadata": {"name": "repo", "full_name": "owner/repo", "repository_id": 101}}
+    ]
     calls = []
 
     def get(url, **kwargs):
@@ -143,14 +145,14 @@ def test_full_single_page_without_link_is_complete():
 
 
 @pytest.mark.parametrize("repeat", [False, True])
-def test_dependabot_cursor_and_verified_numeric_alias(repeat):
+def test_dependabot_cursor_stays_on_exact_numeric_endpoint(repeat):
     calls = []
-    url = "https://api.github.com/repos/owner/repo/dependabot/alerts"
-    alias = "https://api.github.com/repositories/123/dependabot/alerts?state=open&per_page=100&after=opaque%3D"
+    url = "https://api.github.com/repositories/123/dependabot/alerts"
+    next_url = url + "?state=open&per_page=100&after=opaque%3D"
 
     def get(endpoint, params):
         calls.append(endpoint)
-        link = f'<{alias}>; rel="next"' if len(calls) == 1 or repeat else ""
+        link = f'<{next_url}>; rel="next"' if len(calls) == 1 or repeat else ""
         return SimpleNamespace(
             status_code=200,
             content=json.dumps([len(calls)]).encode(),
@@ -160,30 +162,31 @@ def test_dependabot_cursor_and_verified_numeric_alias(repeat):
     if repeat:
         with pytest.raises(ValueError, match="repeated"):
             fetch_bound_pages(
-                get,
-                url,
-                {"state": "open", "per_page": "100"},
-                pagination="cursor",
-                repository_id=123,
+                get, url, {"state": "open", "per_page": "100"}, pagination="cursor"
             )
     else:
         assert fetch_bound_pages(
-            get,
-            url,
-            {"state": "open", "per_page": "100"},
-            pagination="cursor",
-            repository_id=123,
+            get, url, {"state": "open", "per_page": "100"}, pagination="cursor"
         ) == [1, 2]
     assert len(calls) == 2
-    calls.clear()
-    with pytest.raises(ValueError, match="scope"):
-        fetch_bound_pages(
-            get,
-            url,
-            {"state": "open", "per_page": "100"},
-            pagination="cursor",
-            repository_id=456,
-        )
+    for other in (
+        "https://api.github.com/repositories/456/dependabot/alerts",
+        "https://api.github.com/repos/owner/repo/dependabot/alerts",
+    ):
+
+        def changed(*_):
+            return SimpleNamespace(
+                status_code=200,
+                content=b"[]",
+                headers={
+                    "Link": f'<{other}?state=open&per_page=100&after=next>; rel="next"'
+                },
+            )
+
+        with pytest.raises(ValueError, match="scope"):
+            fetch_bound_pages(
+                changed, url, {"state": "open", "per_page": "100"}, pagination="cursor"
+            )
 
 
 def test_bound_report_never_adopts_replaced_public_bytes(tmp_path, monkeypatch):

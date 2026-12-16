@@ -591,7 +591,6 @@ from github_repo_auditor.excel_workbook_helpers import sheet_location as _sheet_
 from github_repo_auditor.excel_workbook_rollups import (
     build_workbook_rollups as _build_workbook_rollups,
 )
-from github_repo_auditor.history import load_trend_data
 from github_repo_auditor.report_enrichment import (
     build_maturity_gap_summary,
     build_operating_paths_summary,
@@ -662,6 +661,7 @@ def _build_dashboard(
     diff_data: dict | None = None,
     score_history: dict[str, list[float]] | None = None,
     *,
+    trend_data: list[dict] | None = None,
     excel_mode: str = "standard",
     risk_lookup: dict[str, str] | None = None,
 ) -> None:
@@ -680,7 +680,7 @@ def _build_dashboard(
         write_kpi_card=write_kpi_card,
         sheet_location=_sheet_location,
         build_dashboard_portfolio_trend_sparkline=_build_dashboard_portfolio_trend_sparkline,
-        load_trend_data=load_trend_data,
+        trend_data=trend_data,
         render_sparkline=render_sparkline,
         build_dashboard_story_blocks=_build_dashboard_story_blocks,
         write_dashboard_story_sections=_write_dashboard_story_sections,
@@ -1942,6 +1942,14 @@ def export_excel(
     reckoning_overlay: Path | ReckoningOverlay | None = None,
 ) -> Path:
     """Generate the flagship Excel dashboard."""
+    if trend_data is None and score_history:
+        from github_repo_auditor.refresh_directory import refresh_directory
+
+        if refresh_directory() is not None:
+            raise ValueError("Bound workbook requires its selected trend history.")
+        from github_repo_auditor.history import load_trend_data
+
+        trend_data = load_trend_data()
     overlay = (
         reckoning_overlay
         if isinstance(reckoning_overlay, ReckoningOverlay)

@@ -62,6 +62,8 @@ from github_repo_auditor.project_registry import (
 )
 from github_repo_auditor.refresh_directory import (
     RefreshOutputUncertain,
+    publication_access_fingerprint,
+    publication_file_identity,
     publication_exists,
     publication_location,
     publication_read,
@@ -850,15 +852,45 @@ def _publish_portfolio_truth_locked(
         portfolio_report_output: report_markdown,
         project_registry_path: project_registry_json,
     }
-    changed: dict[Path, bool] = {
-        registry_output: _content_changed(registry_output, registry_markdown),
-        portfolio_report_output: _content_changed(
-            portfolio_report_output, report_markdown
-        ),
-        snapshot_path: True,
-        latest_path: True,
-        project_registry_path: True,
+    # Bind all Markdown decisions, including absence, to the first observation.
+    # A later staging pass must never adopt an intervening operator edit.
+    markdown_bindings = {}
+    rendered_markdown = {
+        registry_output: registry_markdown,
+        portfolio_report_output: report_markdown,
     }
+    changed = {snapshot_path: True, latest_path: True, project_registry_path: True}
+    for path, content in rendered_markdown.items():
+        if refresh_directory() is None:
+            changed[path] = _content_changed(path, content)
+            continue
+        identity = publication_file_identity(path)
+        original = publication_read(path) if identity is not None else None
+        access = publication_access_fingerprint(path) if identity is not None else None
+        if publication_file_identity(path) != identity:
+            raise PortfolioTruthPublishError(
+                "Markdown target changed during observation."
+            )
+        markdown_bindings[path] = (identity, access, original)
+        changed[path] = original != content.encode("utf-8")
+
+    def verify_markdown_outputs(*, skipped_only=False):
+        for path, (identity, access, original) in markdown_bindings.items():
+            if skipped_only and changed[path]:
+                continue
+            if publication_file_identity(path) != identity:
+                raise PortfolioTruthPublishError(
+                    "Markdown target changed during publication."
+                )
+            if identity is not None and (
+                publication_read(path) != original
+                or publication_access_fingerprint(path) != access
+                or publication_file_identity(path) != identity
+            ):
+                raise PortfolioTruthPublishError(
+                    "Markdown target changed during publication."
+                )
+
     if build_result.cohort_transition is not None:
         targets[cohort_transition_path] = _build_cohort_transition_json(
             build_result.cohort_transition,
@@ -884,6 +916,7 @@ def _publish_portfolio_truth_locked(
                 if publication_exists(path)
                 else None
             )
+        verify_markdown_outputs()
         _write_publish_journal(
             journal_path, temp_files=temp_files, backups=backups, production=True
         )
@@ -941,6 +974,7 @@ def _publish_portfolio_truth_locked(
                 require_refresh_directory()
                 publication_replace(staged, path)
                 _fsync_directory(path.parent)
+            verify_markdown_outputs(skipped_only=True)
     except BaseException as exc:
         try:
             _recover_interrupted_publication(

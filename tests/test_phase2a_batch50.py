@@ -70,6 +70,7 @@ def test_equal_length_wrong_severities_are_rejected(details):
     data = {
         "repo": {
             "repository_full_name": "owner/repo",
+            "repository_id": 101,
             "dependabot": {
                 "available": True,
                 "critical": 1,
@@ -88,6 +89,7 @@ def test_zero_and_unavailable_are_distinct():
     data = {
         "repo": {
             "repository_full_name": "owner/repo",
+            "repository_id": 101,
             "dependabot": {
                 "available": True,
                 "critical": 0,
@@ -101,6 +103,7 @@ def test_zero_and_unavailable_are_distinct():
     validate_bound_ghas_details(data, require_complete=True)
     data["other"] = {
         "repository_full_name": "owner/other",
+        "repository_id": 102,
         "dependabot": {"available": False},
     }
     validate_bound_ghas_details(data)
@@ -114,7 +117,9 @@ def test_bound_dependabot_rejects_malformed_page(page, valid):
         status_code=200, content=json.dumps(page).encode(), headers={}
     )
     session = SimpleNamespace(get=lambda *args, **kwargs: response)
-    audits = [{"metadata": {"name": "repo", "full_name": "owner/repo"}}]
+    audits = [
+        {"metadata": {"name": "repo", "full_name": "owner/repo", "repository_id": 101}}
+    ]
     if valid:
         result = fetch_bound_dependabot_evidence(
             audits, token="synthetic", session=session
@@ -148,6 +153,7 @@ def test_high_severity_requires_verifiable_remediation(scope, patch, package, va
     data = {
         "repo": {
             "repository_full_name": "owner/repo",
+            "repository_id": 101,
             "dependabot": {
                 "available": True,
                 "critical": 1,
@@ -175,7 +181,15 @@ def test_critical_alert_without_vulnerability_is_not_a_clear_result():
     session = SimpleNamespace(get=lambda *args, **kwargs: response)
     with pytest.raises(ValueError, match="remediation"):
         fetch_bound_dependabot_evidence(
-            [{"metadata": {"name": "repo", "full_name": "owner/repo"}}],
+            [
+                {
+                    "metadata": {
+                        "name": "repo",
+                        "full_name": "owner/repo",
+                        "repository_id": 101,
+                    }
+                }
+            ],
             token="synthetic",
             session=session,
         )

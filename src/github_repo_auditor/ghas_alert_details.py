@@ -133,11 +133,23 @@ def valid_repository_identity(name, full_name) -> bool:
     )
 
 
+def _validate_bound_alert_repository(alert: dict, repository_id: int) -> None:
+    """Reject contradictory identity evidence even on an ID-pinned endpoint."""
+    if "repository" in alert:
+        repository = alert["repository"]
+        if (
+            not isinstance(repository, dict)
+            or type(repository.get("id")) is not int
+            or repository["id"] != repository_id
+        ):
+            raise ValueError("Bound GHAS alert repository identity changed.")
+
+
 def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -> None:
     """Require explicit complete detail matching every severity bucket."""
     if not isinstance(data, dict) or not data:
         raise ValueError("Bound GHAS evidence is empty.")
-    names = set()
+    names, repository_ids = set(), set()
     severities = ("critical", "high", "medium", "low")
     for name, entry in data.items():
         if not isinstance(name, str) or not name or name.casefold() in names:
@@ -147,6 +159,14 @@ def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -
             name, entry.get("repository_full_name")
         ):
             raise ValueError("Bound GHAS repository identity is invalid.")
+        repository_id = entry.get("repository_id")
+        if (
+            type(repository_id) is not int
+            or repository_id <= 0
+            or repository_id in repository_ids
+        ):
+            raise ValueError("Bound GHAS repository ID is missing or duplicated.")
+        repository_ids.add(repository_id)
         counts = entry.get("dependabot")
         if not isinstance(counts, dict) or type(counts.get("available")) is not bool:
             raise ValueError("Bound Dependabot availability is missing.")
@@ -221,7 +241,11 @@ def fetch_bound_ghas_evidence(audits: list[dict], *, token: str | None, session=
         metadata = audit["metadata"]
         name, full_name = metadata["name"], metadata["full_name"]
         counts, details = dependencies[name]
-        entry = {"repository_full_name": full_name, "dependabot": counts}
+        entry = {
+            "repository_full_name": full_name,
+            "repository_id": metadata["repository_id"],
+            "dependabot": counts,
+        }
         if details is not None:
             entry["dependabot_details"] = details
         for kind, endpoint in (
@@ -232,10 +256,9 @@ def fetch_bound_ghas_evidence(audits: list[dict], *, token: str | None, session=
                 lambda url, params: client.get(
                     url, params=params, timeout=30, allow_redirects=False
                 ),
-                f"{GITHUB_API_BASE_URL}/repos/{full_name}/{endpoint}/alerts",
+                f"{GITHUB_API_BASE_URL}/repositories/{metadata['repository_id']}/{endpoint}/alerts",
                 {"state": "open", "per_page": "100"},
                 unavailable=True,
-                repository_id=metadata.get("repository_id"),
             )
             buckets = (
                 {"critical": 0, "high": 0, "warning": 0, "note": 0}
@@ -246,6 +269,7 @@ def fetch_bound_ghas_evidence(audits: list[dict], *, token: str | None, session=
             for alert in alerts or []:
                 if not isinstance(alert, dict) or alert.get("state") != "open":
                     raise ValueError("Bound GHAS alert is malformed.")
+                _validate_bound_alert_repository(alert, metadata["repository_id"])
                 number = alert.get("number")
                 if type(number) is not int or number <= 0 or number in seen:
                     raise ValueError("Bound GHAS alert identity is invalid.")
@@ -280,16 +304,23 @@ def fetch_bound_dependabot_evidence(
         raise ValueError("Bound Dependabot evidence requires authentication.")
     client = _make_session(token, session)
     result = {}
+    repository_ids = set()
     for audit in audits:
         metadata = audit.get("metadata") or {}
         name, full_name = metadata.get("name"), metadata.get("full_name")
-        if not valid_repository_identity(name, full_name) or name.casefold() in {
-            key.casefold() for key in result
-        }:
+        repository_id = metadata.get("repository_id")
+        if (
+            type(repository_id) is not int
+            or repository_id <= 0
+            or repository_id in repository_ids
+            or not valid_repository_identity(name, full_name)
+            or name.casefold() in {key.casefold() for key in result}
+        ):
             raise ValueError("Bound Dependabot repository identity is invalid.")
+        repository_ids.add(repository_id)
         from github_repo_auditor.bound_github_pages import fetch_bound_pages
 
-        url = f"{GITHUB_API_BASE_URL}/repos/{full_name}/dependabot/alerts"
+        url = f"{GITHUB_API_BASE_URL}/repositories/{repository_id}/dependabot/alerts"
         alerts = fetch_bound_pages(
             lambda endpoint, params: client.get(
                 endpoint, params=params, timeout=30, allow_redirects=False
@@ -298,13 +329,13 @@ def fetch_bound_dependabot_evidence(
             {"state": "open", "per_page": "100"},
             unavailable=True,
             pagination="cursor",
-            repository_id=metadata.get("repository_id"),
         )
         available = alerts is not None
         numbers, details = set(), []
         for alert in alerts or []:
             if not isinstance(alert, dict) or alert.get("state") != "open":
                 raise ValueError("Bound Dependabot alert is malformed.")
+            _validate_bound_alert_repository(alert, repository_id)
             number = alert.get("number")
             if type(number) is not int or number <= 0 or number in numbers:
                 raise ValueError(
@@ -345,6 +376,7 @@ def fetch_bound_dependabot_evidence(
                 {
                     name: {
                         "repository_full_name": full_name,
+                        "repository_id": repository_id,
                         "dependabot": counts,
                         "dependabot_details": details,
                     }

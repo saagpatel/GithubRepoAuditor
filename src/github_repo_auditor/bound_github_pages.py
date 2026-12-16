@@ -13,7 +13,6 @@ def fetch_bound_pages(
     *,
     unavailable=False,
     pagination="page",
-    repository_id: int | None = None,
 ):
     """Return a complete list, or None for an explicitly unavailable first page."""
     origin = urlsplit(url)
@@ -21,15 +20,8 @@ def fetch_bound_pages(
         raise ValueError("Invalid bound GitHub endpoint.")
     if pagination not in {"page", "cursor"}:
         raise ValueError("Invalid bound GitHub pagination mode.")
+    # Pagination may never change the endpoint, including slug/ID aliases.
     allowed_paths = {origin.path}
-    parts = origin.path.split("/")
-    if (
-        type(repository_id) is int
-        and repository_id > 0
-        and len(parts) >= 5
-        and parts[1] == "repos"
-    ):
-        allowed_paths.add(f"/repositories/{repository_id}/" + "/".join(parts[4:]))
     result = []
     page, last_page, next_url = 1, None, url
     seen_cursors = set()

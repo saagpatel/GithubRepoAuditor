@@ -93,6 +93,7 @@ def test_unavailable_report_is_recorded_but_burndown_refuses(tmp_path, monkeypat
     data = {
         "repo": {
             "repository_full_name": "owner/repo",
+            "repository_id": 101,
             "dependabot": {"available": False},
         }
     }
@@ -123,7 +124,7 @@ def test_unavailable_report_is_recorded_but_burndown_refuses(tmp_path, monkeypat
     "payload",
     [
         b'{"repo":{},"repo":{}}',
-        b'{"repo":{"repository_full_name":"owner/repo","dependabot":{"available":true,"critical":1,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}',
+        b'{"repo":{"repository_full_name":"owner/repo","repository_id":101,"dependabot":{"available":true,"critical":1,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}',
     ],
 )
 def test_duplicate_ghas_input_does_not_replace_outputs(tmp_path, monkeypatch, payload):
@@ -179,7 +180,7 @@ def test_bound_group_rechecks_inputs_between_replacements(tmp_path, monkeypatch)
 
 def test_duplicate_alert_number_across_pages_is_refused():
     alert = {"number": 1, "state": "open", "security_advisory": {"severity": "low"}}
-    url = "https://api.github.com/repos/owner/repo/dependabot/alerts?state=open&per_page=100&after=next"
+    url = "https://api.github.com/repositories/101/dependabot/alerts?state=open&per_page=100&after=next"
     responses = iter(
         [
             SimpleNamespace(
@@ -195,7 +196,15 @@ def test_duplicate_alert_number_across_pages_is_refused():
     session = SimpleNamespace(get=lambda *args, **kwargs: next(responses))
     with pytest.raises(ValueError, match="identity"):
         fetch_bound_dependabot_evidence(
-            [{"metadata": {"name": "repo", "full_name": "owner/repo"}}],
+            [
+                {
+                    "metadata": {
+                        "name": "repo",
+                        "full_name": "owner/repo",
+                        "repository_id": 101,
+                    }
+                }
+            ],
             token="synthetic",
             session=session,
         )
@@ -205,7 +214,13 @@ def test_bound_cohort_requires_unique_matching_repository_identities():
     from github_repo_auditor.app.run_audit import _validate_bound_repositories
 
     def repo(name, full_name):
-        return {"metadata": {"name": name, "full_name": full_name}}
+        return {
+            "metadata": {
+                "name": name,
+                "full_name": full_name,
+                "repository_id": 101 if name == "repo" else 102,
+            }
+        }
 
     _validate_bound_repositories(
         [repo("repo", "owner/repo"), repo("other", "owner/other")]

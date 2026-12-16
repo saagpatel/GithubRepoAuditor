@@ -561,20 +561,25 @@ def _use_analyzer_cache(args, workers: int) -> bool:
 def _validate_bound_repositories(repositories: list[dict]) -> None:
     from github_repo_auditor.ghas_alert_details import valid_repository_identity
 
-    names, full_names = set(), set()
+    names, full_names, ids = set(), set(), set()
     if not repositories:
         raise ValueError("Bound report requires a nonempty repository cohort.")
     for item in repositories:
         metadata = item.get("metadata") or {}
         name, full = metadata.get("name"), metadata.get("full_name")
+        repo_id = metadata.get("repository_id")
         if (
-            not valid_repository_identity(name, full)
+            type(repo_id) is not int
+            or repo_id <= 0
+            or repo_id in ids
+            or not valid_repository_identity(name, full)
             or name.casefold() in names
             or full.casefold() in full_names
         ):
             raise ValueError("Bound report repository identities are ambiguous.")
         names.add(name.casefold())
         full_names.add(full.casefold())
+        ids.add(repo_id)
 
 
 def _select_target_repos(
