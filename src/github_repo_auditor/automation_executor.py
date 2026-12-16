@@ -1254,33 +1254,42 @@ def _execute_catalog_seed(
 
     repo_keys = ", ".join(sorted(seeds)) or "(none)"
     plan_digest = None
+    catalog_parent_identity = None
     if resolve_plan or expected_plan_sha256 is not None:
         from github_repo_auditor.portfolio_context_recovery import (
             _prepare_catalog_seeds,
+            pin_catalog_parent,
         )
 
-        def current_plan_digest() -> tuple[str, str | None, str | None]:
-            content, _, identity = _prepare_catalog_seeds(
-                catalog_path, seeds, catalog_projects=catalog_projects
-            )
+        def current_plan_digest():
+            with pin_catalog_parent(catalog_path) as (parent_fd, parent_identity):
+                content, _, identity = _prepare_catalog_seeds(
+                    catalog_path,
+                    seeds,
+                    catalog_projects=catalog_projects,
+                    dir_fd=parent_fd,
+                )
             content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
             original_hash = identity[2] if identity is not None else None
             digest = _resolved_plan_digest(
                 {
-                    "version": 1,
+                    "version": 2,
                     "action": ACTION_CATALOG_SEED,
                     "proposal_id": proposal.proposal_id,
                     "repository_id": proposal.github_repository_id,
                     "local_identity": proposal.local_project_identity,
                     "target": str(catalog_path),
+                    "parent_identity": parent_identity,
                     "original_identity": identity,
                     "content_sha256": content_hash,
                     "seeds": seeds,
                 }
             )
-            return digest, original_hash, content_hash
+            return digest, original_hash, content_hash, parent_identity
 
-        plan_digest, original_hash, content_hash = current_plan_digest()
+        plan_digest, original_hash, content_hash, catalog_parent_identity = (
+            current_plan_digest()
+        )
         if expected_plan_sha256 is not None and plan_digest != expected_plan_sha256:
             raise ResolvedPlanMismatch("Resolved catalog plan changed; preview again.")
         if original_hash is not None and original_hash == content_hash:
@@ -1346,6 +1355,7 @@ def _execute_catalog_seed(
             verify_before_write=verify_before_write,
             catalog_projects=catalog_projects,
             catalog_is_pinned=catalog_is_pinned,
+            expected_parent_identity=catalog_parent_identity,
         )
         if installed_digest is None:
             return ExecutionResult(

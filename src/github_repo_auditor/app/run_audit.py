@@ -1444,11 +1444,6 @@ def _write_report_outputs(
                     "Bound GHAS requires the full filtered repository cohort."
                 )
             _validate_bound_repositories(ghas_audits)
-        ghas_data = fetch_ghas_alerts(
-            ghas_audits,
-            token=ghas_token,
-            cache=cache,
-        )
         # Enrich each repo entry with per-alert detail for security-burndown.
         # fetch_dependabot_details paginates the same endpoint as fetch_ghas_alerts
         # but lives in a separate module to keep ghas_alerts.py byte-identical to
@@ -1458,27 +1453,20 @@ def _write_report_outputs(
         bound = refresh_directory() is not None
         if bound:
             from github_repo_auditor.ghas_alert_details import (
-                fetch_bound_dependabot_evidence,
+                fetch_bound_ghas_evidence,
             )
 
-            evidence = fetch_bound_dependabot_evidence(ghas_audits, token=ghas_token)
-            if set(evidence) != set(ghas_data):
+            ghas_data = fetch_bound_ghas_evidence(ghas_audits, token=ghas_token)
+            if set(ghas_data) != {item["metadata"]["name"] for item in ghas_audits}:
                 raise ValueError("Bound GHAS repository evidence is incomplete.")
-            if any(not counts["available"] for counts, _ in evidence.values()):
+            if any(
+                not entry["dependabot"]["available"] for entry in ghas_data.values()
+            ):
                 print_info(
                     "Dependabot coverage is incomplete; burndown requires complete evidence."
                 )
-            full_names = {
-                item["metadata"]["name"]: item["metadata"]["full_name"]
-                for item in ghas_audits
-            }
-            for name, (counts, details) in evidence.items():
-                ghas_data[name]["repository_full_name"] = full_names[name]
-                ghas_data[name]["dependabot"] = counts
-                ghas_data[name].pop("dependabot_details", None)
-                if details is not None:
-                    ghas_data[name]["dependabot_details"] = details
         else:
+            ghas_data = fetch_ghas_alerts(ghas_audits, token=ghas_token, cache=cache)
             dep_details = fetch_dependabot_details(
                 report_data.get("audits", []),
                 token=ghas_token,

@@ -462,10 +462,16 @@ def _git(
         # accept unrelated entries in that namespace as a clean worktree.
         from github_repo_auditor.refresh_directory import verify_owned_stage_directory
 
-        for directory in (repo_root, repo_root / "output"):
+        for directory in (
+            repo_root,
+            repo_root / "output",
+            repo_root / "output" / "history",
+        ):
+            if directory.is_symlink():
+                raise ValueError("Producer output directory is linked or invalid.")
             if not directory.exists():
                 continue
-            if directory.is_symlink() or not directory.is_dir():
+            if not directory.is_dir():
                 raise ValueError("Producer output directory is linked or invalid.")
             with os.scandir(directory) as entries:
                 for entry in entries:

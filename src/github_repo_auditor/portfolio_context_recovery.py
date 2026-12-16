@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
 import subprocess
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -455,13 +457,11 @@ def _merge_catalog_seeds(
     verify_before_write: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
     catalog_is_pinned: bool = False,
+    expected_parent_identity: dict | None = None,
 ) -> str | None:
     if yaml is None:
         raise ValueError("YAML support is required to update the portfolio catalog")
-    from github_repo_auditor.automation_proposals import (
-        canonical_queue_path,
-        proposal_queue_lock,
-    )
+    from github_repo_auditor.automation_proposals import canonical_queue_path
 
     if not catalog_is_pinned:
         catalog_path = canonical_queue_path(catalog_path)
@@ -470,28 +470,56 @@ def _merge_catalog_seeds(
     # canonical catalog path as well as the caller's queue lock.
     if not catalog_path.parent.is_dir():
         raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
-    with proposal_queue_lock(catalog_path, pinned=True) as (catalog_path, _):
-        return _merge_catalog_seeds_locked(
-            catalog_path,
-            seeds,
-            before_write=before_write,
-            verify_before_write=verify_before_write,
-            catalog_projects=catalog_projects,
+    with pin_catalog_parent(catalog_path, expected_parent_identity) as (parent_fd, _):
+        lock_fd = os.open(
+            f".{catalog_path.name}.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
         )
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            return _merge_catalog_seeds_locked(
+                catalog_path,
+                seeds,
+                parent_fd=parent_fd,
+                before_write=before_write,
+                verify_before_write=verify_before_write,
+                catalog_projects=catalog_projects,
+            )
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+
+@contextmanager
+def pin_catalog_parent(path: Path, expected: dict | None = None):
+    from github_repo_auditor.local_identity import (
+        _descriptor_identity,
+        local_project_identity,
+    )
+
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        identity = _descriptor_identity(fd)
+        if identity != local_project_identity(str(path.parent)) or (
+            expected is not None and identity != expected
+        ):
+            raise ValueError("Portfolio catalog directory changed; preview again.")
+        yield fd, identity
+    finally:
+        os.close(fd)
 
 
 def _merge_catalog_seeds_locked(
     catalog_path: Path,
     seeds: dict[str, dict[str, str]],
     *,
+    parent_fd: int,
     before_write: Callable[[], None] | None,
     verify_before_write: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None,
 ) -> str | None:
-    parent_fd = os.open(
-        catalog_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    )
-
     def verify_parent() -> None:
         if not os.path.samestat(
             os.fstat(parent_fd), catalog_path.parent.stat(follow_symlinks=False)
@@ -502,7 +530,7 @@ def _merge_catalog_seeds_locked(
     try:
         verify_parent()
         content, mode, identity = _prepare_catalog_seeds(
-            catalog_path, seeds, catalog_projects=catalog_projects
+            catalog_path, seeds, catalog_projects=catalog_projects, dir_fd=parent_fd
         )
         verify_parent()
         if _catalog_snapshot(catalog_path, dir_fd=parent_fd)[1] != identity:
@@ -555,8 +583,6 @@ def _merge_catalog_seeds_locked(
                 "Catalog was replaced but durability is uncertain; reconcile before retrying."
             ) from error
         raise
-    finally:
-        os.close(parent_fd)
 
 
 def _catalog_snapshot(
@@ -594,6 +620,7 @@ def _prepare_catalog_seeds(
     seeds: dict[str, dict[str, str]],
     *,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
+    dir_fd: int | None = None,
 ) -> tuple[str, int, tuple[int, int, str, int] | None]:
     if not catalog_path.parent.is_dir():
         raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
@@ -601,7 +628,7 @@ def _prepare_catalog_seeds(
         raise ValueError("YAML support is required to update the portfolio catalog")
     from github_repo_auditor.portfolio_catalog import _normalize_key, load_catalog_yaml
 
-    raw, identity = _catalog_snapshot(catalog_path)
+    raw, identity = _catalog_snapshot(catalog_path, dir_fd=dir_fd)
     try:
         content = raw.decode("utf-8") if raw is not None else ""
         if any(

@@ -5,7 +5,7 @@ import logging
 import sys
 import time
 from collections.abc import Callable
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import quote
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -361,73 +361,13 @@ class GitHubClient:
 
     def _list_bound_owner_repos(self) -> list[dict]:
         """Require complete, sequential GitHub owner pages for bound discovery."""
-        import re
+        from github_repo_auditor.bound_github_pages import fetch_bound_pages
 
-        from github_repo_auditor.strict_json import load_unique_json
-
-        url = f"{API_BASE}/user/repos?per_page=100&type=owner&page=1"
-        repos = []
-        page = 1
-        last_page = None
-        while page <= 10000:
-            response = self._request(url)
-            if response.status_code != 200:
-                raise GitHubClientError(
-                    "Bound owner discovery returned an invalid status."
-                )
-            data = load_unique_json(response.content)
-            if not isinstance(data, list) or len(data) > 100 or (page > 1 and not data):
-                raise GitHubClientError(
-                    "Bound owner discovery returned an invalid page."
-                )
-            repos.extend(data)
-            links = {}
-            header = response.headers.get("Link", "")
-            if header:
-                for entry in header.split(","):
-                    match = re.fullmatch(
-                        r'\s*<([^<>]+)>;\s*rel="(next|prev|first|last)"\s*', entry
-                    )
-                    if not match or match[2] in links:
-                        raise GitHubClientError("Bound owner pagination is malformed.")
-                    parsed = urlsplit(match[1])
-                    query = parse_qs(parsed.query, strict_parsing=True)
-                    if (
-                        parsed.scheme != "https"
-                        or parsed.netloc != "api.github.com"
-                        or parsed.path != "/user/repos"
-                        or parsed.fragment
-                        or set(query) != {"per_page", "type", "page"}
-                        or query["per_page"] != ["100"]
-                        or query["type"] != ["owner"]
-                        or len(query["page"]) != 1
-                        or not query["page"][0].isdigit()
-                        or str(int(query["page"][0])) != query["page"][0]
-                    ):
-                        raise GitHubClientError("Bound owner pagination changed scope.")
-                    links[match[2]] = (int(query["page"][0]), match[1])
-            if "last" in links:
-                if last_page is not None and last_page != links["last"][0]:
-                    raise GitHubClientError(
-                        "Bound owner pagination changed during discovery."
-                    )
-                last_page = links["last"][0]
-            if (
-                ("next" in links and links["next"][0] != page + 1)
-                or ("prev" in links and links["prev"][0] != page - 1)
-                or ("first" in links and links["first"][0] != 1)
-                or (last_page is not None and last_page < page)
-                or (last_page is not None and last_page > page and "next" not in links)
-                or (last_page == page and "next" in links)
-            ):
-                raise GitHubClientError(
-                    "Bound owner pagination is incomplete or unordered."
-                )
-            if "next" not in links:
-                return repos
-            page += 1
-            url = links["next"][1]
-        raise GitHubClientError("Bound owner pagination exceeds its limit.")
+        return fetch_bound_pages(
+            self._request,
+            f"{API_BASE}/user/repos",
+            {"per_page": "100", "type": "owner"},
+        )
 
     def get_languages(self, owner: str, repo: str) -> dict[str, int]:
         """Fetch language byte counts for a repo."""

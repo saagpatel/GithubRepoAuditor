@@ -111,7 +111,7 @@ def test_zero_and_unavailable_are_distinct():
 @pytest.mark.parametrize("page, valid", [({}, False), ([], True), ([{}], False)])
 def test_bound_dependabot_rejects_malformed_page(page, valid):
     response = SimpleNamespace(
-        status_code=200, content=json.dumps(page).encode(), links={}
+        status_code=200, content=json.dumps(page).encode(), headers={}
     )
     session = SimpleNamespace(get=lambda *args, **kwargs: response)
     audits = [{"metadata": {"name": "repo", "full_name": "owner/repo"}}]
@@ -170,7 +170,7 @@ def test_critical_alert_without_vulnerability_is_not_a_clear_result():
         {"number": 1, "state": "open", "security_advisory": {"severity": "critical"}}
     ]
     response = SimpleNamespace(
-        status_code=200, content=json.dumps(page).encode(), links={}
+        status_code=200, content=json.dumps(page).encode(), headers={}
     )
     session = SimpleNamespace(get=lambda *args, **kwargs: response)
     with pytest.raises(ValueError, match="remediation"):

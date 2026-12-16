@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import logging
 import re
-from urllib.parse import parse_qs, urlsplit
 
 import requests
 
@@ -208,6 +207,70 @@ def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -
 _SEVERITIES = ("critical", "high", "medium", "low")
 
 
+def fetch_bound_ghas_evidence(audits: list[dict], *, token: str | None, session=None):
+    """Collect each alert type exactly once with bounded pagination."""
+    from github_repo_auditor.bound_github_pages import fetch_bound_pages
+    from github_repo_auditor.ghas_alerts import _CODE_SCANNING_BUCKET
+
+    if not token:
+        raise ValueError("Bound GHAS evidence requires authentication.")
+    client = _make_session(token, session)
+    dependencies = fetch_bound_dependabot_evidence(audits, token=token, session=client)
+    result = {}
+    for audit in audits:
+        metadata = audit["metadata"]
+        name, full_name = metadata["name"], metadata["full_name"]
+        counts, details = dependencies[name]
+        entry = {"repository_full_name": full_name, "dependabot": counts}
+        if details is not None:
+            entry["dependabot_details"] = details
+        for kind, endpoint in (
+            ("code_scanning", "code-scanning"),
+            ("secret_scanning", "secret-scanning"),
+        ):
+            alerts = fetch_bound_pages(
+                lambda url, params: client.get(
+                    url, params=params, timeout=30, allow_redirects=False
+                ),
+                f"{GITHUB_API_BASE_URL}/repos/{full_name}/{endpoint}/alerts",
+                {"state": "open", "per_page": "100"},
+                unavailable=True,
+            )
+            buckets = (
+                {"critical": 0, "high": 0, "warning": 0, "note": 0}
+                if kind == "code_scanning"
+                else {"open": 0}
+            )
+            seen = set()
+            for alert in alerts or []:
+                if not isinstance(alert, dict) or alert.get("state") != "open":
+                    raise ValueError("Bound GHAS alert is malformed.")
+                number = alert.get("number")
+                if type(number) is not int or number <= 0 or number in seen:
+                    raise ValueError("Bound GHAS alert identity is invalid.")
+                seen.add(number)
+                if kind == "code_scanning":
+                    rule = alert.get("rule")
+                    if not isinstance(rule, dict):
+                        raise ValueError("Bound code-scanning rule is malformed.")
+                    severity = rule.get("security_severity_level") or rule.get(
+                        "severity"
+                    )
+                    bucket = (
+                        _CODE_SCANNING_BUCKET.get(severity.lower())
+                        if isinstance(severity, str)
+                        else None
+                    )
+                    if bucket is None:
+                        raise ValueError("Bound code-scanning severity is unsupported.")
+                    buckets[bucket] += 1
+                else:
+                    buckets["open"] += 1
+            entry[kind] = {**buckets, "available": alerts is not None}
+        result[name] = entry
+    return result
+
+
 def fetch_bound_dependabot_evidence(
     audits: list[dict], *, token: str | None, session=None
 ) -> dict:
@@ -223,81 +286,52 @@ def fetch_bound_dependabot_evidence(
             key.casefold() for key in result
         }:
             raise ValueError("Bound Dependabot repository identity is invalid.")
-        url = f"{GITHUB_API_BASE_URL}/repos/{full_name}/dependabot/alerts"
-        original = urlsplit(url)
-        next_url, params = url, {"state": "open", "per_page": "100"}
-        visited, numbers, details = set(), set(), []
-        available = True
-        while next_url:
-            if next_url in visited or len(visited) >= 1000:
-                raise ValueError("Bound Dependabot pagination is invalid.")
-            visited.add(next_url)
-            parsed = urlsplit(next_url)
-            if (parsed.scheme, parsed.netloc, parsed.path) != (
-                original.scheme,
-                original.netloc,
-                original.path,
-            ):
-                raise ValueError("Bound Dependabot pagination changed destination.")
-            if len(visited) > 1 and parse_qs(parsed.query).get("state") != ["open"]:
-                raise ValueError(
-                    "Bound Dependabot pagination changed the requested state."
-                )
-            response = client.get(
-                next_url, params=params, timeout=30, allow_redirects=False
-            )
-            if (
-                response.status_code in _EXPECTED_UNAVAILABLE_STATUSES
-                and len(visited) == 1
-            ):
-                available = False
-                break
-            if response.status_code != 200:
-                raise ValueError("Bound Dependabot page is unavailable.")
-            from github_repo_auditor.strict_json import load_unique_json
+        from github_repo_auditor.bound_github_pages import fetch_bound_pages
 
-            if len(response.content) > 16 * 1024 * 1024:
-                raise ValueError("Bound Dependabot page exceeds the size limit.")
-            page = load_unique_json(response.content)
-            if not isinstance(page, list):
-                raise ValueError("Bound Dependabot page must be a list.")
-            for alert in page:
-                if not isinstance(alert, dict) or alert.get("state") != "open":
-                    raise ValueError("Bound Dependabot alert is malformed.")
-                number = alert.get("number")
-                if type(number) is not int or number <= 0 or number in numbers:
+        url = f"{GITHUB_API_BASE_URL}/repos/{full_name}/dependabot/alerts"
+        alerts = fetch_bound_pages(
+            lambda endpoint, params: client.get(
+                endpoint, params=params, timeout=30, allow_redirects=False
+            ),
+            url,
+            {"state": "open", "per_page": "100"},
+            unavailable=True,
+        )
+        available = alerts is not None
+        numbers, details = set(), []
+        for alert in alerts or []:
+            if not isinstance(alert, dict) or alert.get("state") != "open":
+                raise ValueError("Bound Dependabot alert is malformed.")
+            number = alert.get("number")
+            if type(number) is not int or number <= 0 or number in numbers:
+                raise ValueError(
+                    "Bound Dependabot alert identity is missing or duplicated."
+                )
+            numbers.add(number)
+            try:
+                detail = _extract_detail(alert)
+                detail["number"] = number
+            except (AttributeError, TypeError) as error:
+                raise ValueError("Bound Dependabot alert is malformed.") from error
+            if detail["severity"] not in _SEVERITIES:
+                raise ValueError("Bound Dependabot severity is unsupported.")
+            if detail["severity"] in {"critical", "high"}:
+                vulnerability = alert.get("security_vulnerability")
+                if (
+                    not isinstance(vulnerability, dict)
+                    or "first_patched_version" not in vulnerability
+                ):
                     raise ValueError(
-                        "Bound Dependabot alert identity is missing or duplicated."
+                        "Bound Dependabot remediation evidence is incomplete."
                     )
-                numbers.add(number)
-                try:
-                    detail = _extract_detail(alert)
-                    detail["number"] = number
-                except (AttributeError, TypeError) as error:
-                    raise ValueError("Bound Dependabot alert is malformed.") from error
-                if detail["severity"] not in _SEVERITIES:
-                    raise ValueError("Bound Dependabot severity is unsupported.")
-                if detail["severity"] in {"critical", "high"}:
-                    vulnerability = alert.get("security_vulnerability")
-                    if (
-                        not isinstance(vulnerability, dict)
-                        or "first_patched_version" not in vulnerability
-                    ):
-                        raise ValueError(
-                            "Bound Dependabot remediation evidence is incomplete."
-                        )
-                    patch = vulnerability["first_patched_version"]
-                    if patch is not None and (
-                        not isinstance(patch, dict) or not patch.get("identifier")
-                    ):
-                        raise ValueError(
-                            "Bound Dependabot remediation evidence is incomplete."
-                        )
-                details.append(detail)
-                if len(details) > 100000:
-                    raise ValueError("Bound Dependabot evidence exceeds the limit.")
-            next_url = response.links.get("next", {}).get("url")
-            params = {}
+                patch = vulnerability["first_patched_version"]
+                if patch is not None and (
+                    not isinstance(patch, dict) or not patch.get("identifier")
+                ):
+                    raise ValueError(
+                        "Bound Dependabot remediation evidence is incomplete."
+                    )
+            details.append(detail)
         counts = {
             severity: sum(d["severity"] == severity for d in details)
             for severity in _SEVERITIES
