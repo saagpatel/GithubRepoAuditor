@@ -1170,6 +1170,8 @@ def build_portfolio_truth_snapshot(
         schema_version=SCHEMA_VERSION,
         generated_at=now,
         workspace_root=workspace_root.as_posix(),
+        catalog_source_sha256=catalog_data.get("source_sha256"),
+        catalog_source_path=str(Path(catalog_data["path"]).resolve()),
         source_summary=source_summary,
         precedence_matrix=build_precedence_matrix(),
         warnings=warnings,

@@ -244,7 +244,9 @@ def _resolve_project(
 
 
 def _verify_workspace_checkout_group(
-    project: PortfolioTruthProject | None, workspace_root: Path
+    project: PortfolioTruthProject | None,
+    workspace_root: Path,
+    catalog_key: str | None = None,
 ) -> None:
     """Reject new independent clones before using a slug's checkout authority."""
     from github_repo_auditor.portfolio_truth_sources import (
@@ -252,11 +254,37 @@ def _verify_workspace_checkout_group(
         discover_workspace_projects,
     )
 
-    if project is None or not project.identity.repo_full_name:
+    if project is None or (not project.identity.repo_full_name and catalog_key is None):
         return
     try:
         with bounded_proposal_discovery():
             projects = discover_workspace_projects(workspace_root, catalog_data={})
+        if catalog_key is not None:
+            from github_repo_auditor.portfolio_catalog import _normalize_key
+
+            key = _normalize_key(catalog_key)
+            candidates = [
+                p
+                for p in projects
+                if key
+                in {
+                    _normalize_key(str(value))
+                    for value in (
+                        p.get("name"),
+                        p.get("path"),
+                        p.get("repo_full_name"),
+                        str(p.get("repo_full_name") or "").rsplit("/", 1)[-1],
+                    )
+                    if value
+                }
+            ]
+            if (
+                len(candidates) != 1
+                or candidates[0].get("path") != project.identity.path
+            ):
+                raise ValueError("catalog key matches multiple or changed projects")
+        if not project.identity.repo_full_name:
+            return
         matches = [
             p
             for p in projects
@@ -400,6 +428,16 @@ def execute_approved_proposals(
     expected_proposals_sha256: str | None = None,
     expected_catalog_sha256: str | None = None,
 ) -> list[ExecutionResult]:
+    snapshot_digest = getattr(snapshot, "catalog_source_sha256", None)
+    snapshot_path = getattr(snapshot, "catalog_source_path", None)
+    if snapshot_digest is not None:
+        if snapshot_path != str(catalog_path.resolve()) or (
+            expected_catalog_sha256 is not None
+            and expected_catalog_sha256 != snapshot_digest
+        ):
+            expected_catalog_sha256 = "unavailable"
+        else:
+            expected_catalog_sha256 = snapshot_digest
     # Preview is read-only: in particular it must not create a lock file or
     # missing queue directory. Queue writes are atomic, and an apply below
     # takes the shared lock before reading its authoritative state.
@@ -556,7 +594,13 @@ def _execute_approved_proposals_locked(
         def reserve_before_mutation() -> None:
             nonlocal reservation_created
             check_queue()
-            _verify_workspace_checkout_group(project, workspace_root)
+            _verify_workspace_checkout_group(
+                project,
+                workspace_root,
+                proposal.display_name
+                if proposal.action_type == ACTION_CATALOG_SEED
+                else None,
+            )
             if proposal.action_type == ACTION_CATALOG_SEED:
                 check_catalog_snapshot()
                 _verify_catalog_project(
@@ -577,7 +621,11 @@ def _execute_approved_proposals_locked(
 
         def check_catalog_snapshot() -> None:
             if expected_catalog_sha256 is None:
-                return
+                raise ProposalApprovalError(
+                    "Catalog snapshot has no source binding; refresh the proposal."
+                )
+            if not catalog_path.parent.is_dir():
+                raise FileNotFoundError("Catalog parent does not exist.")
             from github_repo_auditor.portfolio_context_recovery import _catalog_snapshot
 
             _, identity = _catalog_snapshot(catalog_path)

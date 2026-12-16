@@ -47,7 +47,7 @@ from github_repo_auditor.automation_proposals import (
 from github_repo_auditor.automation_workflow import (
     build_catalog_seeds_for,
     build_context_pr_plan,
-    execute_approved_proposals,
+    execute_approved_proposals as _execute_approved_proposals,
 )
 from github_repo_auditor.portfolio_context_contract import MANAGED_CONTEXT_START
 from github_repo_auditor.portfolio_truth_types import (
@@ -57,6 +57,20 @@ from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthProject,
     PortfolioTruthSnapshot,
 )
+
+
+def execute_approved_proposals(**kwargs):
+    # Synthetic snapshots have no catalog provenance; bind their fixture input.
+    if "expected_catalog_sha256" not in kwargs:
+        from github_repo_auditor.portfolio_context_recovery import _catalog_snapshot
+
+        try:
+            _, identity = _catalog_snapshot(kwargs["catalog_path"])
+            digest = identity[2] if identity else "missing"
+        except (OSError, ValueError):
+            digest = "unavailable"
+        kwargs["expected_catalog_sha256"] = digest
+    return _execute_approved_proposals(**kwargs)
 
 
 def private_index_result(args, overrides=None):

@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from github_repo_auditor.git_filter_guard import (
+    FILTER_DRIVER_PATTERN,
+    ambiguous_filter_drivers,
+)
+
 
 PREFLIGHT_SCHEMA_VERSION = "ghra_producer_preflight.v3"
 PREFLIGHT_PASS_CHECKS = {
@@ -373,7 +378,7 @@ def _git(repo_root: Path, *args: str) -> str:
         GIT_OPTIONAL_LOCKS="0",
     )
 
-    def run(*command: str, check: bool = True):
+    def run(*command: str, check: bool = True, binary: bool = False):
         return subprocess.run(
             [
                 "git",
@@ -389,7 +394,7 @@ def _git(repo_root: Path, *args: str) -> str:
             ],
             check=check,
             capture_output=True,
-            text=True,
+            text=not binary,
             env=env,
             timeout=30,
         )
@@ -402,38 +407,40 @@ def _git(repo_root: Path, *args: str) -> str:
             "config",
             "--name-only",
             "--get-regexp",
-            r"^filter\..*\.(clean|process|required)$",
+            FILTER_DRIVER_PATTERN,
             check=False,
         )
         if drivers.returncode not in {0, 1}:
             raise ValueError("Could not inspect producer Git filters.")
-        if any(
-            key.rsplit(".", 1)[0] in {"filter.unset", "filter.unspecified"}
-            for key in drivers.stdout.splitlines()
-        ):
+        if ambiguous_filter_drivers(drivers.stdout):
             raise ValueError("Producer worktree uses ambiguous Git filter names.")
-        entries = run("ls-files", "--stage", "-z").stdout.split("\0")
-        if any(entry.startswith("160000 ") for entry in entries):
+        entries = run("ls-files", "--stage", "-z", binary=True).stdout.split(b"\0")
+        if any(entry.startswith(b"160000 ") for entry in entries):
             raise ValueError("Producer worktree contains unsupported Git submodules.")
         paths = []
         for entry in filter(None, entries):
-            metadata, separator, path = entry.partition("\t")
-            if not separator or not path or metadata.split()[-1:] != ["0"]:
+            metadata, separator, path = entry.partition(b"\t")
+            if not separator or not path or metadata.split()[-1:] != [b"0"]:
                 raise ValueError("Producer index contains unsupported entries.")
             paths.append(path)
         for offset in range(0, len(paths), 100):
             batch = paths[offset : offset + 100]
-            attributes = run("check-attr", "-z", "filter", "--", *batch).stdout.split(
-                "\0"
-            )
-            if attributes[-1:] != [""] or len(attributes[:-1]) != 3 * len(batch):
+            attributes = run(
+                "check-attr",
+                "-z",
+                "filter",
+                "--",
+                *(os.fsdecode(p) for p in batch),
+                binary=True,
+            ).stdout.split(b"\0")
+            if attributes[-1:] != [b""] or len(attributes[:-1]) != 3 * len(batch):
                 raise ValueError("Could not verify producer worktree filters.")
             for index, path in enumerate(batch):
                 name, attribute, value = attributes[index * 3 : index * 3 + 3]
                 if (
                     name != path
-                    or attribute != "filter"
-                    or value not in {"unspecified", "unset"}
+                    or attribute != b"filter"
+                    or value not in {b"unspecified", b"unset"}
                 ):
                     raise ValueError("Producer worktree uses unsupported Git filters.")
         if run("rev-parse", "--show-toplevel").stdout.strip() != str(

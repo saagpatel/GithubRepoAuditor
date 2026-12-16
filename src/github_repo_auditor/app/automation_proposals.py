@@ -7,6 +7,7 @@ loading and its approval/execution safety boundaries.
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import sys
 
 from github_repo_auditor.cli_output import print_info, print_warning
@@ -341,7 +342,23 @@ def run_automation_proposals_mode(args) -> None:
                 raise SystemExit(2)
             return
         for result in results:
-            print_info(f"  {result.outcome}: {result.proposal_id} — {result.detail}")
+            if expected_digest is not None and not apply:
+                print(
+                    "GHRA_PREVIEW_V1 "
+                    + json.dumps(
+                        {
+                            "proposal_id": result.proposal_id,
+                            "outcome": result.outcome,
+                            "detail": result.detail,
+                        },
+                        ensure_ascii=True,
+                    ),
+                    file=sys.stderr,
+                )
+            else:
+                print_info(
+                    f"  {result.outcome}: {result.proposal_id} — {result.detail}"
+                )
         mode = "apply" if apply else "dry-run"
         summary = f"Execute proposals ({mode}): {len(results)} approved proposal(s) processed."
         if expected_digest is not None:

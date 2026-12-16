@@ -492,6 +492,19 @@ def _prepare_context_commit(
                 raise AutomationExecutionError("Unsupported context input entry.")
             inputs.append((name, fields[1]))
         names = sorted({plan.context_file, *(name for name, _ in inputs)})
+        from github_repo_auditor.git_filter_guard import (
+            FILTER_DRIVER_PATTERN,
+            ambiguous_filter_drivers,
+        )
+
+        drivers = runner(
+            [*prefix, "config", "--name-only", "--get-regexp", FILTER_DRIVER_PATTERN],
+            plan.repo_path,
+        )
+        if drivers.returncode not in {0, 1} or ambiguous_filter_drivers(drivers.stdout):
+            raise AutomationExecutionError(
+                "Ambiguous context input filter drivers are not supported."
+            )
         attributes = git("check-attr", "--cached", "-z", "filter", "--", *names).split(
             "\0"
         )

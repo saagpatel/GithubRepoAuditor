@@ -64,6 +64,8 @@ def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *flags: str) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
     from github_repo_auditor.cli import main
 
+    if "--workspace-root" not in flags:
+        flags = (*flags, "--workspace-root", str(tmp_path))
     monkeypatch.setattr(
         sys, "argv", ["audit", "--output-dir", str(tmp_path), "user", *flags]
     )
@@ -690,6 +692,11 @@ def test_expected_digest_cli_failure_is_nonzero(
         "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
         lambda **kwargs: SimpleNamespace(snapshot=snapshot),
     )
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._verify_workspace_checkout_group",
+        lambda *args: None,
+    )
+    save_calls = []
 
     def failed_dispatch(proposal, plan, **kwargs):
         callback = kwargs.get("before_mutation")
@@ -702,6 +709,7 @@ def test_expected_digest_cli_failure_is_nonzero(
     if not bound:
 
         def fail_save(*args, **kwargs):
+            save_calls.append(True)
             raise OSError("simulated queue persistence failure")
 
         monkeypatch.setattr(
@@ -723,12 +731,30 @@ def test_expected_digest_cli_failure_is_nonzero(
     assert exc.value.code == 2
     stderr = capsys.readouterr().err
     assert "failed" in stderr
+    if apply and not bound:
+        assert save_calls == [True]
+        assert "simulatedqueuepersistencefailure" in "".join(stderr.split())
     if bound:
         mode = "apply" if apply else "dry-run"
         assert (
             f"Execute proposals ({mode}): 1 approved proposal(s) processed."
             in stderr.splitlines()
         )
+        if not apply:
+            import json
+
+            previews = [
+                json.loads(line.removeprefix("GHRA_PREVIEW_V1 "))
+                for line in stderr.splitlines()
+                if line.startswith("GHRA_PREVIEW_V1 ")
+            ]
+            assert previews == [
+                {
+                    "proposal_id": approved.proposal_id,
+                    "outcome": "failed",
+                    "detail": "synthetic failure",
+                }
+            ]
 
 
 def test_approve_unknown_proposal_warns_and_leaves_queue(
@@ -1231,6 +1257,57 @@ def test_catalog_seed_rejects_change_after_discovery(monkeypatch, tmp_path):
     assert "new-owner" in catalog.read_text()
     from github_repo_auditor.automation_proposals import require_available_approval
 
+    require_available_approval(queue, proposal.proposal_id)
+
+
+def test_direct_catalog_apply_rejects_changed_inherited_owner(tmp_path):
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+    from github_repo_auditor.automation_workflow import execute_approved_proposals
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("Local project\n")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "groups:\n  group:\n    path_prefixes: [Local]\n    owner: old-owner\n"
+    )
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace, catalog_path=catalog, include_notion=False
+    ).snapshot
+    catalog.write_text(
+        "groups:\n  group:\n    path_prefixes: [Local]\n    owner: new-owner\n"
+    )
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(project.resolve()),
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        catalog_path=catalog,
+        workspace_root=workspace,
+        snapshot=snapshot,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert results[0].outcome == "failed"
+    assert "new-owner" in catalog.read_text() and "old-owner" not in catalog.read_text()
     require_available_approval(queue, proposal.proposal_id)
 
 
@@ -1753,8 +1830,9 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
     require_available_approval(queue, proposal.proposal_id)
 
 
+@pytest.mark.parametrize("same_origin", [True, False])
 def test_new_independent_clone_blocks_both_actions_before_reservation(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, same_origin
 ):
     import subprocess
     from github_repo_auditor import automation_workflow
@@ -1786,8 +1864,16 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
         snapshot = build_portfolio_truth_snapshot(
             workspace_root=workspace, catalog_path=catalog, include_notion=False
         ).snapshot
-    git("clone", "--no-hardlinks", str(repo), "Other")
-    git("-C", "Other", "remote", "set-url", "origin", "git@github.com:owner/Local.git")
+    (workspace / "Group").mkdir()
+    git("clone", "--no-hardlinks", str(repo), "Group/Local")
+    git(
+        "-C",
+        "Group/Local",
+        "remote",
+        "set-url",
+        "origin",
+        f"git@github.com:{'owner' if same_origin else 'other'}/Local.git",
+    )
     proposals = [
         AutomationProposal(
             proposal_id=f"{action}:owner/Local",
@@ -1799,7 +1885,11 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
             approved_by="local-operator",
             approved_at=NOW,
         )
-        for action in (ACTION_CONTEXT_PR, ACTION_CATALOG_SEED)
+        for action in (
+            (ACTION_CONTEXT_PR, ACTION_CATALOG_SEED)
+            if same_origin
+            else (ACTION_CATALOG_SEED,)
+        )
     ]
     save_proposals(queue, proposals)
     for proposal in proposals:
@@ -1822,7 +1912,7 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
         dry_run=False,
     )
     assert attempts == [p.proposal_id for p in proposals]
-    assert [r.outcome for r in results] == ["failed", "failed"]
+    assert [r.outcome for r in results] == ["failed"] * len(proposals)
     assert not effects and not catalog.exists()
     for proposal in proposals:
         require_available_approval(queue, proposal.proposal_id)

@@ -485,6 +485,9 @@ class PortfolioTruthSnapshot:
     derivation_policy_version: str = DERIVATION_POLICY_VERSION
     producer: dict[str, Any] = field(default_factory=dict)
     inputs: dict[str, Any] = field(default_factory=dict)
+    # In-process provenance for proposal execution; omitted from reports.
+    catalog_source_sha256: str | None = field(default=None, repr=False, compare=False)
+    catalog_source_path: str | None = field(default=None, repr=False, compare=False)
     coverage: list[dict[str, Any]] = field(default_factory=list)
     exclusions: dict[str, Any] = field(
         default_factory=lambda: {

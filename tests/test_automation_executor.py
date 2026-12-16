@@ -1298,6 +1298,41 @@ def test_context_pr_creates_only_new_remote_branch(
     assert (remote_tip == base) == existing
 
 
+@pytest.mark.parametrize("driver", ["unset", "unspecified"])
+def test_context_pr_rejects_ambiguous_filter_driver(
+    tmp_path: Path, driver: str
+) -> None:
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    (tmp_path / "AGENTS.md").write_text("context\n")
+    (tmp_path / ".gitattributes").write_text(f"AGENTS.md filter={driver}\n")
+    git("add", "AGENTS.md", ".gitattributes")
+    git("commit", "-m", "base")
+    marker = tmp_path / "executed"
+    helper = tmp_path / "filter"
+    helper.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n")
+    helper.chmod(0o700)
+    git("config", f"filter.{driver}.clean", str(helper))
+    git("config", f"filter.{driver}.smudge", str(helper))
+    from github_repo_auditor.automation_executor import _prepare_context_commit
+
+    with pytest.raises(AutomationExecutionError, match="Ambiguous context"):
+        _prepare_context_commit(
+            _plan(tmp_path, []),
+            git("rev-parse", "HEAD").strip(),
+            default_command_runner,
+        )
+    assert not marker.exists()
+
+
 def test_context_pr_rejects_external_readme_filters(tmp_path: Path) -> None:
     import shlex
     import subprocess

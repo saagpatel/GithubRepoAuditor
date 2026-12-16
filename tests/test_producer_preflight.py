@@ -136,6 +136,30 @@ def test_verification_rejects_ambiguous_filter_driver(
     assert not marker.exists()
 
 
+def test_verification_preserves_carriage_return_in_indexed_path(tmp_path: Path) -> None:
+    repo, _ = _repo(tmp_path)
+    name = "bad\rname"
+    (repo / name).write_text("tracked\n")
+    _git(repo, "add", "--", name)
+    _git(repo, "commit", "-m", "carriage return path")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / ".gitattributes").write_text('"bad\\rname" filter=fixture\n')
+    marker = tmp_path / "executed"
+    helper = tmp_path / "filter"
+    helper.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n")
+    helper.chmod(0o700)
+    _git(repo, "config", "filter.fixture.clean", str(helper))
+    result = inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert result.state != "pass"
+    assert "filters" in result.detail
+    assert not marker.exists()
+
+
 def test_publication_runtime_files_preserve_clean_producer(tmp_path: Path) -> None:
     from github_repo_auditor.portfolio_truth_publish import (
         _portfolio_truth_publication_lock,
