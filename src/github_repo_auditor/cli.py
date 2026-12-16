@@ -2799,7 +2799,11 @@ def _main(bound_argv: list[str] | None = None) -> None:
         run_semantic_search_mode(args, query)
         return
 
-    _prepare_reckoning_export(args, parser)
+    if getattr(args, "expected_refresh_output_identity", None):
+        # Bound refresh must never load private operator overlays from the environment.
+        args.reckoning_overlay = None
+    else:
+        _prepare_reckoning_export(args, parser)
     from github_repo_auditor.refresh_directory import (
         guard_refresh_report_outputs,
         pin_refresh_history,

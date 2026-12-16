@@ -6,13 +6,35 @@ from urllib.parse import parse_qs, urlsplit
 from github_repo_auditor.strict_json import load_unique_json
 
 
-def fetch_bound_pages(get, url: str, params: dict[str, str], *, unavailable=False):
+def fetch_bound_pages(
+    get,
+    url: str,
+    params: dict[str, str],
+    *,
+    unavailable=False,
+    pagination="page",
+    repository_id: int | None = None,
+):
     """Return a complete list, or None for an explicitly unavailable first page."""
     origin = urlsplit(url)
     if origin.scheme != "https" or origin.netloc != "api.github.com" or origin.query:
         raise ValueError("Invalid bound GitHub endpoint.")
+    if pagination not in {"page", "cursor"}:
+        raise ValueError("Invalid bound GitHub pagination mode.")
+    allowed_paths = {origin.path}
+    parts = origin.path.split("/")
+    if (
+        type(repository_id) is int
+        and repository_id > 0
+        and len(parts) >= 5
+        and parts[1] == "repos"
+    ):
+        allowed_paths.add(f"/repositories/{repository_id}/" + "/".join(parts[4:]))
     result = []
     page, last_page, next_url = 1, None, url
+    seen_cursors = set()
+    current_cursor = None
+    last_cursor = None
     while page <= 1000:
         response = get(next_url, params if page == 1 else {})
         if unavailable and page == 1 and response.status_code in {403, 404, 410}:
@@ -36,34 +58,80 @@ def fetch_bound_pages(get, url: str, params: dict[str, str], *, unavailable=Fals
                     raise ValueError("Bound GitHub pagination is malformed.")
                 target = urlsplit(match[1])
                 query = parse_qs(target.query, strict_parsing=True)
-                raw_page = query.pop("page", ["1"])
+                locator = {}
+                for key in ("page", "after", "before"):
+                    if key in query:
+                        locator[key] = query.pop(key)
                 if (
-                    (target.scheme, target.netloc, target.path, target.fragment)
-                    != (origin.scheme, origin.netloc, origin.path, "")
+                    (target.scheme, target.netloc, target.fragment)
+                    != (origin.scheme, origin.netloc, "")
+                    or target.path not in allowed_paths
                     or query != {key: [value] for key, value in params.items()}
-                    or len(raw_page) != 1
-                    or not raw_page[0].isdigit()
-                    or str(int(raw_page[0])) != raw_page[0]
+                    or any(
+                        len(value) != 1 or not value[0] for value in locator.values()
+                    )
                 ):
                     raise ValueError("Bound GitHub pagination changed scope.")
-                links[match[2]] = (int(raw_page[0]), match[1])
-        if "last" in links:
-            if last_page is not None and last_page != links["last"][0]:
-                raise ValueError("Bound GitHub pagination changed during collection.")
-            last_page = links["last"][0]
-        if (
-            ("next" in links and links["next"][0] != page + 1)
-            or ("prev" in links and links["prev"][0] != page - 1)
-            or ("first" in links and links["first"][0] != 1)
-            or (last_page is not None and last_page < page)
-            or (last_page is not None and last_page > page and "next" not in links)
-            or (last_page == page and "next" in links)
-        ):
-            raise ValueError("Bound GitHub pagination is incomplete or unordered.")
+                if pagination == "page":
+                    raw = locator.get("page", ["1"])[0]
+                    if (
+                        set(locator) - {"page"}
+                        or not raw.isdigit()
+                        or str(int(raw)) != raw
+                    ):
+                        raise ValueError("Bound GitHub page number is invalid.")
+                    location = int(raw)
+                else:
+                    if "page" in locator or len(locator) > 1:
+                        raise ValueError("Bound GitHub cursor is invalid.")
+                    if match[2] == "next" and set(locator) != {"after"}:
+                        raise ValueError("Bound GitHub next cursor is invalid.")
+                    if match[2] == "prev" and set(locator) != {"before"}:
+                        raise ValueError("Bound GitHub previous cursor is invalid.")
+                    if match[2] == "first" and locator:
+                        raise ValueError("Bound GitHub first cursor is invalid.")
+                    location = tuple((key, value[0]) for key, value in locator.items())
+                links[match[2]] = (location, match[1])
+        if pagination == "page":
+            if "last" in links:
+                if last_page is not None and last_page != links["last"][0]:
+                    raise ValueError(
+                        "Bound GitHub pagination changed during collection."
+                    )
+                last_page = links["last"][0]
+            if (
+                ("next" in links and links["next"][0] != page + 1)
+                or ("prev" in links and links["prev"][0] != page - 1)
+                or ("first" in links and links["first"][0] != 1)
+                or (last_page is not None and last_page < page)
+                or (last_page is not None and last_page > page and "next" not in links)
+                or (last_page == page and "next" in links)
+            ):
+                raise ValueError("Bound GitHub pagination is incomplete or unordered.")
+        else:
+            if "last" in links:
+                if last_cursor is not None and last_cursor != links["last"][0]:
+                    raise ValueError(
+                        "Bound GitHub pagination changed during collection."
+                    )
+                last_cursor = links["last"][0]
+            if (
+                last_cursor is not None
+                and last_cursor != current_cursor
+                and "next" not in links
+            ) or (
+                last_cursor is not None
+                and last_cursor == current_cursor
+                and "next" in links
+            ):
+                raise ValueError("Bound GitHub pagination is incomplete or unordered.")
         if "next" not in links:
-            if len(data) == 100 and last_page is None:
-                raise ValueError("Bound GitHub pagination has an ambiguous final page.")
             return result
+        if pagination == "cursor":
+            current_cursor = links["next"][0]
+            if current_cursor in seen_cursors:
+                raise ValueError("Bound GitHub cursor repeated.")
+            seen_cursors.add(current_cursor)
         page += 1
         next_url = links["next"][1]
     raise ValueError("Bound GitHub pagination exceeds its limit.")

@@ -235,6 +235,7 @@ def fetch_bound_ghas_evidence(audits: list[dict], *, token: str | None, session=
                 f"{GITHUB_API_BASE_URL}/repos/{full_name}/{endpoint}/alerts",
                 {"state": "open", "per_page": "100"},
                 unavailable=True,
+                repository_id=metadata.get("repository_id"),
             )
             buckets = (
                 {"critical": 0, "high": 0, "warning": 0, "note": 0}
@@ -296,6 +297,8 @@ def fetch_bound_dependabot_evidence(
             url,
             {"state": "open", "per_page": "100"},
             unavailable=True,
+            pagination="cursor",
+            repository_id=metadata.get("repository_id"),
         )
         available = alerts is not None
         numbers, details = set(), []

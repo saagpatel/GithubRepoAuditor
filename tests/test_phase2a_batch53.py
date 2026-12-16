@@ -179,7 +179,7 @@ def test_bound_group_rechecks_inputs_between_replacements(tmp_path, monkeypatch)
 
 def test_duplicate_alert_number_across_pages_is_refused():
     alert = {"number": 1, "state": "open", "security_advisory": {"severity": "low"}}
-    url = "https://api.github.com/repos/owner/repo/dependabot/alerts?state=open&per_page=100&page=2"
+    url = "https://api.github.com/repos/owner/repo/dependabot/alerts?state=open&per_page=100&after=next"
     responses = iter(
         [
             SimpleNamespace(

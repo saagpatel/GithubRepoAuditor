@@ -31,6 +31,7 @@ def write_warehouse_snapshot(
         refresh_directory,
         require_refresh_directory,
         verify_report_destination,
+        verify_bound_report_input,
     )
 
     if refresh_directory() is None:
@@ -91,12 +92,14 @@ def write_warehouse_snapshot(
         verify_inode()
         _ensure_schema(conn, transactional=True)
         _insert_run(conn, report, report_path)
+        verify_bound_report_input()
         verify_inode()
         committing = True
         conn.commit()
         mark_refresh_report_outputs_started()
         verify_inode()
         publication_sync(db_path.parent)
+        verify_bound_report_input()
     except Exception as error:
         if conn is not None and conn.in_transaction:
             try:

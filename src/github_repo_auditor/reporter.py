@@ -123,6 +123,20 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
     return path
 
 
+def write_bound_json_report(
+    report: AuditReport, output_dir: Path
+) -> tuple[Path, bytes]:
+    """Write and retain the exact serialized bytes used by this refresh."""
+    from github_repo_auditor.refresh_directory import write_pinned_refresh_text
+
+    path = _file_path(
+        output_dir, "audit-report", report.username, report.generated_at, "json"
+    )
+    text = json.dumps(_sanitize_for_json(report.to_dict()), indent=2)
+    write_pinned_refresh_text(path, text)
+    return path, text.encode("utf-8")
+
+
 # ── Raw metadata (backwards compat) ─────────────────────────────────
 
 

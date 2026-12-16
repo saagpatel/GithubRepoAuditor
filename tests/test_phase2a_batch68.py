@@ -9,6 +9,7 @@ import pytest
 
 from github_repo_auditor import automation_executor as executor
 from github_repo_auditor import refresh_directory as refresh
+from github_repo_auditor.bound_github_pages import fetch_bound_pages
 from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
     STATUS_APPROVED,
@@ -88,7 +89,7 @@ def test_bound_alert_pagination_is_single_pass_and_rejects_missing_next():
         return SimpleNamespace(
             status_code=200,
             content=json.dumps([]).encode(),
-            headers={"Link": f'<{url}?state=open&per_page=100&page=2>; rel="last"'},
+            headers={"Link": f'<{url}?state=open&per_page=100&after=last>; rel="last"'},
         )
 
     with pytest.raises(ValueError, match="incomplete"):
@@ -127,3 +128,73 @@ def test_history_stage_is_included_in_preflight(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="Unexpected private"):
             _git(tmp_path, "status", "--porcelain", "--untracked-files=all")
         assert stage.read_bytes() == b"new"
+
+
+def test_full_single_page_without_link_is_complete():
+    data = list(range(100))
+    result = fetch_bound_pages(
+        lambda *_: SimpleNamespace(
+            status_code=200, content=json.dumps(data).encode(), headers={}
+        ),
+        "https://api.github.com/user/repos",
+        {"per_page": "100", "type": "owner"},
+    )
+    assert result == data
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_dependabot_cursor_and_verified_numeric_alias(repeat):
+    calls = []
+    url = "https://api.github.com/repos/owner/repo/dependabot/alerts"
+    alias = "https://api.github.com/repositories/123/dependabot/alerts?state=open&per_page=100&after=opaque%3D"
+
+    def get(endpoint, params):
+        calls.append(endpoint)
+        link = f'<{alias}>; rel="next"' if len(calls) == 1 or repeat else ""
+        return SimpleNamespace(
+            status_code=200,
+            content=json.dumps([len(calls)]).encode(),
+            headers={"Link": link},
+        )
+
+    if repeat:
+        with pytest.raises(ValueError, match="repeated"):
+            fetch_bound_pages(
+                get,
+                url,
+                {"state": "open", "per_page": "100"},
+                pagination="cursor",
+                repository_id=123,
+            )
+    else:
+        assert fetch_bound_pages(
+            get,
+            url,
+            {"state": "open", "per_page": "100"},
+            pagination="cursor",
+            repository_id=123,
+        ) == [1, 2]
+    assert len(calls) == 2
+    calls.clear()
+    with pytest.raises(ValueError, match="scope"):
+        fetch_bound_pages(
+            get,
+            url,
+            {"state": "open", "per_page": "100"},
+            pagination="cursor",
+            repository_id=456,
+        )
+
+
+def test_bound_report_never_adopts_replaced_public_bytes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    report = Path("report.json")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(refresh.RefreshOutputUncertain):
+            with refresh.guard_refresh_report_outputs():
+                refresh.write_refresh_text(report, "trusted")
+                refresh.bind_refresh_report(report, b"trusted")
+                report.write_bytes(b"foreign")
+                refresh.write_refresh_text(Path("workbook.xlsx"), "derived")
+    assert report.read_bytes() == b"foreign"
+    assert not Path("workbook.xlsx").exists()

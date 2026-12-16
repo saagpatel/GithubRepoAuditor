@@ -93,7 +93,12 @@ def _history_write(path: Path, text: str) -> None:
     replace_refresh_and_sync(staged, path)
 
 
-def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
+def archive_report(
+    report_path: Path,
+    history_dir: Path = HISTORY_DIR,
+    *,
+    expected_report_bytes: bytes | None = None,
+) -> Path:
     """Copy the current audit report to the history directory.
 
     Returns the path of the archived copy.
@@ -111,7 +116,12 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
         index_bytes = (
             publication_read(index_path) if publication_exists(index_path) else None
         )
-        report_bytes = publication_read(report_path)
+        observed = publication_read(report_path)
+        if expected_report_bytes is not None and observed != expected_report_bytes:
+            raise ValueError("Bound report bytes changed before history publication.")
+        report_bytes = (
+            expected_report_bytes if expected_report_bytes is not None else observed
+        )
         index = _build_history_index(
             report_path,
             history_dir,

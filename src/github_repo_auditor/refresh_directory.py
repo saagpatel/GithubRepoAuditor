@@ -74,7 +74,7 @@ def guard_refresh_report_outputs(username: str | None = None):
         return
     from github_repo_auditor.bound_github import BoundOriginViolation
 
-    state = [False, None, {}, None]
+    state = [False, None, {}, None, None]
     token = _REPORT_EFFECTS.set(state)
 
     def verify_ghas():
@@ -156,6 +156,24 @@ def record_refresh_destination(path: Path) -> None:
     state = _REPORT_EFFECTS.get()
     if state is not None:
         state[2][path] = publication_file_identity(path)
+
+
+def bind_refresh_report(path: Path, content: bytes) -> None:
+    state = _REPORT_EFFECTS.get()
+    if state is None:
+        raise ValueError("Bound report requires an active output guard.")
+    state[4] = (path, content)
+    verify_bound_report_input()
+
+
+def verify_bound_report_input() -> None:
+    state = _REPORT_EFFECTS.get()
+    if state is None or state[4] is None:
+        return
+    path, content = state[4]
+    verify_report_destination(path)
+    if publication_read(path) != content:
+        raise ValueError("Bound report bytes changed before dependent publication.")
 
 
 def mark_refresh_ghas_written(path: Path, content: bytes) -> None:
@@ -529,6 +547,7 @@ def replace_refresh_and_sync(staged: Path, path: Path) -> None:
         publication_replace(staged, path)
         replaced = True
         publication_sync(path.parent)
+        verify_bound_report_input()
         publication_unlink(staged)
     except (OSError, ValueError) as error:
         if replaced:
@@ -794,6 +813,7 @@ def publication_replace(source: Path, target: Path) -> None:
         if metadata_source is not None:
             name, fd = publication_location(metadata_source)
             verify_replacement_metadata(name, source_metadata, dir_fd=fd)
+    verify_bound_report_input()
     verify_report_destination(target)
     os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
     mark_refresh_report_outputs_started()

@@ -244,7 +244,15 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         if errors:
             raise ValueError("Bound report repository discovery is incomplete.")
         bound_repositories = [
-            {"metadata": {"name": repo.name, "full_name": repo.full_name}}
+            {
+                "metadata": {
+                    "name": repo.name,
+                    "full_name": repo.full_name,
+                    "repository_id": client.bound_repository_ids.get(
+                        repo.full_name.casefold()
+                    ),
+                }
+            }
             for repo in repos
         ]
         _validate_bound_repositories(bound_repositories)
@@ -1128,10 +1136,22 @@ def _write_report_outputs(
     from github_repo_auditor.warehouse import write_warehouse_snapshot
 
     output_start = perf_counter()
+    from github_repo_auditor.refresh_directory import (
+        bind_refresh_report,
+        refresh_directory,
+        verify_bound_report_input,
+    )
+    from github_repo_auditor.reporter import write_bound_json_report
+
+    bound_report = refresh_directory() is not None
+    report_bytes = None
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
-        json_path = write_json_report(report, output_dir)
+        if bound_report:
+            json_path, report_bytes = write_bound_json_report(report, output_dir)
+        else:
+            json_path = write_json_report(report, output_dir)
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
 
@@ -1145,6 +1165,7 @@ def _write_report_outputs(
             json_path,
             portfolio_profile=args.portfolio_profile,
             collection_name=args.collection,
+            **({"current_bytes": report_bytes} if bound_report else {}),
         )
         diff_dict = diff.to_dict()
         diff_md_path = (
@@ -1190,7 +1211,11 @@ def _write_report_outputs(
     report.run_change_counts = build_run_change_counts(diff_dict)
     report_data = report.to_dict()
     if write_json:
-        json_path = write_json_report(report, output_dir)
+        if bound_report:
+            json_path, report_bytes = write_bound_json_report(report, output_dir)
+            bind_refresh_report(json_path, report_bytes)
+        else:
+            json_path = write_json_report(report, output_dir)
 
     trend_data = load_trend_data(selected_history_dir())
     score_history = load_repo_score_history(selected_history_dir())
@@ -1217,7 +1242,9 @@ def _write_report_outputs(
             collection=args.collection,
             excel_mode=args.excel_mode,
             truth_dir=truth_dir,
-            reckoning_overlay=getattr(args, "reckoning_overlay", None),
+            reckoning_overlay=None
+            if bound_report
+            else getattr(args, "reckoning_overlay", None),
         )
 
     if refresh_directory() is not None:
@@ -1230,7 +1257,9 @@ def _write_report_outputs(
             )
 
             source = Path(private) / json_path.name
-            report_bytes = publication_read(json_path)
+            verify_bound_report_input()
+            if report_bytes is None:
+                raise ValueError("Bound workbook requires this run's report bytes.")
             source.write_bytes(report_bytes)
             truth_path = truth_latest_path(output_dir)
             truth_bytes = (
@@ -1261,7 +1290,13 @@ def _write_report_outputs(
         _maybe_run_reindex(report, warehouse_path, args)
 
     if archive and write_json:
-        archive_report(json_path, selected_history_dir())
+        if bound_report:
+            verify_bound_report_input()
+            archive_report(
+                json_path, selected_history_dir(), expected_report_bytes=report_bytes
+            )
+        else:
+            archive_report(json_path, selected_history_dir())
     if save_fingerprint_data:
         save_fingerprints(
             report_data["audits"], output_dir / ".audit-fingerprints.json"
