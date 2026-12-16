@@ -96,6 +96,11 @@ def fixture_https_credentials(args):
     return None
 
 
+def fixture_publication_runner(args, cwd):
+    credentials = fixture_https_credentials(args)
+    return credentials if credentials is not None else default_command_runner(args, cwd)
+
+
 def private_index_result(args, overrides=None):
     credentials = fixture_https_credentials(args)
     if credentials is not None:
@@ -1312,7 +1317,7 @@ def test_context_pr_ignores_hidden_untracked_managed_file(tmp_path: Path) -> Non
 
     def runner(args, cwd):
         calls.append(args)
-        return default_command_runner(args, cwd)
+        return fixture_publication_runner(args, cwd)
 
     result = execute_context_pr(
         _approved(), _plan(tmp_path, []), dry_run=True, runner=runner, real_git=True
@@ -1348,12 +1353,12 @@ def test_context_pr_accepts_clean_crlf_but_rejects_modified_readme(
     assert readme.read_bytes() == b"base\r\nreadme\r\n"
     git("add", "README.md")  # Refresh the index stat cache after checkout-index.
     clean = execute_context_pr(
-        _approved(), _plan(tmp_path, []), runner=default_command_runner, real_git=True
+        _approved(), _plan(tmp_path, []), runner=fixture_publication_runner, real_git=True
     )
     assert clean.outcome == "dry-run", clean.detail
     readme.write_bytes(b"private\r\n")
     dirty = execute_context_pr(
-        _approved(), _plan(tmp_path, []), runner=default_command_runner, real_git=True
+        _approved(), _plan(tmp_path, []), runner=fixture_publication_runner, real_git=True
     )
     assert dirty.outcome == "dry-run"
     assert readme.read_bytes() == b"private\r\n"
@@ -1606,7 +1611,7 @@ def test_context_pr_rejects_external_readme_filters(tmp_path: Path) -> None:
     def runner(args, cwd):
         if "ls-remote" in args or "push" in args or args[:2] == ["gh", "pr"]:
             pytest.fail("Filtered inputs must fail before publication")
-        return default_command_runner(args, cwd)
+        return fixture_publication_runner(args, cwd)
 
     reservations = []
     result = _execute_context_pr(
