@@ -14,12 +14,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import warnings
 from datetime import datetime, timezone
+from importlib.resources import files
 from pathlib import Path
 
 from github_repo_auditor.cli_mode_validation import validate_cli_mode_args
@@ -515,7 +517,11 @@ def _add_automation_proposal_flags(parser: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         metavar="HEX",
-        help="digest-bound proposal actions v1: require this SHA-256 for execute, approve, or reject",
+        help=(
+            "digest-bound proposal actions v"
+            f"{json.loads(files('github_repo_auditor').joinpath('proposal_capabilities.json').read_text())['version']}"
+            ": require this SHA-256 for execute, approve, or reject"
+        ),
     )
     parser.add_argument(
         "--apply",

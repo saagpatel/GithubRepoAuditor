@@ -55,6 +55,7 @@ from github_repo_auditor.automation_proposals import (
     require_bound_queue_path,
     proposal_queue_identity,
     parse_proposals_bytes,
+    prepare_proposals,
     read_regular_queue_snapshot,
     require_available_approval,
     require_single_apply_target,
@@ -692,6 +693,20 @@ def _execute_approved_proposals_locked(
 
         def reserve_before_mutation() -> None:
             nonlocal reservation_created
+            # Check capacity before consuming approval or making an external change.
+            reference_bound = (
+                f"https://github.com/{proposal.repo_full_name}/pull/" + "9" * 20
+                if proposal.action_type == ACTION_CONTEXT_PR
+                else str(catalog_path)
+            )
+            prepare_proposals(
+                mark_executed(
+                    working,
+                    proposal.proposal_id,
+                    executed_at=executed_at,
+                    execution_ref=reference_bound,
+                )
+            )
             check_queue()
             _verify_workspace_checkout_group(
                 project,

@@ -36,6 +36,7 @@ def run_automation_proposals_mode(args) -> None:
         build_automation_proposals,
         load_proposals,
         parse_proposals_bytes,
+        prepare_proposals,
         read_regular_queue_snapshot,
         reject_proposal,
         record_approval,
@@ -141,6 +142,7 @@ def run_automation_proposals_mode(args) -> None:
                         p for p in updated if p.proposal_id == args.approve_proposal
                     )
                     require_approved(approved)
+                    prepared = prepare_proposals(updated)
                     receipt_snapshot = read_approval_receipt(
                         locked_queue_path, target_id, queue_key=queue_key
                     )
@@ -164,6 +166,7 @@ def run_automation_proposals_mode(args) -> None:
                     updated = reject_proposal(
                         proposals, args.reject_proposal, rejected_at=now
                     )
+                    prepared = prepare_proposals(updated)
                     receipt_snapshot = read_approval_receipt(
                         locked_queue_path, target_id, queue_key=queue_key
                     )
@@ -181,7 +184,7 @@ def run_automation_proposals_mode(args) -> None:
                     )
                 save_proposals(
                     locked_queue_path,
-                    updated,
+                    prepared,
                     resolve_path=False,
                     expected_identity=queue_identity,
                 )

@@ -1339,15 +1339,22 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
     # Computed once; ``last_commit_at`` is the only field the git-log probe below
     # can refine, so every error path returns this base unchanged.
     remotes, remote_observed, has_remotes = _git_remote_observation(project_path)
+    identities = tuple(sorted({slug.casefold() for _, slug in remotes}))
+    if _BOUNDED_DISCOVERY.get() and remote_observed:
+        complete_identities = _bounded_remote_identities(project_path)
+        if complete_identities is None:
+            remote_observed = False
+        else:
+            identities = complete_identities
+            if bool(identities) != has_remotes:
+                remote_observed = False
     base = {
         "has_git": True,
         "last_commit_at": None,
         "repo_full_name": _select_portfolio_identity_remote(project_path.name, remotes),
         "remote_observed": remote_observed,
         "has_remotes": has_remotes,
-        "_remote_repo_full_names": tuple(
-            sorted({slug.casefold() for _, slug in remotes})
-        ),
+        "_remote_repo_full_names": identities,
         "default_branch": _git_default_branch(project_path),
     }
 
@@ -1614,6 +1621,73 @@ def _git_remote_full_name(project_path: Path) -> str:
 
 def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
     return _git_remote_observation(project_path)[0]
+
+
+def _bounded_remote_identities(project_path: Path) -> tuple[str, ...] | None:
+    """Inspect every configured and effective URL without retaining URLs."""
+
+    def read(*args: str) -> subprocess.CompletedProcess[str]:
+        result = _discovery_run(
+            ["git", "-C", str(project_path), *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if len(result.stdout) > 65536:
+            raise ValueError("Remote configuration exceeds the inspection limit.")
+        return result
+
+    try:
+        config = read(
+            "config", "--null", "--get-regexp", r"^remote\..*\.(url|pushurl)$"
+        )
+        if config.returncode == 1 and not config.stdout:
+            return ()
+        if config.returncode:
+            return None
+        entries = config.stdout.split("\0")
+        if entries[-1] or len(entries) > 129:
+            return None
+        groups: dict[str, dict[str, list[str]]] = {}
+        for entry in entries[:-1]:
+            key, separator, value = entry.partition("\n")
+            match = re.fullmatch(
+                r"remote\.([A-Za-z0-9_][A-Za-z0-9_./-]*)\.(url|pushurl)", key
+            )
+            if not separator or not match or not value:
+                return None
+            name, kind = match.groups()
+            groups.setdefault(name, {"url": [], "pushurl": []})[kind].append(value)
+        if len(groups) > 16:
+            return None
+        identities: set[str] = set()
+        for name, urls in groups.items():
+            if not urls["url"]:
+                return None
+            for push in (False, True):
+                effective = read(
+                    "remote", "get-url", *(["--push"] if push else []), "--all", name
+                )
+                raw = (urls["pushurl"] or urls["url"]) if push else urls["url"]
+                if effective.returncode or effective.stdout.splitlines() != raw:
+                    return None
+                for url in raw:
+                    match = re.fullmatch(
+                        r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                        r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+                        url,
+                    )
+                    if not match or any(part in {".", ".."} for part in match.groups()):
+                        return None
+                    owner, repo = match.groups()
+                    repo = repo.removesuffix(".git")
+                    if not repo or repo in {".", ".."}:
+                        return None
+                    identities.add(f"{owner}/{repo}".casefold())
+        return tuple(sorted(identities))
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return None
 
 
 def _git_remote_observation(

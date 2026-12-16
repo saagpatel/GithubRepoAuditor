@@ -1858,8 +1858,9 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("same_origin", [True, False])
 @pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.parametrize("hidden_url", [True, False])
 def test_new_independent_clone_blocks_both_actions_before_reservation(
-    monkeypatch, tmp_path, same_origin, masked
+    monkeypatch, tmp_path, same_origin, masked, hidden_url
 ):
     import subprocess
     from github_repo_auditor import automation_workflow
@@ -1912,6 +1913,30 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
             "canonical",
             "https://github.com/other/Canonical.git",
         )
+    if hidden_url:
+        git(
+            "-C",
+            "Group/Local",
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/other/Unrelated.git",
+        )
+        git(
+            "-C",
+            "Group/Local",
+            "config",
+            "--add",
+            "remote.origin.url",
+            "https://github.com/owner/Local.git",
+        )
+        git(
+            "-C",
+            "Group/Local",
+            "config",
+            "remote.origin.pushurl",
+            "https://github.com/other/Unrelated.git",
+        )
     proposals = [
         AutomationProposal(
             proposal_id=f"{action}:owner/Local",
@@ -1926,7 +1951,7 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
         )
         for action in (
             (ACTION_CONTEXT_PR, ACTION_CATALOG_SEED)
-            if same_origin or masked
+            if same_origin or masked or hidden_url
             else (ACTION_CATALOG_SEED,)
         )
     ]
@@ -2739,3 +2764,53 @@ def test_bound_approval_output_failure_preserves_committed_state(monkeypatch, tm
     approved = load_proposals(queue)[0]
     assert approved.status == STATUS_APPROVED
     require_recorded_approval(queue, approved)
+
+
+def test_bound_approval_over_limit_preserves_queue_and_receipt(
+    monkeypatch, tmp_path, capsys
+):
+    import json
+    from dataclasses import replace
+    from github_repo_auditor import automation_proposals as proposals
+
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    approved = load_proposals(queue)[0]
+    record_approval(queue, approved)
+    receipt = read_approval_receipt(queue, approved.proposal_id)
+    assert receipt is not None
+    pending = replace(approved, status=STATUS_PENDING)
+    compact = json.dumps(
+        {
+            "contract_version": proposals.CONTRACT_VERSION,
+            "proposals": [pending.to_dict()],
+        },
+        separators=(",", ":"),
+    ).encode()
+    queue.write_bytes(compact)
+    monkeypatch.setattr(proposals, "MAX_PROPOSAL_QUEUE_BYTES", len(compact) + 1)
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--approve-proposal",
+            pending.proposal_id,
+            "--expected-proposals-sha256",
+            hashlib.sha256(compact).hexdigest(),
+        )
+    assert exc.value.code == 2
+    assert "GHRA_APPROVAL_V1 " not in capsys.readouterr().err
+    assert queue.read_bytes() == compact
+    assert read_approval_receipt(queue, approved.proposal_id) == receipt
+
+
+def test_queue_writer_refuses_oversize_without_replacement(monkeypatch, tmp_path):
+    from github_repo_auditor import automation_proposals as proposals
+
+    queue = _seed(tmp_path)
+    original = queue.read_bytes()
+    entries = load_proposals(queue)
+    monkeypatch.setattr(proposals, "MAX_PROPOSAL_QUEUE_BYTES", len(original) - 1)
+    with pytest.raises(ValueError, match="size limit"):
+        save_proposals(queue, entries)
+    assert queue.read_bytes() == original

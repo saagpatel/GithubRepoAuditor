@@ -820,9 +820,26 @@ def parse_proposals_bytes(
     return proposals
 
 
+@dataclass(frozen=True)
+class PreparedProposalQueue:
+    payload: bytes
+
+
+def prepare_proposals(proposals: Iterable[AutomationProposal]) -> PreparedProposalQueue:
+    """Serialize once and enforce the same limit as the queue reader."""
+    payload = {
+        "contract_version": CONTRACT_VERSION,
+        "proposals": [proposal.to_dict() for proposal in proposals],
+    }
+    encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    if len(encoded) > MAX_PROPOSAL_QUEUE_BYTES:
+        raise ValueError("Proposal queue exceeds the size limit.")
+    return PreparedProposalQueue(encoded)
+
+
 def save_proposals(
     path: Path,
-    proposals: Iterable[AutomationProposal],
+    proposals: Iterable[AutomationProposal] | PreparedProposalQueue,
     *,
     resolve_path: bool = True,
     expected_identity: tuple[int, int, str] | None = None,
@@ -834,16 +851,19 @@ def save_proposals(
         raise ProposalApprovalError(
             "Proposal queue identity changed during apply; refusing to replace it."
         )
+    prepared = (
+        proposals
+        if isinstance(proposals, PreparedProposalQueue)
+        else prepare_proposals(proposals)
+    )
+    if len(prepared.payload) > MAX_PROPOSAL_QUEUE_BYTES:
+        raise ValueError("Proposal queue exceeds the size limit.")
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "contract_version": CONTRACT_VERSION,
-        "proposals": [proposal.to_dict() for proposal in proposals],
-    }
     replaced = False
     try:
         with private_replacement_file(path.parent) as (fd, directory_fd):
-            with os.fdopen(fd, "w", closefd=False) as stream:
-                stream.write(json.dumps(payload, indent=2) + "\n")
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(prepared.payload)
                 stream.flush()
                 metadata = copy_replacement_metadata(path, stream.fileno())
                 os.fsync(stream.fileno())

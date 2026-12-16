@@ -45,6 +45,8 @@ that result; other failures may follow a mutation.
 Queue input is limited to 16 MiB. Duplicate JSON keys at any depth and malformed
 present repository IDs are refused before any queue or receipt changes. An
 absent or empty legacy ID remains readable and withdrawable.
+The exact serialized output is subject to the same limit before replacement.
+Approval and execution check projected queue capacity before consuming authority.
 Approval and rejection cannot be combined with `--dry-run`.
 Callers that omit the digest retain the local CLI's existing approval and
 reservation gates.

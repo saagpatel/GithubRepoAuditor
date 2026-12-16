@@ -952,7 +952,7 @@ def _execute_context_pr(
 
     pr_url = pr.stdout.strip()
     match = re.fullmatch(
-        rf"https://github\.com/{re.escape(proposal.repo_full_name)}/pull/([1-9][0-9]*)",
+        rf"https://github\.com/{re.escape(proposal.repo_full_name)}/pull/([1-9][0-9]{{0,19}})",
         pr_url,
     )
     try:

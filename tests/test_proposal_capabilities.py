@@ -16,6 +16,9 @@ def test_proposal_capability_manifest_matches_cli():
     }
     parser = argparse.ArgumentParser()
     _add_automation_proposal_flags(parser)
+    assert (
+        f"digest-bound proposal actions v{manifest['version']}" in parser.format_help()
+    )
     digest = "a" * 64
     for args, field in (
         (["--execute-proposals"], "execute_proposals"),
