@@ -355,6 +355,24 @@ def run_automation_proposals_mode(args) -> None:
                 print_warning(f"{proposal.proposal_id}: {exc}")
                 preflight_failed = True
         if not available:
+            if expected_digest is not None and not getattr(args, "apply", False):
+                from github_repo_auditor.cli_output import redact_sensitive_text
+
+                for proposal in executable_proposals(preflight_proposals):
+                    print(
+                        "GHRA_PREVIEW_V1 "
+                        + json.dumps(
+                            {
+                                "proposal_id": redact_sensitive_text(
+                                    proposal.proposal_id
+                                ),
+                                "outcome": "failed",
+                                "detail": "approval-unavailable",
+                            },
+                            ensure_ascii=True,
+                        ),
+                        file=sys.stderr,
+                    )
             raise SystemExit(2)
         with bounded_proposal_discovery():
             build_result = build_portfolio_truth_snapshot(

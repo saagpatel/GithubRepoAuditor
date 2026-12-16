@@ -551,7 +551,15 @@ def _prepare_catalog_seeds(
 
     raw, identity = _catalog_snapshot(catalog_path)
     try:
-        data = load_catalog_yaml(raw.decode("utf-8")) if raw is not None else {}
+        content = raw.decode("utf-8") if raw is not None else ""
+        if any(
+            isinstance(token, (yaml.tokens.AnchorToken, yaml.tokens.AliasToken))
+            for token in yaml.scan(content)
+        ):
+            raise ValueError(
+                "Catalog YAML anchors and aliases require manual handling."
+            )
+        data = load_catalog_yaml(content) if raw is not None else {}
     except yaml.YAMLError as error:
         raise ValueError(f"Malformed portfolio catalog YAML: {error}") from error
     if data is None:

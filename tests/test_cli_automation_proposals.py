@@ -2258,3 +2258,43 @@ def test_bound_actions_refuse_queue_alias_without_effects(
     assert queue.is_symlink() and real.read_bytes() == original
     assert not list((tmp_path / "private-state").rglob("*.json"))
     assert not list(tmp_path.glob(".*.lock"))
+
+
+def test_bound_preview_reports_unavailable_without_discovery(
+    monkeypatch, tmp_path, capsys
+):
+    import json
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    before = queue.read_bytes()
+
+    def no_discovery(*args, **kwargs):
+        pytest.fail("Unavailable approval must not discover or dispatch")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        no_discovery,
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--expected-proposals-sha256",
+            hashlib.sha256(before).hexdigest(),
+        )
+    assert exc.value.code == 2
+    lines = capsys.readouterr().err.splitlines()
+    records = [
+        json.loads(line.removeprefix("GHRA_PREVIEW_V1 "))
+        for line in lines
+        if line.startswith("GHRA_PREVIEW_V1 ")
+    ]
+    assert records == [
+        {
+            "proposal_id": "context-pr:owner/MyRepo",
+            "outcome": "failed",
+            "detail": "approval-unavailable",
+        }
+    ]
+    assert queue.read_bytes() == before

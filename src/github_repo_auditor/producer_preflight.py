@@ -134,11 +134,9 @@ class ProducerEvidence:
             ) from exc
         if parsed_verified_at.tzinfo is None:
             raise ValueError("Producer evidence verified_at must include a timezone.")
-        if len(commit) not in {40, 64} or any(
-            char not in "0123456789abcdef" for char in commit
-        ):
+        if len(commit) != 40 or any(char not in "0123456789abcdef" for char in commit):
             raise ValueError(
-                "Producer evidence commit must be a lowercase Git object ID."
+                "Producer evidence commit must be a lowercase 40-character SHA."
             )
         if payload["worktree_clean"] is not True:
             raise ValueError("Producer evidence must declare a clean worktree.")
@@ -208,9 +206,26 @@ def inspect_canonical_producer(
     checks: dict[str, str] = {}
     try:
         repository = _origin_repository(repo_root)
+        checkout_path = str(repo_root.resolve())
+        storage_format = _git(repo_root, "rev-parse", "--show-object-format=storage")
+        if storage_format != "sha1":
+            raise ValueError("Canonical producer evidence requires SHA-1 Git storage.")
         commit = _git(repo_root, "rev-parse", "HEAD")
         expected_commit = _git(repo_root, "rev-parse", "--verify", expected_ref)
-        status = _git(repo_root, "status", "--porcelain", "--untracked-files=all")
+        status = _git(
+            repo_root,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            certified_commit=commit,
+        )
+        if (
+            _git(repo_root, "rev-parse", "HEAD") != commit
+            or _git(repo_root, "rev-parse", "--verify", expected_ref) != expected_commit
+            or _origin_repository(repo_root) != repository
+            or str(repo_root.resolve()) != checkout_path
+        ):
+            raise ValueError("Producer identity changed during preflight.")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return ProducerPreflightResult(
             state="unknown",
@@ -299,10 +314,34 @@ def verify_evidence_still_current(repo_root: Path, evidence: ProducerEvidence) -
     status = _verified_git_value(
         repo_root,
         "worktree cleanliness",
-        lambda: _git(repo_root, "status", "--porcelain", "--untracked-files=all"),
+        lambda: _git(
+            repo_root,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            certified_commit=evidence.commit,
+        ),
     )
     if status:
         raise ValueError("Producer worktree became dirty after preflight.")
+    if (
+        _verified_git_value(
+            repo_root, "HEAD", lambda: _git(repo_root, "rev-parse", "HEAD")
+        )
+        != evidence.commit
+        or _verified_git_value(
+            repo_root,
+            "ref",
+            lambda: _git(repo_root, "rev-parse", "--verify", evidence.ref),
+        )
+        != evidence.commit
+        or _verified_git_value(
+            repo_root, "origin", lambda: _origin_repository(repo_root)
+        )
+        != evidence.repository
+        or str(repo_root.resolve()) != evidence.checkout_path
+    ):
+        raise ValueError("Producer identity changed during currentness verification.")
 
 
 def load_producer_evidence(path: Path) -> ProducerEvidence:
@@ -366,7 +405,7 @@ def _origin_repository(repo_root: Path) -> str:
     return slug
 
 
-def _git(repo_root: Path, *args: str) -> str:
+def _git(repo_root: Path, *args: str, certified_commit: str | None = None) -> str:
     allowed = {
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -439,7 +478,7 @@ def _git(repo_root: Path, *args: str) -> str:
         import stat
         import tempfile
 
-        head = run("rev-parse", "--verify", "HEAD").stdout.strip()
+        head = certified_commit or run("rev-parse", "--verify", "HEAD").stdout.strip()
         index = run(
             "rev-parse", "--path-format=absolute", "--git-path", "index"
         ).stdout.strip()

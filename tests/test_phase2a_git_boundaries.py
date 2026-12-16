@@ -101,27 +101,20 @@ def test_bound_queue_rejects_symlink_before_resolution(tmp_path, parent):
     assert not list(tmp_path.glob(".*.lock"))
 
 
-def test_sha256_evidence_round_trip(tmp_path):
-    from github_repo_auditor.producer_preflight import (
-        inspect_canonical_producer,
-        ProducerEvidence,
-    )
+def test_canonical_producer_rejects_sha256_storage(tmp_path):
+    from github_repo_auditor.producer_preflight import inspect_canonical_producer
 
     repo = fixture_repo(tmp_path, "sha256")
     git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    assert _git(repo, "status", "--porcelain") == ""
     result = inspect_canonical_producer(
         repo_root=repo,
         expected_repository="owner/repo",
         expected_ref="refs/remotes/origin/main",
         checkout_role="canonical-automation",
     )
-    assert result.state == "pass"
-    assert result.evidence is not None
-    assert len(result.evidence.commit) == 64
-    assert (
-        ProducerEvidence.from_dict(result.evidence.to_dict()).commit
-        == result.evidence.commit
-    )
+    assert result.state == "unknown" and result.evidence is None
+    assert "SHA-1" in result.detail
 
 
 def test_captured_index_rejects_gitlink_swap(tmp_path, monkeypatch):
@@ -148,3 +141,61 @@ def test_captured_index_rejects_gitlink_swap(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="unsupported entries"):
         _git(repo, "status", "--porcelain")
     assert swapped
+
+
+@pytest.mark.parametrize("currentness", [False, True])
+def test_head_switch_during_status_cannot_certify_old_commit(
+    tmp_path, monkeypatch, currentness
+):
+    from github_repo_auditor import producer_preflight as module
+
+    repo = fixture_repo(tmp_path)
+    first = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", first)
+    options = dict(
+        repo_root=repo,
+        expected_repository="owner/repo",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    result = module.inspect_canonical_producer(**options)
+    assert result.evidence is not None
+    git(repo, "commit", "--allow-empty", "-m", "second")
+    second = git(repo, "rev-parse", "HEAD")
+    git(repo, "reset", "--hard", first)
+    original = module._git
+    switched = False
+
+    def changing(root, *args, **kwargs):
+        nonlocal switched
+        if args[0] == "status" and not switched:
+            switched = True
+            assert kwargs["certified_commit"] == first
+            git(repo, "reset", "--hard", second)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_git", changing)
+    if currentness:
+        with pytest.raises(ValueError):
+            module.verify_evidence_still_current(repo, result.evidence)
+    else:
+        assert module.inspect_canonical_producer(**options).state == "unknown"
+    assert switched
+
+
+def test_direct_catalog_writer_refuses_anchors_before_effect(tmp_path):
+    from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
+
+    catalog = tmp_path / "catalog.yaml"
+    original = (
+        b"repos:\n  owner/one: &shared\n    owner: example\n  owner/two: *shared\n"
+    )
+    catalog.write_bytes(original)
+    effects = []
+    with pytest.raises(ValueError, match="anchors and aliases"):
+        _merge_catalog_seeds(
+            catalog,
+            {"owner/three": {"owner": "example"}},
+            before_write=lambda: effects.append(True),
+        )
+    assert catalog.read_bytes() == original and not effects
