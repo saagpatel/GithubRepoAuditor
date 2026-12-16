@@ -221,6 +221,7 @@ def execute_approved_proposals(
     branch_prefix: str = DEFAULT_BRANCH_PREFIX,
     default_branch: str = "",
     expected_proposals_sha256: str | None = None,
+    expected_catalog_sha256: str | None = None,
 ) -> list[ExecutionResult]:
     # Preview is read-only: in particular it must not create a lock file or
     # missing queue directory. Queue writes are atomic, and an apply below
@@ -242,6 +243,7 @@ def execute_approved_proposals(
                 runner=runner,
                 branch_prefix=branch_prefix,
                 default_branch=default_branch,
+                expected_catalog_sha256=expected_catalog_sha256,
             )
         return _execute_approved_proposals_locked(
             proposals_path=proposals_path,
@@ -253,6 +255,7 @@ def execute_approved_proposals(
             runner=runner,
             branch_prefix=branch_prefix,
             default_branch=default_branch,
+            expected_catalog_sha256=expected_catalog_sha256,
         )
     with proposal_queue_lock(proposals_path) as (
         locked_queue_path,
@@ -297,6 +300,7 @@ def execute_approved_proposals(
             runner=runner,
             branch_prefix=branch_prefix,
             default_branch=default_branch,
+            expected_catalog_sha256=expected_catalog_sha256,
         )
 
 
@@ -315,6 +319,7 @@ def _execute_approved_proposals_locked(
     runner: CommandRunner = default_command_runner,
     branch_prefix: str = DEFAULT_BRANCH_PREFIX,
     default_branch: str = "",
+    expected_catalog_sha256: str | None = None,
 ) -> list[ExecutionResult]:
     """Execute every APPROVED proposal in the queue, behind the executor's rails.
 
@@ -374,11 +379,25 @@ def _execute_approved_proposals_locked(
         def reserve_before_mutation() -> None:
             nonlocal reservation_created
             check_queue()
+            if proposal.action_type == ACTION_CATALOG_SEED:
+                check_catalog_snapshot()
             require_writable_regular_file(proposals_path)
             reserve_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
             )
             reservation_created = True
+
+        def check_catalog_snapshot() -> None:
+            if expected_catalog_sha256 is None:
+                return
+            from github_repo_auditor.portfolio_context_recovery import _catalog_snapshot
+
+            _, identity = _catalog_snapshot(catalog_path)
+            current = identity[2] if identity is not None else "missing"
+            if current != expected_catalog_sha256:
+                raise ProposalApprovalError(
+                    "Portfolio catalog changed since discovery; refresh before retrying."
+                )
 
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
@@ -397,6 +416,7 @@ def _execute_approved_proposals_locked(
                     raise AutomationExecutionError(
                         "Portfolio catalog target changed before dispatch."
                     )
+                check_catalog_snapshot()
             require_recorded_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
             )
@@ -554,7 +574,10 @@ def _preflight_proposal(
         return ExecutionResult(proposal.proposal_id, "skipped", "project-not-found")
     if proposal.action_type in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
         authority_reason = decide(
-            project, workspace_root=workspace_root, allow_topology_only=True
+            project,
+            workspace_root=workspace_root,
+            allow_topology_only=True,
+            allow_local_topology=proposal.action_type == ACTION_CATALOG_SEED,
         ).blocker
         if authority_reason:
             return ExecutionResult(proposal.proposal_id, "failed", authority_reason)
@@ -624,7 +647,10 @@ def _dispatch_proposal(
 
     if proposal.action_type in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
         authority_reason = decide(
-            project, workspace_root=workspace_root, allow_topology_only=True
+            project,
+            workspace_root=workspace_root,
+            allow_topology_only=True,
+            allow_local_topology=proposal.action_type == ACTION_CATALOG_SEED,
         ).blocker
         if authority_reason:
             raise AutomationExecutionError(authority_reason)

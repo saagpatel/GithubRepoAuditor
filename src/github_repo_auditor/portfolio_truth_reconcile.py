@@ -1885,6 +1885,10 @@ def _build_truth_project(
             **repository_state,
             "checkout_authority": checkout_authority,
         }
+    if proposal_snapshot and raw_project.get("_local_checkout_topology"):
+        repository_state["local_checkout_topology"] = raw_project[
+            "_local_checkout_topology"
+        ]
     return PortfolioTruthProject(
         identity=identity,
         declared=declared,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 from collections import Counter
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -101,6 +103,7 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
         return {
             "path": str(catalog_path),
             "exists": False,
+            "source_sha256": "missing",
             "errors": [],
             "warnings": [],
             "defaults": {},
@@ -124,7 +127,8 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
         }
 
     try:
-        raw = catalog_path.read_text(encoding="utf-8")
+        source = catalog_path.read_bytes()
+        raw = source.decode("utf-8")
         loaded = load_catalog_yaml(raw) or {}
     except UnicodeDecodeError as exc:
         return {
@@ -173,6 +177,7 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
     return {
         "path": str(catalog_path),
         "exists": True,
+        "source_sha256": hashlib.sha256(source).hexdigest(),
         "errors": errors,
         "warnings": warnings,
         "defaults": defaults,

@@ -26,11 +26,13 @@ def decide(
     *,
     workspace_root: Path | None = None,
     allow_topology_only: bool = False,
+    allow_local_topology: bool = False,
 ) -> WriteDecision:
     return WriteDecision(
         checkout_authority_blocker(
             project,
             workspace_root=workspace_root,
             allow_topology_only=allow_topology_only,
+            allow_local_topology=allow_local_topology,
         )
     )

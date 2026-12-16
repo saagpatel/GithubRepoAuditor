@@ -288,6 +288,7 @@ def checkout_authority_blocker(
     *,
     workspace_root: Path | None = None,
     allow_topology_only: bool = False,
+    allow_local_topology: bool = False,
 ) -> str | None:
     """Return a stable automation blocker for unresolved checkout authority.
 
@@ -300,6 +301,20 @@ def checkout_authority_blocker(
     repository_state = _project_section(project, "repository_state")
     authority = repository_state.get("checkout_authority")
     if authority is None:
+        local = repository_state.get("local_checkout_topology")
+        if (
+            allow_topology_only
+            and allow_local_topology
+            and not identity.get("repo_full_name")
+            and repository_state.get("reason_code") == "topology_only"
+            and isinstance(local, Mapping)
+            and local.get("observation_scope") == "git-topology-only"
+            and local.get("path") == identity.get("path")
+            and type(local.get("worktree_count")) is int
+            and local["worktree_count"] == 1
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(local.get("head") or ""))
+        ):
+            return None
         return _repository_topology_blocker(repository_state, authority=None)
     project_path = str(identity.get("path") or "")
     repo_full_name = str(identity.get("repo_full_name") or "")

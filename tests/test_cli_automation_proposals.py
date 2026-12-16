@@ -1004,7 +1004,10 @@ def test_approve_invalid_row_preserves_existing_receipt(monkeypatch, tmp_path, c
     assert read_approval_receipt(queue, original.proposal_id) == receipt
 
 
-def test_catalog_seed_non_git_uses_only_selected_catalog(monkeypatch, tmp_path):
+@pytest.mark.parametrize("local_git", [False, True])
+def test_catalog_seed_local_project_uses_only_selected_catalog(
+    monkeypatch, tmp_path, local_git
+):
     from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
 
     monkeypatch.chdir(tmp_path)
@@ -1015,6 +1018,30 @@ def test_catalog_seed_non_git_uses_only_selected_catalog(monkeypatch, tmp_path):
     project = workspace / "Local"
     project.mkdir(parents=True)
     (project / "README.md").write_text("Local project\n")
+    if local_git:
+        import subprocess
+
+        subprocess.run(
+            ["git", "init", "-b", "main"], cwd=project, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "add", "README.md"], cwd=project, check=True, capture_output=True
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "base",
+            ],
+            cwd=project,
+            check=True,
+            capture_output=True,
+        )
     catalog = tmp_path / "custom.yaml"
     queue = tmp_path / "pending-proposals.json"
     proposal = AutomationProposal(
@@ -1046,3 +1073,165 @@ def test_catalog_seed_non_git_uses_only_selected_catalog(monkeypatch, tmp_path):
     assert catalog.exists()
     assert "forbidden-default-owner" not in catalog.read_text()
     assert "forbidden-default-owner" in default.read_text()
+    if not local_git:
+        assert "review_cadence" not in catalog.read_text()
+
+
+def test_context_checkout_name_mismatch_refuses_before_remote(monkeypatch, tmp_path):
+    import subprocess
+
+    workspace = tmp_path / "workspace"
+    repo = workspace / "MyRepo"
+    repo.mkdir(parents=True)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("remote", "add", "origin", "git@github.com:owner/MyRepo.git")
+    (repo / "AGENTS.md").write_text("tracked context\n")
+    git("add", "AGENTS.md")
+    git("commit", "-m", "base")
+    (repo / "CLAUDE.md").write_text("checkout only\n")
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    record_approval(queue, proposal)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Remote validation must not run for a mismatched context file")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_executor._push_destination_matches", forbidden
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--apply",
+            "--workspace-root",
+            str(workspace),
+        )
+    assert exc.value.code == 2
+    from github_repo_auditor.automation_proposals import require_available_approval
+
+    require_available_approval(queue, proposal.proposal_id)
+    assert load_proposals(queue)[0].status == STATUS_APPROVED
+
+
+def test_catalog_seed_rejects_change_after_discovery(monkeypatch, tmp_path):
+    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("Local project\n")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "groups:\n  group:\n    path_prefixes: [Local]\n    owner: old-owner\n"
+    )
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+
+    def change_after_discovery(**kwargs):
+        result = build_portfolio_truth_snapshot(**kwargs)
+        catalog.write_text(
+            "groups:\n  group:\n    path_prefixes: [Local]\n    owner: new-owner\n"
+        )
+        return result
+
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        change_after_discovery,
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--apply",
+            "--catalog",
+            str(catalog),
+            "--workspace-root",
+            str(workspace),
+        )
+    assert exc.value.code == 2
+    assert "old-owner" not in catalog.read_text()
+    assert "new-owner" in catalog.read_text()
+    from github_repo_auditor.automation_proposals import require_available_approval
+
+    require_available_approval(queue, proposal.proposal_id)
+
+
+def test_catalog_seed_refuses_local_git_with_linked_worktree(monkeypatch, tmp_path):
+    import subprocess
+
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    (project / "README.md").write_text("Local project\n")
+    git("add", "README.md")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-m",
+        "base",
+    )
+    git("worktree", "add", "-b", "other", str(tmp_path / "linked"))
+    catalog = tmp_path / "catalog.yaml"
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--apply",
+            "--catalog",
+            str(catalog),
+            "--workspace-root",
+            str(workspace),
+        )
+    assert exc.value.code == 2
+    assert not catalog.exists()
+    require_available_approval(queue, proposal.proposal_id)

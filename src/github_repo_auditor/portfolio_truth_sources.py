@@ -1128,6 +1128,29 @@ def _inspect_project_dir(
             project_path, group_entry, context_files
         )
 
+    local_topology = None
+    if (
+        _BOUNDED_DISCOVERY.get()
+        and git_facts.get("has_git")
+        and not git_facts.get("repo_full_name")
+        and checkout_observation.get("state") == "observed"
+        and checkout_observation.get("bare") is False
+        and checkout_observation.get("head")
+        and checkout_observation.get("git_common_dir")
+        and not checkout_observation.get("declared_paths")
+    ):
+        try:
+            paths = _git_worktree_paths(project_path)
+            if len(paths) == 1 and paths[0].resolve() == project_path.resolve():
+                local_topology = {
+                    "path": relative_path,
+                    "head": checkout_observation["head"],
+                    "worktree_count": 1,
+                    "observation_scope": "git-topology-only",
+                }
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
     return {
         "name": project_path.name.strip(),
         "project_path": project_path,
@@ -1152,6 +1175,7 @@ def _inspect_project_dir(
         "last_meaningful_activity_at": last_activity,
         "inferred_tool_provenance": tool_provenance,
         "_checkout_observation": checkout_observation,
+        "_local_checkout_topology": local_topology,
         "now": now,
     }
 
@@ -1351,7 +1375,9 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             "dirty_path_count": None,
             "git_common_dir": None,
             "bare": None,
-            "declared_paths": [],
+            "declared_paths": []
+            if _BOUNDED_DISCOVERY.get()
+            else _declared_canonical_paths(project_path, workspace_root=workspace_root),
         }
     return {
         "state": "observed",

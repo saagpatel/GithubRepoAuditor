@@ -419,7 +419,11 @@ def _suggested_catalog_seed(project: PortfolioTruthProject) -> dict[str, str]:
         "owner": project.declared.owner or "d",
         "lifecycle_state": project.declared.lifecycle_state or "active",
         "review_cadence": project.declared.review_cadence
-        or ("weekly" if project.derived.activity_status == "active" else "monthly"),
+        or (
+            ("weekly" if project.derived.activity_status == "active" else "monthly")
+            if project.derived.last_meaningful_activity_at is not None
+            else ""
+        ),
         "intended_disposition": project.declared.intended_disposition
         or _infer_disposition(project),
     }

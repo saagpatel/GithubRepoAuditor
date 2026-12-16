@@ -322,6 +322,9 @@ def run_automation_proposals_mode(args) -> None:
                 executed_at=now,
                 dry_run=not apply,
                 expected_proposals_sha256=expected_digest,
+                expected_catalog_sha256=getattr(build_result, "catalog_data", {}).get(
+                    "source_sha256", "unavailable"
+                ),
             )
         except ProposalDigestRejected as exc:
             _reject_proposal_digest(exc)

@@ -530,6 +530,15 @@ def _prepare_context_commit(
         return commit_oid
 
 
+def _checkout_context_file(path: Path) -> str:
+    """Choose the live top-level name without opening checkout files."""
+    with os.scandir(path) as entries:
+        names = {
+            entry.name for entry in entries if entry.name in {"CLAUDE.md", "AGENTS.md"}
+        }
+    return "CLAUDE.md" if "CLAUDE.md" in names else "AGENTS.md"
+
+
 def _execute_context_pr(
     proposal: AutomationProposal,
     plan: ExecutionPlan,
@@ -574,6 +583,17 @@ def _execute_context_pr(
             proposal.proposal_id,
             "failed",
             "execution plan repository does not match the approved proposal target",
+        )
+    try:
+        if _checkout_context_file(plan.repo_path) != plan.context_file:
+            return ExecutionResult(
+                proposal.proposal_id,
+                "failed",
+                "Workspace context target differs from the pinned base; refresh the proposal.",
+            )
+    except OSError:
+        return ExecutionResult(
+            proposal.proposal_id, "failed", "Could not inspect checkout context target."
         )
     push_destination, reason = _push_destination_matches(
         plan.repo_path, proposal.repo_full_name, runner
@@ -683,6 +703,14 @@ def _execute_context_pr(
     if committed.returncode != 0 or committed.stdout != plan.context_file + "\0":
         return ExecutionResult(proposal.proposal_id, "failed", "committed paths differ")
 
+    def reserve_for_publish() -> None:
+        if _checkout_context_file(plan.repo_path) != plan.context_file:
+            raise AutomationExecutionError(
+                "Workspace context target changed; refresh the proposal."
+            )
+        if before_mutation is not None:
+            before_mutation()
+
     push = _publish_context_commit(
         plan.repo_path,
         push_destination,
@@ -691,7 +719,7 @@ def _execute_context_pr(
         commit_oid,
         branch,
         runner,
-        before_mutation,
+        reserve_for_publish,
     )
     if push.returncode != 0:
         return ExecutionResult(
