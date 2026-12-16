@@ -560,8 +560,11 @@ MIT
 Preview may include multiple approved proposals. Apply accepts exactly one approved
 proposal at a time; multiple approvals are refused before discovery or dispatch
 (exit 79, with `GHRA_MULTI_TARGET_APPLY_REFUSED_V1` on stderr). Withdraw other
-approvals with `--reject-proposal ID`, preview the remaining target again, and
-apply only after reviewing it. A changed queue requires a fresh preview.
+unused approvals with `--reject-proposal ID`; approved rows return to pending and
+their receipts are revoked. Pending rows are rejected by the same command.
+Preview and apply the remaining target, then explicitly approve and preview the
+next target before applying it. Reserved approvals require reconciliation first.
+A changed queue requires a fresh preview.
 
 Catalog targets that depend on aliases or YAML anchors require manual handling.
 Review and edit the catalog directly, or simplify the target to an unambiguous

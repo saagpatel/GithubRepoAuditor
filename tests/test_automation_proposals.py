@@ -35,7 +35,6 @@ from github_repo_auditor.automation_proposals import (
     record_approval,
     reserve_approval,
     withdraw_reserved_approval,
-    reopen_rejected_proposal,
     require_recorded_approval,
     revoke_approval,
     proposal_queue_lock,
@@ -156,9 +155,7 @@ def test_reconciliation_withdrawal_stays_blocked_at_every_step(tmp_path: Path) -
         assert executable_proposals(load_proposals(path)) == []
         withdraw_reserved_approval(path, proposal.proposal_id, queue_key=key)
         assert executable_proposals(load_proposals(path)) == []
-        identity = proposal_queue_identity(path)
-        pending = reopen_rejected_proposal(load_proposals(path), proposal.proposal_id)
-        save_proposals(path, pending, resolve_path=False, expected_identity=identity)
+        assert load_proposals(path)[0].status == STATUS_PENDING
     assert load_proposals(queue)[0].status == STATUS_PENDING
     assert executable_proposals(load_proposals(queue)) == []
     with pytest.raises(ProposalApprovalError):

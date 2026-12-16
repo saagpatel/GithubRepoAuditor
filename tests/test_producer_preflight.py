@@ -568,3 +568,17 @@ def test_hidden_index_flags_cannot_hide_producer_changes(tmp_path, flag):
         checkout_role="canonical-automation",
     )
     assert result.state != "pass"
+
+
+def test_clean_split_index_is_verified_but_modified_file_is_not(tmp_path):
+    repo, _ = _repo(tmp_path)
+    _git(repo, "update-index", "--split-index")
+    options = dict(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert inspect_canonical_producer(**options).state == "pass"
+    (repo / "README.md").write_text("changed\n")
+    assert inspect_canonical_producer(**options).state != "pass"

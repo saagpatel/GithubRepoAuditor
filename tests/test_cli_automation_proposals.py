@@ -142,8 +142,8 @@ def test_reject_approved_withdraws_unused_receipt(
 
     _run(monkeypatch, tmp_path, "--reject-proposal", "context-pr:owner/MyRepo")
 
-    assert "Rejected proposal" in capsys.readouterr().err
-    assert load_proposals(proposals_path)[0].status == STATUS_REJECTED
+    assert "Withdrew approval" in capsys.readouterr().err
+    assert load_proposals(proposals_path)[0].status == STATUS_PENDING
     with pytest.raises(ProposalApprovalError):
         require_recorded_approval(proposals_path, approved[0])
 
@@ -275,7 +275,7 @@ def test_withdrawal_sync_failure_never_restores_removed_authority(
     assert exc.value.code == 2
     assert read_approval_receipt(queue, proposal.proposal_id) is None
     assert load_proposals(queue)[0].status == (
-        STATUS_REJECTED if failure == "queue" else STATUS_APPROVED
+        STATUS_PENDING if failure == "queue" else STATUS_APPROVED
     )
 
 
@@ -295,7 +295,7 @@ def test_withdrawal_cleanup_failure_never_restores_receipt(monkeypatch, tmp_path
     with pytest.raises(SystemExit) as exc:
         _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
     assert exc.value.code == 2
-    assert load_proposals(queue)[0].status == STATUS_REJECTED
+    assert load_proposals(queue)[0].status == STATUS_PENDING
     assert read_approval_receipt(queue, proposal.proposal_id) is None
     queue.write_bytes(original)
     with pytest.raises(ProposalApprovalError):
@@ -1776,6 +1776,7 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
     first, second = tmp_path / "first", tmp_path / "second"
     for root in (first, second):
         (root / "Local").mkdir(parents=True)
+        (root / "Local" / "README.md").write_text("Local project\n")
     alias = tmp_path / "workspace"
     alias.symlink_to(first, target_is_directory=True)
     catalog, queue = tmp_path / "catalog.yaml", tmp_path / "pending-proposals.json"
@@ -1797,6 +1798,8 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
     resolve = automation_workflow._resolve_project
+    by_slug, by_name = automation_workflow._index_projects(snapshot)
+    assert resolve(proposal, by_slug, by_name, alias) is not None
 
     def retarget(*args):
         result = resolve(*args)
@@ -1813,7 +1816,7 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
         executed_at=NOW,
         dry_run=False,
     )
-    assert results[0].outcome == "skipped"
+    assert results[0].outcome == "failed"
     assert not catalog.exists()
     assert load_proposals(queue)[0].status == STATUS_APPROVED
     require_available_approval(queue, proposal.proposal_id)
@@ -2145,3 +2148,86 @@ def test_missing_catalog_project_does_not_abort_sibling_preview(
     assert '"proposal_id": "catalog-seed:Missing", "outcome": "skipped"' in output
     assert '"proposal_id": "catalog-seed:Local", "outcome": "dry-run"' in output
     assert queue.read_bytes() == original
+
+
+def test_withdraw_unused_approval_then_freshly_approve_and_apply_next(
+    monkeypatch, tmp_path
+):
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        STATUS_PENDING,
+        require_recorded_approval,
+    )
+
+    workspace = tmp_path / "workspace"
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    queue = tmp_path / "pending-proposals.json"
+    proposals = []
+    for name in ("Alpha", "Beta"):
+        project = workspace / name
+        project.mkdir(parents=True)
+        (project / "README.md").write_text("Local project\n")
+        proposals.append(
+            AutomationProposal(
+                proposal_id=f"catalog-seed:{name}",
+                action_type=ACTION_CATALOG_SEED,
+                display_name=name,
+                repo_full_name="",
+                local_project_path=str(project.resolve()),
+                description="fixture",
+                status=STATUS_APPROVED,
+                approved_by="local-operator",
+                approved_at=NOW,
+            )
+        )
+    save_proposals(queue, proposals)
+    for proposal in proposals:
+        record_approval(queue, proposal, catalog_path=catalog)
+    options = ["--catalog", str(catalog), "--workspace-root", str(workspace)]
+    _run(monkeypatch, tmp_path, "--reject-proposal", proposals[1].proposal_id, *options)
+    assert load_proposals(queue)[1].status == STATUS_PENDING
+    with pytest.raises(ProposalApprovalError):
+        require_recorded_approval(queue, proposals[1], catalog_path=catalog)
+    _run(monkeypatch, tmp_path, "--execute-proposals", "--apply", *options)
+    _run(
+        monkeypatch, tmp_path, "--approve-proposal", proposals[1].proposal_id, *options
+    )
+    _run(monkeypatch, tmp_path, "--execute-proposals", "--apply", *options)
+    assert [p.status for p in load_proposals(queue)] == ["executed", "executed"]
+    assert "Alpha" in catalog.read_text() and "Beta" in catalog.read_text()
+
+
+def test_digest_preview_redacts_untrusted_fields(monkeypatch, tmp_path, capsys):
+    import json
+    from types import SimpleNamespace
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    record_approval(queue, proposal)
+    token = "ghp_" + "A" * 36
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        lambda **kwargs: SimpleNamespace(snapshot=None, catalog_data={}),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_approved_proposals",
+        lambda **kwargs: [ExecutionResult("id:" + token, "dry-run", "token=" + token)],
+    )
+    _run(
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--workspace-root",
+        str(tmp_path),
+        "--expected-proposals-sha256",
+        hashlib.sha256(queue.read_bytes()).hexdigest(),
+    )
+    output = capsys.readouterr().err
+    assert token not in output
+    line = next(
+        line for line in output.splitlines() if line.startswith("GHRA_PREVIEW_V1 ")
+    )
+    result = json.loads(line.removeprefix("GHRA_PREVIEW_V1 "))
+    assert "<redacted>" in result["proposal_id"] and "<redacted>" in result["detail"]

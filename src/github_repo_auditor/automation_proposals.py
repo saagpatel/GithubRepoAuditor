@@ -846,7 +846,7 @@ def reject_proposal(
     *,
     rejected_at: str,
 ) -> list[AutomationProposal]:
-    """Reject a pending proposal or withdraw an unused approval."""
+    """Reject a pending proposal, or return an unused approval to pending."""
     items = list(proposals)
     current = next(
         (proposal for proposal in items if proposal.proposal_id == proposal_id), None
@@ -861,8 +861,8 @@ def reject_proposal(
         items,
         proposal_id,
         expected_status=current.status,
-        status=STATUS_REJECTED,
-        rejected_at=rejected_at,
+        status=STATUS_PENDING if current.status == STATUS_APPROVED else STATUS_REJECTED,
+        rejected_at="" if current.status == STATUS_APPROVED else rejected_at,
         approved_by="",
         approved_at="",
     )

@@ -136,7 +136,14 @@ def run_automation_proposals_mode(args) -> None:
                     revoke_approval(
                         locked_queue_path, args.reject_proposal, queue_key=queue_key
                     )
-                    label = f"Rejected proposal {args.reject_proposal!r}."
+                    label = (
+                        f"Withdrew approval for {args.reject_proposal!r}; proposal is pending."
+                        if next(
+                            p for p in proposals if p.proposal_id == target_id
+                        ).status
+                        == "approved"
+                        else f"Rejected proposal {args.reject_proposal!r}."
+                    )
                 save_proposals(
                     locked_queue_path,
                     updated,
@@ -372,13 +379,15 @@ def run_automation_proposals_mode(args) -> None:
             return
         for result in results:
             if expected_digest is not None and not apply:
+                from github_repo_auditor.cli_output import redact_sensitive_text
+
                 print(
                     "GHRA_PREVIEW_V1 "
                     + json.dumps(
                         {
-                            "proposal_id": result.proposal_id,
+                            "proposal_id": redact_sensitive_text(result.proposal_id),
                             "outcome": result.outcome,
-                            "detail": result.detail,
+                            "detail": redact_sensitive_text(result.detail),
                         },
                         ensure_ascii=True,
                     ),

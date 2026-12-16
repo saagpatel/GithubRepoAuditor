@@ -488,18 +488,45 @@ def _git(repo_root: Path, *args: str) -> str:
             (git_dir / "info" / "attributes").write_text(
                 "* -filter -text -eol -ident -working-tree-encoding\n", encoding="ascii"
             )
-            fd = os.open(index, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise ValueError("Producer index must be a regular unlinked file.")
-                with (
-                    os.fdopen(fd, "rb", closefd=False) as source,
-                    (git_dir / "index").open("wb") as target,
+
+            def copy_index(source_path: Path, destination: Path) -> None:
+                fd = os.open(source_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError(
+                            "Producer index must be a regular unlinked file."
+                        )
+                    with (
+                        os.fdopen(fd, "rb", closefd=False) as source,
+                        destination.open("wb") as target,
+                    ):
+                        shutil.copyfileobj(source, target)
+                finally:
+                    os.close(fd)
+
+            copy_index(Path(index), git_dir / "index")
+            shared = run(
+                "rev-parse", "--path-format=absolute", "--shared-index-path"
+            ).stdout.strip()
+            if shared:
+                shared_path = Path(shared)
+                match = re.fullmatch(
+                    r"sharedindex\.([0-9a-f]{40}|[0-9a-f]{64})", shared_path.name
+                )
+                if not match or shared_path.parent != Path(index).parent:
+                    raise ValueError("Producer shared index path is unsupported.")
+                shared_copy = git_dir / shared_path.name
+                copy_index(shared_path, shared_copy)
+                data = shared_copy.read_bytes()
+                digest_size = len(match.group(1)) // 2
+                algorithm = hashlib.sha1 if digest_size == 20 else hashlib.sha256
+                if (
+                    len(data) < digest_size
+                    or data[-digest_size:].hex() != match.group(1)
+                    or algorithm(data[:-digest_size]).hexdigest() != match.group(1)
                 ):
-                    shutil.copyfileobj(source, target)
-            finally:
-                os.close(fd)
+                    raise ValueError("Producer shared index checksum is invalid.")
             flags = subprocess.run(
                 ["git", "--git-dir", str(git_dir), "ls-files", "-v", "-z"],
                 check=True,
@@ -509,6 +536,32 @@ def _git(repo_root: Path, *args: str) -> str:
             ).stdout.split(b"\0")
             if any(not entry.startswith(b"H ") for entry in filter(None, flags)):
                 raise ValueError("Producer index uses unsupported tracked-file flags.")
+            entries = subprocess.run(
+                ["git", "--git-dir", str(git_dir), "ls-files", "--stage", "-z"],
+                check=True,
+                capture_output=True,
+                env=isolated_env,
+                timeout=30,
+            ).stdout
+            # Rebuild the private index without cached worktree stat data.
+            # Copying the index gives it a new timestamp and can otherwise
+            # conceal a same-size edit made during the original timestamp tick.
+            (git_dir / "index").unlink()
+            subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(git_dir),
+                    "update-index",
+                    "-z",
+                    "--index-info",
+                ],
+                input=entries,
+                check=True,
+                capture_output=True,
+                env=isolated_env,
+                timeout=30,
+            )
             result = subprocess.run(
                 [
                     "git",
