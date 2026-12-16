@@ -34,6 +34,8 @@ def run_automation_proposals_mode(args) -> None:
         approve_proposal,
         build_automation_proposals,
         load_proposals,
+        parse_proposals_bytes,
+        read_regular_queue_snapshot,
         reject_proposal,
         record_approval,
         read_approval_receipt,
@@ -63,21 +65,31 @@ def run_automation_proposals_mode(args) -> None:
                 if expected is not None:
                     from github_repo_auditor.automation_workflow import (
                         ProposalDigestRejected,
-                        _read_expected_proposals,
+                        _read_expected_queue_snapshot,
                     )
 
                     try:
-                        payload, proposals = _read_expected_proposals(
-                            locked_queue_path, expected
+                        payload, proposals, queue_identity = (
+                            _read_expected_queue_snapshot(locked_queue_path, expected)
                         )
                     except ProposalDigestRejected as exc:
                         _reject_proposal_digest(exc)
-                    queue_identity = proposal_queue_identity(
-                        locked_queue_path, queue_bytes=payload
-                    )
                 else:
-                    queue_identity = proposal_queue_identity(locked_queue_path)
-                    proposals = load_proposals(locked_queue_path)
+                    try:
+                        payload, queue_identity = read_regular_queue_snapshot(
+                            locked_queue_path
+                        )
+                    except FileNotFoundError:
+                        payload, queue_identity = None, None
+                    proposals = (
+                        parse_proposals_bytes(payload, path=locked_queue_path)
+                        if payload is not None
+                        else []
+                    )
+                if proposal_queue_identity(locked_queue_path) != queue_identity:
+                    raise ProposalApprovalError(
+                        "Proposal queue changed after reading its snapshot."
+                    )
                 target_id = (
                     getattr(args, "approve_proposal", None) or args.reject_proposal
                 )

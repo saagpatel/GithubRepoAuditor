@@ -63,9 +63,17 @@ Under `proposal_queue_lock`, load the queue and verify the proposal with
 `save_proposals(path, updated, resolve_path=False, expected_identity=identity)`.
 Keep the reservation as replay protection.
 
-For a confirmed absence of effects, while holding the same queue lock, use
-`release_approval_reservation(path, id, queue_key=key)` followed by
-`revoke_approval(path, id, queue_key=key)`. Then use
-`reject_proposal(proposals, id, rejected_at=...)` and the same guarded
-`save_proposals` call. If any step fails, stop and inspect the queue, receipt,
-and target again. Approve anew through the CLI if the work is still wanted.
+For a confirmed absence of effects, first use `reject_proposal(proposals, id,
+rejected_at=...)` and the guarded `save_proposals` call above **while the
+reservation remains in place**. Only after that save succeeds, use
+`release_approval_reservation(path, id, queue_key=key)` and then
+`revoke_approval(path, id, queue_key=key)`. An interruption leaves the queue
+rejected or the reservation intact. If cleanup was interrupted, confirm the
+rejected queue and target again before releasing or revoking anything.
+
+For a withdrawal, leave the proposal rejected. For a retry after confirming
+absence and completing cleanup, use `reopen_rejected_proposal(proposals, id)`
+under the queue lock and save with the captured identity. This returns it to
+pending without approval metadata. Then approve through the CLI to create a
+fresh receipt. If any step fails, stop and inspect the queue, receipt, and
+target again.

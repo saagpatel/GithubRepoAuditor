@@ -32,8 +32,12 @@ from github_repo_auditor.automation_proposals import (
     reject_proposal,
     record_approval,
     reserve_approval,
+    release_approval_reservation,
+    reopen_rejected_proposal,
     require_recorded_approval,
     revoke_approval,
+    proposal_queue_lock,
+    proposal_queue_identity,
     require_approved,
     save_proposals,
 )
@@ -95,6 +99,41 @@ def test_save_proposals_preserves_existing_queue_permissions(tmp_path: Path) -> 
     queue.chmod(0o640)
     save_proposals(queue, [])
     assert stat.S_IMODE(queue.stat().st_mode) == 0o640
+
+
+def test_reconciliation_withdrawal_stays_blocked_at_every_step(tmp_path: Path) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="context-pr:owner/Repo",
+        action_type=ACTION_CONTEXT_PR,
+        display_name="Repo",
+        repo_full_name="owner/Repo",
+        description="d",
+        status=STATUS_APPROVED,
+        approved_by="operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal)
+    reserve_approval(queue, proposal)
+    with proposal_queue_lock(queue) as (path, key):
+        identity = proposal_queue_identity(path)
+        rejected = reject_proposal(
+            load_proposals(path), proposal.proposal_id, rejected_at=NOW
+        )
+        save_proposals(path, rejected, resolve_path=False, expected_identity=identity)
+        assert executable_proposals(load_proposals(path)) == []
+        release_approval_reservation(path, proposal.proposal_id, queue_key=key)
+        assert executable_proposals(load_proposals(path)) == []
+        revoke_approval(path, proposal.proposal_id, queue_key=key)
+        assert executable_proposals(load_proposals(path)) == []
+        identity = proposal_queue_identity(path)
+        pending = reopen_rejected_proposal(load_proposals(path), proposal.proposal_id)
+        save_proposals(path, pending, resolve_path=False, expected_identity=identity)
+    assert load_proposals(queue)[0].status == STATUS_PENDING
+    assert executable_proposals(load_proposals(queue)) == []
+    with pytest.raises(ProposalApprovalError):
+        require_recorded_approval(queue, proposal)
 
 
 @pytest.mark.parametrize("configured", ["", "relative/state"])

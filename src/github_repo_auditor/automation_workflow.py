@@ -53,7 +53,7 @@ from github_repo_auditor.automation_proposals import (
     proposal_queue_lock,
     proposal_queue_identity,
     parse_proposals_bytes,
-    read_regular_queue_bytes,
+    read_regular_queue_snapshot,
     require_available_approval,
 )
 from github_repo_auditor.portfolio_context_recovery import (
@@ -224,17 +224,23 @@ def execute_approved_proposals(
         queue_key,
     ):
         if expected_proposals_sha256 is not None:
-            payload, proposals = _read_expected_proposals(
+            payload, proposals, queue_identity = _read_expected_queue_snapshot(
                 locked_queue_path, expected_proposals_sha256
             )
         else:
-            payload = _read_queue_bytes(locked_queue_path)
+            try:
+                payload, queue_identity = read_regular_queue_snapshot(locked_queue_path)
+            except FileNotFoundError:
+                payload, queue_identity = None, None
             proposals = (
                 parse_proposals_bytes(payload, path=locked_queue_path)
                 if payload is not None
                 else []
             )
-        queue_identity = proposal_queue_identity(locked_queue_path, queue_bytes=payload)
+        if proposal_queue_identity(locked_queue_path) != queue_identity:
+            raise ProposalApprovalError(
+                "Proposal queue changed after reading its snapshot."
+            )
         return _execute_approved_proposals_locked(
             proposals_path=locked_queue_path,
             queue_key=queue_key,
@@ -322,7 +328,13 @@ def _execute_approved_proposals_locked(
             if proposal.action_type == ACTION_CATALOG_SEED:
                 if catalog_error is not None:
                     raise AutomationExecutionError(str(catalog_error))
-                if canonical_queue_path(catalog_source) != catalog_path:
+                try:
+                    current_catalog = canonical_queue_path(catalog_source)
+                except (OSError, RuntimeError, ValueError) as error:
+                    raise AutomationExecutionError(
+                        f"Portfolio catalog target cannot be resolved: {error}"
+                    ) from error
+                if current_catalog != catalog_path:
                     raise AutomationExecutionError(
                         "Portfolio catalog target changed before dispatch."
                     )
@@ -413,13 +425,6 @@ class ProposalDigestRejected(ValueError):
     """Expected queue input was rejected before any proposal mutation."""
 
 
-def _read_queue_bytes(proposals_path: Path) -> bytes | None:
-    try:
-        return read_regular_queue_bytes(proposals_path.resolve())
-    except FileNotFoundError:
-        return None
-
-
 def _verify_proposals_digest(payload: bytes | None, expected: str) -> bytes:
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise ProposalDigestRejected(
@@ -435,12 +440,17 @@ def _verify_proposals_digest(payload: bytes | None, expected: str) -> bytes:
     return payload
 
 
-def _read_expected_proposals(
+def _read_expected_queue_snapshot(
     proposals_path: Path, expected: str
-) -> tuple[bytes, list[AutomationProposal]]:
+) -> tuple[bytes, list[AutomationProposal], tuple[int, int, str]]:
     try:
-        payload = _verify_proposals_digest(_read_queue_bytes(proposals_path), expected)
-        return payload, parse_proposals_bytes(payload, path=proposals_path)
+        try:
+            payload, identity = read_regular_queue_snapshot(proposals_path)
+        except FileNotFoundError:
+            payload, identity = None, None
+        payload = _verify_proposals_digest(payload, expected)
+        assert identity is not None
+        return payload, parse_proposals_bytes(payload, path=proposals_path), identity
     except ProposalDigestRejected:
         raise
     except (OSError, ValueError) as error:
@@ -450,7 +460,10 @@ def _read_expected_proposals(
 def _capture_expected_proposals(
     proposals_path: Path, expected: str
 ) -> tuple[bytes, list[AutomationProposal]]:
-    return _read_expected_proposals(proposals_path, expected)
+    payload, proposals, _ = _read_expected_queue_snapshot(
+        proposals_path.resolve(), expected
+    )
+    return payload, proposals
 
 
 def _preflight_proposal(

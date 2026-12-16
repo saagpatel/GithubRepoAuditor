@@ -68,18 +68,24 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def read_regular_queue_bytes(path: Path) -> bytes:
-    """Read one regular file descriptor without blocking on special files."""
+def read_regular_queue_snapshot(path: Path) -> tuple[bytes, tuple[int, int, str]]:
+    """Capture bytes and identity from the same nonblocking descriptor."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("Proposal queue must be a regular file.")
         stream = os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
         raise
     with stream:
-        return stream.read()
+        content = stream.read()
+    return content, (info.st_dev, info.st_ino, hashlib.sha256(content).hexdigest())
+
+
+def read_regular_queue_bytes(path: Path) -> bytes:
+    return read_regular_queue_snapshot(path)[0]
 
 
 def canonical_queue_path(path: Path) -> Path:
@@ -240,9 +246,7 @@ def proposal_queue_lock(queue_path: Path, *, pinned: bool = False):
         os.close(fd)
 
 
-def proposal_queue_identity(
-    queue_path: Path, *, queue_bytes: bytes | None = None
-) -> tuple[int, int, str] | None:
+def proposal_queue_identity(queue_path: Path) -> tuple[int, int, str] | None:
     """Return the locked queue entry's device/inode, refusing symlink swaps."""
     try:
         info = queue_path.lstat()
@@ -252,10 +256,8 @@ def proposal_queue_identity(
         raise ProposalApprovalError(
             "Proposal queue identity changed; expected a regular queue file."
         )
-    digest = hashlib.sha256(
-        read_regular_queue_bytes(queue_path) if queue_bytes is None else queue_bytes
-    ).hexdigest()
-    return info.st_dev, info.st_ino, digest
+    _, identity = read_regular_queue_snapshot(queue_path)
+    return identity
 
 
 def record_approval(
@@ -740,6 +742,23 @@ def reject_proposal(
         rejected_at=rejected_at,
         approved_by="",
         approved_at="",
+    )
+
+
+def reopen_rejected_proposal(
+    proposals: Iterable[AutomationProposal], proposal_id: str
+) -> list[AutomationProposal]:
+    """Return a reconciled rejected proposal to pending for fresh approval."""
+    return _transition(
+        proposals,
+        proposal_id,
+        expected_status=STATUS_REJECTED,
+        status=STATUS_PENDING,
+        approved_by="",
+        approved_at="",
+        rejected_at="",
+        executed_at="",
+        execution_ref="",
     )
 
 

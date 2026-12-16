@@ -257,6 +257,43 @@ def test_catalog_seed_rejects_case_equivalent_project_names(tmp_path: Path) -> N
     assert not list((tmp_path / "private-state").rglob("*.use"))
 
 
+@pytest.mark.parametrize("bound", [False, True])
+def test_deleted_queue_after_snapshot_never_dispatches_or_recreates(
+    tmp_path: Path, monkeypatch, bound: bool
+) -> None:
+    import hashlib
+    import github_repo_auditor.automation_workflow as workflow
+
+    queue = tmp_path / "pending-proposals.json"
+    proposal = _proposal()
+    _write(queue, proposal)
+    expected = hashlib.sha256(queue.read_bytes()).hexdigest() if bound else None
+    snapshot_reader = workflow.read_regular_queue_snapshot
+
+    def delete_after_read(path):
+        snapshot = snapshot_reader(path)
+        queue.unlink()
+        return snapshot
+
+    monkeypatch.setattr(workflow, "read_regular_queue_snapshot", delete_after_read)
+    runner = FakeRunner()
+    with pytest.raises(ProposalApprovalError, match="changed after reading"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=runner,
+            expected_proposals_sha256=expected,
+        )
+    assert not queue.exists()
+    assert runner.calls == []
+    require_recorded_approval(queue, proposal)
+    assert not list((tmp_path / "private-state").rglob("*.use"))
+
+
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_catalog_seed_rejects_alias_used_by_another_project(
     tmp_path: Path, dry_run: bool
@@ -1649,8 +1686,9 @@ assert results[0].outcome == 'failed', results
     assert not list((tmp_path / "private-state").rglob("*.use"))
 
 
+@pytest.mark.parametrize("loop", [False, True])
 def test_catalog_alias_retargeted_during_batch_does_not_lock_queue(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, loop: bool
 ) -> None:
     queue = tmp_path / "pending-proposals.json"
     catalog = tmp_path / "catalog.yaml"
@@ -1673,7 +1711,7 @@ def test_catalog_alias_retargeted_during_batch_does_not_lock_queue(
         result = fake(args, cwd)
         if args[:3] == ["gh", "pr", "create"]:
             alias.unlink()
-            alias.symlink_to(queue)
+            alias.symlink_to(alias if loop else queue)
         return result
 
     def no_catalog_dispatch(*args, **kwargs):
@@ -1696,7 +1734,7 @@ def test_catalog_alias_retargeted_during_batch_does_not_lock_queue(
         runner=retarget,
     )
     assert [result.outcome for result in results] == ["applied", "failed"]
-    assert "target changed" in results[1].detail
+    assert "catalog target" in results[1].detail.lower()
     assert catalog.read_text() == "repos: {}\n"
 
 

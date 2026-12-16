@@ -373,6 +373,33 @@ def test_bound_triage_save_failure_is_not_digest_rejection(
     assert hashlib.sha256(queue.read_bytes()).hexdigest() == digest
 
 
+def test_bound_triage_deleted_queue_is_not_recreated(monkeypatch, tmp_path) -> None:
+    import github_repo_auditor.automation_workflow as workflow
+
+    queue = _seed(tmp_path)
+    digest = hashlib.sha256(queue.read_bytes()).hexdigest()
+    read = workflow.read_regular_queue_snapshot
+
+    def delete_after_read(path):
+        result = read(path)
+        queue.unlink()
+        return result
+
+    monkeypatch.setattr(workflow, "read_regular_queue_snapshot", delete_after_read)
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--approve-proposal",
+            "context-pr:owner/MyRepo",
+            "--expected-proposals-sha256",
+            digest,
+        )
+    assert exc.value.code == 2
+    assert not queue.exists()
+    assert not list((tmp_path / "private-state").rglob("*.json"))
+
+
 @pytest.mark.parametrize(
     "mode",
     [
