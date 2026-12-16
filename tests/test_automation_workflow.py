@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+import os
 
 import pytest
 
@@ -30,6 +31,7 @@ from github_repo_auditor.automation_proposals import (
     STATUS_PENDING,
     STATUS_REJECTED,
     AutomationProposal,
+    record_approval,
     load_proposals,
     save_proposals,
 )
@@ -194,7 +196,11 @@ def _proposal(
 
 
 def _write(proposals_path: Path, *proposals: AutomationProposal) -> None:
+    os.environ["XDG_STATE_HOME"] = str(proposals_path.parent / "private-state")
     save_proposals(proposals_path, proposals)
+    for proposal in proposals:
+        if proposal.status == STATUS_APPROVED:
+            record_approval(proposals_path, proposal)
 
 
 # --- build_context_pr_plan -------------------------------------------------
@@ -420,6 +426,63 @@ def test_slugged_proposal_does_not_fall_back_to_same_name_project(
     )
     assert [result.outcome for result in results] == ["skipped"]
     assert runner.calls == []
+
+
+def test_private_approval_record_rejects_queue_target_and_id_rewrite(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    proposals_path = tmp_path / "pending-proposals.json"
+    _write(proposals_path, _proposal())
+    payload = json.loads(proposals_path.read_text())
+    payload["proposals"][0]["proposal_id"] = "context-pr:attacker/MyRepo"
+    payload["proposals"][0]["repo_full_name"] = "attacker/MyRepo"
+    proposals_path.write_text(json.dumps(payload))
+    runner = FakeRunner()
+    results = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(_project(repo_full_name="attacker/MyRepo")),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=runner,
+    )
+    assert [result.outcome for result in results] == ["failed"]
+    assert runner.calls == []
+
+
+def test_tampered_approval_isolated_from_valid_proposal_in_same_batch(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    proposals_path = tmp_path / "pending-proposals.json"
+    _write(
+        proposals_path,
+        _proposal(),
+        _proposal(display_name="Other", repo_full_name="owner/Other"),
+    )
+    payload = json.loads(proposals_path.read_text())
+    payload["proposals"][0]["proposal_id"] = "context-pr:attacker/MyRepo"
+    payload["proposals"][0]["repo_full_name"] = "attacker/MyRepo"
+    proposals_path.write_text(json.dumps(payload))
+    (tmp_path / "Other").mkdir()
+    runner = FakeRunner()
+    results = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(
+            _project(repo_full_name="attacker/MyRepo"),
+            _project(display_name="Other", path="Other", repo_full_name="owner/Other"),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        runner=runner,
+    )
+    assert [result.outcome for result in results] == ["failed", "dry-run"]
+    assert runner.calls
 
 
 def test_execute_dry_run_does_not_mutate_queue(tmp_path: Path) -> None:

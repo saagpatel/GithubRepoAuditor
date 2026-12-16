@@ -27,6 +27,8 @@ def run_automation_proposals_mode(args) -> None:
         build_automation_proposals,
         load_proposals,
         reject_proposal,
+        record_approval,
+        revoke_approval,
         save_proposals,
     )
     from github_repo_auditor.portfolio_automation import select_automation_candidates
@@ -47,6 +49,7 @@ def run_automation_proposals_mode(args) -> None:
                     approved_by="local-operator",
                     approved_at=now,
                 )
+                revoke_approval(proposals_path, args.approve_proposal)
                 label = f"Approved proposal {args.approve_proposal!r}."
             else:
                 updated = reject_proposal(
@@ -57,6 +60,13 @@ def run_automation_proposals_mode(args) -> None:
             print_warning(str(exc))
             return
         save_proposals(proposals_path, updated)
+        if getattr(args, "approve_proposal", None):
+            approved = next(
+                p for p in updated if p.proposal_id == args.approve_proposal
+            )
+            record_approval(proposals_path, approved)
+        else:
+            revoke_approval(proposals_path, args.reject_proposal)
         print_info(label)
         return
 

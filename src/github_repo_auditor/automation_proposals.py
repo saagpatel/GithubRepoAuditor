@@ -15,6 +15,9 @@ status, so operator approvals and rejections are sticky.
 from __future__ import annotations
 
 import json
+import os
+import stat
+import hashlib
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
@@ -47,6 +50,127 @@ class ProposalNotFoundError(KeyError):
 
 class ProposalApprovalError(RuntimeError):
     """Raised when a status transition or execution gate is violated."""
+
+
+def approval_record_path(queue_path: Path, *, state_root: Path | None = None) -> Path:
+    root = (
+        state_root
+        or Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+        / "github-repo-auditor/approvals"
+    )
+    return root / hashlib.sha256(str(queue_path.resolve()).encode()).hexdigest()
+
+
+def _approval_subject(queue_path: Path, proposal: "AutomationProposal") -> str:
+    material = json.dumps(
+        [
+            str(queue_path.resolve()),
+            proposal.proposal_id,
+            proposal.action_type,
+            proposal.repo_full_name or proposal.display_name,
+            proposal.approved_by,
+            proposal.approved_at,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _read_approval_records(path: Path) -> dict[str, str]:
+    records: dict[str, str] = {}
+    if not path.exists():
+        return records
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ProposalApprovalError(
+            "Approval root must be a regular private directory."
+        )
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise ProposalApprovalError("Approval root owner or permissions are unsafe.")
+    return records
+
+
+def _read_approval(queue_path: Path, proposal_id: str) -> str | None:
+    root = approval_record_path(queue_path)
+    _read_approval_records(root)
+    receipt = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
+    try:
+        info = receipt.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ProposalApprovalError("Approval receipt must be a regular private file.")
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise ProposalApprovalError("Approval receipt owner or permissions are unsafe.")
+    payload = json.loads(receipt.read_text())
+    if payload.get("proposal_id") != proposal_id:
+        raise ProposalApprovalError("Approval receipt identity mismatch.")
+    return str(payload.get("subject", ""))
+
+
+def record_approval(
+    queue_path: Path, proposal: "AutomationProposal", *, state_root: Path | None = None
+) -> None:
+    root = approval_record_path(queue_path, state_root=state_root)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    if not root.exists():
+        root.mkdir(mode=0o700)
+    _read_approval_records(root)
+    path = root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.json"
+    subject = _approval_subject(queue_path, proposal)
+    if path.exists():
+        if _read_approval(queue_path, proposal.proposal_id) == subject:
+            return
+        raise ProposalApprovalError(
+            "Existing approval requires an explicit revoke before replacement."
+        )
+    fd = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    with os.fdopen(fd, "w") as stream:
+        json.dump({"proposal_id": proposal.proposal_id, "subject": subject}, stream)
+        stream.write("\n")
+
+
+def require_recorded_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
+    if _read_approval(queue_path, proposal.proposal_id) != _approval_subject(
+        queue_path, proposal
+    ):
+        raise ProposalApprovalError(
+            "No matching private approval record; approve this proposal again."
+        )
+
+
+def reserve_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
+    require_recorded_approval(queue_path, proposal)
+    receipt = (
+        approval_record_path(queue_path)
+        / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.use"
+    )
+    try:
+        fd = os.open(
+            receipt,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except FileExistsError as error:
+        raise ProposalApprovalError(
+            "Approval is already reserved or consumed; reconcile before retry."
+        ) from error
+    with os.fdopen(fd, "w") as stream:
+        stream.write(_approval_subject(queue_path, proposal) + "\n")
+
+
+def revoke_approval(queue_path: Path, proposal_id: str) -> None:
+    root = approval_record_path(queue_path)
+    path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
+    if path.exists():
+        _read_approval_records(root)
+        path.unlink()
+    (root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use").unlink(
+        missing_ok=True
+    )
 
 
 @dataclass(frozen=True)
@@ -220,11 +344,23 @@ def approve_proposal(
     approved_by: str,
     approved_at: str,
 ) -> list[AutomationProposal]:
-    """Transition a PENDING proposal to APPROVED, stamping operator + timestamp."""
+    """Approve or explicitly reapprove a proposal, stamping operator + timestamp."""
+    items = list(proposals)
+    current = next((p for p in items if p.proposal_id == proposal_id), None)
+    if current is None:
+        raise ProposalNotFoundError(proposal_id)
+    if current.status == STATUS_PENDING:
+        expected = STATUS_PENDING
+    elif current.status == STATUS_APPROVED:
+        expected = STATUS_APPROVED
+    else:
+        raise ProposalApprovalError(
+            f"Cannot approve proposal in state {current.status!r}."
+        )
     return _transition(
-        proposals,
+        items,
         proposal_id,
-        expected_status=STATUS_PENDING,
+        expected_status=expected,
         status=STATUS_APPROVED,
         approved_by=approved_by,
         approved_at=approved_at,

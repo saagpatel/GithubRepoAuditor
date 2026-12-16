@@ -43,6 +43,8 @@ from github_repo_auditor.automation_proposals import (
     load_proposals,
     mark_executed,
     save_proposals,
+    require_recorded_approval,
+    reserve_approval,
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
@@ -187,6 +189,9 @@ def execute_approved_proposals(
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
         try:
+            require_recorded_approval(proposals_path, proposal)
+            if not dry_run:
+                reserve_approval(proposals_path, proposal)
             result = _dispatch_proposal(
                 proposal,
                 project,

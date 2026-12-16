@@ -248,6 +248,9 @@ Expected outputs include `output/demo/demo-report.json`,
 `output/demo/security-burndown-demo.json`,
 `output/demo/pending-proposals.json`, and `output/demo/portfolio-warehouse.db`.
 
+Bounded automation approval receipts, replay behavior and legacy queue migration
+are documented in [Automation approval records](docs/automation-approval-records.md).
+
 To browse the same fixture in the local web UI:
 
 ```bash
