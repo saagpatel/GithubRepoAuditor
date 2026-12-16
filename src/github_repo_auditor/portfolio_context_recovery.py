@@ -22,7 +22,7 @@ from github_repo_auditor.portfolio_context_contract import (
 )
 from github_repo_auditor.replacement_metadata import (
     copy_replacement_metadata,
-    private_replacement_file,
+    private_replacement_file_at,
     verify_replacement_metadata,
 )
 from github_repo_auditor.portfolio_truth_types import (
@@ -452,6 +452,7 @@ def _merge_catalog_seeds(
     seeds: dict[str, dict[str, str]],
     *,
     before_write: Callable[[], None] | None = None,
+    verify_before_write: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
     catalog_is_pinned: bool = False,
 ) -> str | None:
@@ -474,6 +475,7 @@ def _merge_catalog_seeds(
             catalog_path,
             seeds,
             before_write=before_write,
+            verify_before_write=verify_before_write,
             catalog_projects=catalog_projects,
         )
 
@@ -483,29 +485,42 @@ def _merge_catalog_seeds_locked(
     seeds: dict[str, dict[str, str]],
     *,
     before_write: Callable[[], None] | None,
+    verify_before_write: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None,
 ) -> str | None:
-    content, mode, identity = _prepare_catalog_seeds(
-        catalog_path, seeds, catalog_projects=catalog_projects
+    parent_fd = os.open(
+        catalog_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     )
-    if (
-        identity is not None
-        and hashlib.sha256(content.encode()).hexdigest() == identity[2]
-    ):
-        return None
+
+    def verify_parent() -> None:
+        if not os.path.samestat(
+            os.fstat(parent_fd), catalog_path.parent.stat(follow_symlinks=False)
+        ):
+            raise ValueError("Portfolio catalog directory changed.")
+
     replaced = False
     try:
-        with private_replacement_file(catalog_path.parent) as (fd, directory_fd):
+        verify_parent()
+        content, mode, identity = _prepare_catalog_seeds(
+            catalog_path, seeds, catalog_projects=catalog_projects
+        )
+        verify_parent()
+        if _catalog_snapshot(catalog_path, dir_fd=parent_fd)[1] != identity:
+            raise ValueError("Portfolio catalog changed while preparing the update.")
+        if (
+            identity is not None
+            and hashlib.sha256(content.encode()).hexdigest() == identity[2]
+        ):
+            return None
+        with private_replacement_file_at(parent_fd) as (fd, directory_fd):
             encoded = content.encode("utf-8")
             with os.fdopen(fd, "wb", closefd=False) as stream:
                 stream.write(encoded)
                 stream.flush()
-                metadata = copy_replacement_metadata(catalog_path, stream.fileno())
-                os.fsync(stream.fileno())
-            if _catalog_snapshot(catalog_path)[1] != identity:
-                raise ValueError(
-                    "Portfolio catalog changed while preparing the update."
+                metadata = copy_replacement_metadata(
+                    catalog_path.name, fd, dir_fd=parent_fd
                 )
+                os.fsync(fd)
             if before_write is not None:
                 before_write()
             from github_repo_auditor.queue_directory import (
@@ -513,18 +528,23 @@ def _merge_catalog_seeds_locked(
             )
 
             verify_pinned_queue_directory()
-            if _catalog_snapshot(catalog_path)[1] != identity:
+            verify_parent()
+            if _catalog_snapshot(catalog_path, dir_fd=parent_fd)[1] != identity:
                 raise OSError(
                     "Portfolio catalog changed before replacement; reconcile before retrying."
                 )
-            verify_replacement_metadata(catalog_path, metadata)
-            os.replace("replacement", catalog_path, src_dir_fd=directory_fd)
+            verify_replacement_metadata(catalog_path.name, metadata, dir_fd=parent_fd)
+            if verify_before_write is not None:
+                verify_before_write()
+            verify_parent()
+            os.replace(
+                "replacement",
+                catalog_path.name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=parent_fd,
+            )
             replaced = True
-            directory_fd = os.open(catalog_path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            os.fsync(parent_fd)
             return hashlib.sha256(encoded).hexdigest()
     except (OSError, ValueError) as error:
         if replaced:
@@ -536,13 +556,21 @@ def _merge_catalog_seeds_locked(
                 "Catalog was replaced but durability is uncertain; reconcile before retrying."
             ) from error
         raise
+    finally:
+        os.close(parent_fd)
 
 
 def _catalog_snapshot(
     path: Path,
+    *,
+    dir_fd: int | None = None,
 ) -> tuple[bytes | None, tuple[int, int, str, int] | None]:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(
+            path.name if dir_fd is not None else path,
+            os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=dir_fd,
+        )
     except FileNotFoundError:
         return None, None
     try:

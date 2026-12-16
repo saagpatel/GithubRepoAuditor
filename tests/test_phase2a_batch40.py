@@ -126,8 +126,11 @@ def test_bound_output_group_classifies_partial_effects(tmp_path, monkeypatch, fa
 def test_bound_burndown_partial_write_exits_79(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
-    (tmp_path / "ghas-alerts-user-now.json").write_text(
-        '{"repo":{"dependabot_details":[]}}'
+    (
+        tmp_path
+        / f"ghas-alerts-user-{datetime.datetime.now(datetime.timezone.utc).date().isoformat()}.json"
+    ).write_text(
+        '{"repo":{"dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}'
     )
     stem = f"security-burndown-user-{datetime.date.today().isoformat()}"
     md, js = Path(stem + ".md"), Path(stem + ".json")

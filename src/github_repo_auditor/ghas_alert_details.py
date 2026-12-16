@@ -61,6 +61,7 @@ def fetch_dependabot_details(
     token: str | None = None,
     cache: object = None,
     session: requests.Session | None = None,
+    strict_repositories: set[str] | None = None,
 ) -> dict[str, list[dict]]:
     """Fetch per-alert Dependabot detail for each repo, keyed by repo name.
 
@@ -94,6 +95,10 @@ def fetch_dependabot_details(
             alerts = _paginate(s, url, {"state": "open", "per_page": "100"})
             results[repo_name] = [_extract_detail(a) for a in alerts]
         except requests.HTTPError as exc:
+            if strict_repositories is not None and repo_name in strict_repositories:
+                raise ValueError(
+                    "Required Dependabot detail could not be collected."
+                ) from exc
             status = exc.response.status_code if exc.response is not None else None
             if status not in _EXPECTED_UNAVAILABLE_STATUSES:
                 # Static message only — no interpolated values (CodeQL contract)
@@ -101,9 +106,36 @@ def fetch_dependabot_details(
                     "Dependabot detail fetch unavailable for a repo (best-effort)"
                 )
             results[repo_name] = []
-        except Exception:
+        except Exception as exc:
+            if strict_repositories is not None and repo_name in strict_repositories:
+                raise ValueError(
+                    "Required Dependabot detail could not be collected."
+                ) from exc
             # Static message only — no interpolated values (CodeQL contract)
             logger.debug("Dependabot detail fetch failed for a repo (best-effort)")
             results[repo_name] = []
 
     return results
+
+
+def validate_bound_ghas_details(data: dict) -> None:
+    """Require explicit complete detail for each available Dependabot result."""
+    found = False
+    for entry in data.values():
+        if not isinstance(entry, dict):
+            raise ValueError("Bound GHAS evidence is malformed.")
+        counts = entry.get("dependabot")
+        if not isinstance(counts, dict) or counts.get("available") is not True:
+            continue
+        found = True
+        levels = [counts.get(level) for level in ("critical", "high", "medium", "low")]
+        details = entry.get("dependabot_details")
+        if (
+            any(type(count) is not int or count < 0 for count in levels)
+            or not isinstance(details, list)
+            or any(not isinstance(detail, dict) for detail in details)
+            or sum(levels) != len(details)
+        ):
+            raise ValueError("Bound Dependabot counts and details disagree.")
+    if not found:
+        raise ValueError("Bound GHAS evidence has no available Dependabot details.")

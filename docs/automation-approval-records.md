@@ -209,3 +209,54 @@ provide the output identity, queue and truth digests, and the reviewed plan
 digest for apply. Standalone execution remains available without these bindings. Unsupported
 queue contracts and unknown fields are refused before a write. Context previews
 validate the same pinned tree and local publication prerequisites as applies.
+
+### Private publication stages and recovery
+
+Bound truth publication keeps each stage in a private, descriptor-pinned
+`.ghra-publish-<random>` directory. The V3 journal records directory and file
+identities and content hashes. The publisher verifies these before replacement
+or recovery. Git ignores only the publisher's narrow directory namespace, and
+producer preflight separately rejects any inactive or unexpected entry in that
+namespace. A crash can therefore block desktop preflight even when Git reports a
+clean checkout.
+
+Stop competing refreshes before reconciliation. Preserve the journal, stages,
+original directory identities, and both workspace compatibility outputs. Inspect
+the journal and actual file hashes and permissions. Do not delete an unexplained
+stage or use a replacement directory. A missing, damaged, or legacy V1 journal
+requires manual reconciliation from retained evidence. An unexplained stage
+without a journal also requires operator inspection.
+
+For a valid V2 or V3 journal, the bound publisher's recovery helper can be run
+locally without producer preflight. Use the matching checkout and its Python
+environment. Run from the original output directory, supplying the independently
+verified output identity and canonical workspace path. The helper validates the
+journal and its targets before restoring backups. If it refuses, preserve the
+material and reconcile manually. The following is the recovery entrypoint,
+where `OUTPUT_ID` is the verified device:inode:birth-nanoseconds identity and
+`WORKSPACE` is the original canonical workspace directory.
+
+```python
+from pathlib import Path
+import os
+from github_repo_auditor.refresh_directory import pin_refresh_directory, pin_refresh_workspace
+from github_repo_auditor.portfolio_truth_publish import (
+    _recover_interrupted_publication, PORTFOLIO_COHORT_TRANSITION_FILENAME,
+)
+from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
+
+workspace = Path(os.environ["WORKSPACE"])
+allowed = {
+    Path(TRUTH_LATEST_FILENAME),
+    Path("project-registry.json"),
+    Path(PORTFOLIO_COHORT_TRANSITION_FILENAME),
+    workspace / "project-registry.md",
+    workspace / "PORTFOLIO-AUDIT-REPORT.md",
+}
+with pin_refresh_directory(os.environ["OUTPUT_ID"]), pin_refresh_workspace(workspace):
+    _recover_interrupted_publication(Path("."), allowed_targets=allowed)
+```
+
+Check the restored outputs and journal retirement before starting a fresh
+preview. This procedure only handles a validated local truth transaction. It
+does not establish any remote outcome or authorize another publication.

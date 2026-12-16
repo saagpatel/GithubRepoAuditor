@@ -1041,21 +1041,69 @@ class ProposalDigestRejected(ValueError):
 
 def verify_expected_truth(proposals_path: Path, expected: str) -> None:
     """Verify the exact displayed truth bytes through the pinned output directory."""
-    from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
+    import os
+    import stat
+
+    from github_repo_auditor.portfolio_truth_types import (
+        MAX_PORTFOLIO_TRUTH_BYTES,
+        TRUTH_LATEST_FILENAME,
+    )
     from github_repo_auditor.strict_json import load_unique_json
 
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise ProposalDigestRejected("Expected truth SHA-256 is invalid.")
     try:
-        payload, _ = read_regular_queue_snapshot(
+        name, directory_fd = queue_location(
             proposals_path.parent / TRUTH_LATEST_FILENAME
         )
-        if hashlib.sha256(payload).hexdigest() != expected:
-            raise ProposalDigestRejected(
-                "Displayed portfolio truth changed; reload and preview again."
-            )
-        if not isinstance(load_unique_json(payload), dict):
-            raise ValueError("Portfolio truth must be an object.")
+        fd = os.open(
+            name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd
+        )
+        try:
+            before = os.fstat(fd)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or before.st_nlink != 1
+                or before.st_size > MAX_PORTFOLIO_TRUTH_BYTES
+            ):
+                raise ValueError(
+                    "Portfolio truth is not a supported regular file or exceeds the size limit."
+                )
+            digest = hashlib.sha256()
+            chunks = []
+            size = 0
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                while chunk := stream.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_PORTFOLIO_TRUTH_BYTES:
+                        raise ValueError("Portfolio truth exceeds the size limit.")
+                    digest.update(chunk)
+                    chunks.append(chunk)
+            after = os.fstat(fd)
+            named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+
+            def identity(info):
+                return (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_mode,
+                    info.st_nlink,
+                    info.st_size,
+                    info.st_ctime_ns,
+                )
+
+            if identity(before) != identity(after) or identity(after) != identity(
+                named
+            ):
+                raise ValueError("Portfolio truth changed during verification.")
+            if digest.hexdigest() != expected:
+                raise ProposalDigestRejected(
+                    "Displayed portfolio truth changed; reload and preview again."
+                )
+            if not isinstance(load_unique_json(b"".join(chunks)), dict):
+                raise ValueError("Portfolio truth must be an object.")
+        finally:
+            os.close(fd)
     except (OSError, ValueError, RecursionError, UnicodeError) as error:
         raise ProposalDigestRejected(str(error)) from error
 
@@ -1234,6 +1282,7 @@ def _dispatch_proposal(
             seeds=build_catalog_seeds_for(project),
             dry_run=dry_run,
             before_mutation=before_mutation,
+            verify_before_write=verify_before_write,
             catalog_is_pinned=True,
             **(
                 {"resolve_plan": True, "expected_plan_sha256": expected_plan_sha256}

@@ -36,6 +36,7 @@ DERIVATION_POLICY_VERSION = "portfolio_attention.v3"
 # The published "latest" portfolio-truth artifact. The producer
 # (portfolio_truth_publish) writes it; every reader resolves it through
 # truth_latest_path() so the filename lives in exactly one place.
+MAX_PORTFOLIO_TRUTH_BYTES = 64 * 1024 * 1024
 TRUTH_LATEST_FILENAME = "portfolio-truth-latest.json"
 
 

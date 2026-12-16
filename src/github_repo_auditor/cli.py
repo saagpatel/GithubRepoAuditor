@@ -2715,7 +2715,7 @@ def _main(bound_argv: list[str] | None = None) -> None:
         pin_refresh_history,
     )
 
-    with pin_refresh_history(), guard_refresh_report_outputs():
+    with pin_refresh_history(), guard_refresh_report_outputs(args.username):
         _run_main_audit_cycle(args, config_inspection)
 
 

@@ -1209,6 +1209,7 @@ def _execute_catalog_seed(
     dry_run: bool = True,
     apply_seeds: Callable[[Path, dict[str, dict[str, str]]], None] | None = None,
     before_mutation: Callable[[], None] | None = None,
+    verify_before_write: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
     catalog_is_pinned: bool = False,
     resolve_plan: bool = False,
@@ -1315,6 +1316,7 @@ def _execute_catalog_seed(
             catalog_path,
             seeds,
             before_write=before_mutation,
+            verify_before_write=verify_before_write,
             catalog_projects=catalog_projects,
             catalog_is_pinned=catalog_is_pinned,
         )

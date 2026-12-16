@@ -176,10 +176,23 @@ def run_security_burndown_mode(args: Any) -> None:
     """Dispatch for `audit security-burndown <username>`."""
     output_dir = Path(args.output_dir)
     username = args.username
-    ghas_files = sorted(
-        output_dir.glob(f"ghas-alerts-{username}-*.json"),
-        key=lambda p: p.stat().st_mtime,
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        publication_read,
     )
+
+    bound = refresh_directory() is not None
+    if bound:
+        expected = (
+            output_dir
+            / f"ghas-alerts-{username}-{datetime.datetime.now(datetime.timezone.utc).date().isoformat()}.json"
+        )
+        ghas_files = [expected]
+    else:
+        ghas_files = sorted(
+            output_dir.glob(f"ghas-alerts-{username}-*.json"),
+            key=lambda p: p.stat().st_mtime,
+        )
     if not ghas_files:
         print_info(
             f"No ghas-alerts-{username}-*.json found in {output_dir}. "
@@ -188,14 +201,25 @@ def run_security_burndown_mode(args: Any) -> None:
         raise SystemExit(1)
     ghas_path = ghas_files[-1]
     try:
-        with ghas_path.open() as fh:
-            ghas_data = json.load(fh)
+        if bound:
+            ghas_data = json.loads(publication_read(ghas_path))
+        else:
+            with ghas_path.open() as fh:
+                ghas_data = json.load(fh)
     except Exception as exc:  # noqa: BLE001
         print_info(f"Could not read {ghas_path}: {exc}")
         raise SystemExit(1)
     if not isinstance(ghas_data, dict):
         print_info(f"{ghas_path} is not a name-keyed object — cannot build burndown.")
         raise SystemExit(1)
+    if bound:
+        from github_repo_auditor.ghas_alert_details import validate_bound_ghas_details
+
+        try:
+            validate_bound_ghas_details(ghas_data)
+        except ValueError as error:
+            print_info(str(error))
+            raise SystemExit(2) from error
     has_details = any(
         isinstance(entry.get("dependabot_details"), list)
         for entry in ghas_data.values()
@@ -207,11 +231,17 @@ def run_security_burndown_mode(args: Any) -> None:
             "Re-run `audit report <username> --ghas-alerts` to capture detail, "
             "then retry security-burndown."
         )
-        raise SystemExit(0)
+        from github_repo_auditor.refresh_directory import refresh_directory
+
+        raise SystemExit(2 if refresh_directory() is not None else 0)
     report = build_security_burndown(ghas_data)
     markdown = render_burndown_markdown(report)
     print(markdown)
-    today = datetime.date.today().isoformat()
+    today = (
+        datetime.datetime.now(datetime.timezone.utc).date()
+        if bound
+        else datetime.date.today()
+    ).isoformat()
     out_path = output_dir / f"security-burndown-{username}-{today}.md"
     json_path = output_dir / f"security-burndown-{username}-{today}.json"
     from github_repo_auditor.refresh_directory import (

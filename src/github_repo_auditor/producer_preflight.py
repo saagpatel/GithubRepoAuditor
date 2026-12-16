@@ -457,6 +457,23 @@ def _git(
         return result.returncode, result.stdout
 
     if args[0] == "status":
+        # Git ignores only the publisher's narrow private namespace. Never
+        # accept unrelated entries in that namespace as a clean worktree.
+        from github_repo_auditor.refresh_directory import verify_owned_stage_directory
+
+        for directory in (repo_root, repo_root / "output"):
+            if not directory.exists():
+                continue
+            if directory.is_symlink() or not directory.is_dir():
+                raise ValueError("Producer output directory is linked or invalid.")
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.startswith(
+                        ".ghra-publish-"
+                    ) and not verify_owned_stage_directory(Path(entry.path)):
+                        raise ValueError(
+                            "Unexpected private publication stage in producer checkout."
+                        )
         # check-attr renders literal driver names "unset" and "unspecified"
         # identically to its state labels. Reject configured drivers with
         # either name before interpreting those labels.

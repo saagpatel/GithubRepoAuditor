@@ -1324,7 +1324,10 @@ def _write_report_outputs(
             print_info(f"Vulnerability report: {vuln_path}")
 
     if getattr(args, "ghas_alerts", False) or getattr(args, "vuln_check", False):
-        from github_repo_auditor.ghas_alert_details import fetch_dependabot_details
+        from github_repo_auditor.ghas_alert_details import (
+            fetch_dependabot_details,
+            validate_bound_ghas_details,
+        )
         from github_repo_auditor.ghas_alerts import (
             fetch_ghas_alerts,
             format_ghas_summary,
@@ -1340,13 +1343,44 @@ def _write_report_outputs(
         # fetch_dependabot_details paginates the same endpoint as fetch_ghas_alerts
         # but lives in a separate module to keep ghas_alerts.py byte-identical to
         # main (editing it triggers ruff-format reflows that CodeQL flags).
+        from github_repo_auditor.refresh_directory import refresh_directory
+
+        bound = refresh_directory() is not None
+        required = (
+            {
+                name
+                for name, entry in ghas_data.items()
+                if isinstance(entry.get("dependabot"), dict)
+                and entry["dependabot"].get("available") is True
+            }
+            if bound
+            else set()
+        )
+        if bound and not required:
+            raise ValueError("Bound report requires available Dependabot detail.")
+        detail_options = {"strict_repositories": required} if bound else {}
         dep_details = fetch_dependabot_details(
             report_data.get("audits", []),
             token=ghas_token,
             cache=cache,
+            **detail_options,
         )
+        if bound:
+            for name in required:
+                counts = ghas_data[name]["dependabot"]
+                total = sum(
+                    counts.get(level, 0)
+                    for level in ("critical", "high", "medium", "low")
+                )
+                if name not in dep_details or len(dep_details[name]) != total:
+                    raise ValueError(
+                        "Bound report Dependabot counts and details disagree."
+                    )
         for repo_name in ghas_data:
-            ghas_data[repo_name]["dependabot_details"] = dep_details.get(repo_name, [])
+            if not bound or repo_name in required:
+                ghas_data[repo_name]["dependabot_details"] = dep_details.get(
+                    repo_name, []
+                )
         print_info(format_ghas_summary(ghas_data))
         if ghas_data:
             ghas_path = (
@@ -1355,7 +1389,13 @@ def _write_report_outputs(
             )
             from github_repo_auditor.refresh_directory import write_refresh_text
 
-            write_refresh_text(ghas_path, json.dumps(ghas_data, indent=2, default=str))
+            content = json.dumps(ghas_data, indent=2, default=str)
+            if bound:
+                validate_bound_ghas_details(ghas_data)
+            write_refresh_text(ghas_path, content)
+            from github_repo_auditor.refresh_directory import mark_refresh_ghas_written
+
+            mark_refresh_ghas_written(ghas_path, content.encode("utf-8"))
             print_info(f"GHAS alerts report: {ghas_path}")
 
     if getattr(args, "ossf_scorecard", False):

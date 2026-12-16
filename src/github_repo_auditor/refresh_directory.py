@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import hashlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -18,6 +19,7 @@ from github_repo_auditor.queue_directory import parse_output_identity
 
 _REFRESH = ContextVar("refresh_output_directory", default=None)
 _STAGED = ContextVar("refresh_staged_metadata", default=None)
+_STAGE_DIRS = ContextVar("refresh_stage_directories", default=None)
 _HISTORY = ContextVar("refresh_history_directory", default=None)
 _REPORT_EFFECTS = ContextVar("refresh_report_effects", default=None)
 
@@ -27,15 +29,39 @@ class RefreshOutputUncertain(RuntimeError):
 
 
 @contextmanager
-def guard_refresh_report_outputs():
+def guard_refresh_report_outputs(username: str | None = None):
     """Track the legacy report writer's potentially partial output sequence."""
     if _REFRESH.get() is None:
         yield
         return
-    state = [False]
+    state = [False, None]
     token = _REPORT_EFFECTS.set(state)
+
+    def verify_ghas():
+        if username is None:
+            return
+        from datetime import datetime, timezone
+
+        expected = Path(
+            f"ghas-alerts-{username}-{datetime.now(timezone.utc).date().isoformat()}.json"
+        )
+        if (
+            state[1] is None
+            or state[1][0] != expected
+            or not publication_exists(expected)
+        ):
+            raise ValueError("Bound report did not publish its expected GHAS output.")
+        if hashlib.sha256(publication_read(expected)).hexdigest() != state[1][1]:
+            raise ValueError("Bound report GHAS output changed after publication.")
+
     try:
-        yield
+        try:
+            yield
+        except SystemExit as error:
+            if error.code in (None, 0):
+                verify_ghas()
+            raise
+        verify_ghas()
     except (Exception, SystemExit) as error:
         if isinstance(error, SystemExit) and error.code in (None, 0):
             raise
@@ -46,6 +72,13 @@ def guard_refresh_report_outputs():
         raise
     finally:
         _REPORT_EFFECTS.reset(token)
+
+
+def mark_refresh_ghas_written(path: Path, content: bytes) -> None:
+    """Record the GHAS artifact actually installed by this report invocation."""
+    state = _REPORT_EFFECTS.get()
+    if state is not None:
+        state[1] = (path, hashlib.sha256(content).hexdigest())
 
 
 def mark_refresh_report_outputs_started() -> None:
@@ -63,6 +96,8 @@ def pin_refresh_directory(expected: str):
     fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     token = None
     staged_token = None
+    dirs_token = None
+    stage_dirs = {}
     try:
         if (
             _descriptor_identity(fd) != identity
@@ -71,9 +106,14 @@ def pin_refresh_directory(expected: str):
             raise ValueError("Refresh output directory identity changed.")
         token = _REFRESH.set((named, fd, identity))
         staged_token = _STAGED.set({})
+        dirs_token = _STAGE_DIRS.set(stage_dirs)
         require_refresh_directory()
         yield
     finally:
+        for stage_fd in stage_dirs.values():
+            os.close(stage_fd)
+        if dirs_token is not None:
+            _STAGE_DIRS.reset(dirs_token)
         if staged_token is not None:
             _STAGED.reset(staged_token)
         if token is not None:
@@ -179,13 +219,99 @@ def require_refresh_directory() -> None:
         raise ValueError("Refresh output directory identity changed.")
 
 
+_STAGE_NAME = re.compile(r"\.ghra-publish-[0-9a-f]{32}")
+
+
+def _stage_directory(path: Path, *, create: bool = False) -> tuple[int, int, str]:
+    """Open a private transaction directory relative to its pinned parent."""
+    from github_repo_auditor.replacement_metadata import require_private_access
+
+    if not _STAGE_NAME.fullmatch(path.name):
+        raise ValueError("Invalid publication stage directory.")
+    parent = path.parent
+    output = _REFRESH.get()
+    workspace = _WORKSPACE.get()
+    history = _HISTORY.get()
+    require_refresh_directory()
+    require_refresh_workspace()
+    require_refresh_history()
+    if output is not None and parent in {Path("."), output[0]}:
+        parent_fd = output[1]
+    elif workspace is not None and parent == workspace[0]:
+        parent_fd = workspace[1]
+    elif history is not None and parent == Path("history"):
+        parent_fd = history[0]
+    else:
+        parent_fd = None
+    if parent_fd is None:
+        raise ValueError("A pinned stage parent is required.")
+    dirs = _STAGE_DIRS.get()
+    if dirs is None:
+        raise ValueError("A pinned refresh is required.")
+    if create:
+        os.mkdir(path.name, 0o700, dir_fd=parent_fd)
+    fd = dirs.get(path)
+    if fd is None:
+        fd = os.open(
+            path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+        try:
+            require_private_access(fd, directory=True)
+        except BaseException:
+            os.close(fd)
+            raise
+        dirs[path] = fd
+    observed = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if not os.path.samestat(observed, os.fstat(fd)):
+        raise ValueError("Publication stage directory changed.")
+    require_private_access(fd, directory=True)
+    if create:
+        os.fsync(parent_fd)
+    return fd, parent_fd, path.name
+
+
+def stage_fingerprint(path: Path) -> list[int] | None:
+    """Return the private stage's durable directory and file identity."""
+    if not _STAGE_NAME.fullmatch(path.parent.name):
+        return None
+    fd, _, _ = _stage_directory(path.parent)
+    info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+    directory = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Publication stage is not a regular private file.")
+    return [
+        directory.st_dev,
+        directory.st_ino,
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        info.st_gid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_ctime_ns,
+    ]
+
+
+def verified_stage_binding(path: Path) -> tuple[list[int], str]:
+    """Return the original stage binding only after checking its current bytes."""
+    staged = _STAGED.get()
+    if staged is None or path not in staged:
+        raise ValueError("Publication stage has no original binding.")
+    _, _, _, _, fingerprint, digest = staged[path]
+    if (
+        stage_fingerprint(path) != fingerprint
+        or hashlib.sha256(publication_read(path)).hexdigest() != digest
+    ):
+        raise ValueError("Publication stage content or identity changed.")
+    return fingerprint, digest
+
+
 def stage_refresh_bytes(
     target: Path, content: bytes, *, metadata_source: Path | None = None
 ) -> Path:
-    """Stage privately, preserving and verifying the destination access controls."""
+    """Keep a private, descriptor-relative stage until durable retirement."""
     from github_repo_auditor.replacement_metadata import (
         copy_replacement_metadata,
-        private_replacement_file_at,
         verify_replacement_metadata,
     )
 
@@ -193,8 +319,17 @@ def stage_refresh_bytes(
     if parent_fd is None or not isinstance(name, str):
         raise ValueError("A pinned publication directory is required.")
     publication_exists(target)
-    staged = target.parent / f".{target.name}.{uuid4().hex}.tmp"
-    with private_replacement_file_at(parent_fd) as (fd, private_fd):
+    directory = target.parent / (".ghra-publish-" + uuid4().hex)
+    private_fd, _, _ = _stage_directory(directory, create=True)
+    staged = directory / target.name
+    fd = None
+    try:
+        fd = os.open(
+            name,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=private_fd,
+        )
         with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(content)
             stream.flush()
@@ -209,18 +344,27 @@ def stage_refresh_bytes(
                 raise OSError("Publication backup metadata is unavailable.")
             verify_replacement_metadata(source_name, source_metadata, dir_fd=source_fd)
         os.fsync(fd)
+        os.fsync(private_fd)
         verify_replacement_metadata(name, target_metadata, dir_fd=parent_fd)
-        publication_location(target)
-        os.link(
-            "replacement",
-            staged.name,
-            src_dir_fd=private_fd,
-            dst_dir_fd=parent_fd,
-            follow_symlinks=False,
+        fingerprint = stage_fingerprint(staged)
+        _STAGED.get()[staged] = (
+            target,
+            target_metadata,
+            metadata_source,
+            source_metadata,
+            fingerprint,
+            hashlib.sha256(content).hexdigest(),
         )
-        os.unlink("replacement", dir_fd=private_fd)
-    _STAGED.get()[staged] = (target, target_metadata, metadata_source, source_metadata)
-    return staged
+        return staged
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+            fd = None
+        publication_unlink(staged)
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def write_refresh_text(path: Path, content: str) -> None:
@@ -242,6 +386,7 @@ def replace_refresh_and_sync(staged: Path, path: Path) -> None:
         publication_replace(staged, path)
         replaced = True
         publication_sync(path.parent)
+        publication_unlink(staged)
     except (OSError, ValueError) as error:
         if replaced:
             raise RefreshOutputUncertain(
@@ -395,6 +540,11 @@ def publication_location(path: Path) -> tuple[str | Path, int | None]:
     require_refresh_directory()
     require_refresh_workspace()
     require_refresh_history()
+    if _STAGE_NAME.fullmatch(path.parent.name):
+        fd, _, _ = _stage_directory(path.parent)
+        if path.name in {"", ".", ".."}:
+            raise ValueError("Invalid publication stage name.")
+        return path.name, fd
     history = _HISTORY.get()
     if (
         history is not None
@@ -463,9 +613,19 @@ def publication_replace(source: Path, target: Path) -> None:
     if staged is not None and source in staged:
         from github_repo_auditor.replacement_metadata import verify_replacement_metadata
 
-        expected_target, target_metadata, metadata_source, source_metadata = staged[
-            source
-        ]
+        (
+            expected_target,
+            target_metadata,
+            metadata_source,
+            source_metadata,
+            fingerprint,
+            digest,
+        ) = staged[source]
+        if (
+            stage_fingerprint(source) != fingerprint
+            or hashlib.sha256(publication_read(source)).hexdigest() != digest
+        ):
+            raise ValueError("Publication stage content or identity changed.")
         if expected_target != target:
             raise ValueError("Publication stage belongs to another target.")
         verify_replacement_metadata(target_name, target_metadata, dir_fd=target_fd)
@@ -483,7 +643,27 @@ def publication_unlink(path: Path) -> None:
         path.unlink(missing_ok=True)
         return
     if publication_exists(path):
+        staged = _STAGED.get()
+        if staged is not None and path in staged:
+            _, _, _, _, fingerprint, digest = staged[path]
+            if (
+                stage_fingerprint(path) != fingerprint
+                or hashlib.sha256(publication_read(path)).hexdigest() != digest
+            ):
+                raise ValueError("Changed publication stage must be preserved.")
         os.unlink(name, dir_fd=fd)
+    if _STAGE_NAME.fullmatch(path.parent.name):
+        directory = path.parent
+        stage_fd, parent_fd, dirname = _stage_directory(directory)
+        if os.listdir(stage_fd):
+            raise ValueError("Publication stage contains unexpected entries.")
+        os.fsync(stage_fd)
+        os.rmdir(dirname, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        _STAGE_DIRS.get().pop(directory)
+        os.close(stage_fd)
+        if _STAGED.get() is not None:
+            _STAGED.get().pop(path, None)
 
 
 def publication_sync(directory: Path) -> None:
@@ -493,6 +673,11 @@ def publication_sync(directory: Path) -> None:
         require_refresh_directory()
         require_refresh_workspace()
         require_refresh_history()
+        if _STAGE_NAME.fullmatch(directory.name):
+            fd, parent_fd, _ = _stage_directory(directory)
+            os.fsync(fd)
+            os.fsync(parent_fd)
+            return
         history = _HISTORY.get()
         if history is not None and directory == Path("history"):
             os.fsync(history[0])
@@ -509,3 +694,24 @@ def publication_sync(directory: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def active_stage_directories() -> set[Path]:
+    """Return only private directories opened by this refresh."""
+    return set((_STAGE_DIRS.get() or {}).keys())
+
+
+def verify_owned_stage_directory(path: Path) -> bool:
+    """Verify an ignored checkout directory belongs to this active transaction."""
+    dirs = _STAGE_DIRS.get() or {}
+    for owned in dirs:
+        if owned.absolute() != path.absolute():
+            continue
+        fd, _, _ = _stage_directory(owned)
+        expected = {
+            stage.name for stage in (_STAGED.get() or {}) if stage.parent == owned
+        }
+        if not set(os.listdir(fd)) <= expected:
+            raise ValueError("Publication stage contains unexpected entries.")
+        return True
+    return False

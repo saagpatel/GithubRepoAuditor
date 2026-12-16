@@ -59,3 +59,8 @@ build/
 
 # Clone-local uv toolchain (see README Prerequisites)
 .uv-tool/
+
+# Private, descriptor-pinned refresh transaction stages. Producer preflight
+# separately verifies every entry in this namespace belongs to the active run.
+/.ghra-publish-*/
+/output/.ghra-publish-*/

@@ -208,12 +208,21 @@ def test_bound_journal_rejects_before_any_recovery(tmp_path, monkeypatch, damage
         elif damage == "target":
             target.write_text("unrelated")
         journal.write_text(json.dumps(data))
-        before = {p.name: p.read_bytes() for p in out.iterdir()}
-        with pytest.raises(publish.PortfolioTruthPublishError):
+        from github_repo_auditor.refresh_directory import RefreshOutputUncertain
+
+        def contents():
+            return {
+                str(p.relative_to(out)): p.read_bytes()
+                for p in out.rglob("*")
+                if p.is_file()
+            }
+
+        before = contents()
+        with pytest.raises(RefreshOutputUncertain):
             publish._recover_interrupted_publication(
                 Path("."), allowed_targets={target}
             )
-        assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+        assert contents() == before
 
 
 def test_bound_journal_recovers_verified_content(tmp_path, monkeypatch):
@@ -611,7 +620,11 @@ def test_workspace_replacement_never_redirects_publication_or_recovery(
         workspace.rename(tmp_path / "original-workspace")
         workspace.mkdir()
         registry.write_text("replacement")
-        with pytest.raises(ValueError, match="workspace directory identity changed"):
+        from github_repo_auditor.refresh_directory import RefreshOutputUncertain
+
+        with pytest.raises(
+            RefreshOutputUncertain, match="workspace directory identity changed"
+        ):
             publish._recover_interrupted_publication(
                 Path("."), allowed_targets={registry}
             )
