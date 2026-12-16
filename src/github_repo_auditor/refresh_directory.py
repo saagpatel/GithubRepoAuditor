@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -127,3 +128,168 @@ def validate_refresh_output_tree() -> None:
                     raise ValueError(
                         "Bound refresh refuses linked or nonregular output."
                     )
+
+
+def require_refresh_destination(path: Path) -> None:
+    """Refuse linked workspace destinations in a bound publication."""
+    if _REFRESH.get() is None or not path.is_absolute():
+        return
+    require_refresh_directory()
+    if path.resolve() != path:
+        raise ValueError("Bound refresh requires canonical nonlinked destinations.")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Bound refresh refuses linked or nonregular destinations.")
+
+
+_WORKSPACE = ContextVar("refresh_workspace_directory", default=None)
+
+
+@contextmanager
+def pin_refresh_workspace(path: Path, *, registry=None, report=None, legacy=None):
+    """Pin the two compatibility outputs alongside the reviewed output directory."""
+    if _REFRESH.get() is None:
+        yield
+        return
+    if not path.is_absolute() or str(path.resolve(strict=True)) != str(path):
+        raise ValueError("Bound refresh requires a canonical workspace directory.")
+    expected_registry = path / "project-registry.md"
+    expected_report = path / "PORTFOLIO-AUDIT-REPORT.md"
+    if (
+        registry is not None
+        and registry != expected_registry
+        or report is not None
+        and report != expected_report
+        or legacy is not None
+        and legacy != expected_registry
+    ):
+        raise ValueError("Bound refresh requires the standard workspace output paths.")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    token = None
+    try:
+        identity = _descriptor_identity(fd)
+        if local_project_identity(str(path)) != identity:
+            raise ValueError("Refresh workspace directory identity changed.")
+        token = _WORKSPACE.set((path, fd, identity))
+        require_refresh_workspace()
+        # Validate both existing destinations before reading or publishing either.
+        publication_exists(expected_registry)
+        publication_exists(expected_report)
+        yield
+    finally:
+        if token is not None:
+            _WORKSPACE.reset(token)
+        os.close(fd)
+
+
+def refresh_workspace():
+    return _WORKSPACE.get()
+
+
+def require_refresh_workspace() -> None:
+    pin = _WORKSPACE.get()
+    if pin is not None:
+        path, fd, identity = pin
+        if (
+            _descriptor_identity(fd) != identity
+            or local_project_identity(str(path)) != identity
+        ):
+            raise ValueError("Refresh workspace directory identity changed.")
+
+
+def publication_location(path: Path) -> tuple[str | Path, int | None]:
+    output = _REFRESH.get()
+    if output is None:
+        return path, None
+    require_refresh_directory()
+    require_refresh_workspace()
+    if path.parent == Path(".") and not path.is_absolute():
+        return path.name, output[1]
+    if path.is_absolute() and path.parent == output[0]:
+        return path.name, output[1]
+    workspace = _WORKSPACE.get()
+    if (
+        workspace is not None
+        and path.is_absolute()
+        and path.parent == workspace[0]
+        and (
+            path.name in {"project-registry.md", "PORTFOLIO-AUDIT-REPORT.md"}
+            or re.fullmatch(
+                r"\.(?:project-registry\.md|PORTFOLIO-AUDIT-REPORT\.md)\.[0-9a-f]{32}\.tmp",
+                path.name,
+            )
+        )
+    ):
+        return path.name, workspace[1]
+    raise ValueError("Publication path is outside the pinned directories.")
+
+
+def publication_exists(path: Path) -> bool:
+    name, fd = publication_location(path)
+    if fd is None:
+        return path.exists()
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Bound refresh refuses linked or nonregular destinations.")
+    return True
+
+
+def publication_read(path: Path) -> bytes:
+    name, fd = publication_location(path)
+    if fd is None:
+        return path.read_bytes()
+    opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        info = os.fstat(opened)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Bound refresh refuses linked or nonregular destinations.")
+        with os.fdopen(opened, "rb", closefd=False) as stream:
+            return stream.read()
+    finally:
+        os.close(opened)
+
+
+def publication_replace(source: Path, target: Path) -> None:
+    source_name, source_fd = publication_location(source)
+    target_name, target_fd = publication_location(target)
+    if source_fd is None and target_fd is None:
+        source.replace(target)
+        return
+    publication_exists(source)
+    publication_exists(target)
+    os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+
+
+def publication_unlink(path: Path) -> None:
+    name, fd = publication_location(path)
+    if fd is None:
+        path.unlink(missing_ok=True)
+        return
+    if publication_exists(path):
+        os.unlink(name, dir_fd=fd)
+
+
+def publication_sync(directory: Path) -> None:
+    output = _REFRESH.get()
+    workspace = _WORKSPACE.get()
+    if output is not None:
+        require_refresh_directory()
+        require_refresh_workspace()
+        if directory == Path(".") or directory == output[0]:
+            os.fsync(output[1])
+            return
+        if workspace is not None and directory == workspace[0]:
+            os.fsync(workspace[1])
+            return
+        raise ValueError("Publication directory is outside the pinned directories.")
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)

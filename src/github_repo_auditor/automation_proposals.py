@@ -981,7 +981,17 @@ def parse_proposals_bytes(
             raise ValueError("Unsupported proposal queue contract; writes are refused.")
         fields = set(AutomationProposal.__dataclass_fields__)
         for entry in data["proposals"]:
-            if not isinstance(entry, dict) or set(entry) != fields:
+            if (
+                not isinstance(entry, dict)
+                or set(entry) - fields
+                or fields
+                - set(entry)
+                - {
+                    "github_repository_id",
+                    "local_project_identity",
+                    "local_project_path",
+                }
+            ):
                 raise ValueError("Unsupported proposal fields; writes are refused.")
             if any(
                 not isinstance(value, str)

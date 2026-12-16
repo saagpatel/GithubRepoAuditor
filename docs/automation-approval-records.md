@@ -160,21 +160,30 @@ DEV:INO:BIRTH_NS`. The caller must start each phase with the reviewed output
 directory as its working directory and pass `--output-dir .`. The supported
 phases are `report USER --ghas-alerts`, `security-burndown USER`, and
 `--portfolio-truth --portfolio-truth-include-security USER`. Absolute paths may
-be supplied for the checkout configuration, workspace, catalog and the two
-workspace report destinations. A bound refresh rejects additional actions and
+be supplied for the checkout configuration, workspace and catalog. The two
+compatibility outputs are restricted to `project-registry.md` and
+`PORTFOLIO-AUDIT-REPORT.md` directly under the canonical workspace root.
+A bound refresh rejects additional actions and
 configuration options except boolean `skip_forks`, `skip_archived`,
 `verbose` and `summary`. Configuration is never implicitly loaded from the
 output directory.
 
 The directory identity includes its native creation time. The process pins the
-directory and checks its name and identity before output operations. Existing
+directory and checks its name and identity before output operations. Truth
+publication also pins the workspace directory, using descriptor-relative I/O
+for both compatibility outputs. Existing
 linked or nonregular output entries, and output trees exceeding 20,000 entries
 or eight directory levels, are refused. The truth publication journal binds
-its output identity and the staged and backup content hashes. Bound refresh
+both directory identities and the staged and backup content hashes. Bound refresh
 refuses legacy journals without this evidence. An operator must reconcile
 those journals before resuming. The output directory and workspace report
 destinations must be controlled by the operator. Concurrent hostile processes
 running as the same OS user remain outside the local trust model.
+
+Legacy proposal rows may omit the local path, local identity and GitHub
+repository ID. Explicit approval requires fresh evidence where applicable.
+An existing receipt that cannot be verified against its subject requires
+operator reconciliation.
 
 Direct workflow execution pins the queue directory at entry. A digest-only
 in-process caller receives continuity from entry, while the desktop CLI

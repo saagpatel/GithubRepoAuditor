@@ -865,14 +865,28 @@ def _discover_nested_projects(
 
 
 def load_legacy_registry_rows(path: Path | None) -> dict[str, dict[str, str]]:
-    if path is None or not path.is_file():
+    from github_repo_auditor.refresh_directory import (
+        publication_exists,
+        publication_read,
+        refresh_workspace,
+    )
+
+    if path is None:
         return {}
+    if refresh_workspace() is not None:
+        if not publication_exists(path):
+            return {}
+        content = publication_read(path).decode("utf-8", errors="replace")
+    else:
+        if not path.is_file():
+            return {}
+        content = path.read_text(errors="replace")
 
     rows: dict[str, dict[str, str]] = {}
     section = ""
     header: list[str] = []
 
-    for raw_line in path.read_text(errors="replace").splitlines():
+    for raw_line in content.splitlines():
         line = raw_line.strip()
         if line.startswith("## "):
             section = line[3:].strip()

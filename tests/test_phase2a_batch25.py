@@ -488,3 +488,149 @@ def test_failed_queue_write_restores_only_own_revocation(state, monkeypatch):
         main()
     assert queue.read_bytes() == original_queue
     assert proposals.read_approval_receipt(queue, item.proposal_id) == original_receipt
+
+
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("status", ["pending", "approved"])
+def test_legacy_omissions_remain_withdrawable_or_freshly_approvable(
+    state, monkeypatch, bound, status
+):
+    from github_repo_auditor.cli import main
+    from github_repo_auditor.github_identity import github_repository_id
+
+    del github_repository_id
+    monkeypatch.setattr(
+        "github_repo_auditor.github_identity.github_repository_id", lambda *a: "123"
+    )
+    item = replace(approved(), status=status)
+    row = item.to_dict()
+    for key in ("github_repository_id", "local_project_identity", "local_project_path"):
+        del row[key]
+    queue = state / "pending-proposals.json"
+    queue.write_text(
+        json.dumps({"contract_version": proposals.CONTRACT_VERSION, "proposals": [row]})
+    )
+    raw = queue.read_bytes()
+    flags = [
+        "--approve-proposal" if status == "pending" else "--reject-proposal",
+        item.proposal_id,
+    ]
+    if bound:
+        flags += [
+            "--expected-proposals-sha256",
+            hashlib.sha256(raw).hexdigest(),
+            "--expected-output-identity",
+            identity_arg(state),
+        ]
+    monkeypatch.setattr(
+        sys, "argv", ["audit", "user", "--output-dir", str(state), *flags]
+    )
+    main()
+    result = proposals.load_proposals(queue)[0]
+    assert result.status == ("approved" if status == "pending" else "pending")
+    assert result.github_repository_id == ("123" if status == "pending" else "")
+    assert result.local_project_path == "" and result.local_project_identity is None
+
+
+def test_legacy_name_only_catalog_cannot_be_approved(state, monkeypatch):
+    from github_repo_auditor.cli import main
+
+    item = replace(
+        approved(),
+        action_type=proposals.ACTION_CATALOG_SEED,
+        proposal_id="catalog-seed:Repo",
+        repo_full_name="",
+        status="pending",
+    )
+    row = item.to_dict()
+    for key in ("github_repository_id", "local_project_identity", "local_project_path"):
+        del row[key]
+    queue = state / "pending-proposals.json"
+    raw = json.dumps(
+        {"contract_version": proposals.CONTRACT_VERSION, "proposals": [row]}
+    ).encode()
+    queue.write_bytes(raw)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "user",
+            "--output-dir",
+            str(state),
+            "--approve-proposal",
+            item.proposal_id,
+            "--expected-proposals-sha256",
+            hashlib.sha256(raw).hexdigest(),
+            "--expected-output-identity",
+            identity_arg(state),
+        ],
+    )
+    with pytest.raises(SystemExit):
+        main()
+    assert queue.read_bytes() == raw
+    assert proposals.read_approval_receipt(queue, item.proposal_id) is None
+
+
+def test_workspace_replacement_never_redirects_publication_or_recovery(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor.refresh_directory import (
+        pin_refresh_workspace,
+        publication_replace,
+        publication_read,
+    )
+
+    out = tmp_path / "output"
+    workspace = tmp_path / "workspace"
+    out.mkdir()
+    workspace.mkdir()
+    registry = workspace / "project-registry.md"
+    registry.write_text("old")
+    identity = identity_arg(out)
+    monkeypatch.chdir(out)
+    with pin_refresh_directory(identity), pin_refresh_workspace(workspace):
+        stage = publish._stage_text(registry, "new")
+        backup = publish._stage_bytes(registry, publication_read(registry))
+        journal = Path(publish._PUBLISH_JOURNAL_NAME)
+        publish._write_publish_journal(
+            journal, temp_files={registry: stage}, backups={registry: backup}
+        )
+        publication_replace(stage, registry)
+        workspace.rename(tmp_path / "original-workspace")
+        workspace.mkdir()
+        registry.write_text("replacement")
+        with pytest.raises(ValueError, match="workspace directory identity changed"):
+            publish._recover_interrupted_publication(
+                Path("."), allowed_targets={registry}
+            )
+        assert registry.read_text() == "replacement"
+        workspace.rename(tmp_path / "replacement-workspace")
+        (tmp_path / "original-workspace").rename(workspace)
+        publish._recover_interrupted_publication(Path("."), allowed_targets={registry})
+    assert registry.read_text() == "old"
+    assert (
+        tmp_path / "replacement-workspace" / registry.name
+    ).read_text() == "replacement"
+
+
+def test_workspace_rejects_linked_and_nonstandard_destinations(tmp_path, monkeypatch):
+    from github_repo_auditor.refresh_directory import pin_refresh_workspace
+
+    out = tmp_path / "output"
+    workspace = tmp_path / "workspace"
+    out.mkdir()
+    workspace.mkdir()
+    other = tmp_path / "other"
+    other.write_text("keep")
+    (workspace / "project-registry.md").symlink_to(other)
+    identity = identity_arg(out)
+    monkeypatch.chdir(out)
+    with pin_refresh_directory(identity):
+        with pytest.raises(ValueError, match="linked"):
+            with pin_refresh_workspace(workspace):
+                pytest.fail("linked destination accepted")
+        with pytest.raises(ValueError, match="standard workspace"):
+            with pin_refresh_workspace(workspace, report=tmp_path / "elsewhere"):
+                pytest.fail("external destination accepted")
+    assert other.read_text() == "keep"

@@ -187,11 +187,6 @@ def _add_global_flags(parser: argparse.ArgumentParser) -> None:
         help="Directory for output files (default: output/)",
     )
     parser.add_argument(
-        "--expected-refresh-output-identity",
-        metavar="DEV:INO:BIRTH_NS",
-        help="Pin the physical output directory for bounded portfolio refresh",
-    )
-    parser.add_argument(
         "--config",
         default=None,
         help="Path to audit-config.yaml (default: ./audit-config.yaml if exists)",
@@ -551,6 +546,11 @@ def _build_report_subparser(subparsers: argparse._SubParsersAction) -> None:  # 
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _add_global_flags(p)
+    p.add_argument(
+        "--expected-refresh-output-identity",
+        metavar="DEV:INO:BIRTH_NS",
+        help="Pin the physical output directory for a bounded portfolio refresh",
+    )
     p.add_argument(
         "--portfolio-truth",
         action="store_true",
@@ -2505,7 +2505,15 @@ def _main() -> None:
         return
 
     if portfolio_truth_mode:
-        _run_portfolio_truth_mode(args)
+        from github_repo_auditor.refresh_directory import pin_refresh_workspace
+
+        with pin_refresh_workspace(
+            Path(args.workspace_root),
+            registry=args.registry_output,
+            report=args.portfolio_report_output,
+            legacy=args.registry,
+        ):
+            _run_portfolio_truth_mode(args)
         return
     if portfolio_context_recovery_mode:
         _run_portfolio_context_recovery_mode(args)
