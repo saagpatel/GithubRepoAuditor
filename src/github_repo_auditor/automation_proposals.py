@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import stat
 import tempfile
 import hashlib
@@ -32,9 +31,11 @@ from typing import Any, Iterable
 from github_repo_auditor.portfolio_automation import AutomationCandidate
 from github_repo_auditor.local_identity import (
     local_project_identity,
+    readable_local_identity,
     require_local_identity,
     valid_local_identity,
 )
+from github_repo_auditor.github_identity import valid_github_id
 from github_repo_auditor.replacement_metadata import (
     copy_replacement_metadata,
     private_replacement_file,
@@ -185,8 +186,8 @@ def _approval_subject(
                 raise ProposalApprovalError(
                     "Local project identity is missing; propose again."
                 )
-    if proposal.action_type == ACTION_CONTEXT_PR and not re.fullmatch(
-        r"[1-9][0-9]*", proposal.github_repository_id
+    if proposal.action_type == ACTION_CONTEXT_PR and not valid_github_id(
+        proposal.github_repository_id
     ):
         raise ProposalApprovalError(
             "GitHub repository identity is missing; approve again."
@@ -680,7 +681,7 @@ class AutomationProposal:
             execution_ref=str(data.get("execution_ref", "")),
             local_project_path=str(data.get("local_project_path", "")),
             local_project_identity=data.get("local_project_identity")
-            if valid_local_identity(data.get("local_project_identity"))
+            if readable_local_identity(data.get("local_project_identity"))
             else None,
             github_repository_id=data.get("github_repository_id", "")
             if isinstance(data.get("github_repository_id", ""), str)
@@ -1012,8 +1013,8 @@ def require_approved(
             )
         except (OSError, ValueError) as error:
             raise ProposalApprovalError(str(error)) from error
-    if proposal.action_type == ACTION_CONTEXT_PR and not re.fullmatch(
-        r"[1-9][0-9]*", proposal.github_repository_id
+    if proposal.action_type == ACTION_CONTEXT_PR and not valid_github_id(
+        proposal.github_repository_id
     ):
         raise ProposalApprovalError(
             "GitHub repository identity is missing; approve again."

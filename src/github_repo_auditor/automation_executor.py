@@ -36,7 +36,11 @@ from github_repo_auditor.automation_proposals import (
     require_approved,
 )
 from github_repo_auditor.portfolio_context_contract import SUPPORTING_CONTEXT_FILES
-from github_repo_auditor.github_identity import github_repository_id
+from github_repo_auditor.github_identity import (
+    github_repository_id,
+    require_github_pull,
+    require_github_ref,
+)
 from github_repo_auditor.portfolio_context_recovery import (
     validate_managed_context_inputs,
 )
@@ -315,6 +319,7 @@ def _publish_context_commit(
     branch: str,
     runner: CommandRunner,
     reserve: Callable[[], None] | None,
+    verify_remote: Callable[[], None] | None = None,
 ) -> CommandResult:
     """Publish from private Git metadata, independent of checkout configuration."""
     try:
@@ -441,6 +446,18 @@ def _publish_context_commit(
             )
         if reserve is not None:
             reserve()
+        if not _advertised_base_matches(
+            repo, destination, default_branch, base, isolated
+        ):
+            return CommandResult(
+                1,
+                stderr="Approved remote base changed after reservation; reconcile before retrying.",
+            )
+        if verify_remote is None:
+            return CommandResult(
+                1, stderr="Publication requires final repository identity verification."
+            )
+        verify_remote()
         return isolated(
             [
                 *_push_git_prefix(destination),
@@ -782,7 +799,7 @@ def _execute_context_pr(
     if committed.returncode != 0 or committed.stdout != plan.context_file + "\0":
         return ExecutionResult(proposal.proposal_id, "failed", "committed paths differ")
 
-    def reserve_for_publish() -> None:
+    def verify_publication_repository() -> None:
         try:
             actual_id = github_repository_id(
                 proposal.repo_full_name, plan.repo_path, runner
@@ -795,6 +812,9 @@ def _execute_context_pr(
             raise AutomationExecutionError(
                 "GitHub repository identity changed; refresh approval."
             )
+
+    def reserve_for_publish() -> None:
+        verify_publication_repository()
         if _checkout_context_file(plan.repo_path) != plan.context_file:
             raise AutomationExecutionError(
                 "Workspace context target changed; refresh the proposal."
@@ -828,6 +848,7 @@ def _execute_context_pr(
         branch,
         runner,
         reserve_for_publish,
+        verify_publication_repository,
     )
     if push.returncode != 0:
         return ExecutionResult(
@@ -842,16 +863,18 @@ def _execute_context_pr(
         )
 
     try:
-        if (
-            github_repository_id(proposal.repo_full_name, plan.repo_path, runner)
-            != proposal.github_repository_id
-        ):
-            raise ValueError("GitHub repository identity changed.")
-    except (OSError, ValueError, subprocess.SubprocessError):
+        require_github_ref(
+            proposal.repo_full_name, branch, commit_oid, plan.repo_path, runner
+        )
+        require_github_ref(
+            proposal.repo_full_name, default_branch, base_commit, plan.repo_path, runner
+        )
+        verify_publication_repository()
+    except (OSError, ValueError, AutomationExecutionError, subprocess.SubprocessError):
         return ExecutionResult(
             proposal.proposal_id,
             "failed",
-            "Repository identity changed or is unavailable after push; reconcile before retrying.",
+            "Repository or branch identity changed or is unavailable after push; reconcile before retrying.",
         )
 
     pr = runner(
@@ -877,20 +900,35 @@ def _execute_context_pr(
             proposal.proposal_id, "failed", f"gh pr create: {pr.stderr}".strip()
         )
 
-    # gh prints the PR URL on success. If it somehow reported success with no
-    # URL, the PR was still created (rc 0) so we must not fail and re-run (that
-    # would duplicate it) — but surface the missing reference in the detail
-    # rather than silently recording an empty audit ref.
     pr_url = pr.stdout.strip()
-    detail = (
-        f"Opened PR on branch {branch}."
-        if pr_url
-        else f"Opened PR on branch {branch} (gh returned no PR URL)."
+    match = re.fullmatch(
+        rf"https://github\.com/{re.escape(proposal.repo_full_name)}/pull/([1-9][0-9]*)",
+        pr_url,
     )
+    try:
+        if not match:
+            raise ValueError("Missing or unexpected pull request URL.")
+        require_github_pull(
+            proposal.repo_full_name,
+            match[1],
+            proposal.github_repository_id,
+            default_branch,
+            base_commit,
+            branch,
+            commit_oid,
+            plan.repo_path,
+            runner,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "Pull request outcome could not be verified; reconcile before retrying.",
+        )
     return ExecutionResult(
         proposal.proposal_id,
         "applied",
-        detail,
+        f"Opened PR on branch {branch}.",
         reference=pr_url,
     )
 

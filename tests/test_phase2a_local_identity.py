@@ -113,3 +113,60 @@ def test_identity_is_bound_to_private_receipt(tmp_path, monkeypatch):
     )
     with pytest.raises(ProposalApprovalError):
         require_recorded_approval(queue, changed, catalog_path=catalog)
+
+
+def test_recycled_inode_with_different_birth_cannot_authorize(tmp_path, monkeypatch):
+    from github_repo_auditor import local_identity
+
+    project = tmp_path / "Local"
+    project.mkdir()
+    identity = local_project_identity(str(project))
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        description="fixture",
+        status=STATUS_APPROVED,
+        local_project_path=str(project),
+        local_project_identity=identity,
+    )
+    monkeypatch.setattr(
+        local_identity, "_directory_birth_ns", lambda fd: int(identity["birth_ns"]) + 1
+    )
+    current = local_project_identity(str(project))
+    assert (current["device"], current["inode"]) == (
+        identity["device"],
+        identity["inode"],
+    )
+    with pytest.raises(ProposalApprovalError, match="identity changed"):
+        require_approved(proposal)
+
+
+def test_v1_identity_is_readable_and_withdrawable_but_cannot_authorize(tmp_path):
+    project = tmp_path / "Local"
+    project.mkdir()
+    identity = local_project_identity(str(project))
+    legacy = {key: value for key, value in identity.items() if key != "birth_ns"}
+    legacy["version"] = 1
+    proposal = AutomationProposal.from_dict(
+        {
+            "proposal_id": "catalog-seed:Local",
+            "action_type": ACTION_CATALOG_SEED,
+            "display_name": "Local",
+            "repo_full_name": "",
+            "description": "fixture",
+            "status": STATUS_APPROVED,
+            "local_project_path": str(project),
+            "local_project_identity": legacy,
+        }
+    )
+    assert proposal.local_project_identity == legacy
+    with pytest.raises(ProposalApprovalError):
+        require_approved(proposal)
+    assert (
+        reject_proposal([proposal], proposal.proposal_id, rejected_at="now")[
+            0
+        ].local_project_identity
+        == legacy
+    )

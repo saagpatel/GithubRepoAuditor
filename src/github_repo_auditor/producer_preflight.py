@@ -266,7 +266,17 @@ def inspect_canonical_producer(
             verified_at=verified_at_text,
         ),
     )
-    return ProducerPreflightResult(state=state, checks=checks, evidence=evidence)
+    return ProducerPreflightResult(
+        state=state,
+        checks=checks,
+        evidence=evidence,
+        detail=(
+            "Private producer status ignores local and global exclude rules; "
+            "locally ignored untracked files count as dirty."
+            if status
+            else ""
+        ),
+    )
 
 
 def verify_evidence_still_current(repo_root: Path, evidence: ProducerEvidence) -> None:
@@ -323,7 +333,9 @@ def verify_evidence_still_current(repo_root: Path, evidence: ProducerEvidence) -
         ),
     )
     if status:
-        raise ValueError("Producer worktree became dirty after preflight.")
+        raise ValueError(
+            "Producer worktree became dirty after preflight. Private status ignores local and global exclude rules."
+        )
     if (
         _verified_git_value(
             repo_root, "HEAD", lambda: _git(repo_root, "rev-parse", "HEAD")

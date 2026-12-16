@@ -130,6 +130,13 @@ def run_automation_proposals_mode(args) -> None:
                             locked_queue_path.parent,
                             default_command_runner,
                         )
+                        if (
+                            current.github_repository_id
+                            and current.github_repository_id != repository_id
+                        ):
+                            raise ProposalApprovalError(
+                                "Repository identity changed; this proposal cannot be reapproved."
+                            )
                     updated = approve_proposal(
                         proposals,
                         args.approve_proposal,
@@ -304,7 +311,10 @@ def run_automation_proposals_mode(args) -> None:
                 import hashlib
 
                 try:
-                    payload, _ = read_regular_queue_snapshot(proposals_path.resolve())
+                    # Legacy callers may name a queue alias. Pin its target once
+                    # for the initial read, receipt checks and digest-bound apply.
+                    proposals_path = proposals_path.resolve()
+                    payload, _ = read_regular_queue_snapshot(proposals_path)
                 except FileNotFoundError:
                     payload = None
                 preflight_proposals = (

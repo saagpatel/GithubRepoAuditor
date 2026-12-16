@@ -2136,6 +2136,58 @@ def test_legacy_apply_binds_preflight_queue_before_discovery(
         require_available_approval(queue, proposal.proposal_id)
 
 
+def test_legacy_apply_pins_queue_alias_once(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from github_repo_auditor.automation_executor import ExecutionResult
+    from github_repo_auditor.automation_proposals import STATUS_EXECUTED
+
+    alias = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(alias)[0]
+    target = tmp_path / "real-queue.json"
+    alias.rename(target)
+    alias.symlink_to(target)
+    record_approval(target, proposal)
+    original = target.read_bytes()
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        lambda **kw: SimpleNamespace(snapshot=None, catalog_data={}),
+    )
+
+    def execute(**kw):
+        assert kw["proposals_path"] == target
+        assert kw["expected_proposals_sha256"] == hashlib.sha256(original).hexdigest()
+        save_proposals(target, [replace(proposal, status=STATUS_EXECUTED)])
+        return [ExecutionResult(proposal.proposal_id, "applied", "fixture")]
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_approved_proposals", execute
+    )
+    _run(
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--apply",
+        "--workspace-root",
+        str(tmp_path),
+    )
+    assert alias.is_symlink() and alias.resolve() == target
+    assert (
+        target.read_bytes() != original
+        and load_proposals(target)[0].status == STATUS_EXECUTED
+    )
+
+
+def test_reapproval_cannot_change_known_repository_id(monkeypatch, tmp_path):
+    queue = _seed(tmp_path, status=STATUS_PENDING)
+    original = queue.read_bytes()
+    monkeypatch.setattr(
+        "github_repo_auditor.github_identity.github_repository_id", lambda *args: "456"
+    )
+    with pytest.raises(SystemExit) as error:
+        _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    assert error.value.code == 2 and queue.read_bytes() == original
+
+
 def test_missing_catalog_project_does_not_abort_sibling_preview(
     monkeypatch, tmp_path, capsys
 ):

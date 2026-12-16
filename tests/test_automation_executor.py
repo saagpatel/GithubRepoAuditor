@@ -14,6 +14,7 @@ import pytest
 from github_repo_auditor.github_identity import (
     github_repository_id as read_real_repository_id,
 )
+from github_repo_auditor.github_identity import require_github_pull, require_github_ref
 
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
@@ -171,6 +172,9 @@ class FakeRunner:
                 f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
             )
         key = tuple(args[:2])
+        if key == ("gh", "pr") and key not in self._results:
+            slug = args[args.index("--repo") + 1].removeprefix("github.com/")
+            return CommandResult(0, f"https://github.com/{slug}/pull/7\n")
         if key == ("git", "remote"):
             return self._results.get(
                 key, CommandResult(0, "git@github.com:owner/Repo.git\n", "")
@@ -335,6 +339,8 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
             )
         if args[:2] == ["git", "checkout"]:
             checked_out = True
+        if args[:3] == ["gh", "pr", "create"]:
+            return CommandResult(0, "https://github.com/owner/Repo/pull/7")
         return CommandResult(0)
 
     result = execute_context_pr(
@@ -918,7 +924,9 @@ def test_context_publication_rechecks_immutable_github_identity(
         if args[:2] == ["gh", "api"]:
             metadata_calls.append(args)
             assert args[2:5] == ["--hostname", "github.com", "repos/owner/Repo"]
-            if failure == "lost-after-push" and len(metadata_calls) == 2:
+            if failure == "lost-after-push" and any(
+                "push" in call for call in fake.command_args
+            ):
                 return CommandResult(1, stderr="unavailable")
             name = "other/Repo" if failure == "transfer" else "owner/Repo"
             identifier = (
@@ -956,19 +964,108 @@ def test_context_publication_rechecks_immutable_github_identity(
     assert not any(args[:3] == ["gh", "pr", "create"] for args in fake.command_args)
 
 
-def test_context_pr_applied_with_no_pr_url_surfaces_missing_reference(
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "during-reservation",
+        "branch-advanced",
+        "pr-head",
+        "pr-repo",
+        "pr-base",
+        "pr-type",
+        "none",
+    ],
+)
+def test_publication_checks_final_remote_and_created_pull(
+    tmp_path, monkeypatch, failure
+):
+    import json
+    from github_repo_auditor import automation_executor as executor
+
+    monkeypatch.setattr(executor, "github_repository_id", read_real_repository_id)
+    monkeypatch.setattr(executor, "require_github_ref", require_github_ref)
+    monkeypatch.setattr(executor, "require_github_pull", require_github_pull)
+    fake = FakeRunner()
+    reservations = []
+
+    def runner(args, cwd):
+        if args[:2] == ["gh", "api"]:
+            endpoint = args[4]
+            if endpoint == "repos/owner/Repo":
+                identifier = (
+                    456 if failure == "during-reservation" and reservations else 123
+                )
+                data = {"id": identifier, "full_name": "owner/Repo"}
+            elif "/git/ref/heads/" in endpoint:
+                ref = endpoint.split("/git/ref/heads/", 1)[1]
+                oid = BASE_OID if ref == "main" else COMMIT_OID
+                if failure == "branch-advanced" and ref != "main":
+                    oid = "c" * 40
+                data = {"ref": f"refs/heads/{ref}", "sha": oid}
+            else:
+                data = {
+                    "number": 7,
+                    "base": {
+                        "ref": "main",
+                        "sha": BASE_OID,
+                        "id": 123,
+                        "name": "owner/Repo",
+                    },
+                    "head": {
+                        "ref": "auto/context-repo",
+                        "sha": COMMIT_OID,
+                        "id": 123,
+                        "name": "owner/Repo",
+                    },
+                }
+                if failure == "pr-head":
+                    data["head"]["sha"] = "c" * 40
+                if failure == "pr-repo":
+                    data["head"]["id"] = 456
+                if failure == "pr-base":
+                    data["base"]["ref"] = "other"
+                if failure == "pr-type":
+                    data["number"] = 7.0
+            return CommandResult(0, json.dumps(data))
+        return fake(args, cwd)
+
+    if failure == "during-reservation":
+        with pytest.raises(AutomationExecutionError, match="identity"):
+            execute_context_pr(
+                _approved(),
+                _plan(tmp_path, []),
+                dry_run=False,
+                runner=runner,
+                before_mutation=lambda: reservations.append(True),
+            )
+        assert reservations == [True]
+        assert not any("push" in args for args in fake.command_args)
+        return
+    result = execute_context_pr(
+        _approved(),
+        _plan(tmp_path, []),
+        dry_run=False,
+        runner=runner,
+        before_mutation=lambda: reservations.append(True),
+    )
+    assert reservations == [True]
+    assert result.outcome == ("applied" if failure == "none" else "failed")
+    created = any(args[:3] == ["gh", "pr", "create"] for args in fake.command_args)
+    assert created == (failure != "branch-advanced")
+    if failure != "none":
+        assert "reconcile" in result.detail
+
+
+def test_context_pr_without_url_requires_reconciliation(
     tmp_path: Path,
 ) -> None:
-    # gh reports success (rc 0) but prints no URL: the PR was created, so the
-    # outcome stays "applied" (re-running would duplicate it), but the empty
-    # reference is made visible in the detail rather than silently recorded.
     runner = FakeRunner({("gh", "pr"): CommandResult(0, "")})
     result = execute_context_pr(
         _approved(), _plan(tmp_path, []), dry_run=False, runner=runner
     )
-    assert result.outcome == "applied"
+    assert result.outcome == "failed"
     assert result.reference == ""
-    assert "no PR URL" in result.detail
+    assert "reconcile" in result.detail
 
 
 def test_context_pr_uses_only_create_only_lease(tmp_path: Path) -> None:

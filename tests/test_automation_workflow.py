@@ -207,6 +207,9 @@ class FakeRunner:
         configured = self._results.get(tuple(args[:2]))
         if configured is not None:
             return configured
+        if args[:3] == ["gh", "pr", "create"]:
+            slug = args[args.index("--repo") + 1].removeprefix("github.com/")
+            return CommandResult(0, f"https://github.com/{slug}/pull/7\n")
         if args[:3] == ["git", "remote", "get-url"]:
             slug = cwd.name.replace(" ", "-").replace("&", "and")
             return CommandResult(0, f"git@github.com:owner/{slug}.git\n")
@@ -1221,6 +1224,8 @@ def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> No
             return _fake_revision(args)
         if args[:2] == ["git", "-c"] and "push" in args:
             return CommandResult(0, f"*\t{args[-1]}\t[new branch]\n")
+        if args[:3] == ["gh", "pr", "create"]:
+            return CommandResult(0, "https://github.com/owner/MyRepo/pull/7")
         return CommandResult(0)
 
     first = execute_approved_proposals(

@@ -303,3 +303,27 @@ def test_linux_nodump_file_is_preserved(tmp_path):
         assert metadata._linux_inode_flags(fd) & 0x40
     finally:
         os.close(fd)
+
+
+@pytest.mark.parametrize("source", ["info", "global"])
+def test_private_status_counts_locally_ignored_untracked_files(tmp_path, source):
+    from github_repo_auditor.producer_preflight import inspect_canonical_producer
+
+    repo = fixture_repo(tmp_path)
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    if source == "info":
+        (repo / ".git/info/exclude").write_text("scratch\n")
+    else:
+        excludes = tmp_path / "global-excludes"
+        excludes.write_text("scratch\n")
+        git(repo, "config", "core.excludesFile", str(excludes))
+    (repo / "scratch").write_text("local artifact")
+    assert not git(repo, "status", "--porcelain")
+    result = inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="owner/repo",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert result.state == "fail" and result.checks["worktree_clean"] == "fail"
+    assert "exclude rules" in result.detail

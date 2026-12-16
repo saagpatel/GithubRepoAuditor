@@ -11,7 +11,7 @@ def test_proposal_capability_manifest_matches_cli():
         files("github_repo_auditor").joinpath("proposal_capabilities.json").read_text()
     )
     assert manifest == {
-        "version": 2,
+        "version": 3,
         "digest_bound_proposal_actions": ["execute", "approve", "reject"],
     }
     parser = argparse.ArgumentParser()

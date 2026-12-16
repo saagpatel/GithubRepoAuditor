@@ -26,6 +26,9 @@ def offline_github_identity(monkeypatch):
 
     monkeypatch.setattr(github_identity, "github_repository_id", fixture_identity)
     monkeypatch.setattr(automation_executor, "github_repository_id", fixture_identity)
+    # Legacy orchestration fixtures do not model GitHub refs or pull metadata.
+    monkeypatch.setattr(automation_executor, "require_github_ref", lambda *a: None)
+    monkeypatch.setattr(automation_executor, "require_github_pull", lambda *a: None)
 
 
 @pytest.fixture(autouse=True)

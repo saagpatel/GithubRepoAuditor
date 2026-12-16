@@ -267,6 +267,20 @@ producer commit separately so the artifact never needs a self-referential Git
 hash. Because the synthetic fixture is not emitted by an attested producer
 checkout, its canonical `producer` evidence is intentionally empty; partial or
 invented producer evidence fails the same validation gate used for publication.
+Producer cleanliness checks use isolated Git metadata. Repository-local
+`info/exclude` and global `core.excludesFile` rules are intentionally ignored,
+so untracked files matched only by those rules count as dirty. Tracked
+`.gitignore` rules continue to apply.
+
+Context publication checks the canonical repository ID and name, advertised
+base and branch head around publication. It verifies the created pull request
+before recording success. Git and GitHub use separate name-based requests, so
+these checks cannot make the network operations atomic against a hostile
+concurrent writer. An uncertain outcome retains its reservation for manual
+reconciliation. A pending proposal with a known repository ID cannot be
+reapproved for a different ID. Reject the old proposal and arrange a separately
+reviewed replacement if the repository has changed. The automatic generator
+does not recreate rejected proposals.
 Regenerate or verify it with:
 
 ```bash
