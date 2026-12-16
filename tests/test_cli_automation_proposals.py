@@ -785,12 +785,17 @@ def test_expected_digest_cli_failure_is_nonzero(
     with pytest.raises(SystemExit) as exc:
         _run(monkeypatch, tmp_path, *flags)
 
-    assert exc.value.code == 2
+    assert exc.value.code == (80 if apply and not bound else 2)
     stderr = capsys.readouterr().err
     assert "failed" in stderr
     if apply and not bound:
+        assert "GHRA_PROPOSAL_OUTCOME_UNCERTAIN_V1" in stderr.splitlines()
+        assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
+        assert list((tmp_path / "private-state").rglob("*.use"))
         assert save_calls == [True]
         assert "simulatedqueuepersistencefailure" in "".join(stderr.split())
+    else:
+        assert "GHRA_PROPOSAL_OUTCOME_UNCERTAIN_V1" not in stderr
     if bound:
         mode = "apply" if apply else "dry-run"
         assert (
