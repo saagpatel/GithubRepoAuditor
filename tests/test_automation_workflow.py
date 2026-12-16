@@ -1603,6 +1603,103 @@ def test_queue_symlink_approval_binds_to_real_queue_and_preserves_link(
     assert alias_queue.is_symlink()
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_fifo_catalog_rejected_without_consuming_approval(
+    tmp_path: Path, dry_run: bool
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    queue = tmp_path / "pending-proposals.json"
+    fifo = tmp_path / "catalog.yaml"
+    os.mkfifo(fifo)
+    proposal = _proposal(
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Alpha",
+        repo_full_name="owner/Alpha",
+    )
+    _write(queue, proposal)
+    code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_automation_workflow import _project, _snapshot, FakeRunner, execute_approved_proposals, NOW
+queue, catalog, root = map(Path, sys.argv[2:5])
+results = execute_approved_proposals(proposals_path=queue, catalog_path=catalog, workspace_root=root,
+    snapshot=_snapshot(_project(display_name='Alpha', path='Alpha', repo_full_name='owner/Alpha')),
+    executed_at=NOW, dry_run=bool(int(sys.argv[5])), runner=FakeRunner())
+assert results[0].outcome == 'failed', results
+"""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            code,
+            str(Path(__file__).parent),
+            str(queue),
+            str(fifo),
+            str(tmp_path),
+            str(int(dry_run)),
+        ],
+        check=True,
+        timeout=8,
+    )
+    require_recorded_approval(queue, proposal)
+    assert not list((tmp_path / "private-state").rglob("*.use"))
+
+
+def test_catalog_alias_retargeted_during_batch_does_not_lock_queue(
+    tmp_path: Path, monkeypatch
+) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    catalog = tmp_path / "catalog.yaml"
+    alias = tmp_path / "catalog-alias.yaml"
+    catalog.write_text("repos: {}\n")
+    alias.symlink_to(catalog)
+    (tmp_path / "MyRepo").mkdir()
+    _write(
+        queue,
+        _proposal(),
+        _proposal(
+            action_type=ACTION_CATALOG_SEED,
+            display_name="Cat",
+            repo_full_name="owner/Cat",
+        ),
+    )
+    fake = FakeRunner()
+
+    def retarget(args, cwd):
+        result = fake(args, cwd)
+        if args[:3] == ["gh", "pr", "create"]:
+            alias.unlink()
+            alias.symlink_to(queue)
+        return result
+
+    def no_catalog_dispatch(*args, **kwargs):
+        pytest.fail("retargeted catalog must be rejected before dispatch")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_catalog_seed",
+        no_catalog_dispatch,
+    )
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(),
+            _project(display_name="Cat", path="Cat", repo_full_name="owner/Cat"),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=alias,
+        executed_at=NOW,
+        dry_run=False,
+        runner=retarget,
+    )
+    assert [result.outcome for result in results] == ["applied", "failed"]
+    assert "target changed" in results[1].detail
+    assert catalog.read_text() == "repos: {}\n"
+
+
 def test_waiting_queue_lock_rejects_retargeted_entry(
     tmp_path: Path, monkeypatch
 ) -> None:

@@ -217,10 +217,12 @@ def _approval_lock(root: Path):
 
 
 @contextmanager
-def proposal_queue_lock(queue_path: Path):
+def proposal_queue_lock(queue_path: Path, *, pinned: bool = False):
     # Resolve queue symlinks before selecting the shared lock. A mutation made
     # through an alias must serialize with one made through the real path.
-    queue_path = canonical_queue_path(queue_path)
+    queue_path = queue_path if pinned else canonical_queue_path(queue_path)
+    if not queue_path.is_absolute():
+        raise ValueError("Pinned queue path must be absolute.")
     queue_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = queue_path.with_name(f".{queue_path.name}.lock")
     fd = os.open(
@@ -391,9 +393,15 @@ def release_approval_reservation(
 ) -> None:
     root = approval_record_path(queue_path, queue_key=queue_key)
     with _approval_lock(root):
-        (root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use").unlink(
-            missing_ok=True
-        )
+        reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
+        if reservation.exists():
+            reservation.unlink()
+            try:
+                _sync_directory(root)
+            except OSError as error:
+                raise CommitUncertain(
+                    "Reservation release durability is uncertain; reconcile before retry."
+                ) from error
 
 
 def revoke_approval(

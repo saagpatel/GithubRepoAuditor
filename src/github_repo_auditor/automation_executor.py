@@ -30,6 +30,7 @@ from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
     ACTION_CONTEXT_PR,
     AutomationProposal,
+    canonical_queue_path,
     require_approved,
 )
 
@@ -369,6 +370,7 @@ def execute_catalog_seed(
     apply_seeds: Callable[[Path, dict[str, dict[str, str]]], None] | None = None,
     before_mutation: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
+    catalog_is_pinned: bool = False,
 ) -> ExecutionResult:
     """Apply catalog seed updates for an APPROVED proposal (local + reversible)."""
     require_approved(proposal, expected_action=ACTION_CATALOG_SEED)  # hard gate
@@ -386,7 +388,11 @@ def execute_catalog_seed(
             )
 
             _prepare_catalog_seeds(
-                catalog_path, seeds, catalog_projects=catalog_projects
+                catalog_path
+                if catalog_is_pinned
+                else canonical_queue_path(catalog_path),
+                seeds,
+                catalog_projects=catalog_projects,
             )
         return ExecutionResult(
             proposal.proposal_id,
@@ -402,6 +408,7 @@ def execute_catalog_seed(
             seeds,
             before_write=before_mutation,
             catalog_projects=catalog_projects,
+            catalog_is_pinned=catalog_is_pinned,
         )
     else:
         if before_mutation is not None:

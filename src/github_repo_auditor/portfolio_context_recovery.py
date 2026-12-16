@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -372,16 +373,23 @@ def _merge_catalog_seeds(
     *,
     before_write: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
+    catalog_is_pinned: bool = False,
 ) -> None:
     if yaml is None:
         raise ValueError("YAML support is required to update the portfolio catalog")
-    from github_repo_auditor.automation_proposals import proposal_queue_lock
+    from github_repo_auditor.automation_proposals import (
+        canonical_queue_path,
+        proposal_queue_lock,
+    )
+
+    if not catalog_is_pinned:
+        catalog_path = canonical_queue_path(catalog_path)
 
     # Different proposal queues can target the same catalog. Serialize on the
     # canonical catalog path as well as the caller's queue lock.
     if not catalog_path.parent.is_dir():
         raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
-    with proposal_queue_lock(catalog_path) as (catalog_path, _):
+    with proposal_queue_lock(catalog_path, pinned=True) as (catalog_path, _):
         _merge_catalog_seeds_locked(
             catalog_path,
             seeds,
@@ -397,7 +405,7 @@ def _merge_catalog_seeds_locked(
     before_write: Callable[[], None] | None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None,
 ) -> None:
-    content, mode = _prepare_catalog_seeds(
+    content, mode, identity = _prepare_catalog_seeds(
         catalog_path, seeds, catalog_projects=catalog_projects
     )
     fd, temporary = tempfile.mkstemp(
@@ -409,8 +417,14 @@ def _merge_catalog_seeds_locked(
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        if _catalog_snapshot(catalog_path)[1] != identity:
+            raise ValueError("Portfolio catalog changed while preparing the update.")
         if before_write is not None:
             before_write()
+        if _catalog_snapshot(catalog_path)[1] != identity:
+            raise OSError(
+                "Portfolio catalog changed before replacement; reconcile before retrying."
+            )
         os.replace(temporary, catalog_path)
         directory_fd = os.open(catalog_path.parent, os.O_RDONLY)
         try:
@@ -422,25 +436,45 @@ def _merge_catalog_seeds_locked(
             os.unlink(temporary)
 
 
+def _catalog_snapshot(
+    path: Path,
+) -> tuple[bytes | None, tuple[int, int, str, int] | None]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None, None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Portfolio catalog must be a regular file.")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            content = stream.read()
+        identity = (
+            info.st_dev,
+            info.st_ino,
+            hashlib.sha256(content).hexdigest(),
+            stat.S_IMODE(info.st_mode),
+        )
+        return content, identity
+    finally:
+        os.close(fd)
+
+
 def _prepare_catalog_seeds(
     catalog_path: Path,
     seeds: dict[str, dict[str, str]],
     *,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
-) -> tuple[str, int]:
+) -> tuple[str, int, tuple[int, int, str, int] | None]:
     if not catalog_path.parent.is_dir():
         raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
     if yaml is None:
         raise ValueError("YAML support is required to update the portfolio catalog")
     from github_repo_auditor.portfolio_catalog import _normalize_key, load_catalog_yaml
 
-    exists = catalog_path.exists()
+    raw, identity = _catalog_snapshot(catalog_path)
     try:
-        data = (
-            load_catalog_yaml(catalog_path.read_text(encoding="utf-8"))
-            if exists
-            else {}
-        )
+        data = load_catalog_yaml(raw.decode("utf-8")) if raw is not None else {}
     except yaml.YAMLError as error:
         raise ValueError(f"Malformed portfolio catalog YAML: {error}") from error
     if not isinstance(data, dict):
@@ -519,8 +553,8 @@ def _prepare_catalog_seeds(
                     "Portfolio catalog update resolves to an unapproved or ambiguous project"
                 )
     content = yaml.safe_dump(data, sort_keys=False)
-    mode = stat.S_IMODE(catalog_path.stat().st_mode) if exists else 0o600
-    return content, mode
+    mode = identity[3] if identity is not None else 0o600
+    return content, mode, identity
 
 
 def _build_context_sections(

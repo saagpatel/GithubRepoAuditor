@@ -371,6 +371,21 @@ def test_catalog_bulk_seed_rejects_new_normalized_collisions(tmp_path: Path) -> 
     assert catalog.read_text() == "repos: {}\n"
 
 
+def test_catalog_edit_during_reservation_is_preserved(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    edited = "repos:\n  Other: {purpose: edited}\n"
+    with pytest.raises(OSError, match="catalog changed"):
+        execute_catalog_seed(
+            _approved(ACTION_CATALOG_SEED),
+            catalog_path=catalog,
+            seeds={"Repo": {"path_confidence": "high"}},
+            dry_run=False,
+            before_mutation=lambda: catalog.write_text(edited),
+        )
+    assert catalog.read_text() == edited
+
+
 def test_executors_reject_approval_for_a_different_action(tmp_path: Path) -> None:
     runner = FakeRunner()
     callback_calls = []

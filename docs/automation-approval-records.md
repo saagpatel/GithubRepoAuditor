@@ -38,9 +38,34 @@ older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository, recheck Git's effective push destination after
 checkout, and explicitly select github.com for PR creation. Catalog updates
 serialize on the canonical catalog path and replace the file atomically.
+Writers outside that lock are checked by file identity and digest before
+reservation and replacement. An external writer can still race the final
+check and rename; coordinate edits with the operator during apply.
 
 The receipt protects against accidental or queue-only edits and replay by
 separate processes. It is local operator-owned state, not a cryptographic
 signature or protection against a malicious process running as the same OS
 user. The `approved_by` CLI label is caller-provided and is not an authenticated
 identity claim.
+
+## Reconciling a reserved approval
+
+Inspect the actual target (including the remote branch and PR for a context
+action, or the catalog for a seed) before changing the queue. If the outcome
+remains unknown, leave the reservation in place. Stop other operators from
+acting on the proposal while reconciling. Use the same `XDG_STATE_HOME` and
+queue path that were used for apply.
+
+Under `proposal_queue_lock`, load the queue and verify the proposal with
+`require_recorded_approval(..., queue_key=key)`. Capture
+`proposal_queue_identity(path)` before updating. For a confirmed effect, use
+`mark_executed(proposals, id, executed_at=..., execution_ref=...)` and
+`save_proposals(path, updated, resolve_path=False, expected_identity=identity)`.
+Keep the reservation as replay protection.
+
+For a confirmed absence of effects, while holding the same queue lock, use
+`release_approval_reservation(path, id, queue_key=key)` followed by
+`revoke_approval(path, id, queue_key=key)`. Then use
+`reject_proposal(proposals, id, rejected_at=...)` and the same guarded
+`save_proposals` call. If any step fails, stop and inspect the queue, receipt,
+and target again. Approve anew through the CLI if the work is still wanted.

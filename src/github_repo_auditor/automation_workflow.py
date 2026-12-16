@@ -41,6 +41,7 @@ from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
     ACTION_CONTEXT_PR,
     AutomationProposal,
+    canonical_queue_path,
     ProposalApprovalError,
     executable_proposals,
     load_proposals,
@@ -281,18 +282,25 @@ def _execute_approved_proposals_locked(
             if proposal_bytes is not None
             else load_proposals(proposals_path)
         )
+    catalog_source = catalog_path
+    catalog_error: Exception | None = None
     if any(
         proposal.action_type == ACTION_CATALOG_SEED
         for proposal in executable_proposals(proposals)
     ):
         try:
-            same_catalog = proposals_path.samefile(catalog_path)
-        except OSError:
-            same_catalog = proposals_path.resolve() == catalog_path.resolve()
-        if same_catalog:
-            raise ValueError(
-                "Proposal queue and portfolio catalog must be distinct files."
-            )
+            catalog_path = canonical_queue_path(catalog_source)
+        except (OSError, RuntimeError) as error:
+            catalog_error = error
+        if catalog_error is None:
+            try:
+                same_catalog = proposals_path.samefile(catalog_path)
+            except OSError:
+                same_catalog = proposals_path.resolve() == catalog_path.resolve()
+            if same_catalog:
+                raise ValueError(
+                    "Proposal queue and portfolio catalog must be distinct files."
+                )
     by_slug, by_name = _index_projects(snapshot)
 
     working = list(proposals)
@@ -311,6 +319,13 @@ def _execute_approved_proposals_locked(
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
         try:
+            if proposal.action_type == ACTION_CATALOG_SEED:
+                if catalog_error is not None:
+                    raise AutomationExecutionError(str(catalog_error))
+                if canonical_queue_path(catalog_source) != catalog_path:
+                    raise AutomationExecutionError(
+                        "Portfolio catalog target changed before dispatch."
+                    )
             require_recorded_approval(proposals_path, proposal, queue_key=queue_key)
             require_available_approval(
                 proposals_path, proposal.proposal_id, queue_key=queue_key
@@ -547,6 +562,7 @@ def _dispatch_proposal(
             seeds=build_catalog_seeds_for(project),
             dry_run=dry_run,
             before_mutation=before_mutation,
+            catalog_is_pinned=True,
             catalog_projects=[
                 (
                     candidate is project,
