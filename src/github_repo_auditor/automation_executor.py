@@ -20,6 +20,7 @@ at execution time — phase-3b wires those to the existing recovery primitives.
 from __future__ import annotations
 
 import re
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -75,6 +76,7 @@ def default_command_runner(args: list[str], cwd: Path) -> CommandResult:
         text=True,
         timeout=_GIT_TIMEOUT_SECONDS,
         check=False,
+        env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
     )
     return CommandResult(proc.returncode, proc.stdout, proc.stderr)
 
@@ -225,14 +227,16 @@ def _advertised_base_matches(
         [
             *_push_git_prefix(destination),
             "ls-remote",
-            "--exit-code",
-            "--refs",
+            "--symref",
             _PUSH_REMOTE,
+            "HEAD",
             ref,
         ],
         repo_path,
     )
-    return result.returncode == 0 and result.stdout.splitlines() == [f"{base}\t{ref}"]
+    expected = {f"ref: {ref}\tHEAD", f"{base}\tHEAD", f"{base}\t{ref}"}
+    lines = result.stdout.splitlines()
+    return result.returncode == 0 and len(lines) == 3 and set(lines) == expected
 
 
 def _prepare_context_commit(
@@ -257,8 +261,9 @@ def _prepare_context_commit(
             return result.stdout
 
         git("read-tree", base)
-        paths = git(
+        entries = git(
             "ls-files",
+            "--stage",
             "-z",
             "--",
             plan.context_file,
@@ -273,16 +278,56 @@ def _prepare_context_commit(
             ".github/.gitattributes",
             ".github/workflows",
         ).split("\0")
-        paths = [path for path in paths if path]
-        if paths:
-            git("checkout-index", f"--prefix={tree}/", "--", *paths)
+        records = [entry for entry in entries if entry]
+        inputs = []
+        for record in records:
+            metadata, separator, name = record.partition("\t")
+            fields = metadata.split()
+            if (
+                not separator
+                or len(fields) != 3
+                or fields[0] not in {"100644", "100755"}
+                or fields[2] != "0"
+                or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fields[1])
+                or Path(name).is_absolute()
+                or ".." in Path(name).parts
+            ):
+                raise AutomationExecutionError("Unsupported context input entry.")
+            inputs.append((name, fields[1]))
+        names = sorted({plan.context_file, *(name for name, _ in inputs)})
+        attributes = git("check-attr", "--cached", "-z", "filter", "--", *names).split(
+            "\0"
+        )
+        if attributes[-1:] != [""] or len(attributes[:-1]) != 3 * len(names):
+            raise AutomationExecutionError("Could not verify context input filters.")
+        if any(
+            attributes[i] != "filter"
+            or attributes[i + 1] not in {"unspecified", "unset"}
+            for i in range(1, len(attributes) - 1, 3)
+        ):
+            raise AutomationExecutionError("Filtered context inputs are not supported.")
+        for name, oid in inputs:
+            if name.startswith(".gitattributes") or name.endswith("/.gitattributes"):
+                continue
+            target = tree / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if name in {plan.context_file, "README.md"} or name.startswith(
+                ".github/workflows/"
+            ):
+                target.write_text(git("cat-file", "blob", oid), encoding="utf-8")
+                if git("hash-object", "--no-filters", "--", str(target)).strip() != oid:
+                    raise AutomationExecutionError(
+                        "Context input is not supported UTF-8 text."
+                    )
+            else:
+                target.touch()
         validate_managed_context_inputs(tree, plan.context_file)
         plan.apply_change(tree)
         validate_managed_context_inputs(tree, plan.context_file)
         blob = git(
             "hash-object",
             "-w",
-            f"--path={plan.context_file}",
+            "--no-filters",
             "--",
             str(tree / plan.context_file),
         ).strip()
@@ -368,6 +413,23 @@ def _execute_context_pr(
         f"gh pr create --repo github.com/{proposal.repo_full_name} --base {default_branch} --head {branch} ...",
     ]
 
+    inputs = [plan.context_file, "README.md"]
+    filters = runner(
+        ["git", "check-attr", "-z", "filter", "--", *inputs], plan.repo_path
+    )
+    fields = filters.stdout.split("\0")
+    if (
+        filters.returncode
+        or fields[-1:] != [""]
+        or len(fields[:-1]) != 3 * len(inputs)
+        or any(
+            fields[i] != "filter" or fields[i + 1] not in {"unspecified", "unset"}
+            for i in range(1, len(fields) - 1, 3)
+        )
+    ):
+        return ExecutionResult(
+            proposal.proposal_id, "failed", "Filtered context inputs are not supported."
+        )
     if _dirty_worktree(plan.repo_path, runner):
         return ExecutionResult(proposal.proposal_id, "skipped", "dirty-worktree")
 
@@ -479,6 +541,7 @@ def _execute_context_pr(
         [
             *_push_git_prefix(push_destination),
             "push",
+            "--porcelain",
             "--no-follow-tags",
             "--recurse-submodules=no",
             f"--force-with-lease=refs/heads/{branch}:",
@@ -490,6 +553,13 @@ def _execute_context_pr(
     if push.returncode != 0:
         return ExecutionResult(
             proposal.proposal_id, "failed", f"push: {push.stderr}".strip()
+        )
+    created = f"*\t{commit_oid}:refs/heads/{branch}\t"
+    if not any(line.startswith(created) for line in push.stdout.splitlines()):
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "Push did not report creation of the requested branch; reconcile before retrying.",
         )
 
     pr = runner(

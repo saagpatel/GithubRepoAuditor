@@ -35,6 +35,7 @@ from github_repo_auditor.automation_proposals import (
     ProposalApprovalError,
     approval_record_path,
     record_approval,
+    read_regular_queue_snapshot,
     require_available_approval,
     reserve_approval,
     require_recorded_approval,
@@ -59,8 +60,23 @@ from github_repo_auditor.portfolio_truth_types import (
 
 
 def private_index_result(args, overrides=None):
+    if args[:2] == ["git", "check-attr"]:
+        names = args[args.index("--") + 1 :]
+        return CommandResult(
+            0, "".join(name + "\0filter\0unspecified\0" for name in names)
+        )
     if args[:2] == ["git", "-c"] and "ls-remote" in args:
-        return CommandResult(0, "a" * 40 + "\t" + args[-1] + "\n")
+        ref = args[-1]
+        return CommandResult(
+            0,
+            f"ref: {ref}\tHEAD\n"
+            + "a" * 40
+            + "\tHEAD\n"
+            + "a" * 40
+            + "\t"
+            + ref
+            + "\n",
+        )
     if not (len(args) >= 4 and args[0] == "env" and args[3] == "git"):
         return None
     command = args[4:]
@@ -69,6 +85,11 @@ def private_index_result(args, overrides=None):
         return overrides[("git", "commit")]
     if command[0] == "diff" and ("git", "diff") in overrides:
         return overrides[("git", "diff")]
+    if command[0] == "check-attr":
+        names = command[command.index("--") + 1 :]
+        return CommandResult(
+            0, "".join(name + "\0filter\0unspecified\0" for name in names)
+        )
     if command[0] == "hash-object":
         return CommandResult(0, "c" * 40 + "\n")
     if command[0] == "diff":
@@ -124,7 +145,9 @@ class FakeRunner:
                 f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
             )
         if args[:2] == ["git", "-c"] and "push" in args:
-            return self._results.get(("git", "push"), CommandResult(0))
+            return self._results.get(
+                ("git", "push"), CommandResult(0, f"*\t{args[-1]}\t[new branch]\n")
+            )
         configured = self._results.get(tuple(args[:2]))
         if configured is not None:
             return configured
@@ -359,20 +382,22 @@ def test_deleted_queue_after_snapshot_never_dispatches_or_recreates(
     tmp_path: Path, monkeypatch, bound: bool
 ) -> None:
     import hashlib
-    import github_repo_auditor.automation_workflow as workflow
 
     queue = tmp_path / "pending-proposals.json"
     proposal = _proposal()
     _write(queue, proposal)
     expected = hashlib.sha256(queue.read_bytes()).hexdigest() if bound else None
-    snapshot_reader = workflow.read_regular_queue_snapshot
+    snapshot_reader = read_regular_queue_snapshot
 
     def delete_after_read(path):
         snapshot = snapshot_reader(path)
         queue.unlink()
         return snapshot
 
-    monkeypatch.setattr(workflow, "read_regular_queue_snapshot", delete_after_read)
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.read_regular_queue_snapshot",
+        delete_after_read,
+    )
     runner = FakeRunner()
     with pytest.raises(ProposalApprovalError, match="changed after reading"):
         execute_approved_proposals(
@@ -1250,6 +1275,8 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
             status_calls += 1
             if status_calls == 1:
                 raise subprocess.TimeoutExpired(cmd=args, timeout=120)
+        if args[:2] == ["git", "-c"] and "push" in args:
+            return CommandResult(0, f"*\t{args[-1]}\t[new branch]\n")
         return CommandResult(0)
 
     first = execute_approved_proposals(
