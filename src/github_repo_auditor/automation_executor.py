@@ -72,11 +72,7 @@ def default_command_runner(args: list[str], cwd: Path) -> CommandResult:
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
     if args[:2] == ["git", "--git-dir"]:
         # Isolated publication must not inherit checkout or injected Git config.
-        env = {
-            key: value
-            for key, value in env.items()
-            if not key.startswith("GIT_") or key in {"GIT_SSH", "GIT_SSH_COMMAND"}
-        }
+        env = {key: value for key, value in env.items() if not key.startswith("GIT_")}
         env.update(
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=os.devnull,
@@ -265,6 +261,12 @@ def _publish_context_commit(
     reserve: Callable[[], None] | None,
 ) -> CommandResult:
     """Publish from private Git metadata, independent of checkout configuration."""
+    if any(
+        key in os.environ for key in ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT")
+    ):
+        return CommandResult(
+            1, stderr="Git SSH environment overrides are not supported."
+        )
     # Refuse transport configuration that would be lost in the isolated Git
     # context rather than silently changing the operator's transport identity.
     transport_pattern = (
@@ -284,15 +286,16 @@ def _publish_context_commit(
             ["git", "config", "--get-urlmatch", "credential.helper", destination], repo
         )
         configured = runner(["git", "config", "--get-all", "credential.helper"], repo)
-        scoped = runner(
-            ["git", "config", "--get-regexp", r"^credential\..*\.helper$"], repo
-        )
+        scoped = runner(["git", "config", "--get-regexp", r"^credential\."], repo)
+        settings = scoped.stdout.splitlines()
         value = helper.stdout.strip()
         if (
             helper.returncode
             or configured.returncode
             or configured.stdout.splitlines() != [value]
-            or scoped.returncode != 1
+            or scoped.returncode != 0
+            or len(settings) != 1
+            or not settings[0].startswith("credential.helper ")
             or value not in {"osxkeychain", "!gh auth git-credential"}
         ):
             return CommandResult(
@@ -367,6 +370,10 @@ def _prepare_context_commit(
             f"GIT_INDEX_FILE={root / 'index'}",
             f"GIT_WORK_TREE={tree}",
             "git",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.fsmonitor=false",
         ]
 
         def git(*args: str) -> str:
@@ -455,7 +462,7 @@ def _prepare_context_commit(
         git(
             "update-index", "--add", "--cacheinfo", f"{mode},{blob},{plan.context_file}"
         )
-        changed = git("diff", "--cached", "--name-only", "-z", base)
+        changed = git("diff", "--no-ext-diff", "--cached", "--name-only", "-z", base)
         if changed != plan.context_file + "\0":
             raise AutomationExecutionError(
                 "Staged paths differ from the managed context file."
@@ -557,6 +564,36 @@ def _execute_context_pr(
             "checkout must match the remote-tracking default branch before opening a context PR",
         )
     base_commit = base_lines[0]
+    context_tree = runner(
+        [
+            "git",
+            "ls-tree",
+            "--name-only",
+            "-z",
+            base_commit,
+            "--",
+            "CLAUDE.md",
+            "AGENTS.md",
+        ],
+        plan.repo_path,
+    )
+    names = context_tree.stdout.split("\0")
+    if (
+        context_tree.returncode
+        or names[-1:] != [""]
+        or any(name not in {"CLAUDE.md", "AGENTS.md"} for name in names[:-1])
+        or len(set(names[:-1])) != len(names[:-1])
+    ):
+        return ExecutionResult(
+            proposal.proposal_id, "failed", "Could not verify context path."
+        )
+    selected = "CLAUDE.md" if "CLAUDE.md" in names else "AGENTS.md"
+    if selected != plan.context_file:
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "Workspace context target differs from the pinned base; refresh the proposal.",
+        )
     if dry_run:
         return ExecutionResult(
             proposal.proposal_id,
@@ -577,7 +614,16 @@ def _execute_context_pr(
     if parent.returncode != 0 or parent.stdout.strip() != base_commit:
         return ExecutionResult(proposal.proposal_id, "failed", "commit base differs")
     committed = runner(
-        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit_oid],
+        [
+            "git",
+            "diff-tree",
+            "--no-ext-diff",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            commit_oid,
+        ],
         plan.repo_path,
     )
     if committed.returncode != 0 or committed.stdout != plan.context_file + "\0":

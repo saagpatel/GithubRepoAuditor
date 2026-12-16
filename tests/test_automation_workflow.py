@@ -62,6 +62,8 @@ from github_repo_auditor.portfolio_truth_types import (
 def private_index_result(args, overrides=None):
     if args[:3] == ["git", "config", "--get-regexp"]:
         return CommandResult(1)
+    if args[:2] == ["git", "ls-tree"]:
+        return CommandResult(0, "AGENTS.md\0")
     if args[:2] == ["git", "--git-dir"]:
         if "init" in args:
             return CommandResult(0)
@@ -85,7 +87,7 @@ def private_index_result(args, overrides=None):
         )
     if not (len(args) >= 4 and args[0] == "env" and args[3] == "git"):
         return None
-    command = args[4:]
+    command = args[8:] if args[4:5] == ["-c"] else args[4:]
     overrides = overrides or {}
     if command[0] == "commit-tree" and ("git", "commit") in overrides:
         return overrides[("git", "commit")]

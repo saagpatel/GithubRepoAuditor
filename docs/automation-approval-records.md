@@ -56,8 +56,10 @@ Context inputs come from the tracked base, without reading the operator's
 checkout files. Publication uses separate bare Git metadata with no checkout
 configuration. SSH uses the approved SSH destination; HTTPS requires one
 explicit supported credential helper (osxkeychain or gh auth git-credential).
-Other helper configurations, custom SSH commands or variants, and Git HTTP
-transport configuration are refused. The tracking ref may be
+Other helper configurations, credential settings, custom SSH commands or variants,
+SSH environment overrides, and Git HTTP transport configuration are refused.
+Preparation disables Git hooks and filesystem monitors. A checkout-only primary
+context filename that differs from the pinned tree is refused; refresh the proposal. The tracking ref may be
 stale, so refresh it through the normal repository workflow before applying.
 Context writes refuse linked files, update only the managed file in the private
 index, and check staged and committed

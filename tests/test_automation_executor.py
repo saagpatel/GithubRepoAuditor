@@ -94,7 +94,7 @@ def private_index_result(args, overrides=None):
         )
     if not (len(args) >= 4 and args[0] == "env" and args[3] == "git"):
         return None
-    command = args[4:]
+    command = args[8:] if args[4:5] == ["-c"] else args[4:]
     overrides = overrides or {}
     if command[0] == "commit-tree" and ("git", "commit") in overrides:
         return overrides[("git", "commit")]
@@ -144,6 +144,8 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
+        if args[:2] == ["git", "ls-tree"]:
+            return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "rev-parse"]:
             return self._results.get(
                 ("git", "rev-parse"),
@@ -738,6 +740,16 @@ def test_context_pr_dry_run_is_default_and_mutates_nothing(tmp_path: Path) -> No
         ["git", "remote", "get-url", "--push", "--all", "origin"],
         ["git", "remote", "get-url", "--all", "origin"],
         ["git", "rev-parse", "HEAD", "refs/remotes/origin/main"],
+        [
+            "git",
+            "ls-tree",
+            "--name-only",
+            "-z",
+            BASE_OID,
+            "--",
+            "CLAUDE.md",
+            "AGENTS.md",
+        ],
     ]
     assert any("gh pr create" in cmd for cmd in result.commands)
     assert any("commit-tree" in cmd for cmd in result.commands)
@@ -1121,6 +1133,10 @@ def test_context_pr_creates_only_new_remote_branch(
         refs.append("HEAD:refs/heads/auto/context-repo")
     git("push", str(remote), *refs)
     pushes = []
+    hook_ran = tmp_path / "hook-ran"
+    hook = repo / ".git" / "hooks" / "post-index-change"
+    hook.write_text(f"#!/bin/sh\nprintf ran > '{hook_ran}'\n")
+    hook.chmod(0o700)
 
     def runner(args, cwd):
         original_args = args
@@ -1158,6 +1174,7 @@ def test_context_pr_creates_only_new_remote_branch(
         _approved(), plan, dry_run=False, runner=runner, real_git=True
     )
     assert result.outcome == ("failed" if existing else "applied"), result.detail
+    assert not hook_ran.exists()
     assert pushes == ["--force-with-lease=refs/heads/auto/context-repo:"]
     remote_tip = git(
         "--git-dir", str(remote), "rev-parse", "refs/heads/auto/context-repo"
@@ -1466,7 +1483,11 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
 def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, scoped):
     def runner(args, cwd):
         if args[:3] == ["git", "config", "--get-regexp"]:
-            return CommandResult(scoped if "helper" in args[-1] else 1)
+            if "http" in args[-1]:
+                return CommandResult(1)
+            return CommandResult(
+                scoped, "credential.helper osxkeychain\ncredential.usehttppath true\n"
+            )
         if args[:3] == ["git", "config", "--get-urlmatch"]:
             return CommandResult(0, "osxkeychain\n")
         if args[:3] == ["git", "config", "--get-all"]:
@@ -1485,3 +1506,100 @@ def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, s
     )
     assert result.returncode != 0
     assert "credential" in result.stderr
+
+
+@pytest.mark.parametrize("variable", ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT"])
+def test_publication_refuses_ssh_environment_overrides(tmp_path, monkeypatch, variable):
+    monkeypatch.setenv(variable, "custom")
+    result = _publish_context_commit(
+        tmp_path,
+        "git@github.com:owner/Repo.git",
+        "main",
+        BASE_OID,
+        COMMIT_OID,
+        "auto/context-repo",
+        lambda *args: pytest.fail("No Git commands may run"),
+        lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.returncode != 0
+    assert "environment" in result.stderr
+
+
+def test_context_pr_refuses_checkout_only_primary_context(tmp_path):
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    (tmp_path / "AGENTS.md").write_text("tracked")
+    git("add", "AGENTS.md")
+    git("commit", "-m", "initial")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    (tmp_path / "CLAUDE.md").write_text("untracked")
+    calls = []
+
+    def runner(args, cwd):
+        calls.append(args)
+        if "ls-remote" in args or "push" in args:
+            pytest.fail("No remote contact for a changed context target")
+        return default_command_runner(args, cwd)
+
+    result = _execute_context_pr(
+        _approved(),
+        _plan(tmp_path, [], context_file="CLAUDE.md"),
+        dry_run=False,
+        runner=runner,
+        before_mutation=lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.outcome == "failed"
+    assert "pinned base" in result.detail
+    assert (tmp_path / "AGENTS.md").read_text() == "tracked"
+    assert (tmp_path / "CLAUDE.md").read_text() == "untracked"
+
+
+@pytest.mark.parametrize(
+    "setting",
+    ["credential.useHttpPath", "credential.https://github.com/owner.username"],
+)
+def test_publication_refuses_credential_scope_without_invoking_helper(
+    tmp_path, monkeypatch, setting
+):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "config", "credential.helper", "osxkeychain"], cwd=repo, check=True
+    )
+    subprocess.run(["git", "config", setting, "true"], cwd=repo, check=True)
+    helper = tmp_path / "git-credential-osxkeychain"
+    sentinel = tmp_path / "helper-invoked"
+    helper.write_text(f"#!/bin/sh\nprintf invoked > '{sentinel}'\n")
+    helper.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + ":" + __import__("os").environ["PATH"])
+
+    def runner(args, cwd):
+        if "ls-remote" in args or "push" in args:
+            pytest.fail("No remote contact for unsupported credentials")
+        return default_command_runner(args, cwd)
+
+    result = _publish_context_commit(
+        repo,
+        "https://github.com/owner/Repo.git",
+        "main",
+        BASE_OID,
+        COMMIT_OID,
+        "auto/context-repo",
+        runner,
+        lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.returncode != 0
+    assert "credential" in result.stderr
+    assert not sentinel.exists()
