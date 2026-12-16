@@ -1049,6 +1049,7 @@ def test_catalog_seed_local_project_uses_only_selected_catalog(
         action_type=ACTION_CATALOG_SEED,
         display_name="Local",
         repo_full_name="",
+        local_project_path=str(project.resolve()),
         description="fixture",
         status=STATUS_APPROVED,
         approved_by="local-operator",
@@ -1141,6 +1142,7 @@ def test_catalog_seed_rejects_change_after_discovery(monkeypatch, tmp_path):
         action_type=ACTION_CATALOG_SEED,
         display_name="Local",
         repo_full_name="",
+        local_project_path=str(project.resolve()),
         description="fixture",
         status=STATUS_APPROVED,
         approved_by="local-operator",
@@ -1214,6 +1216,7 @@ def test_catalog_seed_refuses_local_git_with_linked_worktree(monkeypatch, tmp_pa
         action_type=ACTION_CATALOG_SEED,
         display_name="Local",
         repo_full_name="",
+        local_project_path=str(project.resolve()),
         description="fixture",
         status=STATUS_APPROVED,
         approved_by="local-operator",
@@ -1258,6 +1261,7 @@ def test_catalog_batch_advances_only_its_own_digest(
             action_type=ACTION_CATALOG_SEED,
             display_name=name,
             repo_full_name="",
+            local_project_path=str((workspace / name).resolve()),
             description="fixture",
             status=STATUS_APPROVED,
             approved_by="local-operator",
@@ -1340,6 +1344,7 @@ def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_
         action_type=ACTION_CATALOG_SEED,
         display_name="Local",
         repo_full_name="",
+        local_project_path=str(project.resolve()),
         description="fixture",
         status=STATUS_APPROVED,
         approved_by="local-operator",
@@ -1361,3 +1366,107 @@ def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_
     assert exc.value.code == 2
     assert not catalog.exists()
     require_available_approval(queue, proposal.proposal_id)
+
+
+@pytest.mark.parametrize("remote_lookup_failed", [False, True])
+def test_name_only_catalog_approval_binds_workspace_and_remote_observation(
+    monkeypatch, tmp_path, remote_lookup_failed
+):
+    import subprocess
+
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+
+    original = tmp_path / "original" / "Local"
+    replacement = tmp_path / "replacement" / "Local"
+    for project in (original, replacement):
+        project.mkdir(parents=True)
+        (project / "README.md").write_text("Local project\n")
+    if remote_lookup_failed:
+        subprocess.run(
+            ["git", "init", "-b", "main"], cwd=original, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "add", "README.md"], cwd=original, check=True, capture_output=True
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "base",
+            ],
+            cwd=original,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "remote", "add", "origin", "git@github.com:owner/Local.git"],
+            cwd=original,
+            check=True,
+            capture_output=True,
+        )
+        monkeypatch.setattr(
+            "github_repo_auditor.portfolio_truth_sources._git_remote_observation",
+            lambda path: ([], False, False),
+        )
+    catalog = tmp_path / "catalog.yaml"
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(original.resolve()),
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    workspace = original.parent if remote_lookup_failed else replacement.parent
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--apply",
+            "--catalog",
+            str(catalog),
+            "--workspace-root",
+            str(workspace),
+        )
+    assert exc.value.code == 2
+    assert not catalog.exists()
+    require_available_approval(queue, proposal.proposal_id)
+
+
+@pytest.mark.parametrize("next_action", ["--approve-proposal", "--reject-proposal"])
+def test_interrupted_receipt_write_can_be_retried(monkeypatch, tmp_path, next_action):
+    import json
+
+    queue = _seed(tmp_path)
+    proposal_id = load_proposals(queue)[0].proposal_id
+
+    def interrupted(payload, stream):
+        stream.write("{")
+        raise OSError("simulated interrupted write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "dump", interrupted)
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, tmp_path, "--approve-proposal", proposal_id)
+        assert exc.value.code == 2
+    assert read_approval_receipt(queue, proposal_id) is None
+    assert load_proposals(queue)[0].status == STATUS_PENDING
+    _run(monkeypatch, tmp_path, next_action, proposal_id)
+    assert load_proposals(queue)[0].status == (
+        STATUS_APPROVED if next_action == "--approve-proposal" else STATUS_REJECTED
+    )

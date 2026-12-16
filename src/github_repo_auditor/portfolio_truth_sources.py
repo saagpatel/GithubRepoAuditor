@@ -1133,6 +1133,8 @@ def _inspect_project_dir(
         _BOUNDED_DISCOVERY.get()
         and git_facts.get("has_git")
         and not git_facts.get("repo_full_name")
+        and git_facts.get("remote_observed") is True
+        and git_facts.get("has_remotes") is False
         and checkout_observation.get("state") == "observed"
         and checkout_observation.get("bare") is False
         and checkout_observation.get("head")
@@ -1298,10 +1300,13 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
 
     # Computed once; ``last_commit_at`` is the only field the git-log probe below
     # can refine, so every error path returns this base unchanged.
+    remotes, remote_observed, has_remotes = _git_remote_observation(project_path)
     base = {
         "has_git": True,
         "last_commit_at": None,
-        "repo_full_name": _git_remote_full_name(project_path),
+        "repo_full_name": _select_portfolio_identity_remote(project_path.name, remotes),
+        "remote_observed": remote_observed,
+        "has_remotes": has_remotes,
         "default_branch": _git_default_branch(project_path),
     }
 
@@ -1567,6 +1572,12 @@ def _git_remote_full_name(project_path: Path) -> str:
 
 
 def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
+    return _git_remote_observation(project_path)[0]
+
+
+def _git_remote_observation(
+    project_path: Path,
+) -> tuple[list[tuple[str, str]], bool, bool]:
     try:
         result = _discovery_run(
             ["git", "-C", str(project_path), "remote", "-v"],
@@ -1575,17 +1586,19 @@ def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
             timeout=5,
             check=False,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
+    except (OSError, subprocess.TimeoutExpired):
+        return [], False, False
 
     if result.returncode != 0:
-        return []
+        return [], False, False
 
     seen: set[tuple[str, str]] = set()
     remotes: list[tuple[str, str]] = []
     for line in result.stdout.splitlines():
         parts = line.split()
-        if len(parts) < 3 or parts[2] != "(fetch)":
+        if len(parts) != 3 or parts[2] not in {"(fetch)", "(push)"}:
+            return [], False, bool(result.stdout.strip())
+        if parts[2] != "(fetch)":
             continue
         remote_name = parts[0].strip()
         full_name = _extract_github_full_name(parts[1])
@@ -1596,7 +1609,7 @@ def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
             continue
         seen.add(key)
         remotes.append((remote_name, full_name))
-    return remotes
+    return remotes, True, bool(result.stdout.strip())
 
 
 def _select_portfolio_identity_remote(
@@ -1608,6 +1621,8 @@ def _select_portfolio_identity_remote(
     remote wins, and archive/import origins can yield to a remote whose repo
     basename matches the local checkout directory.
     """
+    if not remotes:
+        return ""
     for remote_name, full_name in remotes:
         if remote_name == "canonical":
             return full_name

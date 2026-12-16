@@ -201,6 +201,7 @@ def _resolve_project(
     proposal: AutomationProposal,
     by_slug: dict[str, PortfolioTruthProject],
     by_name: dict[str, PortfolioTruthProject],
+    workspace_root: Path,
 ) -> PortfolioTruthProject | None:
     if proposal.repo_full_name and proposal.repo_full_name in by_slug:
         return by_slug[proposal.repo_full_name]
@@ -208,11 +209,21 @@ def _resolve_project(
         return None
     candidate = by_name.get(proposal.display_name)
     # A name-only approval cannot authorize a subsequently discovered remote.
-    return (
-        candidate
-        if candidate is not None and not candidate.identity.repo_full_name
-        else None
-    )
+    if proposal.action_type == ACTION_CONTEXT_PR:
+        return candidate
+    if (
+        candidate is None
+        or candidate.identity.repo_full_name
+        or not proposal.local_project_path
+    ):
+        return None
+    try:
+        root = workspace_root.resolve(strict=True)
+        target = (root / candidate.identity.path).resolve(strict=True)
+        target.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return candidate if str(target) == proposal.local_project_path else None
 
 
 def execute_approved_proposals(
@@ -379,7 +390,7 @@ def _execute_approved_proposals_locked(
             )
 
     for proposal in executable_proposals(proposals):
-        project = _resolve_project(proposal, by_slug, by_name)
+        project = _resolve_project(proposal, by_slug, by_name, workspace_root)
         reservation_created = False
 
         def reserve_before_mutation() -> None:

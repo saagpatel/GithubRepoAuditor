@@ -21,6 +21,8 @@ import tempfile
 import hashlib
 import fcntl
 import unicodedata
+import ctypes
+import sys
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -148,6 +150,14 @@ def approval_record_path(
     return root / hashlib.sha256(key.encode()).hexdigest()
 
 
+def _require_local_project_path(value: str) -> None:
+    path = Path(value)
+    if not value or not path.is_absolute() or str(path.resolve()) != value:
+        raise ProposalApprovalError(
+            "Name-only catalog proposals require a canonical project path; propose again."
+        )
+
+
 def _approval_subject(
     queue_path: Path,
     proposal: "AutomationProposal",
@@ -162,6 +172,8 @@ def _approval_subject(
                 "Catalog approval requires its destination path."
             )
         catalog_target = str(canonical_queue_path(catalog_path))
+        if not proposal.repo_full_name:
+            _require_local_project_path(proposal.local_project_path)
     key = queue_key if queue_key is not None else str(canonical_queue_path(queue_path))
     material = json.dumps(
         [
@@ -174,7 +186,12 @@ def _approval_subject(
             proposal.approved_by,
             proposal.approved_at,
         ]
-        + ([catalog_target] if proposal.action_type == ACTION_CATALOG_SEED else []),
+        + (
+            [catalog_target]
+            + ([proposal.local_project_path] if not proposal.repo_full_name else [])
+            if proposal.action_type == ACTION_CATALOG_SEED
+            else []
+        ),
         separators=(",", ":"),
         ensure_ascii=False,
     )
@@ -318,23 +335,49 @@ def record_approval(
             raise ProposalApprovalError(
                 "Existing approval requires an explicit revoke before replacement."
             )
-        fd = os.open(
-            path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
-        with os.fdopen(fd, "w") as stream:
-            require_private_access(stream.fileno(), directory=False)
-            json.dump({"proposal_id": proposal.proposal_id, "subject": subject}, stream)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+        fd, temporary = tempfile.mkstemp(prefix=".receipt-", dir=root)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                require_private_access(stream.fileno(), directory=False)
+                json.dump(
+                    {"proposal_id": proposal.proposal_id, "subject": subject}, stream
+                )
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            _publish_receipt_exclusive(Path(temporary), path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
         try:
             _sync_directory(root)
         except OSError as error:
             raise CommitUncertain(
                 "Approval receipt durability is uncertain; reconcile before retry."
             ) from error
+
+
+def _publish_receipt_exclusive(source: Path, destination: Path) -> None:
+    """Atomically install a complete receipt without replacing an existing one."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename = libc.renamex_np
+        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        result = rename(os.fsencode(source), os.fsencode(destination), 4)  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        rename = libc.renameat2
+        rename.argtypes = (
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        )
+        result = rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+    else:
+        raise OSError("Atomic exclusive receipt publication is unavailable.")
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
 
 
 def require_recorded_approval(
@@ -556,6 +599,7 @@ class AutomationProposal:
     rejected_at: str = ""
     executed_at: str = ""
     execution_ref: str = ""
+    local_project_path: str = ""
 
     def to_dict(self) -> dict[str, str]:
         return asdict(self)
@@ -590,6 +634,7 @@ class AutomationProposal:
             rejected_at=str(data.get("rejected_at", "")),
             executed_at=str(data.get("executed_at", "")),
             execution_ref=str(data.get("execution_ref", "")),
+            local_project_path=str(data.get("local_project_path", "")),
         )
 
 
@@ -623,6 +668,11 @@ def proposal_for_candidate(
         ),
         status=STATUS_PENDING,
         created_at=created_at,
+        local_project_path=(
+            candidate.local_project_path
+            if action_type == ACTION_CATALOG_SEED and not candidate.repo_full_name
+            else ""
+        ),
     )
 
 
@@ -646,6 +696,15 @@ def build_automation_proposals(
     for candidate in candidates:
         proposal = proposal_for_candidate(candidate, action_type, created_at=created_at)
         if proposal.proposal_id in seen:
+            if proposal.local_project_path:
+                for index, previous in enumerate(merged):
+                    if (
+                        previous.proposal_id == proposal.proposal_id
+                        and not previous.local_project_path
+                        and previous.status in {STATUS_PENDING, STATUS_APPROVED}
+                    ):
+                        merged[index] = proposal
+                        break
             continue
         merged.append(proposal)
         seen.add(proposal.proposal_id)
@@ -866,6 +925,8 @@ def require_approved(
             "refusing to execute a proposal that is not approved."
         )
     _require_action_type(proposal.action_type)
+    if proposal.action_type == ACTION_CATALOG_SEED and not proposal.repo_full_name:
+        _require_local_project_path(proposal.local_project_path)
     if expected_action is not None and proposal.action_type != expected_action:
         raise ProposalApprovalError(
             f"Proposal action {proposal.action_type!r} does not authorize "

@@ -176,6 +176,8 @@ def run_automation_proposals_mode(args) -> None:
             print_info(
                 f"  {proposal.status}: {proposal.proposal_id} — {proposal.description}"
             )
+            if proposal.local_project_path:
+                print_info(f"    Local project: {proposal.local_project_path}")
         return
 
     if getattr(args, "propose_automation", False):

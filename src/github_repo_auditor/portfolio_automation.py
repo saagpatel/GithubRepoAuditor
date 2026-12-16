@@ -17,6 +17,7 @@ Selecting candidates does NOT propose or apply any change — proposal creation
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from github_repo_auditor.write_authority import decide
@@ -58,6 +59,7 @@ class AutomationCandidate:
     activity_status: str
     path_confidence: str
     context_quality: str
+    local_project_path: str = ""
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -99,6 +101,7 @@ def select_automation_candidates(
 ) -> list[AutomationCandidate]:
     """Return the eligible repos (sorted by display name, capped) as candidates."""
     projects = portfolio_truth.get("projects") or []
+    workspace = _text(portfolio_truth.get("workspace_root"))
     candidates: list[AutomationCandidate] = []
     for project in projects:
         if not isinstance(project, dict):
@@ -110,6 +113,17 @@ def select_automation_candidates(
             continue
         identity = _mapping(project.get("identity"))
         derived = _mapping(project.get("derived"))
+        local_path = ""
+        relative = _text(identity.get("path"))
+        if workspace and relative and not identity.get("repo_full_name"):
+            try:
+                root = Path(workspace).resolve()
+                target = (root / relative).resolve()
+                target.relative_to(root)
+                if target != root:
+                    local_path = str(target)
+            except (OSError, ValueError):
+                pass
         candidates.append(
             AutomationCandidate(
                 display_name=_text(identity.get("display_name")) or "Repo",
@@ -117,6 +131,7 @@ def select_automation_candidates(
                 activity_status=_text(derived.get("activity_status")),
                 path_confidence=_text(derived.get("path_confidence")),
                 context_quality=_text(derived.get("context_quality")),
+                local_project_path=local_path,
             )
         )
     candidates.sort(key=lambda candidate: candidate.display_name.lower())

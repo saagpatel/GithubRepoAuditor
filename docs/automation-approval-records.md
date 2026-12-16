@@ -8,9 +8,16 @@ proposal identifier, action, repository target, operator label and approval
 time. Verification requires the corresponding queue record. Catalog approvals
 also bind the canonical catalog destination selected by `--catalog` (or its
 default); supply the same destination when verifying or executing. Older
-catalog receipts require a fresh approval. The receipt is created exclusively
+name-only catalog proposals also bind the canonical local project path. Run
+`--propose-automation` to regenerate legacy name-only entries as pending, then
+review the displayed path and approve again. A different workspace or a newly
+discovered remote cannot reuse that approval. Local Git projects require a
+successful remote enumeration with no remotes and a single observed worktree.
+Older catalog receipts without matching subjects require fresh approval.
+The receipt is created exclusively
 with mode `0600` inside a
-mode `0700` directory. Apply checks the receipt before dispatch and reserves it
+mode `0700` directory. Approval state with ACLs or unsafe ownership or permissions
+is refused. Apply checks the receipt before dispatch and reserves it
 once. An existing reservation means reconcile the prior result before retrying.
 
 Queue entries marked approved before this feature have no receipt. Run
@@ -60,8 +67,8 @@ objects disabled; repositories using content filters on inputs are refused.
 The push uses an empty expected OID lease so it cannot update an existing
 remote branch, and requires Git to report creation of the exact new ref before
 opening a PR. A failed preparation leaves the approval available for retry.
-Context inputs come from the tracked base, without reading the operator's
-checkout files. Publication uses separate bare Git metadata with no checkout
+Context inputs come from the tracked base. The checkout's top-level context
+filenames are checked without opening those files. Publication uses separate bare Git metadata with no checkout
 configuration. SSH uses the approved SSH destination; HTTPS requires one
 explicit supported credential helper (osxkeychain or gh auth git-credential).
 Other helper configurations, credential settings, custom SSH commands or variants,

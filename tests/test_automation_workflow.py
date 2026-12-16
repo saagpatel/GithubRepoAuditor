@@ -1584,6 +1584,7 @@ def test_name_only_proposal_skips_ambiguous_duplicate_project_name(
         action_type=ACTION_CATALOG_SEED,
         display_name="Duplicate",
         repo_full_name="",
+        local_project_path=str((tmp_path / "A").resolve()),
         description="d",
         status=STATUS_APPROVED,
     )
