@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from github_repo_auditor.strict_json import load_unique_json
 import re
+import requests
+from github_repo_auditor.bound_github import (
+    BoundGitHubSession,
+    BoundOriginViolation,
+    read_bounded_response,
+)
 import subprocess
 from pathlib import Path
 
@@ -38,23 +44,42 @@ def _require_slug(slug: str) -> None:
         raise ValueError("Invalid GitHub repository name.")
 
 
-def _github_json(endpoint: str, cwd: Path, runner) -> dict:
-    # Query projection would collapse duplicate fields before strict decoding.
+def _identity_bytes(endpoint: str, cwd: Path, runner) -> bytes:
+    """Use the selected CLI's credential with a redirect-free HTTPS request."""
     try:
-        result = runner(["gh", "api", "--hostname", "github.com", endpoint], cwd)
-    except (OSError, subprocess.SubprocessError, UnicodeError):
+        result = runner(["gh", "auth", "token", "--hostname", "github.com"], cwd)
+        token = result.stdout.rstrip("\r\n")
+        if result.returncode or not re.fullmatch(r"[!-~]{1,4096}", token):
+            raise ValueError
+        url = "https://api.github.com/" + endpoint
+        with BoundGitHubSession() as session:
+            with session.get(
+                url,
+                headers={"Authorization": "Bearer " + token},
+                stream=True,
+                allow_redirects=False,
+                timeout=15,
+            ) as response:
+                if response.status_code != 200 or response.url != url:
+                    raise ValueError
+                return read_bounded_response(response, 1024 * 1024)
+    except (
+        BoundOriginViolation,
+        requests.RequestException,
+        OSError,
+        subprocess.SubprocessError,
+        TypeError,
+        ValueError,
+    ):
         raise ValueError("GitHub repository identity is unavailable.") from None
-    if result.returncode:
-        raise ValueError("GitHub repository identity is unavailable.")
+
+
+def _github_json(endpoint: str, cwd: Path, runner) -> dict:
     try:
-        raw = result.stdout
-        if not isinstance(raw, (str, bytes)) or len(raw) > 1024 * 1024:
+        raw = _identity_bytes(endpoint, cwd, runner)
+        if len(raw) > 1024 * 1024:
             raise ValueError
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        if len(raw.encode("utf-8")) > 1024 * 1024:
-            raise ValueError
-        data = load_unique_json(raw)
+        data = load_unique_json(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError
         return data

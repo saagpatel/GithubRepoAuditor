@@ -16,7 +16,7 @@ class RemoteTransport:
 
 
 _URL = re.compile(
-    rb"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+    rb"https://github\.com/"
     rb"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)"
 )
 _OVERRIDE = {"vcs", "receivepack", "uploadpack", "proxy", "proxyauthmethod"}
@@ -78,19 +78,6 @@ def observe_remote_transports(
     if len(groups) > 16:
         raise ValueError("Too many Git remotes.")
     result: dict[str, RemoteTransport] = {}
-    if any(
-        url.startswith(("ssh://", "git@"))
-        for group in groups.values()
-        for urls in group.values()
-        for url in urls
-    ):
-        code, output = read(
-            "config", "--null", "--get-regexp", r"^(core\.sshcommand|ssh\.variant)$"
-        )
-        if code != 1 or output:
-            raise ValueError(
-                "Configured SSH transport overrides require manual handling."
-            )
     for name, group in groups.items():
         fetch = group["url"]
         push = group["pushurl"] or fetch

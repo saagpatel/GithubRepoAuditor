@@ -17,7 +17,10 @@ PARAMS = {"state": "open", "per_page": "100", "hide_secret": "true"}
 def response(data, *, status=200, link=""):
     body = data if isinstance(data, bytes) else json.dumps(data).encode()
     return SimpleNamespace(
-        status_code=status, content=body, headers={"Link": link} if link else {}
+        status_code=status,
+        iter_content=lambda chunk_size: iter([body]),
+        close=lambda: None,
+        headers={"Link": link} if link else {},
     )
 
 
@@ -97,7 +100,8 @@ def test_pages_preserve_fixed_filters_and_collect_all():
     next_url = URL + "?state=open&per_page=100&hide_secret=true&page=2"
     calls = []
 
-    def get(url, params):
+    def get(url, params, *, stream):
+        assert stream
         calls.append((url, params))
         if len(calls) == 1:
             return response([{"number": 1}], link=f'<{next_url}>; rel="next"')
@@ -121,7 +125,8 @@ def test_pages_preserve_fixed_filters_and_collect_all():
 def test_pages_refuse_scope_or_sequence_changes(next_url):
     calls = []
 
-    def get(url, params):
+    def get(url, params, *, stream):
+        assert stream
         calls.append(url)
         return response([1], link=f'<{next_url}>; rel="next"')
 
@@ -133,25 +138,27 @@ def test_pages_refuse_scope_or_sequence_changes(next_url):
 def test_unavailable_only_on_first_page():
     assert (
         fetch_bound_pages(
-            lambda *_: response([], status=403), URL, PARAMS, unavailable=True
+            lambda *_, **kwargs: response([], status=403), URL, PARAMS, unavailable=True
         )
         is None
     )
     with pytest.raises(ValueError):
-        fetch_bound_pages(lambda *_: response([], status=403), URL, PARAMS)
+        fetch_bound_pages(lambda *_, **kwargs: response([], status=403), URL, PARAMS)
     next_url = URL + "?state=open&per_page=100&hide_secret=true&page=2"
     pages = iter(
         [response([1], link=f'<{next_url}>; rel="next"'), response([], status=403)]
     )
     with pytest.raises(ValueError):
-        fetch_bound_pages(lambda *_: next(pages), URL, PARAMS, unavailable=True)
+        fetch_bound_pages(
+            lambda *_, **kwargs: next(pages), URL, PARAMS, unavailable=True
+        )
 
 
 def test_cursor_cannot_repeat():
     next_url = URL + "?state=open&per_page=100&hide_secret=true&after=abc"
     with pytest.raises(ValueError):
         fetch_bound_pages(
-            lambda *_: response([1], link=f'<{next_url}>; rel="next"'),
+            lambda *_, **kwargs: response([1], link=f'<{next_url}>; rel="next"'),
             URL,
             PARAMS,
             pagination="cursor",
@@ -181,7 +188,8 @@ def test_authority_json_rejects_float_overflow():
 def test_scope_cannot_hide_empty_values(extra):
     link = URL + "?state=open&per_page=100&hide_secret=true&page=2" + extra
 
-    def get(url, params):
+    def get(url, params, *, stream):
+        assert stream
         assert url == URL
         return response([1], link=f'<{link}>; rel="next"')
 
@@ -205,7 +213,7 @@ def test_reused_unbound_session_cannot_dispatch_during_pin(monkeypatch):
 def test_pages_start_at_beginning(pagination, key):
     with pytest.raises(ValueError):
         fetch_bound_pages(
-            lambda *_: pytest.fail("unexpected transport"),
+            lambda *_, **kwargs: pytest.fail("unexpected transport"),
             URL,
             {**PARAMS, key: "2"},
             pagination=pagination,
@@ -216,11 +224,14 @@ def test_pages_start_at_beginning(pagination, key):
 def test_no_control_in_endpoint_or_filter(control):
     with pytest.raises(ValueError):
         fetch_bound_pages(
-            lambda *_: pytest.fail("unexpected transport"), URL + control, PARAMS
+            lambda *_, **kwargs: pytest.fail("unexpected transport"),
+            URL + control,
+            PARAMS,
         )
     link = URL + f"?state=o{control}pen&per_page=100&hide_secret=true&page=2"
 
-    def get(url, params):
+    def get(url, params, *, stream):
+        assert stream
         assert url == URL
         return response([1], link=f'<{link}>; rel="next"')
 
@@ -232,5 +243,122 @@ def test_no_control_in_endpoint_or_filter(control):
 def test_only_canonical_endpoint_paths(suffix):
     with pytest.raises(ValueError):
         fetch_bound_pages(
-            lambda *_: pytest.fail("unexpected transport"), URL + suffix, PARAMS
+            lambda *_, **kwargs: pytest.fail("unexpected transport"),
+            URL + suffix,
+            PARAMS,
         )
+
+
+def test_origin_guard_waits_for_ordinary_dispatch(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    admitted, release, waiting, active = Event(), Event(), Event(), Event()
+    wait_for = github._LOCK.wait_for
+
+    def traced(*args, **kwargs):
+        waiting.set()
+        return wait_for(*args, **kwargs)
+
+    def send(*args, **kwargs):
+        admitted.set()
+        assert release.wait(4)
+        return requests.Response()
+
+    def pin():
+        with github.pin_bound_github_origin():
+            active.set()
+
+    monkeypatch.setattr(github, "GITHUB_API_BASE_URL", "https://api.github.com")
+    monkeypatch.delenv("GITHUB_API_BASE_URL", raising=False)
+    monkeypatch.setattr(github._LOCK, "wait_for", traced)
+    monkeypatch.setattr(requests.Session, "send", send)
+    with ThreadPoolExecutor(2) as workers:
+        ordinary = workers.submit(
+            github.github_session().get, "https://example.invalid"
+        )
+        assert admitted.wait(2)
+        bound = workers.submit(pin)
+        try:
+            assert waiting.wait(2) and not active.is_set()
+        finally:
+            release.set()
+        ordinary.result(timeout=3)
+        bound.result(timeout=3)
+    assert active.is_set() and not github.bound_github_active()
+
+
+def test_streaming_refuses_at_page_boundary_and_closes():
+    closed = []
+
+    def chunks(chunk_size):
+        assert chunk_size <= 65536
+        for i in range(257):
+            yield b"a" * 65536
+        pytest.fail("read beyond limit")
+
+    def get(url, params, *, stream):
+        assert stream
+        return SimpleNamespace(
+            status_code=200,
+            headers={},
+            iter_content=chunks,
+            close=lambda: closed.append(True),
+        )
+
+    with pytest.raises(ValueError, match="limit"):
+        fetch_bound_pages(get, URL, PARAMS)
+    assert closed == [True]
+
+
+def test_dotted_repository_path_allowed():
+    url = "https://api.github.com/repos/example/project.js/dependabot/alerts"
+    assert fetch_bound_pages(lambda *a, **k: response([1]), url, PARAMS) == [1]
+
+
+def test_bound_redirect_is_refused_without_reading_the_body(monkeypatch):
+    calls = []
+    closed = []
+
+    class Body:
+        def read(self, *args, **kwargs):
+            pytest.fail("redirect body must not be read")
+
+        def close(self):
+            closed.append(True)
+
+    def send(self, request, **kwargs):
+        calls.append(request.url)
+        result = requests.Response()
+        result.raw = Body()
+        result.url = request.url
+        result.request = request
+        result.status_code = 307
+        result.headers["Location"] = "https://api.github.com/repos/other/target"
+        return result
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    with (
+        github.BoundGitHubSession() as session,
+        pytest.raises(github.BoundOriginViolation),
+    ):
+        session.get(URL, stream=True)
+    assert calls == [URL] and closed == [True]
+
+
+@pytest.mark.parametrize("status", [403, 500, 200])
+def test_collector_closes_failed_or_unavailable_pages(status):
+    closed = []
+
+    def get(url, params, *, stream):
+        assert stream
+        result = response(b"invalid", status=status)
+        result.close = lambda: closed.append(True)
+        return result
+
+    if status == 403:
+        assert fetch_bound_pages(get, URL, PARAMS, unavailable=True) is None
+    else:
+        with pytest.raises(ValueError):
+            fetch_bound_pages(get, URL, PARAMS)
+    assert closed == [True]

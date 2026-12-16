@@ -2,12 +2,13 @@
 
 import os
 from contextlib import contextmanager
-from threading import Lock
+from threading import Condition
 from urllib.parse import urlsplit
 
 import requests
 
-_LOCK = Lock()
+_LOCK = Condition()
+_ORDINARY_SENDS = 0
 _ACTIVE_PINS = 0
 GITHUB_API_BASE_URL = os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")
 
@@ -48,6 +49,8 @@ def pin_bound_github_origin():
     # Workers share the guard and overlapping callers may exit out of order.
     global _ACTIVE_PINS
     with _LOCK:
+        if not _LOCK.wait_for(lambda: _ORDINARY_SENDS == 0, timeout=2):
+            raise BoundOriginViolation("Busy ordinary GitHub session.")
         _ACTIVE_PINS += 1
     try:
         yield
@@ -67,10 +70,18 @@ class BoundGitHubSession(requests.Session):
     def __init__(self):
         super().__init__()
         self.auth = _PreserveAuthorization()
+        self.trust_env = False
+        self.headers["Accept-Encoding"] = "identity"
+
+    def resolve_redirects(self, *args, **kwargs):
+        # Requests otherwise prepares a follow-up and consumes the first response
+        # even when allow_redirects is false.
+        return iter(())
 
     def send(self, request, **kwargs):
         validate_github_url(request.url)
         kwargs["allow_redirects"] = False
+        kwargs["verify"] = True
         response = super().send(request, **kwargs)
         if 300 <= response.status_code < 400:
             response.close()
@@ -87,11 +98,33 @@ class _OrdinarySession(requests.Session):
     """A request prepared outside the guard cannot acquire bound authority."""
 
     def send(self, request, **kwargs):
-        if bound_github_active():
-            raise BoundOriginViolation(
-                "Bound refresh requires a dedicated GitHub session."
-            )
-        return super().send(request, **kwargs)
+        global _ORDINARY_SENDS
+        with _LOCK:
+            if _ACTIVE_PINS:
+                raise BoundOriginViolation(
+                    "Bound refresh requires a dedicated GitHub session."
+                )
+            _ORDINARY_SENDS += 1
+        try:
+            return super().send(request, **kwargs)
+        finally:
+            with _LOCK:
+                _ORDINARY_SENDS -= 1
+                _LOCK.notify_all()
+
+
+def read_bounded_response(response, maximum: int) -> bytes:
+    """Read only a bounded uncompressed response. Caller owns closing it."""
+    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+        raise ValueError("Unexpected GitHub response encoding.")
+    if maximum <= 0:
+        raise ValueError("GitHub response exceeds its limit.")
+    data = bytearray()
+    for chunk in response.iter_content(chunk_size=min(65536, maximum + 1)):
+        if len(chunk) > maximum - len(data):
+            raise ValueError("GitHub response exceeds its limit.")
+        data.extend(chunk)
+    return bytes(data)
 
 
 def github_session():

@@ -1,8 +1,10 @@
 """Strict, bounded pagination for authority-bearing GitHub lists."""
 
 import re
+from contextlib import closing
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from github_repo_auditor.bound_github import read_bounded_response
 from github_repo_auditor.strict_json import load_unique_json
 
 
@@ -35,7 +37,11 @@ def fetch_bound_pages(
         or origin.netloc != "api.github.com"
         or "?" in url
         or "#" in url
-        or not re.fullmatch(r"/[a-zA-Z0-9_/-]+", origin.path)
+        or not origin.path.startswith("/")
+        or any(
+            not re.fullmatch(r"[a-zA-Z0-9_.-]+", segment) or segment in {".", ".."}
+            for segment in origin.path[1:].split("/")
+        )
         or "\\" in url
     ):
         raise ValueError("Invalid bound GitHub endpoint.")
@@ -50,24 +56,26 @@ def fetch_bound_pages(
     current_cursor = None
     last_cursor = None
     while page <= 1000:
-        response = get(next_url, dict(params) if page == 1 else {})
-        if unavailable and page == 1 and response.status_code in {403, 404, 410}:
-            return None
-        total_bytes += len(response.content)
-        if (
-            response.status_code != 200
-            or len(response.content) > 16 * 1024 * 1024
-            or total_bytes > 64 * 1024 * 1024
-        ):
-            raise ValueError("Bound GitHub page is unavailable or exceeds its limit.")
-        data = load_unique_json(response.content)
+        maximum = min(16 * 1024 * 1024, 64 * 1024 * 1024 - total_bytes)
+        if not maximum:
+            raise ValueError("Bound GitHub list exceeds its limit.")
+        with closing(
+            get(next_url, dict(params) if page == 1 else {}, stream=True)
+        ) as response:
+            if unavailable and page == 1 and response.status_code in {403, 404, 410}:
+                return None
+            if response.status_code != 200:
+                raise ValueError("Bound GitHub page is unavailable.")
+            content = read_bounded_response(response, maximum)
+            header = response.headers.get("Link", "")
+        total_bytes += len(content)
+        data = load_unique_json(content)
         if not isinstance(data, list) or len(data) > 100 or (page > 1 and not data):
             raise ValueError("Bound GitHub page is invalid.")
         result.extend(data)
         if len(result) > 100000:
             raise ValueError("Bound GitHub list exceeds its limit.")
         links = {}
-        header = response.headers.get("Link", "")
         if header:
             for entry in header.split(","):
                 match = re.fullmatch(
