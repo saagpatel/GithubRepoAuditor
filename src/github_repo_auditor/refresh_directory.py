@@ -540,12 +540,14 @@ def write_pinned_refresh_text(path: Path, content: str) -> None:
     replace_refresh_and_sync(staged, path)
 
 
-def replace_refresh_and_sync(staged: Path, path: Path) -> None:
+def replace_refresh_and_sync(staged: Path, path: Path) -> tuple[list[int], str]:
     """Publish a staged output, classifying failures after replacement."""
     replaced = False
     try:
         binding = publication_replace(staged, path)
         replaced = True
+        if binding is None:
+            raise ValueError("Bound publication did not return a verified binding.")
         publication_sync(path.parent)
         verify_bound_report_input()
         publication_unlink(staged)
@@ -813,7 +815,9 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
         os.close(opened)
 
 
-def _verified_file_replace(source: Path, target: Path, *, fingerprint, digest, access):
+def _verified_file_replace(
+    source: Path, target: Path, *, fingerprint: list[int], digest: str, access: str
+) -> tuple[list[int], str]:
     """Rename a verified open file and prove the installed inode was that file."""
     from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
 
@@ -885,12 +889,12 @@ def _verified_file_replace(source: Path, target: Path, *, fingerprint, digest, a
         os.close(fd)
 
 
-def publication_replace(source: Path, target: Path) -> None:
+def publication_replace(source: Path, target: Path) -> tuple[list[int], str] | None:
     source_name, source_fd = publication_location(source)
     _, target_fd = publication_location(target)
     if source_fd is None and target_fd is None:
         source.replace(target)
-        return
+        return None
     from github_repo_auditor.replacement_metadata import verify_replacement_metadata
 
     publication_exists(source)
