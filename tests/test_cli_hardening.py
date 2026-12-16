@@ -2011,9 +2011,14 @@ def test_write_report_outputs_forwards_analyst_view_args(
     monkeypatch.setattr(
         run_audit, "write_raw_metadata", lambda *a, **k: tmp_path / "raw.json"
     )
-    monkeypatch.setattr("github_repo_auditor.history.load_trend_data", lambda: [])
+    history_reads = []
     monkeypatch.setattr(
-        "github_repo_auditor.history.load_repo_score_history", lambda: {}
+        "github_repo_auditor.history.load_trend_data",
+        lambda directory: history_reads.append(directory) or [],
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_repo_score_history",
+        lambda directory: history_reads.append(directory) or {},
     )
     monkeypatch.setattr("github_repo_auditor.history.find_previous", lambda *_: None)
     monkeypatch.setattr(
@@ -2051,6 +2056,10 @@ def test_write_report_outputs_forwards_analyst_view_args(
     )
 
     outputs = run_audit._write_report_outputs(report, args, tmp_path)
+
+    from github_repo_auditor.history import HISTORY_DIR
+
+    assert history_reads == [HISTORY_DIR, HISTORY_DIR]
 
     assert html_calls["portfolio_profile"] == "shipping"
     assert html_calls["collection"] == "showcase"
