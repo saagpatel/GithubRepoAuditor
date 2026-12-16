@@ -1603,6 +1603,49 @@ def test_queue_symlink_approval_binds_to_real_queue_and_preserves_link(
     assert alias_queue.is_symlink()
 
 
+def test_waiting_queue_lock_rejects_retargeted_entry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import fcntl
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    queue = tmp_path / "queue.json"
+    replacement = tmp_path / "replacement.json"
+    _write(queue, _proposal())
+    _write(replacement, _proposal())
+    fd = os.open(tmp_path / ".queue.json.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    flock = fcntl.flock
+    flock(fd, fcntl.LOCK_EX)
+    waiting = Event()
+
+    def observe_lock(other_fd, operation):
+        if operation == fcntl.LOCK_EX:
+            waiting.set()
+        return flock(other_fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", observe_lock)
+
+    def acquire():
+        with proposal_queue_lock(queue):
+            pytest.fail("retargeted queue lock must not be yielded")
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(acquire)
+            try:
+                assert waiting.wait(timeout=5)
+                queue.unlink()
+                queue.symlink_to(replacement)
+            finally:
+                flock(fd, fcntl.LOCK_UN)
+            with pytest.raises(ProposalApprovalError, match="target changed"):
+                future.result(timeout=5)
+    finally:
+        os.close(fd)
+
+
 def test_receipt_revocation_uses_locked_queue_key_after_entry_swap(
     tmp_path: Path,
 ) -> None:
@@ -1696,8 +1739,10 @@ def test_execute_skips_proposal_with_no_matching_project(tmp_path: Path) -> None
     assert results[0].detail == "project-not-found"
 
 
+@pytest.mark.parametrize("invalid_parent", [False, True])
 def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
     tmp_path: Path,
+    invalid_parent: bool,
 ) -> None:
     # A catalog-seed pointed at a path whose parent is missing raises OSError
     # inside the merge; that must become a `failed` result for THAT proposal and
@@ -1705,6 +1750,8 @@ def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
     catalog = _project(display_name="Cat", path="Cat", repo_full_name="owner/cat")
     pr = _project(display_name="MyRepo", path="MyRepo", repo_full_name="owner/MyRepo")
     (tmp_path / "MyRepo").mkdir()
+    if invalid_parent:
+        (tmp_path / "missing-dir").write_text("not a directory")
     proposals_path = tmp_path / "pending-proposals.json"
     _write(
         proposals_path,

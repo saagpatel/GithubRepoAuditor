@@ -56,6 +56,32 @@ class ProposalApprovalError(RuntimeError):
     """Raised when a status transition or execution gate is violated."""
 
 
+class CommitUncertain(OSError):
+    """A rename or unlink occurred but its directory sync failed."""
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_regular_queue_bytes(path: Path) -> bytes:
+    """Read one regular file descriptor without blocking on special files."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Proposal queue must be a regular file.")
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        return stream.read()
+
+
 def canonical_queue_path(path: Path) -> Path:
     """Resolve symlinks and filesystem spelling, including on macOS."""
     resolved = path.resolve()
@@ -202,7 +228,10 @@ def proposal_queue_lock(queue_path: Path):
     )
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        queue_path = canonical_queue_path(queue_path)
+        if canonical_queue_path(queue_path) != queue_path:
+            raise ProposalApprovalError(
+                "Proposal queue target changed while acquiring its lock."
+            )
         yield queue_path, str(queue_path)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -222,7 +251,7 @@ def proposal_queue_identity(
             "Proposal queue identity changed; expected a regular queue file."
         )
     digest = hashlib.sha256(
-        queue_path.read_bytes() if queue_bytes is None else queue_bytes
+        read_regular_queue_bytes(queue_path) if queue_bytes is None else queue_bytes
     ).hexdigest()
     return info.st_dev, info.st_ino, digest
 
@@ -265,6 +294,14 @@ def record_approval(
         with os.fdopen(fd, "w") as stream:
             json.dump({"proposal_id": proposal.proposal_id, "subject": subject}, stream)
             stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            _sync_directory(root)
+        except OSError as error:
+            raise CommitUncertain(
+                "Approval receipt durability is uncertain; reconcile before retry."
+            ) from error
 
 
 def require_recorded_approval(
@@ -373,6 +410,12 @@ def revoke_approval(
         if path.exists():
             _read_approval_records(root)
             path.unlink()
+            try:
+                _sync_directory(root)
+            except OSError as error:
+                raise CommitUncertain(
+                    "Approval withdrawal durability is uncertain; reconcile before retry."
+                ) from error
 
 
 def read_approval_receipt(
@@ -408,7 +451,9 @@ def restore_approval_receipt(
     path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
     with _approval_lock(root):
         if receipt_bytes is None:
-            path.unlink(missing_ok=True)
+            if path.exists():
+                path.unlink()
+                _sync_directory(root)
             return
         if not root.exists():
             root.mkdir(mode=0o700)
@@ -420,6 +465,7 @@ def restore_approval_receipt(
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
+            _sync_directory(root)
         finally:
             Path(temporary).unlink(missing_ok=True)
 
@@ -541,7 +587,7 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
     """Load proposals from ``path``; missing file -> []. Malformed -> ValueError."""
     if not path.exists():
         return []
-    return parse_proposals_bytes(path.read_bytes(), path=path)
+    return parse_proposals_bytes(read_regular_queue_bytes(path.resolve()), path=path)
 
 
 def parse_proposals_bytes(
@@ -593,6 +639,12 @@ def save_proposals(
                 "Proposal queue identity changed during write; refusing to replace it."
             )
         os.replace(temporary, path)
+        try:
+            _sync_directory(path.parent)
+        except OSError as error:
+            raise CommitUncertain(
+                "Proposal queue replacement durability is uncertain; reconcile before retry."
+            ) from error
     finally:
         Path(temporary).unlink(missing_ok=True)
 

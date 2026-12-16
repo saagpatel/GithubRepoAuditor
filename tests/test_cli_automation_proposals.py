@@ -229,6 +229,33 @@ def test_failed_withdrawal_save_is_nonzero_and_preserves_approval(
     require_recorded_approval(queue, proposal)
 
 
+@pytest.mark.parametrize("failure", ["receipt", "queue"])
+def test_withdrawal_sync_failure_never_restores_removed_authority(
+    monkeypatch, tmp_path, failure
+) -> None:
+    import github_repo_auditor.automation_proposals as proposals
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    record_approval(queue, proposal)
+    sync = proposals._sync_directory
+
+    def fail_sync(path):
+        is_queue = path == tmp_path
+        if (failure == "queue") == is_queue:
+            raise OSError("simulated directory sync failure")
+        return sync(path)
+
+    monkeypatch.setattr(proposals, "_sync_directory", fail_sync)
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
+    assert exc.value.code == 2
+    assert read_approval_receipt(queue, proposal.proposal_id) is None
+    assert load_proposals(queue)[0].status == (
+        STATUS_REJECTED if failure == "queue" else STATUS_APPROVED
+    )
+
+
 def test_digest_execution_cannot_start_serve_subcommand(monkeypatch, capsys) -> None:
     from github_repo_auditor.cli import main
 
@@ -348,6 +375,41 @@ def test_bound_triage_save_failure_is_not_digest_rejection(
 
 @pytest.mark.parametrize(
     "mode",
+    [
+        ["--execute-proposals"],
+        ["--approve-proposal", "id"],
+        ["--reject-proposal", "id"],
+    ],
+)
+def test_digest_bound_fifo_is_rejected_without_blocking(
+    tmp_path: Path, mode: list[str]
+) -> None:
+    import os
+    import subprocess
+
+    os.mkfifo(tmp_path / "pending-proposals.json")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "github_repo_auditor.cli",
+            "--output-dir",
+            str(tmp_path),
+            "user",
+            *mode,
+            "--expected-proposals-sha256",
+            "0" * 64,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    assert result.returncode == 78
+    assert "GHRA_PROPOSAL_DIGEST_REJECTED_V1" in result.stderr.splitlines()
+
+
+@pytest.mark.parametrize(
+    "mode",
     [["--plan-campaign", "x"], ["--initiatives"], ["--reject-proposal", "other"]],
 )
 def test_bound_execution_rejects_conflicting_modes(
@@ -454,9 +516,11 @@ def test_digest_execution_cannot_be_combined_with_approval(
     assert read_approval_receipt(queue, proposal.proposal_id) == receipt_before
 
 
-@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize(
+    ("apply", "bound"), [(False, True), (True, True), (True, False)]
+)
 def test_expected_digest_cli_failure_is_nonzero(
-    monkeypatch, tmp_path, capsys, apply
+    monkeypatch, tmp_path, capsys, apply, bound
 ) -> None:
     from github_repo_auditor.automation_executor import ExecutionResult
     from github_repo_auditor.portfolio_truth_types import (
@@ -515,16 +579,25 @@ def test_expected_digest_cli_failure_is_nonzero(
         callback = kwargs.get("before_mutation")
         if callback is not None:
             callback()
-        return ExecutionResult(proposal.proposal_id, "failed", "synthetic failure")
+        return ExecutionResult(
+            proposal.proposal_id, "failed" if bound else "applied", "synthetic failure"
+        )
+
+    if not bound:
+
+        def fail_save(*args, **kwargs):
+            raise OSError("simulated queue persistence failure")
+
+        monkeypatch.setattr(
+            "github_repo_auditor.automation_workflow.save_proposals", fail_save
+        )
 
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow.execute_context_pr", failed_dispatch
     )
-    flags = [
-        "--execute-proposals",
-        "--expected-proposals-sha256",
-        expected,
-    ]
+    flags = ["--execute-proposals"]
+    if bound:
+        flags.extend(["--expected-proposals-sha256", expected])
     if apply:
         flags.insert(1, "--apply")
 

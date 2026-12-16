@@ -28,6 +28,7 @@ def run_automation_proposals_mode(args) -> None:
     from github_repo_auditor.automation_proposals import (
         ACTION_CATALOG_SEED,
         ACTION_CONTEXT_PR,
+        CommitUncertain,
         ProposalApprovalError,
         ProposalNotFoundError,
         approve_proposal,
@@ -119,7 +120,7 @@ def run_automation_proposals_mode(args) -> None:
                 OSError,
                 ValueError,
             ) as exc:
-                if receipt_snapshot_captured:
+                if receipt_snapshot_captured and not isinstance(exc, CommitUncertain):
                     try:
                         restore_approval_receipt(
                             locked_queue_path,
@@ -279,7 +280,7 @@ def run_automation_proposals_mode(args) -> None:
         print_info(
             f"Execute proposals ({mode}): {len(results)} approved proposal(s) processed."
         )
-        if expected_digest is not None and any(
+        if (expected_digest is not None or apply) and any(
             result.outcome not in ({"dry-run"} if not apply else {"applied"})
             for result in results
         ):

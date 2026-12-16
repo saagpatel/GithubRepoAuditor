@@ -52,6 +52,7 @@ from github_repo_auditor.automation_proposals import (
     proposal_queue_lock,
     proposal_queue_identity,
     parse_proposals_bytes,
+    read_regular_queue_bytes,
     require_available_approval,
 )
 from github_repo_auditor.portfolio_context_recovery import (
@@ -280,15 +281,18 @@ def _execute_approved_proposals_locked(
             if proposal_bytes is not None
             else load_proposals(proposals_path)
         )
-    try:
-        same_catalog = proposals_path.samefile(catalog_path)
-    except FileNotFoundError:
-        same_catalog = proposals_path.resolve() == catalog_path.resolve()
-    if same_catalog and any(
+    if any(
         proposal.action_type == ACTION_CATALOG_SEED
         for proposal in executable_proposals(proposals)
     ):
-        raise ValueError("Proposal queue and portfolio catalog must be distinct files.")
+        try:
+            same_catalog = proposals_path.samefile(catalog_path)
+        except OSError:
+            same_catalog = proposals_path.resolve() == catalog_path.resolve()
+        if same_catalog:
+            raise ValueError(
+                "Proposal queue and portfolio catalog must be distinct files."
+            )
     by_slug, by_name = _index_projects(snapshot)
 
     working = list(proposals)
@@ -396,7 +400,7 @@ class ProposalDigestRejected(ValueError):
 
 def _read_queue_bytes(proposals_path: Path) -> bytes | None:
     try:
-        return proposals_path.read_bytes()
+        return read_regular_queue_bytes(proposals_path.resolve())
     except FileNotFoundError:
         return None
 
