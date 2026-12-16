@@ -287,7 +287,9 @@ def require_approved(proposal: AutomationProposal) -> None:
             "refusing to execute a proposal that is not approved."
         )
     _require_action_type(proposal.action_type)
-    expected_id = f"{proposal.action_type}:{proposal.repo_full_name or proposal.display_name}"
+    expected_id = (
+        f"{proposal.action_type}:{proposal.repo_full_name or proposal.display_name}"
+    )
     if proposal.proposal_id != expected_id:
         raise ProposalApprovalError(
             f"Proposal {proposal.proposal_id!r} no longer matches its approved action and target; "
