@@ -177,6 +177,21 @@ def execute_approved_proposals(
     branch_prefix: str = DEFAULT_BRANCH_PREFIX,
     default_branch: str = "",
 ) -> list[ExecutionResult]:
+    # Preview is read-only: in particular it must not create a lock file or
+    # missing queue directory. Queue writes are atomic, and an apply below
+    # takes the shared lock before reading its authoritative state.
+    if dry_run:
+        return _execute_approved_proposals_locked(
+            proposals_path=proposals_path,
+            snapshot=snapshot,
+            workspace_root=workspace_root,
+            catalog_path=catalog_path,
+            executed_at=executed_at,
+            dry_run=True,
+            runner=runner,
+            branch_prefix=branch_prefix,
+            default_branch=default_branch,
+        )
     with proposal_queue_lock(proposals_path):
         return _execute_approved_proposals_locked(
             proposals_path=proposals_path,
@@ -219,13 +234,22 @@ def _execute_approved_proposals_locked(
 
     for proposal in executable_proposals(proposals):
         project = _resolve_project(proposal, by_slug, by_name)
+        dispatch_started = False
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
         try:
             require_recorded_approval(proposals_path, proposal)
+            preflight = _preflight_proposal(
+                proposal, project, workspace_root=workspace_root
+            )
+            if preflight is not None:
+                result = preflight
+                results.append(result)
+                continue
             if not dry_run:
                 reserve_approval(proposals_path, proposal)
+                dispatch_started = True
             result = _dispatch_proposal(
                 proposal,
                 project,
@@ -243,7 +267,7 @@ def _execute_approved_proposals_locked(
             ValueError,
         ) as error:
             detail = str(error).strip()
-            if isinstance(error, OSError) and not dry_run:
+            if isinstance(error, OSError) and dispatch_started:
                 detail += " Outcome may be uncertain; inspect the target state before retrying."
             result = ExecutionResult(proposal.proposal_id, "failed", detail)
 
@@ -262,6 +286,30 @@ def _execute_approved_proposals_locked(
         save_proposals(proposals_path, working)
 
     return results
+
+
+def _preflight_proposal(
+    proposal: AutomationProposal,
+    project: PortfolioTruthProject | None,
+    *,
+    workspace_root: Path,
+) -> ExecutionResult | None:
+    """Return a known pre-effect skip/block before consuming an approval."""
+    if project is None:
+        return ExecutionResult(proposal.proposal_id, "skipped", "project-not-found")
+    if proposal.action_type in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
+        authority_reason = decide(project, workspace_root=workspace_root).blocker
+        if authority_reason:
+            return ExecutionResult(proposal.proposal_id, "failed", authority_reason)
+    if proposal.action_type == ACTION_CONTEXT_PR and not proposal.repo_full_name:
+        return ExecutionResult(proposal.proposal_id, "skipped", "no-repo-full-name")
+    if proposal.action_type not in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
+        return ExecutionResult(
+            proposal.proposal_id,
+            "skipped",
+            f"unknown-action:{proposal.action_type}",
+        )
+    return None
 
 
 def _dispatch_proposal(

@@ -70,7 +70,9 @@ def _approval_subject(queue_path: Path, proposal: "AutomationProposal") -> str:
             str(queue_path.resolve()),
             proposal.proposal_id,
             proposal.action_type,
-            proposal.repo_full_name or proposal.display_name,
+            "slug" if proposal.repo_full_name else "display-name",
+            proposal.repo_full_name,
+            proposal.display_name,
             proposal.approved_by,
             proposal.approved_at,
         ],
@@ -133,6 +135,9 @@ def _approval_lock(root: Path):
 
 @contextmanager
 def proposal_queue_lock(queue_path: Path):
+    # Resolve queue symlinks before selecting the shared lock. A mutation made
+    # through an alias must serialize with one made through the real path.
+    queue_path = queue_path.resolve()
     queue_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = queue_path.with_name(f".{queue_path.name}.lock")
     fd = os.open(
@@ -205,6 +210,13 @@ def reserve_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
             ) from error
         with os.fdopen(fd, "w") as stream:
             stream.write(_approval_subject(queue_path, proposal) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
 
 def release_approval_reservation(queue_path: Path, proposal_id: str) -> None:
@@ -357,6 +369,7 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
 
 def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
     """Persist proposals to ``path`` as JSON, creating parent dirs as needed."""
+    path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "contract_version": CONTRACT_VERSION,

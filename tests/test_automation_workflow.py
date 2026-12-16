@@ -33,6 +33,7 @@ from github_repo_auditor.automation_proposals import (
     STATUS_REJECTED,
     AutomationProposal,
     record_approval,
+    require_recorded_approval,
     load_proposals,
     save_proposals,
 )
@@ -468,6 +469,37 @@ def test_private_approval_record_rejects_queue_target_and_id_rewrite(
     assert runner.calls == []
 
 
+def test_catalog_receipt_rejects_slug_to_same_text_name_lookup(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    proposals_path = tmp_path / "pending-proposals.json"
+    approved = _proposal(action_type=ACTION_CATALOG_SEED)
+    _write(proposals_path, approved)
+    payload = json.loads(proposals_path.read_text())
+    payload["proposals"][0]["repo_full_name"] = ""
+    payload["proposals"][0]["display_name"] = "owner/MyRepo"
+    proposals_path.write_text(json.dumps(payload))
+    catalog_path = tmp_path / "catalog.yaml"
+
+    results = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(
+            _project(
+                display_name="owner/MyRepo", path="Other", repo_full_name="owner/Other"
+            )
+        ),
+        workspace_root=tmp_path,
+        catalog_path=catalog_path,
+        executed_at=NOW,
+        dry_run=False,
+    )
+
+    assert [result.outcome for result in results] == ["failed"]
+    assert not catalog_path.exists()
+
+
 def test_tampered_approval_isolated_from_valid_proposal_in_same_batch(
     tmp_path: Path,
 ) -> None:
@@ -538,6 +570,77 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
     assert load_proposals(queue)[0].status == STATUS_EXECUTED
 
 
+def test_post_dispatch_exception_holds_approval_and_warns_unknown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import github_repo_auditor.automation_workflow as workflow
+
+    (tmp_path / "MyRepo").mkdir()
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal())
+    effects = []
+
+    def effect(proposal, plan, *, dry_run, runner):
+        effects.append(proposal.proposal_id)
+        raise OSError("transport failed after remote accepted request")
+
+    monkeypatch.setattr(workflow, "execute_context_pr", effect)
+
+    def apply_once():
+        return workflow.execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
+
+    first = apply_once()[0]
+    retry = apply_once()[0]
+
+    assert first.outcome == "failed"
+    assert "outcome may be uncertain" in first.detail.lower()
+    assert retry.outcome == "failed"
+    assert "already reserved or consumed" in retry.detail.lower()
+    assert effects == ["context-pr:owner/MyRepo"]
+
+
+def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import github_repo_auditor.automation_proposals as proposals
+    import github_repo_auditor.automation_workflow as workflow
+
+    (tmp_path / "MyRepo").mkdir()
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal())
+    effects = []
+
+    def fail_sync(_fd):
+        raise OSError("simulated fsync failure")
+
+    monkeypatch.setattr(proposals.os, "fsync", fail_sync)
+    monkeypatch.setattr(
+        workflow, "execute_context_pr", lambda *args, **kwargs: effects.append(1)
+    )
+
+    result = workflow.execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )[0]
+
+    assert result.outcome == "failed"
+    assert "outcome may be uncertain" not in result.detail.lower()
+    assert effects == []
+
+
 def test_name_only_proposal_skips_ambiguous_duplicate_project_name(
     tmp_path: Path,
 ) -> None:
@@ -585,6 +688,21 @@ def test_execute_dry_run_does_not_mutate_queue(tmp_path: Path) -> None:
     assert [r.outcome for r in results] == ["dry-run"]
     # Queue is untouched — proposal stays APPROVED, never transitions.
     assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
+    assert not proposals_path.with_name(".pending-proposals.json.lock").exists()
+
+
+def test_dry_run_missing_queue_parent_creates_nothing(tmp_path: Path) -> None:
+    proposals_path = tmp_path / "missing" / "pending-proposals.json"
+    results = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=True,
+    )
+    assert results == []
+    assert not proposals_path.parent.exists()
 
 
 # --- execute_approved_proposals: real context-PR run -----------------------
@@ -694,6 +812,48 @@ def test_execute_catalog_seed_blocks_unknown_checkout_authority(tmp_path: Path) 
     )
     assert not catalog_path.exists()
     assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
+
+    # This was a known pre-effect block, so it did not consume the approval.
+    # Once authority is restored, the same explicitly approved item can run.
+    retried = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=catalog_path,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert [result.outcome for result in retried] == ["applied"]
+
+
+def test_queue_symlink_approval_binds_to_real_queue_and_preserves_link(
+    tmp_path: Path,
+) -> None:
+    real_queue = tmp_path / "real" / "pending-proposals.json"
+    real_queue.parent.mkdir()
+    alias_queue = tmp_path / "alias.json"
+    alias_queue.symlink_to(real_queue)
+    proposal = _proposal()
+    save_proposals(alias_queue, [proposal])
+
+    # Approval performed through the alias is durable on the target and does
+    # not replace the symlink during atomic queue persistence.
+    record_approval(alias_queue, proposal)
+    assert alias_queue.is_symlink()
+    assert real_queue.exists()
+    require_recorded_approval(real_queue, proposal)
+    (tmp_path / "MyRepo").mkdir()
+    applied = execute_approved_proposals(
+        proposals_path=real_queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+    assert [result.outcome for result in applied] == ["applied"]
+    assert alias_queue.is_symlink()
 
 
 # --- execute_approved_proposals: resolution + slug policy ------------------
