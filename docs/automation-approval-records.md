@@ -41,8 +41,7 @@ reservation gates.
 Deploy the producer with digest-bound proposal actions v1 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
-approved GitHub repository, recheck Git's effective push destination after
-execution, and explicitly select github.com for PR creation. The checkout must
+approved GitHub repository and explicitly select github.com for PR creation. The checkout must
 match the approved origin's local remote-tracking default branch. The executor
 renders from that base in a private directory and Git index, creates a commit
 with an explicit parent, and pushes the verified commit OID. The operator's
@@ -53,8 +52,12 @@ objects disabled; repositories using content filters on inputs are refused.
 The push uses an empty expected OID lease so it cannot update an existing
 remote branch, and requires Git to report creation of the exact new ref before
 opening a PR. A failed preparation leaves the approval available for retry.
-Existing context files must match the tracked base, and context inputs are read
-without following links. The tracking ref may be
+Context inputs come from the tracked base, without reading the operator's
+checkout files. Publication uses separate bare Git metadata with no checkout
+configuration. SSH uses the approved SSH destination; HTTPS requires one
+explicit supported credential helper (osxkeychain or gh auth git-credential).
+Other helper configurations, custom SSH commands or variants, and Git HTTP
+transport configuration are refused. The tracking ref may be
 stale, so refresh it through the normal repository workflow before applying.
 Context writes refuse linked files, update only the managed file in the private
 index, and check staged and committed
@@ -78,19 +81,21 @@ remains unknown, leave the reservation in place. Stop other operators from
 acting on the proposal while reconciling. Use the same `XDG_STATE_HOME` and
 queue path that were used for apply.
 
-Under `proposal_queue_lock`, load the queue and verify the proposal with
-`require_recorded_approval(..., queue_key=key, catalog_path=path)` for a
-catalog proposal (omit `catalog_path` for a context proposal). Capture
-`proposal_queue_identity(path)` before updating. For a confirmed effect, use
+Under `proposal_queue_lock(queue_path)` as `(locked_queue_path, key)`, load
+`load_proposals(locked_queue_path)`. Verify the proposal with
+`require_recorded_approval(locked_queue_path, proposal, queue_key=key,
+catalog_path=catalog_path)` for a catalog proposal (omit `catalog_path` for
+a context proposal). Capture `proposal_queue_identity(locked_queue_path)`
+before updating. The catalog path is never a queue path. For a confirmed effect, use
 `mark_executed(proposals, id, executed_at=..., execution_ref=...)` and
-`save_proposals(path, updated, resolve_path=False, expected_identity=identity)`.
+`save_proposals(locked_queue_path, updated, resolve_path=False, expected_identity=identity)`.
 Keep the reservation as replay protection.
 
 For a confirmed absence of effects, first use `reject_proposal(proposals, id,
 rejected_at=...)` and the guarded `save_proposals` call above **while the
 reservation remains in place**. Only after that save succeeds, use
-`release_approval_reservation(path, id, queue_key=key)` and then
-`revoke_approval(path, id, queue_key=key)`. An interruption leaves the queue
+`release_approval_reservation(locked_queue_path, id, queue_key=key)` and then
+`revoke_approval(locked_queue_path, id, queue_key=key)`. An interruption leaves the queue
 rejected or the reservation intact. If cleanup was interrupted, confirm the
 rejected queue and target again before releasing or revoking anything.
 

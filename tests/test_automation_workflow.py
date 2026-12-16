@@ -60,6 +60,12 @@ from github_repo_auditor.portfolio_truth_types import (
 
 
 def private_index_result(args, overrides=None):
+    if args[:3] == ["git", "config", "--get-regexp"]:
+        return CommandResult(1)
+    if args[:2] == ["git", "--git-dir"]:
+        if "init" in args:
+            return CommandResult(0)
+        args = ["git", *args[3:]]
     if args[:2] == ["git", "check-attr"]:
         names = args[args.index("--") + 1 :]
         return CommandResult(
@@ -109,6 +115,8 @@ COMMIT_OID = "b" * 40
 
 
 def _fake_revision(args):
+    if "--git-path" in args:
+        return CommandResult(0, "/tmp/fixture-objects\n")
     if args[-1] == "HEAD^{commit}":
         return CommandResult(0, COMMIT_OID + "\n")
     if args[-1] == COMMIT_OID + "^":
@@ -131,6 +139,10 @@ class FakeRunner:
         self._results = results or {}
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
+        if args[:2] == ["git", "--git-dir"]:
+            if "init" in args:
+                return CommandResult(0)
+            args = ["git", *args[3:]]
         self.calls.append((list(args), cwd))
         private = private_index_result(args, self._results)
         if private is not None:
@@ -1247,7 +1259,7 @@ def test_reservation_release_failure_does_not_hide_prior_success(
     assert statuses[second.proposal_id] == STATUS_APPROVED
 
 
-def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
+def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> None:
     import subprocess
 
     (tmp_path / "MyRepo").mkdir()
@@ -1257,11 +1269,13 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
 
     def runner(args, cwd):
         nonlocal status_calls
+        if args[:2] == ["git", "--git-dir"]:
+            if "init" in args:
+                return CommandResult(0)
+            args = ["git", *args[3:]]
         private = private_index_result(args)
         if private is not None:
             return private
-        if args[:2] == ["git", "rev-parse"]:
-            return _fake_revision(args)
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
             return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
@@ -1271,10 +1285,12 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
             )
         if args[:3] == ["git", "remote", "get-url"]:
             return CommandResult(0, "git@github.com:owner/MyRepo.git\n")
-        if args == ["git", "status", "--porcelain"]:
+        if args[:3] == ["git", "rev-parse", "HEAD"]:
             status_calls += 1
             if status_calls == 1:
                 raise subprocess.TimeoutExpired(cmd=args, timeout=120)
+        if args[:2] == ["git", "rev-parse"]:
+            return _fake_revision(args)
         if args[:2] == ["git", "-c"] and "push" in args:
             return CommandResult(0, f"*\t{args[-1]}\t[new branch]\n")
         return CommandResult(0)
@@ -1900,9 +1916,7 @@ def test_catalog_alias_retargeted_during_batch_does_not_lock_queue(
 
 @pytest.mark.parametrize("dry_run", [True, False])
 @pytest.mark.parametrize("filename", ["AGENTS.md", "README.md"])
-def test_context_symlink_refused_without_consuming_approval(
-    tmp_path, dry_run, filename
-):
+def test_context_symlink_in_checkout_is_never_followed(tmp_path, dry_run, filename):
     repo = tmp_path / "MyRepo"
     repo.mkdir()
     external = tmp_path / "shared.md"
@@ -1920,9 +1934,11 @@ def test_context_symlink_refused_without_consuming_approval(
         dry_run=dry_run,
         runner=FakeRunner(),
     )
-    assert [r.outcome for r in result] == ["failed"]
+    assert [r.outcome for r in result] == ["dry-run" if dry_run else "applied"]
     assert external.read_text() == "keep"
-    require_recorded_approval(queue, proposal)
+    assert (repo / filename).is_symlink()
+    if dry_run:
+        require_recorded_approval(queue, proposal)
 
 
 def test_catalog_approval_cannot_move_to_retargeted_alias(tmp_path):

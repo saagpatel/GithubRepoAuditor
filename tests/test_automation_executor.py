@@ -17,6 +17,7 @@ from github_repo_auditor.automation_executor import (
     CommandResult,
     ExecutionPlan,
     _effective_push_matches,
+    _publish_context_commit,
     default_command_runner,
     _execute_catalog_seed,
     _execute_context_pr,
@@ -46,6 +47,8 @@ def execute_context_pr(*args, **kwargs):
             result = private_index_result(args, getattr(runner, "_results", None))
             if result is not None:
                 return result
+            if args[:2] == ["git", "--git-dir"]:
+                args = ["git", *args[3:]]
             result = runner(args, cwd)
             if (
                 args[:2] == ["git", "-c"]
@@ -66,6 +69,12 @@ def execute_catalog_seed(*args, **kwargs):
 
 
 def private_index_result(args, overrides=None):
+    if args[:3] == ["git", "config", "--get-regexp"]:
+        return CommandResult(1)
+    if args[:2] == ["git", "--git-dir"]:
+        if "init" in args:
+            return CommandResult(0)
+        args = ["git", *args[3:]]
     if args[:2] == ["git", "check-attr"]:
         names = args[args.index("--") + 1 :]
         return CommandResult(
@@ -115,6 +124,8 @@ COMMIT_OID = "b" * 40
 
 
 def _fake_revision(args):
+    if "--git-path" in args:
+        return CommandResult(0, "/tmp/fixture-objects\n")
     if args[-1] == "HEAD^{commit}":
         return CommandResult(0, COMMIT_OID + "\n")
     if args[-1] == COMMIT_OID + "^":
@@ -686,20 +697,15 @@ def test_context_pr_apply_change_failure_preserves_worktree_and_branch(
 # --- skip rails ------------------------------------------------------------
 
 
-def test_context_pr_skips_dirty_worktree(tmp_path: Path) -> None:
+def test_context_pr_never_inspects_dirty_worktree(tmp_path: Path) -> None:
     runner = FakeRunner({("git", "status"): CommandResult(0, " M file.py\n")})
     applied: list[Path] = []
     result = execute_context_pr(
-        _approved(), _plan(tmp_path, applied), dry_run=False, runner=runner
+        _approved(), _plan(tmp_path, applied), dry_run=True, runner=runner
     )
-    assert result.outcome == "skipped"
-    assert "dirty" in result.detail
-    assert applied == []  # change never applied
-    # Local remote configuration and git status are read-only checks.
-    assert runner.command_args == [
-        ["git", "remote", "get-url", "--push", "--all", "origin"],
-        ["git", "status", "--porcelain"],
-    ]
+    assert result.outcome == "dry-run"
+    assert applied == []
+    assert not any("status" in args for args in runner.command_args)
 
 
 def test_context_pr_skips_when_no_git(tmp_path: Path) -> None:
@@ -727,13 +733,11 @@ def test_context_pr_dry_run_is_default_and_mutates_nothing(tmp_path: Path) -> No
     )  # no dry_run arg
     assert result.outcome == "dry-run"
     assert applied == []
-    # Only read-only destination and dirty checks ran; no planned commands ran.
+    # Only read-only destination and base checks ran; no planned commands ran.
     assert runner.command_args == [
         ["git", "remote", "get-url", "--push", "--all", "origin"],
-        ["git", "status", "--porcelain"],
         ["git", "remote", "get-url", "--all", "origin"],
         ["git", "rev-parse", "HEAD", "refs/remotes/origin/main"],
-        ["git", "ls-files", "--stage", "--", "AGENTS.md"],
     ]
     assert any("gh pr create" in cmd for cmd in result.commands)
     assert any("commit-tree" in cmd for cmd in result.commands)
@@ -801,6 +805,10 @@ def test_context_pr_rejects_unverified_remote_base_before_reservation(
     reservations = []
 
     def runner(args, cwd):
+        if args[:2] == ["git", "--git-dir"]:
+            if "init" in args:
+                return CommandResult(0)
+            args = ["git", *args[3:]]
         if args[:2] == ["git", "-c"] and "ls-remote" in args:
             if wrong_default:
                 base = "a" * 40
@@ -829,6 +837,10 @@ def test_context_pr_up_to_date_push_does_not_open_pr(tmp_path: Path) -> None:
     fake = FakeRunner()
 
     def runner(args, cwd):
+        if args[:2] == ["git", "--git-dir"]:
+            if "init" in args:
+                return CommandResult(0)
+            args = ["git", *args[3:]]
         if args[:2] == ["git", "-c"] and "push" in args:
             return CommandResult(0, f"=\t{args[-1]}\t[up to date]\n")
         private = private_index_result(args)
@@ -922,10 +934,7 @@ def test_context_pr_refuses_fetch_from_another_repository(tmp_path: Path) -> Non
     assert not any(args[:2] == ["git", "checkout"] for args in fake.command_args)
 
 
-@pytest.mark.parametrize("dry_run", [True, False])
-def test_context_pr_refuses_hidden_untracked_managed_file(
-    tmp_path: Path, dry_run: bool
-) -> None:
+def test_context_pr_ignores_hidden_untracked_managed_file(tmp_path: Path) -> None:
     import subprocess
 
     def git(*args):
@@ -951,10 +960,10 @@ def test_context_pr_refuses_hidden_untracked_managed_file(
         return default_command_runner(args, cwd)
 
     result = execute_context_pr(
-        _approved(), _plan(tmp_path, []), dry_run=dry_run, runner=runner, real_git=True
+        _approved(), _plan(tmp_path, []), dry_run=True, runner=runner, real_git=True
     )
-    assert result.outcome == "failed"
-    assert "tracked and clean" in result.detail
+    assert result.outcome == "dry-run"
+    assert not any("status" in args for args in calls)
     assert not any(args[:2] == ["git", "checkout"] for args in calls)
     assert managed.read_text() == "private local text"
 
@@ -991,7 +1000,8 @@ def test_context_pr_accepts_clean_crlf_but_rejects_modified_readme(
     dirty = execute_context_pr(
         _approved(), _plan(tmp_path, []), runner=default_command_runner, real_git=True
     )
-    assert dirty.outcome in {"failed", "skipped"}
+    assert dirty.outcome == "dry-run"
+    assert readme.read_bytes() == b"private\r\n"
 
 
 def test_context_pr_does_not_push_if_commit_contains_unrelated_paths(
@@ -1008,7 +1018,10 @@ def test_context_pr_does_not_push_if_commit_contains_unrelated_paths(
     assert not any("push" in args for args in runner.command_args)
 
 
-def test_context_pr_isolated_from_original_checkout_changes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("readme_bytes", [b"base readme", b"base\r\nreadme\r\n"])
+def test_context_pr_isolated_from_original_checkout_changes(
+    tmp_path: Path, readme_bytes: bytes
+) -> None:
     import subprocess
 
     def git(*args):
@@ -1022,7 +1035,7 @@ def test_context_pr_isolated_from_original_checkout_changes(tmp_path: Path) -> N
     git("config", "status.showUntrackedFiles", "no")
     git("remote", "add", "origin", "git@github.com:owner/Repo.git")
     (tmp_path / "AGENTS.md").write_text("base context")
-    (tmp_path / "README.md").write_text("base readme")
+    (tmp_path / "README.md").write_bytes(readme_bytes)
     git("add", "AGENTS.md", "README.md")
     git("commit", "-m", "initial")
     base = git("rev-parse", "HEAD").strip()
@@ -1033,6 +1046,9 @@ def test_context_pr_isolated_from_original_checkout_changes(tmp_path: Path) -> N
     switched = False
 
     def runner(args, cwd):
+        original_args = args
+        if args[:2] == ["git", "--git-dir"]:
+            args = ["git", *args[3:]]
         nonlocal switched
         if args[:2] == ["git", "-c"] and "ls-remote" in args:
             ref = args[-1]
@@ -1052,10 +1068,11 @@ def test_context_pr_isolated_from_original_checkout_changes(tmp_path: Path) -> N
             return CommandResult(0, f"*\t{args[-1]}\t[new branch]\n")
         if args[:2] == ["gh", "pr"]:
             return CommandResult(0, "https://github.com/owner/Repo/pull/1")
-        return default_command_runner(args, cwd)
+        return default_command_runner(original_args, cwd)
 
     def change(tree):
         original = (tree / "AGENTS.md").read_text()
+        assert (tree / "README.md").read_bytes() == readme_bytes
         readme = (tree / "README.md").read_text()
         (tree / "AGENTS.md").write_text(original + ": " + readme)
 
@@ -1069,7 +1086,7 @@ def test_context_pr_isolated_from_original_checkout_changes(tmp_path: Path) -> N
     operator_oid = git("rev-parse", "operator").strip()
     outgoing = git("show", f"{pushed[0]}:AGENTS.md")
     assert main_oid == operator_oid == base
-    assert outgoing == "base context: base readme"
+    assert outgoing == "base context: " + readme_bytes.decode().replace("\r\n", "\n")
     assert (tmp_path / "AGENTS.md").read_text() == "private context edit"
     assert (tmp_path / "unrelated.txt").read_text() == "keep local"
 
@@ -1106,6 +1123,9 @@ def test_context_pr_creates_only_new_remote_branch(
     pushes = []
 
     def runner(args, cwd):
+        original_args = args
+        if args[:2] == ["git", "--git-dir"]:
+            args = ["git", *args[3:]]
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
@@ -1121,7 +1141,7 @@ def test_context_pr_creates_only_new_remote_branch(
             lease = next(arg for arg in args if arg.startswith("--force-with-lease="))
             pushes.append(lease)
             return default_command_runner(
-                ["git", "push", "--porcelain", lease, str(remote), args[-1]], cwd
+                ["git", "push", "--porcelain", lease, str(remote), args[-1]], repo
             )
         if args[:2] == ["gh", "pr"]:
             if existing:
@@ -1129,7 +1149,7 @@ def test_context_pr_creates_only_new_remote_branch(
                     "An existing branch must not be changed or used to create a PR"
                 )
             return CommandResult(0, "https://github.com/owner/Repo/pull/1")
-        return default_command_runner(args, cwd)
+        return default_command_runner(original_args, cwd)
 
     plan = _plan(
         repo, [], apply_change=lambda tree: (tree / "AGENTS.md").write_text("generated")
@@ -1174,12 +1194,18 @@ def test_context_pr_rejects_external_readme_filters(tmp_path: Path) -> None:
     command = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
     git("config", "filter.private.smudge", command)
     git("config", "filter.private.clean", command)
+
+    def runner(args, cwd):
+        if "ls-remote" in args or "push" in args or args[:2] == ["gh", "pr"]:
+            pytest.fail("Filtered inputs must fail before publication")
+        return default_command_runner(args, cwd)
+
     reservations = []
     result = _execute_context_pr(
         _approved(),
         _plan(tmp_path, []),
         dry_run=False,
-        runner=default_command_runner,
+        runner=runner,
         before_mutation=lambda: reservations.append(1),
     )
     assert result.outcome == "failed"
@@ -1220,6 +1246,9 @@ def test_context_pr_ignores_git_replacement_objects(tmp_path: Path) -> None:
     pushed = []
 
     def runner(args, cwd):
+        original_args = args
+        if args[:2] == ["git", "--git-dir"]:
+            args = ["git", *args[3:]]
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             url = "git@github.com:owner/Repo.git"
             return CommandResult(
@@ -1234,7 +1263,7 @@ def test_context_pr_ignores_git_replacement_objects(tmp_path: Path) -> None:
             return CommandResult(0, f"*\t{args[-1]}\t[new branch]\n")
         if args[:2] == ["gh", "pr"]:
             return CommandResult(0, "https://github.com/owner/Repo/pull/1")
-        return default_command_runner(args, cwd)
+        return default_command_runner(original_args, cwd)
 
     plan = _plan(
         tmp_path,
@@ -1393,3 +1422,66 @@ def test_mark_executed_rejects_non_approved() -> None:
 def test_mark_executed_unknown_id_raises() -> None:
     with pytest.raises(ProposalNotFoundError):
         mark_executed([], "context-pr:ghost", executed_at=NOW, execution_ref="x")
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        "git@github.com:owner/Repo.git",
+        "https://github.com/owner/Repo.git",
+    ],
+)
+def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
+    calls = []
+
+    def runner(args, cwd):
+        calls.append(args)
+        if args[:3] == ["git", "config", "--get-regexp"]:
+            return CommandResult(0, "custom transport configured\n")
+        pytest.fail("No publication commands may run")
+
+    result = _publish_context_commit(
+        tmp_path,
+        destination,
+        "main",
+        BASE_OID,
+        COMMIT_OID,
+        "auto/context-repo",
+        runner,
+        lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.returncode != 0
+    assert "transport" in result.stderr
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "configured,scoped",
+    [
+        ("store\nosxkeychain\n", 1),
+        ("osxkeychain\n", 0),
+        ("custom-helper\n", 1),
+    ],
+)
+def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, scoped):
+    def runner(args, cwd):
+        if args[:3] == ["git", "config", "--get-regexp"]:
+            return CommandResult(scoped if "helper" in args[-1] else 1)
+        if args[:3] == ["git", "config", "--get-urlmatch"]:
+            return CommandResult(0, "osxkeychain\n")
+        if args[:3] == ["git", "config", "--get-all"]:
+            return CommandResult(0, configured)
+        pytest.fail("No publication commands may run")
+
+    result = _publish_context_commit(
+        tmp_path,
+        "https://github.com/owner/Repo.git",
+        "main",
+        BASE_OID,
+        COMMIT_OID,
+        "auto/context-repo",
+        runner,
+        lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.returncode != 0
+    assert "credential" in result.stderr

@@ -69,16 +69,33 @@ CommandRunner = Callable[[list[str], Path], CommandResult]
 
 def default_command_runner(args: list[str], cwd: Path) -> CommandResult:
     """Run a command via subprocess (the production ``CommandRunner``)."""
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    if args[:2] == ["git", "--git-dir"]:
+        # Isolated publication must not inherit checkout or injected Git config.
+        env = {
+            key: value
+            for key, value in env.items()
+            if not key.startswith("GIT_") or key in {"GIT_SSH", "GIT_SSH_COMMAND"}
+        }
+        env.update(
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_NO_REPLACE_OBJECTS="1",
+            GIT_TERMINAL_PROMPT="0",
+        )
     proc = subprocess.run(
         args,
         cwd=cwd,
         capture_output=True,
-        text=True,
         timeout=_GIT_TIMEOUT_SECONDS,
         check=False,
-        env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"},
+        env=env,
     )
-    return CommandResult(proc.returncode, proc.stdout, proc.stderr)
+    return CommandResult(
+        proc.returncode,
+        proc.stdout.decode("utf-8"),
+        proc.stderr.decode("utf-8", errors="replace"),
+    )
 
 
 @dataclass(frozen=True)
@@ -194,9 +211,7 @@ def _push_git_prefix(destination: str) -> list[str]:
 def _effective_push_matches(
     repo_path: Path, destination: str, runner: CommandRunner
 ) -> bool:
-    # Git can rewrite even an explicit URL, including through conditional config
-    # activated by the feature branch. Ask Git to resolve its push URL again
-    # after checkout and commit, immediately before dispatch.
+    # Resolve the push URL in the same isolated Git metadata used to publish.
     name = _PUSH_REMOTE
     result = runner(
         [*_push_git_prefix(destination), "remote", "-v"],
@@ -237,6 +252,106 @@ def _advertised_base_matches(
     expected = {f"ref: {ref}\tHEAD", f"{base}\tHEAD", f"{base}\t{ref}"}
     lines = result.stdout.splitlines()
     return result.returncode == 0 and len(lines) == 3 and set(lines) == expected
+
+
+def _publish_context_commit(
+    repo: Path,
+    destination: str,
+    default_branch: str,
+    base: str,
+    commit: str,
+    branch: str,
+    runner: CommandRunner,
+    reserve: Callable[[], None] | None,
+) -> CommandResult:
+    """Publish from private Git metadata, independent of checkout configuration."""
+    # Refuse transport configuration that would be lost in the isolated Git
+    # context rather than silently changing the operator's transport identity.
+    transport_pattern = (
+        r"^http\."
+        if destination.startswith("https://")
+        else r"^(core\.sshcommand|ssh\.variant)$"
+    )
+    transport = runner(["git", "config", "--get-regexp", transport_pattern], repo)
+    if transport.returncode != 1:
+        return CommandResult(
+            1,
+            stderr="Configured Git transport is not supported in isolated publication.",
+        )
+    credential_options: list[str] = []
+    if destination.startswith("https://"):
+        helper = runner(
+            ["git", "config", "--get-urlmatch", "credential.helper", destination], repo
+        )
+        configured = runner(["git", "config", "--get-all", "credential.helper"], repo)
+        scoped = runner(
+            ["git", "config", "--get-regexp", r"^credential\..*\.helper$"], repo
+        )
+        value = helper.stdout.strip()
+        if (
+            helper.returncode
+            or configured.returncode
+            or configured.stdout.splitlines() != [value]
+            or scoped.returncode != 1
+            or value not in {"osxkeychain", "!gh auth git-credential"}
+        ):
+            return CommandResult(
+                1,
+                stderr="HTTPS credential helper is not supported in isolated publication.",
+            )
+        credential_options = [
+            "-c",
+            "credential.helper=",
+            "-c",
+            f"credential.helper={value}",
+        ]
+    objects = runner(
+        ["git", "rev-parse", "--path-format=absolute", "--git-path", "objects"], repo
+    )
+    object_path = objects.stdout.rstrip("\n")
+    if objects.returncode or not Path(object_path).is_absolute() or "\n" in object_path:
+        return CommandResult(1, stderr="Could not identify source Git objects.")
+    with tempfile.TemporaryDirectory(prefix="ghra-publish-") as temporary:
+        git_dir = Path(temporary) / "repo.git"
+        init = runner(
+            ["git", "--git-dir", str(git_dir), "init", "--bare", "--template="],
+            Path(temporary),
+        )
+        if init.returncode:
+            return CommandResult(1, stderr="Could not initialize isolated publication.")
+        info = git_dir / "objects" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "alternates").write_text(object_path + "\n", encoding="utf-8")
+
+        def isolated(args: list[str], cwd: Path) -> CommandResult:
+            return runner(
+                ["git", "--git-dir", str(git_dir), *credential_options, *args[1:]],
+                Path(temporary),
+            )
+
+        if not _effective_push_matches(repo, destination, isolated):
+            return CommandResult(1, stderr="Effective Git push destination changed.")
+        if not _advertised_base_matches(
+            repo, destination, default_branch, base, isolated
+        ):
+            return CommandResult(
+                1, stderr="Approved remote default branch differs or is unavailable."
+            )
+        if reserve is not None:
+            reserve()
+        return isolated(
+            [
+                *_push_git_prefix(destination),
+                "push",
+                "--porcelain",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                f"--force-with-lease=refs/heads/{branch}:",
+                _PUSH_REMOTE,
+                f"{commit}:refs/heads/{branch}",
+            ],
+            repo,
+        )
 
 
 def _prepare_context_commit(
@@ -314,7 +429,7 @@ def _prepare_context_commit(
             if name in {plan.context_file, "README.md"} or name.startswith(
                 ".github/workflows/"
             ):
-                target.write_text(git("cat-file", "blob", oid), encoding="utf-8")
+                target.write_bytes(git("cat-file", "blob", oid).encode("utf-8"))
                 if git("hash-object", "--no-filters", "--", str(target)).strip() != oid:
                     raise AutomationExecutionError(
                         "Context input is not supported UTF-8 text."
@@ -389,7 +504,6 @@ def _execute_context_pr(
 
     if not plan.has_git:
         return ExecutionResult(proposal.proposal_id, "skipped", "no-git-repo")
-    validate_managed_context_inputs(plan.repo_path, plan.context_file)
     if not proposal.repo_full_name:
         raise AutomationExecutionError(
             "approved context-PR proposal is missing its GitHub repository target"
@@ -412,26 +526,6 @@ def _execute_context_pr(
         f"git -c remote.{_PUSH_REMOTE}.url={push_destination} push --force-with-lease=refs/heads/{branch}: {_PUSH_REMOTE} <verified-commit>:refs/heads/{branch}",
         f"gh pr create --repo github.com/{proposal.repo_full_name} --base {default_branch} --head {branch} ...",
     ]
-
-    inputs = [plan.context_file, "README.md"]
-    filters = runner(
-        ["git", "check-attr", "-z", "filter", "--", *inputs], plan.repo_path
-    )
-    fields = filters.stdout.split("\0")
-    if (
-        filters.returncode
-        or fields[-1:] != [""]
-        or len(fields[:-1]) != 3 * len(inputs)
-        or any(
-            fields[i] != "filter" or fields[i + 1] not in {"unspecified", "unset"}
-            for i in range(1, len(fields) - 1, 3)
-        )
-    ):
-        return ExecutionResult(
-            proposal.proposal_id, "failed", "Filtered context inputs are not supported."
-        )
-    if _dirty_worktree(plan.repo_path, runner):
-        return ExecutionResult(proposal.proposal_id, "skipped", "dirty-worktree")
 
     fetch = runner(["git", "remote", "get-url", "--all", "origin"], plan.repo_path)
     fetch_urls = fetch.stdout.splitlines()
@@ -463,40 +557,6 @@ def _execute_context_pr(
             "checkout must match the remote-tracking default branch before opening a context PR",
         )
     base_commit = base_lines[0]
-    for name in (plan.context_file, "README.md"):
-        target = plan.repo_path / name
-        if name == "README.md" and not target.exists():
-            continue
-        tracked = runner(["git", "ls-files", "--stage", "--", name], plan.repo_path)
-        if tracked.returncode != 0 or (not target.exists() and tracked.stdout):
-            return ExecutionResult(
-                proposal.proposal_id, "failed", f"{name} is not clean"
-            )
-        if target.exists():
-            entry = re.fullmatch(
-                r"(100644|100755) ([0-9a-f]{40,64}) 0\t" + re.escape(name) + r"\n",
-                tracked.stdout,
-            )
-            blob = runner(
-                ["git", "hash-object", f"--path={name}", "--", name], plan.repo_path
-            )
-            base_blob = runner(
-                ["git", "rev-parse", f"{base_commit}:{name}"], plan.repo_path
-            )
-            if (
-                not entry
-                or blob.returncode
-                or base_blob.returncode
-                or not (
-                    entry.group(2) == blob.stdout.strip() == base_blob.stdout.strip()
-                )
-            ):
-                return ExecutionResult(
-                    proposal.proposal_id,
-                    "failed",
-                    f"existing {name} must be tracked and clean",
-                )
-
     if dry_run:
         return ExecutionResult(
             proposal.proposal_id,
@@ -523,32 +583,15 @@ def _execute_context_pr(
     if committed.returncode != 0 or committed.stdout != plan.context_file + "\0":
         return ExecutionResult(proposal.proposal_id, "failed", "committed paths differ")
 
-    if not _effective_push_matches(plan.repo_path, push_destination, runner):
-        return ExecutionResult(
-            proposal.proposal_id, "failed", "effective Git push destination changed"
-        )
-    if not _advertised_base_matches(
-        plan.repo_path, push_destination, default_branch, base_commit, runner
-    ):
-        return ExecutionResult(
-            proposal.proposal_id,
-            "failed",
-            "approved remote default branch differs or is unavailable",
-        )
-    if before_mutation is not None:
-        before_mutation()
-    push = runner(
-        [
-            *_push_git_prefix(push_destination),
-            "push",
-            "--porcelain",
-            "--no-follow-tags",
-            "--recurse-submodules=no",
-            f"--force-with-lease=refs/heads/{branch}:",
-            _PUSH_REMOTE,
-            f"{commit_oid}:refs/heads/{branch}",
-        ],
+    push = _publish_context_commit(
         plan.repo_path,
+        push_destination,
+        default_branch,
+        base_commit,
+        commit_oid,
+        branch,
+        runner,
+        before_mutation,
     )
     if push.returncode != 0:
         return ExecutionResult(
