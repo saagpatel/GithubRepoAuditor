@@ -1560,18 +1560,20 @@ def test_execute_failed_push_keeps_proposal_approved(tmp_path: Path) -> None:
     (tmp_path / "MyRepo").mkdir()
     runner = FakeRunner({("git", "push"): CommandResult(1, "", "remote rejected")})
 
-    results = execute_approved_proposals(
-        proposals_path=proposals_path,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=runner,
-    )
+    from github_repo_auditor.automation_executor import ProposalPublicationUncertain
 
-    assert results[0].outcome == "failed"
-    # Failed apply never transitions — operator can retry.
+    with pytest.raises(ProposalPublicationUncertain, match="reconcile"):
+        execute_approved_proposals(
+            proposals_path=proposals_path,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=runner,
+        )
+
+    # An uncertain apply never transitions and retains its reservation.
     assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
 
 

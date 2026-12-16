@@ -92,6 +92,11 @@ writing. Multiple-target previews are informational and emit no plan marker.
 The push uses an empty expected OID lease so it cannot update an existing
 remote branch, and requires Git to report creation of the exact new ref before
 opening a PR. A failed preparation leaves the approval available for retry.
+An already-current context file is skipped without reserving approval or
+emitting a plan. Bound apply requires a fresh actionable preview.
+If a push or PR may have taken effect, the producer exits 80 with
+`GHRA_PROPOSAL_OUTCOME_UNCERTAIN_V1` on stderr and retains the reservation.
+Reconcile the remote state before any further attempt.
 Context inputs come from the tracked base. The checkout's top-level context
 filenames are checked without opening those files. Publication uses separate bare Git metadata with no checkout
 configuration. Automatic publication requires a canonical GitHub HTTPS origin

@@ -202,6 +202,11 @@ def write_refresh_text(path: Path, content: str) -> None:
     if path.is_absolute() or path.parent != Path(".") or path.name in {"", ".", ".."}:
         raise ValueError("Bound refresh output must be a direct directory child.")
     staged = stage_refresh_bytes(path, content.encode("utf-8"))
+    replace_refresh_and_sync(staged, path)
+
+
+def replace_refresh_and_sync(staged: Path, path: Path) -> None:
+    """Publish a staged output, classifying failures after replacement."""
     replaced = False
     try:
         publication_replace(staged, path)

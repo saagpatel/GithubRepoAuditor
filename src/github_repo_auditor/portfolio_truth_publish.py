@@ -1304,25 +1304,35 @@ def _recover_interrupted_publication(
             if not publication_exists(target) and row["existed"]:
                 raise PortfolioTruthPublishError("Publication target disappeared.")
         validated.append((target, staged, backup))
-    for target, staged, backup in validated:
-        require_refresh_directory()
-        if backup is None:
-            publication_unlink(target)
-        else:
-            if not publication_exists(backup):
-                raise PortfolioTruthPublishError(
-                    f"Cannot recover interrupted publication: backup missing for {target}"
-                )
-            restored = _stage_bytes(
-                target, publication_read(backup), metadata_source=backup
-            )
+    mutated = False
+    try:
+        for target, staged, backup in validated:
             require_refresh_directory()
-            publication_replace(restored, target)
-            backup_paths.append(backup)
-        staged_paths.append(staged)
-        _fsync_directory(target.parent)
+            if backup is None:
+                publication_unlink(target)
+                mutated = True
+            else:
+                if not publication_exists(backup):
+                    raise PortfolioTruthPublishError(
+                        f"Cannot recover interrupted publication: backup missing for {target}"
+                    )
+                restored = _stage_bytes(
+                    target, publication_read(backup), metadata_source=backup
+                )
+                require_refresh_directory()
+                publication_replace(restored, target)
+                mutated = True
+                backup_paths.append(backup)
+            staged_paths.append(staged)
+            _fsync_directory(target.parent)
 
-    _cleanup_publish_transaction(journal_path, staged_paths, backup_paths)
+        _cleanup_publish_transaction(journal_path, staged_paths, backup_paths)
+    except (OSError, ValueError, PortfolioTruthPublishError) as error:
+        if mutated and refresh_directory() is not None:
+            raise RefreshOutputUncertain(
+                f"Publication recovery is incomplete; preserve recovery material: {error}"
+            ) from error
+        raise
 
 
 def _cleanup_publish_transaction(

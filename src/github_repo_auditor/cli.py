@@ -2281,6 +2281,7 @@ def _validate_bound_proposal_operation(args, parser) -> None:
 
 def main() -> None:
     argv = sys.argv[1:]
+    option_argv = argv[: argv.index("--")] if "--" in argv else argv
     binding_flags = (
         "--expected-proposals-sha256",
         "--expected-output-identity",
@@ -2290,7 +2291,7 @@ def main() -> None:
     for flag_name in binding_flags:
         matches = [
             arg
-            for arg in argv
+            for arg in option_argv
             if arg.startswith("--") and flag_name.startswith(arg.split("=", 1)[0])
         ]
         if matches and (len(matches) != 1 or matches[0] != flag_name):
@@ -2301,10 +2302,10 @@ def main() -> None:
         and arg.startswith("--")
         and arg.split("=", 1)[0] != flag
         and flag.startswith(arg.split("=", 1)[0])
-        for arg in argv
+        for arg in option_argv
     ):
         raise SystemExit("Bound refresh requires the full identity option name.")
-    if any(arg == flag or arg.startswith(flag + "=") for arg in argv):
+    if any(arg == flag or arg.startswith(flag + "=") for arg in option_argv):
         from github_repo_auditor.refresh_directory import (
             RefreshOutputUncertain,
             pin_refresh_directory,
@@ -2320,10 +2321,10 @@ def main() -> None:
             out = argv.index("--output-dir")
             if index + 1 >= len(argv) or out + 1 >= len(argv) or argv[out + 1] != ".":
                 raise ValueError("Bound refresh requires --output-dir .")
-            _validate_refresh_arguments(argv)
+            bound_argv = _validate_refresh_arguments(argv)
             with pin_refresh_directory(argv[index + 1]):
                 validate_refresh_output_tree()
-                _main()
+                _main(bound_argv)
         except RefreshOutputUncertain as error:
             print(
                 f"Bound refresh outcome uncertain; reconcile output: {error}",
@@ -2336,7 +2337,7 @@ def main() -> None:
     _main()
 
 
-def _validate_refresh_arguments(argv: list[str]) -> None:
+def _validate_refresh_arguments(argv: list[str]) -> list[str]:
     """Admit only the three refresh operations and explicit local inputs."""
     values = {
         "--output-dir",
@@ -2354,6 +2355,7 @@ def _validate_refresh_arguments(argv: list[str]) -> None:
         "--portfolio-truth-include-security",
     }
     positional = []
+    options = []
     seen = set()
     i = 0
     while i < len(argv):
@@ -2368,11 +2370,13 @@ def _validate_refresh_arguments(argv: list[str]) -> None:
             ):
                 raise ValueError("Bound refresh input paths must be absolute.")
             seen.add(arg)
+            options.extend((arg, value))
             i += 2
         elif arg in switches:
             if arg in seen:
                 raise ValueError("Duplicate bound refresh option.")
             seen.add(arg)
+            options.append(arg)
             i += 1
         elif arg.startswith("-"):
             raise ValueError("Unsupported bound refresh option.")
@@ -2402,10 +2406,16 @@ def _validate_refresh_arguments(argv: list[str]) -> None:
         "--ghas-alerts" in modes or "--portfolio-truth" in modes
     ) and "--catalog" not in seen:
         raise ValueError("Bound refresh requires an explicit checkout catalog.")
+    phase = (
+        "security-burndown"
+        if len(positional) == 2 and positional[0] == "security-burndown"
+        else "report"
+    )
+    return [phase, positional[-1], *options]
 
 
-def _main() -> None:
-    raw_argv = sys.argv[1:]
+def _main(bound_argv: list[str] | None = None) -> None:
+    raw_argv = sys.argv[1:] if bound_argv is None else bound_argv
 
     # This local-only command must not construct the legacy parser because its
     # global token default may consult `gh auth token`.
@@ -2418,7 +2428,9 @@ def _main() -> None:
     # Subcommand form:  audit run|triage|report|serve [args...]
     # Legacy flat form: audit username [--flags...]  (deprecated)
     # --serve / --help: handled by either parser path
-    argv, is_legacy = _rewrite_legacy_argv(raw_argv)
+    argv, is_legacy = (
+        _rewrite_legacy_argv(raw_argv) if bound_argv is None else (bound_argv, False)
+    )
     # After rewrite, argv[0] is always a known subcommand name (or a flag).
 
     subcommand_parser = build_subcommand_parser()

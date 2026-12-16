@@ -429,6 +429,7 @@ def _run_automation_proposals_mode(args) -> None:
             _capture_expected_proposals,
             execute_approved_proposals,
         )
+        from github_repo_auditor.automation_executor import ProposalPublicationUncertain
         from github_repo_auditor.portfolio_truth_reconcile import (
             build_portfolio_truth_snapshot,
         )
@@ -571,6 +572,10 @@ def _run_automation_proposals_mode(args) -> None:
                     "source_sha256", "unavailable"
                 ),
             )
+        except ProposalPublicationUncertain as exc:
+            print("GHRA_PROPOSAL_OUTCOME_UNCERTAIN_V1", file=sys.stderr)
+            print_warning(str(exc))
+            raise SystemExit(80) from exc
         except ProposalDigestRejected as exc:
             _reject_proposal_digest(exc)
         except (OSError, ValueError) as exc:

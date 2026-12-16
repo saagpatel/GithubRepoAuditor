@@ -81,9 +81,8 @@ def _history_file_exists(path: Path) -> bool:
 
 def _history_write(path: Path, text: str) -> None:
     from github_repo_auditor.refresh_directory import (
-        publication_replace,
-        publication_sync,
         refresh_history,
+        replace_refresh_and_sync,
         stage_refresh_bytes,
     )
 
@@ -91,8 +90,7 @@ def _history_write(path: Path, text: str) -> None:
         path.write_text(text)
         return
     staged = stage_refresh_bytes(path, text.encode("utf-8"))
-    publication_replace(staged, path)
-    publication_sync(path.parent)
+    replace_refresh_and_sync(staged, path)
 
 
 def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
@@ -102,10 +100,10 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
     """
     dest = history_dir / report_path.name
     from github_repo_auditor.refresh_directory import (
+        RefreshOutputUncertain,
         publication_read,
-        publication_replace,
-        publication_sync,
         refresh_history,
+        replace_refresh_and_sync,
         stage_refresh_bytes,
     )
 
@@ -113,14 +111,20 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
         staged = stage_refresh_bytes(
             dest, publication_read(report_path), metadata_source=report_path
         )
-        publication_replace(staged, dest)
-        publication_sync(history_dir)
+        replace_refresh_and_sync(staged, dest)
     else:
         history_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(report_path, dest)
 
     # Update the history index
-    _update_index(dest, history_dir)
+    try:
+        _update_index(dest, history_dir)
+    except (OSError, ValueError) as error:
+        if refresh_history() is not None:
+            raise RefreshOutputUncertain(
+                "Archived report was replaced but its index update is uncertain."
+            ) from error
+        raise
 
     return dest
 

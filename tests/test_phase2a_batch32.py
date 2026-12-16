@@ -64,7 +64,7 @@ def test_bound_refresh_uncertain_has_distinct_exit(tmp_path, monkeypatch, capsys
         ],
     )
 
-    def uncertain():
+    def uncertain(*args):
         raise refresh.RefreshOutputUncertain("sync")
 
     monkeypatch.setattr(cli, "_main", uncertain)

@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
+    ProposalPublicationUncertain,
     ResolvedPlanMismatch,
     CommandRunner,
     ExecutionPlan,
@@ -948,6 +949,8 @@ def _execute_approved_proposals_locked(
                     else {}
                 ),
             )
+        except ProposalPublicationUncertain:
+            raise
         except ResolvedPlanMismatch as error:
             raise ProposalDigestRejected(str(error)) from error
         except ProposalQueueChanged as error:

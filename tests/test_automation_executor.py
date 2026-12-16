@@ -18,6 +18,7 @@ from github_repo_auditor.github_identity import require_github_pull, require_git
 
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
+    ProposalPublicationUncertain,
     CommandResult,
     ExecutionPlan,
     _effective_push_matches,
@@ -1014,14 +1015,14 @@ def test_context_publication_rechecks_immutable_github_identity(
         return fake(args, cwd)
 
     if failure == "lost-after-push":
-        result = execute_context_pr(
-            _approved(),
-            _plan(tmp_path, []),
-            dry_run=False,
-            runner=runner,
-            before_mutation=lambda: reservations.append(True),
-        )
-        assert result.outcome == "failed" and "reconcile" in result.detail
+        with pytest.raises(ProposalPublicationUncertain, match="reconcile"):
+            execute_context_pr(
+                _approved(),
+                _plan(tmp_path, []),
+                dry_run=False,
+                runner=runner,
+                before_mutation=lambda: reservations.append(True),
+            )
         assert reservations == [True]
         assert any("push" in args for args in fake.command_args)
     else:
@@ -1115,31 +1116,38 @@ def test_publication_checks_final_remote_and_created_pull(
         assert reservations == [True]
         assert not any("push" in args for args in fake.command_args)
         return
-    result = execute_context_pr(
-        _approved(),
-        _plan(tmp_path, []),
-        dry_run=False,
-        runner=runner,
-        before_mutation=lambda: reservations.append(True),
-    )
+    if failure != "none":
+        with pytest.raises(ProposalPublicationUncertain, match="reconcile"):
+            execute_context_pr(
+                _approved(),
+                _plan(tmp_path, []),
+                dry_run=False,
+                runner=runner,
+                before_mutation=lambda: reservations.append(True),
+            )
+    else:
+        result = execute_context_pr(
+            _approved(),
+            _plan(tmp_path, []),
+            dry_run=False,
+            runner=runner,
+            before_mutation=lambda: reservations.append(True),
+        )
     assert reservations == [True]
-    assert result.outcome == ("applied" if failure == "none" else "failed")
+    if failure == "none":
+        assert result.outcome == "applied"
     created = any(args[:3] == ["gh", "pr", "create"] for args in fake.command_args)
     assert created == (failure != "branch-advanced")
-    if failure != "none":
-        assert "reconcile" in result.detail
 
 
 def test_context_pr_without_url_requires_reconciliation(
     tmp_path: Path,
 ) -> None:
     runner = FakeRunner({("gh", "pr"): CommandResult(0, "")})
-    result = execute_context_pr(
-        _approved(), _plan(tmp_path, []), dry_run=False, runner=runner
-    )
-    assert result.outcome == "failed"
-    assert result.reference == ""
-    assert "reconcile" in result.detail
+    with pytest.raises(ProposalPublicationUncertain, match="reconcile"):
+        execute_context_pr(
+            _approved(), _plan(tmp_path, []), dry_run=False, runner=runner
+        )
 
 
 def test_context_pr_uses_only_create_only_lease(tmp_path: Path) -> None:
@@ -1201,15 +1209,14 @@ def test_context_pr_up_to_date_push_does_not_open_pr(tmp_path: Path) -> None:
         private = private_index_result(args)
         return private if private is not None else fake(args, cwd)
 
-    result = _execute_context_pr(
-        _approved(),
-        _plan(tmp_path, []),
-        dry_run=False,
-        runner=runner,
-        before_mutation=lambda: None,
-    )
-    assert result.outcome == "failed"
-    assert "did not report creation" in result.detail
+    with pytest.raises(ProposalPublicationUncertain, match="did not report creation"):
+        _execute_context_pr(
+            _approved(),
+            _plan(tmp_path, []),
+            dry_run=False,
+            runner=runner,
+            before_mutation=lambda: None,
+        )
     assert not any(args[:2] == ["gh", "pr"] for args in fake.command_args)
 
 
@@ -1251,7 +1258,8 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
         return CommandResult(0, "")
 
     plan = _plan(tmp_path, [], apply_change=lambda path: order.append("APPLY"))
-    execute_context_pr(_approved(), plan, dry_run=False, runner=record_runner)
+    with pytest.raises(ProposalPublicationUncertain, match="reconcile"):
+        execute_context_pr(_approved(), plan, dry_run=False, runner=record_runner)
     assert "git checkout" not in order
     assert order.index("APPLY") < order.index("gh pr")
 
@@ -1537,10 +1545,16 @@ def test_context_pr_creates_only_new_remote_branch(
     plan = _plan(
         repo, [], apply_change=lambda tree: (tree / "AGENTS.md").write_text("generated")
     )
-    result = execute_context_pr(
-        _approved(), plan, dry_run=False, runner=runner, real_git=True
-    )
-    assert result.outcome == ("failed" if existing else "applied"), result.detail
+    if existing:
+        with pytest.raises(ProposalPublicationUncertain, match="reconcile"):
+            execute_context_pr(
+                _approved(), plan, dry_run=False, runner=runner, real_git=True
+            )
+    else:
+        result = execute_context_pr(
+            _approved(), plan, dry_run=False, runner=runner, real_git=True
+        )
+        assert result.outcome == "applied", result.detail
     assert not hook_ran.exists()
     assert pushes == ["--force-with-lease=refs/heads/auto/context-repo:"]
     remote_tip = git(
@@ -2358,6 +2372,7 @@ def test_reviewed_context_plan_rejects_changed_render_before_git_write(
     monkeypatch.setattr(
         executor, "_render_context_bytes", lambda *a: (rendered[0], "100644")
     )
+    monkeypatch.setattr(executor, "_context_matches_base", lambda *a: False)
     runner = FakeRunner()
     plan = _plan(tmp_path, [])
     preview = execute_context_pr(_approved(), plan, runner=runner, resolve_plan=True)

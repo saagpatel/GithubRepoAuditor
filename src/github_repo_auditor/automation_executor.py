@@ -24,6 +24,7 @@ import os
 import hashlib
 import json
 import subprocess
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +65,10 @@ class AutomationExecutionError(RuntimeError):
     """Raised when an execution safety rail (e.g. branch policy) is violated."""
 
 
+class ProposalPublicationUncertain(AutomationExecutionError):
+    """A publication may have taken effect; retain its reservation for reconciliation."""
+
+
 @dataclass(frozen=True)
 class CommandResult:
     returncode: int
@@ -79,7 +84,27 @@ def default_command_runner(args: list[str], cwd: Path) -> CommandResult:
     """Run a command via subprocess (the production ``CommandRunner``)."""
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
     isolated = args[:2] == ["git", "--git-dir"]
-    checkout_git = args[:1] == ["git"] or (args[:1] == ["env"] and args[3:4] == ["git"])
+    if isolated:
+        index = 3
+        while index + 1 < len(args) and args[index] == "-c":
+            index += 2
+        if index >= len(args) or args[index] not in {
+            "init",
+            "remote",
+            "ls-remote",
+            "push",
+        }:
+            raise AutomationExecutionError("Unsupported isolated publication command.")
+    checkout_git = args[:1] == ["git"]
+    if args[:1] == ["env"]:
+        index = 1
+        while index < len(args) and re.fullmatch(
+            r"GIT_(?:INDEX_FILE|WORK_TREE)=.+", args[index]
+        ):
+            index += 1
+        if args[index : index + 1] != ["git"]:
+            raise AutomationExecutionError("Unsupported Git environment wrapper.")
+        checkout_git = True
     if checkout_git and not isolated:
         # Reading an incomplete partial clone must never contact its promisor.
         env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
@@ -426,6 +451,7 @@ def _publish_context_commit(
     runner: CommandRunner,
     reserve: Callable[[], None] | None,
     verify_remote: Callable[[], None] | None = None,
+    verify_before_write: Callable[[], None] | None = None,
 ) -> CommandResult:
     """Publish from private Git metadata, independent of checkout configuration."""
     target = _github_push_target(destination)
@@ -502,19 +528,31 @@ def _publish_context_commit(
         from github_repo_auditor.queue_directory import verify_pinned_queue_directory
 
         verify_pinned_queue_directory()
-        return isolated(
-            [
-                *_push_git_prefix(destination),
-                "push",
-                "--porcelain",
-                "--no-follow-tags",
-                "--recurse-submodules=no",
-                f"--force-with-lease=refs/heads/{branch}:",
-                _PUSH_REMOTE,
-                f"{commit}:refs/heads/{branch}",
-            ],
-            repo,
-        )
+        if verify_before_write is not None:
+            verify_before_write()
+        try:
+            result = isolated(
+                [
+                    *_push_git_prefix(destination),
+                    "push",
+                    "--porcelain",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
+                    f"--force-with-lease=refs/heads/{branch}:",
+                    _PUSH_REMOTE,
+                    f"{commit}:refs/heads/{branch}",
+                ],
+                repo,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ProposalPublicationUncertain(
+                "Push outcome is unknown; reconcile before retrying."
+            ) from error
+        if result.returncode != 0:
+            raise ProposalPublicationUncertain(
+                "Push outcome is unknown; reconcile before retrying."
+            )
+        return result
 
 
 def _inspect_context_inputs(
@@ -663,14 +701,43 @@ def _render_context_bytes(
                     )
             else:
                 target.touch()
+        entry = git("ls-files", "--stage", "--", plan.context_file)
+        base_mode = entry.split(" ", 1)[0] if entry else "100644"
+        if base_mode not in {"100644", "100755"}:
+            raise AutomationExecutionError("Unsupported context file mode.")
+        context_path = tree / plan.context_file
+        if context_path.exists():
+            context_path.chmod(0o755 if base_mode == "100755" else 0o644)
         validate_managed_context_inputs(tree, plan.context_file)
         plan.apply_change(tree)
         validate_managed_context_inputs(tree, plan.context_file)
-        entry = git("ls-files", "--stage", "--", plan.context_file)
-        mode = entry.split(" ", 1)[0] if entry else "100644"
-        if mode not in {"100644", "100755"}:
-            raise AutomationExecutionError("Unsupported context file mode.")
-        return (tree / plan.context_file).read_bytes(), mode
+        mode = "100755" if context_path.stat().st_mode & stat.S_IXUSR else "100644"
+        return context_path.read_bytes(), mode
+
+
+def _context_matches_base(
+    plan: ExecutionPlan, base: str, rendered: tuple[bytes, str], runner: CommandRunner
+) -> bool:
+    """Compare exact bytes and mode, distinguishing a missing file from an empty one."""
+    entry = runner(
+        ["git", "ls-tree", "-z", base, "--", plan.context_file], plan.repo_path
+    )
+    if entry.returncode:
+        raise AutomationExecutionError("Could not inspect the pinned context file.")
+    if not entry.stdout:
+        return False
+    match = re.fullmatch(
+        r"(100644|100755) blob ([0-9a-f]{40}|[0-9a-f]{64})\t"
+        + re.escape(plan.context_file)
+        + r"\x00",
+        entry.stdout,
+    )
+    if not match:
+        raise AutomationExecutionError("Unsupported pinned context file.")
+    blob = runner(["git", "cat-file", "blob", match[2]], plan.repo_path)
+    if blob.returncode:
+        raise AutomationExecutionError("Could not read the pinned context file.")
+    return (blob.stdout.encode("utf-8"), match[1]) == rendered
 
 
 def _commit_rendered_context(
@@ -993,6 +1060,10 @@ def _execute_context_pr(
     plan_digest = None
     if resolve_plan or expected_plan_sha256 is not None:
         rendered = _render_context_bytes(plan, base_commit, runner)
+        if _context_matches_base(plan, base_commit, rendered, runner):
+            return ExecutionResult(
+                proposal.proposal_id, "skipped", "Managed context is already current."
+            )
         content, mode = rendered
         plan_digest = _resolved_plan_digest(
             {
@@ -1114,6 +1185,7 @@ def _execute_context_pr(
         runner,
         reserve_for_publish,
         verify_publication_repository,
+        verify_before_write,
     )
     if push.returncode != 0:
         return ExecutionResult(
@@ -1121,9 +1193,7 @@ def _execute_context_pr(
         )
     created = f"*\t{commit_oid}:refs/heads/{branch}\t"
     if not any(line.startswith(created) for line in push.stdout.splitlines()):
-        return ExecutionResult(
-            proposal.proposal_id,
-            "failed",
+        raise ProposalPublicationUncertain(
             "Push did not report creation of the requested branch; reconcile before retrying.",
         )
 
@@ -1138,34 +1208,33 @@ def _execute_context_pr(
         from github_repo_auditor.queue_directory import verify_pinned_queue_directory
 
         verify_pinned_queue_directory()
-    except (OSError, ValueError, AutomationExecutionError, subprocess.SubprocessError):
-        return ExecutionResult(
-            proposal.proposal_id,
-            "failed",
-            "Repository or branch identity changed or is unavailable after push; reconcile before retrying.",
+        if verify_before_write is not None:
+            verify_before_write()
+        pr = runner(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--repo",
+                f"github.com/{proposal.repo_full_name}",
+                "--base",
+                default_branch,
+                "--head",
+                branch,
+                "--title",
+                plan.pr_title,
+                "--body",
+                plan.pr_body,
+            ],
+            plan.repo_path,
         )
-
-    pr = runner(
-        [
-            "gh",
-            "pr",
-            "create",
-            "--repo",
-            f"github.com/{proposal.repo_full_name}",
-            "--base",
-            default_branch,
-            "--head",
-            branch,
-            "--title",
-            plan.pr_title,
-            "--body",
-            plan.pr_body,
-        ],
-        plan.repo_path,
-    )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise ProposalPublicationUncertain(
+            "Publication authority or outcome changed after push; reconcile before retrying."
+        ) from error
     if pr.returncode != 0:
-        return ExecutionResult(
-            proposal.proposal_id, "failed", f"gh pr create: {pr.stderr}".strip()
+        raise ProposalPublicationUncertain(
+            "Pull request creation outcome is unknown; reconcile before retrying."
         )
 
     pr_url = pr.stdout.strip()
@@ -1188,11 +1257,9 @@ def _execute_context_pr(
             runner,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
-        return ExecutionResult(
-            proposal.proposal_id,
-            "failed",
+        raise ProposalPublicationUncertain(
             "Pull request outcome could not be verified; reconcile before retrying.",
-        )
+        ) from None
     return ExecutionResult(
         proposal.proposal_id,
         "applied",
