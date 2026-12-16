@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Callable
 
 from github_repo_auditor.automation_proposals import (
+    ACTION_CATALOG_SEED,
+    ACTION_CONTEXT_PR,
     AutomationProposal,
     require_approved,
 )
@@ -114,7 +116,9 @@ def execute_context_pr(
     before_mutation: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Open a context-improvement PR for an APPROVED proposal, behind every rail."""
-    require_approved(proposal)  # hard gate — raises if not approved
+    require_approved(
+        proposal, expected_action=ACTION_CONTEXT_PR
+    )  # hard gate — raises if not approved
 
     branch = plan.branch_name.strip()
     default_branch = plan.default_branch.strip()
@@ -238,7 +242,7 @@ def execute_catalog_seed(
     before_mutation: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Apply catalog seed updates for an APPROVED proposal (local + reversible)."""
-    require_approved(proposal)  # hard gate
+    require_approved(proposal, expected_action=ACTION_CATALOG_SEED)  # hard gate
 
     repo_keys = ", ".join(sorted(seeds)) or "(none)"
     if dry_run:

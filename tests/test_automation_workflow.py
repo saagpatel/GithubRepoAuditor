@@ -32,8 +32,12 @@ from github_repo_auditor.automation_proposals import (
     STATUS_PENDING,
     STATUS_REJECTED,
     AutomationProposal,
+    ProposalApprovalError,
+    approval_record_path,
     record_approval,
     require_recorded_approval,
+    proposal_queue_lock,
+    revoke_approval,
     load_proposals,
     save_proposals,
 )
@@ -702,6 +706,47 @@ def test_apply_refuses_to_replace_queue_entry_swapped_for_symlink(
     assert load_proposals(replacement)[0].status == STATUS_PENDING
 
 
+def test_apply_preserves_in_place_queue_edit_during_dispatch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    queue = tmp_path / "pending-proposals.json"
+    approved = _proposal()
+    added = _proposal(
+        display_name="Added", repo_full_name="owner/Added", status=STATUS_PENDING
+    )
+    _write(queue, approved)
+    (tmp_path / "MyRepo").mkdir()
+
+    def edit_in_place(proposal, plan, *, before_mutation, **kwargs):
+        before_mutation()
+        payload = json.loads(queue.read_text())
+        payload["proposals"].append(added.to_dict())
+        queue.write_text(json.dumps(payload))
+        return ExecutionResult(proposal.proposal_id, "applied", "effect happened")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr", edit_in_place
+    )
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+
+    assert [result.outcome for result in results] == ["failed"]
+    assert "queue persistence failed" in results[0].detail.lower()
+    persisted = {item.proposal_id: item for item in load_proposals(queue)}
+    assert persisted[approved.proposal_id].status == STATUS_APPROVED
+    assert persisted[added.proposal_id].status == STATUS_PENDING
+
+
 def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -882,6 +927,108 @@ def test_timeout_is_isolated_and_successful_siblings_are_persisted(
         timed_out.proposal_id: STATUS_APPROVED,
         third.proposal_id: STATUS_EXECUTED,
     }
+
+
+def test_malformed_catalog_isolated_before_reservation_and_siblings_persist(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    queue = tmp_path / "pending-proposals.json"
+    first = _proposal()
+    catalog_proposal = _proposal(
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Catalog",
+        repo_full_name="owner/Catalog",
+    )
+    third = _proposal(display_name="Third", repo_full_name="owner/Third")
+    _write(queue, first, catalog_proposal, third)
+    (tmp_path / "MyRepo").mkdir()
+    (tmp_path / "Third").mkdir()
+    catalog_path = tmp_path / "catalog.yaml"
+    catalog_path.write_text("repos: [\n")
+
+    def dispatch_context(proposal, plan, *, before_mutation, **kwargs):
+        before_mutation()
+        return ExecutionResult(proposal.proposal_id, "applied", "ok")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr",
+        dispatch_context,
+    )
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(),
+            _project(
+                display_name="Catalog", path="Catalog", repo_full_name="owner/Catalog"
+            ),
+            _project(display_name="Third", path="Third", repo_full_name="owner/Third"),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=catalog_path,
+        executed_at=NOW,
+        dry_run=False,
+    )
+
+    assert [result.outcome for result in results] == ["applied", "failed", "applied"]
+    assert "malformed portfolio catalog yaml" in results[1].detail.lower()
+    statuses = {item.proposal_id: item.status for item in load_proposals(queue)}
+    assert statuses[first.proposal_id] == STATUS_EXECUTED
+    assert statuses[catalog_proposal.proposal_id] == STATUS_APPROVED
+    assert statuses[third.proposal_id] == STATUS_EXECUTED
+    reservation = (
+        approval_record_path(queue)
+        / f"{hashlib.sha256(catalog_proposal.proposal_id.encode()).hexdigest()}.use"
+    )
+    assert not reservation.exists()
+
+
+def test_expected_queue_digest_is_validated_before_dispatch(tmp_path: Path) -> None:
+    import hashlib
+
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal())
+    expected = hashlib.sha256(queue.read_bytes()).hexdigest()
+    runner = FakeRunner()
+    valid = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=True,
+        runner=runner,
+        expected_proposals_sha256=expected,
+    )
+    assert [result.outcome for result in valid] == ["dry-run"]
+    calls_after_valid_preview = len(runner.calls)
+
+    queue.write_text(queue.read_text() + " ")
+    with pytest.raises(ValueError, match="does not match"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=runner,
+            expected_proposals_sha256=expected,
+        )
+    with pytest.raises(ValueError, match="64 lowercase"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=runner,
+            expected_proposals_sha256="A" * 64,
+        )
+    assert len(runner.calls) == calls_after_valid_preview
 
 
 def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
@@ -1158,6 +1305,25 @@ def test_queue_symlink_approval_binds_to_real_queue_and_preserves_link(
     )
     assert [result.outcome for result in applied] == ["applied"]
     assert alias_queue.is_symlink()
+
+
+def test_receipt_revocation_uses_locked_queue_key_after_entry_swap(
+    tmp_path: Path,
+) -> None:
+    queue_a = tmp_path / "queue-a.json"
+    queue_b = tmp_path / "queue-b.json"
+    proposal = _proposal()
+    _write(queue_a, proposal)
+    _write(queue_b, proposal)
+
+    with proposal_queue_lock(queue_a) as (locked_path, queue_key):
+        locked_path.unlink()
+        locked_path.symlink_to(queue_b)
+        revoke_approval(locked_path, proposal.proposal_id, queue_key=queue_key)
+
+    with pytest.raises(ProposalApprovalError):
+        require_recorded_approval(queue_a, proposal, queue_key=queue_key)
+    require_recorded_approval(queue_b, proposal)
 
 
 # --- execute_approved_proposals: resolution + slug policy ------------------

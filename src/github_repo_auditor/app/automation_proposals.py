@@ -28,6 +28,8 @@ def run_automation_proposals_mode(args) -> None:
         load_proposals,
         reject_proposal,
         record_approval,
+        read_approval_receipt,
+        restore_approval_receipt,
         proposal_queue_lock,
         proposal_queue_identity,
         revoke_approval,
@@ -42,9 +44,21 @@ def run_automation_proposals_mode(args) -> None:
     if getattr(args, "approve_proposal", None) or getattr(
         args, "reject_proposal", None
     ):
-        with proposal_queue_lock(proposals_path) as locked_queue_path:
+        with proposal_queue_lock(proposals_path) as (
+            locked_queue_path,
+            queue_key,
+        ):
             queue_identity = proposal_queue_identity(locked_queue_path)
+            receipt_snapshot = None
+            receipt_snapshot_captured = False
             try:
+                target_id = (
+                    getattr(args, "approve_proposal", None) or args.reject_proposal
+                )
+                receipt_snapshot = read_approval_receipt(
+                    locked_queue_path, target_id, queue_key=queue_key
+                )
+                receipt_snapshot_captured = True
                 proposals = load_proposals(locked_queue_path)
                 if getattr(args, "approve_proposal", None):
                     updated = approve_proposal(
@@ -53,17 +67,21 @@ def run_automation_proposals_mode(args) -> None:
                         approved_by="local-operator",
                         approved_at=now,
                     )
-                    revoke_approval(locked_queue_path, args.approve_proposal)
+                    revoke_approval(
+                        locked_queue_path, args.approve_proposal, queue_key=queue_key
+                    )
                     approved = next(
                         p for p in updated if p.proposal_id == args.approve_proposal
                     )
-                    record_approval(locked_queue_path, approved)
+                    record_approval(locked_queue_path, approved, queue_key=queue_key)
                     label = f"Approved proposal {args.approve_proposal!r}."
                 else:
                     updated = reject_proposal(
                         proposals, args.reject_proposal, rejected_at=now
                     )
-                    revoke_approval(locked_queue_path, args.reject_proposal)
+                    revoke_approval(
+                        locked_queue_path, args.reject_proposal, queue_key=queue_key
+                    )
                     label = f"Rejected proposal {args.reject_proposal!r}."
                 save_proposals(
                     locked_queue_path,
@@ -77,6 +95,19 @@ def run_automation_proposals_mode(args) -> None:
                 OSError,
                 ValueError,
             ) as exc:
+                if receipt_snapshot_captured:
+                    try:
+                        restore_approval_receipt(
+                            locked_queue_path,
+                            target_id,
+                            receipt_snapshot,
+                            queue_key=queue_key,
+                        )
+                    except (OSError, ProposalApprovalError) as rollback_error:
+                        print_warning(
+                            f"{exc}; approval receipt rollback also failed: {rollback_error}"
+                        )
+                        return
                 print_warning(str(exc))
                 return
         print_info(label)
@@ -117,7 +148,10 @@ def run_automation_proposals_mode(args) -> None:
         candidates = select_automation_candidates(
             truth, decision_quality_status=decision_quality_status
         )
-        with proposal_queue_lock(proposals_path) as locked_queue_path:
+        with proposal_queue_lock(proposals_path) as (
+            locked_queue_path,
+            _,
+        ):
             queue_identity = proposal_queue_identity(locked_queue_path)
             existing = load_proposals(locked_queue_path)
             merged = build_automation_proposals(
@@ -146,12 +180,28 @@ def run_automation_proposals_mode(args) -> None:
 
     if getattr(args, "execute_proposals", False):
         from github_repo_auditor.automation_proposals import executable_proposals
-        from github_repo_auditor.automation_workflow import execute_approved_proposals
+        from github_repo_auditor.automation_workflow import (
+            _capture_expected_proposals,
+            execute_approved_proposals,
+        )
         from github_repo_auditor.portfolio_truth_reconcile import (
             build_portfolio_truth_snapshot,
         )
 
-        if not executable_proposals(load_proposals(proposals_path)):
+        expected_digest = getattr(args, "expected_proposals_sha256", None)
+        try:
+            preflight_proposals = (
+                _capture_expected_proposals(proposals_path, expected_digest)[1]
+                if expected_digest is not None
+                else load_proposals(proposals_path)
+            )
+        except (OSError, ValueError) as exc:
+            print_warning(str(exc))
+            if expected_digest is not None:
+                raise SystemExit(2) from exc
+            return
+
+        if not executable_proposals(preflight_proposals):
             print_info("No approved bounded-automation proposals to execute.")
             return
 
@@ -178,14 +228,21 @@ def run_automation_proposals_mode(args) -> None:
             include_notion=True,
         )
         apply = bool(getattr(args, "apply", False))
-        results = execute_approved_proposals(
-            proposals_path=proposals_path,
-            snapshot=build_result.snapshot,
-            workspace_root=workspace_root,
-            catalog_path=catalog_path,
-            executed_at=now,
-            dry_run=not apply,
-        )
+        try:
+            results = execute_approved_proposals(
+                proposals_path=proposals_path,
+                snapshot=build_result.snapshot,
+                workspace_root=workspace_root,
+                catalog_path=catalog_path,
+                executed_at=now,
+                dry_run=not apply,
+                expected_proposals_sha256=expected_digest,
+            )
+        except (OSError, ValueError) as exc:
+            print_warning(str(exc))
+            if expected_digest is not None:
+                raise SystemExit(2) from exc
+            raise
         if not results:
             print_info("No approved bounded-automation proposals to execute.")
             return
@@ -195,3 +252,8 @@ def run_automation_proposals_mode(args) -> None:
         print_info(
             f"Execute proposals ({mode}): {len(results)} approved proposal(s) processed."
         )
+        if expected_digest is not None and any(
+            result.outcome not in ({"dry-run"} if not apply else {"applied"})
+            for result in results
+        ):
+            raise SystemExit(2)

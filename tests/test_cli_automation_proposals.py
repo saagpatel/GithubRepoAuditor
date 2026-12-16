@@ -10,6 +10,8 @@ exercise the CLI seams that don't require building a real portfolio snapshot.
 from __future__ import annotations
 
 import sys
+import hashlib
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,7 @@ from github_repo_auditor.automation_proposals import (
     ProposalApprovalError,
     approve_proposal,
     load_proposals,
+    read_approval_receipt,
     record_approval,
     require_recorded_approval,
     reserve_approval,
@@ -137,6 +140,185 @@ def test_reject_approved_refuses_reserved_receipt(
 
     assert "reserved or consumed" in capsys.readouterr().err
     assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
+
+
+def test_failed_initial_approval_save_rolls_back_receipt(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    proposals_path = _seed(tmp_path)
+    original_save = save_proposals
+
+    def fail_save(*args, **kwargs):
+        raise OSError("simulated queue save failure")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals.save_proposals", fail_save
+    )
+    _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    assert "simulated queue save failure" in capsys.readouterr().err
+    assert load_proposals(proposals_path)[0].status == STATUS_PENDING
+    with pytest.raises(ProposalApprovalError):
+        require_recorded_approval(proposals_path, load_proposals(proposals_path)[0])
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals.save_proposals", original_save
+    )
+    _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    require_recorded_approval(proposals_path, load_proposals(proposals_path)[0])
+
+
+def test_failed_reapproval_save_preserves_previous_valid_receipt(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    proposals_path = _seed(tmp_path)
+    _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    previous = load_proposals(proposals_path)[0]
+    receipt_before = read_approval_receipt(proposals_path, previous.proposal_id)
+    assert receipt_before is not None
+    original_save = save_proposals
+
+    def fail_save(*args, **kwargs):
+        raise OSError("simulated queue save failure")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals.save_proposals", fail_save
+    )
+    _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    assert "simulated queue save failure" in capsys.readouterr().err
+    assert load_proposals(proposals_path)[0] == previous
+    assert read_approval_receipt(proposals_path, previous.proposal_id) == receipt_before
+    require_recorded_approval(proposals_path, previous)
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals.save_proposals", original_save
+    )
+
+
+def test_expected_digest_is_checked_before_empty_queue_early_return(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    proposals_path = _seed(tmp_path)
+    expected = hashlib.sha256(proposals_path.read_bytes()).hexdigest()
+    proposals_path.write_text(proposals_path.read_text() + " ")
+
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--expected-proposals-sha256",
+            expected,
+        )
+
+    assert exc.value.code == 2
+    assert "does not match" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("contents", [None, b"not json"])
+def test_expected_digest_rejects_missing_or_malformed_queue(
+    monkeypatch, tmp_path, capsys, contents
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    queue = tmp_path / "pending-proposals.json"
+    if contents is not None:
+        queue.write_bytes(contents)
+        expected = hashlib.sha256(contents).hexdigest()
+    else:
+        expected = "0" * 64
+
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--expected-proposals-sha256",
+            expected,
+        )
+
+    assert exc.value.code == 2
+    assert capsys.readouterr().err
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_expected_digest_cli_failure_is_nonzero(
+    monkeypatch, tmp_path, capsys, apply
+) -> None:
+    from github_repo_auditor.automation_executor import ExecutionResult
+    from github_repo_auditor.portfolio_truth_types import (
+        DeclaredFields,
+        DerivedFields,
+        IdentityFields,
+        PortfolioTruthProject,
+        PortfolioTruthSnapshot,
+    )
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    proposals_path = _seed(tmp_path, status=STATUS_APPROVED)
+    approved = load_proposals(proposals_path)[0]
+    # Give the fixture the same proposal fields as the explicit receipt binds.
+    record_approval(proposals_path, approved)
+    expected = hashlib.sha256(proposals_path.read_bytes()).hexdigest()
+    project = PortfolioTruthProject(
+        identity=IdentityFields(
+            project_key="myrepo",
+            display_name="MyRepo",
+            path="MyRepo",
+            top_level_dir="MyRepo",
+            group_key="g",
+            group_label="G",
+            section_marker="m",
+            section_label="M",
+            has_git=True,
+            repo_full_name="owner/MyRepo",
+        ),
+        declared=DeclaredFields(purpose="fixture"),
+        derived=DerivedFields(
+            context_quality="minimum-viable",
+            primary_context_file="AGENTS.md",
+            activity_status="active",
+            archived=False,
+            path_confidence="high",
+        ),
+        repository_state={},
+    )
+    snapshot = PortfolioTruthSnapshot(
+        schema_version="0.5.0",
+        generated_at=datetime(2026, 4, 14, tzinfo=timezone.utc),
+        workspace_root=str(tmp_path),
+        source_summary={},
+        precedence_matrix={},
+        warnings=[],
+        projects=[project],
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        lambda **kwargs: SimpleNamespace(snapshot=snapshot),
+    )
+
+    def failed_dispatch(proposal, plan, **kwargs):
+        callback = kwargs.get("before_mutation")
+        if callback is not None:
+            callback()
+        return ExecutionResult(proposal.proposal_id, "failed", "synthetic failure")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr", failed_dispatch
+    )
+    flags = [
+        "--execute-proposals",
+        "--expected-proposals-sha256",
+        expected,
+    ]
+    if apply:
+        flags.insert(1, "--apply")
+
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, *flags)
+
+    assert exc.value.code == 2
+    assert "failed" in capsys.readouterr().err
 
 
 def test_approve_unknown_proposal_warns_and_leaves_queue(

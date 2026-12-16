@@ -511,6 +511,13 @@ def _add_automation_proposal_flags(parser: argparse.ArgumentParser) -> None:
         help="Execute approved bounded-automation proposals (dry-run unless --apply)",
     )
     parser.add_argument(
+        "--expected-proposals-sha256",
+        type=str,
+        default=None,
+        metavar="HEX",
+        help="Require this SHA-256 of pending-proposals.json before execution",
+    )
+    parser.add_argument(
         "--apply",
         action="store_true",
         help="With --execute-proposals: actually apply (open PRs / write catalog seeds)",
@@ -2218,6 +2225,10 @@ def main() -> None:
         )
 
     mode_state = validate_cli_mode_args(args, parser.error)
+    if getattr(args, "expected_proposals_sha256", None) is not None and not getattr(
+        args, "execute_proposals", False
+    ):
+        parser.error("--expected-proposals-sha256 requires --execute-proposals")
     portfolio_truth_mode = mode_state.portfolio_truth_mode
     portfolio_context_recovery_mode = mode_state.portfolio_context_recovery_mode
 

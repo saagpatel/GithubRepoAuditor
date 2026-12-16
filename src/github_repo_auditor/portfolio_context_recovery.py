@@ -370,7 +370,12 @@ def _merge_catalog_seeds(
 ) -> None:
     if yaml is None:
         return
-    data = yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
+    try:
+        data = (
+            yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
+        )
+    except yaml.YAMLError as error:
+        raise ValueError(f"Malformed portfolio catalog YAML: {error}") from error
     if not isinstance(data, dict):
         data = {}
     repos = data.setdefault("repos", {})

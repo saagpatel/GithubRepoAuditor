@@ -98,6 +98,28 @@ def test_context_pr_requires_approved_proposal(tmp_path: Path) -> None:
     assert runner.calls == []  # nothing ran
 
 
+def test_executors_reject_approval_for_a_different_action(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    callback_calls = []
+    with pytest.raises(ProposalApprovalError, match="does not authorize"):
+        execute_context_pr(
+            _approved(ACTION_CATALOG_SEED),
+            _plan(tmp_path, []),
+            dry_run=False,
+            runner=runner,
+        )
+    with pytest.raises(ProposalApprovalError, match="does not authorize"):
+        execute_catalog_seed(
+            _approved(ACTION_CONTEXT_PR),
+            catalog_path=tmp_path / "catalog.yaml",
+            seeds={"Repo": {"owner": "d"}},
+            dry_run=False,
+            before_mutation=lambda: callback_calls.append("mutation"),
+        )
+    assert runner.calls == []
+    assert callback_calls == []
+
+
 # --- never the default branch ----------------------------------------------
 
 

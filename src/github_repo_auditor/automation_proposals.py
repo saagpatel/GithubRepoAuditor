@@ -55,20 +55,32 @@ class ProposalApprovalError(RuntimeError):
     """Raised when a status transition or execution gate is violated."""
 
 
-def approval_record_path(queue_path: Path, *, state_root: Path | None = None) -> Path:
+def approval_record_path(
+    queue_path: Path,
+    *,
+    state_root: Path | None = None,
+    queue_key: str | None = None,
+) -> Path:
     configured_state_home = os.environ.get("XDG_STATE_HOME", "")
     default_state_home = Path.home() / ".local/state"
     xdg_state_home = Path(configured_state_home)
     if not configured_state_home or not xdg_state_home.is_absolute():
         xdg_state_home = default_state_home
     root = state_root or xdg_state_home / "github-repo-auditor/approvals"
-    return root / hashlib.sha256(str(queue_path.resolve()).encode()).hexdigest()
+    key = queue_key or str(queue_path.resolve())
+    return root / hashlib.sha256(key.encode()).hexdigest()
 
 
-def _approval_subject(queue_path: Path, proposal: "AutomationProposal") -> str:
+def _approval_subject(
+    queue_path: Path,
+    proposal: "AutomationProposal",
+    *,
+    queue_key: str | None = None,
+) -> str:
+    key = queue_key or str(queue_path.resolve())
     material = json.dumps(
         [
-            str(queue_path.resolve()),
+            key,
             proposal.proposal_id,
             proposal.action_type,
             "slug" if proposal.repo_full_name else "display-name",
@@ -98,9 +110,13 @@ def _read_approval_records(path: Path) -> dict[str, str]:
 
 
 def _read_approval(
-    queue_path: Path, proposal_id: str, *, state_root: Path | None = None
+    queue_path: Path,
+    proposal_id: str,
+    *,
+    state_root: Path | None = None,
+    queue_key: str | None = None,
 ) -> str | None:
-    root = approval_record_path(queue_path, state_root=state_root)
+    root = approval_record_path(queue_path, state_root=state_root, queue_key=queue_key)
     _read_approval_records(root)
     receipt = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
     try:
@@ -146,13 +162,15 @@ def proposal_queue_lock(queue_path: Path):
     )
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield queue_path
+        yield queue_path, str(queue_path)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
 
-def proposal_queue_identity(queue_path: Path) -> tuple[int, int] | None:
+def proposal_queue_identity(
+    queue_path: Path, *, queue_bytes: bytes | None = None
+) -> tuple[int, int, str] | None:
     """Return the locked queue entry's device/inode, refusing symlink swaps."""
     try:
         info = queue_path.lstat()
@@ -162,13 +180,20 @@ def proposal_queue_identity(queue_path: Path) -> tuple[int, int] | None:
         raise ProposalApprovalError(
             "Proposal queue identity changed; expected a regular queue file."
         )
-    return info.st_dev, info.st_ino
+    digest = hashlib.sha256(
+        queue_path.read_bytes() if queue_bytes is None else queue_bytes
+    ).hexdigest()
+    return info.st_dev, info.st_ino, digest
 
 
 def record_approval(
-    queue_path: Path, proposal: "AutomationProposal", *, state_root: Path | None = None
+    queue_path: Path,
+    proposal: "AutomationProposal",
+    *,
+    state_root: Path | None = None,
+    queue_key: str | None = None,
 ) -> None:
-    root = approval_record_path(queue_path, state_root=state_root)
+    root = approval_record_path(queue_path, state_root=state_root, queue_key=queue_key)
     with _approval_lock(root):
         if not root.exists():
             root.mkdir(mode=0o700)
@@ -176,10 +201,15 @@ def record_approval(
         path = (
             root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.json"
         )
-        subject = _approval_subject(queue_path, proposal)
+        subject = _approval_subject(queue_path, proposal, queue_key=queue_key)
         if path.exists():
             if (
-                _read_approval(queue_path, proposal.proposal_id, state_root=state_root)
+                _read_approval(
+                    queue_path,
+                    proposal.proposal_id,
+                    state_root=state_root,
+                    queue_key=queue_key,
+                )
                 == subject
             ):
                 return
@@ -196,19 +226,26 @@ def record_approval(
             stream.write("\n")
 
 
-def require_recorded_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
-    if _read_approval(queue_path, proposal.proposal_id) != _approval_subject(
-        queue_path, proposal
-    ):
+def require_recorded_approval(
+    queue_path: Path,
+    proposal: "AutomationProposal",
+    *,
+    queue_key: str | None = None,
+) -> None:
+    if _read_approval(
+        queue_path, proposal.proposal_id, queue_key=queue_key
+    ) != _approval_subject(queue_path, proposal, queue_key=queue_key):
         raise ProposalApprovalError(
             "No matching private approval record; approve this proposal again."
         )
 
 
-def reserve_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
-    root = approval_record_path(queue_path)
+def reserve_approval(
+    queue_path: Path, proposal: "AutomationProposal", *, queue_key: str | None = None
+) -> None:
+    root = approval_record_path(queue_path, queue_key=queue_key)
     with _approval_lock(root):
-        require_recorded_approval(queue_path, proposal)
+        require_recorded_approval(queue_path, proposal, queue_key=queue_key)
         receipt = (
             root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.use"
         )
@@ -224,7 +261,9 @@ def reserve_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
             ) from error
         try:
             with os.fdopen(fd, "w") as stream:
-                stream.write(_approval_subject(queue_path, proposal) + "\n")
+                stream.write(
+                    _approval_subject(queue_path, proposal, queue_key=queue_key) + "\n"
+                )
                 stream.flush()
                 os.fsync(stream.fileno())
             dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -240,16 +279,20 @@ def reserve_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
             raise
 
 
-def release_approval_reservation(queue_path: Path, proposal_id: str) -> None:
-    root = approval_record_path(queue_path)
+def release_approval_reservation(
+    queue_path: Path, proposal_id: str, *, queue_key: str | None = None
+) -> None:
+    root = approval_record_path(queue_path, queue_key=queue_key)
     with _approval_lock(root):
         (root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use").unlink(
             missing_ok=True
         )
 
 
-def revoke_approval(queue_path: Path, proposal_id: str) -> None:
-    root = approval_record_path(queue_path)
+def revoke_approval(
+    queue_path: Path, proposal_id: str, *, queue_key: str | None = None
+) -> None:
+    root = approval_record_path(queue_path, queue_key=queue_key)
     with _approval_lock(root):
         path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
         reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
@@ -260,6 +303,55 @@ def revoke_approval(queue_path: Path, proposal_id: str) -> None:
         if path.exists():
             _read_approval_records(root)
             path.unlink()
+
+
+def read_approval_receipt(
+    queue_path: Path, proposal_id: str, *, queue_key: str | None = None
+) -> bytes | None:
+    root = approval_record_path(queue_path, queue_key=queue_key)
+    path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
+    with _approval_lock(root):
+        _read_approval_records(root)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ProposalApprovalError(
+                "Approval receipt must be a regular private file."
+            )
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise ProposalApprovalError(
+                "Approval receipt owner or permissions are unsafe."
+            )
+        return path.read_bytes()
+
+
+def restore_approval_receipt(
+    queue_path: Path,
+    proposal_id: str,
+    receipt_bytes: bytes | None,
+    *,
+    queue_key: str | None = None,
+) -> None:
+    root = approval_record_path(queue_path, queue_key=queue_key)
+    path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
+    with _approval_lock(root):
+        if receipt_bytes is None:
+            path.unlink(missing_ok=True)
+            return
+        if not root.exists():
+            root.mkdir(mode=0o700)
+        _read_approval_records(root)
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=root)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(receipt_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -379,9 +471,16 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
     """Load proposals from ``path``; missing file -> []. Malformed -> ValueError."""
     if not path.exists():
         return []
+    return parse_proposals_bytes(path.read_bytes(), path=path)
+
+
+def parse_proposals_bytes(
+    payload: bytes, *, path: Path | str = "<proposal bytes>"
+) -> list[AutomationProposal]:
+    """Parse an exact proposal queue byte snapshot without rereading its path."""
     try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError as error:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise ValueError(f"Malformed proposals file at {path}: {error}") from error
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list):
         raise ValueError(f"Proposals file at {path} is missing a 'proposals' list.")
@@ -540,7 +639,9 @@ def executable_proposals(
     return [proposal for proposal in proposals if proposal.status == STATUS_APPROVED]
 
 
-def require_approved(proposal: AutomationProposal) -> None:
+def require_approved(
+    proposal: AutomationProposal, *, expected_action: str | None = None
+) -> None:
     """Raise unless an approved record remains bound to its declared action and target."""
     if proposal.status != STATUS_APPROVED:
         raise ProposalApprovalError(
@@ -548,6 +649,11 @@ def require_approved(proposal: AutomationProposal) -> None:
             "refusing to execute a proposal that is not approved."
         )
     _require_action_type(proposal.action_type)
+    if expected_action is not None and proposal.action_type != expected_action:
+        raise ProposalApprovalError(
+            f"Proposal action {proposal.action_type!r} does not authorize "
+            f"{expected_action!r} execution."
+        )
     expected_id = (
         f"{proposal.action_type}:{proposal.repo_full_name or proposal.display_name}"
     )

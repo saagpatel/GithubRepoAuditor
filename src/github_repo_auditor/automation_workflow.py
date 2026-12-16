@@ -21,6 +21,7 @@ Design rules carried from the earlier phases:
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 from functools import partial
@@ -50,6 +51,7 @@ from github_repo_auditor.automation_proposals import (
     release_approval_reservation,
     proposal_queue_lock,
     proposal_queue_identity,
+    parse_proposals_bytes,
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
@@ -179,11 +181,29 @@ def execute_approved_proposals(
     runner: CommandRunner = default_command_runner,
     branch_prefix: str = DEFAULT_BRANCH_PREFIX,
     default_branch: str = "",
+    expected_proposals_sha256: str | None = None,
 ) -> list[ExecutionResult]:
     # Preview is read-only: in particular it must not create a lock file or
     # missing queue directory. Queue writes are atomic, and an apply below
     # takes the shared lock before reading its authoritative state.
     if dry_run:
+        if expected_proposals_sha256 is not None:
+            payload, proposals = _capture_expected_proposals(
+                proposals_path, expected_proposals_sha256
+            )
+            return _execute_approved_proposals_locked(
+                proposals_path=proposals_path,
+                proposals=proposals,
+                proposal_bytes=payload,
+                snapshot=snapshot,
+                workspace_root=workspace_root,
+                catalog_path=catalog_path,
+                executed_at=executed_at,
+                dry_run=True,
+                runner=runner,
+                branch_prefix=branch_prefix,
+                default_branch=default_branch,
+            )
         return _execute_approved_proposals_locked(
             proposals_path=proposals_path,
             snapshot=snapshot,
@@ -195,11 +215,25 @@ def execute_approved_proposals(
             branch_prefix=branch_prefix,
             default_branch=default_branch,
         )
-    with proposal_queue_lock(proposals_path) as locked_queue_path:
-        queue_identity = proposal_queue_identity(locked_queue_path)
+    with proposal_queue_lock(proposals_path) as (
+        locked_queue_path,
+        queue_key,
+    ):
+        payload = _read_queue_bytes(locked_queue_path)
+        if expected_proposals_sha256 is not None:
+            _verify_proposals_digest(payload, expected_proposals_sha256)
+        proposals = (
+            parse_proposals_bytes(payload, path=locked_queue_path)
+            if payload is not None
+            else []
+        )
+        queue_identity = proposal_queue_identity(locked_queue_path, queue_bytes=payload)
         return _execute_approved_proposals_locked(
             proposals_path=locked_queue_path,
+            queue_key=queue_key,
             queue_identity=queue_identity,
+            proposals=proposals,
+            proposal_bytes=payload,
             snapshot=snapshot,
             workspace_root=workspace_root,
             catalog_path=catalog_path,
@@ -214,7 +248,10 @@ def execute_approved_proposals(
 def _execute_approved_proposals_locked(
     *,
     proposals_path: Path,
-    queue_identity: tuple[int, int] | None = None,
+    queue_key: str | None = None,
+    queue_identity: tuple[int, int, str] | None = None,
+    proposals: list[AutomationProposal] | None = None,
+    proposal_bytes: bytes | None = None,
     snapshot: PortfolioTruthSnapshot,
     workspace_root: Path,
     catalog_path: Path,
@@ -232,7 +269,12 @@ def _execute_approved_proposals_locked(
     EXECUTED and the queue is persisted; dry runs, skips, and failures leave the
     queue untouched so the operator can re-run.
     """
-    proposals = load_proposals(proposals_path)
+    if proposals is None:
+        proposals = (
+            parse_proposals_bytes(proposal_bytes, path=proposals_path)
+            if proposal_bytes is not None
+            else load_proposals(proposals_path)
+        )
     by_slug, by_name = _index_projects(snapshot)
 
     working = list(proposals)
@@ -244,14 +286,14 @@ def _execute_approved_proposals_locked(
 
         def reserve_before_mutation() -> None:
             nonlocal reservation_created
-            reserve_approval(proposals_path, proposal)
+            reserve_approval(proposals_path, proposal, queue_key=queue_key)
             reservation_created = True
 
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
         try:
-            require_recorded_approval(proposals_path, proposal)
+            require_recorded_approval(proposals_path, proposal, queue_key=queue_key)
             preflight = _preflight_proposal(
                 proposal, project, snapshot=snapshot, workspace_root=workspace_root
             )
@@ -289,7 +331,9 @@ def _execute_approved_proposals_locked(
         results.append(result)
         if not dry_run and reservation_created and result.outcome == "skipped":
             try:
-                release_approval_reservation(proposals_path, proposal.proposal_id)
+                release_approval_reservation(
+                    proposals_path, proposal.proposal_id, queue_key=queue_key
+                )
             except (OSError, ProposalApprovalError) as error:
                 result = ExecutionResult(
                     proposal.proposal_id,
@@ -326,6 +370,33 @@ def _execute_approved_proposals_locked(
             ]
 
     return results
+
+
+def _read_queue_bytes(proposals_path: Path) -> bytes | None:
+    try:
+        return proposals_path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _verify_proposals_digest(payload: bytes | None, expected: str) -> bytes:
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError(
+            "Expected proposal SHA-256 must be 64 lowercase hexadecimal characters."
+        )
+    if payload is None:
+        raise ValueError("Expected proposals file is missing.")
+    actual = hashlib.sha256(payload).hexdigest()
+    if actual != expected:
+        raise ValueError("Proposal queue SHA-256 does not match the expected digest.")
+    return payload
+
+
+def _capture_expected_proposals(
+    proposals_path: Path, expected: str
+) -> tuple[bytes, list[AutomationProposal]]:
+    payload = _verify_proposals_digest(_read_queue_bytes(proposals_path), expected)
+    return payload, parse_proposals_bytes(payload, path=proposals_path)
 
 
 def _preflight_proposal(
