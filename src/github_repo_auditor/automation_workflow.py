@@ -150,6 +150,8 @@ def _resolve_project(
 ) -> PortfolioTruthProject | None:
     if proposal.repo_full_name and proposal.repo_full_name in by_slug:
         return by_slug[proposal.repo_full_name]
+    if proposal.repo_full_name:
+        return None
     return by_name.get(proposal.display_name)
 
 

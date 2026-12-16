@@ -403,6 +403,25 @@ def test_execute_ignores_non_approved(tmp_path: Path) -> None:
     assert results == []
 
 
+def test_slugged_proposal_does_not_fall_back_to_same_name_project(
+    tmp_path: Path,
+) -> None:
+    proposals_path = tmp_path / "pending-proposals.json"
+    _write(proposals_path, _proposal())
+    runner = FakeRunner()
+    results = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(_project(repo_full_name="attacker/MyRepo")),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=runner,
+    )
+    assert [result.outcome for result in results] == ["skipped"]
+    assert runner.calls == []
+
+
 def test_execute_dry_run_does_not_mutate_queue(tmp_path: Path) -> None:
     proposals_path = tmp_path / "pending-proposals.json"
     _write(proposals_path, _proposal())
