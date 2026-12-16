@@ -73,6 +73,13 @@ def verify_pinned_queue_directory() -> None:
         verify_queue_directory(pin[0] / "pending-proposals.json")
 
 
+def require_queue_pin(path: Path) -> None:
+    pin = _PIN.get()
+    if pin is None or path.parent != pin[0]:
+        raise ValueError("Proposal execution requires a pinned queue directory.")
+    verify_queue_directory(path)
+
+
 def queue_location(path: Path) -> tuple[str | Path, int | None]:
     pin = _PIN.get()
     if pin is not None and path.parent == pin[0]:

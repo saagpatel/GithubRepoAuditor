@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 import threading
@@ -880,6 +881,11 @@ def _publish_portfolio_truth_locked(
                     and not changed[path]
                 ):
                     continue
+                from github_repo_auditor.refresh_directory import (
+                    require_refresh_directory,
+                )
+
+                require_refresh_directory()
                 staged.replace(path)
                 _fsync_directory(path.parent)
     except BaseException as exc:
@@ -973,6 +979,10 @@ def _validate_security_receipt_binding(
 
 
 def _stage_text(target: Path, content: str) -> Path:
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    if refresh_directory() is not None:
+        return _stage_bytes(target, content.encode("utf-8"))
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "w", delete=False, dir=target.parent, suffix=f".{target.name}.tmp"
@@ -984,6 +994,27 @@ def _stage_text(target: Path, content: str) -> Path:
 
 
 def _stage_bytes(target: Path, content: bytes) -> Path:
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        require_refresh_directory,
+    )
+
+    if refresh_directory() is not None:
+        require_refresh_directory()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged = target.parent / f".{target.name}.{uuid4().hex}.tmp"
+        fd = os.open(
+            staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+        return staged
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "wb", delete=False, dir=target.parent, suffix=f".{target.name}.bak"
@@ -1008,24 +1039,46 @@ def _write_publish_journal(
     temp_files: dict[Path, Path],
     backups: dict[Path, Path | None],
 ) -> None:
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    pin = refresh_directory()
+
+    def journal_name(path: Path) -> str:
+        if pin is not None and not path.is_absolute() and path.parent == Path("."):
+            return path.name
+        return str(path.resolve())
+
     journal_targets: list[dict[str, object]] = []
     for target in temp_files:
         backup = backups[target]
-        journal_targets.append(
-            {
-                "target": str(target.resolve()),
-                "staged": str(temp_files[target].resolve()),
-                "backup": str(backup.resolve()) if backup is not None else None,
-                "existed": backup is not None,
-            }
-        )
+        row = {
+            "target": journal_name(target),
+            "staged": journal_name(temp_files[target]),
+            "backup": journal_name(backup) if backup is not None else None,
+            "existed": backup is not None,
+        }
+        if pin is not None:
+            row["staged_sha256"] = hashlib.sha256(
+                temp_files[target].read_bytes()
+            ).hexdigest()
+            row["backup_sha256"] = (
+                hashlib.sha256(backup.read_bytes()).hexdigest() if backup else None
+            )
+        journal_targets.append(row)
     payload = {
-        "schema": "PortfolioTruthPublishJournalV1",
+        "schema": "PortfolioTruthPublishJournalV2"
+        if pin is not None
+        else "PortfolioTruthPublishJournalV1",
         "targets": journal_targets,
     }
+    if pin is not None:
+        payload["output_identity"] = pin[2]
     staged_journal = _stage_text(
         journal_path, json.dumps(payload, indent=2, sort_keys=True) + "\n"
     )
+    from github_repo_auditor.refresh_directory import require_refresh_directory
+
+    require_refresh_directory()
     staged_journal.replace(journal_path)
     _fsync_directory(journal_path.parent)
 
@@ -1038,45 +1091,104 @@ def _allowed_recovery_target(
         return True
     return (
         resolved.parent == output_dir.resolve()
-        and resolved.name.startswith("portfolio-truth-")
-        and resolved.name.endswith(".json")
-        and resolved.name != "portfolio-truth-latest.json"
+        and re.fullmatch(
+            r"portfolio-truth-\d{4}-\d{2}-\d{2}T\d{6}Z\.json", resolved.name
+        )
+        is not None
     )
 
 
 def _recover_interrupted_publication(
     output_dir: Path, *, allowed_targets: set[Path]
 ) -> None:
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        require_refresh_directory,
+    )
+    from github_repo_auditor.strict_json import load_unique_json
+
+    require_refresh_directory()
+    pin = refresh_directory()
     journal_path = output_dir / _PUBLISH_JOURNAL_NAME
     if not journal_path.exists():
         return
     try:
-        payload = json.loads(journal_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = load_unique_json(journal_path.read_bytes())
+    except (OSError, ValueError, RecursionError) as exc:
         raise PortfolioTruthPublishError(
             f"Cannot recover interrupted publication: invalid journal {journal_path}"
         ) from exc
-    if payload.get("schema") != "PortfolioTruthPublishJournalV1":
+    if not isinstance(payload, dict) or payload.get("schema") not in {
+        "PortfolioTruthPublishJournalV1",
+        "PortfolioTruthPublishJournalV2",
+    }:
         raise PortfolioTruthPublishError(
             f"Cannot recover interrupted publication: unsupported journal {journal_path}"
         )
+    if payload["schema"] == "PortfolioTruthPublishJournalV2" and (
+        pin is None or payload.get("output_identity") != pin[2]
+    ):
+        raise PortfolioTruthPublishError(
+            "Publication journal belongs to a different output directory."
+        )
+    if pin is not None and payload["schema"] == "PortfolioTruthPublishJournalV1":
+        raise PortfolioTruthPublishError(
+            "Legacy publication journal lacks physical identity and content evidence; "
+            "operator reconciliation is required."
+        )
     rows = payload.get("targets")
-    if not isinstance(rows, list):
+    version2 = payload["schema"] == "PortfolioTruthPublishJournalV2"
+    if (
+        not isinstance(rows, list)
+        or not rows
+        or set(payload)
+        != (
+            {"schema", "targets", "output_identity"}
+            if version2
+            else {"schema", "targets"}
+        )
+    ):
         raise PortfolioTruthPublishError(
             f"Cannot recover interrupted publication: malformed journal {journal_path}"
         )
 
     staged_paths: list[Path] = []
     backup_paths: list[Path] = []
+    validated = []
+    used_paths = {journal_path.resolve()}
+
+    def recover_path(value: object) -> Path:
+        if not isinstance(value, str) or not value:
+            raise PortfolioTruthPublishError("Invalid publication journal path.")
+        path = Path(value)
+        if pin is not None:
+            if path.is_absolute() and path.parent == pin[0]:
+                return Path(path.name)
+            if not path.is_absolute() and (
+                path.parent != Path(".") or path.name in {".", ".."}
+            ):
+                raise PortfolioTruthPublishError("Invalid publication journal path.")
+        elif not path.is_absolute():
+            raise PortfolioTruthPublishError("Invalid publication journal path.")
+        return path
+
     for row in rows:
-        if not isinstance(row, dict):
+        fields = {"target", "staged", "backup", "existed"}
+        if version2:
+            fields |= {"staged_sha256", "backup_sha256"}
+        if (
+            not isinstance(row, dict)
+            or set(row) != fields
+            or type(row["existed"]) is not bool
+            or (row["backup"] is not None) != row["existed"]
+        ):
             raise PortfolioTruthPublishError(
                 f"Cannot recover interrupted publication: malformed journal {journal_path}"
             )
-        target = Path(str(row.get("target", "")))
-        staged = Path(str(row.get("staged", "")))
+        target = recover_path(row.get("target"))
+        staged = recover_path(row.get("staged"))
         backup_value = row.get("backup")
-        backup = Path(str(backup_value)) if backup_value else None
+        backup = recover_path(backup_value) if backup_value is not None else None
         if not _allowed_recovery_target(
             target, output_dir=output_dir, allowed_targets=allowed_targets
         ):
@@ -1091,6 +1203,68 @@ def _recover_interrupted_publication(
             raise PortfolioTruthPublishError(
                 f"Cannot recover interrupted publication: invalid backup path for {target}"
             )
+        if any(
+            path.is_symlink() for path in (target, staged, backup) if path is not None
+        ):
+            raise PortfolioTruthPublishError(
+                "Publication journal contains a linked path."
+            )
+        for role, path in (("staged", staged), ("backup", backup)):
+            if path is None:
+                continue
+            if version2:
+                pattern = rf"\.{re.escape(target.name)}\.[0-9a-f]{{32}}\.tmp"
+            else:
+                suffix = "tmp" if role == "staged" else "bak"
+                pattern = rf"tmp[a-z0-9_]+\.{re.escape(target.name)}\.{suffix}"
+            if not re.fullmatch(pattern, path.name):
+                raise PortfolioTruthPublishError(
+                    "Publication journal contains an invalid temporary path."
+                )
+        for path in (target, staged, backup):
+            if path is None:
+                continue
+            resolved = path.resolve()
+            if resolved in used_paths:
+                raise PortfolioTruthPublishError(
+                    "Publication journal contains colliding paths."
+                )
+            used_paths.add(resolved)
+        if backup is not None and not backup.exists():
+            raise PortfolioTruthPublishError(
+                f"Cannot recover interrupted publication: backup missing for {target}"
+            )
+        if version2:
+            for role, path in (("staged", staged), ("backup", backup)):
+                digest = row[role + "_sha256"]
+                if path is None:
+                    if digest is not None:
+                        raise PortfolioTruthPublishError(
+                            "Invalid publication journal digest."
+                        )
+                    continue
+                if not isinstance(digest, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", digest
+                ):
+                    raise PortfolioTruthPublishError(
+                        "Invalid publication journal digest."
+                    )
+                if (
+                    path.exists()
+                    and hashlib.sha256(path.read_bytes()).hexdigest() != digest
+                ):
+                    raise PortfolioTruthPublishError(
+                        "Publication temporary content changed."
+                    )
+            if target.exists() and hashlib.sha256(
+                target.read_bytes()
+            ).hexdigest() not in {row["staged_sha256"], row["backup_sha256"]}:
+                raise PortfolioTruthPublishError("Publication target content changed.")
+            if not target.exists() and row["existed"]:
+                raise PortfolioTruthPublishError("Publication target disappeared.")
+        validated.append((target, staged, backup))
+    for target, staged, backup in validated:
+        require_refresh_directory()
         if backup is None:
             target.unlink(missing_ok=True)
         else:
@@ -1099,6 +1273,7 @@ def _recover_interrupted_publication(
                     f"Cannot recover interrupted publication: backup missing for {target}"
                 )
             restored = _stage_bytes(target, backup.read_bytes())
+            require_refresh_directory()
             restored.replace(target)
             backup_paths.append(backup)
         staged_paths.append(staged)

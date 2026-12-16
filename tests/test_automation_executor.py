@@ -1584,7 +1584,10 @@ def test_context_pr_rejects_ambiguous_filter_driver(
     assert not marker.exists()
 
 
-def test_context_pr_rejects_external_readme_filters(tmp_path: Path) -> None:
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_context_pr_rejects_external_readme_filters(
+    tmp_path: Path, dry_run: bool
+) -> None:
     import shlex
     import subprocess
     import sys
@@ -1623,7 +1626,7 @@ def test_context_pr_rejects_external_readme_filters(tmp_path: Path) -> None:
     result = _execute_context_pr(
         _approved(),
         _plan(tmp_path, []),
-        dry_run=False,
+        dry_run=dry_run,
         runner=runner,
         before_mutation=lambda: reservations.append(1),
     )

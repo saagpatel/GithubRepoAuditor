@@ -70,7 +70,7 @@ from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthSnapshot,
 )
 from github_repo_auditor.replacement_metadata import require_writable_regular_file
-from github_repo_auditor.queue_directory import queue_location
+from github_repo_auditor.queue_directory import pin_queue_directory, queue_location
 from github_repo_auditor.write_authority import checkout_authority_path, decide
 
 CONTRACT_VERSION = "automation_workflow_v1"
@@ -523,6 +523,46 @@ def execute_approved_proposals(
     expected_proposals_sha256: str | None = None,
     expected_catalog_sha256: str | None = None,
 ) -> list[ExecutionResult]:
+    """Pin the physical queue directory for every public execution entry point."""
+    path = (
+        require_bound_queue_path(proposals_path)
+        if expected_proposals_sha256 is not None
+        else canonical_queue_path(proposals_path)
+    )
+    if not path.parent.exists():
+        if expected_proposals_sha256 is not None:
+            _capture_expected_proposals(path, expected_proposals_sha256)
+        return []
+    with pin_queue_directory(path):
+        return _execute_approved_proposals(
+            proposals_path=path,
+            snapshot=snapshot,
+            workspace_root=workspace_root,
+            catalog_path=catalog_path,
+            executed_at=executed_at,
+            dry_run=dry_run,
+            runner=runner,
+            branch_prefix=branch_prefix,
+            default_branch=default_branch,
+            expected_proposals_sha256=expected_proposals_sha256,
+            expected_catalog_sha256=expected_catalog_sha256,
+        )
+
+
+def _execute_approved_proposals(
+    *,
+    proposals_path: Path,
+    snapshot: PortfolioTruthSnapshot,
+    workspace_root: Path,
+    catalog_path: Path,
+    executed_at: str,
+    dry_run: bool = True,
+    runner: CommandRunner = default_command_runner,
+    branch_prefix: str = DEFAULT_BRANCH_PREFIX,
+    default_branch: str = "",
+    expected_proposals_sha256: str | None = None,
+    expected_catalog_sha256: str | None = None,
+) -> list[ExecutionResult]:
     snapshot_digest = getattr(snapshot, "catalog_source_sha256", None)
     snapshot_path = getattr(snapshot, "catalog_source_path", None)
     if snapshot_digest is not None:
@@ -594,6 +634,10 @@ def execute_approved_proposals(
             raise ProposalApprovalError(
                 "Proposal queue changed after reading its snapshot."
             )
+        if payload is not None:
+            parse_proposals_bytes(
+                payload, path=locked_queue_path, require_current_contract=True
+            )
         require_single_apply_target(proposals)
         if queue_identity is not None:
             try:
@@ -646,6 +690,9 @@ def _execute_approved_proposals_locked(
     EXECUTED and the queue is persisted; dry runs, skips, and failures leave the
     queue untouched so the operator can re-run.
     """
+    from github_repo_auditor.queue_directory import require_queue_pin
+
+    require_queue_pin(proposals_path)
     if proposals is None:
         proposals = (
             parse_proposals_bytes(proposal_bytes, path=proposals_path)

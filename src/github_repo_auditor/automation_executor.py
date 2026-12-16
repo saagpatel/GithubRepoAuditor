@@ -511,6 +511,108 @@ def _publish_context_commit(
         )
 
 
+def _inspect_context_inputs(
+    plan: ExecutionPlan,
+    git: Callable[..., str],
+    prefix: list[str],
+    runner: CommandRunner,
+) -> list[tuple[str, str]]:
+    entries = git(
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        plan.context_file,
+        *sorted(SUPPORTING_CONTEXT_FILES),
+        "README.md",
+        "package.json",
+        "Cargo.toml",
+        "runner.py",
+        "pyproject.toml",
+        "requirements.txt",
+        "Package.swift",
+        "project.godot",
+        "tsconfig.json",
+        "tauri.conf.json",
+        "src-tauri/tauri.conf.json",
+        "*.xcodeproj/**",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lockb",
+        ".gitattributes",
+        ".github/.gitattributes",
+        ".github/workflows",
+    ).split("\0")
+    records = [entry for entry in entries if entry]
+    inputs = []
+    for record in records:
+        metadata, separator, name = record.partition("\t")
+        fields = metadata.split()
+        if (
+            not separator
+            or len(fields) != 3
+            or fields[0] not in {"100644", "100755"}
+            or fields[2] != "0"
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fields[1])
+            or Path(name).is_absolute()
+            or ".." in Path(name).parts
+        ):
+            raise AutomationExecutionError("Unsupported context input entry.")
+        inputs.append((name, fields[1]))
+    names = sorted({plan.context_file, *(name for name, _ in inputs)})
+    from github_repo_auditor.git_filter_guard import (
+        FILTER_DRIVER_PATTERN,
+        ambiguous_filter_drivers,
+    )
+
+    drivers = runner(
+        [*prefix, "config", "--name-only", "--get-regexp", FILTER_DRIVER_PATTERN],
+        plan.repo_path,
+    )
+    if drivers.returncode not in {0, 1} or ambiguous_filter_drivers(drivers.stdout):
+        raise AutomationExecutionError(
+            "Ambiguous context input filter drivers are not supported."
+        )
+    attributes = git("check-attr", "--cached", "-z", "filter", "--", *names).split("\0")
+    if attributes[-1:] != [""] or len(attributes[:-1]) != 3 * len(names):
+        raise AutomationExecutionError("Could not verify context input filters.")
+    if any(
+        attributes[i] != "filter" or attributes[i + 1] not in {"unspecified", "unset"}
+        for i in range(1, len(attributes) - 1, 3)
+    ):
+        raise AutomationExecutionError("Filtered context inputs are not supported.")
+    return inputs
+
+
+def _validate_context_tree(
+    plan: ExecutionPlan, base: str, runner: CommandRunner
+) -> None:
+    # A private index lets Git evaluate attributes against the pinned tree.
+    with tempfile.TemporaryDirectory(prefix="ghra-context-check-") as temporary:
+        root = Path(temporary)
+        tree = root / "worktree"
+        tree.mkdir()
+        prefix = [
+            "env",
+            f"GIT_INDEX_FILE={root / 'index'}",
+            f"GIT_WORK_TREE={tree}",
+            "git",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.fsmonitor=false",
+        ]
+
+        def git(*args: str) -> str:
+            result = runner([*prefix, *args], plan.repo_path)
+            if result.returncode:
+                raise AutomationExecutionError(f"{args[0]}: {result.stderr}".strip())
+            return result.stdout
+
+        git("read-tree", base)
+        _inspect_context_inputs(plan, git, prefix, runner)
+
+
 def _prepare_context_commit(
     plan: ExecutionPlan, base: str, runner: CommandRunner
 ) -> str:
@@ -537,73 +639,7 @@ def _prepare_context_commit(
             return result.stdout
 
         git("read-tree", base)
-        entries = git(
-            "ls-files",
-            "--stage",
-            "-z",
-            "--",
-            plan.context_file,
-            *sorted(SUPPORTING_CONTEXT_FILES),
-            "README.md",
-            "package.json",
-            "Cargo.toml",
-            "runner.py",
-            "pyproject.toml",
-            "requirements.txt",
-            "Package.swift",
-            "project.godot",
-            "tsconfig.json",
-            "tauri.conf.json",
-            "src-tauri/tauri.conf.json",
-            "*.xcodeproj/**",
-            "pnpm-lock.yaml",
-            "yarn.lock",
-            "bun.lockb",
-            ".gitattributes",
-            ".github/.gitattributes",
-            ".github/workflows",
-        ).split("\0")
-        records = [entry for entry in entries if entry]
-        inputs = []
-        for record in records:
-            metadata, separator, name = record.partition("\t")
-            fields = metadata.split()
-            if (
-                not separator
-                or len(fields) != 3
-                or fields[0] not in {"100644", "100755"}
-                or fields[2] != "0"
-                or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fields[1])
-                or Path(name).is_absolute()
-                or ".." in Path(name).parts
-            ):
-                raise AutomationExecutionError("Unsupported context input entry.")
-            inputs.append((name, fields[1]))
-        names = sorted({plan.context_file, *(name for name, _ in inputs)})
-        from github_repo_auditor.git_filter_guard import (
-            FILTER_DRIVER_PATTERN,
-            ambiguous_filter_drivers,
-        )
-
-        drivers = runner(
-            [*prefix, "config", "--name-only", "--get-regexp", FILTER_DRIVER_PATTERN],
-            plan.repo_path,
-        )
-        if drivers.returncode not in {0, 1} or ambiguous_filter_drivers(drivers.stdout):
-            raise AutomationExecutionError(
-                "Ambiguous context input filter drivers are not supported."
-            )
-        attributes = git("check-attr", "--cached", "-z", "filter", "--", *names).split(
-            "\0"
-        )
-        if attributes[-1:] != [""] or len(attributes[:-1]) != 3 * len(names):
-            raise AutomationExecutionError("Could not verify context input filters.")
-        if any(
-            attributes[i] != "filter"
-            or attributes[i + 1] not in {"unspecified", "unset"}
-            for i in range(1, len(attributes) - 1, 3)
-        ):
-            raise AutomationExecutionError("Filtered context inputs are not supported.")
+        inputs = _inspect_context_inputs(plan, git, prefix, runner)
         for name, oid in inputs:
             if name.startswith(".gitattributes") or name.endswith("/.gitattributes"):
                 continue
@@ -818,6 +854,10 @@ def _execute_context_pr(
             "failed",
             "Workspace context target differs from the pinned base; refresh the proposal.",
         )
+    try:
+        _validate_context_tree(plan, base_commit, runner)
+    except (AutomationExecutionError, OSError, subprocess.SubprocessError) as error:
+        return ExecutionResult(proposal.proposal_id, "failed", str(error))
     configuration = _publication_configuration(plan.repo_path, push_destination, runner)
     if isinstance(configuration, CommandResult):
         return ExecutionResult(proposal.proposal_id, "failed", configuration.stderr)

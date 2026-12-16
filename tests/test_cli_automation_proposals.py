@@ -2019,7 +2019,10 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
     assert not effects and not catalog.exists()
 
 
-def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp_path):
+@pytest.mark.parametrize("explicit_catalog", [False, True])
+def test_propose_refreshes_moved_local_project_after_withdrawal(
+    monkeypatch, tmp_path, explicit_catalog
+):
     from github_repo_auditor.portfolio_automation import AutomationCandidate
     from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
 
@@ -2028,7 +2031,11 @@ def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp
     old.mkdir(parents=True)
     new.mkdir(parents=True)
     queue = tmp_path / "pending-proposals.json"
-    catalog = tmp_path / "catalog.yaml"
+    monkeypatch.chdir(tmp_path)
+    catalog = tmp_path / (
+        "catalog.yaml" if explicit_catalog else "config/portfolio-catalog.yaml"
+    )
+    catalog_flags = ["--catalog", str(catalog)] if explicit_catalog else []
     proposal = AutomationProposal(
         proposal_id="catalog-seed:Local",
         action_type=ACTION_CATALOG_SEED,
@@ -2062,7 +2069,11 @@ def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp
     )
     _run(monkeypatch, tmp_path, "--propose-automation")
     assert load_proposals(queue)[0].local_project_path == str(old.resolve())
-    _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
+    old.rename(tmp_path / "archived")
+    old.symlink_to(new, target_is_directory=True)
+    _run(
+        monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id, *catalog_flags
+    )
     _run(monkeypatch, tmp_path, "--propose-automation")
     refreshed = next(
         p for p in load_proposals(queue) if p.proposal_id == proposal.proposal_id
@@ -2074,8 +2085,7 @@ def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp
         tmp_path,
         "--approve-proposal",
         proposal.proposal_id,
-        "--catalog",
-        str(catalog),
+        *catalog_flags,
     )
     require_recorded_approval(queue, load_proposals(queue)[0], catalog_path=catalog)
 

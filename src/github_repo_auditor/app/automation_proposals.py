@@ -74,6 +74,7 @@ def _run_automation_proposals_mode(args) -> None:
     from github_repo_auditor.automation_proposals import (
         ACTION_CATALOG_SEED,
         ACTION_CONTEXT_PR,
+        STATUS_APPROVED,
         CommitUncertain,
         ProposalApprovalError,
         ProposalNotFoundError,
@@ -86,6 +87,8 @@ def _run_automation_proposals_mode(args) -> None:
         reject_proposal,
         record_approval,
         require_approved,
+        require_available_approval,
+        require_recorded_approval,
         read_approval_receipt,
         restore_approval_receipt,
         proposal_queue_lock,
@@ -121,7 +124,8 @@ def _run_automation_proposals_mode(args) -> None:
                 except (OSError, ValueError, ProposalApprovalError) as exc:
                     _reject_proposal_digest(ValueError(str(exc)))
             receipt_snapshot = None
-            receipt_snapshot_captured = False
+            receipt_mutated = False
+            expected_receipt = None
             try:
                 expected = getattr(args, "expected_proposals_sha256", None)
                 if expected is not None:
@@ -152,18 +156,45 @@ def _run_automation_proposals_mode(args) -> None:
                     raise ProposalApprovalError(
                         "Proposal queue changed after reading its snapshot."
                     )
+                if payload is not None:
+                    parse_proposals_bytes(
+                        payload, path=locked_queue_path, require_current_contract=True
+                    )
                 target_id = (
                     getattr(args, "approve_proposal", None) or args.reject_proposal
                 )
+                current = next(
+                    (p for p in proposals if p.proposal_id == target_id), None
+                )
+                catalog_path = (
+                    Path(args.catalog)
+                    if getattr(args, "catalog", None)
+                    else Path("config/portfolio-catalog.yaml")
+                )
+                receipt_snapshot = read_approval_receipt(
+                    locked_queue_path, target_id, queue_key=queue_key
+                )
+                require_available_approval(
+                    locked_queue_path, target_id, queue_key=queue_key
+                )
+                if receipt_snapshot is not None:
+                    if current is None or current.status != STATUS_APPROVED:
+                        raise ProposalApprovalError(
+                            "Unexpected approval receipt; reconcile before retry."
+                        )
+                    try:
+                        require_recorded_approval(
+                            locked_queue_path,
+                            current,
+                            queue_key=queue_key,
+                            catalog_path=catalog_path,
+                        )
+                    except ProposalApprovalError as error:
+                        raise ProposalApprovalError(
+                            "Existing approval does not match this queue and destination; "
+                            "reconcile before changing it."
+                        ) from error
                 if getattr(args, "approve_proposal", None):
-                    current = next(
-                        (
-                            p
-                            for p in proposals
-                            if p.proposal_id == args.approve_proposal
-                        ),
-                        None,
-                    )
                     repository_id = ""
                     if current is not None and current.action_type == ACTION_CONTEXT_PR:
                         from github_repo_auditor.automation_executor import (
@@ -190,23 +221,21 @@ def _run_automation_proposals_mode(args) -> None:
                     )
                     require_approved(approved)
                     prepared = prepare_proposals(updated)
-                    receipt_snapshot = read_approval_receipt(
-                        locked_queue_path, target_id, queue_key=queue_key
-                    )
-                    receipt_snapshot_captured = True
                     revoke_approval(
-                        locked_queue_path, args.approve_proposal, queue_key=queue_key
+                        locked_queue_path,
+                        args.approve_proposal,
+                        queue_key=queue_key,
+                        expected_receipt=receipt_snapshot,
                     )
-                    catalog_path = (
-                        Path(args.catalog)
-                        if getattr(args, "catalog", None)
-                        else Path("config/portfolio-catalog.yaml")
-                    )
+                    receipt_mutated = True
                     record_approval(
                         locked_queue_path,
                         approved,
                         queue_key=queue_key,
                         catalog_path=catalog_path,
+                    )
+                    expected_receipt = read_approval_receipt(
+                        locked_queue_path, target_id, queue_key=queue_key
                     )
                     label = f"Approved proposal {args.approve_proposal!r}."
                 else:
@@ -214,13 +243,13 @@ def _run_automation_proposals_mode(args) -> None:
                         proposals, args.reject_proposal, rejected_at=now
                     )
                     prepared = prepare_proposals(updated)
-                    receipt_snapshot = read_approval_receipt(
-                        locked_queue_path, target_id, queue_key=queue_key
-                    )
-                    receipt_snapshot_captured = True
                     revoke_approval(
-                        locked_queue_path, args.reject_proposal, queue_key=queue_key
+                        locked_queue_path,
+                        args.reject_proposal,
+                        queue_key=queue_key,
+                        expected_receipt=receipt_snapshot,
                     )
+                    receipt_mutated = True
                     label = (
                         f"Withdrew approval for {args.reject_proposal!r}; proposal is pending."
                         if next(
@@ -241,13 +270,14 @@ def _run_automation_proposals_mode(args) -> None:
                 OSError,
                 ValueError,
             ) as exc:
-                if receipt_snapshot_captured and not isinstance(exc, CommitUncertain):
+                if receipt_mutated and not isinstance(exc, CommitUncertain):
                     try:
                         restore_approval_receipt(
                             locked_queue_path,
                             target_id,
                             receipt_snapshot,
                             queue_key=queue_key,
+                            expected_current=expected_receipt,
                         )
                     except (OSError, ProposalApprovalError) as rollback_error:
                         print_warning(

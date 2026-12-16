@@ -1346,7 +1346,9 @@ def _write_report_outputs(
                 output_dir
                 / f"ghas-alerts-{report.username}-{_date_str(report.generated_at)}.json"
             )
-            ghas_path.write_text(json.dumps(ghas_data, indent=2, default=str))
+            from github_repo_auditor.refresh_directory import write_refresh_text
+
+            write_refresh_text(ghas_path, json.dumps(ghas_data, indent=2, default=str))
             print_info(f"GHAS alerts report: {ghas_path}")
 
     if getattr(args, "ossf_scorecard", False):

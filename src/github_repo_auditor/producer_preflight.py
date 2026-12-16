@@ -411,19 +411,6 @@ def _origin_repository(repo_root: Path) -> str:
     slug = github_transport_slug(origin.fetch[0])
     if github_transport_slug(origin.push[0]).casefold() != slug.casefold():
         raise ValueError("Producer origin transport identities conflict.")
-    if any(not url.startswith("https://") for url in (*origin.fetch, *origin.push)):
-        code, output = _git(
-            repo_root,
-            "config",
-            "--null",
-            "--get-regexp",
-            r"^(core\.sshcommand|ssh\.variant)$",
-            _raw_result=True,
-        )
-        if code != 1 or output:
-            raise ValueError(
-                "Configured SSH transport overrides require manual handling."
-            )
     return slug
 
 

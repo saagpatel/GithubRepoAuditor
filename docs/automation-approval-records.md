@@ -64,7 +64,7 @@ Multiple checkouts with unknown worktree state remain blocked. Context output
 is rendered from the pinned Git tree and publication verifies the repository and
 base before reserving the approval. Git environment overrides are refused.
 
-Deploy the producer with digest-bound proposal actions v5 before a client that
+Deploy the producer with digest-bound proposal actions v6 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository and explicitly select github.com for PR creation. The checkout must
@@ -152,3 +152,32 @@ For a retry, leave the row pending and approve through the CLI to create a fresh
 receipt. To reject permanently, reject the now-pending row through the CLI.
 Capture a fresh queue identity for each guarded save. If any step fails, stop
 and inspect the queue, receipt, and target again.
+
+## Bound portfolio refresh
+
+Capability v6 also supports `--expected-refresh-output-identity
+DEV:INO:BIRTH_NS`. The caller must start each phase with the reviewed output
+directory as its working directory and pass `--output-dir .`. The supported
+phases are `report USER --ghas-alerts`, `security-burndown USER`, and
+`--portfolio-truth --portfolio-truth-include-security USER`. Absolute paths may
+be supplied for the checkout configuration, workspace, catalog and the two
+workspace report destinations. A bound refresh rejects additional actions and
+configuration options except boolean `skip_forks`, `skip_archived`,
+`verbose` and `summary`. Configuration is never implicitly loaded from the
+output directory.
+
+The directory identity includes its native creation time. The process pins the
+directory and checks its name and identity before output operations. Existing
+linked or nonregular output entries, and output trees exceeding 20,000 entries
+or eight directory levels, are refused. The truth publication journal binds
+its output identity and the staged and backup content hashes. Bound refresh
+refuses legacy journals without this evidence. An operator must reconcile
+those journals before resuming. The output directory and workspace report
+destinations must be controlled by the operator. Concurrent hostile processes
+running as the same OS user remain outside the local trust model.
+
+Direct workflow execution pins the queue directory at entry. A digest-only
+in-process caller receives continuity from entry, while the desktop CLI
+requires the external output identity as well as the queue digest. Unsupported
+queue contracts and unknown fields are refused before a write. Context previews
+validate the same pinned tree and local publication prerequisites as applies.

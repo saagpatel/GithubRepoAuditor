@@ -2927,6 +2927,14 @@ def _write_security_coverage_receipt_unlocked(
         source_path=str(path),
         content_sha256=content_sha256,
     )
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        write_refresh_text,
+    )
+
+    if refresh_directory() is not None:
+        write_refresh_text(path, serialized.decode("utf-8"))
+        return loaded
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:

@@ -187,6 +187,11 @@ def _add_global_flags(parser: argparse.ArgumentParser) -> None:
         help="Directory for output files (default: output/)",
     )
     parser.add_argument(
+        "--expected-refresh-output-identity",
+        metavar="DEV:INO:BIRTH_NS",
+        help="Pin the physical output directory for bounded portfolio refresh",
+    )
+    parser.add_argument(
         "--config",
         default=None,
         help="Path to audit-config.yaml (default: ./audit-config.yaml if exists)",
@@ -856,6 +861,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         default="output",
         help="Directory for output files (default: output/)",
+    )
+    parser.add_argument(
+        "--expected-refresh-output-identity", metavar="DEV:INO:BIRTH_NS"
     )
     parser.add_argument(
         "--portfolio-truth",
@@ -1785,6 +1793,7 @@ def _build_security_burndown_subparser(subparsers: argparse._SubParsersAction) -
         default="output",
         help="Directory containing ghas-alerts-<username>-*.json (default: output/)",
     )
+    p.add_argument("--expected-refresh-output-identity", metavar="DEV:INO:BIRTH_NS")
 
 
 def _build_security_gate_subparser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -2246,6 +2255,104 @@ def _validate_bound_proposal_operation(args, parser) -> None:
 
 
 def main() -> None:
+    argv = sys.argv[1:]
+    flag = "--expected-refresh-output-identity"
+    if any(arg == flag or arg.startswith(flag + "=") for arg in argv):
+        from github_repo_auditor.refresh_directory import (
+            RefreshOutputUncertain,
+            pin_refresh_directory,
+            validate_refresh_output_tree,
+        )
+
+        try:
+            if argv.count(flag) != 1 or argv.count("--output-dir") != 1:
+                raise ValueError(
+                    "Bound refresh requires explicit output directory and identity."
+                )
+            index = argv.index(flag)
+            out = argv.index("--output-dir")
+            if index + 1 >= len(argv) or out + 1 >= len(argv) or argv[out + 1] != ".":
+                raise ValueError("Bound refresh requires --output-dir .")
+            _validate_refresh_arguments(argv)
+            with pin_refresh_directory(argv[index + 1]):
+                validate_refresh_output_tree()
+                _main()
+        except RefreshOutputUncertain as error:
+            raise SystemExit(
+                f"Bound refresh outcome uncertain; reconcile output: {error}"
+            ) from error
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"Bound refresh refused: {error}") from error
+        return
+    _main()
+
+
+def _validate_refresh_arguments(argv: list[str]) -> None:
+    """Admit only the three refresh operations and explicit local inputs."""
+    values = {
+        "--output-dir",
+        "--expected-refresh-output-identity",
+        "--config",
+        "--workspace-root",
+        "--catalog",
+        "--registry",
+        "--registry-output",
+        "--portfolio-report-output",
+    }
+    switches = {
+        "--ghas-alerts",
+        "--portfolio-truth",
+        "--portfolio-truth-include-security",
+    }
+    positional = []
+    seen = set()
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in values:
+            if arg in seen or i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                raise ValueError("Invalid bound refresh arguments.")
+            value = argv[i + 1]
+            if (
+                arg not in {"--output-dir", "--expected-refresh-output-identity"}
+                and not Path(value).is_absolute()
+            ):
+                raise ValueError("Bound refresh input paths must be absolute.")
+            seen.add(arg)
+            i += 2
+        elif arg in switches:
+            if arg in seen:
+                raise ValueError("Duplicate bound refresh option.")
+            seen.add(arg)
+            i += 1
+        elif arg.startswith("-"):
+            raise ValueError("Unsupported bound refresh option.")
+        else:
+            positional.append(arg)
+            i += 1
+    modes = seen & switches
+    import re
+
+    if not positional or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", positional[-1]
+    ):
+        raise ValueError("Invalid bound refresh username.")
+    if not (
+        (
+            len(positional) == 2
+            and positional[0] == "report"
+            and modes == {"--ghas-alerts"}
+        )
+        or (len(positional) == 2 and positional[0] == "security-burndown" and not modes)
+        or (
+            len(positional) == 1
+            and modes == {"--portfolio-truth", "--portfolio-truth-include-security"}
+        )
+    ):
+        raise ValueError("Unsupported bound refresh operation.")
+
+
+def _main() -> None:
     raw_argv = sys.argv[1:]
 
     # This local-only command must not construct the legacy parser because its
@@ -2263,7 +2370,6 @@ def main() -> None:
     # After rewrite, argv[0] is always a known subcommand name (or a flag).
 
     subcommand_parser = build_subcommand_parser()
-    legacy_parser = build_parser()
 
     # ── Subcommands with no legacy equivalent ───────────────────────────────
     if argv and argv[0] == "security-burndown":
@@ -2274,6 +2380,8 @@ def main() -> None:
         sg_args = subcommand_parser.parse_args(argv)
         _run_security_gate_mode(sg_args)
         return
+
+    legacy_parser = build_parser()
 
     if argv and argv[0] in _KNOWN_SUBCOMMANDS:
         # Subcommand form — detect the subcommand with the subcommand parser,
@@ -2309,12 +2417,43 @@ def main() -> None:
         return
 
     # Load config file and merge into args (CLI flags take precedence)
-    from github_repo_auditor.config import inspect_config, merge_config_with_args
+    from github_repo_auditor.config import (
+        ConfigInspection,
+        inspect_config,
+        merge_config_with_args,
+    )
 
-    config_inspection = inspect_config(Path(args.config) if args.config else None)
+    bound_refresh = getattr(args, "expected_refresh_output_identity", None)
+    bound_proposal = getattr(args, "expected_proposals_sha256", None)
+    if (bound_refresh or bound_proposal) and not args.config:
+        config_inspection = ConfigInspection(path=Path("."), exists=False)
+    else:
+        config_inspection = inspect_config(Path(args.config) if args.config else None)
+    if bound_refresh or bound_proposal:
+        from github_repo_auditor.refresh_directory import require_refresh_directory
+
+        require_refresh_directory()
+        # Bound refreshes must never acquire additional actions or credentials
+        # from a checkout configuration file.
+        allowed = {"skip_forks", "skip_archived", "verbose", "summary"}
+        if config_inspection.errors or any(
+            key not in allowed or type(value) is not bool
+            for key, value in config_inspection.data.items()
+        ):
+            raise ValueError(
+                "Bound operation configuration contains unsupported options."
+            )
     if config_inspection.data:
         merge_config_with_args(args, config_inspection.data)
     _validate_bound_proposal_operation(args, parser)
+    if getattr(args, "expected_refresh_output_identity", None):
+        from github_repo_auditor.refresh_directory import require_refresh_directory
+
+        require_refresh_directory()
+        if args.output_dir != "." or getattr(args, "writeback_apply", False):
+            raise ValueError(
+                "Bound refresh configuration changed the selected operation."
+            )
     setattr(args, "_preflight_summary", {})
     if not getattr(args, "approval_reviewer", None):
         args.approval_reviewer = default_approval_reviewer()

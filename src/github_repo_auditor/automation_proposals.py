@@ -232,7 +232,14 @@ def _approval_subject(
             )
         catalog_target = str(canonical_queue_path(catalog_path))
         if not proposal.repo_full_name:
-            _require_local_project_path(proposal.local_project_path)
+            # Withdrawal uses the stored subject even if the project moved.
+            path = Path(proposal.local_project_path)
+            if (
+                not path.is_absolute()
+                or str(path) != proposal.local_project_path
+                or ".." in path.parts
+            ):
+                raise ProposalApprovalError("Stored local project path is invalid.")
             if not valid_local_identity(proposal.local_project_identity):
                 raise ProposalApprovalError(
                     "Local project identity is missing; propose again."
@@ -545,6 +552,19 @@ def reserve_approval(
         require_recorded_approval(
             queue_path, proposal, queue_key=queue_key, catalog_path=catalog_path
         )
+        subject = _approval_subject(
+            queue_path, proposal, queue_key=queue_key, catalog_path=catalog_path
+        )
+        payload = (
+            json.dumps(
+                {
+                    "proposal_id": proposal.proposal_id,
+                    "subject": subject,
+                    "output_identity": output_identity(queue_path),
+                }
+            )
+            + "\n"
+        )
         receipt = (
             root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.use"
         )
@@ -561,22 +581,7 @@ def reserve_approval(
         try:
             with os.fdopen(fd, "w") as stream:
                 require_private_access(stream.fileno(), directory=False)
-                subject = _approval_subject(
-                    queue_path,
-                    proposal,
-                    queue_key=queue_key,
-                    catalog_path=catalog_path,
-                )
-                stream.write(
-                    json.dumps(
-                        {
-                            "proposal_id": proposal.proposal_id,
-                            "subject": subject,
-                            "output_identity": output_identity(queue_path),
-                        }
-                    )
-                    + "\n"
-                )
+                stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
             dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -584,11 +589,17 @@ def reserve_approval(
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
-        except OSError:
+        except BaseException:
             # Dispatch has not started. Do not strand an approval because the
             # reservation could not be made durable. The lock prevents another
             # local operation from observing a partially initialized marker.
-            receipt.unlink(missing_ok=True)
+            try:
+                receipt.unlink(missing_ok=True)
+                _sync_directory(root)
+            except OSError as error:
+                raise CommitUncertain(
+                    "Reservation cleanup is uncertain; reconcile before retry."
+                ) from error
             raise
 
 
@@ -674,11 +685,35 @@ def withdraw_reserved_approval(
             ) from error
 
 
+_UNSPECIFIED_RECEIPT = object()
+
+
+def _receipt_bytes(root: Path, proposal_id: str) -> bytes | None:
+    path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
+    try:
+        with _private_path(path) as fd:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                return stream.read()
+    except FileNotFoundError:
+        return None
+
+
 def revoke_approval(
-    queue_path: Path, proposal_id: str, *, queue_key: str | None = None
+    queue_path: Path,
+    proposal_id: str,
+    *,
+    queue_key: str | None = None,
+    expected_receipt: bytes | None | object = _UNSPECIFIED_RECEIPT,
 ) -> None:
     root = approval_record_path(queue_path, queue_key=queue_key)
     with _approval_lock(root):
+        if (
+            expected_receipt is not _UNSPECIFIED_RECEIPT
+            and _receipt_bytes(root, proposal_id) != expected_receipt
+        ):
+            raise ProposalApprovalError(
+                "Approval receipt changed; reconcile before retry."
+            )
         path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
         reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
         if reservation.exists():
@@ -720,11 +755,20 @@ def restore_approval_receipt(
     receipt_bytes: bytes | None,
     *,
     queue_key: str | None = None,
+    expected_current: bytes | None,
 ) -> None:
     output_identity(queue_path)
     root = approval_record_path(queue_path, queue_key=queue_key)
     path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
     with _approval_lock(root):
+        reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
+        if os.path.lexists(reservation):
+            raise ProposalApprovalError("Reserved approval cannot be restored.")
+        if _receipt_bytes(root, proposal_id) != expected_current:
+            raise ProposalApprovalError(
+                "Approval changed; refusing to restore an older receipt."
+            )
+        _read_approval(queue_path, proposal_id, queue_key=queue_key)
         if receipt_bytes is None:
             if path.exists():
                 _read_approval(queue_path, proposal_id, queue_key=queue_key)
@@ -906,7 +950,10 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
 
 
 def parse_proposals_bytes(
-    payload: bytes, *, path: Path | str = "<proposal bytes>"
+    payload: bytes,
+    *,
+    path: Path | str = "<proposal bytes>",
+    require_current_contract: bool = False,
 ) -> list[AutomationProposal]:
     """Parse an exact proposal queue byte snapshot without rereading its path."""
     if len(payload) > MAX_PROPOSAL_QUEUE_BYTES:
@@ -926,6 +973,27 @@ def parse_proposals_bytes(
         raise ValueError(f"Malformed proposals file at {path}: {error}") from error
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list):
         raise ValueError(f"Proposals file at {path} is missing a 'proposals' list.")
+    if require_current_contract:
+        if (
+            set(data) != {"contract_version", "proposals"}
+            or data.get("contract_version") != CONTRACT_VERSION
+        ):
+            raise ValueError("Unsupported proposal queue contract; writes are refused.")
+        fields = set(AutomationProposal.__dataclass_fields__)
+        for entry in data["proposals"]:
+            if not isinstance(entry, dict) or set(entry) != fields:
+                raise ValueError("Unsupported proposal fields; writes are refused.")
+            if any(
+                not isinstance(value, str)
+                for key, value in entry.items()
+                if key != "local_project_identity"
+            ):
+                raise ValueError("Invalid proposal field type; writes are refused.")
+            identity = entry.get("local_project_identity")
+            if identity is not None and not readable_local_identity(identity):
+                raise ValueError("Invalid local project identity; writes are refused.")
+            if entry.get("action_type") not in VALID_ACTION_TYPES:
+                raise ValueError("Unsupported proposal action; writes are refused.")
     proposals = [AutomationProposal.from_dict(entry) for entry in data["proposals"]]
     ids = [proposal.proposal_id for proposal in proposals]
     if len(ids) != len(set(ids)):
@@ -964,6 +1032,12 @@ def save_proposals(
         raise ProposalApprovalError(
             "Proposal queue identity changed during apply; refusing to replace it."
         )
+    try:
+        existing = read_regular_queue_bytes(path)
+    except FileNotFoundError:
+        pass
+    else:
+        parse_proposals_bytes(existing, path=path, require_current_contract=True)
     prepared = (
         proposals
         if isinstance(proposals, PreparedProposalQueue)

@@ -213,10 +213,12 @@ def run_security_burndown_mode(args: Any) -> None:
     print(markdown)
     today = datetime.date.today().isoformat()
     out_path = output_dir / f"security-burndown-{username}-{today}.md"
-    out_path.write_text(markdown, encoding="utf-8")
+    from github_repo_auditor.refresh_directory import write_refresh_text
+
+    write_refresh_text(out_path, markdown)
     print_info(f"Burndown written to {out_path}")
     json_path = output_dir / f"security-burndown-{username}-{today}.json"
-    json_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+    write_refresh_text(json_path, json.dumps(report.to_dict(), indent=2))
     print_info(f"Burndown JSON written to {json_path}")
 
 
