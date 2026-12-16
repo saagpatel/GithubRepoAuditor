@@ -1353,12 +1353,18 @@ def test_context_pr_accepts_clean_crlf_but_rejects_modified_readme(
     assert readme.read_bytes() == b"base\r\nreadme\r\n"
     git("add", "README.md")  # Refresh the index stat cache after checkout-index.
     clean = execute_context_pr(
-        _approved(), _plan(tmp_path, []), runner=fixture_publication_runner, real_git=True
+        _approved(),
+        _plan(tmp_path, []),
+        runner=fixture_publication_runner,
+        real_git=True,
     )
     assert clean.outcome == "dry-run", clean.detail
     readme.write_bytes(b"private\r\n")
     dirty = execute_context_pr(
-        _approved(), _plan(tmp_path, []), runner=fixture_publication_runner, real_git=True
+        _approved(),
+        _plan(tmp_path, []),
+        runner=fixture_publication_runner,
+        real_git=True,
     )
     assert dirty.outcome == "dry-run"
     assert readme.read_bytes() == b"private\r\n"
