@@ -111,6 +111,7 @@ def execute_context_pr(
     *,
     dry_run: bool = True,
     runner: CommandRunner = default_command_runner,
+    before_mutation: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Open a context-improvement PR for an APPROVED proposal, behind every rail."""
     require_approved(proposal)  # hard gate — raises if not approved
@@ -153,6 +154,8 @@ def execute_context_pr(
         )
 
     # Run checkout first, then apply the change, then stage/commit/push/PR.
+    if before_mutation is not None:
+        before_mutation()
     checkout = runner(["git", "checkout", "-b", branch], plan.repo_path)
     if checkout.returncode != 0:
         return ExecutionResult(
@@ -232,6 +235,7 @@ def execute_catalog_seed(
     seeds: dict[str, dict[str, str]],
     dry_run: bool = True,
     apply_seeds: Callable[[Path, dict[str, dict[str, str]]], None] | None = None,
+    before_mutation: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Apply catalog seed updates for an APPROVED proposal (local + reversible)."""
     require_approved(proposal)  # hard gate
@@ -247,8 +251,11 @@ def execute_catalog_seed(
     if apply_seeds is None:
         from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
 
-        apply_seeds = _merge_catalog_seeds
-    apply_seeds(catalog_path, seeds)
+        _merge_catalog_seeds(catalog_path, seeds, before_write=before_mutation)
+    else:
+        if before_mutation is not None:
+            before_mutation()
+        apply_seeds(catalog_path, seeds)
     return ExecutionResult(
         proposal.proposal_id,
         "applied",

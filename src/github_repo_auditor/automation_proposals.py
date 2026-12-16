@@ -56,11 +56,12 @@ class ProposalApprovalError(RuntimeError):
 
 
 def approval_record_path(queue_path: Path, *, state_root: Path | None = None) -> Path:
-    root = (
-        state_root
-        or Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
-        / "github-repo-auditor/approvals"
-    )
+    configured_state_home = os.environ.get("XDG_STATE_HOME", "")
+    default_state_home = Path.home() / ".local/state"
+    xdg_state_home = Path(configured_state_home)
+    if not configured_state_home or not xdg_state_home.is_absolute():
+        xdg_state_home = default_state_home
+    root = state_root or xdg_state_home / "github-repo-auditor/approvals"
     return root / hashlib.sha256(str(queue_path.resolve()).encode()).hexdigest()
 
 
@@ -149,6 +150,19 @@ def proposal_queue_lock(queue_path: Path):
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def proposal_queue_identity(queue_path: Path) -> tuple[int, int] | None:
+    """Return the locked queue entry's device/inode, refusing symlink swaps."""
+    try:
+        info = queue_path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ProposalApprovalError(
+            "Proposal queue identity changed; expected a regular queue file."
+        )
+    return info.st_dev, info.st_ino
 
 
 def record_approval(
@@ -374,9 +388,20 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
     return [AutomationProposal.from_dict(entry) for entry in data["proposals"]]
 
 
-def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
+def save_proposals(
+    path: Path,
+    proposals: Iterable[AutomationProposal],
+    *,
+    resolve_path: bool = True,
+    expected_identity: tuple[int, int] | None = None,
+) -> None:
     """Persist proposals to ``path`` as JSON, creating parent dirs as needed."""
-    path = path.resolve()
+    if resolve_path:
+        path = path.resolve()
+    elif proposal_queue_identity(path) != expected_identity:
+        raise ProposalApprovalError(
+            "Proposal queue identity changed during apply; refusing to replace it."
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "contract_version": CONTRACT_VERSION,
@@ -388,6 +413,10 @@ def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
             stream.write(json.dumps(payload, indent=2) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
+        if not resolve_path and proposal_queue_identity(path) != expected_identity:
+            raise ProposalApprovalError(
+                "Proposal queue identity changed during write; refusing to replace it."
+            )
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
@@ -457,13 +486,25 @@ def reject_proposal(
     *,
     rejected_at: str,
 ) -> list[AutomationProposal]:
-    """Transition a PENDING proposal to REJECTED."""
+    """Reject a pending proposal or withdraw an unused approval."""
+    items = list(proposals)
+    current = next(
+        (proposal for proposal in items if proposal.proposal_id == proposal_id), None
+    )
+    if current is None:
+        raise ProposalNotFoundError(proposal_id)
+    if current.status not in {STATUS_PENDING, STATUS_APPROVED}:
+        raise ProposalApprovalError(
+            f"Cannot reject proposal in state {current.status!r}."
+        )
     return _transition(
-        proposals,
+        items,
         proposal_id,
-        expected_status=STATUS_PENDING,
+        expected_status=current.status,
         status=STATUS_REJECTED,
         rejected_at=rejected_at,
+        approved_by="",
+        approved_at="",
     )
 
 

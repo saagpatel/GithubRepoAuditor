@@ -25,6 +25,7 @@ import re
 import subprocess
 from functools import partial
 from pathlib import Path
+from typing import Callable
 
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
@@ -48,6 +49,7 @@ from github_repo_auditor.automation_proposals import (
     reserve_approval,
     release_approval_reservation,
     proposal_queue_lock,
+    proposal_queue_identity,
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
@@ -194,8 +196,10 @@ def execute_approved_proposals(
             default_branch=default_branch,
         )
     with proposal_queue_lock(proposals_path) as locked_queue_path:
+        queue_identity = proposal_queue_identity(locked_queue_path)
         return _execute_approved_proposals_locked(
             proposals_path=locked_queue_path,
+            queue_identity=queue_identity,
             snapshot=snapshot,
             workspace_root=workspace_root,
             catalog_path=catalog_path,
@@ -210,6 +214,7 @@ def execute_approved_proposals(
 def _execute_approved_proposals_locked(
     *,
     proposals_path: Path,
+    queue_identity: tuple[int, int] | None = None,
     snapshot: PortfolioTruthSnapshot,
     workspace_root: Path,
     catalog_path: Path,
@@ -235,7 +240,13 @@ def _execute_approved_proposals_locked(
 
     for proposal in executable_proposals(proposals):
         project = _resolve_project(proposal, by_slug, by_name)
-        dispatch_started = False
+        reservation_created = False
+
+        def reserve_before_mutation() -> None:
+            nonlocal reservation_created
+            reserve_approval(proposals_path, proposal)
+            reservation_created = True
+
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
@@ -248,9 +259,6 @@ def _execute_approved_proposals_locked(
                 result = preflight
                 results.append(result)
                 continue
-            if not dry_run:
-                reserve_approval(proposals_path, proposal)
-                dispatch_started = True
             result = _dispatch_proposal(
                 proposal,
                 project,
@@ -260,6 +268,7 @@ def _execute_approved_proposals_locked(
                 runner=runner,
                 branch_prefix=branch_prefix,
                 default_branch=default_branch,
+                before_mutation=(None if dry_run else reserve_before_mutation),
             )
         except (
             AutomationExecutionError,
@@ -271,15 +280,23 @@ def _execute_approved_proposals_locked(
             detail = str(error).strip()
             if isinstance(error, subprocess.TimeoutExpired):
                 detail = f"Command timed out: {error}"
-            if dispatch_started and isinstance(
+            if reservation_created and isinstance(
                 error, (OSError, subprocess.TimeoutExpired)
             ):
                 detail += " Outcome may be uncertain; inspect the target state before retrying."
             result = ExecutionResult(proposal.proposal_id, "failed", detail)
 
         results.append(result)
-        if not dry_run and result.outcome == "skipped":
-            release_approval_reservation(proposals_path, proposal.proposal_id)
+        if not dry_run and reservation_created and result.outcome == "skipped":
+            try:
+                release_approval_reservation(proposals_path, proposal.proposal_id)
+            except (OSError, ProposalApprovalError) as error:
+                result = ExecutionResult(
+                    proposal.proposal_id,
+                    "failed",
+                    f"Could not release approval reservation; reconcile before retrying: {error}",
+                )
+                results[-1] = result
         if result.outcome == "applied":
             working = mark_executed(
                 working,
@@ -289,7 +306,24 @@ def _execute_approved_proposals_locked(
             )
 
     if any(result.outcome == "applied" for result in results):
-        save_proposals(proposals_path, working)
+        try:
+            save_proposals(
+                proposals_path,
+                working,
+                resolve_path=False,
+                expected_identity=queue_identity,
+            )
+        except (OSError, ProposalApprovalError, ValueError) as error:
+            results = [
+                ExecutionResult(
+                    result.proposal_id,
+                    "failed",
+                    f"Effect may have completed but queue persistence failed; reconcile before retrying: {error}",
+                )
+                if result.outcome == "applied"
+                else result
+                for result in results
+            ]
 
     return results
 
@@ -348,6 +382,7 @@ def _dispatch_proposal(
     runner: CommandRunner,
     branch_prefix: str,
     default_branch: str,
+    before_mutation: Callable[[], None] | None,
 ) -> ExecutionResult:
     """Route one APPROVED proposal to the right executor entry point.
 
@@ -374,7 +409,13 @@ def _dispatch_proposal(
             branch_prefix=branch_prefix,
             default_branch=default_branch,
         )
-        return execute_context_pr(proposal, plan, dry_run=dry_run, runner=runner)
+        return execute_context_pr(
+            proposal,
+            plan,
+            dry_run=dry_run,
+            runner=runner,
+            before_mutation=before_mutation,
+        )
 
     if proposal.action_type == ACTION_CATALOG_SEED:
         return execute_catalog_seed(
@@ -382,6 +423,7 @@ def _dispatch_proposal(
             catalog_path=catalog_path,
             seeds=build_catalog_seeds_for(project),
             dry_run=dry_run,
+            before_mutation=before_mutation,
         )
 
     return ExecutionResult(

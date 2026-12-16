@@ -20,7 +20,12 @@ from github_repo_auditor.automation_proposals import (
     STATUS_PENDING,
     STATUS_REJECTED,
     AutomationProposal,
+    ProposalApprovalError,
+    approve_proposal,
     load_proposals,
+    record_approval,
+    require_recorded_approval,
+    reserve_approval,
     save_proposals,
 )
 
@@ -89,6 +94,49 @@ def test_reject_proposal_transitions_and_persists(
 
     assert "Rejected proposal" in capsys.readouterr().err
     assert load_proposals(proposals_path)[0].status == STATUS_REJECTED
+
+
+def test_reject_approved_withdraws_unused_receipt(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    proposals_path = _seed(tmp_path)
+    approved = approve_proposal(
+        load_proposals(proposals_path),
+        "context-pr:owner/MyRepo",
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(proposals_path, approved)
+    record_approval(proposals_path, approved[0])
+
+    _run(monkeypatch, tmp_path, "--reject-proposal", "context-pr:owner/MyRepo")
+
+    assert "Rejected proposal" in capsys.readouterr().err
+    assert load_proposals(proposals_path)[0].status == STATUS_REJECTED
+    with pytest.raises(ProposalApprovalError):
+        require_recorded_approval(proposals_path, approved[0])
+
+
+def test_reject_approved_refuses_reserved_receipt(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    proposals_path = _seed(tmp_path)
+    approved = approve_proposal(
+        load_proposals(proposals_path),
+        "context-pr:owner/MyRepo",
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(proposals_path, approved)
+    record_approval(proposals_path, approved[0])
+    reserve_approval(proposals_path, approved[0])
+
+    _run(monkeypatch, tmp_path, "--reject-proposal", "context-pr:owner/MyRepo")
+
+    assert "reserved or consumed" in capsys.readouterr().err
+    assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
 
 
 def test_approve_unknown_proposal_warns_and_leaves_queue(

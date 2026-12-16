@@ -578,7 +578,8 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
     _write(queue, _proposal())
     effects = []
 
-    def effect(proposal, plan, *, dry_run, runner):
+    def effect(proposal, plan, *, dry_run, runner, before_mutation=None):
+        before_mutation()
         effects.append(proposal.proposal_id)
         time.sleep(0.05)
         return ExecutionResult(proposal.proposal_id, "applied", "ok")
@@ -627,7 +628,8 @@ def test_apply_keeps_original_queue_if_alias_retargets_during_dispatch(
     )
     (tmp_path / "MyRepo").mkdir()
 
-    def retarget_then_apply(proposal, plan, *, dry_run, runner):
+    def retarget_then_apply(proposal, plan, *, dry_run, runner, before_mutation=None):
+        before_mutation()
         alias.unlink()
         alias.symlink_to(replacement_queue)
         return ExecutionResult(proposal.proposal_id, "applied", "ok")
@@ -652,6 +654,54 @@ def test_apply_keeps_original_queue_if_alias_retargets_during_dispatch(
     assert load_proposals(replacement_queue)[0].status == STATUS_PENDING
 
 
+def test_apply_refuses_to_replace_queue_entry_swapped_for_symlink(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    queue = tmp_path / "queue.json"
+    replacement = tmp_path / "replacement.json"
+    moved_original = tmp_path / "original-before-swap.json"
+    alias = tmp_path / "alias.json"
+    _write(queue, _proposal())
+    _write(
+        replacement,
+        _proposal(
+            display_name="Pending",
+            repo_full_name="owner/Pending",
+            status=STATUS_PENDING,
+        ),
+    )
+    alias.symlink_to(queue)
+    (tmp_path / "MyRepo").mkdir()
+
+    def swap_locked_entry(proposal, plan, *, dry_run, runner, before_mutation):
+        before_mutation()
+        queue.rename(moved_original)
+        queue.symlink_to(replacement)
+        return ExecutionResult(proposal.proposal_id, "applied", "effect happened")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr",
+        swap_locked_entry,
+    )
+    results = execute_approved_proposals(
+        proposals_path=alias,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+
+    assert [result.outcome for result in results] == ["failed"]
+    assert "queue persistence failed" in results[0].detail.lower()
+    assert queue.is_symlink()
+    assert load_proposals(moved_original)[0].status == STATUS_APPROVED
+    assert load_proposals(replacement)[0].status == STATUS_PENDING
+
+
 def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -660,7 +710,8 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     _write(queue, _proposal())
     effects = []
 
-    def effect(proposal, plan, *, dry_run, runner):
+    def effect(proposal, plan, *, dry_run, runner, before_mutation=None):
+        before_mutation()
         effects.append(proposal.proposal_id)
         raise OSError("transport failed after remote accepted request")
 
@@ -689,6 +740,97 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     assert effects == ["context-pr:owner/MyRepo"]
 
 
+def test_reservation_release_failure_does_not_hide_prior_success(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    queue = tmp_path / "pending-proposals.json"
+    first = _proposal()
+    second = _proposal(display_name="Second", repo_full_name="owner/Second")
+    _write(queue, first, second)
+    (tmp_path / "MyRepo").mkdir()
+    (tmp_path / "Second").mkdir()
+
+    def dispatch(proposal, plan, *, before_mutation, **kwargs):
+        before_mutation()
+        if proposal.proposal_id == second.proposal_id:
+            return ExecutionResult(proposal.proposal_id, "skipped", "test-skip")
+        return ExecutionResult(proposal.proposal_id, "applied", "ok")
+
+    def fail_release(*args, **kwargs):
+        raise OSError("simulated receipt cleanup failure")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._dispatch_proposal", dispatch
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.release_approval_reservation",
+        fail_release,
+    )
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(),
+            _project(
+                display_name="Second", path="Second", repo_full_name="owner/Second"
+            ),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+
+    assert [result.outcome for result in results] == ["applied", "failed"]
+    assert "could not release" in results[1].detail.lower()
+    statuses = {item.proposal_id: item.status for item in load_proposals(queue)}
+    assert statuses[first.proposal_id] == STATUS_EXECUTED
+    assert statuses[second.proposal_id] == STATUS_APPROVED
+
+
+def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
+    import subprocess
+
+    (tmp_path / "MyRepo").mkdir()
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal())
+    status_calls = 0
+
+    def runner(args, cwd):
+        nonlocal status_calls
+        if args == ["git", "status", "--porcelain"]:
+            status_calls += 1
+            if status_calls == 1:
+                raise subprocess.TimeoutExpired(cmd=args, timeout=120)
+        return CommandResult(0)
+
+    first = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=runner,
+    )[0]
+    second = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=runner,
+    )[0]
+
+    assert first.outcome == "failed"
+    assert "outcome may be uncertain" not in first.detail.lower()
+    assert second.outcome == "applied"
+    assert status_calls == 2
+
+
 def test_timeout_is_isolated_and_successful_siblings_are_persisted(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -704,7 +846,8 @@ def test_timeout_is_isolated_and_successful_siblings_are_persisted(
     _write(queue, first, timed_out, third)
     effects = []
 
-    def dispatch(proposal, plan, *, dry_run, runner):
+    def dispatch(proposal, plan, *, dry_run, runner, before_mutation=None):
+        before_mutation()
         effects.append(proposal.proposal_id)
         if proposal.proposal_id == timed_out.proposal_id:
             raise subprocess.TimeoutExpired(cmd="gh pr create", timeout=120)
@@ -759,7 +902,7 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
     monkeypatch.setattr("github_repo_auditor.automation_proposals.os.fsync", fail_sync)
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow.execute_context_pr",
-        lambda *args, **kwargs: effects.append(1),
+        lambda *args, before_mutation, **kwargs: before_mutation() or effects.append(1),
     )
 
     result = execute_approved_proposals(
@@ -783,8 +926,9 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
 
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow.execute_context_pr",
-        lambda proposal, plan, **kwargs: (
-            effects.append(proposal.proposal_id)
+        lambda proposal, plan, *, before_mutation, **kwargs: (
+            before_mutation()
+            or effects.append(proposal.proposal_id)
             or ExecutionResult(proposal.proposal_id, "applied", "ok")
         ),
     )

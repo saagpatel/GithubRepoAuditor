@@ -10,8 +10,11 @@ once. An existing reservation means reconcile the prior result before retrying.
 
 Queue entries marked approved before this feature have no receipt. Run
 `--approve-proposal ID` again to create a fresh receipt. Rejecting a proposal
-removes its approval receipt. Reapproving an executed proposal is not allowed
-by the queue transition rules.
+removes its approval receipt. `--reject-proposal ID` can reject a pending item
+or withdraw an approved item whose reservation has not started. If apply has
+reserved the approval, rejection is refused until the uncertain outcome is
+reconciled. Reapproving an executed proposal is not allowed by the queue
+transition rules.
 
 The receipt protects against accidental or queue-only edits and replay by
 separate processes. It is local operator-owned state, not a cryptographic

@@ -23,6 +23,7 @@ from github_repo_auditor.automation_proposals import (
     ProposalApprovalError,
     ProposalNotFoundError,
     approve_proposal,
+    approval_record_path,
     build_automation_proposals,
     executable_proposals,
     load_proposals,
@@ -36,6 +37,16 @@ from github_repo_auditor.automation_proposals import (
 from github_repo_auditor.portfolio_automation import AutomationCandidate
 
 NOW = "2026-04-14T12:00:00+00:00"
+
+
+@pytest.mark.parametrize("configured", ["", "relative/state"])
+def test_invalid_xdg_state_home_uses_stable_home_fallback(
+    monkeypatch, tmp_path: Path, configured: str
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", configured)
+    queue = tmp_path / "pending-proposals.json"
+    root = Path.home() / ".local/state/github-repo-auditor/approvals"
+    assert approval_record_path(queue).parent == root
 
 
 def test_custom_approval_state_root_supports_idempotent_record(tmp_path: Path) -> None:

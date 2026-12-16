@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from github_repo_auditor.portfolio_context_contract import (
     MANAGED_CONTEXT_END,
@@ -362,7 +362,12 @@ def _catalog_repo_key(project: PortfolioTruthProject) -> str:
     return project.identity.display_name
 
 
-def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -> None:
+def _merge_catalog_seeds(
+    catalog_path: Path,
+    seeds: dict[str, dict[str, str]],
+    *,
+    before_write: Callable[[], None] | None = None,
+) -> None:
     if yaml is None:
         return
     data = yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
@@ -380,6 +385,8 @@ def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -
             if value and not existing.get(field_name):
                 existing[field_name] = value
         repos[repo_key] = existing
+    if before_write is not None:
+        before_write()
     catalog_path.write_text(yaml.safe_dump(data, sort_keys=False))
 
 
