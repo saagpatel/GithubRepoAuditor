@@ -226,6 +226,71 @@ def _resolve_project(
     return candidate if str(target) == proposal.local_project_path else None
 
 
+def _verify_catalog_project(
+    project: PortfolioTruthProject | None, workspace_root: Path
+) -> None:
+    """Recheck the bounded identity immediately before a catalog effect."""
+    from github_repo_auditor.portfolio_truth_sources import (
+        _gather_git_facts,
+        _git_worktree_paths,
+        _observe_checkout,
+        bounded_proposal_discovery,
+    )
+
+    if project is None:
+        raise ProposalApprovalError(
+            "Catalog project identity changed; refresh the proposal."
+        )
+    try:
+        root = workspace_root.resolve(strict=True)
+        path = root / project.identity.path
+        if path.resolve(strict=True) != path or not path.is_dir():
+            raise ValueError("project path changed")
+        path.relative_to(root)
+        with bounded_proposal_discovery():
+            facts = _gather_git_facts(path)
+            if bool(facts.get("has_git")) != project.identity.has_git:
+                raise ValueError("repository kind changed")
+            if not project.identity.has_git:
+                if project.identity.repo_full_name:
+                    raise ValueError("repository identity changed")
+                return
+            if facts.get("remote_observed") is not True:
+                raise ValueError("remote enumeration failed")
+            expected_slug = project.identity.repo_full_name
+            if (
+                str(facts.get("repo_full_name") or "").casefold()
+                != expected_slug.casefold()
+            ):
+                raise ValueError("remote identity changed")
+            if not expected_slug and facts.get("has_remotes") is not False:
+                raise ValueError("local repository acquired a remote")
+            paths = _git_worktree_paths(path)
+            if len(paths) != 1 or paths[0].resolve() != path:
+                raise ValueError("worktree topology changed")
+            observed = _observe_checkout(path, workspace_root=root)
+            state = project.repository_state
+            if expected_slug:
+                authority = state.get("checkout_authority") or {}
+                checkouts = authority.get("checkouts") or []
+                expected_head = (
+                    checkouts[0].get("head") if len(checkouts) == 1 else None
+                )
+            else:
+                expected_head = (state.get("local_checkout_topology") or {}).get("head")
+            if (
+                not expected_head
+                or observed.get("state") != "observed"
+                or observed.get("bare") is not False
+                or observed.get("head") != expected_head
+            ):
+                raise ValueError("checkout observation changed")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ProposalApprovalError(
+            "Catalog project identity changed or is unavailable; refresh the proposal."
+        ) from error
+
+
 def execute_approved_proposals(
     *,
     proposals_path: Path,
@@ -398,6 +463,8 @@ def _execute_approved_proposals_locked(
             check_queue()
             if proposal.action_type == ACTION_CATALOG_SEED:
                 check_catalog_snapshot()
+                if expected_catalog_sha256 is not None:
+                    _verify_catalog_project(project, workspace_root)
             require_writable_regular_file(proposals_path)
             reserve_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
@@ -434,6 +501,8 @@ def _execute_approved_proposals_locked(
                         "Portfolio catalog target changed before dispatch."
                     )
                 check_catalog_snapshot()
+                if expected_catalog_sha256 is not None:
+                    _verify_catalog_project(project, workspace_root)
             require_recorded_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
             )

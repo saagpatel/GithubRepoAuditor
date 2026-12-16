@@ -9,7 +9,8 @@ time. Verification requires the corresponding queue record. Catalog approvals
 also bind the canonical catalog destination selected by `--catalog` (or its
 default); supply the same destination when verifying or executing. Older
 name-only catalog proposals also bind the canonical local project path. Run
-`--propose-automation` to regenerate legacy name-only entries as pending, then
+`--reject-proposal ID` to withdraw an existing approval, then
+`--propose-automation` to regenerate a moved or legacy name-only entry as pending. Then
 review the displayed path and approve again. A different workspace or a newly
 discovered remote cannot reuse that approval. Local Git projects require a
 successful remote enumeration with no remotes and a single observed worktree.

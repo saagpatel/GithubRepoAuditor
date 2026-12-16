@@ -12,6 +12,8 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
 from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
 
@@ -1036,3 +1038,29 @@ def test_discovery_observes_conflicting_full_clones_without_count_inflation(
     assert collision["declared_checkout_paths"] == ["Archive/Widget"]
     assert all(checkout["state"] == "observed" for checkout in collision["checkouts"])
     assert all(len(checkout["head"]) == 40 for checkout in collision["checkouts"])
+
+
+@pytest.mark.parametrize("filtered_origin", [False, True])
+def test_remote_observation_keeps_identity_with_partial_clone_filter(
+    tmp_path, filtered_origin
+):
+    import subprocess
+
+    from github_repo_auditor.portfolio_truth_sources import _git_remote_observation
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout
+
+    git("init", "-b", "main")
+    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    git("remote", "add", "secondary", "git@github.com:other/Other.git")
+    remote = "origin" if filtered_origin else "secondary"
+    git("config", f"remote.{remote}.promisor", "true")
+    git("config", f"remote.{remote}.partialclonefilter", "blob:none")
+    assert "[blob:none]" in git("remote", "-v")
+    remotes, observed, has_remotes = _git_remote_observation(tmp_path)
+    assert observed and has_remotes
+    assert ("origin", "owner/Repo") in remotes
+    assert ("secondary", "other/Other") in remotes

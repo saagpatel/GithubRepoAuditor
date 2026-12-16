@@ -1596,7 +1596,15 @@ def _git_remote_observation(
     remotes: list[tuple[str, str]] = []
     for line in result.stdout.splitlines():
         parts = line.split()
-        if len(parts) != 3 or parts[2] not in {"(fetch)", "(push)"}:
+        valid_filter = (
+            len(parts) == 4
+            and parts[2] == "(fetch)"
+            and re.fullmatch(r"\[[^\]\r\n]+\]", parts[3]) is not None
+        )
+        if (len(parts) != 3 and not valid_filter) or parts[2] not in {
+            "(fetch)",
+            "(push)",
+        }:
             return [], False, bool(result.stdout.strip())
         if parts[2] != "(fetch)":
             continue

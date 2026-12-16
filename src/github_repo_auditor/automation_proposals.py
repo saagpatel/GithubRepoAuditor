@@ -700,8 +700,8 @@ def build_automation_proposals(
                 for index, previous in enumerate(merged):
                     if (
                         previous.proposal_id == proposal.proposal_id
-                        and not previous.local_project_path
-                        and previous.status in {STATUS_PENDING, STATUS_APPROVED}
+                        and previous.local_project_path != proposal.local_project_path
+                        and previous.status in {STATUS_PENDING, STATUS_REJECTED}
                     ):
                         merged[index] = proposal
                         break

@@ -1470,3 +1470,134 @@ def test_interrupted_receipt_write_can_be_retried(monkeypatch, tmp_path, next_ac
     assert load_proposals(queue)[0].status == (
         STATUS_APPROVED if next_action == "--approve-proposal" else STATUS_REJECTED
     )
+
+
+def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path):
+    import subprocess
+
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    (project / "README.md").write_text("Local project\n")
+    git("add", "README.md")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-m",
+        "base",
+    )
+    catalog = tmp_path / "catalog.yaml"
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(project.resolve()),
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+
+    def add_remote(**kwargs):
+        result = build_portfolio_truth_snapshot(**kwargs)
+        git("remote", "add", "origin", "git@github.com:owner/Local.git")
+        return result
+
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        add_remote,
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--apply",
+            "--catalog",
+            str(catalog),
+            "--workspace-root",
+            str(workspace),
+        )
+    assert exc.value.code == 2
+    assert not catalog.exists()
+    assert load_proposals(queue)[0].status == STATUS_APPROVED
+    require_available_approval(queue, proposal.proposal_id)
+
+
+def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp_path):
+    from github_repo_auditor.portfolio_automation import AutomationCandidate
+    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
+
+    old = tmp_path / "old" / "Local"
+    new = tmp_path / "new" / "Local"
+    old.mkdir(parents=True)
+    new.mkdir(parents=True)
+    queue = tmp_path / "pending-proposals.json"
+    catalog = tmp_path / "catalog.yaml"
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(old.resolve()),
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    monkeypatch.setattr(
+        "github_repo_auditor.weekly_command_center.load_latest_portfolio_truth",
+        lambda path: (path, {"projects": []}),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.app.automation_proposals.refresh_latest_report_state",
+        lambda *a: (None, None, SimpleNamespace(operator_summary={})),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_automation.select_automation_candidates",
+        lambda *a, **k: [
+            AutomationCandidate(
+                "Local", "", "active", "high", "full", str(new.resolve())
+            )
+        ],
+    )
+    _run(monkeypatch, tmp_path, "--propose-automation")
+    assert load_proposals(queue)[0].local_project_path == str(old.resolve())
+    _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
+    _run(monkeypatch, tmp_path, "--propose-automation")
+    refreshed = next(
+        p for p in load_proposals(queue) if p.proposal_id == proposal.proposal_id
+    )
+    assert refreshed.status == STATUS_PENDING
+    assert refreshed.local_project_path == str(new.resolve())
+    _run(
+        monkeypatch,
+        tmp_path,
+        "--approve-proposal",
+        proposal.proposal_id,
+        "--catalog",
+        str(catalog),
+    )
+    require_recorded_approval(queue, load_proposals(queue)[0], catalog_path=catalog)
