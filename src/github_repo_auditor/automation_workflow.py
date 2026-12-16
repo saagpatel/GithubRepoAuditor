@@ -243,6 +243,39 @@ def _resolve_project(
     return candidate if str(target) == proposal.local_project_path else None
 
 
+def _verify_workspace_checkout_group(
+    project: PortfolioTruthProject | None, workspace_root: Path
+) -> None:
+    """Reject new independent clones before using a slug's checkout authority."""
+    from github_repo_auditor.portfolio_truth_sources import (
+        bounded_proposal_discovery,
+        discover_workspace_projects,
+    )
+
+    if project is None or not project.identity.repo_full_name:
+        return
+    try:
+        with bounded_proposal_discovery():
+            projects = discover_workspace_projects(workspace_root, catalog_data={})
+        matches = [
+            p
+            for p in projects
+            if str(p.get("repo_full_name") or "").casefold()
+            == project.identity.repo_full_name.casefold()
+        ]
+        if len(matches) != 1:
+            raise ValueError("repository group changed")
+        authority = matches[0].get("checkout_authority") or {}
+        if authority.get("checkout_count") != 1 or (
+            authority.get("selection") or {}
+        ).get("selected_path") != checkout_authority_path(project):
+            raise ValueError("repository checkout group changed")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ProposalApprovalError(
+            "Workspace checkout group changed; refresh the proposal."
+        ) from error
+
+
 def _verify_catalog_project(
     project: PortfolioTruthProject | None,
     workspace_root: Path,
@@ -523,6 +556,7 @@ def _execute_approved_proposals_locked(
         def reserve_before_mutation() -> None:
             nonlocal reservation_created
             check_queue()
+            _verify_workspace_checkout_group(project, workspace_root)
             if proposal.action_type == ACTION_CATALOG_SEED:
                 check_catalog_snapshot()
                 _verify_catalog_project(
@@ -534,6 +568,7 @@ def _execute_approved_proposals_locked(
                         else None
                     ),
                 )
+            check_queue()
             require_writable_regular_file(proposals_path)
             reserve_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
@@ -556,6 +591,12 @@ def _execute_approved_proposals_locked(
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
         try:
+            require_recorded_approval(
+                proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
+            )
+            require_available_approval(
+                proposals_path, proposal.proposal_id, queue_key=queue_key
+            )
             if proposal.action_type == ACTION_CATALOG_SEED:
                 if catalog_error is not None:
                     raise AutomationExecutionError(str(catalog_error))
@@ -579,12 +620,6 @@ def _execute_approved_proposals_locked(
                         else None
                     ),
                 )
-            require_recorded_approval(
-                proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
-            )
-            require_available_approval(
-                proposals_path, proposal.proposal_id, queue_key=queue_key
-            )
             preflight = _preflight_proposal(
                 proposal, project, snapshot=snapshot, workspace_root=workspace_root
             )

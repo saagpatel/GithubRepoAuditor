@@ -135,6 +135,10 @@ def isolated_approval_state(monkeypatch, tmp_path):
         "github_repo_auditor.automation_workflow._verify_catalog_project",
         lambda *args, **kwargs: None,
     )
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._verify_workspace_checkout_group",
+        lambda *args, **kwargs: None,
+    )
 
 
 class FakeRunner:
@@ -814,6 +818,56 @@ def test_execute_ignores_non_approved(tmp_path: Path) -> None:
         executed_at=NOW,
     )
     assert results == []
+
+
+def test_catalog_verification_skips_unapproved_receipt_and_rechecks_queue(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+    from github_repo_auditor import automation_workflow
+    from github_repo_auditor.automation_proposals import revoke_approval
+
+    queue = tmp_path / "pending-proposals.json"
+    invalid = _proposal(
+        action_type=ACTION_CATALOG_SEED, display_name="Bad", repo_full_name="owner/Bad"
+    )
+    valid = _proposal(
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Good",
+        repo_full_name="owner/Good",
+    )
+    _write(queue, invalid, valid)
+    revoke_approval(queue, invalid.proposal_id)
+    verified = []
+
+    def verify(project, *args, **kwargs):
+        verified.append(project.identity.display_name)
+        if len(verified) == 2:
+            save_proposals(queue, [invalid, replace(valid, status=STATUS_REJECTED)])
+
+    def dispatch(proposal, project, **kwargs):
+        kwargs["before_mutation"]()
+        pytest.fail("withdrawn queue must not dispatch")
+
+    monkeypatch.setattr(automation_workflow, "_verify_catalog_project", verify)
+    monkeypatch.setattr(automation_workflow, "_dispatch_proposal", dispatch)
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(display_name="Bad", path="Bad", repo_full_name="owner/Bad"),
+            _project(display_name="Good", path="Good", repo_full_name="owner/Good"),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert verified == ["Good", "Good"]
+    assert [r.outcome for r in results] == ["failed", "failed"]
+    assert not (tmp_path / "catalog.yaml").exists()
+    from github_repo_auditor.automation_proposals import require_available_approval
+
+    require_available_approval(queue, valid.proposal_id)
 
 
 def test_slugged_proposal_does_not_fall_back_to_same_name_project(

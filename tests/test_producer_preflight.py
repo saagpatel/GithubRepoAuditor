@@ -115,6 +115,27 @@ def test_verification_never_runs_checkout_fsmonitor_and_rejects_filters(
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("driver", ["unset", "unspecified"])
+def test_verification_rejects_ambiguous_filter_driver(
+    tmp_path: Path, driver: str
+) -> None:
+    repo, _ = _repo(tmp_path)
+    marker = tmp_path / "executed"
+    helper = tmp_path / "filter"
+    helper.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n")
+    helper.chmod(0o700)
+    _git(repo, "config", f"filter.{driver}.clean", str(helper))
+    (repo / ".gitattributes").write_text(f"README.md filter={driver}\n")
+    result = inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert result.state != "pass"
+    assert not marker.exists()
+
+
 def test_publication_runtime_files_preserve_clean_producer(tmp_path: Path) -> None:
     from github_repo_auditor.portfolio_truth_publish import (
         _portfolio_truth_publication_lock,

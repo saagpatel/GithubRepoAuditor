@@ -1011,8 +1011,18 @@ def test_execute_processes_valid_sibling_but_reports_unbound_approval(
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow._dispatch_proposal", dispatch
     )
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._verify_workspace_checkout_group",
+        lambda *args: None,
+    )
     digest = hashlib.sha256(queue.read_bytes()).hexdigest()
-    flags = ["--execute-proposals", "--expected-proposals-sha256", digest]
+    flags = [
+        "--execute-proposals",
+        "--expected-proposals-sha256",
+        digest,
+        "--workspace-root",
+        str(tmp_path),
+    ]
     if apply:
         flags.append("--apply")
     with pytest.raises(SystemExit) as exc:
@@ -1741,6 +1751,81 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
     assert not catalog.exists()
     assert load_proposals(queue)[0].status == STATUS_APPROVED
     require_available_approval(queue, proposal.proposal_id)
+
+
+def test_new_independent_clone_blocks_both_actions_before_reservation(
+    monkeypatch, tmp_path
+):
+    import subprocess
+    from github_repo_auditor import automation_workflow
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+    from github_repo_auditor.portfolio_truth_sources import bounded_proposal_discovery
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Local"
+    repo.mkdir(parents=True)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=workspace, check=True, capture_output=True)
+
+    git("-C", str(repo), "init", "-b", "main")
+    git("-C", str(repo), "config", "user.name", "Fixture")
+    git("-C", str(repo), "config", "user.email", "fixture@example.invalid")
+    git("-C", str(repo), "remote", "add", "origin", "git@github.com:owner/Local.git")
+    (repo / "AGENTS.md").write_text("context\n")
+    git("-C", str(repo), "add", "AGENTS.md")
+    git("-C", str(repo), "commit", "-m", "base")
+    catalog, queue = tmp_path / "catalog.yaml", tmp_path / "pending-proposals.json"
+    with bounded_proposal_discovery():
+        snapshot = build_portfolio_truth_snapshot(
+            workspace_root=workspace, catalog_path=catalog, include_notion=False
+        ).snapshot
+    git("clone", "--no-hardlinks", str(repo), "Other")
+    git("-C", "Other", "remote", "set-url", "origin", "git@github.com:owner/Local.git")
+    proposals = [
+        AutomationProposal(
+            proposal_id=f"{action}:owner/Local",
+            action_type=action,
+            display_name="Local",
+            repo_full_name="owner/Local",
+            description="fixture",
+            status=STATUS_APPROVED,
+            approved_by="local-operator",
+            approved_at=NOW,
+        )
+        for action in (ACTION_CONTEXT_PR, ACTION_CATALOG_SEED)
+    ]
+    save_proposals(queue, proposals)
+    for proposal in proposals:
+        record_approval(queue, proposal, catalog_path=catalog)
+    attempts, effects = [], []
+
+    def dispatch(proposal, project, **kwargs):
+        attempts.append(proposal.proposal_id)
+        kwargs["before_mutation"]()
+        effects.append(proposal.proposal_id)
+        pytest.fail("changed checkout group must not dispatch")
+
+    monkeypatch.setattr(automation_workflow, "_dispatch_proposal", dispatch)
+    results = automation_workflow.execute_approved_proposals(
+        proposals_path=queue,
+        catalog_path=catalog,
+        workspace_root=workspace,
+        snapshot=snapshot,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert attempts == [p.proposal_id for p in proposals]
+    assert [r.outcome for r in results] == ["failed", "failed"]
+    assert not effects and not catalog.exists()
+    for proposal in proposals:
+        require_available_approval(queue, proposal.proposal_id)
 
 
 def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp_path):

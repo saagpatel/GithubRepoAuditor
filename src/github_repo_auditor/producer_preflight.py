@@ -395,6 +395,23 @@ def _git(repo_root: Path, *args: str) -> str:
         )
 
     if args[0] == "status":
+        # check-attr renders literal driver names "unset" and "unspecified"
+        # identically to its state labels. Reject configured drivers with
+        # either name before interpreting those labels.
+        drivers = run(
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process|required)$",
+            check=False,
+        )
+        if drivers.returncode not in {0, 1}:
+            raise ValueError("Could not inspect producer Git filters.")
+        if any(
+            key.rsplit(".", 1)[0] in {"filter.unset", "filter.unspecified"}
+            for key in drivers.stdout.splitlines()
+        ):
+            raise ValueError("Producer worktree uses ambiguous Git filter names.")
         entries = run("ls-files", "--stage", "-z").stdout.split("\0")
         if any(entry.startswith("160000 ") for entry in entries):
             raise ValueError("Producer worktree contains unsupported Git submodules.")
