@@ -2814,3 +2814,326 @@ def test_queue_writer_refuses_oversize_without_replacement(monkeypatch, tmp_path
     with pytest.raises(ValueError, match="size limit"):
         save_proposals(queue, entries)
     assert queue.read_bytes() == original
+
+
+def test_first_approval_parent_sync_failure_never_reports_success(
+    monkeypatch, tmp_path, capsys
+):
+    import os
+    from github_repo_auditor import automation_proposals as proposals
+
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
+    queue = _seed(tmp_path)
+    original = queue.read_bytes()
+    state = tmp_path / "private-state"
+    parent_identity = tmp_path.stat()
+    sync = proposals._sync_directory_fd
+    observed = []
+    fail = True
+
+    def sync_with_failure(fd):
+        nonlocal fail
+        info = os.fstat(fd)
+        if os.path.samestat(info, parent_identity) and state.exists():
+            observed.append(True)
+            if fail:
+                fail = False
+                raise OSError("fixture parent sync failed")
+        sync(fd)
+
+    monkeypatch.setattr(proposals, "_sync_directory_fd", sync_with_failure)
+    flags = (
+        "--approve-proposal",
+        "context-pr:owner/MyRepo",
+        "--expected-proposals-sha256",
+        hashlib.sha256(original).hexdigest(),
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, *flags)
+    assert exc.value.code == 2
+    assert "GHRA_APPROVAL_V1 " not in capsys.readouterr().err
+    assert queue.read_bytes() == original
+    assert state.exists()
+    observed.clear()
+    _run(monkeypatch, tmp_path, *flags)
+    assert (
+        observed
+    )  # A previous failed mkdir sync is retried even for existing entries.
+    assert "GHRA_APPROVAL_V1 " in capsys.readouterr().err
+    require_recorded_approval(queue, load_proposals(queue)[0])
+
+
+@pytest.mark.parametrize("target_override", [False, True])
+def test_remote_helper_override_blocks_catalog_before_reservation(
+    monkeypatch, tmp_path, target_override
+):
+    import os
+    import subprocess
+    from github_repo_auditor import automation_workflow
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+    from github_repo_auditor.portfolio_truth_sources import bounded_proposal_discovery
+
+    workspace = tmp_path / "workspace"
+    helper = tmp_path / "git-remote-fixture-never-run"
+    sentinel = tmp_path / "helper-ran"
+    helper.write_text(f"#!/bin/sh\ntouch '{sentinel}'\nexit 1\n")
+    helper.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    repo = workspace / "Local"
+    repo.mkdir(parents=True)
+
+    def git(path, *args):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    git(repo, "remote", "add", "origin", "https://github.com/owner/Local.git")
+    (repo / "AGENTS.md").write_text("context")
+    git(repo, "add", "AGENTS.md")
+    git(repo, "commit", "-m", "base")
+    catalog = tmp_path / "catalog.yaml"
+    with bounded_proposal_discovery():
+        snapshot = build_portfolio_truth_snapshot(
+            workspace_root=workspace, catalog_path=catalog, include_notion=False
+        ).snapshot
+    if target_override:
+        git(repo, "config", "remote.origin.vcs", "fixture-never-run")
+    else:
+        sibling = workspace / "Sibling"
+        subprocess.run(
+            ["git", "clone", "--no-hardlinks", str(repo), str(sibling)],
+            check=True,
+            capture_output=True,
+        )
+        git(
+            sibling,
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/other/Sibling.git",
+        )
+        git(sibling, "config", "remote.origin.vcs", "fixture-never-run")
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:owner/Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="owner/Local",
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    queue = tmp_path / "pending-proposals.json"
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An unresolved checkout must never dispatch")
+
+    monkeypatch.setattr(automation_workflow, "_dispatch_proposal", forbidden)
+    results = automation_workflow.execute_approved_proposals(
+        proposals_path=queue,
+        catalog_path=catalog,
+        workspace_root=workspace,
+        snapshot=snapshot,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert [r.outcome for r in results] == ["failed"]
+    require_available_approval(queue, proposal.proposal_id)
+    assert not catalog.exists()
+    assert not sentinel.exists()
+
+
+def test_digest_preview_refuses_conflicting_checkout_and_keeps_sibling(
+    monkeypatch, tmp_path, capsys
+):
+    import json
+    import subprocess
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
+    workspace = tmp_path / "workspace"
+    repo = workspace / "Remote"
+    local = workspace / "Local"
+    repo.mkdir(parents=True)
+    local.mkdir()
+    (local / "README.md").write_text("local")
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("remote", "add", "origin", "https://github.com/owner/Remote.git")
+    git("remote", "add", "upstream", "https://github.com/other/Remote.git")
+    (repo / "AGENTS.md").write_text("context")
+    git("add", "AGENTS.md")
+    git("commit", "-m", "base")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    queue = tmp_path / "pending-proposals.json"
+    entries = [
+        AutomationProposal(
+            proposal_id="catalog-seed:owner/Remote",
+            action_type=ACTION_CATALOG_SEED,
+            display_name="Remote",
+            repo_full_name="owner/Remote",
+            description="fixture",
+            status=STATUS_APPROVED,
+            approved_by="local-operator",
+            approved_at=NOW,
+        ),
+        AutomationProposal(
+            proposal_id="catalog-seed:Local",
+            action_type=ACTION_CATALOG_SEED,
+            display_name="Local",
+            repo_full_name="",
+            description="fixture",
+            status=STATUS_APPROVED,
+            approved_by="local-operator",
+            approved_at=NOW,
+            local_project_path=str(local),
+            local_project_identity=fixture_local_identity(str(local)),
+        ),
+    ]
+    save_proposals(queue, entries)
+    for entry in entries:
+        record_approval(queue, entry, catalog_path=catalog)
+    original = queue.read_bytes()
+    flags = (
+        "--execute-proposals",
+        "--catalog",
+        str(catalog),
+        "--workspace-root",
+        str(workspace),
+        "--expected-proposals-sha256",
+        hashlib.sha256(original).hexdigest(),
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, *flags)
+    assert exc.value.code == 2
+    lines = capsys.readouterr().err.splitlines()
+    results = [
+        json.loads(line.removeprefix("GHRA_PREVIEW_V1 "))
+        for line in lines
+        if line.startswith("GHRA_PREVIEW_V1 ")
+    ]
+    assert [(r["proposal_id"], r["outcome"]) for r in results] == [
+        ("catalog-seed:owner/Remote", "failed"),
+        ("catalog-seed:Local", "dry-run"),
+    ]
+    assert queue.read_bytes() == original and catalog.read_text() == "repos: {}\n"
+    for entry in entries:
+        require_available_approval(queue, entry.proposal_id)
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_directory_sync_failure_is_retried_for_existing_entries(
+    monkeypatch, tmp_path, level
+):
+    import os
+    from github_repo_auditor import automation_proposals as proposals
+
+    parts = ("first", "second", "third")
+    target = tmp_path.joinpath(*parts)
+    parent = tmp_path.joinpath(*parts[:level])
+    child = parent / parts[level]
+    sync = proposals._sync_directory_fd
+    failed = False
+    retried = False
+
+    def injected(fd):
+        nonlocal failed, retried
+        if (
+            parent.exists()
+            and child.exists()
+            and os.path.samestat(os.fstat(fd), parent.stat())
+        ):
+            if not failed:
+                failed = True
+                raise OSError("fixture directory sync failed")
+            retried = True
+        sync(fd)
+
+    monkeypatch.setattr(proposals, "_sync_directory_fd", injected)
+    with pytest.raises(OSError, match="directory sync failed"):
+        proposals.ensure_durable_directory(target)
+    assert child.is_dir()
+    proposals.ensure_durable_directory(target)
+    assert retried and target.is_dir()
+
+
+def test_existing_receipt_retry_syncs_directory_after_uncertain_publish(
+    monkeypatch, tmp_path
+):
+    from github_repo_auditor import automation_proposals as proposals
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    approved = load_proposals(queue)[0]
+    sync = proposals._sync_directory
+    attempts = []
+
+    def fail_root(path):
+        attempts.append(path)
+        raise OSError("fixture receipt directory sync failed")
+
+    monkeypatch.setattr(proposals, "_sync_directory", fail_root)
+    for _ in range(2):
+        with pytest.raises(proposals.CommitUncertain, match="durability is uncertain"):
+            record_approval(queue, approved)
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert read_approval_receipt(queue, approved.proposal_id) is not None
+
+    def successful_sync(path):
+        attempts.append(path)
+        sync(path)
+
+    monkeypatch.setattr(proposals, "_sync_directory", successful_sync)
+    record_approval(queue, approved)
+    assert len(attempts) == 3 and attempts[-1] == attempts[0]
+    require_recorded_approval(queue, approved)
+
+
+@pytest.mark.parametrize("operation", ["revoke", "release"])
+def test_absent_receipt_or_reservation_retry_syncs_directory(
+    monkeypatch, tmp_path, operation
+):
+    from github_repo_auditor import automation_proposals as proposals
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    approved = load_proposals(queue)[0]
+    record_approval(queue, approved)
+    if operation == "release":
+        proposals.reserve_approval(queue, approved)
+    sync = proposals._sync_directory
+    attempts = []
+
+    def fail_root(path):
+        attempts.append(path)
+        raise OSError("fixture directory sync failed")
+
+    def perform():
+        if operation == "revoke":
+            proposals.revoke_approval(queue, approved.proposal_id)
+        else:
+            proposals.release_approval_reservation(queue, approved.proposal_id)
+
+    monkeypatch.setattr(proposals, "_sync_directory", fail_root)
+    for _ in range(2):
+        with pytest.raises(proposals.CommitUncertain, match="durability is uncertain"):
+            perform()
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    monkeypatch.setattr(proposals, "_sync_directory", sync)
+    perform()

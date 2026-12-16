@@ -327,3 +327,32 @@ def test_private_status_counts_locally_ignored_untracked_files(tmp_path, source)
     )
     assert result.state == "fail" and result.checks["worktree_clean"] == "fail"
     assert "exclude rules" in result.detail
+
+
+@pytest.mark.parametrize(
+    "bad", ["leading", "trailing", "empty_first", "empty_last", "newline"]
+)
+def test_origin_preserves_exact_configured_url_bytes(tmp_path, bad):
+    repo = fixture_repo(tmp_path)
+    url = "https://github.com/owner/repo.git"
+    values = {
+        "leading": [" " + url],
+        "trailing": [url + " "],
+        "empty_first": ["", url],
+        "empty_last": [url, ""],
+        "newline": [url + "\n"],
+    }[bad]
+    git(repo, "config", "--unset-all", "remote.origin.url")
+    for value in values:
+        git(repo, "config", "--add", "remote.origin.url", value)
+    with pytest.raises(ValueError):
+        _origin_repository(repo)
+
+
+@pytest.mark.parametrize("setting", ["vcs", "receivepack", "uploadpack", "proxy"])
+def test_origin_rejects_other_remote_transport_helpers(tmp_path, setting):
+    repo = fixture_repo(tmp_path)
+    git(repo, "remote", "add", "other", "https://github.com/other/repo.git")
+    git(repo, "config", f"remote.other.{setting}", "fixture-never-run")
+    with pytest.raises(ValueError):
+        _origin_repository(repo)

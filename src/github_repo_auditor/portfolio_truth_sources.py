@@ -1624,68 +1624,32 @@ def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
 
 
 def _bounded_remote_identities(project_path: Path) -> tuple[str, ...] | None:
-    """Inspect every configured and effective URL without retaining URLs."""
+    from github_repo_auditor.git_transport_identity import (
+        github_transport_slug,
+        observe_remote_transports,
+    )
 
-    def read(*args: str) -> subprocess.CompletedProcess[str]:
+    def read(*args: str) -> tuple[int, bytes]:
         result = _discovery_run(
             ["git", "-C", str(project_path), *args],
             capture_output=True,
-            text=True,
+            text=False,
             timeout=5,
             check=False,
         )
-        if len(result.stdout) > 65536:
-            raise ValueError("Remote configuration exceeds the inspection limit.")
-        return result
+        return result.returncode, result.stdout
 
     try:
-        config = read(
-            "config", "--null", "--get-regexp", r"^remote\..*\.(url|pushurl)$"
-        )
-        if config.returncode == 1 and not config.stdout:
-            return ()
-        if config.returncode:
-            return None
-        entries = config.stdout.split("\0")
-        if entries[-1] or len(entries) > 129:
-            return None
-        groups: dict[str, dict[str, list[str]]] = {}
-        for entry in entries[:-1]:
-            key, separator, value = entry.partition("\n")
-            match = re.fullmatch(
-                r"remote\.([A-Za-z0-9_][A-Za-z0-9_./-]*)\.(url|pushurl)", key
+        remotes = observe_remote_transports(read)
+        return tuple(
+            sorted(
+                {
+                    github_transport_slug(url).casefold()
+                    for remote in remotes.values()
+                    for url in (*remote.fetch, *remote.push)
+                }
             )
-            if not separator or not match or not value:
-                return None
-            name, kind = match.groups()
-            groups.setdefault(name, {"url": [], "pushurl": []})[kind].append(value)
-        if len(groups) > 16:
-            return None
-        identities: set[str] = set()
-        for name, urls in groups.items():
-            if not urls["url"]:
-                return None
-            for push in (False, True):
-                effective = read(
-                    "remote", "get-url", *(["--push"] if push else []), "--all", name
-                )
-                raw = (urls["pushurl"] or urls["url"]) if push else urls["url"]
-                if effective.returncode or effective.stdout.splitlines() != raw:
-                    return None
-                for url in raw:
-                    match = re.fullmatch(
-                        r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
-                        r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
-                        url,
-                    )
-                    if not match or any(part in {".", ".."} for part in match.groups()):
-                        return None
-                    owner, repo = match.groups()
-                    repo = repo.removesuffix(".git")
-                    if not repo or repo in {".", ".."}:
-                        return None
-                    identities.add(f"{owner}/{repo}".casefold())
-        return tuple(sorted(identities))
+        )
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
         return None
 
@@ -1701,7 +1665,7 @@ def _git_remote_observation(
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return [], False, False
 
     if result.returncode != 0:

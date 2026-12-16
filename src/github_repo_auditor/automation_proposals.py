@@ -84,6 +84,41 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _sync_directory_fd(fd: int) -> None:
+    os.fsync(fd)
+
+
+def ensure_durable_directory(path: Path) -> None:
+    """Create a nonlinked directory chain and persist each parent entry."""
+    absolute = path.absolute()
+    if absolute != absolute.resolve():
+        raise ValueError("State directory must use a canonical nonlinked path.")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(absolute.anchor, flags)
+    try:
+        for part in absolute.parts[1:]:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=fd)
+            try:
+                # Existing entries can be remnants of an earlier failed sync.
+                _sync_directory_fd(fd)
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(fd)
+            fd = child
+        if not os.path.samestat(os.fstat(fd), absolute.stat(follow_symlinks=False)):
+            raise ValueError("State directory changed during creation.")
+    finally:
+        os.close(fd)
+
+
 def read_regular_queue_snapshot(path: Path) -> tuple[bytes, tuple[int, int, str]]:
     """Capture bytes and identity from the same nonblocking descriptor."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
@@ -280,7 +315,7 @@ def _read_approval(
 
 @contextmanager
 def _approval_lock(root: Path):
-    root.parent.mkdir(parents=True, exist_ok=True)
+    ensure_durable_directory(root.parent)
     with _private_path(root.parent, directory=True, parent=True):
         pass
     _read_approval_records(root)
@@ -312,7 +347,7 @@ def proposal_queue_lock(queue_path: Path, *, pinned: bool = False):
     queue_path = queue_path if pinned else canonical_queue_path(queue_path)
     if not queue_path.is_absolute():
         raise ValueError("Pinned queue path must be absolute.")
-    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_durable_directory(queue_path.parent)
     lock_path = queue_path.with_name(f".{queue_path.name}.lock")
     fd = os.open(
         lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
@@ -360,8 +395,7 @@ def record_approval(
             raise ProposalApprovalError(str(error)) from error
     root = approval_record_path(queue_path, state_root=state_root, queue_key=queue_key)
     with _approval_lock(root):
-        if not root.exists():
-            root.mkdir(mode=0o700)
+        ensure_durable_directory(root)
         _read_approval_records(root)
         path = (
             root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.json"
@@ -379,6 +413,12 @@ def record_approval(
                 )
                 == subject
             ):
+                try:
+                    _sync_directory(root)
+                except OSError as error:
+                    raise CommitUncertain(
+                        "Approval receipt durability is uncertain; reconcile before retry."
+                    ) from error
                 return
             raise ProposalApprovalError(
                 "Existing approval requires an explicit revoke before replacement."
@@ -529,6 +569,7 @@ def release_approval_reservation(
             with _private_path(reservation):
                 pass
             reservation.unlink()
+        if root.exists():
             try:
                 _sync_directory(root)
             except OSError as error:
@@ -578,6 +619,7 @@ def revoke_approval(
             _read_approval(queue_path, proposal_id, queue_key=queue_key)
             _read_approval_records(root)
             path.unlink()
+        if root.exists():
             try:
                 _sync_directory(root)
             except OSError as error:
@@ -617,8 +659,7 @@ def restore_approval_receipt(
                 path.unlink()
                 _sync_directory(root)
             return
-        if not root.exists():
-            root.mkdir(mode=0o700)
+        ensure_durable_directory(root)
         _read_approval_records(root)
         fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=root)
         try:
@@ -858,7 +899,7 @@ def save_proposals(
     )
     if len(prepared.payload) > MAX_PROPOSAL_QUEUE_BYTES:
         raise ValueError("Proposal queue exceeds the size limit.")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_durable_directory(path.parent)
     replaced = False
     try:
         with private_replacement_file(path.parent) as (fd, directory_fd):

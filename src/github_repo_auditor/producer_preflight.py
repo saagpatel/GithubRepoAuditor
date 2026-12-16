@@ -396,36 +396,29 @@ def _verified_git_value(
 
 
 def _origin_repository(repo_root: Path) -> str:
-    names = _git(repo_root, "config", "--name-only", "--list").splitlines()
-    if any(
-        re.fullmatch(
-            r"remote\.origin\.(vcs|receivepack|uploadpack|proxy|proxyauthmethod)", name
-        )
-        for name in names
-    ):
-        raise ValueError("Producer origin transport overrides require manual handling.")
-    raw = _git(repo_root, "config", "--get-all", "remote.origin.url").splitlines()
-    effective = _git(repo_root, "remote", "get-url", "--all", "origin").splitlines()
-    if len(raw) != 1 or raw != effective:
+    from github_repo_auditor.git_transport_identity import (
+        github_transport_slug,
+        observe_remote_transports,
+    )
+
+    remotes = observe_remote_transports(
+        lambda *args: _git(repo_root, *args, _raw_result=True)
+    )
+    origin = remotes.get("origin")
+    if not origin or len(origin.fetch) != 1 or len(origin.push) != 1:
         raise ValueError("Producer origin must have one unrewritten GitHub URL.")
-    value = raw[0]
-    patterns = (
-        r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
-        r"ssh://git@github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
-        r"git@github\.com:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
-    )
-    match = next(
-        (m for pattern in patterns if (m := re.fullmatch(pattern, value))), None
-    )
-    if match is None:
-        raise ValueError("Producer origin must be a supported GitHub URL.")
-    slug = match[1].removesuffix(".git")
-    if any(part in {".", ".."} for part in slug.split("/")):
-        raise ValueError("Producer origin has an invalid repository identity.")
+    slug = github_transport_slug(origin.fetch[0])
+    if github_transport_slug(origin.push[0]).casefold() != slug.casefold():
+        raise ValueError("Producer origin transport identities conflict.")
     return slug
 
 
-def _git(repo_root: Path, *args: str, certified_commit: str | None = None) -> str:
+def _git(
+    repo_root: Path,
+    *args: str,
+    certified_commit: str | None = None,
+    _raw_result: bool = False,
+) -> Any:
     allowed = {
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -471,6 +464,10 @@ def _git(repo_root: Path, *args: str, certified_commit: str | None = None) -> st
             env=env,
             timeout=30,
         )
+
+    if _raw_result:
+        result = run(*args, check=False, binary=True)
+        return result.returncode, result.stdout
 
     if args[0] == "status":
         # check-attr renders literal driver names "unset" and "unspecified"

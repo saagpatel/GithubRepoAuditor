@@ -776,6 +776,13 @@ def _execute_approved_proposals_locked(
                     )
                 )
                 continue
+            _verify_workspace_checkout_group(
+                project,
+                workspace_root,
+                proposal.display_name
+                if proposal.action_type == ACTION_CATALOG_SEED
+                else None,
+            )
             if proposal.action_type == ACTION_CATALOG_SEED:
                 if catalog_error is not None:
                     raise AutomationExecutionError(str(catalog_error))

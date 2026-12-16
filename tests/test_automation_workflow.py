@@ -1372,6 +1372,10 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
         raise OSError("simulated fsync failure")
 
     monkeypatch.setattr("github_repo_auditor.automation_proposals.os.fsync", fail_sync)
+    # This test exercises reservation-file sync, after directory creation.
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals._sync_directory_fd", lambda _fd: None
+    )
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow._execute_context_pr",
         lambda *args, before_mutation, **kwargs: before_mutation() or effects.append(1),
