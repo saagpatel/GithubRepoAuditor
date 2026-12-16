@@ -2512,6 +2512,11 @@ def _main(bound_argv: list[str] | None = None) -> None:
     # ── Subcommands with no legacy equivalent ───────────────────────────────
     if argv and argv[0] == "security-burndown":
         sb_args = subcommand_parser.parse_args(argv)
+        if (
+            getattr(sb_args, "expected_ghas_sha256", None) is not None
+            and bound_argv is None
+        ):
+            subcommand_parser.error("GHAS digest handoff requires a bound refresh.")
         _run_security_burndown_mode(sb_args)
         return
     if argv and argv[0] == "security-gate":
@@ -2545,6 +2550,11 @@ def _main(bound_argv: list[str] | None = None) -> None:
         is_legacy = False  # --serve / --help / empty: not a deprecated invocation
 
     _validate_bound_proposal_operation(args, parser)
+    if (
+        getattr(args, "emit_bound_ghas_digest_fd", None) is not None
+        and bound_argv is None
+    ):
+        parser.error("GHAS digest handoff requires a bound refresh.")
     if (
         getattr(args, "expected_refresh_output_identity", None)
         and getattr(args, "ghas_alerts", False)
@@ -2796,8 +2806,8 @@ def _main(bound_argv: list[str] | None = None) -> None:
     )
 
     with (
-        pin_refresh_history(),
         guard_refresh_report_outputs(args.username) as report_state,
+        pin_refresh_history(),
     ):
         _run_main_audit_cycle(args, config_inspection)
     if getattr(args, "emit_bound_ghas_digest_fd", None) is not None:

@@ -151,6 +151,13 @@ def verify_report_destination(path: Path) -> None:
         raise ValueError("Bound report destination changed during analysis.")
 
 
+def record_refresh_destination(path: Path) -> None:
+    """Record the new identity after a verified in-place publication."""
+    state = _REPORT_EFFECTS.get()
+    if state is not None:
+        state[2][path] = publication_file_identity(path)
+
+
 def mark_refresh_ghas_written(path: Path, content: bytes) -> None:
     """Record the GHAS artifact actually installed by this report invocation."""
     state = _REPORT_EFFECTS.get()

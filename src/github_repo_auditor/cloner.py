@@ -93,7 +93,12 @@ def _git_askpass_env(
 
 
 def clone_repo(
-    clone_url: str, name: str, token: str | None = None, clone_dir: Path | None = None
+    clone_url: str,
+    name: str,
+    token: str | None = None,
+    clone_dir: Path | None = None,
+    *,
+    expected_full_name: str | None = None,
 ) -> Path:
     """Shallow-clone a single repo into clone_dir/name.
 
@@ -110,13 +115,14 @@ def clone_repo(
         if not token:
             raise BoundOriginViolation("Bound clone requires GitHub authentication.")
         match = re.fullmatch(
-            r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\.git", clone_url
+            r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", expected_full_name or ""
         )
         if (
             not match
             or match.group(1) in {".", ".."}
             or match.group(2) != name
             or name in {".", ".."}
+            or clone_url != f"https://github.com/{expected_full_name}.git"
         ):
             raise BoundOriginViolation(
                 "Bound clone requires the canonical GitHub repository URL."
@@ -184,7 +190,13 @@ def clone_workspace(
                         file=sys.stderr,
                     )
                 try:
-                    path = clone_repo(repo.clone_url, repo.name, token, clone_dir)
+                    path = clone_repo(
+                        repo.clone_url,
+                        repo.name,
+                        token,
+                        clone_dir,
+                        expected_full_name=repo.full_name,
+                    )
                     cloned[repo.name] = path
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                     if on_error:
@@ -201,7 +213,12 @@ def clone_workspace(
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {
                 executor.submit(
-                    clone_repo, repo.clone_url, repo.name, token, clone_dir
+                    clone_repo,
+                    repo.clone_url,
+                    repo.name,
+                    token,
+                    clone_dir,
+                    expected_full_name=repo.full_name,
                 ): (index, repo)
                 for index, repo in enumerate(repos, 1)
             }

@@ -265,7 +265,13 @@ def test_bound_clone_isolates_git_configuration_and_askpass(tmp_path, monkeypatc
             clone_repo(
                 "https://example.invalid/owner/repo.git", "repo", "synthetic", tmp_path
             )
-        clone_repo("https://github.com/owner/repo.git", "repo", "synthetic", tmp_path)
+        clone_repo(
+            "https://github.com/owner/repo.git",
+            "repo",
+            "synthetic",
+            tmp_path,
+            expected_full_name="owner/repo",
+        )
     assert len(seen) == 1
 
 

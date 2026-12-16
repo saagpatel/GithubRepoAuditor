@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -20,47 +21,101 @@ def write_warehouse_snapshot(
     output_dir.mkdir(parents=True, exist_ok=True)
     db_path = output_dir / WAREHOUSE_FILENAME
     from github_repo_auditor.refresh_directory import (
+        RefreshOutputUncertain,
         publication_exists,
-        publication_read,
-        publish_refresh_outputs,
+        publication_file_identity,
+        publication_location,
+        publication_sync,
+        record_refresh_destination,
         refresh_directory,
+        require_refresh_directory,
+        verify_report_destination,
     )
 
-    def populate(destination):
-        conn = sqlite3.connect(destination)
+    if refresh_directory() is None:
+        conn = sqlite3.connect(db_path)
         try:
             _ensure_schema(conn)
             _insert_run(conn, report, report_path)
             conn.commit()
         finally:
             conn.close()
+        return db_path
 
-    if refresh_directory() is None:
-        populate(db_path)
-    else:
-        from tempfile import TemporaryDirectory
+    require_refresh_directory()
+    verify_report_destination(db_path)
+    name, parent_fd = publication_location(db_path)
+    if parent_fd is None or name != WAREHOUSE_FILENAME:
+        raise ValueError("Bound warehouse requires its pinned output directory.")
+    sidecars = [Path(str(db_path) + suffix) for suffix in ("-wal", "-shm", "-journal")]
+    if any(publication_exists(path) for path in sidecars):
+        raise ValueError(
+            "Bound warehouse publication requires a rollback-journal database."
+        )
+    created = False
+    if not publication_exists(db_path):
+        # Create a private inode without replacing any existing database.
+        fd = os.open(
+            name,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        os.close(fd)
+        created = True
+    original = publication_file_identity(db_path)
+    if original is None:
+        raise ValueError("Bound warehouse identity is unavailable.")
 
-        sidecars = [
-            Path(str(db_path) + suffix) for suffix in ("-wal", "-shm", "-journal")
-        ]
-        if any(publication_exists(path) for path in sidecars):
-            raise ValueError("Bound warehouse publication requires a closed database.")
-        original = publication_read(db_path) if publication_exists(db_path) else None
-        with TemporaryDirectory(prefix="ghra-warehouse-") as private:
-            staged = Path(private) / db_path.name
-            if original is not None:
-                staged.write_bytes(original)
-            populate(staged)
-            publish_refresh_outputs(
-                [(db_path, staged.read_bytes(), None)],
-                expected_inputs={db_path: original, **dict.fromkeys(sidecars)},
-            )
+    def verify_inode():
+        require_refresh_directory()
+        current = publication_file_identity(db_path)
+        if current is None or current[:6] != original[:6]:
+            raise ValueError("Bound warehouse identity changed.")
+
+    conn = None
+    committing = False
+    try:
+        verify_inode()
+        # SQLite owns its descriptors and locks. Never replace this inode.
+        conn = sqlite3.connect(
+            "file:portfolio-warehouse.db?mode=rw", uri=True, timeout=0.25
+        )
+        verify_inode()
+        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "delete":
+            raise ValueError("Bound warehouse requires DELETE journal mode.")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("BEGIN EXCLUSIVE")
+        verify_inode()
+        _ensure_schema(conn, transactional=True)
+        _insert_run(conn, report, report_path)
+        verify_inode()
+        committing = True
+        conn.commit()
+        verify_inode()
+        publication_sync(db_path.parent)
+    except Exception as error:
+        if conn is not None and conn.in_transaction:
+            try:
+                conn.rollback()
+            except sqlite3.Error as rollback_error:
+                raise RefreshOutputUncertain(
+                    "Warehouse rollback requires reconciliation."
+                ) from rollback_error
+        if created or committing:
+            raise RefreshOutputUncertain(
+                "Warehouse publication requires reconciliation."
+            ) from error
+        raise
+    finally:
+        if conn is not None:
+            conn.close()
+    record_refresh_destination(db_path)
     return db_path
 
 
-def _ensure_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
+def _ensure_schema(conn: sqlite3.Connection, *, transactional: bool = False) -> None:
+    schema = """
         CREATE TABLE IF NOT EXISTS warehouse_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -611,7 +666,17 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_analyzer_cache_repo_sha
             ON analyzer_cache (repo_name, commit_sha);
         """
-    )
+    if transactional:
+        statement = ""
+        for line in schema.splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                conn.execute(statement)
+                statement = ""
+        if statement.strip():
+            raise ValueError("Incomplete warehouse schema.")
+    else:
+        conn.executescript(schema)
     conn.execute(
         "INSERT OR REPLACE INTO warehouse_meta (key, value) VALUES (?, ?)",
         ("schema_version", str(WAREHOUSE_SCHEMA_VERSION)),
