@@ -318,7 +318,9 @@ def _publish_context_commit(
     """Publish from private Git metadata, independent of checkout configuration."""
     try:
         validate_checkout_git_environment()
-        if any(key in os.environ for key in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")):
+        if any(
+            key in os.environ for key in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")
+        ):
             raise AutomationExecutionError(
                 "Git configuration suppression is not supported for publication."
             )
