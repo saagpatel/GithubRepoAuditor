@@ -61,7 +61,7 @@ def test_bound_refresh_dispatches_reserved_names_as_usernames(
         ]
         expected = "_run_portfolio_truth_mode"
     else:
-        argv = ["security-burndown", username, *common]
+        argv = ["security-burndown", username, *common, "--expected-ghas-sha256", "a" * 64]
         expected = "_run_security_burndown_mode"
 
     def capture(name):

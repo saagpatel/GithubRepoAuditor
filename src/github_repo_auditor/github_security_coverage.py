@@ -1932,7 +1932,9 @@ def collect_security_coverage(
 
     collected_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_iso = collected_at.isoformat()
-    client = session or requests.Session()
+    from github_repo_auditor.bound_github import github_session
+
+    client = session or github_session()
     client_headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "github-repo-auditor/security-coverage",

@@ -19,13 +19,42 @@ def write_warehouse_snapshot(
     """Persist a warehouse-friendly snapshot for downstream analytics."""
     output_dir.mkdir(parents=True, exist_ok=True)
     db_path = output_dir / WAREHOUSE_FILENAME
-    conn = sqlite3.connect(db_path)
-    try:
-        _ensure_schema(conn)
-        _insert_run(conn, report, report_path)
-        conn.commit()
-    finally:
-        conn.close()
+    from github_repo_auditor.refresh_directory import (
+        publication_exists,
+        publication_read,
+        publish_refresh_outputs,
+        refresh_directory,
+    )
+
+    def populate(destination):
+        conn = sqlite3.connect(destination)
+        try:
+            _ensure_schema(conn)
+            _insert_run(conn, report, report_path)
+            conn.commit()
+        finally:
+            conn.close()
+
+    if refresh_directory() is None:
+        populate(db_path)
+    else:
+        from tempfile import TemporaryDirectory
+
+        sidecars = [
+            Path(str(db_path) + suffix) for suffix in ("-wal", "-shm", "-journal")
+        ]
+        if any(publication_exists(path) for path in sidecars):
+            raise ValueError("Bound warehouse publication requires a closed database.")
+        original = publication_read(db_path) if publication_exists(db_path) else None
+        with TemporaryDirectory(prefix="ghra-warehouse-") as private:
+            staged = Path(private) / db_path.name
+            if original is not None:
+                staged.write_bytes(original)
+            populate(staged)
+            publish_refresh_outputs(
+                [(db_path, staged.read_bytes(), None)],
+                expected_inputs={db_path: original, **dict.fromkeys(sidecars)},
+            )
     return db_path
 
 

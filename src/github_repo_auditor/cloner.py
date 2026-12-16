@@ -18,7 +18,9 @@ CLONE_WORKERS = 4
 
 
 @contextmanager
-def _git_askpass_env(token: str | None) -> Generator[dict[str, str] | None, None, None]:
+def _git_askpass_env(
+    token: str | None, *, bound: bool = False
+) -> Generator[dict[str, str] | None, None, None]:
     """Create a temporary GIT_ASKPASS environment for authenticated clones."""
     if not token:
         yield None
@@ -27,21 +29,55 @@ def _git_askpass_env(token: str | None) -> Generator[dict[str, str] | None, None
     fd, script_name = tempfile.mkstemp(prefix="git-askpass-", suffix=".sh")
     os.close(fd)
     script_path = Path(script_name)
-    script_path.write_text(
-        "\n".join(
+    if bound:
+        script = "\n".join(
             [
                 "#!/bin/sh",
                 'case "$1" in',
-                '  *Username*) printf "%s\\n" "x-access-token" ;;',
-                '  *) printf "%s\\n" "$GITHUB_AUDITOR_CLONE_TOKEN" ;;',
+                "  \"Username for 'https://github.com':\"*) printf '%s\\n' 'x-access-token' ;;",
+                "  \"Password for 'https://x-access-token@github.com':\"*) printf '%s\\n' \"$GITHUB_AUDITOR_CLONE_TOKEN\" ;;",
+                "  *) exit 1 ;;",
                 "esac",
+                "",
             ]
         )
-        + "\n"
-    )
+    else:
+        script = (
+            "\n".join(
+                [
+                    "#!/bin/sh",
+                    'case "$1" in',
+                    '  *Username*) printf "%s\\n" "x-access-token" ;;',
+                    '  *) printf "%s\\n" "$GITHUB_AUDITOR_CLONE_TOKEN" ;;',
+                    "esac",
+                ]
+            )
+            + "\n"
+        )
+    script_path.write_text(script)
     script_path.chmod(0o700)
 
     env = os.environ.copy()
+    if bound:
+        env = {
+            key: value
+            for key, value in env.items()
+            if not key.startswith("GIT_")
+            and key
+            not in {
+                "GITHUB_TOKEN",
+                "GH_TOKEN",
+                "SSH_ASKPASS",
+            }
+        }
+        env.update(
+            {
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_SYSTEM": os.devnull,
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_ALLOW_PROTOCOL": "https",
+            }
+        )
     env["GIT_ASKPASS"] = str(script_path)
     env["GITHUB_AUDITOR_CLONE_TOKEN"] = token
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -63,14 +99,47 @@ def clone_repo(
 
     Returns the path to the cloned repo directory.
     """
+    from github_repo_auditor.bound_github import (
+        BoundOriginViolation,
+        bound_github_active,
+    )
+    import re
+
+    bound = bound_github_active()
+    if bound:
+        if not token:
+            raise BoundOriginViolation("Bound clone requires GitHub authentication.")
+        match = re.fullmatch(
+            r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\.git", clone_url
+        )
+        if (
+            not match
+            or match.group(1) in {".", ".."}
+            or match.group(2) != name
+            or name in {".", ".."}
+        ):
+            raise BoundOriginViolation(
+                "Bound clone requires the canonical GitHub repository URL."
+            )
+        if clone_dir is None:
+            raise ValueError("Bound clone requires a private clone directory.")
     if clone_dir is None:
         clone_dir = Path(tempfile.mkdtemp(prefix="audit-repos-"))
     dest = clone_dir / name
 
     try:
-        with _git_askpass_env(token) as env:
+        with _git_askpass_env(token, bound=bound) as env:
+            command = ["git"]
+            if bound:
+                command.extend(
+                    ["-c", "http.followRedirects=false", "-c", "credential.helper="]
+                )
+                if env is not None:
+                    env["GIT_CEILING_DIRECTORIES"] = str(clone_dir.resolve())
+            command.extend(["clone", "--depth", "1", "--quiet", clone_url, str(dest)])
             subprocess.run(
-                ["git", "clone", "--depth", "1", "--quiet", clone_url, str(dest)],
+                command,
+                cwd=clone_dir if bound else None,
                 check=True,
                 capture_output=True,
                 timeout=120,

@@ -95,7 +95,15 @@ def test_burndown_does_not_select_newer_unrelated_ghas(tmp_path, monkeypatch):
         '{"repo":{"repository_full_name":"owner/repo","dependabot":{}}}'
     )
     with refresh.pin_refresh_directory(identity(tmp_path)):
-        run_security_burndown_mode(SimpleNamespace(output_dir=".", username="user"))
+        run_security_burndown_mode(
+            SimpleNamespace(
+                output_dir=".",
+                username="user",
+                expected_ghas_sha256=__import__("hashlib")
+                .sha256(Path(f"ghas-alerts-user-{today}.json").read_bytes())
+                .hexdigest(),
+            )
+        )
     assert Path(f"security-burndown-user-{today}.json").exists()
 
 

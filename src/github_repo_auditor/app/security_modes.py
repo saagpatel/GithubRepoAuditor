@@ -205,7 +205,19 @@ def run_security_burndown_mode(args: Any) -> None:
         if bound:
             from github_repo_auditor.strict_json import load_unique_json
 
+            import hashlib
+            import re
+
+            expected_digest = getattr(args, "expected_ghas_sha256", None)
+            if not isinstance(expected_digest, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", expected_digest
+            ):
+                raise ValueError(
+                    "Bound burndown requires the exact report GHAS digest."
+                )
             ghas_bytes = publication_read(ghas_path)
+            if hashlib.sha256(ghas_bytes).hexdigest() != expected_digest:
+                raise ValueError("Bound burndown GHAS differs from the report.")
             ghas_data = load_unique_json(ghas_bytes)
         else:
             with ghas_path.open() as fh:

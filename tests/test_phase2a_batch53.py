@@ -1,6 +1,7 @@
 """Regression tests for complete cohorts and publication authority."""
 
 import json
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -105,7 +106,15 @@ def test_unavailable_report_is_recorded_but_burndown_refuses(tmp_path, monkeypat
         refresh.pin_refresh_directory(identity(tmp_path)),
         pytest.raises(SystemExit) as error,
     ):
-        run_security_burndown_mode(SimpleNamespace(output_dir=".", username="user"))
+        run_security_burndown_mode(
+            SimpleNamespace(
+                output_dir=".",
+                username="user",
+                expected_ghas_sha256=hashlib.sha256(
+                    Path(f"ghas-alerts-user-{today}.json").read_bytes()
+                ).hexdigest(),
+            )
+        )
     assert error.value.code == 2
     assert md.read_text() == "old"
 
@@ -131,7 +140,13 @@ def test_duplicate_ghas_input_does_not_replace_outputs(tmp_path, monkeypatch, pa
         refresh.pin_refresh_directory(identity(tmp_path)),
         pytest.raises(SystemExit) as error,
     ):
-        run_security_burndown_mode(SimpleNamespace(output_dir=".", username="user"))
+        run_security_burndown_mode(
+            SimpleNamespace(
+                output_dir=".",
+                username="user",
+                expected_ghas_sha256=hashlib.sha256(payload).hexdigest(),
+            )
+        )
     assert error.value.code == 1
     assert md.read_text() == "old md" and js.read_text() == "old json"
 

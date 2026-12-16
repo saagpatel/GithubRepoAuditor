@@ -4,7 +4,6 @@ import logging
 import sys
 from collections.abc import Callable
 
-import requests
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +53,9 @@ def bulk_fetch_repos(
     Replaces list_repos + get_languages in a single paginated query.
     on_progress(page, repos_so_far) — called per page.
     """
-    session = requests.Session()
+    from github_repo_auditor.bound_github import github_session
+
+    session = github_session()
     session.headers.update(
         {
             "Authorization": f"bearer {token}",

@@ -108,8 +108,9 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
 
-    with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
+    from github_repo_auditor.refresh_directory import write_refresh_text
+
+    write_refresh_text(path, json.dumps(_sanitize_for_json(report.to_dict()), indent=2))
 
     return path
 
@@ -192,8 +193,9 @@ def write_raw_metadata(report: AuditReport, output_dir: Path) -> Path:
     if report.preflight_summary:
         data["preflight_summary"] = report.preflight_summary
 
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
+    from github_repo_auditor.refresh_directory import write_refresh_text
+
+    write_refresh_text(path, json.dumps(data, indent=2))
 
     return path
 
@@ -227,8 +229,9 @@ def write_pcc_export(report: AuditReport, output_dir: Path) -> Path:
             }
         )
 
-    with open(path, "w") as f:
-        json.dump(records, f, indent=2)
+    from github_repo_auditor.refresh_directory import write_refresh_text
+
+    write_refresh_text(path, json.dumps(records, indent=2))
 
     return path
 
@@ -2294,8 +2297,9 @@ def write_markdown_report(
         _write_reconciliation_section(lines, report)
 
     content = "\n".join(lines)
-    with open(path, "w") as f:
-        f.write(content)
+    from github_repo_auditor.refresh_directory import write_refresh_text
+
+    write_refresh_text(path, content)
 
     return path
 

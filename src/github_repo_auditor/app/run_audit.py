@@ -192,6 +192,12 @@ def _normalize_profile_name(profile_name: str | None) -> str:
 
 
 def _run_main_audit_cycle(args, config_inspection) -> None:
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    if refresh_directory() is not None and (
+        not isinstance(args.token, str) or not args.token.strip()
+    ):
+        raise ValueError("Bound report requires GitHub authentication.")
     from github_repo_auditor.diagnostics import (
         format_preflight_summary,
         run_diagnostics,
@@ -1150,12 +1156,14 @@ def _write_report_outputs(
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.md"
         )
-        diff_md_path.write_text(format_diff_markdown(diff))
+        from github_repo_auditor.refresh_directory import write_refresh_text
+
+        write_refresh_text(diff_md_path, format_diff_markdown(diff))
         diff_json_path = (
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.json"
         )
-        diff_json_path.write_text(json.dumps(diff_dict, indent=2))
+        write_refresh_text(diff_json_path, json.dumps(diff_dict, indent=2))
         print_info(
             f"Diff: {len(diff.tier_changes)} tier changes, "
             f"{len([c for c in diff.score_changes if abs(c['delta']) > 0.05])} significant score changes"
@@ -1182,19 +1190,59 @@ def _write_report_outputs(
     trend_data = load_trend_data(selected_history_dir())
     score_history = load_repo_score_history(selected_history_dir())
     workbook_start = perf_counter()
-    excel_path = export_excel(
-        json_path,
+    excel_path = (
         output_dir
-        / f"audit-dashboard-{report.username}-{_date_str(report.generated_at)}.xlsx",
-        trend_data=trend_data,
-        diff_data=diff_dict,
-        score_history=score_history,
-        portfolio_profile=args.portfolio_profile,
-        collection=args.collection,
-        excel_mode=args.excel_mode,
-        truth_dir=output_dir,
-        reckoning_overlay=getattr(args, "reckoning_overlay", None),
+        / f"audit-dashboard-{report.username}-{_date_str(report.generated_at)}.xlsx"
     )
+    from github_repo_auditor.refresh_directory import (
+        publication_exists,
+        publication_read,
+        publish_refresh_outputs,
+        refresh_directory,
+    )
+
+    def build_workbook(source, destination, truth_dir):
+        return export_excel(
+            source,
+            destination,
+            trend_data=trend_data,
+            diff_data=diff_dict,
+            score_history=score_history,
+            portfolio_profile=args.portfolio_profile,
+            collection=args.collection,
+            excel_mode=args.excel_mode,
+            truth_dir=truth_dir,
+            reckoning_overlay=getattr(args, "reckoning_overlay", None),
+        )
+
+    if refresh_directory() is not None:
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory(prefix="ghra-report-") as private:
+            from github_repo_auditor.portfolio_truth_types import truth_latest_path
+            from github_repo_auditor.portfolio_truth_types import (
+                MAX_PORTFOLIO_TRUTH_BYTES,
+            )
+
+            source = Path(private) / json_path.name
+            report_bytes = publication_read(json_path)
+            source.write_bytes(report_bytes)
+            truth_path = truth_latest_path(output_dir)
+            truth_bytes = (
+                publication_read(truth_path, max_bytes=MAX_PORTFOLIO_TRUTH_BYTES)
+                if publication_exists(truth_path)
+                else None
+            )
+            if truth_bytes is not None:
+                (Path(private) / truth_path.name).write_bytes(truth_bytes)
+            rendered = Path(private) / excel_path.name
+            build_workbook(source, rendered, Path(private))
+            publish_refresh_outputs(
+                [(excel_path, rendered.read_bytes(), None)],
+                expected_inputs={json_path: report_bytes, truth_path: truth_bytes},
+            )
+    else:
+        build_workbook(json_path, excel_path, output_dir)
     report.runtime_breakdown["workbook_build_seconds"] = round(
         perf_counter() - workbook_start, 3
     )

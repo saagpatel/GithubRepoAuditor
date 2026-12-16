@@ -157,6 +157,10 @@ def test_bound_burndown_partial_write_exits_79(tmp_path, monkeypatch, capsys):
             ".",
             "--expected-refresh-output-identity",
             identity(tmp_path),
+            "--expected-ghas-sha256",
+            __import__("hashlib")
+            .sha256(Path(f"ghas-alerts-user-{today}.json").read_bytes())
+            .hexdigest(),
         ],
     )
     with pytest.raises(SystemExit) as error:

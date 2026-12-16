@@ -72,7 +72,9 @@ def guard_refresh_report_outputs(username: str | None = None):
     if _REFRESH.get() is None:
         yield
         return
-    state = [False, None]
+    from github_repo_auditor.bound_github import BoundOriginViolation
+
+    state = [False, None, {}, None]
     token = _REPORT_EFFECTS.set(state)
 
     def verify_ghas():
@@ -90,13 +92,14 @@ def guard_refresh_report_outputs(username: str | None = None):
 
     try:
         try:
-            yield
+            capture_report_destinations()
+            yield state
         except SystemExit as error:
             if error.code in (None, 0):
                 verify_ghas()
             raise
         verify_ghas()
-    except (Exception, SystemExit) as error:
+    except (Exception, SystemExit, BoundOriginViolation) as error:
         if isinstance(error, SystemExit) and error.code in (None, 0):
             raise
         if state[0] and not isinstance(error, RefreshOutputUncertain):
@@ -106,6 +109,46 @@ def guard_refresh_report_outputs(username: str | None = None):
         raise
     finally:
         _REPORT_EFFECTS.reset(token)
+
+
+def capture_report_destinations(*, history: bool = False) -> None:
+    """Bind existing report destinations before discovery and analysis."""
+    state = _REPORT_EFFECTS.get()
+    if state is None:
+        return
+    directory = _HISTORY.get() if history else _REFRESH.get()
+    if directory is None:
+        return
+    parent = Path("history") if history else Path(".")
+    for name in os.listdir(directory[0] if history else directory[1]):
+        fd = directory[0] if history else directory[1]
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not history and name == "history" and stat.S_ISDIR(info.st_mode):
+            fd = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory[1]
+            )
+            try:
+                state[3] = _descriptor_identity(fd)
+            finally:
+                os.close(fd)
+        if stat.S_ISREG(info.st_mode):
+            if info.st_nlink != 1:
+                raise ValueError("Bound report refuses linked destinations.")
+            state[2][parent / name] = [
+                info.st_dev,
+                info.st_ino,
+                info.st_uid,
+                info.st_gid,
+                info.st_mode,
+                info.st_nlink,
+                info.st_ctime_ns,
+            ]
+
+
+def verify_report_destination(path: Path) -> None:
+    state = _REPORT_EFFECTS.get()
+    if state is not None and publication_file_identity(path) != state[2].get(path):
+        raise ValueError("Bound report destination changed during analysis.")
 
 
 def mark_refresh_ghas_written(path: Path, content: bytes) -> None:
@@ -196,6 +239,7 @@ def pin_refresh_history():
         yield
         return
     require_refresh_directory()
+    created = False
     try:
         fd = os.open(
             "history", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=output[1]
@@ -203,6 +247,8 @@ def pin_refresh_history():
     except FileNotFoundError:
         try:
             os.mkdir("history", 0o700, dir_fd=output[1])
+            created = True
+            mark_refresh_report_outputs_started()
         except FileExistsError:
             # The subsequent no-follow directory open verifies the existing entry.
             pass
@@ -212,8 +258,15 @@ def pin_refresh_history():
         )
     token = None
     try:
+        state = _REPORT_EFFECTS.get()
+        if state is not None and (
+            (created and state[3] is not None)
+            or (not created and _descriptor_identity(fd) != state[3])
+        ):
+            raise ValueError("Bound report history directory changed.")
         token = _HISTORY.set((fd, _descriptor_identity(fd)))
         require_refresh_history()
+        capture_report_destinations(history=True)
         yield
     finally:
         if token is not None:
@@ -384,6 +437,7 @@ def stage_refresh_bytes(
     if parent_fd is None or not isinstance(name, str):
         raise ValueError("A pinned publication directory is required.")
     publication_exists(target)
+    verify_report_destination(target)
     directory = target.parent / (".ghra-publish-" + uuid4().hex)
     private_fd, _, _ = _stage_directory(directory, create=True)
     staged = directory / target.name
@@ -659,7 +713,7 @@ def publication_exists(path: Path) -> bool:
     return True
 
 
-def publication_read(path: Path) -> bytes:
+def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
     name, fd = publication_location(path)
     if fd is None:
         return path.read_bytes()
@@ -668,8 +722,19 @@ def publication_read(path: Path) -> bytes:
         info = os.fstat(opened)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("Bound refresh refuses linked or nonregular destinations.")
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise ValueError("Bound refresh input exceeds its size limit.")
         with os.fdopen(opened, "rb", closefd=False) as stream:
-            return stream.read()
+            content = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+        after = os.fstat(opened)
+        if (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_ctime_ns,
+        ) or (max_bytes is not None and len(content) > max_bytes):
+            raise ValueError("Bound refresh input changed or exceeded its size limit.")
+        return content
     finally:
         os.close(opened)
 
@@ -705,7 +770,11 @@ def publication_replace(source: Path, target: Path) -> None:
         if metadata_source is not None:
             name, fd = publication_location(metadata_source)
             verify_replacement_metadata(name, source_metadata, dir_fd=fd)
+    verify_report_destination(target)
     os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+    report_state = _REPORT_EFFECTS.get()
+    if report_state is not None:
+        report_state[2][target] = publication_file_identity(target)
     if staged is not None:
         staged.pop(source, None)
 

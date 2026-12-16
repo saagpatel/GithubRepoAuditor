@@ -103,7 +103,9 @@ def _make_session(
     from requests.adapters import HTTPAdapter
     from urllib3.util import Retry
 
-    s = requests.Session()
+    from github_repo_auditor.bound_github import github_session
+
+    s = github_session()
     s.headers.update(
         {
             "Accept": "application/vnd.github.v3+json",

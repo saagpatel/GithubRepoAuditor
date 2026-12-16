@@ -64,7 +64,7 @@ Multiple checkouts with unknown worktree state remain blocked. Context output
 is rendered from the pinned Git tree and publication verifies the repository and
 base before reserving the approval. Git environment overrides are refused.
 
-Deploy the producer with digest-bound proposal actions v8 before a client that
+Deploy the producer with digest-bound proposal actions v9 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository and explicitly select github.com for PR creation. The checkout must
@@ -168,7 +168,7 @@ and inspect the queue, receipt, and target again.
 
 ## Bound portfolio refresh
 
-Capability v8 also supports `--expected-refresh-output-identity
+Capability v9 also supports `--expected-refresh-output-identity
 DEV:INO:BIRTH_NS`. The caller must start each phase with the reviewed output
 directory as its working directory and pass `--output-dir .`. The supported
 phases are `report USER --ghas-alerts`, `security-burndown USER`, and
@@ -180,6 +180,16 @@ A bound refresh rejects additional actions and
 configuration options except boolean `skip_forks`, `skip_archived`,
 `verbose` and `summary`. Configuration is never implicitly loaded from the
 output directory.
+
+For a full refresh, pass `--emit-bound-ghas-digest-fd 3` to the report with
+descriptor 3 connected to a dedicated writable pipe. It emits one lowercase
+SHA-256 digest and newline after successful publication. Pass the exact digest
+as `--expected-ghas-sha256 HEX` to bound burndown. A missing or changed artifact
+is refused. After a report has succeeded, a failed handoff or later phase
+requires reconciliation. Bound GitHub requests require the canonical HTTPS
+API origin and reject redirects. Bound report outputs are staged privately and
+published through pinned directories. SQLite publication requires a closed
+database without sidecar files.
 
 The directory identity includes its native creation time. The process pins the
 directory and checks its name and identity before output operations. Truth

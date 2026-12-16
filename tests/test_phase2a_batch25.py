@@ -257,7 +257,7 @@ def test_bound_refresh_arguments_reject_extra_actions(tmp_path):
         str(tmp_path / "portfolio-catalog.yaml"),
     ]
     _validate_refresh_arguments(["report", "user", "--ghas-alerts", *flags])
-    _validate_refresh_arguments(["security-burndown", "user", *flags])
+    _validate_refresh_arguments(["security-burndown", "user", *flags, "--expected-ghas-sha256", "a" * 64])
     _validate_refresh_arguments(
         ["--portfolio-truth", "--portfolio-truth-include-security", "user", *flags]
     )

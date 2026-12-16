@@ -46,7 +46,9 @@ class GitHubClient:
     ) -> None:
         self.token = token
         self.cache = cache
-        self.session = requests.Session()
+        from github_repo_auditor.bound_github import github_session
+
+        self.session = github_session()
         self.session.headers.update(
             {
                 "Accept": "application/vnd.github.v3+json",

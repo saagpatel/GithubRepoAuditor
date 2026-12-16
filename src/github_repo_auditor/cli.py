@@ -145,8 +145,13 @@ def _utcnow() -> datetime:
 def _gh_auth_token() -> str | None:
     """Fall back to `gh auth token` if GITHUB_TOKEN env var is unset."""
     try:
+        from github_repo_auditor.bound_github import bound_github_active
+
+        command = ["gh", "auth", "token"]
+        if bound_github_active():
+            command.extend(["--hostname", "github.com"])
         result = subprocess.run(
-            ["gh", "auth", "token"],
+            command,
             capture_output=True,
             text=True,
             timeout=5,
@@ -556,6 +561,7 @@ def _build_report_subparser(subparsers: argparse._SubParsersAction) -> None:  # 
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _add_global_flags(p)
+    p.add_argument("--emit-bound-ghas-digest-fd", type=int, help=argparse.SUPPRESS)
     p.add_argument(
         "--expected-refresh-output-identity",
         metavar="DEV:INO:BIRTH_NS",
@@ -872,6 +878,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="output",
         help="Directory for output files (default: output/)",
     )
+    parser.add_argument("--emit-bound-ghas-digest-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument(
         "--expected-refresh-output-identity", metavar="DEV:INO:BIRTH_NS"
     )
@@ -1804,6 +1811,7 @@ def _build_security_burndown_subparser(subparsers: argparse._SubParsersAction) -
         help="Directory containing ghas-alerts-<username>-*.json (default: output/)",
     )
     p.add_argument("--expected-refresh-output-identity", metavar="DEV:INO:BIRTH_NS")
+    p.add_argument("--expected-ghas-sha256", help=argparse.SUPPRESS)
 
 
 def _build_security_gate_subparser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -2297,6 +2305,15 @@ def main() -> None:
         if matches and (len(matches) != 1 or matches[0] != flag_name):
             raise SystemExit("Bound proposals require full, unique option names.")
     flag = "--expected-refresh-output-identity"
+    refresh_binding = any(
+        arg == flag or arg.startswith(flag + "=") for arg in option_argv
+    )
+    if not refresh_binding and any(
+        arg.split("=", 1)[0]
+        in {"--emit-bound-ghas-digest-fd", "--expected-ghas-sha256"}
+        for arg in option_argv
+    ):
+        raise SystemExit("GHAS digest handoff requires a bound refresh.")
     if any(
         len(arg.split("=", 1)[0]) > 2
         and arg.startswith("--")
@@ -2311,6 +2328,11 @@ def main() -> None:
             pin_refresh_directory,
             validate_refresh_output_tree,
             pin_refresh_run_date,
+        )
+
+        from github_repo_auditor.bound_github import (
+            BoundOriginViolation,
+            pin_bound_github_origin,
         )
 
         try:
@@ -2328,12 +2350,30 @@ def main() -> None:
             dated = (
                 "--ghas-alerts" in bound_argv or bound_argv[0] == "security-burndown"
             )
+            digest_fd = None
+            if "--emit-bound-ghas-digest-fd" in bound_argv:
+                import fcntl
+                import stat
+
+                digest_fd = 3
+                if (
+                    not stat.S_ISFIFO(os.fstat(digest_fd).st_mode)
+                    or (fcntl.fcntl(digest_fd, fcntl.F_GETFL) & os.O_ACCMODE)
+                    != os.O_WRONLY
+                ):
+                    raise ValueError("Bound GHAS digest requires a writable pipe.")
+                os.set_inheritable(digest_fd, False)
             with (
+                pin_bound_github_origin()
+                if bound_argv[0] != "security-burndown"
+                else nullcontext(),
                 pin_refresh_directory(argv[index + 1]),
                 pin_refresh_run_date() if dated else nullcontext(),
             ):
                 validate_refresh_output_tree()
                 _main(bound_argv)
+        except BoundOriginViolation as error:
+            raise SystemExit(f"Bound refresh refused: {error}") from error
         except RefreshOutputUncertain as error:
             print(
                 f"Bound refresh outcome uncertain; reconcile output: {error}",
@@ -2357,6 +2397,8 @@ def _validate_refresh_arguments(argv: list[str]) -> list[str]:
         "--registry",
         "--registry-output",
         "--portfolio-report-output",
+        "--emit-bound-ghas-digest-fd",
+        "--expected-ghas-sha256",
     }
     switches = {
         "--ghas-alerts",
@@ -2374,7 +2416,13 @@ def _validate_refresh_arguments(argv: list[str]) -> list[str]:
                 raise ValueError("Invalid bound refresh arguments.")
             value = argv[i + 1]
             if (
-                arg not in {"--output-dir", "--expected-refresh-output-identity"}
+                arg
+                not in {
+                    "--output-dir",
+                    "--expected-refresh-output-identity",
+                    "--emit-bound-ghas-digest-fd",
+                    "--expected-ghas-sha256",
+                }
                 and not Path(value).is_absolute()
             ):
                 raise ValueError("Bound refresh input paths must be absolute.")
@@ -2415,6 +2463,23 @@ def _validate_refresh_arguments(argv: list[str]) -> list[str]:
         "--ghas-alerts" in modes or "--portfolio-truth" in modes
     ) and "--catalog" not in seen:
         raise ValueError("Bound refresh requires an explicit checkout catalog.")
+    if "--emit-bound-ghas-digest-fd" in seen:
+        if (
+            modes != {"--ghas-alerts"}
+            or options[options.index("--emit-bound-ghas-digest-fd") + 1] != "3"
+        ):
+            raise ValueError("Bound report requires dedicated digest descriptor 3.")
+    if "--expected-ghas-sha256" in seen:
+        value = options[options.index("--expected-ghas-sha256") + 1]
+        if (
+            modes
+            or len(positional) != 2
+            or positional[0] != "security-burndown"
+            or not re.fullmatch(r"[0-9a-f]{64}", value)
+        ):
+            raise ValueError("Invalid bound GHAS digest.")
+    elif len(positional) == 2 and positional[0] == "security-burndown":
+        raise ValueError("Bound burndown requires the report GHAS digest.")
     phase = (
         "security-burndown"
         if len(positional) == 2 and positional[0] == "security-burndown"
@@ -2480,6 +2545,12 @@ def _main(bound_argv: list[str] | None = None) -> None:
         is_legacy = False  # --serve / --help / empty: not a deprecated invocation
 
     _validate_bound_proposal_operation(args, parser)
+    if (
+        getattr(args, "expected_refresh_output_identity", None)
+        and getattr(args, "ghas_alerts", False)
+        and (not isinstance(args.token, str) or not args.token.strip())
+    ):
+        raise ValueError("Bound report requires GitHub authentication.")
     if getattr(args, "expected_refresh_output_identity", None):
         from github_repo_auditor.refresh_directory import refresh_checkout_config
         from github_repo_auditor import portfolio_truth_publish as publish
@@ -2724,8 +2795,24 @@ def _main(bound_argv: list[str] | None = None) -> None:
         pin_refresh_history,
     )
 
-    with pin_refresh_history(), guard_refresh_report_outputs(args.username):
+    with (
+        pin_refresh_history(),
+        guard_refresh_report_outputs(args.username) as report_state,
+    ):
         _run_main_audit_cycle(args, config_inspection)
+    if getattr(args, "emit_bound_ghas_digest_fd", None) is not None:
+        from github_repo_auditor.refresh_directory import RefreshOutputUncertain
+
+        try:
+            if report_state is None or report_state[1] is None:
+                raise ValueError("Bound report did not provide GHAS evidence.")
+            data = (report_state[1][1] + "\n").encode("ascii")
+            if os.write(args.emit_bound_ghas_digest_fd, data) != len(data):
+                raise OSError("Incomplete digest handoff.")
+        except (OSError, ValueError) as error:
+            raise RefreshOutputUncertain(
+                "Report digest handoff failed after publication."
+            ) from error
 
 
 if __name__ == "__main__":
