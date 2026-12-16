@@ -26,8 +26,16 @@ def parse_output_identity(value: str) -> dict[str, int | str]:
     return identity
 
 
+def _require_leaf(path: Path) -> None:
+    if path.name in {"", ".", ".."} or "\0" in path.name:
+        raise ValueError("Invalid proposal queue filename.")
+
+
 @contextmanager
 def pin_queue_directory(path: Path, expected: object = None):
+    _require_leaf(path)
+    if expected is not None and not valid_local_identity(expected):
+        raise ValueError("Invalid proposal output identity.")
     parent = path.parent
     if not parent.is_absolute() or str(parent.resolve(strict=True)) != str(parent):
         raise ValueError("Proposal output must be a canonical nonlinked directory.")
@@ -58,6 +66,7 @@ def pin_queue_directory(path: Path, expected: object = None):
 
 
 def verify_queue_directory(path: Path) -> None:
+    _require_leaf(path)
     pin = _PIN.get()
     if pin is not None and path.parent == pin[0]:
         if (
@@ -81,6 +90,7 @@ def require_queue_pin(path: Path) -> None:
 
 
 def queue_location(path: Path) -> tuple[str | Path, int | None]:
+    _require_leaf(path)
     pin = _PIN.get()
     if pin is not None and path.parent == pin[0]:
         verify_queue_directory(path)
@@ -89,6 +99,7 @@ def queue_location(path: Path) -> tuple[str | Path, int | None]:
 
 
 def output_identity(path: Path) -> dict[str, int | str]:
+    _require_leaf(path)
     pin = _PIN.get()
     if pin is not None and path.parent == pin[0]:
         verify_queue_directory(path)

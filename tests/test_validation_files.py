@@ -109,3 +109,23 @@ def test_linked_replacement_refused(tmp_path: Path, link):
         alias.symlink_to(path)
     with private_replacement_file(tmp_path) as (fd, _), pytest.raises(OSError):
         copy_replacement_metadata(alias, fd)
+
+
+def test_queue_leaf_and_expected_identity(tmp_path):
+    parent = tmp_path.resolve()
+    file = parent / "queue.json"
+    invalid = parent / ".."
+    expected = local_project_identity(str(parent))
+    with pytest.raises(ValueError), pin_queue_directory(invalid):
+        pytest.fail("invalid initial filename")
+    with pin_queue_directory(file, expected):
+        for check in (queue_location, verify_queue_directory, require_queue_pin):
+            with pytest.raises(ValueError):
+                check(invalid)
+        with (
+            pytest.raises(ValueError),
+            pin_queue_directory(file, dict(expected, version=2.0)),
+        ):
+            pytest.fail("nonintegral version type")
+        with pytest.raises(ValueError):
+            require_queue_pin(parent.parent / file.name)

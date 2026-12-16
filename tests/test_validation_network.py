@@ -156,3 +156,34 @@ def test_cursor_cannot_repeat():
             PARAMS,
             pagination="cursor",
         )
+
+
+def test_overlapping_origin_guards(monkeypatch):
+    from contextlib import ExitStack
+
+    monkeypatch.setattr(github, "GITHUB_API_BASE_URL", "https://api.github.com")
+    monkeypatch.delenv("GITHUB_API_BASE_URL", raising=False)
+    with ExitStack() as first, ExitStack() as second:
+        first.enter_context(github.pin_bound_github_origin())
+        second.enter_context(github.pin_bound_github_origin())
+        first.close()
+        assert isinstance(github.github_session(), github.BoundGitHubSession)
+    assert not github.bound_github_active()
+
+
+def test_authority_json_rejects_float_overflow():
+    assert load_unique_json(b"[1.25]") == [1.25]
+    with pytest.raises(ValueError):
+        load_unique_json(b"[1e999]")
+
+
+@pytest.mark.parametrize("extra", ["&hide_secret=", "&after=", "&extra="])
+def test_scope_cannot_hide_empty_values(extra):
+    link = URL + "?state=open&per_page=100&hide_secret=true&page=2" + extra
+
+    def get(url, params):
+        assert url == URL
+        return response([1], link=f'<{link}>; rel="next"')
+
+    with pytest.raises(ValueError):
+        fetch_bound_pages(get, URL, PARAMS)

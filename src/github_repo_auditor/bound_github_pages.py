@@ -16,7 +16,13 @@ def fetch_bound_pages(
 ):
     """Return a complete list, or None for an explicitly unavailable first page."""
     origin = urlsplit(url)
-    if origin.scheme != "https" or origin.netloc != "api.github.com" or origin.query:
+    if (
+        origin.scheme != "https"
+        or origin.netloc != "api.github.com"
+        or origin.query
+        or origin.fragment
+        or "\\" in url
+    ):
         raise ValueError("Invalid bound GitHub endpoint.")
     if pagination not in {"page", "cursor"}:
         raise ValueError("Invalid bound GitHub pagination mode.")
@@ -49,7 +55,12 @@ def fetch_bound_pages(
                 if not match or match[2] in links:
                     raise ValueError("Bound GitHub pagination is malformed.")
                 target = urlsplit(match[1])
-                query = parse_qs(target.query, strict_parsing=True)
+                query = parse_qs(
+                    target.query,
+                    strict_parsing=True,
+                    keep_blank_values=True,
+                    errors="strict",
+                )
                 locator = {}
                 for key in ("page", "after", "before"):
                     if key in query:

@@ -2,12 +2,13 @@
 
 import os
 from contextlib import contextmanager
-from threading import Event
+from threading import Lock
 from urllib.parse import urlsplit
 
 import requests
 
-_BOUND = Event()
+_LOCK = Lock()
+_ACTIVE_PINS = 0
 GITHUB_API_BASE_URL = os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")
 
 
@@ -42,13 +43,15 @@ def pin_bound_github_origin():
         raise BoundOriginViolation(
             "Bound refresh requires the canonical GitHub API origin."
         )
-    already_bound = _BOUND.is_set()
-    _BOUND.set()
+    # Workers share the guard and overlapping callers may exit out of order.
+    global _ACTIVE_PINS
+    with _LOCK:
+        _ACTIVE_PINS += 1
     try:
         yield
     finally:
-        if not already_bound:
-            _BOUND.clear()
+        with _LOCK:
+            _ACTIVE_PINS -= 1
 
 
 class _PreserveAuthorization(requests.auth.AuthBase):
@@ -74,8 +77,9 @@ class BoundGitHubSession(requests.Session):
 
 
 def bound_github_active() -> bool:
-    return _BOUND.is_set()
+    with _LOCK:
+        return _ACTIVE_PINS > 0
 
 
 def github_session():
-    return BoundGitHubSession() if _BOUND.is_set() else requests.Session()
+    return BoundGitHubSession() if bound_github_active() else requests.Session()
