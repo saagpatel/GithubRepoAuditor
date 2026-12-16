@@ -2232,11 +2232,16 @@ def main() -> None:
             "reset_prefs",
             "serve",
         )
-        if not getattr(args, "execute_proposals", False) or any(
-            (value := getattr(args, flag, None)) is not None
-            and value is not False
-            and value != ""
-            for flag in competing_modes
+        selected_subcommand = getattr(args, "_subcommand", None)
+        if (
+            selected_subcommand not in {None, "report"}
+            or not getattr(args, "execute_proposals", False)
+            or any(
+                (value := getattr(args, flag, None)) is not None
+                and value is not False
+                and value != ""
+                for flag in competing_modes
+            )
         ):
             parser.error(
                 "--expected-proposals-sha256 requires --execute-proposals as the sole selected operation"

@@ -94,7 +94,6 @@ def test_reject_proposal_transitions_and_persists(
 ) -> None:
     proposals_path = _seed(tmp_path)
     _run(monkeypatch, tmp_path, "--reject-proposal", "context-pr:owner/MyRepo")
-
     assert "Rejected proposal" in capsys.readouterr().err
     assert load_proposals(proposals_path)[0].status == STATUS_REJECTED
 
@@ -136,8 +135,10 @@ def test_reject_approved_refuses_reserved_receipt(
     record_approval(proposals_path, approved[0])
     reserve_approval(proposals_path, approved[0])
 
-    _run(monkeypatch, tmp_path, "--reject-proposal", "context-pr:owner/MyRepo")
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, "--reject-proposal", "context-pr:owner/MyRepo")
 
+    assert exc.value.code == 2
     assert "reserved or consumed" in capsys.readouterr().err
     assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
 
@@ -155,7 +156,9 @@ def test_failed_initial_approval_save_rolls_back_receipt(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals.save_proposals", fail_save
     )
-    _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    assert exc.value.code == 2
     assert "simulated queue save failure" in capsys.readouterr().err
     assert load_proposals(proposals_path)[0].status == STATUS_PENDING
     with pytest.raises(ProposalApprovalError):
@@ -185,7 +188,9 @@ def test_failed_reapproval_save_preserves_previous_valid_receipt(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals.save_proposals", fail_save
     )
-    _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    assert exc.value.code == 2
     assert "simulated queue save failure" in capsys.readouterr().err
     assert load_proposals(proposals_path)[0] == previous
     assert read_approval_receipt(proposals_path, previous.proposal_id) == receipt_before
@@ -193,6 +198,53 @@ def test_failed_reapproval_save_preserves_previous_valid_receipt(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals.save_proposals", original_save
     )
+
+
+def test_failed_withdrawal_save_is_nonzero_and_preserves_approval(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    queue = _seed(tmp_path)
+    _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
+    proposal = load_proposals(queue)[0]
+    receipt = read_approval_receipt(queue, proposal.proposal_id)
+
+    def fail_save(*args, **kwargs):
+        raise OSError("simulated withdrawal save failure")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals.save_proposals", fail_save
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
+    assert exc.value.code == 2
+    assert "simulated withdrawal save failure" in capsys.readouterr().err
+    assert load_proposals(queue)[0] == proposal
+    assert read_approval_receipt(queue, proposal.proposal_id) == receipt
+    require_recorded_approval(queue, proposal)
+
+
+def test_digest_execution_cannot_start_serve_subcommand(monkeypatch, capsys) -> None:
+    from github_repo_auditor.cli import main
+
+    serve_calls = []
+    monkeypatch.setattr("github_repo_auditor.cli._run_serve_mode", serve_calls.append)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "serve",
+            "--execute-proposals",
+            "--expected-proposals-sha256",
+            "invalid",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "sole selected operation" in capsys.readouterr().err
+    assert serve_calls == []
 
 
 def test_expected_digest_is_checked_before_empty_queue_early_return(
@@ -365,7 +417,9 @@ def test_approve_unknown_proposal_warns_and_leaves_queue(
     monkeypatch, tmp_path, capsys
 ) -> None:
     proposals_path = _seed(tmp_path)
-    _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/Ghost")
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/Ghost")
+    assert exc.value.code == 2
 
     # Unknown id is surfaced, not a crash; the queue is untouched.
     capsys.readouterr()

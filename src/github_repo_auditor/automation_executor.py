@@ -109,43 +109,67 @@ def _dirty_worktree(repo_path: Path, runner: CommandRunner) -> bool:
     return bool(result.stdout.strip())
 
 
-def _github_slug_from_remote(remote: str) -> str | None:
+def _github_push_target(remote: str) -> tuple[str, str] | None:
     value = remote.strip()
-    if value.startswith("git@"):
-        host_and_path = value[4:]
-        if ":" not in host_and_path:
+    if value.startswith("https://") or value.startswith("ssh://"):
+        try:
+            parsed = urlparse(value)
+            port = parsed.port
+        except ValueError:
             return None
-        host, path = host_and_path.split(":", 1)
-    else:
-        parsed = urlparse(value)
-        host = parsed.hostname or ""
+        if (
+            parsed.hostname is None
+            or parsed.hostname.lower() != "github.com"
+            or port is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        if parsed.scheme == "https":
+            if parsed.username or parsed.password:
+                return None
+            transport = "https"
+        elif parsed.scheme == "ssh" and parsed.username == "git":
+            transport = "ssh"
+        else:
+            return None
         path = parsed.path
-    if host.lower() != "github.com":
+    elif value.lower().startswith("git@github.com:"):
+        transport = "ssh"
+        path = value.split(":", 1)[1]
+    else:
         return None
     slug = path.strip("/")
     if slug.endswith(".git"):
         slug = slug[:-4]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
+        return None
     parts = slug.split("/")
-    return "/".join(parts) if len(parts) == 2 and all(parts) else None
+    if any(part in {".", ".."} for part in parts):
+        return None
+    slug = "/".join(parts)
+    if transport == "https":
+        return slug, f"https://github.com/{slug}.git"
+    return slug, f"git@github.com:{slug}.git"
 
 
 def _push_destination_matches(
     repo_path: Path, approved_slug: str, runner: CommandRunner
-) -> tuple[bool, str]:
+) -> tuple[str | None, str]:
     result = runner(
         ["git", "remote", "get-url", "--push", "--all", "origin"], repo_path
     )
     if result.returncode != 0:
-        return False, "could not read origin push destination"
+        return None, "could not read origin push destination"
     destinations = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    slugs = [_github_slug_from_remote(destination) for destination in destinations]
+    targets = [_github_push_target(destination) for destination in destinations]
     if (
-        len(slugs) != 1
-        or slugs[0] is None
-        or slugs[0].casefold() != approved_slug.casefold()
+        len(targets) != 1
+        or targets[0] is None
+        or targets[0][0].casefold() != approved_slug.casefold()
     ):
-        return False, "origin push destination does not match the approved repository"
-    return True, ""
+        return None, "origin push destination does not match the approved repository"
+    return targets[0][1], ""
 
 
 def execute_context_pr(
@@ -177,14 +201,20 @@ def execute_context_pr(
 
     if not plan.has_git:
         return ExecutionResult(proposal.proposal_id, "skipped", "no-git-repo")
-    if not plan.repo_full_name:
+    if not proposal.repo_full_name:
         raise AutomationExecutionError(
-            "context-PR plan is missing the approved GitHub repository target"
+            "approved context-PR proposal is missing its GitHub repository target"
         )
-    matches, reason = _push_destination_matches(
-        plan.repo_path, plan.repo_full_name, runner
+    if plan.repo_full_name.casefold() != proposal.repo_full_name.casefold():
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "execution plan repository does not match the approved proposal target",
+        )
+    push_destination, reason = _push_destination_matches(
+        plan.repo_path, proposal.repo_full_name, runner
     )
-    if not matches:
+    if push_destination is None:
         return ExecutionResult(proposal.proposal_id, "failed", reason)
 
     planned = [
@@ -192,8 +222,8 @@ def execute_context_pr(
         "<apply managed-context change>",
         "git add -A",
         f"git commit -m {plan.commit_message!r}",
-        f"git push -u origin {branch}",
-        f"gh pr create --repo {plan.repo_full_name} --base {default_branch} --head {branch} ...",
+        f"git push {push_destination} {branch}:refs/heads/{branch}",
+        f"gh pr create --repo {proposal.repo_full_name} --base {default_branch} --head {branch} ...",
     ]
 
     if _dirty_worktree(plan.repo_path, runner):
@@ -235,7 +265,12 @@ def execute_context_pr(
     for args in (
         ["git", "add", "-A"],
         ["git", "commit", "-m", plan.commit_message],
-        ["git", "push", "-u", "origin", branch],
+        [
+            "git",
+            "push",
+            push_destination,
+            f"{branch}:refs/heads/{branch}",
+        ],
     ):
         result = runner(args, plan.repo_path)
         if result.returncode != 0:
@@ -249,7 +284,7 @@ def execute_context_pr(
             "pr",
             "create",
             "--repo",
-            plan.repo_full_name,
+            proposal.repo_full_name,
             "--base",
             default_branch,
             "--head",

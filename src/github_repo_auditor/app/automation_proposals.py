@@ -107,9 +107,9 @@ def run_automation_proposals_mode(args) -> None:
                         print_warning(
                             f"{exc}; approval receipt rollback also failed: {rollback_error}"
                         )
-                        return
+                        raise SystemExit(2) from rollback_error
                 print_warning(str(exc))
-                return
+                raise SystemExit(2) from exc
         print_info(label)
         return
 

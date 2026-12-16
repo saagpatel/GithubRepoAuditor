@@ -124,6 +124,70 @@ def test_context_pr_rejects_changed_push_destination_before_mutation(
     ]
 
 
+def test_context_pr_rejects_plan_for_another_approved_repo(tmp_path: Path) -> None:
+    runner = FakeRunner(
+        {("git", "remote"): CommandResult(0, "git@github.com:other/Repo.git\n")}
+    )
+    result = execute_context_pr(
+        _approved(),
+        _plan(tmp_path, [], repo_full_name="other/Repo"),
+        dry_run=False,
+        runner=runner,
+    )
+    assert result.outcome == "failed"
+    assert "plan repository" in result.detail
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize(
+    ("remote", "outcome"),
+    [
+        ("https://github.com/owner/Repo.git", "dry-run"),
+        ("git@github.com:owner/Repo.git", "dry-run"),
+        ("ssh://git@github.com/owner/Repo.git", "dry-run"),
+        ("//github.com/owner/Repo.git", "failed"),
+        ("/tmp/owner/Repo.git", "failed"),
+        ("file:///tmp/owner/Repo.git", "failed"),
+        ("git://github.com/owner/Repo.git", "failed"),
+        ("https://github.com/owner/Repo.git?other=1", "failed"),
+    ],
+)
+def test_context_pr_accepts_only_explicit_github_transports(
+    tmp_path: Path, remote: str, outcome: str
+) -> None:
+    runner = FakeRunner({("git", "remote"): CommandResult(0, remote + "\n")})
+    result = execute_context_pr(_approved(), _plan(tmp_path, []), runner=runner)
+    assert result.outcome == outcome
+    assert not any(args[:2] == ["git", "checkout"] for args in runner.command_args)
+
+
+def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> None:
+    calls = []
+    checked_out = False
+
+    def conditional_remote(args, cwd):
+        nonlocal checked_out
+        calls.append(list(args))
+        if args[:3] == ["git", "remote", "get-url"]:
+            target = "other/Repo" if checked_out else "owner/Repo"
+            return CommandResult(0, f"git@github.com:{target}.git\n")
+        if args[:2] == ["git", "checkout"]:
+            checked_out = True
+        return CommandResult(0)
+
+    result = execute_context_pr(
+        _approved(), _plan(tmp_path, []), dry_run=False, runner=conditional_remote
+    )
+    assert result.outcome == "applied"
+    assert [
+        "git",
+        "push",
+        "git@github.com:owner/Repo.git",
+        "auto/context-repo:refs/heads/auto/context-repo",
+    ] in calls
+    assert not any(args[:3] == ["git", "push", "origin"] for args in calls)
+
+
 def test_executors_reject_approval_for_a_different_action(tmp_path: Path) -> None:
     runner = FakeRunner()
     callback_calls = []
@@ -334,7 +398,12 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
         ["git", "checkout", "-b", "auto/context-repo"],
         ["git", "add", "-A"],
         ["git", "commit", "-m", "docs: refresh managed context block"],
-        ["git", "push", "-u", "origin", "auto/context-repo"],
+        [
+            "git",
+            "push",
+            "git@github.com:owner/Repo.git",
+            "auto/context-repo:refs/heads/auto/context-repo",
+        ],
         [
             "gh",
             "pr",
@@ -477,6 +546,25 @@ def test_catalog_seed_apply_writes_only_missing_fields(tmp_path: Path) -> None:
     assert "path_confidence: high" in text
     assert "purpose: existing" in text  # never overwritten
     assert "should-not-overwrite" not in text
+
+
+def test_catalog_seed_does_not_mutate_yaml_alias_sibling(tmp_path: Path) -> None:
+    import yaml
+
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "repos:\n  Repo: &shared\n    purpose: existing\n  Other: *shared\n"
+    )
+    result = execute_catalog_seed(
+        _approved(ACTION_CATALOG_SEED),
+        catalog_path=catalog,
+        seeds={"Repo": {"path_confidence": "high"}},
+        dry_run=False,
+    )
+    assert result.outcome == "applied"
+    repos = yaml.safe_load(catalog.read_text())["repos"]
+    assert repos["Repo"]["path_confidence"] == "high"
+    assert repos["Other"] == {"purpose": "existing"}
 
 
 # --- mark_executed lifecycle ----------------------------------------------

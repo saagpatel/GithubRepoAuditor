@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import copy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -381,11 +382,18 @@ def _merge_catalog_seeds(
     repos = data.setdefault("repos", {})
     if not isinstance(repos, dict):
         repos = {}
-        data["repos"] = repos
+    # Isolate the catalog section from any YAML alias elsewhere in the file.
+    repos = copy.deepcopy(repos)
+    data["repos"] = repos
     for repo_key, seed in seeds.items():
         existing = repos.get(repo_key)
         if not isinstance(existing, dict):
             existing = {}
+        else:
+            # YAML anchors can make separate repository entries share the same
+            # mapping object. Copy the approved entry before filling fields so
+            # sibling catalog keys never inherit this proposal's mutation.
+            existing = copy.deepcopy(existing)
         for field_name, value in seed.items():
             if value and not existing.get(field_name):
                 existing[field_name] = value
