@@ -1546,7 +1546,10 @@ def _build_truth_project(
 
     project_path: Path | None = raw_project.get("project_path")
     has_git = bool(raw_project["has_git"])
-    derived_readme_char_count = _derive_readme_char_count(project_path, has_git)
+    proposal_snapshot = bounded_discovery_active()
+    derived_readme_char_count = (
+        0 if proposal_snapshot else _derive_readme_char_count(project_path, has_git)
+    )
     raw_context_quality = raw_project["context_quality"]
     context_quality = _catalog_supported_context_quality(
         raw_context_quality,
@@ -1765,9 +1768,15 @@ def _build_truth_project(
         )
 
     # ── Strict local-filesystem signals (Sprint 8.2) ─────────────────────────
-    derived_has_tests = _derive_has_tests(project_path, has_git)
-    derived_has_ci = _derive_has_ci(project_path, has_git)
-    derived_has_license = _derive_has_license(project_path, has_git)
+    derived_has_tests = (
+        False if proposal_snapshot else _derive_has_tests(project_path, has_git)
+    )
+    derived_has_ci = (
+        False if proposal_snapshot else _derive_has_ci(project_path, has_git)
+    )
+    derived_has_license = (
+        False if proposal_snapshot else _derive_has_license(project_path, has_git)
+    )
     derived_release_count: int | None = None
     if release_count_by_name is not None:
         derived_release_count = release_count_by_name.get(raw_project["name"])
@@ -1837,7 +1846,7 @@ def _build_truth_project(
         else None
     )
     checkout_authority = raw_project.get("checkout_authority")
-    topology_only = bounded_discovery_active()
+    topology_only = proposal_snapshot and bool(raw_project["has_git"])
     # Proposal discovery deliberately excludes worktree observations. In particular,
     # git status can invoke repository-configured filters and filesystem monitors.
     # Do not expand a bounded observation while materializing its snapshot.

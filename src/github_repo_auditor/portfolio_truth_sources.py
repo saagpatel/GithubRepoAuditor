@@ -15,7 +15,11 @@ from urllib.parse import urlparse
 
 from github_repo_auditor.notion_registry import load_notion_project_context
 from github_repo_auditor.portfolio_catalog import group_entry_for_path
-from github_repo_auditor.portfolio_context_contract import analyze_project_context
+from github_repo_auditor.portfolio_context_contract import (
+    ContextAnalysis,
+    analyze_project_context,
+    choose_primary_context_file,
+)
 from github_repo_auditor.portfolio_truth_types import (
     CHECKOUT_COLLISION_SCHEMA_VERSION,
     CHECKOUT_COLLISION_SUMMARY_SCHEMA_VERSION,
@@ -1065,18 +1069,64 @@ def _inspect_project_dir(
 ) -> dict[str, Any]:
     relative_path = project_path.relative_to(workspace_root).as_posix()
     group_entry = group_entry_for_path(relative_path, catalog_data)
-    context_files = _collect_context_files(project_path)
-    stack = _detect_stack(project_path)
     git_facts = _gather_git_facts(project_path)
     checkout_observation = (
         _observe_checkout(project_path, workspace_root=workspace_root)
         if git_facts.get("has_git")
         else {}
     )
-    last_activity = git_facts.get("last_commit_at") or _latest_meaningful_mtime(
-        project_path
-    )
-    context_analysis = analyze_project_context(project_path, context_files)
+    if _BOUNDED_DISCOVERY.get():
+        # Proposal snapshots need identity and authority, not an assessment of
+        # live files. Select the primary file from the committed tree only.
+        context_files = []
+        if git_facts.get("has_git") and checkout_observation.get("state") == "observed":
+            try:
+                entries = _git_read(
+                    project_path, "ls-tree", "HEAD", "--", "AGENTS.md", "CLAUDE.md"
+                )
+                context_files = [
+                    line.split("\t", 1)[1]
+                    for line in entries.splitlines()
+                    if line.startswith(("100644 blob ", "100755 blob "))
+                    and "\t" in line
+                ]
+            except (OSError, ValueError, subprocess.SubprocessError):
+                checkout_observation = {"state": "unknown"}
+        stack = ["Unknown"]
+        last_activity = git_facts.get("last_commit_at")
+        context_analysis = ContextAnalysis(
+            context_quality="none",
+            primary_context_file=choose_primary_context_file(context_files),
+            project_summary_present=False,
+            current_state_present=False,
+            stack_present=False,
+            run_instructions_present=False,
+            known_risks_present=False,
+            next_recommended_move_present=False,
+            missing_fields=[],
+            supporting_context_files=[],
+        )
+        tool_provenance = (
+            str(group_entry.get("tool_provenance", "") or "").strip().lower()
+        )
+        if not tool_provenance:
+            tool_provenance = (
+                "codex"
+                if "AGENTS.md" in context_files
+                else "claude-code"
+                if "CLAUDE.md" in context_files
+                else "unknown"
+            )
+    else:
+        context_files = _collect_context_files(project_path)
+        stack = _detect_stack(project_path)
+        last_activity = git_facts.get("last_commit_at") or _latest_meaningful_mtime(
+            project_path
+        )
+        context_analysis = analyze_project_context(project_path, context_files)
+        tool_provenance = _infer_tool_provenance(
+            project_path, group_entry, context_files
+        )
 
     return {
         "name": project_path.name.strip(),
@@ -1100,9 +1150,7 @@ def _inspect_project_dir(
         "supporting_context_files": context_analysis.supporting_context_files,
         "stack": stack,
         "last_meaningful_activity_at": last_activity,
-        "inferred_tool_provenance": _infer_tool_provenance(
-            project_path, group_entry, context_files
-        ),
+        "inferred_tool_provenance": tool_provenance,
         "_checkout_observation": checkout_observation,
         "now": now,
     }

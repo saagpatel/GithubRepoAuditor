@@ -752,6 +752,18 @@ def test_execute_discovery_never_runs_checkout_helpers(
         check=True,
         capture_output=True,
     )
+    external_readme = tmp_path / "external-readme"
+    external_readme.write_text("private fixture")
+    (other / "README.md").unlink()
+    (other / "README.md").symlink_to(external_readme)
+    original_open = Path.open
+
+    def guarded_open(path, *args, **kwargs):
+        if path.resolve() == external_readme:
+            pytest.fail("Bounded discovery opened a linked external README")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
     sentinel = tmp_path / "helper-ran"
     helper = tmp_path / "filter.sh"
     helper.write_text(f"touch '{sentinel}'\ncat\n")
@@ -967,3 +979,70 @@ def test_execute_processes_valid_sibling_but_reports_unbound_approval(
     statuses = {p.proposal_id: p.status for p in load_proposals(queue)}
     assert statuses[unbound.proposal_id] == STATUS_APPROVED
     assert statuses[valid.proposal_id] == ("executed" if apply else STATUS_APPROVED)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"action_type": "unknown"},
+        {"display_name": "Other", "repo_full_name": "owner/Other"},
+    ],
+)
+def test_approve_invalid_row_preserves_existing_receipt(monkeypatch, tmp_path, change):
+    from dataclasses import replace
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    original = load_proposals(queue)[0]
+    record_approval(queue, original)
+    receipt = read_approval_receipt(queue, original.proposal_id)
+    save_proposals(queue, [replace(original, **change)])
+    before = queue.read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, "--approve-proposal", original.proposal_id)
+    assert exc.value.code == 2
+    assert queue.read_bytes() == before
+    assert read_approval_receipt(queue, original.proposal_id) == receipt
+
+
+def test_catalog_seed_non_git_uses_only_selected_catalog(monkeypatch, tmp_path):
+    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
+
+    monkeypatch.chdir(tmp_path)
+    default = tmp_path / "config" / "portfolio-catalog.yaml"
+    default.parent.mkdir()
+    default.write_text("repos:\n  Local:\n    owner: forbidden-default-owner\n")
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("Local project\n")
+    catalog = tmp_path / "custom.yaml"
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    digest = hashlib.sha256(queue.read_bytes()).hexdigest()
+    _run(
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--apply",
+        "--catalog",
+        str(catalog),
+        "--workspace-root",
+        str(workspace),
+        "--expected-proposals-sha256",
+        digest,
+    )
+    assert load_proposals(queue)[0].status == "executed"
+    assert catalog.exists()
+    assert "forbidden-default-owner" not in catalog.read_text()
+    assert "forbidden-default-owner" in default.read_text()

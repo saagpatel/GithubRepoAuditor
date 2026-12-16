@@ -38,6 +38,7 @@ def run_automation_proposals_mode(args) -> None:
         read_regular_queue_snapshot,
         reject_proposal,
         record_approval,
+        require_approved,
         read_approval_receipt,
         restore_approval_receipt,
         proposal_queue_lock,
@@ -93,10 +94,6 @@ def run_automation_proposals_mode(args) -> None:
                 target_id = (
                     getattr(args, "approve_proposal", None) or args.reject_proposal
                 )
-                receipt_snapshot = read_approval_receipt(
-                    locked_queue_path, target_id, queue_key=queue_key
-                )
-                receipt_snapshot_captured = True
                 if getattr(args, "approve_proposal", None):
                     updated = approve_proposal(
                         proposals,
@@ -104,11 +101,16 @@ def run_automation_proposals_mode(args) -> None:
                         approved_by="local-operator",
                         approved_at=now,
                     )
-                    revoke_approval(
-                        locked_queue_path, args.approve_proposal, queue_key=queue_key
-                    )
                     approved = next(
                         p for p in updated if p.proposal_id == args.approve_proposal
+                    )
+                    require_approved(approved)
+                    receipt_snapshot = read_approval_receipt(
+                        locked_queue_path, target_id, queue_key=queue_key
+                    )
+                    receipt_snapshot_captured = True
+                    revoke_approval(
+                        locked_queue_path, args.approve_proposal, queue_key=queue_key
                     )
                     catalog_path = (
                         Path(args.catalog)
@@ -126,6 +128,10 @@ def run_automation_proposals_mode(args) -> None:
                     updated = reject_proposal(
                         proposals, args.reject_proposal, rejected_at=now
                     )
+                    receipt_snapshot = read_approval_receipt(
+                        locked_queue_path, target_id, queue_key=queue_key
+                    )
+                    receipt_snapshot_captured = True
                     revoke_approval(
                         locked_queue_path, args.reject_proposal, queue_key=queue_key
                     )
@@ -302,7 +308,7 @@ def run_automation_proposals_mode(args) -> None:
         with bounded_proposal_discovery():
             build_result = build_portfolio_truth_snapshot(
                 workspace_root=workspace_root,
-                catalog_path=catalog_path if catalog_path.exists() else None,
+                catalog_path=catalog_path,
                 legacy_registry_path=legacy_registry_path,
                 include_notion=False,
             )
