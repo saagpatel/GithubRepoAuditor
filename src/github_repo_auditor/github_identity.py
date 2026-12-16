@@ -17,6 +17,20 @@ def valid_github_id(value: object) -> bool:
     )
 
 
+def supported_branch_name(value: str) -> bool:
+    """Conservative Git ref subset supported by every publication step."""
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]*", value) is not None
+        and ".." not in value
+        and value != "HEAD"
+        and all(
+            part and not part.startswith(".") and not part.endswith((".", ".lock"))
+            for part in value.split("/")
+        )
+    )
+
+
 def _require_slug(slug: str) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug) or any(
         part in {".", ".."} for part in slug.split("/")
@@ -69,11 +83,7 @@ def github_repository_id(slug: str, cwd: Path, runner) -> str:
 
 def require_github_ref(slug: str, ref: str, oid: str, cwd: Path, runner) -> None:
     _require_slug(slug)
-    if (
-        not re.fullmatch(r"[A-Za-z0-9._/-]+", ref)
-        or ".." in ref
-        or any(not part or part in {".", ".."} for part in ref.split("/"))
-    ):
+    if not supported_branch_name(ref):
         raise ValueError("Invalid GitHub branch name.")
     data = _github_json(
         f"repos/{slug}/git/ref/heads/{ref}",

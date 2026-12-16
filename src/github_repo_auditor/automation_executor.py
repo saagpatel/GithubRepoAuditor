@@ -40,6 +40,7 @@ from github_repo_auditor.github_identity import (
     github_repository_id,
     require_github_pull,
     require_github_ref,
+    supported_branch_name,
 )
 from github_repo_auditor.portfolio_context_recovery import (
     validate_managed_context_inputs,
@@ -52,7 +53,6 @@ PROTECTED_BRANCHES = frozenset({"main", "master"})
 
 # A safe feature-branch name: alphanumeric/dot/underscore first char (never a
 # leading '-', which git/gh would parse as a flag), then word/./_/-/ characters.
-_SAFE_BRANCH = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]*$")
 
 _GIT_TIMEOUT_SECONDS = 120
 _PUSH_REMOTE = "ghra-approved-push"
@@ -322,6 +322,10 @@ def _publish_context_commit(
     verify_remote: Callable[[], None] | None = None,
 ) -> CommandResult:
     """Publish from private Git metadata, independent of checkout configuration."""
+    if not supported_branch_name(default_branch) or not supported_branch_name(branch):
+        return CommandResult(
+            1, stderr="Unsupported Git branch name; publication refused."
+        )
     try:
         validate_checkout_git_environment()
         if any(
@@ -648,15 +652,16 @@ def _execute_context_pr(
     if not dry_run and before_mutation is None:
         raise AutomationExecutionError("Apply requires the queue-backed workflow.")
 
-    branch = plan.branch_name.strip()
-    default_branch = plan.default_branch.strip()
+    branch = plan.branch_name
+    default_branch = plan.default_branch
     if not branch:
         raise AutomationExecutionError("branch_name must be non-empty")
     if not default_branch:
         raise AutomationExecutionError("default_branch must be non-empty")
-    if not _SAFE_BRANCH.match(branch):
-        # Rejects leading '-' (flag injection into git/gh) and whitespace.
-        raise AutomationExecutionError(f"unsafe branch name {branch!r}")
+    if not supported_branch_name(branch) or not supported_branch_name(default_branch):
+        raise AutomationExecutionError(
+            "Unsupported Git branch name; publication refused."
+        )
     if branch.lower() in PROTECTED_BRANCHES or branch.lower() == default_branch.lower():
         raise AutomationExecutionError(
             f"refusing to commit automation onto protected/default branch {branch!r}"

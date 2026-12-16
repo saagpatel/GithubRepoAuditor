@@ -233,6 +233,47 @@ def _candidate(
     )
 
 
+@pytest.mark.parametrize("status", ["pending", "rejected", "approved", "executed"])
+@pytest.mark.parametrize("observable", [False, True])
+def test_regeneration_preserves_decisions_and_known_identity(
+    tmp_path, monkeypatch, status, observable
+):
+    from dataclasses import replace
+    from github_repo_auditor import automation_proposals as module
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    candidate = AutomationCandidate("Local", "", "active", "high", "standard", str(old))
+    original = replace(
+        module.proposal_for_candidate(
+            candidate, module.ACTION_CATALOG_SEED, created_at=NOW
+        ),
+        status=status,
+        rejected_at="decision" if status == "rejected" else "",
+    )
+    candidate = replace(candidate, local_project_path=str(new))
+    if not observable:
+
+        def unavailable(path):
+            raise OSError("unavailable")
+
+        monkeypatch.setattr(module, "local_project_identity", unavailable)
+    result = module.build_automation_proposals(
+        [candidate],
+        action_type=module.ACTION_CATALOG_SEED,
+        created_at=NOW,
+        existing=[original],
+    )[0]
+    if status == "pending" and observable:
+        assert (
+            result.local_project_path == str(new)
+            and result.local_project_identity != original.local_project_identity
+        )
+    else:
+        assert result == original
+
+
 # --- ids + single-proposal construction ------------------------------------
 
 

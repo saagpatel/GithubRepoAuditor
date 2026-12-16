@@ -763,7 +763,8 @@ def build_automation_proposals(
                             or previous.local_project_identity
                             != proposal.local_project_identity
                         )
-                        and previous.status in {STATUS_PENDING, STATUS_REJECTED}
+                        and previous.status == STATUS_PENDING
+                        and proposal.local_project_identity is not None
                     ):
                         merged[index] = proposal
                         break

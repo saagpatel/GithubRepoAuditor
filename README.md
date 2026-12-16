@@ -281,6 +281,10 @@ reconciliation. A pending proposal with a known repository ID cannot be
 reapproved for a different ID. Reject the old proposal and arrange a separately
 reviewed replacement if the repository has changed. The automatic generator
 does not recreate rejected proposals.
+
+Context publication supports a conservative subset of Git branch names.
+Names containing characters such as `+` are refused during preview and before
+any reservation or push. Branch names must also satisfy Git ref restrictions.
 Regenerate or verify it with:
 
 ```bash

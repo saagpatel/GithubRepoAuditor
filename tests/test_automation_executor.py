@@ -724,6 +724,44 @@ def test_context_pr_refuses_empty_default_branch(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(
+    "name", ["release+stable", "a..b", "a/.hidden", "a.lock", "a//b", " main", "main "]
+)
+def test_unsupported_default_ref_refuses_before_any_effect(tmp_path, dry_run, name):
+    runner = FakeRunner()
+    reservations = []
+    with pytest.raises(AutomationExecutionError, match="Unsupported Git branch"):
+        execute_context_pr(
+            _approved(),
+            _plan(tmp_path, [], default_branch=name),
+            dry_run=dry_run,
+            runner=runner,
+            before_mutation=lambda: reservations.append(True),
+        )
+    assert not runner.calls and not reservations
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_supported_slash_default_ref_runs_full_sequence(tmp_path, dry_run):
+    runner = FakeRunner()
+    reservations = []
+    result = execute_context_pr(
+        _approved(),
+        _plan(tmp_path, [], default_branch="release/stable"),
+        dry_run=dry_run,
+        runner=runner,
+        before_mutation=lambda: reservations.append(True),
+    )
+    assert result.outcome == ("dry-run" if dry_run else "applied")
+    assert reservations == ([] if dry_run else [True])
+    if not dry_run:
+        assert any(
+            args[:3] == ["gh", "pr", "create"] and "release/stable" in args
+            for args in runner.command_args
+        )
+
+
 def test_context_pr_apply_change_failure_preserves_worktree_and_branch(
     tmp_path: Path,
 ) -> None:
