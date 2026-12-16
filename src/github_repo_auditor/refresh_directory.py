@@ -405,6 +405,18 @@ def publication_file_identity(path: Path) -> list[int] | None:
     ]
 
 
+def publication_access_fingerprint(path: Path) -> str:
+    """Read access controls through the same pinned directory as publication."""
+    from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
+
+    name, parent_fd = publication_location(path)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    try:
+        return access_metadata_fingerprint(fd)
+    finally:
+        os.close(fd)
+
+
 def stage_original_identity(path: Path) -> list[int] | None:
     staged = _STAGED.get()
     if staged is None or path not in staged:
@@ -784,6 +796,7 @@ def publication_replace(source: Path, target: Path) -> None:
             verify_replacement_metadata(name, source_metadata, dir_fd=fd)
     verify_report_destination(target)
     os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+    mark_refresh_report_outputs_started()
     report_state = _REPORT_EFFECTS.get()
     if report_state is not None:
         report_state[2][target] = publication_file_identity(target)

@@ -222,9 +222,16 @@ validate the same pinned tree and local publication prerequisites as applies.
 
 ### Private publication stages and recovery
 
+Bound discovery verifies the authenticated login and follows only the owner's
+`/user/repos` pages. The resulting inventory covers repositories visible to the
+supplied credential. A restricted token can omit private repositories, so
+operators must use a credential with the intended repository visibility.
+Authentication, malformed pages, duplicate repositories, and incomplete
+pagination fail the bound refresh without a public-list fallback.
+
 Bound truth publication keeps each stage in a private, descriptor-pinned
-`.ghra-publish-<random>` directory. The V5 journal records directory and file
-identities and content hashes. The publisher verifies these before replacement
+`.ghra-publish-<random>` directory. The V6 journal records directory and file
+identities, content hashes, and access-control fingerprints. The publisher verifies these before replacement
 or recovery. Git ignores only the publisher's narrow directory namespace, and
 producer preflight separately rejects any inactive or unexpected entry in that
 namespace. A crash can therefore block desktop preflight even when Git reports a
@@ -237,7 +244,7 @@ stage or use a replacement directory. A missing, damaged, or legacy V1 journal
 requires manual reconciliation from retained evidence. An unexplained stage
 without a journal also requires operator inspection.
 
-For a valid V5 journal, the bound publisher's recovery helper can be run
+For a valid V6 journal, the bound publisher's recovery helper can be run
 locally without producer preflight. Production recovery requires the complete
 declared target cohort. Older journals require manual reconciliation when
 the complete production cohort cannot be established. Use the matching checkout and its Python

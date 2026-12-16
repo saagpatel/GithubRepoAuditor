@@ -22,6 +22,7 @@ def write_warehouse_snapshot(
     db_path = output_dir / WAREHOUSE_FILENAME
     from github_repo_auditor.refresh_directory import (
         RefreshOutputUncertain,
+        mark_refresh_report_outputs_started,
         publication_exists,
         publication_file_identity,
         publication_location,
@@ -61,6 +62,7 @@ def write_warehouse_snapshot(
             0o600,
             dir_fd=parent_fd,
         )
+        mark_refresh_report_outputs_started()
         os.close(fd)
         created = True
     original = publication_file_identity(db_path)
@@ -92,6 +94,7 @@ def write_warehouse_snapshot(
         verify_inode()
         committing = True
         conn.commit()
+        mark_refresh_report_outputs_started()
         verify_inode()
         publication_sync(db_path.parent)
     except Exception as error:

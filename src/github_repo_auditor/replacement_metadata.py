@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import fcntl
+import hashlib
 import os
 import stat
 import struct
@@ -170,6 +171,32 @@ def _require_replaceable(info: os.stat_result, fd: int) -> None:
         # FS_EXTENT_FL describes storage format. Other flags may carry policy.
         if _linux_inode_flags(fd) & ~0x00080000:
             raise OSError("Unsupported Linux inode flags for replacement.")
+
+
+def access_metadata_fingerprint(fd: int) -> str:
+    """Fingerprint supported access controls that survive a rename."""
+    before = os.fstat(fd)
+    _require_replaceable(before, fd)
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        acl = _darwin_acl_text(libc, fd)
+        attrs = _darwin_xattrs(libc, fd)
+    elif hasattr(os, "listxattr"):
+        acl = None
+        attrs = {os.fsencode(name): os.getxattr(fd, name) for name in os.listxattr(fd)}
+    else:
+        raise OSError("File access controls cannot be verified on this platform.")
+    digest = hashlib.sha256(b"ghra-access-metadata-v1\0")
+    for value in [b"0" if acl is None else b"1" + acl]:
+        digest.update(len(value).to_bytes(8, "big"))
+        digest.update(value)
+    for name, value in sorted(attrs.items()):
+        for part in (name, value):
+            digest.update(len(part).to_bytes(8, "big"))
+            digest.update(part)
+    if _identity(os.fstat(fd)) != _identity(before):
+        raise OSError("File access controls changed during verification.")
+    return digest.hexdigest()
 
 
 def require_private_access(fd: int, *, directory: bool, parent: bool = False) -> None:

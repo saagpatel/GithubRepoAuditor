@@ -5,7 +5,7 @@ import logging
 import sys
 import time
 from collections.abc import Callable
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -253,6 +253,32 @@ class GitHubClient:
 
     def get_authenticated_user(self) -> str | None:
         """Return the login of the authenticated user, or None."""
+        from github_repo_auditor.bound_github import bound_github_active
+
+        if bound_github_active():
+            if not self.token:
+                raise GitHubClientError("Bound discovery requires authentication.")
+            if not self._authenticated_user_loaded:
+                from github_repo_auditor.strict_json import load_unique_json
+
+                response = self._request(f"{API_BASE}/user")
+                if response.status_code != 200:
+                    raise GitHubClientError(
+                        "Bound discovery could not verify the user."
+                    )
+                data = load_unique_json(response.content)
+                login = data.get("login") if isinstance(data, dict) else None
+                import re
+
+                if not isinstance(login, str) or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login
+                ):
+                    raise GitHubClientError(
+                        "Bound discovery could not verify the user."
+                    )
+                self._authenticated_user = login
+                self._authenticated_user_loaded = True
+            return self._authenticated_user
         if self._authenticated_user_loaded:
             return self._authenticated_user
         self._authenticated_user_loaded = True
@@ -276,6 +302,34 @@ class GitHubClient:
 
     def list_repos(self, username: str) -> list[dict]:
         """Fetch all repos for a user. Uses /user/repos for the authenticated user."""
+        from github_repo_auditor.bound_github import bound_github_active
+
+        if bound_github_active():
+            login = self.get_authenticated_user()
+            if not login or login.casefold() != username.casefold():
+                raise GitHubClientError(
+                    "Bound discovery requires the authenticated owner."
+                )
+            repos = self._list_bound_owner_repos()
+            seen = set()
+            for repo in repos:
+                full_name = repo.get("full_name") if isinstance(repo, dict) else None
+                if (
+                    not isinstance(full_name, str)
+                    or len(full_name.split("/")) != 2
+                    or not full_name.split("/", 1)[1]
+                    or repo.get("name") != full_name.split("/", 1)[1]
+                    or full_name.split("/", 1)[0].casefold() != login.casefold()
+                ):
+                    raise GitHubClientError(
+                        "Bound discovery returned an invalid owner."
+                    )
+                if full_name.casefold() in seen:
+                    raise GitHubClientError(
+                        "Bound discovery returned duplicate repositories."
+                    )
+                seen.add(full_name.casefold())
+            return repos
         # Check cache for the complete repo list
         cache_key = (
             f"{API_BASE}/list_repos/{username}/{self._repo_list_cache_scope(username)}"
@@ -304,6 +358,76 @@ class GitHubClient:
         if self.cache:
             self.cache.put(cache_key, None, repos)
         return repos
+
+    def _list_bound_owner_repos(self) -> list[dict]:
+        """Require complete, sequential GitHub owner pages for bound discovery."""
+        import re
+
+        from github_repo_auditor.strict_json import load_unique_json
+
+        url = f"{API_BASE}/user/repos?per_page=100&type=owner&page=1"
+        repos = []
+        page = 1
+        last_page = None
+        while page <= 10000:
+            response = self._request(url)
+            if response.status_code != 200:
+                raise GitHubClientError(
+                    "Bound owner discovery returned an invalid status."
+                )
+            data = load_unique_json(response.content)
+            if not isinstance(data, list) or len(data) > 100 or (page > 1 and not data):
+                raise GitHubClientError(
+                    "Bound owner discovery returned an invalid page."
+                )
+            repos.extend(data)
+            links = {}
+            header = response.headers.get("Link", "")
+            if header:
+                for entry in header.split(","):
+                    match = re.fullmatch(
+                        r'\s*<([^<>]+)>;\s*rel="(next|prev|first|last)"\s*', entry
+                    )
+                    if not match or match[2] in links:
+                        raise GitHubClientError("Bound owner pagination is malformed.")
+                    parsed = urlsplit(match[1])
+                    query = parse_qs(parsed.query, strict_parsing=True)
+                    if (
+                        parsed.scheme != "https"
+                        or parsed.netloc != "api.github.com"
+                        or parsed.path != "/user/repos"
+                        or parsed.fragment
+                        or set(query) != {"per_page", "type", "page"}
+                        or query["per_page"] != ["100"]
+                        or query["type"] != ["owner"]
+                        or len(query["page"]) != 1
+                        or not query["page"][0].isdigit()
+                        or str(int(query["page"][0])) != query["page"][0]
+                    ):
+                        raise GitHubClientError("Bound owner pagination changed scope.")
+                    links[match[2]] = (int(query["page"][0]), match[1])
+            if "last" in links:
+                if last_page is not None and last_page != links["last"][0]:
+                    raise GitHubClientError(
+                        "Bound owner pagination changed during discovery."
+                    )
+                last_page = links["last"][0]
+            if (
+                ("next" in links and links["next"][0] != page + 1)
+                or ("prev" in links and links["prev"][0] != page - 1)
+                or ("first" in links and links["first"][0] != 1)
+                or (last_page is not None and last_page < page)
+                or (last_page is not None and last_page > page and "next" not in links)
+                or (last_page == page and "next" in links)
+            ):
+                raise GitHubClientError(
+                    "Bound owner pagination is incomplete or unordered."
+                )
+            if "next" not in links:
+                return repos
+            page += 1
+            url = links["next"][1]
+        raise GitHubClientError("Bound owner pagination exceeds its limit.")
 
     def get_languages(self, owner: str, repo: str) -> dict[str, int]:
         """Fetch language byte counts for a repo."""
