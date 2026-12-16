@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import fcntl
 import hashlib
 import os
 import stat
@@ -129,37 +128,16 @@ def _copy_darwin_attributes(source: int, destination: int) -> None:
         raise OSError("Could not preserve file attributes.")
 
 
-def _copy_attributes(source: int, destination: int) -> None:
-    if sys.platform == "darwin":
-        _copy_darwin_attributes(source, destination)
-    elif hasattr(os, "listxattr"):
-        source_names = set(os.listxattr(source))
-        destination_names = set(os.listxattr(destination))
-        for name in destination_names - source_names:
-            os.removexattr(destination, name)
-        for name in source_names:
-            os.setxattr(destination, name, os.getxattr(source, name))
-        if set(os.listxattr(destination)) != source_names or any(
-            os.getxattr(destination, name) != os.getxattr(source, name)
-            for name in source_names
-        ):
-            raise OSError("Could not preserve file attributes.")
-    else:
-        raise OSError("File access controls cannot be preserved on this platform.")
+def require_verified_replacement_support() -> None:
+    """Never infer complete attribute visibility from a successful listing."""
+    # Linux can omit trusted.* entries even when listxattr() succeeds.
+    # Require a verified backend before treating metadata as authority.
+    if sys.platform != "darwin":
+        raise OSError("Cannot verify replacement metadata on this platform.")
 
 
-def _linux_inode_flags(fd: int) -> int:
-    # FS_IOC_GETFLAGS uses the native long size in the ioctl request.
-    request = 0x80000000 | (struct.calcsize("l") << 16) | (ord("f") << 8) | 1
-    data = bytearray(struct.calcsize("l"))
-    try:
-        fcntl.ioctl(fd, request, data, True)
-    except OSError as error:
-        raise OSError("Cannot verify Linux inode flags for replacement.") from error
-    return struct.unpack("l", data)[0]
-
-
-def _require_replaceable(info: os.stat_result, fd: int) -> None:
+def _require_replaceable(info: os.stat_result) -> None:
+    require_verified_replacement_support()
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
@@ -167,25 +145,15 @@ def _require_replaceable(info: os.stat_result, fd: int) -> None:
         or getattr(info, "st_flags", 0)
     ):
         raise OSError("Unsupported file ownership, links, or flags for replacement.")
-    if sys.platform.startswith("linux"):
-        # FS_EXTENT_FL describes storage format. Other flags may carry policy.
-        if _linux_inode_flags(fd) & ~0x00080000:
-            raise OSError("Unsupported Linux inode flags for replacement.")
 
 
 def access_metadata_fingerprint(fd: int) -> str:
     """Fingerprint supported access controls that survive a rename."""
     before = os.fstat(fd)
-    _require_replaceable(before, fd)
-    if sys.platform == "darwin":
-        libc = ctypes.CDLL(None, use_errno=True)
-        acl = _darwin_acl_text(libc, fd)
-        attrs = _darwin_xattrs(libc, fd)
-    elif hasattr(os, "listxattr"):
-        acl = None
-        attrs = {os.fsencode(name): os.getxattr(fd, name) for name in os.listxattr(fd)}
-    else:
-        raise OSError("File access controls cannot be verified on this platform.")
+    _require_replaceable(before)
+    libc = ctypes.CDLL(None, use_errno=True)
+    acl = _darwin_acl_text(libc, fd)
+    attrs = _darwin_xattrs(libc, fd)
     digest = hashlib.sha256(b"ghra-access-metadata-v2\0")
     digest.update(
         struct.pack(">QQQ", before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode))
@@ -235,7 +203,7 @@ def require_writable_regular_file(
     )
     try:
         info = os.fstat(fd)
-        _require_replaceable(info, fd)
+        _require_replaceable(info)
     finally:
         os.close(fd)
 
@@ -254,13 +222,14 @@ def copy_replacement_metadata(
         return None
     try:
         info = os.fstat(source)
-        _require_replaceable(info, source)
+        _require_replaceable(info)
         target = os.fstat(destination)
         if (target.st_uid, target.st_gid) != (info.st_uid, info.st_gid):
             os.fchown(destination, info.st_uid, info.st_gid)
         os.fchmod(destination, stat.S_IMODE(info.st_mode))
-        _copy_attributes(source, destination)
+        _copy_darwin_attributes(source, destination)
         after = os.fstat(destination)
+        _require_replaceable(after)
         if (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode)) != (
             info.st_uid,
             info.st_gid,

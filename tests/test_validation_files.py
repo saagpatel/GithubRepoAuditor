@@ -2,6 +2,7 @@
 
 import os
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -87,6 +88,11 @@ def test_replacement_preserves_mode_and_checks_source(tmp_path: Path):
         with pytest.raises(OSError):
             verify_replacement_metadata(path, None)
         path.chmod(0o640)
+        if sys.platform != "darwin":
+            with pytest.raises(OSError, match="Cannot verify replacement metadata"):
+                copy_replacement_metadata(path, fd)
+            assert path.read_bytes() == b"original"
+            return
         snapshot = copy_replacement_metadata(path, fd)
         assert snapshot is not None
         assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o640
@@ -155,6 +161,10 @@ def test_mode_is_part_of_metadata_fingerprint(tmp_path):
     path = tmp_path / "file"
     with path.open("xb") as file:
         path.chmod(0o600)
+        if sys.platform != "darwin":
+            with pytest.raises(OSError, match="Cannot verify replacement metadata"):
+                access_metadata_fingerprint(file.fileno())
+            return
         before = access_metadata_fingerprint(file.fileno())
         path.chmod(0o644)
         assert access_metadata_fingerprint(file.fileno()) != before
@@ -171,3 +181,51 @@ def test_active_pin_cannot_fall_back_to_another_directory(tmp_path):
         for check in (output_identity, queue_location, verify_queue_directory):
             with pytest.raises(ValueError):
                 check(path.parent.parent / path.name)
+
+
+def test_restricted_attribute_listing_grants_no_authority(tmp_path, monkeypatch):
+    from github_repo_auditor import replacement_metadata as metadata
+
+    source = tmp_path / "source"
+    source.write_bytes(b"original")
+    source.chmod(0o640)
+    original = source.stat()
+    with source.open("rb") as file, private_replacement_file(tmp_path) as (fd, _):
+        staged = os.fstat(fd)
+        # A restricted trusted.* attribute is absent from the visible list.
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(os, "listxattr", lambda fd: [], raising=False)
+        for operation in (
+            lambda: metadata.require_writable_regular_file(source),
+            lambda: metadata.access_metadata_fingerprint(file.fileno()),
+            lambda: copy_replacement_metadata(source, fd),
+        ):
+            with pytest.raises(OSError, match="Cannot verify replacement metadata"):
+                operation()
+        assert os.fstat(fd) == staged
+        assert source.stat() == original
+        assert source.read_bytes() == b"original"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native descriptor attributes")
+def test_native_attributes_survive_copy_and_change_fingerprint(tmp_path):
+    import subprocess
+
+    from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
+
+    path = tmp_path / "source"
+    path.write_bytes(b"old")
+    with path.open("rb") as source, private_replacement_file(tmp_path) as (fd, _):
+        before = access_metadata_fingerprint(source.fileno())
+        subprocess.run(
+            ["/usr/bin/xattr", "-w", "org.example.fixture", "sample", str(path)],
+            check=True,
+            timeout=5,
+        )
+        expected = access_metadata_fingerprint(source.fileno())
+        assert before != expected
+        os.write(fd, b"new")
+        copy_replacement_metadata(path, fd)
+        assert access_metadata_fingerprint(fd) == expected
+        assert os.pread(fd, 3, 0) == b"new"
+        assert source.read() == b"old"
