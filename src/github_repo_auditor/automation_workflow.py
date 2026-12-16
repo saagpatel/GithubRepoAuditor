@@ -142,6 +142,12 @@ def _index_projects(
         if project.identity.repo_full_name:
             by_slug[project.identity.repo_full_name] = project
         by_name[project.identity.display_name] = project
+    counts: dict[str, int] = {}
+    for project in snapshot.projects:
+        counts[project.identity.display_name] = (
+            counts.get(project.identity.display_name, 0) + 1
+        )
+    by_name = {name: project for name, project in by_name.items() if counts[name] == 1}
     return by_slug, by_name
 
 

@@ -485,6 +485,36 @@ def test_tampered_approval_isolated_from_valid_proposal_in_same_batch(
     assert runner.calls
 
 
+def test_name_only_proposal_skips_ambiguous_duplicate_project_name(
+    tmp_path: Path,
+) -> None:
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Duplicate",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Duplicate",
+        repo_full_name="",
+        description="d",
+        status=STATUS_APPROVED,
+    )
+    proposals_path = tmp_path / "pending-proposals.json"
+    _write(proposals_path, proposal)
+    runner = FakeRunner()
+    results = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(
+            _project(display_name="Duplicate", path="A", repo_full_name="owner/A"),
+            _project(display_name="Duplicate", path="B", repo_full_name="owner/B"),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=runner,
+    )
+    assert [result.outcome for result in results] == ["skipped"]
+    assert runner.calls == []
+
+
 def test_execute_dry_run_does_not_mutate_queue(tmp_path: Path) -> None:
     proposals_path = tmp_path / "pending-proposals.json"
     _write(proposals_path, _proposal())

@@ -104,6 +104,8 @@ def _read_approval(queue_path: Path, proposal_id: str) -> str | None:
     if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
         raise ProposalApprovalError("Approval receipt owner or permissions are unsafe.")
     payload = json.loads(receipt.read_text())
+    if not isinstance(payload, dict):
+        raise ProposalApprovalError("Approval receipt is malformed.")
     if payload.get("proposal_id") != proposal_id:
         raise ProposalApprovalError("Approval receipt identity mismatch.")
     return str(payload.get("subject", ""))
@@ -165,6 +167,11 @@ def reserve_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
 def revoke_approval(queue_path: Path, proposal_id: str) -> None:
     root = approval_record_path(queue_path)
     path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
+    reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
+    if reservation.exists():
+        raise ProposalApprovalError(
+            "Approval is reserved or consumed; reconcile the prior outcome before revocation."
+        )
     if path.exists():
         _read_approval_records(root)
         path.unlink()

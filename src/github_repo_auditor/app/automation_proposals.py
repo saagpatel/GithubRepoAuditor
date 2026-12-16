@@ -59,7 +59,6 @@ def run_automation_proposals_mode(args) -> None:
         except (ProposalNotFoundError, ProposalApprovalError, ValueError) as exc:
             print_warning(str(exc))
             return
-        save_proposals(proposals_path, updated)
         if getattr(args, "approve_proposal", None):
             approved = next(
                 p for p in updated if p.proposal_id == args.approve_proposal
@@ -67,6 +66,7 @@ def run_automation_proposals_mode(args) -> None:
             record_approval(proposals_path, approved)
         else:
             revoke_approval(proposals_path, args.reject_proposal)
+        save_proposals(proposals_path, updated)
         print_info(label)
         return
 
