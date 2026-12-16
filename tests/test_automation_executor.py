@@ -84,17 +84,26 @@ def execute_catalog_seed(*args, **kwargs):
     return _execute_catalog_seed(*args, **kwargs)
 
 
+def fixture_https_credentials(args):
+    """Supply synthetic helper policy without depending on host Git configuration."""
+    if args[:4] in (
+        ["git", "config", "--get-urlmatch", "credential.helper"],
+        ["git", "config", "--get-all", "credential.helper"],
+    ):
+        return CommandResult(0, "osxkeychain\n")
+    if args == ["git", "config", "--get-regexp", r"^credential\."]:
+        return CommandResult(0, "credential.helper osxkeychain\n")
+    return None
+
+
 def private_index_result(args, overrides=None):
+    credentials = fixture_https_credentials(args)
+    if credentials is not None:
+        return credentials
     if args == ["git", "config", "--get-all", "remote.origin.url"]:
         return CommandResult(0, "https://github.com/owner/Repo.git\n")
     if args == ["git", "config", "--get-all", "remote.origin.pushurl"]:
         return CommandResult(1)
-    if args[:4] == ["git", "config", "--get-urlmatch", "credential.helper"] or args[
-        :4
-    ] == ["git", "config", "--get-all", "credential.helper"]:
-        return CommandResult(0, "osxkeychain\n")
-    if args == ["git", "config", "--get-regexp", r"^credential\."]:
-        return CommandResult(0, "credential.helper osxkeychain\n")
     if args[:3] == ["git", "config", "--get-regexp"]:
         return CommandResult(1)
     if args[:2] == ["git", "--git-dir"]:
@@ -1392,6 +1401,9 @@ def test_context_pr_isolated_from_original_checkout_changes(
     switched = False
 
     def runner(args, cwd):
+        credentials = fixture_https_credentials(args)
+        if credentials is not None:
+            return credentials
         original_args = args
         if args[:2] == ["git", "--git-dir"]:
             args = ["git", *args[3:]]
@@ -1481,6 +1493,9 @@ def test_context_pr_creates_only_new_remote_branch(
     hook.chmod(0o700)
 
     def runner(args, cwd):
+        credentials = fixture_https_credentials(args)
+        if credentials is not None:
+            return credentials
         original_args = args
         if args[:2] == ["git", "--git-dir"]:
             args = ["git", *args[3:]]
@@ -1639,6 +1654,9 @@ def test_context_pr_ignores_git_replacement_objects(tmp_path: Path) -> None:
     pushed = []
 
     def runner(args, cwd):
+        credentials = fixture_https_credentials(args)
+        if credentials is not None:
+            return credentials
         original_args = args
         if args[:2] == ["git", "--git-dir"]:
             args = ["git", *args[3:]]
