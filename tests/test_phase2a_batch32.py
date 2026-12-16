@@ -61,6 +61,8 @@ def test_bound_refresh_uncertain_has_distinct_exit(tmp_path, monkeypatch, capsys
             ".",
             "--expected-refresh-output-identity",
             identity(tmp_path),
+            "--expected-ghas-sha256",
+            "a" * 64,
         ],
     )
 
