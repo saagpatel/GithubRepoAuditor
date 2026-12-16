@@ -524,6 +524,13 @@ def _add_automation_proposal_flags(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--expected-output-identity",
+        type=str,
+        default=None,
+        metavar="DEV:INO:BIRTH_NS",
+        help="Physical proposal output directory identity, required with the bound digest",
+    )
+    parser.add_argument(
         "--apply",
         action="store_true",
         help="With --execute-proposals: actually apply (open PRs / write catalog seeds)",
@@ -2160,7 +2167,13 @@ def _validate_bound_proposal_operation(args, parser) -> None:
         and getattr(args, "dry_run", False)
     ):
         parser.error("--execute-proposals cannot combine --apply and --dry-run")
-    if getattr(args, "expected_proposals_sha256", None) is None:
+    digest = getattr(args, "expected_proposals_sha256", None)
+    identity = getattr(args, "expected_output_identity", None)
+    if (digest is None) != (identity is None):
+        parser.error(
+            "--expected-proposals-sha256 and --expected-output-identity must be supplied together"
+        )
+    if digest is None:
         return
     selected = [
         name

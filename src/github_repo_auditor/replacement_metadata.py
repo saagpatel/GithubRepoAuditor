@@ -10,6 +10,7 @@ import stat
 import struct
 import sys
 import tempfile
+import secrets
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -194,9 +195,13 @@ def require_private_access(fd: int, *, directory: bool, parent: bool = False) ->
         raise OSError("Cannot verify private approval access controls.")
 
 
-def require_writable_regular_file(path: Path) -> None:
+def require_writable_regular_file(
+    path: Path | str, *, dir_fd: int | None = None
+) -> None:
     """Check write permission without truncating or replacing the file."""
-    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(
+        path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd
+    )
     try:
         info = os.fstat(fd)
         _require_replaceable(info, fd)
@@ -204,10 +209,16 @@ def require_writable_regular_file(path: Path) -> None:
         os.close(fd)
 
 
-def copy_replacement_metadata(path: Path, destination: int) -> tuple[int, ...] | None:
+def copy_replacement_metadata(
+    path: Path | str, destination: int, *, dir_fd: int | None = None
+) -> tuple[int, ...] | None:
     """Copy access controls from a pinned source descriptor or refuse."""
     try:
-        source = os.open(path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        source = os.open(
+            path,
+            os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=dir_fd,
+        )
     except FileNotFoundError:
         return None
     try:
@@ -232,10 +243,41 @@ def copy_replacement_metadata(path: Path, destination: int) -> tuple[int, ...] |
         os.close(source)
 
 
-def verify_replacement_metadata(path: Path, expected: tuple[int, ...] | None) -> None:
+def verify_replacement_metadata(
+    path: Path | str, expected: tuple[int, ...] | None, *, dir_fd: int | None = None
+) -> None:
     try:
-        current = _identity(path.lstat())
+        current = _identity(os.stat(path, dir_fd=dir_fd, follow_symlinks=False))
     except FileNotFoundError:
         current = None
     if current != expected:
         raise OSError("Source access controls changed before replacement.")
+
+
+@contextmanager
+def private_replacement_file_at(parent_fd: int):
+    """Stage inside a private directory relative to the pinned parent."""
+    name = ".replacement-" + secrets.token_hex(16)
+    os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+    directory_fd = os.open(
+        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+    )
+    fd = None
+    try:
+        require_private_access(directory_fd, directory=True)
+        fd = os.open(
+            "replacement",
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory_fd,
+        )
+        yield fd, directory_fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+            try:
+                os.unlink("replacement", dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        os.close(directory_fd)
+        os.rmdir(name, dir_fd=parent_fd)

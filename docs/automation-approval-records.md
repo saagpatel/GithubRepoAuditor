@@ -3,7 +3,7 @@
 Approved proposals are bound to a separate local receipt under
 `$XDG_STATE_HOME/github-repo-auditor/approvals` (default
 `~/.local/state/github-repo-auditor/approvals`). The receipt stores
-`proposal_id` and a `subject` digest binding the canonical queue path,
+`proposal_id`, physical output directory identity, and a `subject` digest binding the canonical queue path,
 proposal identifier, action, repository target, operator label and approval
 time. Verification requires the corresponding queue record. Catalog approvals
 also bind the canonical catalog destination selected by `--catalog` (or its
@@ -29,9 +29,14 @@ reserved the approval, rejection is refused until the uncertain outcome is
 reconciled. Reapproving an executed proposal is not allowed by the queue
 transition rules.
 
-The `--expected-proposals-sha256 HEX` option binds exactly one of
+The `--expected-proposals-sha256 HEX` and `--expected-output-identity DEV:INO:BIRTH_NS` options together bind exactly one of
 `--execute-proposals`, `--approve-proposal ID`, or `--reject-proposal ID` to
-the exact lowercase SHA-256 of the raw `pending-proposals.json` bytes. Triage
+the exact lowercase SHA-256 of the raw `pending-proposals.json` bytes and its
+canonical physical directory. The identity uses canonical decimal device,
+inode and native creation-time nanoseconds. The directory descriptor is held
+through queue reads, locking, replacement and sync. A changed directory is
+refused. Existing conflicting receipts or reservations remain in place for
+operator reconciliation. Legacy unbound reservations require manual reconciliation. Triage
 checks and parses the bytes under the queue lock before changing any receipt
 or queue entry. The CLI checks and parses execution input before the no-approved early return or
 portfolio snapshot build. Apply then reads the queue under its canonical lock,
@@ -59,7 +64,7 @@ Multiple checkouts with unknown worktree state remain blocked. Context output
 is rendered from the pinned Git tree and publication verifies the repository and
 base before reserving the approval. Git environment overrides are refused.
 
-Deploy the producer with digest-bound proposal actions v4 before a client that
+Deploy the producer with digest-bound proposal actions v5 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository and explicitly select github.com for PR creation. The checkout must
@@ -87,7 +92,11 @@ handling because SSH configuration can redirect a matching hostname. HTTPS requi
 explicit supported credential helper (osxkeychain or gh auth git-credential).
 Other helper configurations, credential settings, custom SSH commands or variants,
 SSH environment overrides, Git protocol policies and environment overrides, and
-Git HTTP transport configuration are refused.
+Git HTTP transport configuration are refused. Source inspection rejects
+inherited Git overrides, including configuration suppression and SSH overrides.
+SSH origin inspection also refuses effective core.sshCommand and ssh.variant
+settings. Preview checks the same local publication prerequisites without
+contacting a provider or invoking a credential helper.
 Preparation disables Git hooks and filesystem monitors. A checkout-only primary
 context filename that differs from the pinned tree is refused; refresh the proposal.
 Stack and context quality for rendering are derived from the pinned tree. The tracking ref may be
@@ -96,6 +105,9 @@ Context writes refuse linked files, update only the managed file in the private
 index, and check staged and committed
 paths before pushing. Catalog updates
 serialize on the canonical catalog path and replace the file atomically.
+Catalog edits preserve unrelated bytes and comments. Unsupported YAML layouts
+require manual handling. An already satisfied seed leaves the catalog unchanged
+and does not reserve approval.
 Writers outside that lock are checked by file identity and digest before
 reservation and replacement. An external writer can still race the final
 check and rename; coordinate edits with the operator during apply.

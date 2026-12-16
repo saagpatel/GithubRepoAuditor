@@ -16,6 +16,7 @@ from github_repo_auditor.git_filter_guard import (
     FILTER_DRIVER_PATTERN,
     ambiguous_filter_drivers,
 )
+from github_repo_auditor.git_transport_identity import require_unsuppressed_source_git
 
 
 PREFLIGHT_SCHEMA_VERSION = "ghra_producer_preflight.v3"
@@ -410,6 +411,19 @@ def _origin_repository(repo_root: Path) -> str:
     slug = github_transport_slug(origin.fetch[0])
     if github_transport_slug(origin.push[0]).casefold() != slug.casefold():
         raise ValueError("Producer origin transport identities conflict.")
+    if any(not url.startswith("https://") for url in (*origin.fetch, *origin.push)):
+        code, output = _git(
+            repo_root,
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^(core\.sshcommand|ssh\.variant)$",
+            _raw_result=True,
+        )
+        if code != 1 or output:
+            raise ValueError(
+                "Configured SSH transport overrides require manual handling."
+            )
     return slug
 
 
@@ -419,24 +433,10 @@ def _git(
     certified_commit: str | None = None,
     _raw_result: bool = False,
 ) -> Any:
-    allowed = {
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_NO_REPLACE_OBJECTS": "1",
-    }
-    if any(
-        key.startswith("GIT_")
-        and key != "GIT_PAGER"
-        and (key not in allowed or value != allowed[key])
-        for key, value in os.environ.items()
-    ):
-        raise ValueError(
-            "Git environment overrides are not supported for producer verification."
-        )
+    require_unsuppressed_source_git()
     env = {
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
     }
-    env.update({key: value for key, value in os.environ.items() if key in allowed})
     env.update(
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_NO_LAZY_FETCH="1",

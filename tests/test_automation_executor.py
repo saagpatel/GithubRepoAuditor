@@ -2206,7 +2206,7 @@ def test_publication_refuses_suppressed_global_signing_policy(tmp_path, monkeypa
         lambda: pytest.fail("Must not reserve"),
     )
     assert result.returncode != 0
-    assert "suppression" in result.stderr
+    assert "environment overrides" in result.stderr
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
@@ -2303,3 +2303,33 @@ def test_origin_raw_and_effective_urls_must_be_canonical_and_unrewritten(
 
     destination, _ = _push_destination_matches(tmp_path, "owner/Repo", local_only)
     assert (destination is not None) == accepted
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_publication_checks_local_helper_before_preview_or_reservation(
+    tmp_path, dry_run
+):
+    base = FakeRunner()
+    calls = []
+
+    def runner(args, cwd):
+        calls.append(args)
+        if args[:4] == ["git", "config", "--get-urlmatch", "credential.helper"]:
+            return CommandResult(1)
+        if args[:3] == ["git", "config", "--get-regexp"]:
+            return CommandResult(1)
+        result = private_index_result(args, base._results)
+        return result if result is not None else base(args, cwd)
+
+    result = _execute_context_pr(
+        _approved(),
+        _plan(tmp_path, []),
+        dry_run=dry_run,
+        runner=runner,
+        before_mutation=lambda: pytest.fail("missing helper reserved approval"),
+    )
+    assert result.outcome == "failed"
+    assert "credential helper" in result.detail
+    assert not any(
+        "ls-remote" in args or "push" in args or args[0] == "gh" for args in calls
+    )

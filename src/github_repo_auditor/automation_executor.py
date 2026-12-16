@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import os
+import hashlib
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -315,47 +316,19 @@ def _advertised_base_matches(
 
 def validate_checkout_git_environment() -> None:
     """Reject inherited Git settings before inspecting or writing any checkout."""
-    allowed_git_environment = {
-        "GIT_PAGER": None,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_NO_REPLACE_OBJECTS": "1",
-    }
-    if any(
-        key.startswith("GIT_")
-        and (
-            key not in allowed_git_environment
-            or (
-                allowed_git_environment[key] is not None
-                and value != allowed_git_environment[key]
-            )
-        )
-        for key, value in os.environ.items()
-    ):
-        raise AutomationExecutionError("Git environment overrides are not supported.")
+    from github_repo_auditor.git_transport_identity import (
+        require_unsuppressed_source_git,
+    )
+
+    try:
+        require_unsuppressed_source_git()
+    except ValueError as error:
+        raise AutomationExecutionError(str(error)) from error
 
 
-def _publish_context_commit(
-    repo: Path,
-    destination: str,
-    default_branch: str,
-    base: str,
-    commit: str,
-    branch: str,
-    runner: CommandRunner,
-    reserve: Callable[[], None] | None,
-    verify_remote: Callable[[], None] | None = None,
-) -> CommandResult:
-    """Publish from private Git metadata, independent of checkout configuration."""
-    target = _github_push_target(destination)
-    if target is None or not _canonical_https_destination(destination, target):
-        return CommandResult(
-            1, stderr="Noncanonical publication requires manual handling."
-        )
-    if not supported_branch_name(default_branch) or not supported_branch_name(branch):
-        return CommandResult(
-            1, stderr="Unsupported Git branch name; publication refused."
-        )
+def _publication_configuration(
+    repo: Path, destination: str, runner: CommandRunner
+) -> list[str] | CommandResult:
     try:
         validate_checkout_git_environment()
         if any(
@@ -434,6 +407,34 @@ def _publish_context_commit(
             "-c",
             f"credential.helper={value}",
         ]
+    return credential_options
+
+
+def _publish_context_commit(
+    repo: Path,
+    destination: str,
+    default_branch: str,
+    base: str,
+    commit: str,
+    branch: str,
+    runner: CommandRunner,
+    reserve: Callable[[], None] | None,
+    verify_remote: Callable[[], None] | None = None,
+) -> CommandResult:
+    """Publish from private Git metadata, independent of checkout configuration."""
+    target = _github_push_target(destination)
+    if target is None or not _canonical_https_destination(destination, target):
+        return CommandResult(
+            1, stderr="Noncanonical publication requires manual handling."
+        )
+    if not supported_branch_name(default_branch) or not supported_branch_name(branch):
+        return CommandResult(
+            1, stderr="Unsupported Git branch name; publication refused."
+        )
+    configuration = _publication_configuration(repo, destination, runner)
+    if isinstance(configuration, CommandResult):
+        return configuration
+    credential_options = configuration
     objects = runner(
         ["git", "rev-parse", "--path-format=absolute", "--git-path", "objects"], repo
     )
@@ -492,6 +493,9 @@ def _publish_context_commit(
                 1, stderr="Publication requires final repository identity verification."
             )
         verify_remote()
+        from github_repo_auditor.queue_directory import verify_pinned_queue_directory
+
+        verify_pinned_queue_directory()
         return isolated(
             [
                 *_push_git_prefix(destination),
@@ -814,6 +818,9 @@ def _execute_context_pr(
             "failed",
             "Workspace context target differs from the pinned base; refresh the proposal.",
         )
+    configuration = _publication_configuration(plan.repo_path, push_destination, runner)
+    if isinstance(configuration, CommandResult):
+        return ExecutionResult(proposal.proposal_id, "failed", configuration.stderr)
     if dry_run:
         return ExecutionResult(
             proposal.proposal_id,
@@ -920,6 +927,9 @@ def _execute_context_pr(
             proposal.repo_full_name, default_branch, base_commit, plan.repo_path, runner
         )
         verify_publication_repository()
+        from github_repo_auditor.queue_directory import verify_pinned_queue_directory
+
+        verify_pinned_queue_directory()
     except (OSError, ValueError, AutomationExecutionError, subprocess.SubprocessError):
         return ExecutionResult(
             proposal.proposal_id,
@@ -1011,13 +1021,22 @@ def _execute_catalog_seed(
                 _prepare_catalog_seeds,
             )
 
-            _prepare_catalog_seeds(
+            content, _, identity = _prepare_catalog_seeds(
                 catalog_path
                 if catalog_is_pinned
                 else canonical_queue_path(catalog_path),
                 seeds,
                 catalog_projects=catalog_projects,
             )
+            if (
+                identity is not None
+                and hashlib.sha256(content.encode()).hexdigest() == identity[2]
+            ):
+                return ExecutionResult(
+                    proposal.proposal_id,
+                    "skipped",
+                    "Catalog already contains these fields.",
+                )
         return ExecutionResult(
             proposal.proposal_id,
             "dry-run",
@@ -1035,6 +1054,12 @@ def _execute_catalog_seed(
             catalog_projects=catalog_projects,
             catalog_is_pinned=catalog_is_pinned,
         )
+        if installed_digest is None:
+            return ExecutionResult(
+                proposal.proposal_id,
+                "skipped",
+                "Catalog already contains these fields.",
+            )
     else:
         if before_mutation is not None:
             before_mutation()

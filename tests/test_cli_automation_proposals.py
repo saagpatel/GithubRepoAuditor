@@ -79,6 +79,16 @@ def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *flags: str) -> None:
 
     if "--workspace-root" not in flags:
         flags = (*flags, "--workspace-root", str(tmp_path))
+    if (
+        "--expected-proposals-sha256" in flags
+        and "--expected-output-identity" not in flags
+    ):
+        identity = local_project_identity(str(tmp_path.resolve()))
+        flags = (
+            *flags,
+            "--expected-output-identity",
+            ":".join(str(identity[key]) for key in ("device", "inode", "birth_ns")),
+        )
     monkeypatch.setattr(
         sys, "argv", ["audit", "--output-dir", str(tmp_path), "user", *flags]
     )
@@ -284,6 +294,26 @@ def test_withdrawal_sync_failure_never_restores_removed_authority(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals._sync_directory", fail_sync
     )
+    from github_repo_auditor.automation_proposals import _sync_directory_fd
+    import os
+
+    failed_once = False
+
+    def fail_sync_fd(fd):
+        nonlocal failed_once
+        if (
+            failure == "queue"
+            and not failed_once
+            and os.path.samestat(os.fstat(fd), tmp_path.stat())
+            and load_proposals(queue)[0].status == STATUS_PENDING
+        ):
+            failed_once = True
+            raise OSError("simulated directory sync failure")
+        return _sync_directory_fd(fd)
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals._sync_directory_fd", fail_sync_fd
+    )
     with pytest.raises(SystemExit) as exc:
         _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
     assert exc.value.code == 2
@@ -298,14 +328,16 @@ def test_withdrawal_cleanup_failure_never_restores_receipt(monkeypatch, tmp_path
     proposal = load_proposals(queue)[0]
     record_approval(queue, proposal)
     original = queue.read_bytes()
-    rmdir = Path.rmdir
+    import os
 
-    def fail_cleanup(path):
-        if path.name.startswith(".replacement-"):
+    rmdir = os.rmdir
+
+    def fail_cleanup(path, **kwargs):
+        if Path(path).name.startswith(".replacement-"):
             raise OSError("simulated staging cleanup failure")
-        return rmdir(path)
+        return rmdir(path, **kwargs)
 
-    monkeypatch.setattr(Path, "rmdir", fail_cleanup)
+    monkeypatch.setattr(os, "rmdir", fail_cleanup)
     with pytest.raises(SystemExit) as exc:
         _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
     assert exc.value.code == 2
@@ -346,6 +378,8 @@ def test_digest_execution_cannot_start_serve_subcommand(monkeypatch, capsys) -> 
             "--execute-proposals",
             "--expected-proposals-sha256",
             "invalid",
+            "--expected-output-identity",
+            "1:2:3",
         ],
     )
     with pytest.raises(SystemExit) as exc:
@@ -519,6 +553,8 @@ def test_digest_bound_fifo_is_rejected_without_blocking(
     import subprocess
 
     os.mkfifo(tmp_path / "pending-proposals.json")
+    value = local_project_identity(str(tmp_path.resolve()))
+    output_identity = ":".join(str(value[k]) for k in ("device", "inode", "birth_ns"))
     result = subprocess.run(
         [
             sys.executable,
@@ -530,6 +566,8 @@ def test_digest_bound_fifo_is_rejected_without_blocking(
             *mode,
             "--expected-proposals-sha256",
             "0" * 64,
+            "--expected-output-identity",
+            output_identity,
         ],
         capture_output=True,
         text=True,

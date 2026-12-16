@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import os
 from dataclasses import dataclass
 from typing import Callable
 
@@ -19,6 +20,12 @@ _URL = re.compile(
     rb"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)"
 )
 _OVERRIDE = {"vcs", "receivepack", "uploadpack", "proxy", "proxyauthmethod"}
+
+
+def require_unsuppressed_source_git() -> None:
+    """Source observations must include the operator's effective Git configuration."""
+    if any(key.startswith("GIT_") and key != "GIT_PAGER" for key in os.environ):
+        raise ValueError("Git environment overrides are not supported.")
 
 
 def github_transport_slug(url: str) -> str:

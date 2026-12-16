@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from github_repo_auditor.notion_registry import load_notion_project_context
+from github_repo_auditor.git_transport_identity import require_unsuppressed_source_git
 from github_repo_auditor.portfolio_catalog import group_entry_for_path
 from github_repo_auditor.portfolio_context_contract import (
     ContextAnalysis,
@@ -48,6 +49,7 @@ def bounded_proposal_discovery():
 
 def _discovery_run(args, **kwargs):
     if _BOUNDED_DISCOVERY.get():
+        require_unsuppressed_source_git()
         if args[0] != "git":
             raise ValueError("Unexpected discovery command.")
         args = [
@@ -61,10 +63,6 @@ def _discovery_run(args, **kwargs):
             *args[1:],
         ]
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        if os.environ.get("GIT_CONFIG_NOSYSTEM") == "1":
-            env["GIT_CONFIG_NOSYSTEM"] = "1"
-        if os.environ.get("GIT_CONFIG_GLOBAL") == os.devnull:
-            env["GIT_CONFIG_GLOBAL"] = os.devnull
         env.update(
             GIT_OPTIONAL_LOCKS="0",
             GIT_NO_LAZY_FETCH="1",

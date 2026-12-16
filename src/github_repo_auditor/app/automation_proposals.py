@@ -23,6 +23,51 @@ def _reject_proposal_digest(exc: ValueError) -> None:
 
 
 def run_automation_proposals_mode(args) -> None:
+    from github_repo_auditor.queue_directory import (
+        parse_output_identity,
+        pin_queue_directory,
+    )
+
+    selected = any(
+        getattr(args, name, None)
+        for name in ("execute_proposals", "approve_proposal", "reject_proposal")
+    )
+    digest = getattr(args, "expected_proposals_sha256", None)
+    identity = getattr(args, "expected_output_identity", None)
+    if (digest is None) != (identity is None):
+        _reject_proposal_digest(
+            ValueError("Digest and output identity must be supplied together.")
+        )
+    if not selected:
+        return _run_automation_proposals_mode(args)
+    path = Path(args.output_dir) / "pending-proposals.json"
+    if digest is not None:
+        from github_repo_auditor.automation_proposals import (
+            ProposalApprovalError,
+            require_bound_queue_path,
+        )
+
+        try:
+            path = require_bound_queue_path(path)
+            expected = parse_output_identity(identity)
+            context = pin_queue_directory(path, expected)
+            context.__enter__()
+        except (OSError, ValueError, ProposalApprovalError) as exc:
+            _reject_proposal_digest(exc)
+    else:
+        if not path.parent.exists():
+            return _run_automation_proposals_mode(args)
+        path = path.resolve()
+        args._pinned_proposals_path = path
+        context = pin_queue_directory(path)
+        context.__enter__()
+    try:
+        return _run_automation_proposals_mode(args)
+    finally:
+        context.__exit__(None, None, None)
+
+
+def _run_automation_proposals_mode(args) -> None:
     """Triage the durable bounded-automation proposal queue (Arc D phase 3b)."""
     from datetime import datetime, timezone
 
@@ -52,7 +97,9 @@ def run_automation_proposals_mode(args) -> None:
     from github_repo_auditor.portfolio_automation import select_automation_candidates
 
     output_dir = Path(args.output_dir)
-    proposals_path = output_dir / "pending-proposals.json"
+    proposals_path = getattr(
+        args, "_pinned_proposals_path", output_dir / "pending-proposals.json"
+    )
     now = datetime.now(timezone.utc).isoformat()
 
     if getattr(args, "approve_proposal", None) or getattr(

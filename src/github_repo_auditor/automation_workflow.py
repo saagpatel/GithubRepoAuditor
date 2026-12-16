@@ -70,6 +70,7 @@ from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthSnapshot,
 )
 from github_repo_auditor.replacement_metadata import require_writable_regular_file
+from github_repo_auditor.queue_directory import queue_location
 from github_repo_auditor.write_authority import checkout_authority_path, decide
 
 CONTRACT_VERSION = "automation_workflow_v1"
@@ -596,7 +597,8 @@ def execute_approved_proposals(
         require_single_apply_target(proposals)
         if queue_identity is not None:
             try:
-                require_writable_regular_file(locked_queue_path)
+                name, directory_fd = queue_location(locked_queue_path)
+                require_writable_regular_file(name, dir_fd=directory_fd)
             except FileNotFoundError as error:
                 raise ProposalApprovalError(
                     "Proposal queue changed after reading its snapshot."
@@ -731,7 +733,8 @@ def _execute_approved_proposals_locked(
                     approved_local_identity=proposal.local_project_identity,
                 )
             check_queue()
-            require_writable_regular_file(proposals_path)
+            name, directory_fd = queue_location(proposals_path)
+            require_writable_regular_file(name, dir_fd=directory_fd)
             reserve_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
             )

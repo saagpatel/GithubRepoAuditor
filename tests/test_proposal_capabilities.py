@@ -11,7 +11,7 @@ def test_proposal_capability_manifest_matches_cli():
         files("github_repo_auditor").joinpath("proposal_capabilities.json").read_text()
     )
     assert manifest == {
-        "version": 4,
+        "version": 5,
         "digest_bound_proposal_actions": ["execute", "approve", "reject"],
     }
     parser = argparse.ArgumentParser()
@@ -25,6 +25,15 @@ def test_proposal_capability_manifest_matches_cli():
         (["--approve-proposal", "id"], "approve_proposal"),
         (["--reject-proposal", "id"], "reject_proposal"),
     ):
-        parsed = parser.parse_args([*args, "--expected-proposals-sha256", digest])
+        parsed = parser.parse_args(
+            [
+                *args,
+                "--expected-proposals-sha256",
+                digest,
+                "--expected-output-identity",
+                "1:2:3",
+            ]
+        )
         assert getattr(parsed, field)
         assert parsed.expected_proposals_sha256 == digest
+        assert parsed.expected_output_identity == "1:2:3"

@@ -36,9 +36,15 @@ from github_repo_auditor.local_identity import (
     valid_local_identity,
 )
 from github_repo_auditor.github_identity import valid_github_id
+from github_repo_auditor.queue_directory import (
+    output_identity,
+    queue_location,
+    verify_queue_directory,
+)
 from github_repo_auditor.replacement_metadata import (
     copy_replacement_metadata,
     private_replacement_file,
+    private_replacement_file_at,
     require_private_access,
     verify_replacement_metadata,
 )
@@ -121,7 +127,12 @@ def ensure_durable_directory(path: Path) -> None:
 
 def read_regular_queue_snapshot(path: Path) -> tuple[bytes, tuple[int, int, str]]:
     """Capture bytes and identity from the same nonblocking descriptor."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    name, directory_fd = queue_location(path)
+    fd = os.open(
+        name,
+        os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+        dir_fd=directory_fd,
+    )
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -258,7 +269,8 @@ def _approval_subject(
             [proposal.github_repository_id]
             if proposal.action_type == ACTION_CONTEXT_PR
             else []
-        ),
+        )
+        + [output_identity(queue_path)],
         separators=(",", ":"),
         ensure_ascii=False,
         sort_keys=True,
@@ -310,6 +322,10 @@ def _read_approval(
         raise ProposalApprovalError("Approval receipt is malformed.")
     if payload.get("proposal_id") != proposal_id:
         raise ProposalApprovalError("Approval receipt identity mismatch.")
+    if "output_identity" in payload and payload["output_identity"] != output_identity(
+        queue_path
+    ):
+        raise ProposalApprovalError("Approval belongs to a different output directory.")
     return str(payload.get("subject", ""))
 
 
@@ -349,11 +365,16 @@ def proposal_queue_lock(queue_path: Path, *, pinned: bool = False):
         raise ValueError("Pinned queue path must be absolute.")
     ensure_durable_directory(queue_path.parent)
     lock_path = queue_path.with_name(f".{queue_path.name}.lock")
+    lock_name, directory_fd = queue_location(lock_path)
     fd = os.open(
-        lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
+        lock_name,
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+        dir_fd=directory_fd,
     )
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        verify_queue_directory(queue_path)
         if canonical_queue_path(queue_path) != queue_path:
             raise ProposalApprovalError(
                 "Proposal queue target changed while acquiring its lock."
@@ -428,7 +449,12 @@ def record_approval(
             with os.fdopen(fd, "w") as stream:
                 require_private_access(stream.fileno(), directory=False)
                 json.dump(
-                    {"proposal_id": proposal.proposal_id, "subject": subject}, stream
+                    {
+                        "proposal_id": proposal.proposal_id,
+                        "subject": subject,
+                        "output_identity": output_identity(queue_path),
+                    },
+                    stream,
                 )
                 stream.write("\n")
                 stream.flush()
@@ -535,12 +561,19 @@ def reserve_approval(
         try:
             with os.fdopen(fd, "w") as stream:
                 require_private_access(stream.fileno(), directory=False)
+                subject = _approval_subject(
+                    queue_path,
+                    proposal,
+                    queue_key=queue_key,
+                    catalog_path=catalog_path,
+                )
                 stream.write(
-                    _approval_subject(
-                        queue_path,
-                        proposal,
-                        queue_key=queue_key,
-                        catalog_path=catalog_path,
+                    json.dumps(
+                        {
+                            "proposal_id": proposal.proposal_id,
+                            "subject": subject,
+                            "output_identity": output_identity(queue_path),
+                        }
                     )
                     + "\n"
                 )
@@ -559,6 +592,33 @@ def reserve_approval(
             raise
 
 
+def _require_reservation_identity(
+    queue_path: Path, proposal_id: str, path: Path
+) -> None:
+    with _private_path(path) as fd:
+        with os.fdopen(fd, "r", closefd=False) as stream:
+            try:
+                data = json.load(stream)
+            except (ValueError, UnicodeError) as error:
+                raise ProposalApprovalError(
+                    "Legacy reservation requires manual reconciliation."
+                ) from error
+    if (
+        not isinstance(data, dict)
+        or data.get("proposal_id") != proposal_id
+        or data.get("output_identity") != output_identity(queue_path)
+    ):
+        raise ProposalApprovalError(
+            "Reservation belongs to a different output directory."
+        )
+    subject = data.get("subject")
+    if not isinstance(subject, str) or len(subject) != 64:
+        raise ProposalApprovalError("Reservation subject is malformed.")
+    current = _read_approval(queue_path, proposal_id)
+    if current is not None and current != subject:
+        raise ProposalApprovalError("Reservation and approval subjects differ.")
+
+
 def release_approval_reservation(
     queue_path: Path, proposal_id: str, *, queue_key: str | None = None
 ) -> None:
@@ -566,8 +626,7 @@ def release_approval_reservation(
     with _approval_lock(root):
         reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
         if reservation.exists():
-            with _private_path(reservation):
-                pass
+            _require_reservation_identity(queue_path, proposal_id, reservation)
             reservation.unlink()
         if root.exists():
             try:
@@ -587,9 +646,20 @@ def withdraw_reserved_approval(
         _read_approval_records(root)
         stem = hashlib.sha256(proposal_id.encode()).hexdigest()
         reservation = root / f"{stem}.use"
-        with _private_path(reservation):
-            pass
         receipt = root / f"{stem}.json"
+        if (
+            root.exists()
+            and not os.path.lexists(reservation)
+            and not os.path.lexists(receipt)
+        ):
+            try:
+                _sync_directory(root)
+            except OSError as error:
+                raise CommitUncertain(
+                    "Withdrawal absence durability is uncertain; reconcile before retry."
+                ) from error
+            return
+        _require_reservation_identity(queue_path, proposal_id, reservation)
         # Validate the receipt if present. It may already have been removed by
         # an interrupted withdrawal while the reservation remained intact.
         if _read_approval(queue_path, proposal_id, queue_key=queue_key) is not None:
@@ -635,6 +705,7 @@ def read_approval_receipt(
     path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
     with _approval_lock(root):
         _read_approval_records(root)
+        _read_approval(queue_path, proposal_id, queue_key=queue_key)
         try:
             with _private_path(path) as fd:
                 with os.fdopen(fd, "rb", closefd=False) as stream:
@@ -650,6 +721,7 @@ def restore_approval_receipt(
     *,
     queue_key: str | None = None,
 ) -> None:
+    output_identity(queue_path)
     root = approval_record_path(queue_path, queue_key=queue_key)
     path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
     with _approval_lock(root):
@@ -899,23 +971,39 @@ def save_proposals(
     )
     if len(prepared.payload) > MAX_PROPOSAL_QUEUE_BYTES:
         raise ValueError("Proposal queue exceeds the size limit.")
-    ensure_durable_directory(path.parent)
+    name, pinned_fd = queue_location(path)
+    if pinned_fd is None:
+        ensure_durable_directory(path.parent)
     replaced = False
     try:
-        with private_replacement_file(path.parent) as (fd, directory_fd):
+        staging = (
+            private_replacement_file_at(pinned_fd)
+            if pinned_fd is not None
+            else private_replacement_file(path.parent)
+        )
+        with staging as (fd, directory_fd):
             with os.fdopen(fd, "wb", closefd=False) as stream:
                 stream.write(prepared.payload)
                 stream.flush()
-                metadata = copy_replacement_metadata(path, stream.fileno())
+                metadata = copy_replacement_metadata(
+                    name, stream.fileno(), dir_fd=pinned_fd
+                )
                 os.fsync(stream.fileno())
             if not resolve_path and proposal_queue_identity(path) != expected_identity:
                 raise ProposalApprovalError(
                     "Proposal queue identity changed during write; refusing to replace it."
                 )
-            verify_replacement_metadata(path, metadata)
-            os.replace("replacement", path, src_dir_fd=directory_fd)
+            verify_queue_directory(path)
+            verify_replacement_metadata(name, metadata, dir_fd=pinned_fd)
+            os.replace(
+                "replacement", name, src_dir_fd=directory_fd, dst_dir_fd=pinned_fd
+            )
             replaced = True
-            _sync_directory(path.parent)
+            if pinned_fd is not None:
+                _sync_directory_fd(pinned_fd)
+                verify_queue_directory(path)
+            else:
+                _sync_directory(path.parent)
     except Exception as error:
         if replaced:
             raise CommitUncertain(
