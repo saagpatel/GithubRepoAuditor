@@ -2,11 +2,14 @@
 
 Approved proposals are bound to a separate local receipt under
 `$XDG_STATE_HOME/github-repo-auditor/approvals` (default
-`~/.local/state/github-repo-auditor/approvals`). The receipt records the
-canonical queue path, proposal identifier, action, repository target, operator
-label and approval time. Catalog approvals also bind the canonical catalog
-destination selected by `--catalog` (or its default). Use the same destination
-when executing. Older catalog receipts require a fresh approval. It is created exclusively with mode `0600` inside a
+`~/.local/state/github-repo-auditor/approvals`). The receipt stores
+`proposal_id` and a `subject` digest binding the canonical queue path,
+proposal identifier, action, repository target, operator label and approval
+time. Verification requires the corresponding queue record. Catalog approvals
+also bind the canonical catalog destination selected by `--catalog` (or its
+default); supply the same destination when verifying or executing. Older
+catalog receipts require a fresh approval. The receipt is created exclusively
+with mode `0600` inside a
 mode `0700` directory. Apply checks the receipt before dispatch and reserves it
 once. An existing reservation means reconcile the prior result before retrying.
 
@@ -41,7 +44,9 @@ older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository, recheck Git's effective push destination after
 checkout, and explicitly select github.com for PR creation. The checkout must
 match the approved origin's local remote-tracking default branch; the executor
-checks the resulting commit's parent before pushing. The tracking ref may be
+checks the resulting commit's parent before pushing the verified commit OID.
+Existing context files must match the tracked base, and context inputs are read
+without following links. The tracking ref may be
 stale, so refresh it through the normal repository workflow before applying.
 Context writes
 refuse linked files, stage only the managed file, and check staged and committed

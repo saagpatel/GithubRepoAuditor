@@ -34,7 +34,7 @@ from github_repo_auditor.automation_proposals import (
     require_approved,
 )
 from github_repo_auditor.portfolio_context_recovery import (
-    validate_managed_context_target,
+    validate_managed_context_inputs,
 )
 
 CONTRACT_VERSION = "automation_execution_v1"
@@ -238,7 +238,7 @@ def _execute_context_pr(
 
     if not plan.has_git:
         return ExecutionResult(proposal.proposal_id, "skipped", "no-git-repo")
-    validate_managed_context_target(plan.repo_path, plan.context_file)
+    validate_managed_context_inputs(plan.repo_path, plan.context_file)
     if not proposal.repo_full_name:
         raise AutomationExecutionError(
             "approved context-PR proposal is missing its GitHub repository target"
@@ -297,6 +297,39 @@ def _execute_context_pr(
             "checkout must match the remote-tracking default branch before opening a context PR",
         )
     base_commit = base_lines[0]
+    for name in (plan.context_file, "README.md"):
+        target = plan.repo_path / name
+        if name == "README.md" and not target.exists():
+            continue
+        tracked = runner(["git", "ls-files", "--stage", "--", name], plan.repo_path)
+        if tracked.returncode != 0 or (not target.exists() and tracked.stdout):
+            return ExecutionResult(
+                proposal.proposal_id, "failed", f"{name} is not clean"
+            )
+        if target.exists():
+            entry = re.fullmatch(
+                r"(100644|100755) ([0-9a-f]{40,64}) 0\t" + re.escape(name) + r"\n",
+                tracked.stdout,
+            )
+            blob = runner(
+                ["git", "hash-object", "--no-filters", "--", name], plan.repo_path
+            )
+            base_blob = runner(
+                ["git", "rev-parse", f"{base_commit}:{name}"], plan.repo_path
+            )
+            if (
+                not entry
+                or blob.returncode
+                or base_blob.returncode
+                or not (
+                    entry.group(2) == blob.stdout.strip() == base_blob.stdout.strip()
+                )
+            ):
+                return ExecutionResult(
+                    proposal.proposal_id,
+                    "failed",
+                    f"existing {name} must be tracked and clean",
+                )
 
     if dry_run:
         return ExecutionResult(
@@ -318,17 +351,11 @@ def _execute_context_pr(
     try:
         plan.apply_change(plan.repo_path)
     except Exception as error:  # noqa: BLE001 - surface as a failed result, not a strand
-        # The change failed after the branch was created. apply_change may have
-        # left partial writes, so a plain checkout would be blocked ("local
-        # changes would be overwritten") and we'd be stranded on the orphan with
-        # the branch -D refused ("currently checked out"). Force-checkout the
-        # default branch — the worktree was verified clean before apply_change,
-        # so -f only discards its partial garbage — then delete the orphan so a
-        # retry isn't blocked by an "already exists" branch.
-        runner(["git", "checkout", "-f", default_branch], plan.repo_path)
-        runner(["git", "branch", "-D", branch], plan.repo_path)
+        # Another process may have changed the worktree or branch. Preserve both.
         return ExecutionResult(
-            proposal.proposal_id, "failed", f"apply-change: {error}".strip()
+            proposal.proposal_id,
+            "failed",
+            f"apply-change: {error}; reconcile the worktree and branch before retrying",
         )
 
     result = runner(["git", "add", "--", plan.context_file], plan.repo_path)
@@ -348,7 +375,17 @@ def _execute_context_pr(
         return ExecutionResult(
             proposal.proposal_id, "failed", f"commit: {commit.stderr}".strip()
         )
-    parent = runner(["git", "rev-parse", "HEAD^"], plan.repo_path)
+    resolved_commit = runner(
+        ["git", "rev-parse", "--verify", "HEAD^{commit}"], plan.repo_path
+    )
+    commit_oid = resolved_commit.stdout.strip()
+    if resolved_commit.returncode or not re.fullmatch(
+        r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit_oid
+    ):
+        return ExecutionResult(
+            proposal.proposal_id, "failed", "could not identify committed context"
+        )
+    parent = runner(["git", "rev-parse", f"{commit_oid}^"], plan.repo_path)
     if parent.returncode != 0 or parent.stdout.strip() != base_commit:
         return ExecutionResult(
             proposal.proposal_id,
@@ -356,7 +393,7 @@ def _execute_context_pr(
             "commit base changed; reconcile before pushing",
         )
     committed = runner(
-        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"],
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit_oid],
         plan.repo_path,
     )
     if committed.returncode != 0 or committed.stdout != plan.context_file + "\0":
@@ -377,7 +414,7 @@ def _execute_context_pr(
             "--no-follow-tags",
             "--recurse-submodules=no",
             _PUSH_REMOTE,
-            f"{branch}:refs/heads/{branch}",
+            f"{commit_oid}:refs/heads/{branch}",
         ],
         plan.repo_path,
     )

@@ -57,6 +57,16 @@ from github_repo_auditor.portfolio_truth_types import (
 )
 
 NOW = "2026-04-14T12:00:00+00:00"
+BASE_OID = "a" * 40
+COMMIT_OID = "b" * 40
+
+
+def _fake_revision(args):
+    if args[-1] == "HEAD^{commit}":
+        return CommandResult(0, COMMIT_OID + "\n")
+    if args[-1] == COMMIT_OID + "^":
+        return CommandResult(0, BASE_OID + "\n")
+    return CommandResult(0, (BASE_OID + "\n") * 2)
 
 
 @pytest.fixture(autouse=True)
@@ -76,7 +86,7 @@ class FakeRunner:
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
         if args[:2] == ["git", "rev-parse"]:
-            return CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n")
+            return _fake_revision(args)
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
             return self._results.get(("git", "diff"), CommandResult(0, "AGENTS.md\0"))
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
@@ -1193,7 +1203,7 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
     def runner(args, cwd):
         nonlocal status_calls
         if args[:2] == ["git", "rev-parse"]:
-            return CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n")
+            return _fake_revision(args)
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
             return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
@@ -1346,6 +1356,7 @@ def test_expected_queue_digest_is_validated_before_dispatch(tmp_path: Path) -> N
     import hashlib
 
     queue = tmp_path / "pending-proposals.json"
+    (tmp_path / "MyRepo").mkdir()
     _write(queue, _proposal())
     expected = hashlib.sha256(queue.read_bytes()).hexdigest()
     runner = FakeRunner()
@@ -1800,12 +1811,15 @@ def test_catalog_alias_retargeted_during_batch_does_not_lock_queue(
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-def test_context_symlink_refused_without_consuming_approval(tmp_path, dry_run):
+@pytest.mark.parametrize("filename", ["AGENTS.md", "README.md"])
+def test_context_symlink_refused_without_consuming_approval(
+    tmp_path, dry_run, filename
+):
     repo = tmp_path / "MyRepo"
     repo.mkdir()
     external = tmp_path / "shared.md"
     external.write_text("keep")
-    (repo / "AGENTS.md").symlink_to(external)
+    (repo / filename).symlink_to(external)
     queue = tmp_path / "pending-proposals.json"
     proposal = _proposal()
     _write(queue, proposal)

@@ -47,6 +47,16 @@ def execute_catalog_seed(*args, **kwargs):
 
 
 NOW = "2026-04-14T12:00:00+00:00"
+BASE_OID = "a" * 40
+COMMIT_OID = "b" * 40
+
+
+def _fake_revision(args):
+    if args[-1] == "HEAD^{commit}":
+        return CommandResult(0, COMMIT_OID + "\n")
+    if args[-1] == COMMIT_OID + "^":
+        return CommandResult(0, BASE_OID + "\n")
+    return CommandResult(0, (BASE_OID + "\n") * 2)
 
 
 class FakeRunner:
@@ -63,7 +73,7 @@ class FakeRunner:
         if args[:2] == ["git", "rev-parse"]:
             return self._results.get(
                 ("git", "rev-parse"),
-                CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n"),
+                _fake_revision(args),
             )
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
             return self._results.get(tuple(args[:2]), CommandResult(0, "AGENTS.md\0"))
@@ -195,7 +205,7 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
         nonlocal checked_out
         calls.append(list(args))
         if args[:2] == ["git", "rev-parse"]:
-            return CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n")
+            return _fake_revision(args)
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
             return CommandResult(0, "AGENTS.md\0")
         if args[:3] == ["git", "remote", "get-url"]:
@@ -223,7 +233,7 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
         "--no-follow-tags",
         "--recurse-submodules=no",
         "ghra-approved-push",
-        "auto/context-repo:refs/heads/auto/context-repo",
+        f"{COMMIT_OID}:refs/heads/auto/context-repo",
     ] in calls
     assert not any(args[:3] == ["git", "push", "origin"] for args in calls)
 
@@ -588,7 +598,7 @@ def test_context_pr_refuses_empty_default_branch(tmp_path: Path) -> None:
         )
 
 
-def test_context_pr_apply_change_failure_returns_failed_and_restores_branch(
+def test_context_pr_apply_change_failure_preserves_worktree_and_branch(
     tmp_path: Path,
 ) -> None:
     runner = FakeRunner()
@@ -600,11 +610,8 @@ def test_context_pr_apply_change_failure_returns_failed_and_restores_branch(
     result = execute_context_pr(_approved(), plan, dry_run=False, runner=runner)
     assert result.outcome == "failed"
     assert "disk full" in result.detail
-    # Force-restore to the default branch so a dirty tree from a partial
-    # apply_change can't block the checkout and strand us on the orphan.
-    assert ["git", "checkout", "-f", "main"] in runner.command_args
-    # The orphan branch is then deleted so a retry isn't blocked by "already exists".
-    assert ["git", "branch", "-D", "auto/context-repo"] in runner.command_args
+    assert "reconcile" in result.detail
+    assert not any("-f" in args or "-D" in args for args in runner.command_args)
     assert not any(args[:2] == ["git", "commit"] for args in runner.command_args)
     assert not any(args[:2] == ["gh", "pr"] for args in runner.command_args)
 
@@ -659,6 +666,7 @@ def test_context_pr_dry_run_is_default_and_mutates_nothing(tmp_path: Path) -> No
         ["git", "status", "--porcelain"],
         ["git", "remote", "get-url", "--all", "origin"],
         ["git", "rev-parse", "HEAD", "refs/remotes/origin/main"],
+        ["git", "ls-files", "--stage", "--", "AGENTS.md"],
     ]
     assert any("gh pr create" in cmd for cmd in result.commands)
     assert any("checkout -b auto/context-repo" in cmd for cmd in result.commands)
@@ -685,12 +693,14 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
         ["git", "status", "--porcelain"],
         ["git", "remote", "get-url", "--all", "origin"],
         ["git", "rev-parse", "HEAD", "refs/remotes/origin/main"],
+        ["git", "ls-files", "--stage", "--", "AGENTS.md"],
         ["git", "checkout", "-b", "auto/context-repo"],
         ["git", "add", "--", "AGENTS.md"],
         ["git", "diff", "--cached", "--name-only", "-z"],
         ["git", "commit", "-m", "docs: refresh managed context block"],
-        ["git", "rev-parse", "HEAD^"],
-        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"],
+        ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+        ["git", "rev-parse", COMMIT_OID + "^"],
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", COMMIT_OID],
         [
             "git",
             "-c",
@@ -710,7 +720,7 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
             "--no-follow-tags",
             "--recurse-submodules=no",
             "ghra-approved-push",
-            "auto/context-repo:refs/heads/auto/context-repo",
+            f"{COMMIT_OID}:refs/heads/auto/context-repo",
         ],
         [
             "gh",
@@ -758,7 +768,7 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
     def record_runner(args: list[str], cwd: Path) -> CommandResult:
         order.append(" ".join(args[:2]))
         if args[:2] == ["git", "rev-parse"]:
-            return CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n")
+            return _fake_revision(args)
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
             return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
@@ -813,6 +823,43 @@ def test_context_pr_refuses_fetch_from_another_repository(tmp_path: Path) -> Non
     assert not any(args[:2] == ["git", "checkout"] for args in fake.command_args)
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_context_pr_refuses_hidden_untracked_managed_file(
+    tmp_path: Path, dry_run: bool
+) -> None:
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "status.showUntrackedFiles", "no")
+    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    (tmp_path / "README.md").write_text("public")
+    git("add", "README.md")
+    git("commit", "-m", "initial")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    managed = tmp_path / "AGENTS.md"
+    managed.write_text("private local text")
+    calls = []
+
+    def runner(args, cwd):
+        calls.append(args)
+        return default_command_runner(args, cwd)
+
+    result = execute_context_pr(
+        _approved(), _plan(tmp_path, []), dry_run=dry_run, runner=runner
+    )
+    assert result.outcome == "failed"
+    assert "tracked and clean" in result.detail
+    assert not any(args[:2] == ["git", "checkout"] for args in calls)
+    assert managed.read_text() == "private local text"
+
+
 def test_context_pr_does_not_push_if_commit_contains_unrelated_paths(
     tmp_path: Path,
 ) -> None:
@@ -845,13 +892,18 @@ def test_context_pr_does_not_commit_hidden_untracked_files(tmp_path: Path) -> No
     git("commit", "-m", "initial")
     git("update-ref", "refs/remotes/origin/main", "HEAD")
     (tmp_path / "unrelated.txt").write_text("keep local")
+    pushed = []
 
     def runner(args, cwd):
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
+            # Another process advances the branch after the commit was checked.
+            git("add", "unrelated.txt")
+            git("commit", "-m", "concurrent change")
             return CommandResult(
                 0, "ghra-approved-push\tgit@github.com:owner/Repo.git (push)\n"
             )
         if args[:2] == ["git", "-c"] and "push" in args:
+            pushed.append(args[-1])
             return CommandResult(0)
         if args[:2] == ["gh", "pr"]:
             return CommandResult(0, "https://github.com/owner/Repo/pull/1")
@@ -864,9 +916,12 @@ def test_context_pr_does_not_commit_hidden_untracked_files(tmp_path: Path) -> No
     result = execute_context_pr(_approved(), plan, dry_run=False, runner=runner)
     assert result.outcome == "applied"
     assert (
-        git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").strip()
+        git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD^").strip()
         == "AGENTS.md"
     )
+    assert pushed == [
+        git("rev-parse", "HEAD^").strip() + ":refs/heads/auto/context-repo"
+    ]
     assert (tmp_path / "unrelated.txt").read_text() == "keep local"
 
 

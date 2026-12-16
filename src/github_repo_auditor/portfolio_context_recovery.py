@@ -162,6 +162,42 @@ def write_context_recovery_plan_artifacts(
     return json_path, markdown_path
 
 
+def _read_checkout_text(root: Path, relative: Path) -> str | None:
+    """Read a regular file without following links anywhere in the checkout."""
+    if (
+        relative.is_absolute()
+        or not relative.parts
+        or any(p in {".", ".."} for p in relative.parts)
+    ):
+        raise ValueError("Invalid checkout input path.")
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in relative.parts[:-1]:
+            try:
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory
+                )
+            except FileNotFoundError:
+                return None
+            os.close(directory)
+            directory = child
+        try:
+            fd = os.open(
+                relative.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory,
+            )
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "r", errors="replace") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Checkout input must be a regular unlinked file.")
+            return stream.read()
+    finally:
+        os.close(directory)
+
+
 def validate_managed_context_target(project_path: Path, name: str) -> None:
     """Accept only a direct, regular context file within the checkout."""
     if name not in {"AGENTS.md", "CLAUDE.md"}:
@@ -173,6 +209,11 @@ def validate_managed_context_target(project_path: Path, name: str) -> None:
         return
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("Managed context target must be a regular unlinked file.")
+
+
+def validate_managed_context_inputs(project_path: Path, name: str) -> None:
+    validate_managed_context_target(project_path, name)
+    _read_checkout_text(project_path, Path("README.md"))
 
 
 def write_managed_context_block(
@@ -682,9 +723,10 @@ def _build_context_sections(
 
 
 def _read_markdown_sections(path: Path) -> dict[str, str]:
-    if not path.is_file():
+    text = _read_checkout_text(path.parent, Path(path.name))
+    if text is None:
         return {}
-    text = _strip_managed_context_block(path.read_text(errors="replace"))
+    text = _strip_managed_context_block(text)
     return _split_markdown_sections(text)
 
 
@@ -755,8 +797,12 @@ def _detect_package_manager(project_path: Path) -> str | None:
         for ext in ("*.yml", "*.yaml"):
             for workflow in workflows_dir.glob(ext):
                 try:
-                    text = workflow.read_text(errors="ignore")
+                    text = _read_checkout_text(
+                        project_path, workflow.relative_to(project_path)
+                    )
                 except OSError:
+                    continue
+                if text is None:
                     continue
                 for pm, markers in _CI_PM_MARKERS.items():
                     if any(marker in text for marker in markers):
