@@ -1,0 +1,162 @@
+"""Preserve access controls when replacing a regular local file."""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import stat
+import sys
+from pathlib import Path
+
+
+def _identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        info.st_gid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_ctime_ns,
+    )
+
+
+def _darwin_acl_text(libc: ctypes.CDLL, fd: int) -> bytes | None:
+    get_acl = libc.acl_get_fd_np
+    get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
+    get_acl.restype = ctypes.c_void_p
+    to_text = libc.acl_to_text
+    to_text.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t))
+    to_text.restype = ctypes.c_void_p
+    free = libc.acl_free
+    free.argtypes = (ctypes.c_void_p,)
+    ctypes.set_errno(0)
+    acl = get_acl(fd, 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        error = ctypes.get_errno()
+        if error == errno.ENOENT:
+            return None
+        raise OSError(error, "Could not read file ACL.")
+    try:
+        length = ctypes.c_ssize_t()
+        text = to_text(acl, ctypes.byref(length))
+        if not text:
+            raise OSError("Could not serialize file ACL.")
+        try:
+            return ctypes.string_at(text, length.value)
+        finally:
+            free(text)
+    finally:
+        free(acl)
+
+
+def _darwin_xattrs(libc: ctypes.CDLL, fd: int) -> dict[bytes, bytes]:
+    listing = libc.flistxattr
+    listing.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    listing.restype = ctypes.c_ssize_t
+    getter = libc.fgetxattr
+    getter.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.c_int,
+    )
+    getter.restype = ctypes.c_ssize_t
+
+    def read(call, *args):
+        size = call(*args, None, 0, *(() if call is listing else (0,)), 0)
+        if size < 0 or size > 16 * 1024 * 1024:
+            raise OSError("Could not safely read file attributes.")
+        buffer = ctypes.create_string_buffer(size)
+        actual = call(*args, buffer, size, *(() if call is listing else (0,)), 0)
+        if actual != size:
+            raise OSError("File attributes changed during replacement.")
+        return buffer.raw[:size]
+
+    names = read(listing, fd).split(b"\0")
+    return {name: read(getter, fd, name) for name in names if name}
+
+
+def _copy_darwin_attributes(source: int, destination: int) -> None:
+    # Darwin's descriptor API copies ACLs and extended attributes, including
+    # inherited ACLs, without following paths or copying file contents.
+    libc = ctypes.CDLL(None, use_errno=True)
+    copy = libc.fcopyfile
+    copy.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    copy.restype = ctypes.c_int
+    if copy(source, destination, None, 1 | 4) != 0:  # COPYFILE_ACL | COPYFILE_XATTR
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    if _darwin_acl_text(libc, source) != _darwin_acl_text(libc, destination):
+        raise OSError("Could not preserve file ACL.")
+    if _darwin_xattrs(libc, source) != _darwin_xattrs(libc, destination):
+        raise OSError("Could not preserve file attributes.")
+
+
+def _copy_attributes(source: int, destination: int) -> None:
+    if sys.platform == "darwin":
+        _copy_darwin_attributes(source, destination)
+    elif hasattr(os, "listxattr"):
+        source_names = set(os.listxattr(source))
+        destination_names = set(os.listxattr(destination))
+        for name in destination_names - source_names:
+            os.removexattr(destination, name)
+        for name in source_names:
+            os.setxattr(destination, name, os.getxattr(source, name))
+        if set(os.listxattr(destination)) != source_names or any(
+            os.getxattr(destination, name) != os.getxattr(source, name)
+            for name in source_names
+        ):
+            raise OSError("Could not preserve file attributes.")
+    else:
+        raise OSError("File access controls cannot be preserved on this platform.")
+
+
+def copy_replacement_metadata(path: Path, destination: int) -> tuple[int, ...] | None:
+    """Copy access controls from a pinned source descriptor or refuse."""
+    try:
+        source = os.open(
+            path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+        )
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(source)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or getattr(info, "st_flags", 0)
+        ):
+            raise OSError(
+                "Unsupported file ownership, links, or flags for replacement."
+            )
+        target = os.fstat(destination)
+        if (target.st_uid, target.st_gid) != (info.st_uid, info.st_gid):
+            os.fchown(destination, info.st_uid, info.st_gid)
+        os.fchmod(destination, stat.S_IMODE(info.st_mode))
+        _copy_attributes(source, destination)
+        after = os.fstat(destination)
+        if (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode)) != (
+            info.st_uid,
+            info.st_gid,
+            stat.S_IMODE(info.st_mode),
+        ):
+            raise OSError("Could not preserve file ownership and mode.")
+        if _identity(os.fstat(source)) != _identity(info):
+            raise OSError("Source access controls changed during replacement.")
+        return _identity(info)
+    finally:
+        os.close(source)
+
+
+def verify_replacement_metadata(path: Path, expected: tuple[int, ...] | None) -> None:
+    try:
+        current = _identity(path.lstat())
+    except FileNotFoundError:
+        current = None
+    if current != expected:
+        raise OSError("Source access controls changed before replacement.")

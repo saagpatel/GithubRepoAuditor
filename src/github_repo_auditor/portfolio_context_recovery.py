@@ -21,6 +21,10 @@ from github_repo_auditor.portfolio_context_contract import (
     temporary_project_reason,
     upsert_managed_context_block,
 )
+from github_repo_auditor.replacement_metadata import (
+    copy_replacement_metadata,
+    verify_replacement_metadata,
+)
 from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthProject,
     PortfolioTruthSnapshot,
@@ -217,7 +221,7 @@ def validate_managed_context_inputs(project_path: Path, name: str) -> None:
 
 
 def write_managed_context_block(
-    project: PortfolioTruthProject, project_path: Path
+    project: PortfolioTruthProject, project_path: Path, *, public_only: bool = False
 ) -> None:
     """Refresh the managed context block in a project's primary context file.
 
@@ -228,7 +232,7 @@ def write_managed_context_block(
     name = project.derived.primary_context_file
     validate_managed_context_target(project_path, name)
     managed_block = render_managed_context_block(
-        _build_context_sections(project, project_path)
+        _build_context_sections(project, project_path, public_only=public_only)
     )
     directory = os.open(project_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -485,7 +489,7 @@ def _merge_catalog_seeds_locked(
     )
     try:
         with os.fdopen(fd, "w") as stream:
-            os.fchmod(stream.fileno(), mode)
+            metadata = copy_replacement_metadata(catalog_path, stream.fileno())
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -497,6 +501,7 @@ def _merge_catalog_seeds_locked(
             raise OSError(
                 "Portfolio catalog changed before replacement; reconcile before retrying."
             )
+        verify_replacement_metadata(catalog_path, metadata)
         os.replace(temporary, catalog_path)
         directory_fd = os.open(catalog_path.parent, os.O_RDONLY)
         try:
@@ -661,7 +666,7 @@ def _prepare_catalog_seeds(
 
 
 def _build_context_sections(
-    project: PortfolioTruthProject, project_path: Path
+    project: PortfolioTruthProject, project_path: Path, *, public_only: bool = False
 ) -> dict[str, str]:
     primary_sections = _read_markdown_sections(
         project_path / project.derived.primary_context_file
@@ -678,8 +683,10 @@ def _build_context_sections(
         readme_sections.get("product shape"),
         readme_sections.get("product goal"),
         _usable_summary(readme_sections.get("__preamble__", "")),
-        project.declared.purpose,
-        f"{project.identity.display_name} is an active local project in the ~/Projects portfolio.",
+        "" if public_only else project.declared.purpose,
+        "No project summary is recorded in the tracked context or README."
+        if public_only
+        else f"{project.identity.display_name} is an active local project in the ~/Projects portfolio.",
     )
     current_state = _first_nonempty(
         primary_sections.get("current state"),

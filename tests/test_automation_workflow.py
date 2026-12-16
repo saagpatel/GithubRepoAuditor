@@ -2174,6 +2174,9 @@ def test_context_render_ignores_untracked_stack_signals(tmp_path):
     git("commit", "-m", "base")
     base = git("rev-parse", "HEAD")
     project = _project()
+    project = replace(
+        project, declared=replace(project.declared, purpose="PRIVATE CATALOG MARKER")
+    )
     clean = build_context_pr_plan(project, workspace_root=tmp_path)
     clean_commit = _prepare_context_commit(clean, base, default_command_runner)
     (repo / "Cargo.toml").write_text("[package]\nname = 'untracked'\n")
@@ -2184,6 +2187,7 @@ def test_context_render_ignores_untracked_stack_signals(tmp_path):
     dirty_text = git("show", f"{dirty_commit}:AGENTS.md")
     assert dirty_text == clean_text
     assert "Rust" not in dirty_text
+    assert "PRIVATE CATALOG MARKER" not in dirty_text
     assert (repo / "Cargo.toml").exists()
     git("add", "Cargo.toml")
     git("commit", "-m", "track Rust manifest")

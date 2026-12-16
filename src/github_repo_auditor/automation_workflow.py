@@ -117,7 +117,7 @@ def _write_pinned_context(project: PortfolioTruthProject, tree: Path) -> None:
             context_quality=analysis.context_quality,
         ),
     )
-    write_managed_context_block(pinned, tree)
+    write_managed_context_block(pinned, tree, public_only=True)
 
 
 def build_context_pr_plan(
@@ -142,7 +142,7 @@ def build_context_pr_plan(
     resolved_branch = (
         default_branch or project.identity.default_branch or DEFAULT_DEFAULT_BRANCH
     )
-    display = project.identity.display_name
+    display = project.identity.repo_full_name.rsplit("/", 1)[-1]
     commit_message = f"docs(context): refresh managed context block for {display}"
     pr_body = (
         f"Automated managed-context refresh for **{display}**.\n\n"

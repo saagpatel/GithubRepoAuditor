@@ -27,6 +27,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from github_repo_auditor.portfolio_automation import AutomationCandidate
+from github_repo_auditor.replacement_metadata import (
+    copy_replacement_metadata,
+    verify_replacement_metadata,
+)
 
 CONTRACT_VERSION = "automation_proposals_v1"
 
@@ -697,8 +701,7 @@ def save_proposals(
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as stream:
-            if path.exists():
-                os.fchmod(stream.fileno(), stat.S_IMODE(path.stat().st_mode))
+            metadata = copy_replacement_metadata(path, stream.fileno())
             stream.write(json.dumps(payload, indent=2) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -706,6 +709,7 @@ def save_proposals(
             raise ProposalApprovalError(
                 "Proposal queue identity changed during write; refusing to replace it."
             )
+        verify_replacement_metadata(path, metadata)
         os.replace(temporary, path)
         try:
             _sync_directory(path.parent)

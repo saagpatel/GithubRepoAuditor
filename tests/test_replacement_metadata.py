@@ -1,0 +1,68 @@
+"""Replacement preserves access controls on both bounded automation files."""
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+from github_repo_auditor.automation_proposals import save_proposals
+from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
+from github_repo_auditor.replacement_metadata import (
+    copy_replacement_metadata,
+    verify_replacement_metadata,
+)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin ACL and xattr fixture")
+@pytest.mark.parametrize("kind", ["queue", "catalog"])
+def test_replacement_preserves_acl_and_extended_attributes(tmp_path, kind):
+    path = tmp_path / ("queue.json" if kind == "queue" else "catalog.yaml")
+    if kind == "queue":
+        save_proposals(path, [])
+    else:
+        path.write_text("repos: {}\n")
+    path.chmod(0o640)
+    subprocess.run(["chmod", "+a", "everyone allow read", str(path)], check=True)
+    subprocess.run(
+        ["xattr", "-w", "com.example.fixture", "preserve", str(path)], check=True
+    )
+
+    def acl():
+        result = subprocess.run(
+            ["ls", "-le", str(path)], capture_output=True, text=True, check=True
+        )
+        return result.stdout.splitlines()[1:]
+
+    before = acl()
+    assert before
+    if kind == "queue":
+        save_proposals(path, [])
+    else:
+        _merge_catalog_seeds(path, {"Repo": {"purpose": "fixture"}})
+    value = subprocess.run(
+        ["xattr", "-p", "com.example.fixture", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert acl() == before
+    assert value == "preserve"
+    assert path.stat().st_mode & 0o777 == 0o640
+
+
+def test_replacement_refuses_linked_or_changed_source(tmp_path):
+    path = tmp_path / "source"
+    path.write_text("source")
+    path.chmod(0o640)
+    fd = os.open(tmp_path / "target", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        identity = copy_replacement_metadata(path, fd)
+        path.chmod(0o600)
+        with pytest.raises(OSError, match="changed"):
+            verify_replacement_metadata(path, identity)
+        os.link(path, tmp_path / "linked")
+        with pytest.raises(OSError, match="links"):
+            copy_replacement_metadata(path, fd)
+    finally:
+        os.close(fd)

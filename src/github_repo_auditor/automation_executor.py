@@ -262,15 +262,22 @@ def _publish_context_commit(
     reserve: Callable[[], None] | None,
 ) -> CommandResult:
     """Publish from private Git metadata, independent of checkout configuration."""
+    allowed_git_environment = {
+        "GIT_PAGER": None,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_NO_REPLACE_OBJECTS": "1",
+    }
     if any(
-        key in os.environ
-        for key in (
-            "GIT_SSH",
-            "GIT_SSH_COMMAND",
-            "GIT_SSH_VARIANT",
-            "GIT_ALLOW_PROTOCOL",
-            "GIT_PROTOCOL_FROM_USER",
+        key.startswith("GIT_")
+        and (
+            key not in allowed_git_environment
+            or (
+                allowed_git_environment[key] is not None
+                and value != allowed_git_environment[key]
+            )
         )
+        for key, value in os.environ.items()
     ):
         return CommandResult(
             1, stderr="Git transport environment overrides are not supported."

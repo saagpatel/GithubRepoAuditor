@@ -1518,6 +1518,7 @@ def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, s
         "GIT_SSH_VARIANT",
         "GIT_ALLOW_PROTOCOL",
         "GIT_PROTOCOL_FROM_USER",
+        "GIT_SSL_CAINFO",
     ],
 )
 def test_publication_refuses_ssh_environment_overrides(tmp_path, monkeypatch, variable):

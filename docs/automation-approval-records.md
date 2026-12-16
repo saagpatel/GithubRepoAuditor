@@ -85,27 +85,30 @@ remains unknown, leave the reservation in place. Stop other operators from
 acting on the proposal while reconciling. Use the same `XDG_STATE_HOME` and
 queue path that were used for apply.
 
-Under `proposal_queue_lock(queue_path)` as `(locked_queue_path, key)`, load
-`load_proposals(locked_queue_path)`. Verify the proposal with
-`require_recorded_approval(locked_queue_path, proposal, queue_key=key,
-catalog_path=catalog_path)` for a catalog proposal (omit `catalog_path` for
-a context proposal). Capture `proposal_queue_identity(locked_queue_path)`
-before updating. The catalog path is never a queue path. For a confirmed effect, use
-`mark_executed(proposals, id, executed_at=..., execution_ref=...)` and
-`save_proposals(locked_queue_path, updated, resolve_path=False, expected_identity=identity)`.
-Keep the reservation as replay protection.
+Under `proposal_queue_lock(queue_path)` as `(locked_queue_path, key)`, capture
+`payload, identity = read_regular_queue_snapshot(locked_queue_path)` and parse
+`proposals = parse_proposals_bytes(payload, path=locked_queue_path)`. Verify the
+proposal with `require_recorded_approval(locked_queue_path, proposal,
+queue_key=key, catalog_path=catalog_path)` for a catalog proposal (omit
+`catalog_path` for a context proposal). The catalog path is never a queue path.
+For a confirmed effect, use `mark_executed(proposals, id, executed_at=...,
+execution_ref=...)` and `save_proposals(locked_queue_path, updated,
+resolve_path=False, expected_identity=identity)`. Keep the reservation as replay
+protection.
 
 For a confirmed absence of effects, first use `reject_proposal(proposals, id,
-rejected_at=...)` and the guarded `save_proposals` call above **while the
-reservation remains in place**. Only after that save succeeds, use
+rejected_at=...)` and the guarded save above **while the reservation remains in
+place**. Only after that save succeeds, use
 `withdraw_reserved_approval(locked_queue_path, id, queue_key=key)`. This holds
 the approval lock and durably revokes the receipt before releasing the reservation.
-An interruption leaves the queue rejected or the reservation intact. If cleanup was interrupted, confirm the
-rejected queue and target again before releasing or revoking anything.
+An interruption leaves the queue rejected or the reservation intact. If cleanup
+was interrupted, confirm the rejected queue and target again before retrying.
 
 For a withdrawal, leave the proposal rejected. For a retry after confirming
 absence and completing cleanup, use `reopen_rejected_proposal(proposals, id)`
-under the queue lock and save with the captured identity. This returns it to
+under the queue lock. First capture and parse a fresh queue snapshot and identity
+as above; the rejection save replaces the previous inode. Save against that
+fresh identity. This returns it to
 pending without approval metadata. Then approve through the CLI to create a
 fresh receipt. If any step fails, stop and inspect the queue, receipt, and
 target again.
