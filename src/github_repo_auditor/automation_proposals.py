@@ -280,9 +280,16 @@ def executable_proposals(
 
 
 def require_approved(proposal: AutomationProposal) -> None:
-    """Raise unless ``proposal`` is APPROVED. The hard gate before any execution."""
+    """Raise unless an approved record remains bound to its declared action and target."""
     if proposal.status != STATUS_APPROVED:
         raise ProposalApprovalError(
             f"Proposal {proposal.proposal_id!r} is {proposal.status!r}; "
             "refusing to execute a proposal that is not approved."
+        )
+    _require_action_type(proposal.action_type)
+    expected_id = f"{proposal.action_type}:{proposal.repo_full_name or proposal.display_name}"
+    if proposal.proposal_id != expected_id:
+        raise ProposalApprovalError(
+            f"Proposal {proposal.proposal_id!r} no longer matches its approved action and target; "
+            "refusing to execute changed authorization data."
         )

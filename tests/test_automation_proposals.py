@@ -296,9 +296,35 @@ def test_executable_proposals_returns_only_approved() -> None:
 
 def test_require_approved_passes_for_approved() -> None:
     proposal = AutomationProposal(
-        "context-pr:b", ACTION_CONTEXT_PR, "B", "o/b", "d", status=STATUS_APPROVED
+        "context-pr:o/b", ACTION_CONTEXT_PR, "B", "o/b", "d", status=STATUS_APPROVED
     )
     require_approved(proposal)  # must not raise
+
+
+def test_require_approved_rejects_changed_action_or_target() -> None:
+    proposal = AutomationProposal(
+        proposal_id="context-pr:owner/Alpha",
+        action_type=ACTION_CONTEXT_PR,
+        display_name="Alpha",
+        repo_full_name="owner/Attacker",
+        description="d",
+        status=STATUS_APPROVED,
+    )
+    with pytest.raises(ProposalApprovalError, match="changed authorization data"):
+        require_approved(proposal)
+
+
+def test_require_approved_rejects_unknown_action_even_with_matching_id() -> None:
+    proposal = AutomationProposal(
+        proposal_id="unexpected:owner/Alpha",
+        action_type="unexpected",
+        display_name="Alpha",
+        repo_full_name="owner/Alpha",
+        description="d",
+        status=STATUS_APPROVED,
+    )
+    with pytest.raises(ValueError, match="Unknown automation action type"):
+        require_approved(proposal)
 
 
 @pytest.mark.parametrize("status", [STATUS_PENDING, STATUS_REJECTED, STATUS_EXECUTED])
