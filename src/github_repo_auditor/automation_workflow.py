@@ -27,7 +27,7 @@ import subprocess
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
@@ -318,8 +318,11 @@ def _verify_workspace_checkout_group(
     if project is None or (not project.identity.repo_full_name and catalog_key is None):
         return
     try:
+        observations: list[dict[str, Any]] = []
         with bounded_proposal_discovery():
-            projects = discover_workspace_projects(workspace_root, catalog_data={})
+            projects = discover_workspace_projects(
+                workspace_root, catalog_data={}, checkout_observations=observations
+            )
         if catalog_key is not None:
             from github_repo_auditor.portfolio_catalog import _normalize_key
 
@@ -346,6 +349,30 @@ def _verify_workspace_checkout_group(
                 raise ValueError("catalog key matches multiple or changed projects")
         if not project.identity.repo_full_name:
             return
+        target_slug = project.identity.repo_full_name.casefold()
+        selected_path = checkout_authority_path(project)
+        for observation in observations:
+            if observation.get("has_git") is not True:
+                continue
+            names = observation.get("_remote_repo_full_names")
+            if (
+                observation.get("remote_observed") is not True
+                or not isinstance(names, (tuple, list))
+                or any(not isinstance(name, str) or not name for name in names)
+                or type(observation.get("has_remotes")) is not bool
+                or observation["has_remotes"] != bool(names)
+                or (
+                    observation.get("repo_full_name")
+                    and str(observation["repo_full_name"]).casefold()
+                    not in {name.casefold() for name in names}
+                )
+            ):
+                raise ValueError("workspace Git remote identity is unknown")
+            identities = {name.casefold() for name in names}
+            if target_slug in identities and (
+                observation.get("path") != selected_path or identities != {target_slug}
+            ):
+                raise ValueError("workspace Git remote identity is ambiguous")
         matches = [
             p
             for p in projects

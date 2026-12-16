@@ -1082,5 +1082,7 @@ def test_remote_observation_handles_local_remote_with_spaces(tmp_path):
             ["git", "-C", str(tmp_path), "remote", "add", name, url], check=True
         )
     remotes, observed, has_remotes = _git_remote_observation(tmp_path)
-    assert observed and has_remotes
+    # The local backup has no verifiable GitHub identity, so the complete
+    # observation is unavailable even though the origin slug is preserved.
+    assert not observed and has_remotes
     assert remotes == [("origin", "owner/Repo")]

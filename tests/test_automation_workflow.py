@@ -76,6 +76,12 @@ def execute_approved_proposals(**kwargs):
 
 
 def private_index_result(args, overrides=None):
+    if args[:4] == ["git", "config", "--get-urlmatch", "credential.helper"] or args[
+        :4
+    ] == ["git", "config", "--get-all", "credential.helper"]:
+        return CommandResult(0, "osxkeychain\n")
+    if args == ["git", "config", "--get-regexp", r"^credential\."]:
+        return CommandResult(0, "credential.helper osxkeychain\n")
     if args[:3] == ["git", "config", "--get-regexp"]:
         return CommandResult(1)
     if args[:2] == ["git", "ls-tree"]:
@@ -183,6 +189,15 @@ class FakeRunner:
                 return CommandResult(0)
             args = ["git", *args[3:]]
         self.calls.append((list(args), cwd))
+        if args == ["git", "config", "--get-all", "remote.origin.url"]:
+            if ("git", "remote") in self._results:
+                return self._results[("git", "remote")]
+            return CommandResult(
+                0,
+                f"https://github.com/owner/{cwd.name.replace(' ', '-').replace('&', 'and')}.git\n",
+            )
+        if args == ["git", "config", "--get-all", "remote.origin.pushurl"]:
+            return CommandResult(1)
         if args[:3] == ["git", "worktree", "list"]:
             return CommandResult(
                 0,
@@ -198,7 +213,7 @@ class FakeRunner:
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
+                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
             )
         if args[:2] == ["git", "-c"] and "push" in args:
             return self._results.get(
@@ -212,7 +227,7 @@ class FakeRunner:
             return CommandResult(0, f"https://github.com/{slug}/pull/7\n")
         if args[:3] == ["git", "remote", "get-url"]:
             slug = cwd.name.replace(" ", "-").replace("&", "and")
-            return CommandResult(0, f"git@github.com:owner/{slug}.git\n")
+            return CommandResult(0, f"https://github.com/owner/{slug}.git\n")
         return self._results.get(tuple(args[:2]), CommandResult(returncode=0))
 
     @property
@@ -1195,6 +1210,10 @@ def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> No
 
     def runner(args, cwd):
         nonlocal status_calls
+        if args == ["git", "config", "--get-all", "remote.origin.url"]:
+            return CommandResult(0, "https://github.com/owner/MyRepo.git\n")
+        if args == ["git", "config", "--get-all", "remote.origin.pushurl"]:
+            return CommandResult(1)
         if args[:3] == ["git", "worktree", "list"]:
             return CommandResult(
                 0,
@@ -1212,10 +1231,10 @@ def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> No
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
+                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
             )
         if args[:3] == ["git", "remote", "get-url"]:
-            return CommandResult(0, "git@github.com:owner/MyRepo.git\n")
+            return CommandResult(0, "https://github.com/owner/MyRepo.git\n")
         if args[:3] == ["git", "rev-parse", "HEAD"]:
             status_calls += 1
             if status_calls == 1:
@@ -1821,7 +1840,7 @@ def test_execute_resolves_spaced_repo_by_slug(tmp_path: Path) -> None:
 
     runner = FakeRunner()
     runner._results[("git", "remote")] = CommandResult(
-        0, "git@github.com:owner/signal-noise.git\n"
+        0, "https://github.com/owner/signal-noise.git\n"
     )
     results = execute_approved_proposals(
         proposals_path=proposals_path,

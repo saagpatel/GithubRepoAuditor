@@ -42,6 +42,9 @@ before dispatch; any failed or uncertain proposal also returns a nonzero exit.
 Pre-dispatch queue input rejection returns exit 78 with the exact stderr line
 `GHRA_PROPOSAL_DIGEST_REJECTED_V1`. Clients must require both signals to identify
 that result; other failures may follow a mutation.
+Queue input is limited to 16 MiB. Duplicate JSON keys at any depth and malformed
+present repository IDs are refused before any queue or receipt changes. An
+absent or empty legacy ID remains readable and withdrawable.
 Approval and rejection cannot be combined with `--dry-run`.
 Callers that omit the digest retain the local CLI's existing approval and
 reservation gates.
@@ -54,7 +57,7 @@ Multiple checkouts with unknown worktree state remain blocked. Context output
 is rendered from the pinned Git tree and publication verifies the repository and
 base before reserving the approval. Git environment overrides are refused.
 
-Deploy the producer with digest-bound proposal actions v1 before a client that
+Deploy the producer with digest-bound proposal actions v4 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository and explicitly select github.com for PR creation. The checkout must
@@ -65,12 +68,20 @@ checkout and branch are left untouched. Apply verifies the default branch OID
 and HEAD symbolic reference advertised by the approved remote before reserving
 the approval and pushing. Rendering reads verified Git blobs with replacement
 objects disabled; repositories using content filters on inputs are refused.
+After a successful durable digest-bound context approval, stderr contains one
+`GHRA_APPROVAL_V1 ` line followed by compact JSON with `proposal_id`,
+`repo_full_name`, `github_repository_id` and `source_sha256`. The hash is
+the verified input queue digest. The fields come from the exact saved approval.
+Consumers must require a successful exit and a matching marker before recording
+approval evidence. Missing output after a committed save requires reconciliation.
 The push uses an empty expected OID lease so it cannot update an existing
 remote branch, and requires Git to report creation of the exact new ref before
 opening a PR. A failed preparation leaves the approval available for retry.
 Context inputs come from the tracked base. The checkout's top-level context
 filenames are checked without opening those files. Publication uses separate bare Git metadata with no checkout
-configuration. SSH uses the approved SSH destination; HTTPS requires one
+configuration. Automatic publication requires a canonical GitHub HTTPS origin
+for both fetch and push. SSH and noncanonical destinations require manual
+handling because SSH configuration can redirect a matching hostname. HTTPS requires one
 explicit supported credential helper (osxkeychain or gh auth git-credential).
 Other helper configurations, credential settings, custom SSH commands or variants,
 SSH environment overrides, Git protocol policies and environment overrides, and

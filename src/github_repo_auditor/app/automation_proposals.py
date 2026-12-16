@@ -206,6 +206,27 @@ def run_automation_proposals_mode(args) -> None:
                         raise SystemExit(2) from rollback_error
                 print_warning(str(exc))
                 raise SystemExit(2) from exc
+        if (
+            bound
+            and getattr(args, "approve_proposal", None)
+            and approved.action_type == ACTION_CONTEXT_PR
+        ):
+            # The exact approved object was saved and synced above. Keep output
+            # outside rollback handling so a broken pipe cannot undo approval.
+            print(
+                "GHRA_APPROVAL_V1 "
+                + json.dumps(
+                    {
+                        "proposal_id": approved.proposal_id,
+                        "repo_full_name": approved.repo_full_name,
+                        "github_repository_id": approved.github_repository_id,
+                        "source_sha256": expected,
+                    },
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ),
+                file=sys.stderr,
+            )
         print_info(label)
         return
 

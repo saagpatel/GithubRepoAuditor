@@ -806,7 +806,7 @@ def test_execute_discovery_never_runs_checkout_helpers(
     git("init", "-b", "main")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "git@github.com:owner/MyRepo.git")
+    git("remote", "add", "origin", "https://github.com/owner/MyRepo.git")
     (repo / ".gitattributes").write_text("tracked.txt filter=spy\n")
     (repo / "tracked.txt").write_text("original")
     git("add", ".gitattributes", "tracked.txt")
@@ -967,7 +967,7 @@ def test_bounded_discovery_refuses_missing_tracked_context_blob(tmp_path, monkey
     git("init", "-b", "main")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "git@github.com:owner/MyRepo.git")
+    git("remote", "add", "origin", "https://github.com/owner/MyRepo.git")
     (repo / "AGENTS.md").write_text("## Canonical paths\n")
     git("add", "AGENTS.md")
     git("commit", "-m", "base")
@@ -1186,7 +1186,7 @@ def test_context_checkout_name_mismatch_refuses_before_remote(monkeypatch, tmp_p
     git("init", "-b", "main")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "git@github.com:owner/MyRepo.git")
+    git("remote", "add", "origin", "https://github.com/owner/MyRepo.git")
     (repo / "AGENTS.md").write_text("tracked context\n")
     git("add", "AGENTS.md")
     git("commit", "-m", "base")
@@ -1477,7 +1477,7 @@ def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_
         "-m",
         "base",
     )
-    git("remote", "add", "origin", "git@github.com:owner/Local.git")
+    git("remote", "add", "origin", "https://github.com/owner/Local.git")
     catalog = tmp_path / "catalog.yaml"
     queue = tmp_path / "pending-proposals.json"
     proposal = AutomationProposal(
@@ -1550,7 +1550,7 @@ def test_name_only_catalog_approval_binds_workspace_and_remote_observation(
             capture_output=True,
         )
         subprocess.run(
-            ["git", "remote", "add", "origin", "git@github.com:owner/Local.git"],
+            ["git", "remote", "add", "origin", "https://github.com/owner/Local.git"],
             cwd=original,
             check=True,
             capture_output=True,
@@ -1673,7 +1673,7 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
             snapshot = build_portfolio_truth_snapshot(
                 workspace_root=workspace, catalog_path=catalog, include_notion=False
             ).snapshot
-        git("remote", "add", "origin", "git@github.com:owner/Local.git")
+        git("remote", "add", "origin", "https://github.com/owner/Local.git")
         results = execute_approved_proposals(
             proposals_path=queue,
             catalog_path=catalog,
@@ -1690,7 +1690,7 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
 
     def add_remote(**kwargs):
         result = build_portfolio_truth_snapshot(**kwargs)
-        git("remote", "add", "origin", "git@github.com:owner/Local.git")
+        git("remote", "add", "origin", "https://github.com/owner/Local.git")
         return result
 
     monkeypatch.setattr(
@@ -1737,7 +1737,7 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(
 
     git("init", "-b", "main")
     if not local_only:
-        git("remote", "add", "origin", "git@github.com:owner/Local.git")
+        git("remote", "add", "origin", "https://github.com/owner/Local.git")
     (repo / "README.md").write_text("Local project\n")
     git("add", "README.md")
     git(
@@ -1857,8 +1857,9 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("same_origin", [True, False])
+@pytest.mark.parametrize("masked", [True, False])
 def test_new_independent_clone_blocks_both_actions_before_reservation(
-    monkeypatch, tmp_path, same_origin
+    monkeypatch, tmp_path, same_origin, masked
 ):
     import subprocess
     from github_repo_auditor import automation_workflow
@@ -1881,7 +1882,9 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
     git("-C", str(repo), "init", "-b", "main")
     git("-C", str(repo), "config", "user.name", "Fixture")
     git("-C", str(repo), "config", "user.email", "fixture@example.invalid")
-    git("-C", str(repo), "remote", "add", "origin", "git@github.com:owner/Local.git")
+    git(
+        "-C", str(repo), "remote", "add", "origin", "https://github.com/owner/Local.git"
+    )
     (repo / "AGENTS.md").write_text("context\n")
     git("-C", str(repo), "add", "AGENTS.md")
     git("-C", str(repo), "commit", "-m", "base")
@@ -1898,8 +1901,17 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
         "remote",
         "set-url",
         "origin",
-        f"git@github.com:{'owner' if same_origin else 'other'}/Local.git",
+        f"https://github.com/{'owner' if same_origin or masked else 'other'}/Local.git",
     )
+    if masked:
+        git(
+            "-C",
+            "Group/Local",
+            "remote",
+            "add",
+            "canonical",
+            "https://github.com/other/Canonical.git",
+        )
     proposals = [
         AutomationProposal(
             proposal_id=f"{action}:owner/Local",
@@ -1914,7 +1926,7 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
         )
         for action in (
             (ACTION_CONTEXT_PR, ACTION_CATALOG_SEED)
-            if same_origin
+            if same_origin or masked
             else (ACTION_CATALOG_SEED,)
         )
     ]
@@ -2431,3 +2443,299 @@ def test_preview_reports_unavailable_without_discovery(
         }
     ]
     assert queue.read_bytes() == before
+
+
+@pytest.mark.parametrize("action", ["approve", "reject", "execute"])
+@pytest.mark.parametrize(
+    "corruption",
+    ["duplicate", "nested_duplicate", "numeric_id", "null_id", "oversize", "deep"],
+)
+def test_bound_queue_rejects_ambiguous_json_without_effects(
+    monkeypatch, tmp_path, action, corruption
+):
+    import json
+
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    record_approval(queue, proposal)
+    original = json.loads(queue.read_bytes())
+    entry = original["proposals"][0]
+    if corruption == "duplicate":
+        payload = json.dumps(original).replace(
+            '"github_repository_id": "123"',
+            '"github_repository_id": "456", "github_repository_id": "123"',
+        )
+    elif corruption == "nested_duplicate":
+        payload = json.dumps(original)[:-1] + ', "extra": {"a": 1, "a": 2}}'
+    elif corruption in {"numeric_id", "null_id"}:
+        entry["github_repository_id"] = 123 if corruption == "numeric_id" else None
+        payload = json.dumps(original)
+    elif corruption == "oversize":
+        payload = json.dumps(original) + " " * (16 * 1024 * 1024)
+    else:
+        payload = "[" * 2000 + "]" * 2000
+    queue.write_text(payload)
+    before = queue.read_bytes()
+    state = tmp_path / "private-state" / "github-repo-auditor" / "approvals"
+    receipts = {p: p.read_bytes() for p in state.rglob("*") if p.is_file()}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Malformed queues must be rejected before remote lookup")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.github_identity.github_repository_id", forbidden
+    )
+    flags = {
+        "approve": ("--approve-proposal", proposal.proposal_id),
+        "reject": ("--reject-proposal", proposal.proposal_id),
+        "execute": ("--execute-proposals", "--apply"),
+    }[action]
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            *flags,
+            "--expected-proposals-sha256",
+            hashlib.sha256(before).hexdigest(),
+        )
+    assert exc.value.code == 78
+    assert queue.read_bytes() == before
+    assert {p: p.read_bytes() for p in state.rglob("*") if p.is_file()} == receipts
+
+
+@pytest.mark.parametrize(
+    "sibling",
+    [
+        "unknown",
+        "no_remote",
+        "unrelated",
+        "same",
+        "masked_target",
+        "masked_unrelated",
+        "unknown_mixed",
+        "target_conflict",
+    ],
+)
+def test_bounded_checkout_group_preserves_sibling_observations(
+    monkeypatch, tmp_path, sibling
+):
+    import subprocess
+    from github_repo_auditor import portfolio_truth_sources as sources
+    from github_repo_auditor.automation_workflow import _verify_workspace_checkout_group
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    workspace = tmp_path / "workspace"
+    primary = workspace / "Local"
+    other = workspace / "Sibling"
+    primary.mkdir(parents=True)
+
+    def git(path, *args):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+    git(primary, "init", "-b", "main")
+    git(primary, "config", "user.name", "Fixture")
+    git(primary, "config", "user.email", "fixture@example.invalid")
+    git(primary, "remote", "add", "origin", "https://github.com/owner/Local.git")
+    (primary / "AGENTS.md").write_text("context\n")
+    git(primary, "add", "AGENTS.md")
+    git(primary, "commit", "-m", "base")
+    with sources.bounded_proposal_discovery():
+        snapshot = build_portfolio_truth_snapshot(
+            workspace_root=workspace,
+            catalog_path=tmp_path / "catalog.yaml",
+            include_notion=False,
+        ).snapshot
+    project = next(
+        p for p in snapshot.projects if p.identity.repo_full_name == "owner/Local"
+    )
+    subprocess.run(
+        ["git", "clone", "--no-hardlinks", str(primary), str(other)],
+        check=True,
+        capture_output=True,
+    )
+    if sibling == "no_remote":
+        git(other, "remote", "remove", "origin")
+    elif sibling == "unrelated":
+        git(
+            other, "remote", "set-url", "origin", "https://github.com/other/Sibling.git"
+        )
+    elif sibling in {"masked_target", "masked_unrelated"}:
+        git(
+            other,
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/owner/Local.git"
+            if sibling == "masked_target"
+            else "https://github.com/other/Sibling.git",
+        )
+        git(
+            other,
+            "remote",
+            "add",
+            "canonical",
+            "https://github.com/other/Canonical.git",
+        )
+    elif sibling == "unknown_mixed":
+        git(
+            other, "remote", "set-url", "origin", "https://github.com/other/Sibling.git"
+        )
+        git(other, "remote", "add", "extra", "https://other.example/owner/Local.git")
+    elif sibling == "target_conflict":
+        git(
+            other, "remote", "set-url", "origin", "https://github.com/other/Sibling.git"
+        )
+        git(
+            primary,
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/other/Upstream.git",
+        )
+    else:
+        git(other, "remote", "set-url", "origin", "https://github.com/owner/Local.git")
+    original = sources._git_remote_observation
+
+    def observe(path):
+        if sibling == "unknown" and path == other:
+            return [], False, False
+        return original(path)
+
+    monkeypatch.setattr(sources, "_git_remote_observation", observe)
+    observations = []
+    with sources.bounded_proposal_discovery():
+        sources.discover_workspace_projects(
+            workspace, catalog_data={}, checkout_observations=observations
+        )
+    assert {o["path"] for o in observations} == {"Local", "Sibling"}
+    if sibling in {
+        "unknown",
+        "same",
+        "masked_target",
+        "unknown_mixed",
+        "target_conflict",
+    }:
+        with pytest.raises(ProposalApprovalError, match="checkout group changed"):
+            _verify_workspace_checkout_group(project, workspace)
+    else:
+        _verify_workspace_checkout_group(project, workspace)
+
+
+def test_bounded_checkout_group_refuses_traversal_failure(monkeypatch, tmp_path):
+    from github_repo_auditor.automation_workflow import _verify_workspace_checkout_group
+    from github_repo_auditor import portfolio_truth_sources as sources
+
+    def failure(*args, **kwargs):
+        raise PermissionError("fixture traversal denied")
+
+    project = SimpleNamespace(
+        identity=SimpleNamespace(repo_full_name="owner/Local", path="Local")
+    )
+    monkeypatch.setattr(sources, "discover_workspace_projects", failure)
+    with pytest.raises(ProposalApprovalError, match="checkout group changed"):
+        _verify_workspace_checkout_group(project, tmp_path)
+
+
+def test_bounded_discovery_refuses_linked_git_metadata(tmp_path):
+    from github_repo_auditor import portfolio_truth_sources as sources
+
+    (tmp_path / ".git").symlink_to(tmp_path / "missing")
+    with (
+        sources.bounded_proposal_discovery(),
+        pytest.raises(ValueError, match="Linked Git"),
+    ):
+        sources._gather_git_facts(tmp_path)
+
+
+def test_bound_context_approval_emits_exact_committed_identity(
+    monkeypatch, tmp_path, capsys
+):
+    import json
+
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
+    queue = _seed(tmp_path)
+    data = json.loads(queue.read_bytes())
+    data["proposals"][0]["github_repository_id"] = ""
+    queue.write_text(json.dumps(data))
+    source = hashlib.sha256(queue.read_bytes()).hexdigest()
+    monkeypatch.setattr(
+        "github_repo_auditor.github_identity.github_repository_id", lambda *args: "456"
+    )
+    _run(
+        monkeypatch,
+        tmp_path,
+        "--approve-proposal",
+        "context-pr:owner/MyRepo",
+        "--expected-proposals-sha256",
+        source,
+    )
+    lines = capsys.readouterr().err.splitlines()
+    markers = [line for line in lines if line.startswith("GHRA_APPROVAL_V1 ")]
+    assert len(markers) == 1
+    assert json.loads(markers[0].removeprefix("GHRA_APPROVAL_V1 ")) == {
+        "proposal_id": "context-pr:owner/MyRepo",
+        "repo_full_name": "owner/MyRepo",
+        "github_repository_id": "456",
+        "source_sha256": source,
+    }
+    approved = load_proposals(queue)[0]
+    assert approved.status == STATUS_APPROVED and approved.github_repository_id == "456"
+    require_recorded_approval(queue, approved)
+
+
+def test_bound_context_approval_does_not_emit_marker_when_save_fails(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
+    queue = _seed(tmp_path)
+    original = queue.read_bytes()
+
+    def fail_save(*args, **kwargs):
+        raise OSError("fixture save failure")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals.save_proposals", fail_save
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--approve-proposal",
+            "context-pr:owner/MyRepo",
+            "--expected-proposals-sha256",
+            hashlib.sha256(original).hexdigest(),
+        )
+    assert exc.value.code == 2
+    assert "GHRA_APPROVAL_V1 " not in capsys.readouterr().err
+    assert queue.read_bytes() == original
+
+
+def test_bound_approval_output_failure_preserves_committed_state(monkeypatch, tmp_path):
+    import builtins
+
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
+    queue = _seed(tmp_path)
+    original = queue.read_bytes()
+    real_print = builtins.print
+
+    def broken_print(*args, **kwargs):
+        if args and str(args[0]).startswith("GHRA_APPROVAL_V1 "):
+            raise BrokenPipeError("fixture closed pipe")
+        return real_print(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "print", broken_print)
+    with pytest.raises(BrokenPipeError):
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--approve-proposal",
+            "context-pr:owner/MyRepo",
+            "--expected-proposals-sha256",
+            hashlib.sha256(original).hexdigest(),
+        )
+    approved = load_proposals(queue)[0]
+    assert approved.status == STATUS_APPROVED
+    require_recorded_approval(queue, approved)

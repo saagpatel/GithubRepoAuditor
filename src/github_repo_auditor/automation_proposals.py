@@ -44,6 +44,7 @@ from github_repo_auditor.replacement_metadata import (
 )
 
 CONTRACT_VERSION = "automation_proposals_v1"
+MAX_PROPOSAL_QUEUE_BYTES = 16 * 1024 * 1024
 
 ACTION_CONTEXT_PR = "context-pr"
 ACTION_CATALOG_SEED = "catalog-seed"
@@ -90,12 +91,16 @@ def read_regular_queue_snapshot(path: Path) -> tuple[bytes, tuple[int, int, str]
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Proposal queue must be a regular file.")
+        if info.st_size > MAX_PROPOSAL_QUEUE_BYTES:
+            raise ValueError("Proposal queue exceeds the size limit.")
         stream = os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
         raise
     with stream:
-        content = stream.read()
+        content = stream.read(MAX_PROPOSAL_QUEUE_BYTES + 1)
+    if len(content) > MAX_PROPOSAL_QUEUE_BYTES:
+        raise ValueError("Proposal queue exceeds the size limit.")
     return content, (info.st_dev, info.st_ino, hashlib.sha256(content).hexdigest())
 
 
@@ -655,6 +660,11 @@ class AutomationProposal:
             raise ValueError(
                 f"Proposal entry must be an object, got {type(data).__name__}."
             )
+        repository_id = data.get("github_repository_id", "")
+        if not isinstance(repository_id, str) or (
+            repository_id and not valid_github_id(repository_id)
+        ):
+            raise ValueError("Proposal contains an invalid GitHub repository ID.")
         for required in ("proposal_id", "action_type"):
             if required not in data:
                 raise ValueError(
@@ -683,9 +693,7 @@ class AutomationProposal:
             local_project_identity=data.get("local_project_identity")
             if readable_local_identity(data.get("local_project_identity"))
             else None,
-            github_repository_id=data.get("github_repository_id", "")
-            if isinstance(data.get("github_repository_id", ""), str)
-            else "",
+            github_repository_id=repository_id,
         )
 
 
@@ -788,9 +796,20 @@ def parse_proposals_bytes(
     payload: bytes, *, path: Path | str = "<proposal bytes>"
 ) -> list[AutomationProposal]:
     """Parse an exact proposal queue byte snapshot without rereading its path."""
+    if len(payload) > MAX_PROPOSAL_QUEUE_BYTES:
+        raise ValueError("Proposal queue exceeds the size limit.")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Proposal queue contains duplicate JSON keys.")
+            result[key] = value
+        return result
+
     try:
-        data = json.loads(payload)
-    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        data = json.loads(payload, object_pairs_hook=unique_object)
+    except (ValueError, UnicodeDecodeError, RecursionError) as error:
         raise ValueError(f"Malformed proposals file at {path}: {error}") from error
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list):
         raise ValueError(f"Proposals file at {path} is missing a 'proposals' list.")

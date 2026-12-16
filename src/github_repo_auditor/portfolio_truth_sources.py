@@ -240,6 +240,7 @@ def discover_workspace_projects(
     now: datetime | None = None,
     exclusion_counts: dict[str, int] | None = None,
     checkout_collisions: list[dict[str, Any]] | None = None,
+    checkout_observations: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     discovered: list[dict[str, Any]] = []
     now = now or datetime.now(timezone.utc)
@@ -269,6 +270,22 @@ def discover_workspace_projects(
                 depth=2,
                 exclusion_counts=exclusion_counts,
             )
+        )
+    if checkout_observations is not None:
+        # Preserve every bounded observation before origin grouping hides siblings.
+        checkout_observations.extend(
+            {
+                key: project.get(key)
+                for key in (
+                    "path",
+                    "has_git",
+                    "repo_full_name",
+                    "remote_observed",
+                    "has_remotes",
+                    "_remote_repo_full_names",
+                )
+            }
+            for project in discovered
         )
     return _dedupe_checkouts_by_origin(
         discovered,
@@ -1160,6 +1177,13 @@ def _inspect_project_dir(
         "top_level_dir": relative_path.split("/", 1)[0],
         "group_entry": group_entry,
         "has_git": bool(git_facts.get("has_git")),
+        "remote_observed": git_facts.get("remote_observed"),
+        "has_remotes": git_facts.get("has_remotes"),
+        **(
+            {"_remote_repo_full_names": git_facts.get("_remote_repo_full_names", ())}
+            if _BOUNDED_DISCOVERY.get()
+            else {}
+        ),
         "repo_full_name": str(git_facts.get("repo_full_name", "") or "").strip(),
         "default_branch": str(git_facts.get("default_branch", "") or "").strip(),
         "context_files": context_files,
@@ -1186,6 +1210,8 @@ def _is_project_dir(path: Path) -> bool:
     try:
         children = list(path.iterdir())
     except OSError:
+        if _BOUNDED_DISCOVERY.get():
+            raise
         return False
     names = {child.name for child in children}
     if ".git" in names:
@@ -1290,7 +1316,19 @@ def _read_small_json(path: Path) -> dict[str, Any]:
 
 def _gather_git_facts(project_path: Path) -> dict[str, Any]:
     git_dir = project_path / ".git"
-    if not git_dir.exists() and not _is_bare_repository_root(project_path):
+    has_git_marker = os.path.lexists(git_dir)
+    if _BOUNDED_DISCOVERY.get() and git_dir.is_symlink():
+        raise ValueError("Linked Git metadata cannot establish checkout authority.")
+    bare = _is_bare_repository_root(project_path) if not has_git_marker else False
+    if (
+        _BOUNDED_DISCOVERY.get()
+        and not has_git_marker
+        and not bare
+        and (project_path / "HEAD").exists()
+        and (project_path / "objects").is_dir()
+    ):
+        raise ValueError("Could not establish bare Git repository identity.")
+    if not has_git_marker and not bare:
         return {
             "has_git": False,
             "last_commit_at": None,
@@ -1307,6 +1345,9 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
         "repo_full_name": _select_portfolio_identity_remote(project_path.name, remotes),
         "remote_observed": remote_observed,
         "has_remotes": has_remotes,
+        "_remote_repo_full_names": tuple(
+            sorted({slug.casefold() for _, slug in remotes})
+        ),
         "default_branch": _git_default_branch(project_path),
     }
 
@@ -1594,6 +1635,7 @@ def _git_remote_observation(
 
     seen: set[tuple[str, str]] = set()
     remotes: list[tuple[str, str]] = []
+    complete = True
     for line in result.stdout.splitlines():
         remote_name, separator, remainder = line.partition("\t")
         match = re.fullmatch(r"(.+) \((fetch|push)\)(?: \[[^\]\r\n]+\])?", remainder)
@@ -1602,14 +1644,26 @@ def _git_remote_observation(
         if match.group(2) != "fetch":
             continue
         full_name = _extract_github_full_name(match.group(1))
-        if not remote_name or not full_name:
+        canonical = re.fullmatch(
+            r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+            r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+            match.group(1),
+            re.IGNORECASE,
+        )
+        if (
+            not canonical
+            or any(part in {".", ".."} for part in canonical.groups())
+            or not full_name
+        ):
+            complete = False
+        if not full_name:
             continue
         key = (remote_name, full_name.lower())
         if key in seen:
             continue
         seen.add(key)
         remotes.append((remote_name, full_name))
-    return remotes, True, bool(result.stdout.strip())
+    return remotes, complete, bool(result.stdout.strip())
 
 
 def _select_portfolio_identity_remote(

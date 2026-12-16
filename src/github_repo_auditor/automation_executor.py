@@ -229,7 +229,32 @@ def _push_destination_matches(
         or targets[0][0].casefold() != approved_slug.casefold()
     ):
         return None, "origin push destination does not match the approved repository"
+    if not _canonical_https_destination(destinations[0], targets[0]):
+        return None, "SSH or noncanonical publication requires manual handling."
+    raw = runner(["git", "config", "--get-all", "remote.origin.url"], repo_path)
+    push = runner(["git", "config", "--get-all", "remote.origin.pushurl"], repo_path)
+    raw_urls = raw.stdout.splitlines()
+    push_urls = push.stdout.splitlines() if push.returncode == 0 else raw_urls
+    if (
+        raw.returncode != 0
+        or push.returncode not in (0, 1)
+        or len(raw_urls) != 1
+        or len(push_urls) != 1
+        or push_urls != destinations
+        or (raw_target := _github_push_target(raw_urls[0])) is None
+        or not _canonical_https_destination(raw_urls[0], raw_target)
+        or raw_target[0].casefold() != approved_slug.casefold()
+    ):
+        return None, "Rewritten or noncanonical origin requires manual handling."
     return targets[0][1], ""
+
+
+def _canonical_https_destination(remote: str, target: tuple[str, str]) -> bool:
+    canonical = target[1]
+    return canonical.startswith("https://github.com/") and remote in (
+        canonical,
+        canonical[:-4],
+    )
 
 
 def _push_git_prefix(destination: str) -> list[str]:
@@ -322,6 +347,11 @@ def _publish_context_commit(
     verify_remote: Callable[[], None] | None = None,
 ) -> CommandResult:
     """Publish from private Git metadata, independent of checkout configuration."""
+    target = _github_push_target(destination)
+    if target is None or not _canonical_https_destination(destination, target):
+        return CommandResult(
+            1, stderr="Noncanonical publication requires manual handling."
+        )
     if not supported_branch_name(default_branch) or not supported_branch_name(branch):
         return CommandResult(
             1, stderr="Unsupported Git branch name; publication refused."
@@ -715,6 +745,21 @@ def _execute_context_pr(
             proposal.proposal_id,
             "failed",
             "origin fetch destination does not match the approved repository",
+        )
+    if not _canonical_https_destination(fetch_urls[0], fetch_target):
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "SSH or noncanonical publication requires manual handling.",
+        )
+    raw_fetch = runner(
+        ["git", "config", "--get-all", "remote.origin.url"], plan.repo_path
+    )
+    if raw_fetch.returncode or raw_fetch.stdout.splitlines() != fetch_urls:
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "Rewritten origin requires manual handling.",
         )
     base = runner(
         ["git", "rev-parse", "HEAD", f"refs/remotes/origin/{default_branch}"],

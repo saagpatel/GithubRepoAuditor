@@ -48,6 +48,18 @@ def execute_context_pr(*args, **kwargs):
     if runner is not None and not real_git:
 
         def wrapped(args, cwd):
+            if args == ["git", "config", "--get-all", "remote.origin.url"]:
+                return CommandResult(0, "https://github.com/owner/Repo.git\n")
+            if args == ["git", "config", "--get-all", "remote.origin.pushurl"]:
+                return CommandResult(1)
+            if args[:2] == ["git", "--git-dir"] and "init" not in args:
+                args = ["git", *args[3:]]
+                while (
+                    len(args) > 2
+                    and args[1] == "-c"
+                    and args[2].startswith("credential.helper=")
+                ):
+                    del args[1:3]
             result = private_index_result(args, getattr(runner, "_results", None))
             if result is not None:
                 return result
@@ -73,6 +85,16 @@ def execute_catalog_seed(*args, **kwargs):
 
 
 def private_index_result(args, overrides=None):
+    if args == ["git", "config", "--get-all", "remote.origin.url"]:
+        return CommandResult(0, "https://github.com/owner/Repo.git\n")
+    if args == ["git", "config", "--get-all", "remote.origin.pushurl"]:
+        return CommandResult(1)
+    if args[:4] == ["git", "config", "--get-urlmatch", "credential.helper"] or args[
+        :4
+    ] == ["git", "config", "--get-all", "credential.helper"]:
+        return CommandResult(0, "osxkeychain\n")
+    if args == ["git", "config", "--get-regexp", r"^credential\."]:
+        return CommandResult(0, "credential.helper osxkeychain\n")
     if args[:3] == ["git", "config", "--get-regexp"]:
         return CommandResult(1)
     if args[:2] == ["git", "--git-dir"]:
@@ -169,7 +191,7 @@ class FakeRunner:
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
+                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
             )
         key = tuple(args[:2])
         if key == ("gh", "pr") and key not in self._results:
@@ -177,7 +199,7 @@ class FakeRunner:
             return CommandResult(0, f"https://github.com/{slug}/pull/7\n")
         if key == ("git", "remote"):
             return self._results.get(
-                key, CommandResult(0, "git@github.com:owner/Repo.git\n", "")
+                key, CommandResult(0, "https://github.com/owner/Repo.git\n", "")
             )
         return self._results.get(key, CommandResult(returncode=0, stdout="", stderr=""))
 
@@ -260,7 +282,7 @@ def test_context_pr_rejects_changed_push_destination_before_mutation(
 ) -> None:
     applied = []
     runner = FakeRunner(
-        {("git", "remote"): CommandResult(0, "git@github.com:other/Repo.git\n")}
+        {("git", "remote"): CommandResult(0, "https://github.com/other/Repo.git\n")}
     )
     result = execute_context_pr(
         _approved(),
@@ -278,7 +300,7 @@ def test_context_pr_rejects_changed_push_destination_before_mutation(
 
 def test_context_pr_rejects_plan_for_another_approved_repo(tmp_path: Path) -> None:
     runner = FakeRunner(
-        {("git", "remote"): CommandResult(0, "git@github.com:other/Repo.git\n")}
+        {("git", "remote"): CommandResult(0, "https://github.com/other/Repo.git\n")}
     )
     result = execute_context_pr(
         _approved(),
@@ -295,8 +317,8 @@ def test_context_pr_rejects_plan_for_another_approved_repo(tmp_path: Path) -> No
     ("remote", "outcome"),
     [
         ("https://github.com/owner/Repo.git", "dry-run"),
-        ("git@github.com:owner/Repo.git", "dry-run"),
-        ("ssh://git@github.com/owner/Repo.git", "dry-run"),
+        ("git@github.com:owner/Repo.git", "failed"),
+        ("ssh://git@github.com/owner/Repo.git", "failed"),
         ("//github.com/owner/Repo.git", "failed"),
         ("/tmp/owner/Repo.git", "failed"),
         ("file:///tmp/owner/Repo.git", "failed"),
@@ -331,11 +353,11 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
             return CommandResult(0, "AGENTS.md\0")
         if args[:3] == ["git", "remote", "get-url"]:
             target = "other/Repo" if checked_out else "owner/Repo"
-            return CommandResult(0, f"git@github.com:{target}.git\n")
+            return CommandResult(0, f"https://github.com/{target}.git\n")
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
+                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
             )
         if args[:2] == ["git", "checkout"]:
             checked_out = True
@@ -350,7 +372,7 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
     assert [
         "git",
         "-c",
-        "remote.ghra-approved-push.url=git@github.com:owner/Repo.git",
+        "remote.ghra-approved-push.url=https://github.com/owner/Repo.git",
         "-c",
         "remote.ghra-approved-push.mirror=false",
         "push",
@@ -848,7 +870,7 @@ def test_context_pr_refuses_advanced_real_head_and_tracking_ref(tmp_path: Path) 
     git("init", "-b", "main")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / "AGENTS.md").write_text("original authority\n")
     git("add", "AGENTS.md")
     git("commit", "-m", "original")
@@ -1208,10 +1230,10 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
+                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
             )
         if args[:3] == ["git", "remote", "get-url"]:
-            return CommandResult(0, "git@github.com:owner/Repo.git\n")
+            return CommandResult(0, "https://github.com/owner/Repo.git\n")
         return CommandResult(0, "")
 
     plan = _plan(tmp_path, [], apply_change=lambda path: order.append("APPLY"))
@@ -1248,7 +1270,7 @@ def test_context_pr_refuses_fetch_from_another_repository(tmp_path: Path) -> Non
 
     def runner(args, cwd):
         if args == ["git", "remote", "get-url", "--all", "origin"]:
-            return CommandResult(0, "git@github.com:other/Repo.git\n")
+            return CommandResult(0, "https://github.com/other/Repo.git\n")
         return fake(args, cwd)
 
     result = execute_context_pr(
@@ -1270,7 +1292,7 @@ def test_context_pr_ignores_hidden_untracked_managed_file(tmp_path: Path) -> Non
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
     git("config", "status.showUntrackedFiles", "no")
-    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / "README.md").write_text("public")
     git("add", "README.md")
     git("commit", "-m", "initial")
@@ -1305,7 +1327,7 @@ def test_context_pr_accepts_clean_crlf_but_rejects_modified_readme(
     git("init", "-b", "main")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / ".gitattributes").write_text("README.md text eol=crlf\n")
     readme = tmp_path / "README.md"
     readme.write_bytes(b"base\nreadme\n")
@@ -1357,7 +1379,7 @@ def test_context_pr_isolated_from_original_checkout_changes(
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
     git("config", "status.showUntrackedFiles", "no")
-    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / "AGENTS.md").write_text("base context")
     (tmp_path / "README.md").write_bytes(readme_bytes)
     git("add", "AGENTS.md", "README.md")
@@ -1385,7 +1407,7 @@ def test_context_pr_isolated_from_original_checkout_changes(
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                "ghra-approved-push\tgit@github.com:owner/Repo.git (fetch)\nghra-approved-push\tgit@github.com:owner/Repo.git (push)\n",
+                "ghra-approved-push\thttps://github.com/owner/Repo.git (fetch)\nghra-approved-push\thttps://github.com/owner/Repo.git (push)\n",
             )
         if args[:2] == ["git", "-c"] and "push" in args:
             pushed.append(args[-1].split(":", 1)[0])
@@ -1435,7 +1457,7 @@ def test_context_pr_creates_only_new_remote_branch(
     git("init", "-b", "main", f"--object-format={object_format}")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (repo / "README.md").write_text("base")
     git("add", "README.md")
     git("commit", "-m", "initial")
@@ -1465,8 +1487,8 @@ def test_context_pr_creates_only_new_remote_branch(
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                "ghra-approved-push\tgit@github.com:owner/Repo.git (fetch)\n"
-                "ghra-approved-push\tgit@github.com:owner/Repo.git (push)\n",
+                "ghra-approved-push\thttps://github.com/owner/Repo.git (fetch)\n"
+                "ghra-approved-push\thttps://github.com/owner/Repo.git (push)\n",
             )
         if args[:2] == ["git", "-c"] and "ls-remote" in args:
             return local_git(
@@ -1549,7 +1571,7 @@ def test_context_pr_rejects_external_readme_filters(tmp_path: Path) -> None:
     git("init", "-b", "main")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / ".gitattributes").write_text("README.md filter=private\n")
     (tmp_path / "README.md").write_text("tracked ciphertext")
     git("add", ".gitattributes", "README.md")
@@ -1600,7 +1622,7 @@ def test_context_pr_ignores_git_replacement_objects(tmp_path: Path) -> None:
     git("init", "-b", "main")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / "README.md").write_text("base")
     (tmp_path / "other.txt").write_text("original")
     git("add", "README.md", "other.txt")
@@ -1621,7 +1643,7 @@ def test_context_pr_ignores_git_replacement_objects(tmp_path: Path) -> None:
         if args[:2] == ["git", "--git-dir"]:
             args = ["git", *args[3:]]
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
-            url = "git@github.com:owner/Repo.git"
+            url = "https://github.com/owner/Repo.git"
             return CommandResult(
                 0,
                 f"ghra-approved-push\t{url} (fetch)\nghra-approved-push\t{url} (push)\n",
@@ -1820,8 +1842,8 @@ def test_mark_executed_unknown_id_raises() -> None:
 @pytest.mark.parametrize(
     "destination",
     [
-        "git@github.com:owner/Repo.git",
         "https://github.com/owner/Repo.git",
+        "ssh://git@github.com/owner/Repo.git",
     ],
 )
 def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
@@ -1846,8 +1868,8 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
         lambda: pytest.fail("Must not reserve"),
     )
     assert result.returncode != 0
-    assert "transport" in result.stderr
-    assert len(calls) == 3
+    assert "transport" in result.stderr or "manual handling" in result.stderr
+    assert len(calls) == (3 if destination.startswith("https://") else 0)
 
 
 @pytest.mark.parametrize(
@@ -1903,7 +1925,7 @@ def test_publication_refuses_ssh_environment_overrides(tmp_path, monkeypatch, va
     monkeypatch.setenv(variable, "custom")
     result = _publish_context_commit(
         tmp_path,
-        "git@github.com:owner/Repo.git",
+        "https://github.com/owner/Repo.git",
         "main",
         BASE_OID,
         COMMIT_OID,
@@ -1926,7 +1948,7 @@ def test_context_pr_refuses_checkout_only_primary_context(tmp_path):
     git("init", "-b", "main")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / "AGENTS.md").write_text("tracked")
     git("add", "AGENTS.md")
     git("commit", "-m", "initial")
@@ -2010,7 +2032,7 @@ def test_publication_refuses_git_protocol_policy(tmp_path):
 
     result = _publish_context_commit(
         tmp_path,
-        "git@github.com:owner/Repo.git",
+        "https://github.com/owner/Repo.git",
         "main",
         BASE_OID,
         COMMIT_OID,
@@ -2133,7 +2155,7 @@ def test_publication_refuses_signing_policy_before_reservation(tmp_path, setting
 
     result = _publish_context_commit(
         repo,
-        "git@github.com:owner/Repo.git",
+        "https://github.com/owner/Repo.git",
         "main",
         BASE_OID,
         COMMIT_OID,
@@ -2157,7 +2179,7 @@ def test_publication_refuses_suppressed_global_signing_policy(tmp_path, monkeypa
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     result = _publish_context_commit(
         tmp_path,
-        "git@github.com:owner/Repo.git",
+        "https://github.com/owner/Repo.git",
         "main",
         BASE_OID,
         COMMIT_OID,
@@ -2167,3 +2189,99 @@ def test_publication_refuses_suppressed_global_signing_policy(tmp_path, monkeypa
     )
     assert result.returncode != 0
     assert "suppression" in result.stderr
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("ssh_side", ["fetch", "push"])
+def test_ssh_publication_refuses_before_transport_or_reservation(
+    tmp_path, dry_run, ssh_side
+):
+    calls = []
+
+    def runner(args, cwd):
+        calls.append(args)
+        if args == ["git", "config", "--get-all", "remote.origin.url"]:
+            return CommandResult(0, "https://github.com/owner/Repo.git\n")
+        if args == ["git", "config", "--get-all", "remote.origin.pushurl"]:
+            return CommandResult(1)
+        if args[:3] == ["git", "remote", "get-url"]:
+            is_push = "--push" in args
+            remote = (
+                "git@github.com:owner/Repo.git"
+                if is_push == (ssh_side == "push")
+                else "https://github.com/owner/Repo.git"
+            )
+            return CommandResult(0, remote + "\n")
+        pytest.fail("No transport or other Git command may run")
+
+    result = _execute_context_pr(
+        _approved(),
+        _plan(tmp_path, []),
+        dry_run=dry_run,
+        runner=runner,
+        before_mutation=lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.outcome == "failed"
+    assert "manual handling" in result.detail
+    assert all(
+        call[:3] == ["git", "remote", "get-url"]
+        or call[:3] == ["git", "config", "--get-all"]
+        for call in calls
+    )
+
+
+@pytest.mark.parametrize(
+    "origin,pushurls,rewrite,accepted",
+    [
+        ("https://github.com/owner/Repo.git", [], None, True),
+        (
+            "git@github.com:owner/Repo.git",
+            [],
+            ("https://github.com/", "git@github.com:"),
+            False,
+        ),
+        (
+            "https://github.com/owner/Repo",
+            [],
+            ("https://github.com/owner/Repo.git", "https://github.com/owner/Repo"),
+            False,
+        ),
+        (
+            "https://github.com/owner/Repo.git",
+            ["git@github.com:owner/Repo.git"],
+            ("https://github.com/", "git@github.com:"),
+            False,
+        ),
+        (
+            "https://github.com/owner/Repo.git",
+            ["https://github.com/owner/Repo.git", "https://github.com/other/Repo.git"],
+            None,
+            False,
+        ),
+    ],
+)
+def test_origin_raw_and_effective_urls_must_be_canonical_and_unrewritten(
+    tmp_path, origin, pushurls, rewrite, accepted
+):
+    import subprocess
+    from github_repo_auditor.automation_executor import _push_destination_matches
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("remote", "add", "origin", origin)
+    for url in pushurls:
+        git("config", "--add", "remote.origin.pushurl", url)
+    if rewrite:
+        git("config", "--add", f"url.{rewrite[0]}.insteadOf", rewrite[1])
+
+    def local_only(args, cwd):
+        assert args[:3] in (
+            ["git", "remote", "get-url"],
+            ["git", "config", "--get-all"],
+        )
+        return default_command_runner(args, cwd)
+
+    destination, _ = _push_destination_matches(tmp_path, "owner/Repo", local_only)
+    assert (destination is not None) == accepted
