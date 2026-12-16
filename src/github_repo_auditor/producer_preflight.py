@@ -486,7 +486,7 @@ def _git(repo_root: Path, *args: str) -> str:
             )
             (git_dir / "info").mkdir(exist_ok=True)
             (git_dir / "info" / "attributes").write_text(
-                "* -filter -text -eol -ident -working-tree-encoding\n", encoding="ascii"
+                "* -filter\n", encoding="ascii"
             )
 
             def copy_index(source_path: Path, destination: Path) -> None:

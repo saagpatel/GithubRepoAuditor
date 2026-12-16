@@ -131,7 +131,8 @@ def test_save_proposals_preserves_existing_queue_permissions(tmp_path: Path) -> 
     assert stat.S_IMODE(queue.stat().st_mode) == 0o640
 
 
-def test_reconciliation_withdrawal_stays_blocked_at_every_step(tmp_path: Path) -> None:
+@pytest.mark.parametrize("retry", [False, True])
+def test_reconciliation_withdrawal_stays_blocked_at_every_step(tmp_path: Path, retry: bool) -> None:
     queue = tmp_path / "pending-proposals.json"
     proposal = AutomationProposal(
         proposal_id="context-pr:owner/Repo",
@@ -160,6 +161,18 @@ def test_reconciliation_withdrawal_stays_blocked_at_every_step(tmp_path: Path) -
     assert executable_proposals(load_proposals(queue)) == []
     with pytest.raises(ProposalApprovalError):
         require_recorded_approval(queue, proposal)
+    if retry:
+        approved = approve_proposal(load_proposals(queue), proposal.proposal_id,
+                                    approved_by="operator", approved_at=LATER)
+        save_proposals(queue, approved)
+        record_approval(queue, approved[0])
+        require_recorded_approval(queue, approved[0])
+    else:
+        rejected = reject_proposal(load_proposals(queue), proposal.proposal_id, rejected_at=LATER)
+        save_proposals(queue, rejected)
+        assert load_proposals(queue)[0].status == STATUS_REJECTED
+        with pytest.raises(ProposalApprovalError):
+            require_recorded_approval(queue, proposal)
 
 
 @pytest.mark.parametrize("configured", ["", "relative/state"])

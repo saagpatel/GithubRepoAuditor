@@ -118,17 +118,12 @@ protection.
 
 For a confirmed absence of effects, first use `reject_proposal(proposals, id,
 rejected_at=...)` and the guarded save above **while the reservation remains in
-place**. Only after that save succeeds, use
+place**. An approved row returns to pending. Only after that save succeeds, use
 `withdraw_reserved_approval(locked_queue_path, id, queue_key=key)`. This holds
 the approval lock and durably revokes the receipt before releasing the reservation.
-An interruption leaves the queue rejected or the reservation intact. If cleanup
-was interrupted, confirm the rejected queue and target again before retrying.
-
-For a withdrawal, leave the proposal rejected. For a retry after confirming
-absence and completing cleanup, use `reopen_rejected_proposal(proposals, id)`
-under the queue lock. First capture and parse a fresh queue snapshot and identity
-as above; the rejection save replaces the previous inode. Save against that
-fresh identity. This returns it to
-pending without approval metadata. Then approve through the CLI to create a
-fresh receipt. If any step fails, stop and inspect the queue, receipt, and
-target again.
+An interruption leaves the queue pending or the reservation intact. If cleanup
+was interrupted, confirm the pending queue and target again before retrying.
+For a retry, leave the row pending and approve through the CLI to create a fresh
+receipt. To reject permanently, reject the now-pending row through the CLI.
+Capture a fresh queue identity for each guarded save. If any step fails, stop
+and inspect the queue, receipt, and target again.

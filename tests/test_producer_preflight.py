@@ -582,3 +582,19 @@ def test_clean_split_index_is_verified_but_modified_file_is_not(tmp_path):
     assert inspect_canonical_producer(**options).state == "pass"
     (repo / "README.md").write_text("changed\n")
     assert inspect_canonical_producer(**options).state != "pass"
+
+
+def test_clean_crlf_checkout_is_verified_and_edit_is_detected(tmp_path):
+    repo, _ = _repo(tmp_path)
+    (repo / ".gitattributes").write_text("README.md text eol=crlf\n")
+    _git(repo, "add", ".gitattributes", "README.md")
+    _git(repo, "commit", "-m", "CRLF policy")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / "README.md").unlink()
+    _git(repo, "checkout-index", "--force", "README.md")
+    assert (repo / "README.md").read_bytes() == b"fixture\r\n"
+    options = dict(repo_root=repo, expected_repository="saagpatel/GithubRepoAuditor",
+                   expected_ref="refs/remotes/origin/main", checkout_role="canonical-automation")
+    assert inspect_canonical_producer(**options).state == "pass"
+    (repo / "README.md").write_bytes(b"changed\r\n")
+    assert inspect_canonical_producer(**options).state != "pass"

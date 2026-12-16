@@ -1918,3 +1918,21 @@ def test_publication_refuses_signing_policy_before_reservation(tmp_path, setting
     assert result.returncode != 0
     assert "signing policy" in result.stderr
     assert len(calls) == 1
+
+
+def test_publication_refuses_suppressed_global_signing_policy(tmp_path, monkeypatch):
+    import os
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[push]\n\tgpgSign = true\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    result = _publish_context_commit(
+        tmp_path, "git@github.com:owner/Repo.git", "main", BASE_OID, COMMIT_OID,
+        "auto/context-repo", lambda *a: pytest.fail("Policy must be checked first"),
+        lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.returncode != 0
+    assert "suppression" in result.stderr

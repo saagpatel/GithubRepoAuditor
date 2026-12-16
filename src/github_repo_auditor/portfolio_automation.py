@@ -101,7 +101,8 @@ def select_automation_candidates(
 ) -> list[AutomationCandidate]:
     """Return the eligible repos (sorted by display name, capped) as candidates."""
     projects = portfolio_truth.get("projects") or []
-    workspace = _text(portfolio_truth.get("workspace_root"))
+    workspace = portfolio_truth.get("workspace_root")
+    workspace = workspace if isinstance(workspace, str) else ""
     candidates: list[AutomationCandidate] = []
     for project in projects:
         if not isinstance(project, dict):
@@ -114,7 +115,8 @@ def select_automation_candidates(
         identity = _mapping(project.get("identity"))
         derived = _mapping(project.get("derived"))
         local_path = ""
-        relative = _text(identity.get("path"))
+        relative = identity.get("path")
+        relative = relative if isinstance(relative, str) else ""
         if workspace and relative and not identity.get("repo_full_name"):
             try:
                 root = Path(workspace).resolve()

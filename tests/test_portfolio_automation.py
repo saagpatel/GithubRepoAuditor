@@ -430,3 +430,32 @@ def test_digest_has_no_automation_candidates_when_not_trusted() -> None:
     rendered = render_weekly_command_center_markdown(digest)
     assert "## Automation Candidates" in rendered
     assert "No repos currently clear the automation trust bar." in rendered
+
+
+def test_local_candidate_preserves_path_whitespace_through_approval(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED, approve_proposal, proposal_for_candidate, record_approval,
+        require_recorded_approval, save_proposals,
+    )
+    from github_repo_auditor.automation_workflow import _resolve_project
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    workspace = tmp_path / "Workspace "
+    project = workspace / "Local "
+    project.mkdir(parents=True)
+    row = _project(display_name="Local", repo_full_name="")
+    row["identity"]["path"] = "Local "
+    [candidate] = select_automation_candidates(
+        {"workspace_root": str(workspace), "projects": [row]}, decision_quality_status="trusted"
+    )
+    assert candidate.local_project_path == str(project.resolve())
+    pending = proposal_for_candidate(candidate, ACTION_CATALOG_SEED, created_at="now")
+    [approved] = approve_proposal([pending], pending.proposal_id,
+                                  approved_by="operator", approved_at="now")
+    queue, catalog = tmp_path / "queue.json", tmp_path / "catalog.yaml"
+    save_proposals(queue, [approved])
+    record_approval(queue, approved, catalog_path=catalog)
+    require_recorded_approval(queue, approved, catalog_path=catalog)
+    found = SimpleNamespace(identity=SimpleNamespace(path="Local ", repo_full_name=""))
+    assert _resolve_project(approved, {}, {"Local": found}, workspace) is found
