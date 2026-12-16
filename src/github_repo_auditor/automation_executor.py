@@ -7,7 +7,7 @@ construction:
   subprocess in production, a fake in tests);
 * ``require_approved`` is the hard pre-gate — an unapproved proposal never runs;
 * ``dry_run`` defaults to ``True`` — callers must opt in to apply;
-* context-PR work refuses the default/protected branch, never uses ``--force``,
+* context-PR work refuses the default/protected branch and uses a create-only lease,
   skips dirty worktrees and non-git repos, and aborts fast on the first failed
   command (so a failed commit never reaches push/PR);
 * catalog-seed work is local + reversible and only fills missing fields.
@@ -205,7 +205,34 @@ def _effective_push_matches(
         for line in result.stdout.splitlines()
         if line.startswith(f"{name}\t") and line.endswith(" (push)")
     ]
-    return result.returncode == 0 and pushes == [f"{name}\t{destination} (push)"]
+    fetches = [
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith(f"{name}\t") and line.endswith(" (fetch)")
+    ]
+    return (
+        result.returncode == 0
+        and pushes == [f"{name}\t{destination} (push)"]
+        and fetches == [f"{name}\t{destination} (fetch)"]
+    )
+
+
+def _advertised_base_matches(
+    repo_path: Path, destination: str, branch: str, base: str, runner: CommandRunner
+) -> bool:
+    ref = f"refs/heads/{branch}"
+    result = runner(
+        [
+            *_push_git_prefix(destination),
+            "ls-remote",
+            "--exit-code",
+            "--refs",
+            _PUSH_REMOTE,
+            ref,
+        ],
+        repo_path,
+    )
+    return result.returncode == 0 and result.stdout.splitlines() == [f"{base}\t{ref}"]
 
 
 def _prepare_context_commit(
@@ -214,8 +241,8 @@ def _prepare_context_commit(
     """Render from the approved tree using a private index and directory."""
     with tempfile.TemporaryDirectory(prefix="ghra-context-") as temporary:
         root = Path(temporary)
-        tree = root / "tree"
-        tree.mkdir()
+        tree = root / "checkout" / plan.repo_path.name
+        tree.mkdir(parents=True)
         prefix = [
             "env",
             f"GIT_INDEX_FILE={root / 'index'}",
@@ -337,7 +364,7 @@ def _execute_context_pr(
     planned = [
         "<render managed context from the approved base in a private index>",
         f"git commit-tree <tree> -p <base> -m {plan.commit_message!r}",
-        f"git -c remote.{_PUSH_REMOTE}.url={push_destination} push {_PUSH_REMOTE} <verified-commit>:refs/heads/{branch}",
+        f"git -c remote.{_PUSH_REMOTE}.url={push_destination} push --force-with-lease=refs/heads/{branch}: {_PUSH_REMOTE} <verified-commit>:refs/heads/{branch}",
         f"gh pr create --repo github.com/{proposal.repo_full_name} --base {default_branch} --head {branch} ...",
     ]
 
@@ -416,9 +443,7 @@ def _execute_context_pr(
             commands=tuple(planned),
         )
 
-    # Never check out or commit on the operator's current branch.
-    if before_mutation is not None:
-        before_mutation()
+    # Prepare in a private index without consuming the approval.
     try:
         commit_oid = _prepare_context_commit(plan, base_commit, runner)
     except Exception as error:  # noqa: BLE001 - preserve the failed execution outcome
@@ -440,12 +465,23 @@ def _execute_context_pr(
         return ExecutionResult(
             proposal.proposal_id, "failed", "effective Git push destination changed"
         )
+    if not _advertised_base_matches(
+        plan.repo_path, push_destination, default_branch, base_commit, runner
+    ):
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "approved remote default branch differs or is unavailable",
+        )
+    if before_mutation is not None:
+        before_mutation()
     push = runner(
         [
             *_push_git_prefix(push_destination),
             "push",
             "--no-follow-tags",
             "--recurse-submodules=no",
+            f"--force-with-lease=refs/heads/{branch}:",
             _PUSH_REMOTE,
             f"{commit_oid}:refs/heads/{branch}",
         ],

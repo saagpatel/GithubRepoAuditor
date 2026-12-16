@@ -56,6 +56,8 @@ def execute_catalog_seed(*args, **kwargs):
 
 
 def private_index_result(args, overrides=None):
+    if args[:2] == ["git", "-c"] and "ls-remote" in args:
+        return CommandResult(0, "a" * 40 + "\t" + args[-1] + "\n")
     if not (len(args) >= 4 and args[0] == "env" and args[3] == "git"):
         return None
     command = args[4:]
@@ -110,7 +112,8 @@ class FakeRunner:
             return self._results.get(tuple(args[:2]), CommandResult(0, "AGENTS.md\0"))
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
-                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+                0,
+                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
             )
         key = tuple(args[:2])
         if key == ("git", "remote"):
@@ -244,7 +247,8 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
             return CommandResult(0, f"git@github.com:{target}.git\n")
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
-                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+                0,
+                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
             )
         if args[:2] == ["git", "checkout"]:
             checked_out = True
@@ -263,6 +267,7 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
         "push",
         "--no-follow-tags",
         "--recurse-submodules=no",
+        "--force-with-lease=refs/heads/auto/context-repo:",
         "ghra-approved-push",
         f"{COMMIT_OID}:refs/heads/auto/context-repo",
     ] in calls
@@ -747,11 +752,52 @@ def test_context_pr_applied_with_no_pr_url_surfaces_missing_reference(
     assert "no PR URL" in result.detail
 
 
-def test_context_pr_never_uses_force(tmp_path: Path) -> None:
+def test_context_pr_uses_only_create_only_lease(tmp_path: Path) -> None:
     runner = FakeRunner()
     execute_context_pr(_approved(), _plan(tmp_path, []), dry_run=False, runner=runner)
     flat = [token for args in runner.command_args for token in args]
-    assert not any("force" in token for token in flat)
+    assert [token for token in flat if "force" in token] == [
+        "--force-with-lease=refs/heads/auto/context-repo:"
+    ]
+
+
+def test_context_pr_rejects_unverified_remote_base_before_reservation(
+    tmp_path: Path,
+) -> None:
+    fake = FakeRunner()
+    reservations = []
+
+    def runner(args, cwd):
+        if args[:2] == ["git", "-c"] and "ls-remote" in args:
+            return CommandResult(0, "d" * 40 + "\t" + args[-1] + "\n")
+        private = private_index_result(args)
+        return private if private is not None else fake(args, cwd)
+
+    result = _execute_context_pr(
+        _approved(),
+        _plan(tmp_path, []),
+        dry_run=False,
+        runner=runner,
+        before_mutation=lambda: reservations.append(1),
+    )
+    assert result.outcome == "failed"
+    assert "remote default" in result.detail
+    assert reservations == []
+    assert not any("push" in args for args in fake.command_args)
+
+
+def test_private_render_preserves_checkout_name(tmp_path: Path) -> None:
+    repo = tmp_path / " Repo "
+    repo.mkdir()
+    seen = []
+    result = execute_context_pr(
+        _approved(),
+        _plan(repo, [], apply_change=lambda path: seen.append(path.name)),
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+    assert result.outcome == "applied"
+    assert seen == [" Repo "]
 
 
 def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) -> None:
@@ -765,7 +811,8 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
             return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
-                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+                0,
+                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
             )
         if args[:3] == ["git", "remote", "get-url"]:
             return CommandResult(0, "git@github.com:owner/Repo.git\n")
@@ -927,6 +974,8 @@ def test_context_pr_isolated_from_original_checkout_changes(tmp_path: Path) -> N
 
     def runner(args, cwd):
         nonlocal switched
+        if args[:2] == ["git", "-c"] and "ls-remote" in args:
+            return CommandResult(0, f"{base}\t{args[-1]}\n")
         if args[0] == "env" and not switched:
             git("checkout", "main")
             (tmp_path / "AGENTS.md").write_text("private context edit")
@@ -934,7 +983,8 @@ def test_context_pr_isolated_from_original_checkout_changes(tmp_path: Path) -> N
             switched = True
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
-                0, "ghra-approved-push\tgit@github.com:owner/Repo.git (push)\n"
+                0,
+                "ghra-approved-push\tgit@github.com:owner/Repo.git (fetch)\nghra-approved-push\tgit@github.com:owner/Repo.git (push)\n",
             )
         if args[:2] == ["git", "-c"] and "push" in args:
             pushed.append(args[-1].split(":", 1)[0])
@@ -961,6 +1011,68 @@ def test_context_pr_isolated_from_original_checkout_changes(tmp_path: Path) -> N
     assert outgoing == "base context: base readme"
     assert (tmp_path / "AGENTS.md").read_text() == "private context edit"
     assert (tmp_path / "unrelated.txt").read_text() == "keep local"
+
+
+def test_context_pr_preserves_existing_remote_branch(tmp_path: Path) -> None:
+    import subprocess
+
+    repo, remote = tmp_path / "repo", tmp_path / "remote.git"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "--bare", str(remote))
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    (repo / "README.md").write_text("base")
+    git("add", "README.md")
+    git("commit", "-m", "initial")
+    base = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git(
+        "push", str(remote), "HEAD:refs/heads/main", "HEAD:refs/heads/auto/context-repo"
+    )
+    pushes = []
+
+    def runner(args, cwd):
+        if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
+            return CommandResult(
+                0,
+                "ghra-approved-push\tgit@github.com:owner/Repo.git (fetch)\n"
+                "ghra-approved-push\tgit@github.com:owner/Repo.git (push)\n",
+            )
+        if args[:2] == ["git", "-c"] and "ls-remote" in args:
+            return default_command_runner(
+                ["git", "ls-remote", "--exit-code", "--refs", str(remote), args[-1]],
+                cwd,
+            )
+        if args[:2] == ["git", "-c"] and "push" in args:
+            lease = next(arg for arg in args if arg.startswith("--force-with-lease="))
+            pushes.append(lease)
+            return default_command_runner(
+                ["git", "push", lease, str(remote), args[-1]], cwd
+            )
+        if args[:2] == ["gh", "pr"]:
+            pytest.fail("An existing branch must not be changed or used to create a PR")
+        return default_command_runner(args, cwd)
+
+    plan = _plan(
+        repo, [], apply_change=lambda tree: (tree / "AGENTS.md").write_text("generated")
+    )
+    result = execute_context_pr(
+        _approved(), plan, dry_run=False, runner=runner, real_git=True
+    )
+    assert result.outcome == "failed"
+    assert pushes == ["--force-with-lease=refs/heads/auto/context-repo:"]
+    remote_tip = git(
+        "--git-dir", str(remote), "rev-parse", "refs/heads/auto/context-repo"
+    )
+    assert remote_tip == base
 
 
 def test_context_pr_aborts_on_commit_failure(tmp_path: Path) -> None:

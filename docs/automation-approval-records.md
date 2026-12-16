@@ -46,7 +46,10 @@ execution, and explicitly select github.com for PR creation. The checkout must
 match the approved origin's local remote-tracking default branch. The executor
 renders from that base in a private directory and Git index, creates a commit
 with an explicit parent, and pushes the verified commit OID. The operator's
-checkout and branch are left untouched.
+checkout and branch are left untouched. Apply verifies the default branch OID
+advertised by the approved remote before reserving the approval and pushing.
+The push uses an empty expected OID lease so it cannot update an existing
+remote branch. A failed preparation leaves the approval available for retry.
 Existing context files must match the tracked base, and context inputs are read
 without following links. The tracking ref may be
 stale, so refresh it through the normal repository workflow before applying.

@@ -35,6 +35,7 @@ from github_repo_auditor.automation_proposals import (
     ProposalApprovalError,
     approval_record_path,
     record_approval,
+    require_available_approval,
     reserve_approval,
     require_recorded_approval,
     proposal_queue_lock,
@@ -58,6 +59,8 @@ from github_repo_auditor.portfolio_truth_types import (
 
 
 def private_index_result(args, overrides=None):
+    if args[:2] == ["git", "-c"] and "ls-remote" in args:
+        return CommandResult(0, "a" * 40 + "\t" + args[-1] + "\n")
     if not (len(args) >= 4 and args[0] == "env" and args[3] == "git"):
         return None
     command = args[4:]
@@ -117,7 +120,8 @@ class FakeRunner:
             return self._results.get(("git", "diff"), CommandResult(0, "AGENTS.md\0"))
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
-                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+                0,
+                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
             )
         if args[:2] == ["git", "-c"] and "push" in args:
             return self._results.get(("git", "push"), CommandResult(0))
@@ -1237,7 +1241,8 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
             return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
-                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+                0,
+                f"ghra-approved-push\t{args[2].split('=', 1)[1]} (fetch)\nghra-approved-push\t{args[2].split('=', 1)[1]} (push)\n",
             )
         if args[:3] == ["git", "remote", "get-url"]:
             return CommandResult(0, "git@github.com:owner/MyRepo.git\n")
@@ -1622,6 +1627,33 @@ def test_execute_context_pr_applies_and_persists_executed(tmp_path: Path) -> Non
     assert persisted.execution_ref == "https://github.com/owner/MyRepo/pull/1"
     # The executor leaves the operator's checkout and branches untouched.
     assert not any(args[:2] == ["git", "checkout"] for args in runner.command_args)
+
+
+def test_failed_context_preparation_can_retry_without_new_approval(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "MyRepo").mkdir()
+    queue = tmp_path / "pending-proposals.json"
+    proposal = _proposal()
+    _write(queue, proposal)
+    kwargs = dict(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+    )
+    failed = execute_approved_proposals(
+        **kwargs,
+        runner=FakeRunner(
+            {("git", "commit"): CommandResult(1, "", "missing identity")}
+        ),
+    )
+    assert [result.outcome for result in failed] == ["failed"]
+    require_available_approval(queue, proposal.proposal_id)
+    retried = execute_approved_proposals(**kwargs, runner=FakeRunner())
+    assert [result.outcome for result in retried] == ["applied"]
 
 
 def test_execute_failed_push_keeps_proposal_approved(tmp_path: Path) -> None:
