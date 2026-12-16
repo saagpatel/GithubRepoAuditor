@@ -257,7 +257,10 @@ def test_catalog_seed_rejects_case_equivalent_project_names(tmp_path: Path) -> N
     assert not list((tmp_path / "private-state").rglob("*.use"))
 
 
-def test_catalog_seed_rejects_alias_used_by_another_project(tmp_path: Path) -> None:
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_catalog_seed_rejects_alias_used_by_another_project(
+    tmp_path: Path, dry_run: bool
+) -> None:
     queue = tmp_path / "pending-proposals.json"
     catalog = tmp_path / "catalog.yaml"
     original = "repos:\n  Alpha:\n    aliases: [Beta]\n"
@@ -279,12 +282,14 @@ def test_catalog_seed_rejects_alias_used_by_another_project(tmp_path: Path) -> N
         workspace_root=tmp_path,
         catalog_path=catalog,
         executed_at=NOW,
-        dry_run=False,
+        dry_run=dry_run,
         runner=FakeRunner(),
     )[0]
     assert result.outcome == "failed"
     assert catalog.read_text() == original
     assert not list((tmp_path / "private-state").rglob("*.use"))
+    if dry_run:
+        assert not (tmp_path / ".catalog.yaml.lock").exists()
 
 
 def test_unhashable_catalog_key_does_not_lose_successful_sibling(
@@ -322,6 +327,49 @@ def test_unhashable_catalog_key_does_not_lose_successful_sibling(
         STATUS_EXECUTED,
         STATUS_APPROVED,
     ]
+
+
+def test_catalog_directory_sync_failure_leaves_approval_reserved(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+    import stat
+
+    queue = tmp_path / "pending-proposals.json"
+    catalog = tmp_path / "catalog.yaml"
+    original = "repos: {}\n"
+    catalog.write_text(original)
+    _write(
+        queue,
+        _proposal(
+            action_type=ACTION_CATALOG_SEED,
+            display_name="Alpha",
+            repo_full_name="owner/Alpha",
+        ),
+    )
+    sync = os.fsync
+
+    def fail_after_replace(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and catalog.read_text() != original:
+            raise OSError("catalog directory sync failed")
+        return sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_after_replace)
+    result = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(display_name="Alpha", path="Alpha", repo_full_name="owner/Alpha")
+        ),
+        workspace_root=tmp_path,
+        catalog_path=catalog,
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )[0]
+    assert result.outcome == "failed"
+    assert "outcome may be uncertain" in result.detail.lower()
+    assert load_proposals(queue)[0].status == STATUS_APPROVED
+    assert list((tmp_path / "private-state").rglob("*.use"))
 
 
 @pytest.mark.parametrize("alias", [False, True])

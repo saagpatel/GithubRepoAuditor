@@ -31,6 +31,9 @@ from github_repo_auditor.automation_proposals import (
     proposal_for_candidate,
     reject_proposal,
     record_approval,
+    reserve_approval,
+    require_recorded_approval,
+    revoke_approval,
     require_approved,
     save_proposals,
 )
@@ -42,6 +45,56 @@ NOW = "2026-04-14T12:00:00+00:00"
 @pytest.fixture(autouse=True)
 def isolated_approval_state(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+
+
+def test_case_variant_queue_paths_share_approval_and_reservation(
+    tmp_path: Path,
+) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    alternate = tmp_path / "PENDING-PROPOSALS.JSON"
+    proposal = AutomationProposal(
+        proposal_id="context-pr:owner/Repo",
+        action_type=ACTION_CONTEXT_PR,
+        display_name="Repo",
+        repo_full_name="owner/Repo",
+        description="d",
+        status=STATUS_APPROVED,
+        approved_by="operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    if not alternate.exists() or not queue.samefile(alternate):
+        pytest.skip("filesystem is case sensitive")
+    record_approval(queue, proposal)
+    require_recorded_approval(alternate, proposal)
+    reserve_approval(alternate, proposal)
+    with pytest.raises(ProposalApprovalError, match="reserved or consumed"):
+        revoke_approval(queue, proposal.proposal_id)
+
+    other = AutomationProposal(
+        proposal_id="context-pr:owner/Other",
+        action_type=ACTION_CONTEXT_PR,
+        display_name="Other",
+        repo_full_name="owner/Other",
+        description="d",
+        status=STATUS_APPROVED,
+        approved_by="operator",
+        approved_at=NOW,
+    )
+    record_approval(queue, other)
+    revoke_approval(alternate, other.proposal_id)
+    with pytest.raises(ProposalApprovalError):
+        require_recorded_approval(queue, other)
+
+
+def test_save_proposals_preserves_existing_queue_permissions(tmp_path: Path) -> None:
+    import stat
+
+    queue = tmp_path / "pending-proposals.json"
+    save_proposals(queue, [])
+    queue.chmod(0o640)
+    save_proposals(queue, [])
+    assert stat.S_IMODE(queue.stat().st_mode) == 0o640
 
 
 @pytest.mark.parametrize("configured", ["", "relative/state"])

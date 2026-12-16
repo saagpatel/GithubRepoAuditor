@@ -397,7 +397,41 @@ def _merge_catalog_seeds_locked(
     before_write: Callable[[], None] | None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None,
 ) -> None:
-    assert yaml is not None
+    content, mode = _prepare_catalog_seeds(
+        catalog_path, seeds, catalog_projects=catalog_projects
+    )
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{catalog_path.name}.", dir=catalog_path.parent
+    )
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if before_write is not None:
+            before_write()
+        os.replace(temporary, catalog_path)
+        directory_fd = os.open(catalog_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _prepare_catalog_seeds(
+    catalog_path: Path,
+    seeds: dict[str, dict[str, str]],
+    *,
+    catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
+) -> tuple[str, int]:
+    if not catalog_path.parent.is_dir():
+        raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
+    if yaml is None:
+        raise ValueError("YAML support is required to update the portfolio catalog")
     from github_repo_auditor.portfolio_catalog import _normalize_key, load_catalog_yaml
 
     exists = catalog_path.exists()
@@ -486,21 +520,7 @@ def _merge_catalog_seeds_locked(
                 )
     content = yaml.safe_dump(data, sort_keys=False)
     mode = stat.S_IMODE(catalog_path.stat().st_mode) if exists else 0o600
-    fd, temporary = tempfile.mkstemp(
-        prefix=f".{catalog_path.name}.", dir=catalog_path.parent
-    )
-    try:
-        with os.fdopen(fd, "w") as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if before_write is not None:
-            before_write()
-        os.replace(temporary, catalog_path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    return content, mode
 
 
 def _build_context_sections(

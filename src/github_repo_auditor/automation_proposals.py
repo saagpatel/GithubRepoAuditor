@@ -20,6 +20,7 @@ import stat
 import tempfile
 import hashlib
 import fcntl
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -55,6 +56,45 @@ class ProposalApprovalError(RuntimeError):
     """Raised when a status transition or execution gate is violated."""
 
 
+def canonical_queue_path(path: Path) -> Path:
+    """Resolve symlinks and filesystem spelling, including on macOS."""
+    resolved = path.resolve()
+    if hasattr(fcntl, "F_GETPATH"):
+        existing = resolved
+        suffix: list[str] = []
+        while not existing.exists() and existing != existing.parent:
+            suffix.insert(0, existing.name)
+            existing = existing.parent
+        fd = os.open(
+            existing, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            actual = Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+        finally:
+            os.close(fd)
+        return actual.joinpath(*suffix)
+    current = Path(resolved.anchor)
+    for part in resolved.parts[1:]:
+        if not current.is_dir():
+            current /= part
+            continue
+        with os.scandir(current) as entries:
+            names = [entry.name for entry in entries]
+        if part not in names and (current / part).exists():
+            normalized = unicodedata.normalize("NFD", part).casefold()
+            matches = [
+                name
+                for name in names
+                if unicodedata.normalize("NFD", name).casefold() == normalized
+                and (current / name).samefile(current / part)
+            ]
+            if len(matches) == 1:
+                part = matches[0]
+        current /= part
+    return current
+
+
 def approval_record_path(
     queue_path: Path,
     *,
@@ -67,7 +107,7 @@ def approval_record_path(
     if not configured_state_home or not xdg_state_home.is_absolute():
         xdg_state_home = default_state_home
     root = state_root or xdg_state_home / "github-repo-auditor/approvals"
-    key = queue_key or str(queue_path.resolve())
+    key = queue_key if queue_key is not None else str(canonical_queue_path(queue_path))
     return root / hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -77,7 +117,7 @@ def _approval_subject(
     *,
     queue_key: str | None = None,
 ) -> str:
-    key = queue_key or str(queue_path.resolve())
+    key = queue_key if queue_key is not None else str(canonical_queue_path(queue_path))
     material = json.dumps(
         [
             key,
@@ -154,7 +194,7 @@ def _approval_lock(root: Path):
 def proposal_queue_lock(queue_path: Path):
     # Resolve queue symlinks before selecting the shared lock. A mutation made
     # through an alias must serialize with one made through the real path.
-    queue_path = queue_path.resolve()
+    queue_path = canonical_queue_path(queue_path)
     queue_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = queue_path.with_name(f".{queue_path.name}.lock")
     fd = os.open(
@@ -162,6 +202,7 @@ def proposal_queue_lock(queue_path: Path):
     )
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        queue_path = canonical_queue_path(queue_path)
         yield queue_path, str(queue_path)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -542,6 +583,8 @@ def save_proposals(
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as stream:
+            if path.exists():
+                os.fchmod(stream.fileno(), stat.S_IMODE(path.stat().st_mode))
             stream.write(json.dumps(payload, indent=2) + "\n")
             stream.flush()
             os.fsync(stream.fileno())

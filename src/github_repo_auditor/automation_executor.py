@@ -380,6 +380,14 @@ def execute_catalog_seed(
 
     repo_keys = ", ".join(sorted(seeds)) or "(none)"
     if dry_run:
+        if apply_seeds is None:
+            from github_repo_auditor.portfolio_context_recovery import (
+                _prepare_catalog_seeds,
+            )
+
+            _prepare_catalog_seeds(
+                catalog_path, seeds, catalog_projects=catalog_projects
+            )
         return ExecutionResult(
             proposal.proposal_id,
             "dry-run",
