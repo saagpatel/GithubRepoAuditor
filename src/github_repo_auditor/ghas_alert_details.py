@@ -15,6 +15,7 @@ CodeQL-avoidance contract (enforced in every except handler):
 from __future__ import annotations
 
 import logging
+import re
 from urllib.parse import parse_qs, urlsplit
 
 import requests
@@ -119,13 +120,34 @@ def fetch_dependabot_details(
     return results
 
 
+def valid_repository_identity(name, full_name) -> bool:
+    """Accept one unambiguous GitHub repository slug for a bound entry."""
+    if not isinstance(name, str) or not isinstance(full_name, str):
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name):
+        return False
+    owner, repository = full_name.split("/")
+    return bool(
+        owner not in {".", ".."}
+        and repository not in {".", ".."}
+        and repository == name
+    )
+
+
 def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -> None:
     """Require explicit complete detail matching every severity bucket."""
-    found = False
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Bound GHAS evidence is empty.")
+    names = set()
     severities = ("critical", "high", "medium", "low")
-    for entry in data.values():
-        if not isinstance(entry, dict):
-            raise ValueError("Bound GHAS evidence is malformed.")
+    for name, entry in data.items():
+        if not isinstance(name, str) or not name or name.casefold() in names:
+            raise ValueError("Bound GHAS repository identity is ambiguous.")
+        names.add(name.casefold())
+        if not isinstance(entry, dict) or not valid_repository_identity(
+            name, entry.get("repository_full_name")
+        ):
+            raise ValueError("Bound GHAS repository identity is invalid.")
         counts = entry.get("dependabot")
         if not isinstance(counts, dict) or type(counts.get("available")) is not bool:
             raise ValueError("Bound Dependabot availability is missing.")
@@ -139,7 +161,6 @@ def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -
                     "Unavailable Dependabot evidence cannot contain details."
                 )
             continue
-        found = True
         if any(
             type(counts.get(level)) is not int or counts[level] < 0
             for level in severities
@@ -151,6 +172,13 @@ def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -
             for detail in details
         ):
             raise ValueError("Bound Dependabot detail severity is missing or invalid.")
+        numbers = [detail.get("number") for detail in details]
+        if any(type(number) is not int or number <= 0 for number in numbers) or len(
+            set(numbers)
+        ) != len(numbers):
+            raise ValueError(
+                "Bound Dependabot alert identity is missing or duplicated."
+            )
         for detail in details:
             if detail["severity"] in {"critical", "high"}:
                 scope = detail.get("scope")
@@ -175,8 +203,6 @@ def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -
             for level in severities
         ):
             raise ValueError("Bound Dependabot counts and details disagree.")
-    if not found:
-        raise ValueError("Bound GHAS evidence has no available Dependabot details.")
 
 
 _SEVERITIES = ("critical", "high", "medium", "low")
@@ -193,12 +219,14 @@ def fetch_bound_dependabot_evidence(
     for audit in audits:
         metadata = audit.get("metadata") or {}
         name, full_name = metadata.get("name"), metadata.get("full_name")
-        if not name or not full_name or full_name.count("/") != 1 or name in result:
+        if not valid_repository_identity(name, full_name) or name.casefold() in {
+            key.casefold() for key in result
+        }:
             raise ValueError("Bound Dependabot repository identity is invalid.")
         url = f"{GITHUB_API_BASE_URL}/repos/{full_name}/dependabot/alerts"
         original = urlsplit(url)
         next_url, params = url, {"state": "open", "per_page": "100"}
-        visited, details = set(), []
+        visited, numbers, details = set(), set(), []
         available = True
         while next_url:
             if next_url in visited or len(visited) >= 1000:
@@ -226,14 +254,25 @@ def fetch_bound_dependabot_evidence(
                 break
             if response.status_code != 200:
                 raise ValueError("Bound Dependabot page is unavailable.")
-            page = response.json()
+            from github_repo_auditor.strict_json import load_unique_json
+
+            if len(response.content) > 16 * 1024 * 1024:
+                raise ValueError("Bound Dependabot page exceeds the size limit.")
+            page = load_unique_json(response.content)
             if not isinstance(page, list):
                 raise ValueError("Bound Dependabot page must be a list.")
             for alert in page:
                 if not isinstance(alert, dict) or alert.get("state") != "open":
                     raise ValueError("Bound Dependabot alert is malformed.")
+                number = alert.get("number")
+                if type(number) is not int or number <= 0 or number in numbers:
+                    raise ValueError(
+                        "Bound Dependabot alert identity is missing or duplicated."
+                    )
+                numbers.add(number)
                 try:
                     detail = _extract_detail(alert)
+                    detail["number"] = number
                 except (AttributeError, TypeError) as error:
                     raise ValueError("Bound Dependabot alert is malformed.") from error
                 if detail["severity"] not in _SEVERITIES:
@@ -266,7 +305,13 @@ def fetch_bound_dependabot_evidence(
         counts["available"] = available
         if available:
             validate_bound_ghas_details(
-                {name: {"dependabot": counts, "dependabot_details": details}}
+                {
+                    name: {
+                        "repository_full_name": full_name,
+                        "dependabot": counts,
+                        "dependabot_details": details,
+                    }
+                }
             )
         result[name] = (counts, details if available else None)
     return result

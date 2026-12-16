@@ -203,7 +203,10 @@ def run_security_burndown_mode(args: Any) -> None:
     ghas_path = ghas_files[-1]
     try:
         if bound:
-            ghas_data = json.loads(publication_read(ghas_path))
+            from github_repo_auditor.strict_json import load_unique_json
+
+            ghas_bytes = publication_read(ghas_path)
+            ghas_data = load_unique_json(ghas_bytes)
         else:
             with ghas_path.open() as fh:
                 ghas_data = json.load(fh)
@@ -253,7 +256,8 @@ def run_security_burndown_mode(args: Any) -> None:
             [
                 (out_path, markdown.encode(), None),
                 (json_path, json_content.encode(), None),
-            ]
+            ],
+            expected_inputs={ghas_path: ghas_bytes},
         )
     else:
         write_refresh_text(out_path, markdown)

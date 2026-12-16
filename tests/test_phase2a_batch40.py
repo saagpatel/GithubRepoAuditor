@@ -130,7 +130,7 @@ def test_bound_burndown_partial_write_exits_79(tmp_path, monkeypatch, capsys):
         tmp_path
         / f"ghas-alerts-user-{datetime.datetime.now(datetime.timezone.utc).date().isoformat()}.json"
     ).write_text(
-        '{"repo":{"dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}'
+        '{"repo":{"repository_full_name":"owner/repo","dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}'
     )
     today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     monkeypatch.setenv("GHRA_REFRESH_RUN_DATE", today)

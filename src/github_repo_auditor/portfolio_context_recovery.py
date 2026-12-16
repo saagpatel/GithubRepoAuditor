@@ -527,6 +527,8 @@ def _merge_catalog_seeds_locked(
                 verify_pinned_queue_directory,
             )
 
+            if verify_before_write is not None:
+                verify_before_write()
             verify_pinned_queue_directory()
             verify_parent()
             if _catalog_snapshot(catalog_path, dir_fd=parent_fd)[1] != identity:
@@ -534,9 +536,6 @@ def _merge_catalog_seeds_locked(
                     "Portfolio catalog changed before replacement; reconcile before retrying."
                 )
             verify_replacement_metadata(catalog_path.name, metadata, dir_fd=parent_fd)
-            if verify_before_write is not None:
-                verify_before_write()
-            verify_parent()
             os.replace(
                 "replacement",
                 catalog_path.name,

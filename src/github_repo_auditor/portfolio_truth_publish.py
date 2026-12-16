@@ -696,7 +696,11 @@ def _publish_portfolio_truth_locked(
         project_registry_path,
         cohort_transition_path,
     }
-    _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
+    _recover_interrupted_publication(
+        output_dir,
+        allowed_targets=allowed_targets,
+        require_production=refresh_directory() is not None,
+    )
     notion_context_fallback = (
         load_prior_notion_context(latest_path) if allow_empty_notion else None
     )
@@ -880,7 +884,9 @@ def _publish_portfolio_truth_locked(
                 if publication_exists(path)
                 else None
             )
-        _write_publish_journal(journal_path, temp_files=temp_files, backups=backups)
+        _write_publish_journal(
+            journal_path, temp_files=temp_files, backups=backups, production=True
+        )
     except BaseException as error:
         if refresh_directory() is not None:
             # A journal may have been installed even if its directory sync failed.
@@ -938,7 +944,9 @@ def _publish_portfolio_truth_locked(
     except BaseException as exc:
         try:
             _recover_interrupted_publication(
-                output_dir, allowed_targets=allowed_targets
+                output_dir,
+                allowed_targets=allowed_targets,
+                require_production=refresh_directory() is not None,
             )
         except (OSError, ValueError, PortfolioTruthPublishError) as recovery_error:
             if refresh_directory() is not None:
@@ -1092,6 +1100,7 @@ def _write_publish_journal(
     *,
     temp_files: dict[Path, Path],
     backups: dict[Path, Path | None],
+    production: bool = False,
 ) -> None:
     from github_repo_auditor.refresh_directory import (
         refresh_directory,
@@ -1134,7 +1143,7 @@ def _write_publish_journal(
                 )
         journal_targets.append(row)
     payload = {
-        "schema": "PortfolioTruthPublishJournalV4"
+        "schema": "PortfolioTruthPublishJournalV5"
         if pin is not None
         else "PortfolioTruthPublishJournalV1",
         "targets": journal_targets,
@@ -1142,6 +1151,13 @@ def _write_publish_journal(
     if pin is not None:
         payload["output_identity"] = pin[2]
         workspace = refresh_workspace()
+        payload["target_contract"] = (
+            _production_target_contract(
+                list(temp_files), journal_path.parent, workspace
+            )
+            if production
+            else None
+        )
         payload["workspace_identity"] = workspace[2] if workspace is not None else None
         # The journal must never become durable before the entries it references.
         for parent in {path.parent for path in temp_files.values()} | {
@@ -1156,6 +1172,59 @@ def _write_publish_journal(
     publication_replace(staged_journal, journal_path)
     _fsync_directory(journal_path.parent)
     publication_unlink(staged_journal)
+
+
+def _production_target_contract(targets, output_dir, workspace, contract=None):
+    """Require the exact production cohort, including the declared optional slot."""
+    if workspace is None:
+        raise PortfolioTruthPublishError(
+            "Production recovery requires the pinned workspace."
+        )
+    if contract is None:
+        snapshots = [
+            path.name
+            for path in targets
+            if re.fullmatch(
+                r"portfolio-truth-\d{4}-\d{2}-\d{2}T\d{6}Z\.json", path.name
+            )
+        ]
+        if len(snapshots) != 1:
+            raise PortfolioTruthPublishError(
+                "Publication requires exactly one dated snapshot."
+            )
+        contract = {
+            "snapshot": snapshots[0],
+            "cohort_transition": any(
+                path.name == PORTFOLIO_COHORT_TRANSITION_FILENAME for path in targets
+            ),
+        }
+    if (
+        not isinstance(contract, dict)
+        or set(contract) != {"snapshot", "cohort_transition"}
+        or not isinstance(contract["snapshot"], str)
+        or not re.fullmatch(
+            r"portfolio-truth-\d{4}-\d{2}-\d{2}T\d{6}Z\.json", contract["snapshot"]
+        )
+        or type(contract["cohort_transition"]) is not bool
+    ):
+        raise PortfolioTruthPublishError("Invalid publication target contract.")
+    expected = {
+        output_dir / contract["snapshot"],
+        output_dir / "portfolio-truth-latest.json",
+        output_dir / "project-registry.json",
+        workspace[0] / "project-registry.md",
+        workspace[0] / "PORTFOLIO-AUDIT-REPORT.md",
+    }
+    if contract["cohort_transition"]:
+        expected.add(output_dir / PORTFOLIO_COHORT_TRANSITION_FILENAME)
+    actual = [path.resolve() for path in targets]
+    if len(actual) != len(set(actual)) or set(actual) != {
+        path.resolve() for path in expected
+    }:
+        raise PortfolioTruthPublishError(
+            "Publication journal does not contain the complete target cohort."
+        )
+    return contract
 
 
 def _allowed_recovery_target(
@@ -1174,11 +1243,13 @@ def _allowed_recovery_target(
 
 
 def _recover_interrupted_publication(
-    output_dir: Path, *, allowed_targets: set[Path]
+    output_dir: Path, *, allowed_targets: set[Path], require_production: bool = False
 ) -> None:
     try:
         _recover_interrupted_publication_impl(
-            output_dir, allowed_targets=allowed_targets
+            output_dir,
+            allowed_targets=allowed_targets,
+            require_production=require_production,
         )
     except (OSError, ValueError, RecursionError, PortfolioTruthPublishError) as error:
         if refresh_directory() is not None:
@@ -1189,7 +1260,7 @@ def _recover_interrupted_publication(
 
 
 def _recover_interrupted_publication_impl(
-    output_dir: Path, *, allowed_targets: set[Path]
+    output_dir: Path, *, allowed_targets: set[Path], require_production: bool = False
 ) -> None:
     from github_repo_auditor.refresh_directory import (
         refresh_directory,
@@ -1212,6 +1283,7 @@ def _recover_interrupted_publication_impl(
         "PortfolioTruthPublishJournalV2",
         "PortfolioTruthPublishJournalV3",
         "PortfolioTruthPublishJournalV4",
+        "PortfolioTruthPublishJournalV5",
     }:
         raise PortfolioTruthPublishError(
             f"Cannot recover interrupted publication: unsupported journal {journal_path}"
@@ -1221,6 +1293,7 @@ def _recover_interrupted_publication_impl(
         "PortfolioTruthPublishJournalV2",
         "PortfolioTruthPublishJournalV3",
         "PortfolioTruthPublishJournalV4",
+        "PortfolioTruthPublishJournalV5",
     } and (
         pin is None
         or payload.get("output_identity") != pin[2]
@@ -1235,16 +1308,26 @@ def _recover_interrupted_publication_impl(
             "operator reconciliation is required."
         )
     rows = payload.get("targets")
-    version4 = payload["schema"] == "PortfolioTruthPublishJournalV4"
+    version5 = payload["schema"] == "PortfolioTruthPublishJournalV5"
+    version4 = payload["schema"] in {
+        "PortfolioTruthPublishJournalV4",
+        "PortfolioTruthPublishJournalV5",
+    }
     version3 = payload["schema"] in {
         "PortfolioTruthPublishJournalV3",
         "PortfolioTruthPublishJournalV4",
+        "PortfolioTruthPublishJournalV5",
     }
     version2 = payload["schema"] in {
         "PortfolioTruthPublishJournalV2",
         "PortfolioTruthPublishJournalV3",
         "PortfolioTruthPublishJournalV4",
+        "PortfolioTruthPublishJournalV5",
     }
+    if require_production and (not version5 or payload.get("target_contract") is None):
+        raise PortfolioTruthPublishError(
+            "Production journal lacks a complete target contract."
+        )
     if pin is not None and not version3:
         raise PortfolioTruthPublishError(
             "Legacy journal lacks file identities; operator reconciliation is required."
@@ -1255,6 +1338,7 @@ def _recover_interrupted_publication_impl(
         or set(payload)
         != (
             {"schema", "targets", "output_identity", "workspace_identity"}
+            | ({"target_contract"} if version5 else set())
             if version2
             else {"schema", "targets"}
         )
@@ -1440,6 +1524,16 @@ def _recover_interrupted_publication_impl(
         else:
             action = None
         validated.append((target, staged, backup, row, action))
+    if version5:
+        contract = payload["target_contract"]
+        if require_production or contract is not None:
+            if contract is None:
+                raise PortfolioTruthPublishError(
+                    "Production target contract is missing."
+                )
+            _production_target_contract(
+                [entry[0] for entry in validated], output_dir, workspace, contract
+            )
     mutated = False
     try:
         for target, staged, backup, row, action in validated:

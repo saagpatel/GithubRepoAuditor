@@ -218,7 +218,10 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
             "  Set GITHUB_TOKEN or pass --token for private repo access."
         )
 
-    cache = None if args.no_cache else ResponseCache()
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    bound_refresh = refresh_directory() is not None
+    cache = None if args.no_cache or bound_refresh else ResponseCache()
     client = GitHubClient(token=args.token, cache=cache)
     output_dir = Path(args.output_dir)
 
@@ -230,6 +233,15 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         skip_archived=args.skip_archived,
     )
     _print_filter_summary(all_repos, repos, args)
+    bound_repositories = None
+    if bound_refresh:
+        if errors:
+            raise ValueError("Bound report repository discovery is incomplete.")
+        bound_repositories = [
+            {"metadata": {"name": repo.name, "full_name": repo.full_name}}
+            for repo in repos
+        ]
+        _validate_bound_repositories(bound_repositories)
 
     if getattr(args, "dry_run", False):
         _print_dry_run_summary(repos)
@@ -332,7 +344,12 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         report.runtime_breakdown = runtime_stats
         _apply_requested_reconciliation(report, args, audits)
         outputs = _write_report_outputs(
-            report, args, output_dir, client=client, cache=cache
+            report,
+            args,
+            output_dir,
+            client=client,
+            cache=cache,
+            bound_repositories=bound_repositories,
         )
         _print_output_summary(
             f"Audited {report.repos_audited} repos for {report.username}",
@@ -517,8 +534,33 @@ def _use_analysis_progress(workers: int) -> bool:
 
 
 def _use_analyzer_cache(args, workers: int) -> bool:
-    """Use the SQLite analyzer cache only for single-worker analysis."""
-    return not getattr(args, "no_analyzer_cache", False) and workers == 1
+    """Use the SQLite analyzer cache only for standalone single-worker analysis."""
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    return (
+        refresh_directory() is None
+        and not getattr(args, "no_analyzer_cache", False)
+        and workers == 1
+    )
+
+
+def _validate_bound_repositories(repositories: list[dict]) -> None:
+    from github_repo_auditor.ghas_alert_details import valid_repository_identity
+
+    names, full_names = set(), set()
+    if not repositories:
+        raise ValueError("Bound report requires a nonempty repository cohort.")
+    for item in repositories:
+        metadata = item.get("metadata") or {}
+        name, full = metadata.get("name"), metadata.get("full_name")
+        if (
+            not valid_repository_identity(name, full)
+            or name.casefold() in names
+            or full.casefold() in full_names
+        ):
+            raise ValueError("Bound report repository identities are ambiguous.")
+        names.add(name.casefold())
+        full_names.add(full.casefold())
 
 
 def _select_target_repos(
@@ -1065,6 +1107,7 @@ def _write_report_outputs(
     archive: bool = True,
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
+    bound_repositories: list[dict] | None = None,
 ) -> dict[str, object]:
     from github_repo_auditor.refresh_directory import (
         mark_refresh_report_outputs_started,
@@ -1338,8 +1381,18 @@ def _write_report_outputs(
         )
 
         ghas_token: str | None = getattr(args, "token", None) or None
+        from github_repo_auditor.refresh_directory import refresh_directory
+
+        bound = refresh_directory() is not None
+        ghas_audits = bound_repositories if bound else report_data.get("audits", [])
+        if bound:
+            if ghas_audits is None:
+                raise ValueError(
+                    "Bound GHAS requires the full filtered repository cohort."
+                )
+            _validate_bound_repositories(ghas_audits)
         ghas_data = fetch_ghas_alerts(
-            report_data.get("audits", []),
+            ghas_audits,
             token=ghas_token,
             cache=cache,
         )
@@ -1355,16 +1408,19 @@ def _write_report_outputs(
                 fetch_bound_dependabot_evidence,
             )
 
-            evidence = fetch_bound_dependabot_evidence(
-                report_data.get("audits", []), token=ghas_token
-            )
+            evidence = fetch_bound_dependabot_evidence(ghas_audits, token=ghas_token)
             if set(evidence) != set(ghas_data):
                 raise ValueError("Bound GHAS repository evidence is incomplete.")
             if any(not counts["available"] for counts, _ in evidence.values()):
                 print_info(
                     "Dependabot coverage is incomplete; burndown requires complete evidence."
                 )
+            full_names = {
+                item["metadata"]["name"]: item["metadata"]["full_name"]
+                for item in ghas_audits
+            }
             for name, (counts, details) in evidence.items():
+                ghas_data[name]["repository_full_name"] = full_names[name]
                 ghas_data[name]["dependabot"] = counts
                 ghas_data[name].pop("dependabot_details", None)
                 if details is not None:

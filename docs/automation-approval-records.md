@@ -213,7 +213,7 @@ validate the same pinned tree and local publication prerequisites as applies.
 ### Private publication stages and recovery
 
 Bound truth publication keeps each stage in a private, descriptor-pinned
-`.ghra-publish-<random>` directory. The V4 journal records directory and file
+`.ghra-publish-<random>` directory. The V5 journal records directory and file
 identities and content hashes. The publisher verifies these before replacement
 or recovery. Git ignores only the publisher's narrow directory namespace, and
 producer preflight separately rejects any inactive or unexpected entry in that
@@ -227,10 +227,10 @@ stage or use a replacement directory. A missing, damaged, or legacy V1 journal
 requires manual reconciliation from retained evidence. An unexplained stage
 without a journal also requires operator inspection.
 
-For a valid V4 journal, the bound publisher's recovery helper can be run
-locally without producer preflight. V3 recovery is limited to states with
-verifiable installed or restored file identities. V2 lacks those identities
-and requires manual reconciliation. Use the matching checkout and its Python
+For a valid V5 journal, the bound publisher's recovery helper can be run
+locally without producer preflight. Production recovery requires the complete
+declared target cohort. Older journals require manual reconciliation when
+the complete production cohort cannot be established. Use the matching checkout and its Python
 environment. Run from the original output directory, supplying the independently
 verified output identity and canonical workspace path. The helper validates the
 journal and its targets before restoring backups. If it refuses, preserve the
@@ -256,7 +256,7 @@ allowed = {
     workspace / "PORTFOLIO-AUDIT-REPORT.md",
 }
 with pin_refresh_directory(os.environ["OUTPUT_ID"]), pin_refresh_workspace(workspace):
-    _recover_interrupted_publication(Path("."), allowed_targets=allowed)
+    _recover_interrupted_publication(Path("."), allowed_targets=allowed, require_production=True)
 ```
 
 Check the restored outputs and journal retirement before starting a fresh

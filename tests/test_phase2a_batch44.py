@@ -89,9 +89,11 @@ def test_burndown_does_not_select_newer_unrelated_ghas(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     Path(f"ghas-alerts-user-{today}.json").write_text(
-        '{"repo":{"dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}'
+        '{"repo":{"repository_full_name":"owner/repo","dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}'
     )
-    Path("ghas-alerts-user-9999-01-01.json").write_text('{"repo":{"dependabot":{}}}')
+    Path("ghas-alerts-user-9999-01-01.json").write_text(
+        '{"repo":{"repository_full_name":"owner/repo","dependabot":{}}}'
+    )
     with refresh.pin_refresh_directory(identity(tmp_path)):
         run_security_burndown_mode(SimpleNamespace(output_dir=".", username="user"))
     assert Path(f"security-burndown-user-{today}.json").exists()

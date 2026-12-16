@@ -420,6 +420,7 @@ def _git(
     certified_commit: str | None = None,
     _raw_result: bool = False,
 ) -> Any:
+    repo_root = repo_root.resolve()
     require_unsuppressed_source_git()
     env = {
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
@@ -714,6 +715,7 @@ def _git(
                     check=True,
                     capture_output=True,
                     env=isolated_env,
+                    cwd=repo_root,
                     timeout=30,
                 ).stdout
                 if source_attrs != private_attrs:
@@ -763,6 +765,7 @@ def _git(
                 capture_output=True,
                 text=True,
                 env=isolated_env,
+                cwd=repo_root,
                 timeout=30,
             )
             if (

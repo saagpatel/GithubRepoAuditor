@@ -481,13 +481,21 @@ def publish_refresh_outputs(
                     target,
                 )
             )
-        for path, expected in (expected_inputs or {}).items():
-            current = publication_read(path) if publication_exists(path) else None
-            if current != expected:
-                raise ValueError("Refresh input changed before publication.")
-        for source, target in staged:
+        inputs = dict(expected_inputs or {})
+
+        def verify_inputs():
+            for path, expected in inputs.items():
+                current = publication_read(path) if publication_exists(path) else None
+                if current != expected:
+                    raise ValueError("Refresh input changed before publication.")
+
+        for (source, target), (_, content, _) in zip(staged, outputs):
+            verify_inputs()
             replace_refresh_and_sync(source, target)
             published = True
+            if target in inputs:
+                inputs[target] = content
+        verify_inputs()
     except (OSError, ValueError, RuntimeError) as error:
         if published and not isinstance(error, RefreshOutputUncertain):
             raise RefreshOutputUncertain(
