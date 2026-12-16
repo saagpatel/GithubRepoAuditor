@@ -252,6 +252,8 @@ def _verify_catalog_project(
     """Recheck the bounded identity immediately before a catalog effect."""
     from github_repo_auditor.portfolio_truth_sources import (
         _gather_git_facts,
+        _git_read,
+        _git_remote_observation,
         _git_worktree_paths,
         _observe_checkout,
         bounded_proposal_discovery,
@@ -287,6 +289,33 @@ def _verify_catalog_project(
                 raise ValueError("remote identity changed")
             if not expected_slug and facts.get("has_remotes") is not False:
                 raise ValueError("local repository acquired a remote")
+            if expected_slug:
+                from github_repo_auditor.automation_executor import _github_push_target
+
+                remotes, observed_remote, _ = _git_remote_observation(path)
+                names = [
+                    name
+                    for name, slug in remotes
+                    if slug.casefold() == expected_slug.casefold()
+                ]
+                if not observed_remote or not names:
+                    raise ValueError("approved remote is unavailable")
+                for name in names:
+                    urls = _git_read(
+                        path, "remote", "get-url", "--all", name
+                    ).splitlines()
+                    if len(urls) != 1 or not re.fullmatch(
+                        r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
+                        urls[0],
+                        re.IGNORECASE,
+                    ):
+                        raise ValueError("unsupported remote destination")
+                    target = _github_push_target(urls[0])
+                    if (
+                        target is None
+                        or target[0].casefold() != expected_slug.casefold()
+                    ):
+                        raise ValueError("remote destination changed")
             paths = _git_worktree_paths(path)
             if len(paths) != 1 or paths[0].resolve() != path:
                 raise ValueError("worktree topology changed")
@@ -302,6 +331,15 @@ def _verify_catalog_project(
                 )
             else:
                 expected_head = (state.get("local_checkout_topology") or {}).get("head")
+                if not expected_head:
+                    worktrees = state.get("worktrees") or []
+                    if (
+                        len(worktrees) == 1
+                        and worktrees[0].get("state") == "observed"
+                        and worktrees[0].get("bare") is False
+                        and Path(worktrees[0].get("path", "")).resolve() == path
+                    ):
+                        expected_head = worktrees[0].get("head")
             if (
                 not expected_head
                 or observed.get("state") != "observed"

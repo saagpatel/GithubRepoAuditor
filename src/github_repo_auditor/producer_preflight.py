@@ -395,14 +395,30 @@ def _git(repo_root: Path, *args: str) -> str:
         )
 
     if args[0] == "status":
-        filters = run("config", "--get-regexp", r"^filter\.", check=False)
-        if filters.returncode != 1:
-            raise ValueError(
-                "Producer worktree uses unsupported Git filter configuration."
-            )
         entries = run("ls-files", "--stage", "-z").stdout.split("\0")
         if any(entry.startswith("160000 ") for entry in entries):
             raise ValueError("Producer worktree contains unsupported Git submodules.")
+        paths = []
+        for entry in filter(None, entries):
+            metadata, separator, path = entry.partition("\t")
+            if not separator or not path or metadata.split()[-1:] != ["0"]:
+                raise ValueError("Producer index contains unsupported entries.")
+            paths.append(path)
+        for offset in range(0, len(paths), 100):
+            batch = paths[offset : offset + 100]
+            attributes = run("check-attr", "-z", "filter", "--", *batch).stdout.split(
+                "\0"
+            )
+            if attributes[-1:] != [""] or len(attributes[:-1]) != 3 * len(batch):
+                raise ValueError("Could not verify producer worktree filters.")
+            for index, path in enumerate(batch):
+                name, attribute, value = attributes[index * 3 : index * 3 + 3]
+                if (
+                    name != path
+                    or attribute != "filter"
+                    or value not in {"unspecified", "unset"}
+                ):
+                    raise ValueError("Producer worktree uses unsupported Git filters.")
         if run("rev-parse", "--show-toplevel").stdout.strip() != str(
             repo_root.resolve()
         ):

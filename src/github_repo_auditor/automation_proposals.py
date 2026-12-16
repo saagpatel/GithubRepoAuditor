@@ -758,24 +758,28 @@ def save_proposals(
         "contract_version": CONTRACT_VERSION,
         "proposals": [proposal.to_dict() for proposal in proposals],
     }
-    with private_replacement_file(path.parent) as (fd, directory_fd):
-        with os.fdopen(fd, "w", closefd=False) as stream:
-            stream.write(json.dumps(payload, indent=2) + "\n")
-            stream.flush()
-            metadata = copy_replacement_metadata(path, stream.fileno())
-            os.fsync(stream.fileno())
-        if not resolve_path and proposal_queue_identity(path) != expected_identity:
-            raise ProposalApprovalError(
-                "Proposal queue identity changed during write; refusing to replace it."
-            )
-        verify_replacement_metadata(path, metadata)
-        os.replace("replacement", path, src_dir_fd=directory_fd)
-        try:
+    replaced = False
+    try:
+        with private_replacement_file(path.parent) as (fd, directory_fd):
+            with os.fdopen(fd, "w", closefd=False) as stream:
+                stream.write(json.dumps(payload, indent=2) + "\n")
+                stream.flush()
+                metadata = copy_replacement_metadata(path, stream.fileno())
+                os.fsync(stream.fileno())
+            if not resolve_path and proposal_queue_identity(path) != expected_identity:
+                raise ProposalApprovalError(
+                    "Proposal queue identity changed during write; refusing to replace it."
+                )
+            verify_replacement_metadata(path, metadata)
+            os.replace("replacement", path, src_dir_fd=directory_fd)
+            replaced = True
             _sync_directory(path.parent)
-        except OSError as error:
+    except Exception as error:
+        if replaced:
             raise CommitUncertain(
-                "Proposal queue replacement durability is uncertain; reconcile before retry."
+                "Proposal queue replacement or cleanup is uncertain; reconcile before retry."
             ) from error
+        raise
 
 
 # --- status transitions ----------------------------------------------------

@@ -277,6 +277,29 @@ def test_withdrawal_sync_failure_never_restores_removed_authority(
     )
 
 
+def test_withdrawal_cleanup_failure_never_restores_receipt(monkeypatch, tmp_path):
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    record_approval(queue, proposal)
+    original = queue.read_bytes()
+    rmdir = Path.rmdir
+
+    def fail_cleanup(path):
+        if path.name.startswith(".replacement-"):
+            raise OSError("simulated staging cleanup failure")
+        return rmdir(path)
+
+    monkeypatch.setattr(Path, "rmdir", fail_cleanup)
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
+    assert exc.value.code == 2
+    assert load_proposals(queue)[0].status == STATUS_REJECTED
+    assert read_approval_receipt(queue, proposal.proposal_id) is None
+    queue.write_bytes(original)
+    with pytest.raises(ProposalApprovalError):
+        require_recorded_approval(queue, load_proposals(queue)[0])
+
+
 @pytest.mark.parametrize("operation", ["--approve-proposal", "--reject-proposal"])
 def test_triage_dry_run_never_changes_queue_or_receipt(
     monkeypatch, tmp_path, operation
@@ -1587,7 +1610,12 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
     require_available_approval(queue, proposal.proposal_id)
 
 
-def test_catalog_seed_accepts_normal_observed_checkout_snapshot(tmp_path):
+@pytest.mark.parametrize(
+    "local_only,changed_remote", [(False, False), (True, False), (False, True)]
+)
+def test_catalog_seed_accepts_normal_observed_checkout_snapshot(
+    tmp_path, local_only, changed_remote
+):
     import subprocess
 
     from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
@@ -1604,7 +1632,8 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(tmp_path):
         subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
     git("init", "-b", "main")
-    git("remote", "add", "origin", "git@github.com:owner/Local.git")
+    if not local_only:
+        git("remote", "add", "origin", "git@github.com:owner/Local.git")
     (repo / "README.md").write_text("Local project\n")
     git("add", "README.md")
     git(
@@ -1622,10 +1651,11 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(tmp_path):
         workspace_root=workspace, catalog_path=catalog, include_notion=False
     ).snapshot
     proposal = AutomationProposal(
-        proposal_id="catalog-seed:owner/Local",
+        proposal_id="catalog-seed:Local" if local_only else "catalog-seed:owner/Local",
         action_type=ACTION_CATALOG_SEED,
         display_name="Local",
-        repo_full_name="owner/Local",
+        repo_full_name="" if local_only else "owner/Local",
+        local_project_path=str(repo.resolve()) if local_only else "",
         description="fixture",
         status=STATUS_APPROVED,
         approved_by="local-operator",
@@ -1633,6 +1663,8 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(tmp_path):
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
+    if changed_remote:
+        git("remote", "set-url", "origin", "https://github.com/extra/owner/Local.git")
     options = dict(
         proposals_path=queue,
         catalog_path=catalog,
@@ -1640,6 +1672,15 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(tmp_path):
         snapshot=snapshot,
         executed_at=NOW,
     )
+    if changed_remote:
+        from github_repo_auditor.automation_proposals import require_available_approval
+
+        assert (
+            execute_approved_proposals(**options, dry_run=False)[0].outcome == "failed"
+        )
+        assert not catalog.exists()
+        require_available_approval(queue, proposal.proposal_id)
+        return
     assert execute_approved_proposals(**options, dry_run=True)[0].outcome == "dry-run"
     assert execute_approved_proposals(**options, dry_run=False)[0].outcome == "applied"
     assert catalog.exists()

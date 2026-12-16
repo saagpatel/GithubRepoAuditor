@@ -192,12 +192,22 @@ def _plan(tmp_path: Path, applied: list[Path], **overrides) -> ExecutionPlan:
 
     head = BASE_OID
     if (tmp_path / ".git").exists():
-        head = subprocess.run(
-            ["git", "--no-replace-objects", "-C", str(tmp_path), "rev-parse", "HEAD"],
-            check=False,
-            capture_output=True,
-            text=True,
-        ).stdout.strip() or BASE_OID
+        head = (
+            subprocess.run(
+                [
+                    "git",
+                    "--no-replace-objects",
+                    "-C",
+                    str(tmp_path),
+                    "rev-parse",
+                    "HEAD",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            or BASE_OID
+        )
     defaults = dict(
         repo_path=tmp_path,
         default_branch="main",

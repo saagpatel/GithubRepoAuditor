@@ -102,6 +102,15 @@ def test_verification_never_runs_checkout_fsmonitor_and_rejects_filters(
         expected_ref="refs/remotes/origin/main",
         checkout_role="canonical-automation",
     )
+    assert result.state == "pass"
+    assert not marker.exists()
+    (repo / ".gitattributes").write_text("README.md filter=fixture\n")
+    result = inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
     assert result.state != "pass"
     assert not marker.exists()
 
