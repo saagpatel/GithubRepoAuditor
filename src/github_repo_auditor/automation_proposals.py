@@ -17,7 +17,10 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 import hashlib
+import fcntl
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
@@ -91,8 +94,10 @@ def _read_approval_records(path: Path) -> dict[str, str]:
     return records
 
 
-def _read_approval(queue_path: Path, proposal_id: str) -> str | None:
-    root = approval_record_path(queue_path)
+def _read_approval(
+    queue_path: Path, proposal_id: str, *, state_root: Path | None = None
+) -> str | None:
+    root = approval_record_path(queue_path, state_root=state_root)
     _read_approval_records(root)
     receipt = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
     try:
@@ -111,28 +116,65 @@ def _read_approval(queue_path: Path, proposal_id: str) -> str | None:
     return str(payload.get("subject", ""))
 
 
+@contextmanager
+def _approval_lock(root: Path):
+    root.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = root.parent / f".{root.name}.lock"
+    fd = os.open(
+        lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+@contextmanager
+def proposal_queue_lock(queue_path: Path):
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = queue_path.with_name(f".{queue_path.name}.lock")
+    fd = os.open(
+        lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def record_approval(
     queue_path: Path, proposal: "AutomationProposal", *, state_root: Path | None = None
 ) -> None:
     root = approval_record_path(queue_path, state_root=state_root)
-    root.parent.mkdir(parents=True, exist_ok=True)
-    if not root.exists():
-        root.mkdir(mode=0o700)
-    _read_approval_records(root)
-    path = root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.json"
-    subject = _approval_subject(queue_path, proposal)
-    if path.exists():
-        if _read_approval(queue_path, proposal.proposal_id) == subject:
-            return
-        raise ProposalApprovalError(
-            "Existing approval requires an explicit revoke before replacement."
+    with _approval_lock(root):
+        if not root.exists():
+            root.mkdir(mode=0o700)
+        _read_approval_records(root)
+        path = (
+            root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.json"
         )
-    fd = os.open(
-        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
-    )
-    with os.fdopen(fd, "w") as stream:
-        json.dump({"proposal_id": proposal.proposal_id, "subject": subject}, stream)
-        stream.write("\n")
+        subject = _approval_subject(queue_path, proposal)
+        if path.exists():
+            if (
+                _read_approval(queue_path, proposal.proposal_id, state_root=state_root)
+                == subject
+            ):
+                return
+            raise ProposalApprovalError(
+                "Existing approval requires an explicit revoke before replacement."
+            )
+        fd = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"proposal_id": proposal.proposal_id, "subject": subject}, stream)
+            stream.write("\n")
 
 
 def require_recorded_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
@@ -145,39 +187,46 @@ def require_recorded_approval(queue_path: Path, proposal: "AutomationProposal") 
 
 
 def reserve_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
-    require_recorded_approval(queue_path, proposal)
-    receipt = (
-        approval_record_path(queue_path)
-        / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.use"
-    )
-    try:
-        fd = os.open(
-            receipt,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
+    root = approval_record_path(queue_path)
+    with _approval_lock(root):
+        require_recorded_approval(queue_path, proposal)
+        receipt = (
+            root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.use"
         )
-    except FileExistsError as error:
-        raise ProposalApprovalError(
-            "Approval is already reserved or consumed; reconcile before retry."
-        ) from error
-    with os.fdopen(fd, "w") as stream:
-        stream.write(_approval_subject(queue_path, proposal) + "\n")
+        try:
+            fd = os.open(
+                receipt,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except FileExistsError as error:
+            raise ProposalApprovalError(
+                "Approval is already reserved or consumed; reconcile before retry."
+            ) from error
+        with os.fdopen(fd, "w") as stream:
+            stream.write(_approval_subject(queue_path, proposal) + "\n")
+
+
+def release_approval_reservation(queue_path: Path, proposal_id: str) -> None:
+    root = approval_record_path(queue_path)
+    with _approval_lock(root):
+        (root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use").unlink(
+            missing_ok=True
+        )
 
 
 def revoke_approval(queue_path: Path, proposal_id: str) -> None:
     root = approval_record_path(queue_path)
-    path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
-    reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
-    if reservation.exists():
-        raise ProposalApprovalError(
-            "Approval is reserved or consumed; reconcile the prior outcome before revocation."
-        )
-    if path.exists():
-        _read_approval_records(root)
-        path.unlink()
-    (root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use").unlink(
-        missing_ok=True
-    )
+    with _approval_lock(root):
+        path = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.json"
+        reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
+        if reservation.exists():
+            raise ProposalApprovalError(
+                "Approval is reserved or consumed; reconcile the prior outcome before revocation."
+            )
+        if path.exists():
+            _read_approval_records(root)
+            path.unlink()
 
 
 @dataclass(frozen=True)
@@ -313,7 +362,15 @@ def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
         "contract_version": CONTRACT_VERSION,
         "proposals": [proposal.to_dict() for proposal in proposals],
     }
-    path.write_text(json.dumps(payload, indent=2) + "\n")
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(json.dumps(payload, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 # --- status transitions ----------------------------------------------------

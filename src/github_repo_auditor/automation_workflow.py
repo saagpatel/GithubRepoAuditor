@@ -45,6 +45,8 @@ from github_repo_auditor.automation_proposals import (
     save_proposals,
     require_recorded_approval,
     reserve_approval,
+    release_approval_reservation,
+    proposal_queue_lock,
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
@@ -175,6 +177,32 @@ def execute_approved_proposals(
     branch_prefix: str = DEFAULT_BRANCH_PREFIX,
     default_branch: str = "",
 ) -> list[ExecutionResult]:
+    with proposal_queue_lock(proposals_path):
+        return _execute_approved_proposals_locked(
+            proposals_path=proposals_path,
+            snapshot=snapshot,
+            workspace_root=workspace_root,
+            catalog_path=catalog_path,
+            executed_at=executed_at,
+            dry_run=dry_run,
+            runner=runner,
+            branch_prefix=branch_prefix,
+            default_branch=default_branch,
+        )
+
+
+def _execute_approved_proposals_locked(
+    *,
+    proposals_path: Path,
+    snapshot: PortfolioTruthSnapshot,
+    workspace_root: Path,
+    catalog_path: Path,
+    executed_at: str,
+    dry_run: bool = True,
+    runner: CommandRunner = default_command_runner,
+    branch_prefix: str = DEFAULT_BRANCH_PREFIX,
+    default_branch: str = "",
+) -> list[ExecutionResult]:
     """Execute every APPROVED proposal in the queue, behind the executor's rails.
 
     Only proposals an operator has approved are acted on. Each one is routed by
@@ -214,9 +242,14 @@ def execute_approved_proposals(
             ProposalApprovalError,
             ValueError,
         ) as error:
-            result = ExecutionResult(proposal.proposal_id, "failed", str(error).strip())
+            detail = str(error).strip()
+            if isinstance(error, OSError) and not dry_run:
+                detail += " Outcome may be uncertain; inspect the target state before retrying."
+            result = ExecutionResult(proposal.proposal_id, "failed", detail)
 
         results.append(result)
+        if not dry_run and result.outcome == "skipped":
+            release_approval_reservation(proposals_path, proposal.proposal_id)
         if result.outcome == "applied":
             working = mark_executed(
                 working,

@@ -28,6 +28,7 @@ def run_automation_proposals_mode(args) -> None:
         load_proposals,
         reject_proposal,
         record_approval,
+        proposal_queue_lock,
         revoke_approval,
         save_proposals,
     )
@@ -40,33 +41,34 @@ def run_automation_proposals_mode(args) -> None:
     if getattr(args, "approve_proposal", None) or getattr(
         args, "reject_proposal", None
     ):
-        try:
-            proposals = load_proposals(proposals_path)
+        with proposal_queue_lock(proposals_path):
+            try:
+                proposals = load_proposals(proposals_path)
+                if getattr(args, "approve_proposal", None):
+                    updated = approve_proposal(
+                        proposals,
+                        args.approve_proposal,
+                        approved_by="local-operator",
+                        approved_at=now,
+                    )
+                    revoke_approval(proposals_path, args.approve_proposal)
+                    label = f"Approved proposal {args.approve_proposal!r}."
+                else:
+                    updated = reject_proposal(
+                        proposals, args.reject_proposal, rejected_at=now
+                    )
+                    label = f"Rejected proposal {args.reject_proposal!r}."
+            except (ProposalNotFoundError, ProposalApprovalError, ValueError) as exc:
+                print_warning(str(exc))
+                return
             if getattr(args, "approve_proposal", None):
-                updated = approve_proposal(
-                    proposals,
-                    args.approve_proposal,
-                    approved_by="local-operator",
-                    approved_at=now,
+                approved = next(
+                    p for p in updated if p.proposal_id == args.approve_proposal
                 )
-                revoke_approval(proposals_path, args.approve_proposal)
-                label = f"Approved proposal {args.approve_proposal!r}."
+                record_approval(proposals_path, approved)
             else:
-                updated = reject_proposal(
-                    proposals, args.reject_proposal, rejected_at=now
-                )
-                label = f"Rejected proposal {args.reject_proposal!r}."
-        except (ProposalNotFoundError, ProposalApprovalError, ValueError) as exc:
-            print_warning(str(exc))
-            return
-        if getattr(args, "approve_proposal", None):
-            approved = next(
-                p for p in updated if p.proposal_id == args.approve_proposal
-            )
-            record_approval(proposals_path, approved)
-        else:
-            revoke_approval(proposals_path, args.reject_proposal)
-        save_proposals(proposals_path, updated)
+                revoke_approval(proposals_path, args.reject_proposal)
+            save_proposals(proposals_path, updated)
         print_info(label)
         return
 
@@ -105,14 +107,21 @@ def run_automation_proposals_mode(args) -> None:
         candidates = select_automation_candidates(
             truth, decision_quality_status=decision_quality_status
         )
-        existing = load_proposals(proposals_path)
-        merged = build_automation_proposals(
-            candidates, action_type=ACTION_CONTEXT_PR, created_at=now, existing=existing
-        )
-        merged = build_automation_proposals(
-            candidates, action_type=ACTION_CATALOG_SEED, created_at=now, existing=merged
-        )
-        save_proposals(proposals_path, merged)
+        with proposal_queue_lock(proposals_path):
+            existing = load_proposals(proposals_path)
+            merged = build_automation_proposals(
+                candidates,
+                action_type=ACTION_CONTEXT_PR,
+                created_at=now,
+                existing=existing,
+            )
+            merged = build_automation_proposals(
+                candidates,
+                action_type=ACTION_CATALOG_SEED,
+                created_at=now,
+                existing=merged,
+            )
+            save_proposals(proposals_path, merged)
         print_info(
             f"Proposal queue: {len(merged)} total ({len(merged) - len(existing)} new) "
             f"from {len(candidates)} eligible candidate(s)."

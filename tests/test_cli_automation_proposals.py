@@ -47,6 +47,7 @@ def _seed(output_dir: Path, status: str = STATUS_PENDING) -> Path:
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *flags: str) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
     from github_repo_auditor.cli import main
 
     monkeypatch.setattr(

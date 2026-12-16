@@ -29,12 +29,33 @@ from github_repo_auditor.automation_proposals import (
     make_proposal_id,
     proposal_for_candidate,
     reject_proposal,
+    record_approval,
     require_approved,
     save_proposals,
 )
 from github_repo_auditor.portfolio_automation import AutomationCandidate
 
 NOW = "2026-04-14T12:00:00+00:00"
+
+
+def test_custom_approval_state_root_supports_idempotent_record(tmp_path: Path) -> None:
+    queue = tmp_path / "queue.json"
+    proposal = AutomationProposal(
+        proposal_id="context-pr:owner/Repo",
+        action_type=ACTION_CONTEXT_PR,
+        display_name="Repo",
+        repo_full_name="owner/Repo",
+        description="d",
+        status=STATUS_APPROVED,
+        approved_by="operator",
+        approved_at=NOW,
+    )
+    state = tmp_path / "isolated-state"
+    record_approval(queue, proposal, state_root=state)
+    record_approval(queue, proposal, state_root=state)
+    assert list(state.rglob("*.json"))
+
+
 LATER = "2026-04-15T09:00:00+00:00"
 
 

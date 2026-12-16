@@ -15,7 +15,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-import os
+import concurrent.futures
+import time
 
 import pytest
 
@@ -50,6 +51,11 @@ from github_repo_auditor.portfolio_truth_types import (
 )
 
 NOW = "2026-04-14T12:00:00+00:00"
+
+
+@pytest.fixture(autouse=True)
+def isolated_approval_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
 
 
 class FakeRunner:
@@ -196,7 +202,6 @@ def _proposal(
 
 
 def _write(proposals_path: Path, *proposals: AutomationProposal) -> None:
-    os.environ["XDG_STATE_HOME"] = str(proposals_path.parent / "private-state")
     save_proposals(proposals_path, proposals)
     for proposal in proposals:
         if proposal.status == STATUS_APPROVED:
@@ -426,6 +431,16 @@ def test_slugged_proposal_does_not_fall_back_to_same_name_project(
     )
     assert [result.outcome for result in results] == ["skipped"]
     assert runner.calls == []
+    retried = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(_project(repo_full_name="attacker/MyRepo")),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=runner,
+    )
+    assert [result.outcome for result in retried] == ["skipped"]
 
 
 def test_private_approval_record_rejects_queue_target_and_id_rewrite(
@@ -483,6 +498,44 @@ def test_tampered_approval_isolated_from_valid_proposal_in_same_batch(
     )
     assert [result.outcome for result in results] == ["failed", "dry-run"]
     assert runner.calls
+
+
+def test_concurrent_apply_serializes_queue_and_dispatches_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import github_repo_auditor.automation_workflow as workflow
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    (tmp_path / "MyRepo").mkdir()
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal())
+    effects = []
+
+    def effect(proposal, plan, *, dry_run, runner):
+        effects.append(proposal.proposal_id)
+        time.sleep(0.05)
+        return ExecutionResult(proposal.proposal_id, "applied", "ok")
+
+    monkeypatch.setattr(workflow, "execute_context_pr", effect)
+
+    def apply_once():
+        return workflow.execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: apply_once(), range(2)))
+    assert len(effects) == 1
+    assert sorted(result.outcome for batch in outcomes for result in batch) == [
+        "applied"
+    ]
+    assert load_proposals(queue)[0].status == STATUS_EXECUTED
 
 
 def test_name_only_proposal_skips_ambiguous_duplicate_project_name(
@@ -746,6 +799,7 @@ def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
     )
 
     assert [r.outcome for r in results] == ["failed", "applied"]
+    assert "outcome may be uncertain" in results[0].detail.lower()
     by_id = {p.proposal_id: p for p in load_proposals(proposals_path)}
     assert (
         by_id["catalog-seed:owner/cat"].status == STATUS_APPROVED
