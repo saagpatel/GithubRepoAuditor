@@ -130,13 +130,6 @@ def run_automation_proposals_mode(args) -> None:
                             locked_queue_path.parent,
                             default_command_runner,
                         )
-                        if (
-                            current.github_repository_id
-                            and current.github_repository_id != repository_id
-                        ):
-                            raise ProposalApprovalError(
-                                "Repository identity changed; this proposal cannot be reapproved."
-                            )
                     updated = approve_proposal(
                         proposals,
                         args.approve_proposal,

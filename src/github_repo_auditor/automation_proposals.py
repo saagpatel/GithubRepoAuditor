@@ -884,6 +884,15 @@ def approve_proposal(
     current = next((p for p in items if p.proposal_id == proposal_id), None)
     if current is None:
         raise ProposalNotFoundError(proposal_id)
+    if (
+        current.action_type == ACTION_CONTEXT_PR
+        and current.github_repository_id
+        and github_repository_id is not None
+        and current.github_repository_id != github_repository_id
+    ):
+        raise ProposalApprovalError(
+            "Repository identity changed; this proposal cannot be reapproved."
+        )
     if current.status == STATUS_PENDING:
         expected = STATUS_PENDING
     elif current.status == STATUS_APPROVED:
