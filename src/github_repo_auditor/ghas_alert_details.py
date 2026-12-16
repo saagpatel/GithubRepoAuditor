@@ -150,7 +150,6 @@ def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -
     if not isinstance(data, dict) or not data:
         raise ValueError("Bound GHAS evidence is empty.")
     names, repository_ids = set(), set()
-    severities = ("critical", "high", "medium", "low")
     for name, entry in data.items():
         if not isinstance(name, str) or not name or name.casefold() in names:
             raise ValueError("Bound GHAS repository identity is ambiguous.")
@@ -167,61 +166,81 @@ def validate_bound_ghas_details(data: dict, *, require_complete: bool = False) -
         ):
             raise ValueError("Bound GHAS repository ID is missing or duplicated.")
         repository_ids.add(repository_id)
-        counts = entry.get("dependabot")
-        if not isinstance(counts, dict) or type(counts.get("available")) is not bool:
-            raise ValueError("Bound Dependabot availability is missing.")
-        if not counts["available"]:
-            if require_complete:
-                raise ValueError(
-                    "Bound burndown cannot report unavailable Dependabot evidence."
-                )
-            if "dependabot_details" in entry:
-                raise ValueError(
-                    "Unavailable Dependabot evidence cannot contain details."
-                )
-            continue
-        if any(
-            type(counts.get(level)) is not int or counts[level] < 0
-            for level in severities
+        for family, buckets in (
+            ("dependabot", ("critical", "high", "medium", "low")),
+            ("code_scanning", ("critical", "high", "warning", "note")),
+            ("secret_scanning", ("open",)),
         ):
-            raise ValueError("Bound Dependabot counts are invalid.")
-        details = entry.get("dependabot_details")
-        if not isinstance(details, list) or any(
-            not isinstance(detail, dict) or detail.get("severity") not in severities
-            for detail in details
-        ):
-            raise ValueError("Bound Dependabot detail severity is missing or invalid.")
-        numbers = [detail.get("number") for detail in details]
-        if any(type(number) is not int or number <= 0 for number in numbers) or len(
-            set(numbers)
-        ) != len(numbers):
+            counts = entry.get(family)
+            if (
+                not isinstance(counts, dict)
+                or type(counts.get("available")) is not bool
+                or any(
+                    type(counts.get(key)) is not int or counts[key] < 0
+                    for key in buckets
+                )
+                or (
+                    not counts["available"] and any(counts[key] != 0 for key in buckets)
+                )
+            ):
+                raise ValueError(f"Bound {family} evidence is invalid.")
+            if require_complete and not counts["available"]:
+                raise ValueError(
+                    f"Bound burndown cannot report unavailable {family} evidence."
+                )
+        _validate_bound_dependabot(entry, require_complete=require_complete)
+
+
+def _validate_bound_dependabot(entry: dict, *, require_complete: bool = False) -> None:
+    severities = ("critical", "high", "medium", "low")
+    counts = entry.get("dependabot")
+    if not isinstance(counts, dict) or type(counts.get("available")) is not bool:
+        raise ValueError("Bound Dependabot availability is missing.")
+    if not counts["available"]:
+        if require_complete:
             raise ValueError(
-                "Bound Dependabot alert identity is missing or duplicated."
+                "Bound burndown cannot report unavailable Dependabot evidence."
             )
-        for detail in details:
-            if detail["severity"] in {"critical", "high"}:
-                scope = detail.get("scope")
-                patch = detail.get("first_patched_version")
-                if (
-                    scope not in {"runtime", "development"}
-                    or "first_patched_version" not in detail
-                    or patch is not None
-                    and (not isinstance(patch, str) or not patch)
-                    or scope == "runtime"
-                    and patch is not None
-                    and any(
-                        not isinstance(detail.get(key), str) or not detail[key]
-                        for key in ("package", "ecosystem")
-                    )
-                ):
-                    raise ValueError(
-                        "Bound Dependabot remediation evidence is incomplete."
-                    )
-        if any(
-            sum(detail["severity"] == level for detail in details) != counts[level]
-            for level in severities
-        ):
-            raise ValueError("Bound Dependabot counts and details disagree.")
+        if "dependabot_details" in entry:
+            raise ValueError("Unavailable Dependabot evidence cannot contain details.")
+        return
+    if any(
+        type(counts.get(level)) is not int or counts[level] < 0 for level in severities
+    ):
+        raise ValueError("Bound Dependabot counts are invalid.")
+    details = entry.get("dependabot_details")
+    if not isinstance(details, list) or any(
+        not isinstance(detail, dict) or detail.get("severity") not in severities
+        for detail in details
+    ):
+        raise ValueError("Bound Dependabot detail severity is missing or invalid.")
+    numbers = [detail.get("number") for detail in details]
+    if any(type(number) is not int or number <= 0 for number in numbers) or len(
+        set(numbers)
+    ) != len(numbers):
+        raise ValueError("Bound Dependabot alert identity is missing or duplicated.")
+    for detail in details:
+        if detail["severity"] in {"critical", "high"}:
+            scope = detail.get("scope")
+            patch = detail.get("first_patched_version")
+            if (
+                scope not in {"runtime", "development"}
+                or "first_patched_version" not in detail
+                or patch is not None
+                and (not isinstance(patch, str) or not patch)
+                or scope == "runtime"
+                and patch is not None
+                and any(
+                    not isinstance(detail.get(key), str) or not detail[key]
+                    for key in ("package", "ecosystem")
+                )
+            ):
+                raise ValueError("Bound Dependabot remediation evidence is incomplete.")
+    if any(
+        sum(detail["severity"] == level for detail in details) != counts[level]
+        for level in severities
+    ):
+        raise ValueError("Bound Dependabot counts and details disagree.")
 
 
 _SEVERITIES = ("critical", "high", "medium", "low")
@@ -293,6 +312,7 @@ def fetch_bound_ghas_evidence(audits: list[dict], *, token: str | None, session=
                     buckets["open"] += 1
             entry[kind] = {**buckets, "available": alerts is not None}
         result[name] = entry
+    validate_bound_ghas_details(result)
     return result
 
 
@@ -372,14 +392,10 @@ def fetch_bound_dependabot_evidence(
         }
         counts["available"] = available
         if available:
-            validate_bound_ghas_details(
+            _validate_bound_dependabot(
                 {
-                    name: {
-                        "repository_full_name": full_name,
-                        "repository_id": repository_id,
-                        "dependabot": counts,
-                        "dependabot_details": details,
-                    }
+                    "dependabot": counts,
+                    "dependabot_details": details,
                 }
             )
         result[name] = (counts, details if available else None)

@@ -1145,10 +1145,10 @@ def _write_publish_journal(
     pin = refresh_directory()
 
     def journal_name(path: Path) -> str:
-        if pin is not None and not path.is_absolute() and path.parent == Path("."):
-            return path.name
         if pin is not None:
             publication_location(path)
+            if path.is_absolute() and path.is_relative_to(pin[0]):
+                return str(path.relative_to(pin[0]))
             return str(path)
         return str(path.resolve())
 
@@ -1415,20 +1415,14 @@ def _recover_interrupted_publication_impl(
             raise PortfolioTruthPublishError("Invalid publication journal path.")
         path = Path(value)
         if pin is not None:
-            if path.is_absolute() and path.parent == pin[0]:
-                return Path(path.name)
-            if not path.is_absolute() and (
-                path.name in {".", ".."}
-                or ".." in path.parts
-                or not (
-                    path.parent in {Path("."), Path("history")}
-                    or re.fullmatch(r"\.ghra-publish-[0-9a-f]{32}", path.parent.name)
-                    and path.parent.parent in {Path("."), Path("history")}
-                )
-            ):
+            # V6 journals may contain absolute output paths. Normalize every
+            # role, including private stages and backups, into the same
+            # pinned namespace before checking their relationships.
+            if path.is_absolute() and path.is_relative_to(pin[0]):
+                path = path.relative_to(pin[0])
+            if path.name in {"", ".", ".."} or ".." in path.parts:
                 raise PortfolioTruthPublishError("Invalid publication journal path.")
-            if path.is_absolute():
-                publication_location(path)
+            publication_location(path)
         elif not path.is_absolute():
             raise PortfolioTruthPublishError("Invalid publication journal path.")
         return path
@@ -1626,7 +1620,13 @@ def _recover_interrupted_publication_impl(
                         restore_verified_backup,
                     )
 
-                    restore_verified_backup(backup, target)
+                    restore_verified_backup(
+                        backup,
+                        target,
+                        fingerprint=row["backup_identity"],
+                        digest=row["backup_sha256"],
+                        access=row["backup_access_sha256"],
+                    )
                     mutated = True
                     _fsync_directory(backup.parent)
                 if action != "none":

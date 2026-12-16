@@ -89,10 +89,10 @@ def test_burndown_does_not_select_newer_unrelated_ghas(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     Path(f"ghas-alerts-user-{today}.json").write_text(
-        '{"repo":{"repository_full_name":"owner/repo","repository_id":101,"dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}'
+        '{"repo":{"repository_full_name":"owner/repo","repository_id":101,"code_scanning":{"available":true,"critical":0,"high":0,"warning":0,"note":0},"secret_scanning":{"available":true,"open":0},"dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0},"dependabot_details":[]}}'
     )
     Path("ghas-alerts-user-9999-01-01.json").write_text(
-        '{"repo":{"repository_full_name":"owner/repo","repository_id":101,"dependabot":{}}}'
+        '{"repo":{"repository_full_name":"owner/repo","repository_id":101,"code_scanning":{"available":true,"critical":0,"high":0,"warning":0,"note":0},"secret_scanning":{"available":true,"open":0},"dependabot":{}}}'
     )
     with refresh.pin_refresh_directory(identity(tmp_path)):
         run_security_burndown_mode(

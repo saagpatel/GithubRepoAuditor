@@ -782,55 +782,121 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
         os.close(opened)
 
 
-def publication_replace(source: Path, target: Path) -> None:
+def _verified_file_replace(source: Path, target: Path, *, fingerprint, digest, access):
+    """Rename a verified open file and prove the installed inode was that file."""
+    from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
+
     source_name, source_fd = publication_location(source)
     target_name, target_fd = publication_location(target)
+    if source_fd is None or target_fd is None or fingerprint is None:
+        raise ValueError("Publication requires a pinned stage.")
+    fd = os.open(
+        source_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_fd
+    )
+    replaced = False
+
+    def identity(info):
+        return [
+            info.st_dev,
+            info.st_ino,
+            info.st_uid,
+            info.st_gid,
+            info.st_mode,
+            info.st_nlink,
+            info.st_ctime_ns,
+        ]
+
+    def verify_file(*, installed):
+        before = os.fstat(fd)
+        observed = identity(before)
+        if (
+            observed[:6] != fingerprint[2:8]
+            or (not installed and observed[6] != fingerprint[8])
+            or not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+        ):
+            raise ValueError("Publication file identity changed.")
+        if access is not None and access_metadata_fingerprint(fd) != access:
+            raise ValueError("Publication file access controls changed.")
+        hashed = hashlib.sha256()
+        offset = 0
+        while chunk := os.pread(fd, 1024 * 1024, offset):
+            hashed.update(chunk)
+            offset += len(chunk)
+        if hashed.hexdigest() != digest or identity(os.fstat(fd)) != observed:
+            raise ValueError("Publication file content changed.")
+        named = os.stat(
+            target_name if installed else source_name,
+            dir_fd=target_fd if installed else source_fd,
+            follow_symlinks=False,
+        )
+        if identity(named) != observed:
+            raise ValueError("Publication filename no longer names its verified file.")
+        return observed
+
+    try:
+        verify_file(installed=False)
+        os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+        replaced = True
+        mark_refresh_report_outputs_started()
+        installed_identity = verify_file(installed=True)
+        state = _REPORT_EFFECTS.get()
+        if state is not None:
+            state[2][target] = installed_identity
+    except (OSError, ValueError) as error:
+        if replaced:
+            raise RefreshOutputUncertain(
+                "Installed publication identity is uncertain; preserve evidence."
+            ) from error
+        raise
+    finally:
+        os.close(fd)
+
+
+def publication_replace(source: Path, target: Path) -> None:
+    source_name, source_fd = publication_location(source)
+    _, target_fd = publication_location(target)
     if source_fd is None and target_fd is None:
         source.replace(target)
         return
+    from github_repo_auditor.replacement_metadata import verify_replacement_metadata
+
     publication_exists(source)
     publication_exists(target)
     staged = _STAGED.get()
-    if staged is not None and source in staged:
-        from github_repo_auditor.replacement_metadata import verify_replacement_metadata
-
-        (
-            expected_target,
-            target_metadata,
-            metadata_source,
-            source_metadata,
-            fingerprint,
-            digest,
-        ) = staged[source]
-        if (
-            stage_fingerprint(source) != fingerprint
-            or hashlib.sha256(publication_read(source)).hexdigest() != digest
-        ):
-            raise ValueError("Publication stage content or identity changed.")
-        if expected_target != target:
-            raise ValueError("Publication stage belongs to another target.")
-        verify_replacement_metadata(target_name, target_metadata, dir_fd=target_fd)
-        if metadata_source is not None:
-            name, fd = publication_location(metadata_source)
-            verify_replacement_metadata(name, source_metadata, dir_fd=fd)
+    if staged is None or source not in staged:
+        raise ValueError("Publication stage has no original binding.")
+    (
+        expected_target,
+        target_metadata,
+        metadata_source,
+        source_metadata,
+        fingerprint,
+        digest,
+    ) = staged[source]
+    if expected_target != target:
+        raise ValueError("Publication stage belongs to another target.")
+    target_name, target_fd = publication_location(target)
+    verify_replacement_metadata(target_name, target_metadata, dir_fd=target_fd)
+    if metadata_source is not None:
+        name, fd = publication_location(metadata_source)
+        verify_replacement_metadata(name, source_metadata, dir_fd=fd)
+    access = publication_access_fingerprint(source)
     verify_bound_report_input()
     verify_report_destination(target)
-    os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
-    mark_refresh_report_outputs_started()
-    report_state = _REPORT_EFFECTS.get()
-    if report_state is not None:
-        report_state[2][target] = publication_file_identity(target)
-    if staged is not None:
-        staged.pop(source, None)
+    _verified_file_replace(
+        source, target, fingerprint=fingerprint, digest=digest, access=access
+    )
+    staged.pop(source, None)
 
 
-def restore_verified_backup(source: Path, target: Path) -> None:
-    """Move a journal-verified backup, preserving its inode for recovery retries."""
-    source_name, source_fd = publication_location(source)
-    target_name, target_fd = publication_location(target)
-    if source_fd is None or target_fd is None:
-        raise ValueError("Recovery requires pinned publication directories.")
-    os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+def restore_verified_backup(
+    source: Path, target: Path, *, fingerprint, digest, access
+) -> None:
+    """Move a journal-verified backup without adopting a replacement file."""
+    _verified_file_replace(
+        source, target, fingerprint=fingerprint, digest=digest, access=access
+    )
     staged = _STAGED.get()
     if staged is not None:
         staged.pop(source, None)

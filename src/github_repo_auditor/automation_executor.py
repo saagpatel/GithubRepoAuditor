@@ -296,6 +296,8 @@ def _push_git_prefix(destination: str) -> list[str]:
         f"remote.{_PUSH_REMOTE}.url={destination}",
         "-c",
         f"remote.{_PUSH_REMOTE}.mirror=false",
+        "-c",
+        "http.followRedirects=false",
     ]
 
 

@@ -71,6 +71,14 @@ def test_equal_length_wrong_severities_are_rejected(details):
         "repo": {
             "repository_full_name": "owner/repo",
             "repository_id": 101,
+            "code_scanning": {
+                "available": True,
+                "critical": 0,
+                "high": 0,
+                "warning": 0,
+                "note": 0,
+            },
+            "secret_scanning": {"available": True, "open": 0},
             "dependabot": {
                 "available": True,
                 "critical": 1,
@@ -90,6 +98,14 @@ def test_zero_and_unavailable_are_distinct():
         "repo": {
             "repository_full_name": "owner/repo",
             "repository_id": 101,
+            "code_scanning": {
+                "available": True,
+                "critical": 0,
+                "high": 0,
+                "warning": 0,
+                "note": 0,
+            },
+            "secret_scanning": {"available": True, "open": 0},
             "dependabot": {
                 "available": True,
                 "critical": 0,
@@ -104,7 +120,21 @@ def test_zero_and_unavailable_are_distinct():
     data["other"] = {
         "repository_full_name": "owner/other",
         "repository_id": 102,
-        "dependabot": {"available": False},
+        "code_scanning": {
+            "available": True,
+            "critical": 0,
+            "high": 0,
+            "warning": 0,
+            "note": 0,
+        },
+        "secret_scanning": {"available": True, "open": 0},
+        "dependabot": {
+            "available": False,
+            "critical": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0,
+        },
     }
     validate_bound_ghas_details(data)
     with pytest.raises(ValueError, match="unavailable"):
@@ -154,6 +184,14 @@ def test_high_severity_requires_verifiable_remediation(scope, patch, package, va
         "repo": {
             "repository_full_name": "owner/repo",
             "repository_id": 101,
+            "code_scanning": {
+                "available": True,
+                "critical": 0,
+                "high": 0,
+                "warning": 0,
+                "note": 0,
+            },
+            "secret_scanning": {"available": True, "open": 0},
             "dependabot": {
                 "available": True,
                 "critical": 1,
@@ -187,6 +225,14 @@ def test_critical_alert_without_vulnerability_is_not_a_clear_result():
                         "name": "repo",
                         "full_name": "owner/repo",
                         "repository_id": 101,
+                        "code_scanning": {
+                            "available": True,
+                            "critical": 0,
+                            "high": 0,
+                            "warning": 0,
+                            "note": 0,
+                        },
+                        "secret_scanning": {"available": True, "open": 0},
                     }
                 }
             ],

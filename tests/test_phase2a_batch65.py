@@ -241,15 +241,15 @@ def test_failure_after_replace_is_partial_publication(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     target = Path("first.json")
     target.write_bytes(b"old")
-    original = refresh.publication_file_identity
 
-    def fail_after_replace(path):
-        if path == target and target.read_bytes() == b"new":
-            raise OSError("injected post-replace failure")
-        return original(path)
+    def fail_after_replace():
+        assert target.read_bytes() == b"new"
+        raise OSError("injected post-replace failure")
 
     with refresh.pin_refresh_directory(identity(tmp_path)):
-        monkeypatch.setattr(refresh, "publication_file_identity", fail_after_replace)
+        monkeypatch.setattr(
+            refresh, "mark_refresh_report_outputs_started", fail_after_replace
+        )
         with pytest.raises(refresh.RefreshOutputUncertain):
             with refresh.guard_refresh_report_outputs():
                 refresh.write_refresh_text(target, "new")

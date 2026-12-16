@@ -143,6 +143,14 @@ def test_same_day_different_ghas_cannot_publish_burndown(tmp_path, monkeypatch):
             "repo": {
                 "repository_full_name": "owner/repo",
                 "repository_id": 101,
+                "code_scanning": {
+                    "available": True,
+                    "critical": 0,
+                    "high": 0,
+                    "warning": 0,
+                    "note": 0,
+                },
+                "secret_scanning": {"available": True, "open": 0},
                 "dependabot": {
                     "available": True,
                     "critical": 0,
