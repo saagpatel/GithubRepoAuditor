@@ -64,6 +64,7 @@ def test_checkout_inputs_never_come_from_output(tmp_path, monkeypatch, mode):
     workspace.mkdir()
     monkeypatch.setattr(publish, "_CONFIG_DIR", config)
     monkeypatch.setenv("GHRA_PRODUCER_REPO_ROOT", str(checkout))
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
     monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
     seen = []
 

@@ -1,5 +1,6 @@
 """Restrict authenticated GitHub requests in the bound refresh workflow."""
 
+import os
 from contextlib import contextmanager
 from threading import Event
 from urllib.parse import urlsplit
@@ -7,6 +8,7 @@ from urllib.parse import urlsplit
 import requests
 
 _BOUND = Event()
+GITHUB_API_BASE_URL = os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")
 
 
 class BoundOriginViolation(BaseException):
@@ -32,9 +34,6 @@ def validate_github_url(url: str) -> None:
 
 @contextmanager
 def pin_bound_github_origin():
-    import os
-    from github_repo_auditor.ghas_alerts import GITHUB_API_BASE_URL
-
     if (
         GITHUB_API_BASE_URL != "https://api.github.com"
         or os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")

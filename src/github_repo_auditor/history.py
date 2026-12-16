@@ -449,9 +449,15 @@ def save_fingerprints(
                 "completeness_tier": audit.get("completeness_tier", ""),
             }
     path.parent.mkdir(parents=True, exist_ok=True)
-    from github_repo_auditor.refresh_directory import write_refresh_text
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        write_pinned_refresh_text,
+    )
 
-    write_refresh_text(path, json.dumps(fingerprints, indent=2))
+    if refresh_directory() is not None:
+        write_pinned_refresh_text(path, json.dumps(fingerprints, indent=2))
+    else:
+        path.write_text(json.dumps(fingerprints, indent=2))
     return path
 
 

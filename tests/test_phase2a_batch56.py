@@ -302,3 +302,38 @@ def test_bound_origin_rejects_environment_override(monkeypatch):
         bound_github.pin_bound_github_origin(),
     ):
         pytest.fail("Origin override was accepted")
+
+
+def test_baseline_reference_drops_unknown_credential_fields():
+    from github_repo_auditor.baseline_context import (
+        build_watch_guidance,
+        build_watch_state,
+        project_baseline_reference,
+    )
+
+    reference = {
+        "run_id": "run-1",
+        "generated_at": "2026-12-16T00:00:00Z",
+        "report_path": "report.json",
+        "baseline_signature": "abc",
+        "github_token": "synthetic-credential",
+        "extra": {"password": "synthetic-credential"},
+    }
+    expected = {
+        key: reference[key]
+        for key in ("run_id", "generated_at", "report_path", "baseline_signature")
+    }
+    assert project_baseline_reference(reference) == expected
+    args = SimpleNamespace()
+    state = build_watch_state(
+        args,
+        scoring_profile="default",
+        portfolio_baseline_size=1,
+        latest_trusted_baseline=reference,
+    )
+    assert state["latest_trusted_baseline"] == expected
+    guidance = build_watch_guidance({"latest_trusted_baseline": reference})
+    assert guidance["latest_trusted_baseline"] == expected
+    assert (
+        project_baseline_reference({"run_id": {"token": "synthetic-credential"}}) == {}
+    )

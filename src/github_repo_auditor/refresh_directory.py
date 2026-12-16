@@ -491,6 +491,11 @@ def write_refresh_text(path: Path, content: str) -> None:
     if _REFRESH.get() is None:
         path.write_text(content, encoding="utf-8")
         return
+    write_pinned_refresh_text(path, content)
+
+
+def write_pinned_refresh_text(path: Path, content: str) -> None:
+    """Publish text only through the pinned output directory."""
     require_refresh_directory()
     if path.is_absolute() or path.parent != Path(".") or path.name in {"", ".", ".."}:
         raise ValueError("Bound refresh output must be a direct directory child.")

@@ -1156,14 +1156,24 @@ def _write_report_outputs(
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.md"
         )
-        from github_repo_auditor.refresh_directory import write_refresh_text
+        from github_repo_auditor.refresh_directory import (
+            refresh_directory,
+            write_pinned_refresh_text,
+        )
 
-        write_refresh_text(diff_md_path, format_diff_markdown(diff))
+        diff_markdown = format_diff_markdown(diff)
+        if refresh_directory() is not None:
+            write_pinned_refresh_text(diff_md_path, diff_markdown)
+        else:
+            diff_md_path.write_text(diff_markdown)
         diff_json_path = (
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.json"
         )
-        write_refresh_text(diff_json_path, json.dumps(diff_dict, indent=2))
+        if refresh_directory() is not None:
+            write_pinned_refresh_text(diff_json_path, json.dumps(diff_dict, indent=2))
+        else:
+            diff_json_path.write_text(json.dumps(diff_dict, indent=2))
         print_info(
             f"Diff: {len(diff.tier_changes)} tier changes, "
             f"{len([c for c in diff.score_changes if abs(c['delta']) > 0.05])} significant score changes"
