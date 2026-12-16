@@ -37,6 +37,7 @@ from github_repo_auditor.control_center_presentation import (
 from github_repo_auditor.github_client import GitHubClient
 from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
 from github_repo_auditor.recurring_review import FULL_REFRESH_DAYS
+from github_repo_auditor.refresh_directory import refresh_checkout_config
 from github_repo_auditor.report_enrichment import (
     build_run_change_counts,
     build_run_change_summary,
@@ -357,9 +358,9 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
 
         if getattr(args, "summary", False) and outputs.get("json_path"):
             from github_repo_auditor.diff import diff_reports, print_diff_summary
-            from github_repo_auditor.history import find_previous
+            from github_repo_auditor.history import find_previous, selected_history_dir
 
-            prev_path = find_previous(outputs["json_path"].name)
+            prev_path = find_previous(outputs["json_path"].name, selected_history_dir())
             if prev_path:
                 diff = diff_reports(
                     prev_path,
@@ -848,7 +849,7 @@ def _apply_requested_reconciliation(
         from github_repo_auditor.notion_registry import load_notion_registry
         from github_repo_auditor.registry_parser import reconcile
 
-        notion_projects = load_notion_registry(Path("config"))
+        notion_projects = load_notion_registry(refresh_checkout_config())
         if notion_projects:
             report.reconciliation = reconcile(notion_projects, audits)
             print_info(
@@ -1012,7 +1013,7 @@ def _apply_ops_writeback(
             notion_results, notion_refs, notion_drift = sync_campaign_actions(
                 actions,
                 campaign_summary,
-                config_dir=Path("config"),
+                config_dir=refresh_checkout_config(),
                 apply=True,
                 previous_state=previous_state,
                 sync_mode=args.campaign_sync_mode,
@@ -1069,6 +1070,7 @@ def _write_report_outputs(
         load_repo_score_history,
         load_trend_data,
         save_fingerprints,
+        selected_history_dir,
     )
     from github_repo_auditor.warehouse import write_warehouse_snapshot
 
@@ -1081,7 +1083,7 @@ def _write_report_outputs(
         raise ValueError("json_path is required when write_json is False")
 
     if diff_source is None and write_json:
-        diff_source = find_previous(json_path.name)
+        diff_source = find_previous(json_path.name, selected_history_dir())
 
     diff_dict = None
     if diff_source:
@@ -1125,8 +1127,8 @@ def _write_report_outputs(
     if write_json:
         json_path = write_json_report(report, output_dir)
 
-    trend_data = load_trend_data()
-    score_history = load_repo_score_history()
+    trend_data = load_trend_data(selected_history_dir())
+    score_history = load_repo_score_history(selected_history_dir())
     workbook_start = perf_counter()
     excel_path = export_excel(
         json_path,
@@ -1154,7 +1156,7 @@ def _write_report_outputs(
         _maybe_run_reindex(report, warehouse_path, args)
 
     if archive and write_json:
-        archive_report(json_path)
+        archive_report(json_path, selected_history_dir())
     if save_fingerprint_data:
         save_fingerprints(
             report_data["audits"], output_dir / ".audit-fingerprints.json"
@@ -1204,15 +1206,15 @@ def _write_report_outputs(
             f"({notion_result['event_count']} events, {len(notion_result['unmapped'])} unmapped)"
         )
         if args.notion_sync:
-            sync_notion_events(notion_result["events_path"], Path("config"))
+            sync_notion_events(notion_result["events_path"], refresh_checkout_config())
             sync_token = get_notion_token()
-            sync_config = load_notion_config(Path("config"))
+            sync_config = load_notion_config(refresh_checkout_config())
             if sync_token and sync_config:
                 from github_repo_auditor.notion_dashboard import create_notion_dashboard
                 from github_repo_auditor.quick_wins import find_quick_wins
 
                 quick_wins = find_quick_wins(report.audits)
-                project_map = _load_project_map(Path("config"))
+                project_map = _load_project_map(refresh_checkout_config())
                 create_recommendation_run(
                     report_data, quick_wins, sync_token, sync_config
                 )

@@ -240,7 +240,14 @@ def test_bound_journal_recovers_verified_content(tmp_path, monkeypatch):
 def test_bound_refresh_arguments_reject_extra_actions(tmp_path):
     from github_repo_auditor.cli import _validate_refresh_arguments
 
-    flags = ["--output-dir", ".", "--expected-refresh-output-identity", "1:2:3"]
+    flags = [
+        "--output-dir",
+        ".",
+        "--expected-refresh-output-identity",
+        "1:2:3",
+        "--catalog",
+        str(tmp_path / "portfolio-catalog.yaml"),
+    ]
     _validate_refresh_arguments(["report", "user", "--ghas-alerts", *flags])
     _validate_refresh_arguments(["security-burndown", "user", *flags])
     _validate_refresh_arguments(
@@ -302,8 +309,17 @@ def test_bound_config_cannot_add_authority(tmp_path, monkeypatch, option):
     out = tmp_path / "output"
     out.mkdir()
     identity = identity_arg(out)
-    config = tmp_path / "config.yaml"
+    checkout = tmp_path / "checkout"
+    config_dir = checkout / "config"
+    config_dir.mkdir(parents=True)
+    (config_dir / "portfolio-catalog.yaml").write_text("catalog")
+    (config_dir / "scorecards.yaml").write_text("scorecards")
+    config = checkout / "audit-config.yaml"
     config.write_text(f"{option}: true\n")
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish._CONFIG_DIR", config_dir
+    )
+    monkeypatch.setenv("GHRA_PRODUCER_REPO_ROOT", str(checkout))
     monkeypatch.chdir(out)
     monkeypatch.setattr(
         sys,
@@ -319,6 +335,8 @@ def test_bound_config_cannot_add_authority(tmp_path, monkeypatch, option):
             identity,
             "--config",
             str(config),
+            "--catalog",
+            str(config_dir / "portfolio-catalog.yaml"),
         ],
     )
     with pytest.raises(SystemExit, match="Bound refresh refused"):

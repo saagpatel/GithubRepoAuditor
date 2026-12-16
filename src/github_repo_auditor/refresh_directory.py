@@ -17,6 +17,8 @@ from github_repo_auditor.local_identity import (
 from github_repo_auditor.queue_directory import parse_output_identity
 
 _REFRESH = ContextVar("refresh_output_directory", default=None)
+_STAGED = ContextVar("refresh_staged_metadata", default=None)
+_HISTORY = ContextVar("refresh_history_directory", default=None)
 
 
 class RefreshOutputUncertain(RuntimeError):
@@ -30,6 +32,7 @@ def pin_refresh_directory(expected: str):
     named = Path.cwd()
     fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     token = None
+    staged_token = None
     try:
         if (
             _descriptor_identity(fd) != identity
@@ -37,9 +40,12 @@ def pin_refresh_directory(expected: str):
         ):
             raise ValueError("Refresh output directory identity changed.")
         token = _REFRESH.set((named, fd, identity))
+        staged_token = _STAGED.set({})
         require_refresh_directory()
         yield
     finally:
+        if staged_token is not None:
+            _STAGED.reset(staged_token)
         if token is not None:
             _REFRESH.reset(token)
         os.close(fd)
@@ -47,6 +53,87 @@ def pin_refresh_directory(expected: str):
 
 def refresh_directory():
     return _REFRESH.get()
+
+
+def refresh_checkout_config() -> Path:
+    if _REFRESH.get() is None:
+        return Path("config")
+    from github_repo_auditor import portfolio_truth_publish as publish
+
+    directory = publish._CONFIG_DIR
+    checkout = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
+    if checkout and (
+        not Path(checkout).is_absolute()
+        or Path(checkout).resolve() / "config" != directory
+    ):
+        raise ValueError(
+            "Bound refresh checkout configuration does not match the producer."
+        )
+    for path in (
+        directory,
+        directory / "portfolio-catalog.yaml",
+        directory / "scorecards.yaml",
+        directory.parent / "audit-config.yaml",
+    ):
+        if path.resolve() != path or path.is_symlink():
+            raise ValueError("Bound refresh requires canonical checkout configuration.")
+    if (
+        not (directory / "portfolio-catalog.yaml").is_file()
+        or not (directory / "scorecards.yaml").is_file()
+    ):
+        raise ValueError("Bound refresh requires the checkout catalog and scorecards.")
+    return directory
+
+
+@contextmanager
+def pin_refresh_history():
+    """Pin the selected output's history directory for the report phase."""
+    output = _REFRESH.get()
+    if output is None:
+        yield
+        return
+    require_refresh_directory()
+    try:
+        fd = os.open(
+            "history", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=output[1]
+        )
+    except FileNotFoundError:
+        try:
+            os.mkdir("history", 0o700, dir_fd=output[1])
+        except FileExistsError:
+            pass
+        os.fsync(output[1])
+        fd = os.open(
+            "history", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=output[1]
+        )
+    token = None
+    try:
+        token = _HISTORY.set((fd, _descriptor_identity(fd)))
+        require_refresh_history()
+        yield
+    finally:
+        if token is not None:
+            _HISTORY.reset(token)
+        os.close(fd)
+
+
+def refresh_history():
+    return _HISTORY.get()
+
+
+def require_refresh_history() -> None:
+    history = _HISTORY.get()
+    if history is None:
+        return
+    require_refresh_directory()
+    output = _REFRESH.get()
+    fd, identity = history
+    observed = os.stat("history", dir_fd=output[1], follow_symlinks=False)
+    if (
+        not os.path.samestat(observed, os.fstat(fd))
+        or _descriptor_identity(fd) != identity
+    ):
+        raise ValueError("Refresh history directory identity changed.")
 
 
 def require_refresh_directory() -> None:
@@ -62,47 +149,73 @@ def require_refresh_directory() -> None:
         raise ValueError("Refresh output directory identity changed.")
 
 
+def stage_refresh_bytes(
+    target: Path, content: bytes, *, metadata_source: Path | None = None
+) -> Path:
+    """Stage privately, preserving and verifying the destination access controls."""
+    from github_repo_auditor.replacement_metadata import (
+        copy_replacement_metadata,
+        private_replacement_file_at,
+        verify_replacement_metadata,
+    )
+
+    name, parent_fd = publication_location(target)
+    if parent_fd is None or not isinstance(name, str):
+        raise ValueError("A pinned publication directory is required.")
+    publication_exists(target)
+    staged = target.parent / f".{target.name}.{uuid4().hex}.tmp"
+    with private_replacement_file_at(parent_fd) as (fd, private_fd):
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(content)
+            stream.flush()
+        target_metadata = copy_replacement_metadata(name, fd, dir_fd=parent_fd)
+        source_metadata = None
+        if metadata_source is not None:
+            source_name, source_fd = publication_location(metadata_source)
+            source_metadata = copy_replacement_metadata(
+                source_name, fd, dir_fd=source_fd
+            )
+            if source_metadata is None:
+                raise OSError("Publication backup metadata is unavailable.")
+            verify_replacement_metadata(source_name, source_metadata, dir_fd=source_fd)
+        os.fsync(fd)
+        verify_replacement_metadata(name, target_metadata, dir_fd=parent_fd)
+        publication_location(target)
+        os.link(
+            "replacement",
+            staged.name,
+            src_dir_fd=private_fd,
+            dst_dir_fd=parent_fd,
+            follow_symlinks=False,
+        )
+        os.unlink("replacement", dir_fd=private_fd)
+    _STAGED.get()[staged] = (target, target_metadata, metadata_source, source_metadata)
+    return staged
+
+
 def write_refresh_text(path: Path, content: str) -> None:
     """Atomically replace a direct output child without following links."""
-    pin = _REFRESH.get()
-    if pin is None:
+    if _REFRESH.get() is None:
         path.write_text(content, encoding="utf-8")
         return
     require_refresh_directory()
     if path.is_absolute() or path.parent != Path(".") or path.name in {"", ".", ".."}:
         raise ValueError("Bound refresh output must be a direct directory child.")
-    fd = pin[1]
-    mode = 0o600
+    staged = stage_refresh_bytes(path, content.encode("utf-8"))
+    replaced = False
     try:
-        info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("Bound refresh refuses linked or nonregular output.")
-        mode = stat.S_IMODE(info.st_mode)
-    temporary = f".{path.name}.{uuid4().hex}.tmp"
-    staged = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd
-    )
-    try:
-        with os.fdopen(staged, "wb") as stream:
-            stream.write(content.encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        require_refresh_directory()
-        os.replace(temporary, path.name, src_dir_fd=fd, dst_dir_fd=fd)
-        try:
-            os.fsync(fd)
-        except OSError as error:
+        publication_replace(staged, path)
+        replaced = True
+        publication_sync(path.parent)
+    except OSError as error:
+        if replaced:
             raise RefreshOutputUncertain(
                 "Refresh output durability is uncertain."
             ) from error
+        raise
     finally:
-        try:
-            os.unlink(temporary, dir_fd=fd)
-        except FileNotFoundError:
-            pass
+        if not replaced:
+            publication_unlink(staged)
 
 
 def validate_refresh_output_tree() -> None:
@@ -206,6 +319,14 @@ def publication_location(path: Path) -> tuple[str | Path, int | None]:
         return path, None
     require_refresh_directory()
     require_refresh_workspace()
+    require_refresh_history()
+    history = _HISTORY.get()
+    if (
+        history is not None
+        and path.parent == Path("history")
+        and path.name not in {"", ".", ".."}
+    ):
+        return path.name, history[0]
     if path.parent == Path(".") and not path.is_absolute():
         return path.name, output[1]
     if path.is_absolute() and path.parent == output[0]:
@@ -263,7 +384,22 @@ def publication_replace(source: Path, target: Path) -> None:
         return
     publication_exists(source)
     publication_exists(target)
+    staged = _STAGED.get()
+    if staged is not None and source in staged:
+        from github_repo_auditor.replacement_metadata import verify_replacement_metadata
+
+        expected_target, target_metadata, metadata_source, source_metadata = staged[
+            source
+        ]
+        if expected_target != target:
+            raise ValueError("Publication stage belongs to another target.")
+        verify_replacement_metadata(target_name, target_metadata, dir_fd=target_fd)
+        if metadata_source is not None:
+            name, fd = publication_location(metadata_source)
+            verify_replacement_metadata(name, source_metadata, dir_fd=fd)
     os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+    if staged is not None:
+        staged.pop(source, None)
 
 
 def publication_unlink(path: Path) -> None:
@@ -281,6 +417,11 @@ def publication_sync(directory: Path) -> None:
     if output is not None:
         require_refresh_directory()
         require_refresh_workspace()
+        require_refresh_history()
+        history = _HISTORY.get()
+        if history is not None and directory == Path("history"):
+            os.fsync(history[0])
+            return
         if directory == Path(".") or directory == output[0]:
             os.fsync(output[1])
             return

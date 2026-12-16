@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,14 +9,115 @@ from pathlib import Path
 HISTORY_DIR = Path("output/history")
 
 
+def selected_history_dir() -> Path:
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    return Path("history") if refresh_directory() is not None else HISTORY_DIR
+
+
+def _history_read(path: Path) -> str:
+    from github_repo_auditor.refresh_directory import publication_read, refresh_history
+
+    return (
+        publication_read(path).decode("utf-8")
+        if refresh_history() is not None
+        else path.read_text()
+    )
+
+
+def _history_reports(directory: Path) -> list[Path]:
+    from github_repo_auditor.refresh_directory import (
+        publication_exists,
+        publication_location,
+        refresh_history,
+    )
+
+    if refresh_history() is None:
+        return list(directory.glob("audit-report-*.json"))
+    _, fd = publication_location(directory / "index.json")
+    return [
+        directory / name
+        for name in os.listdir(fd)
+        if name.startswith("audit-report-")
+        and name.endswith(".json")
+        and publication_exists(directory / name)
+    ]
+
+
+def _history_mtime(path: Path) -> float:
+    from github_repo_auditor.refresh_directory import (
+        publication_location,
+        refresh_history,
+    )
+
+    if refresh_history() is None:
+        return path.stat().st_mtime
+    name, fd = publication_location(path)
+    return os.stat(name, dir_fd=fd, follow_symlinks=False).st_mtime
+
+
+def _history_directory_exists(path: Path) -> bool:
+    from github_repo_auditor.refresh_directory import (
+        refresh_history,
+        require_refresh_history,
+    )
+
+    if refresh_history() is not None:
+        if path != Path("history"):
+            raise ValueError("Bound history must use the selected output directory.")
+        require_refresh_history()
+        return True
+    return path.exists()
+
+
+def _history_file_exists(path: Path) -> bool:
+    from github_repo_auditor.refresh_directory import (
+        publication_exists,
+        refresh_history,
+    )
+
+    return publication_exists(path) if refresh_history() is not None else path.is_file()
+
+
+def _history_write(path: Path, text: str) -> None:
+    from github_repo_auditor.refresh_directory import (
+        publication_replace,
+        publication_sync,
+        refresh_history,
+        stage_refresh_bytes,
+    )
+
+    if refresh_history() is None:
+        path.write_text(text)
+        return
+    staged = stage_refresh_bytes(path, text.encode("utf-8"))
+    publication_replace(staged, path)
+    publication_sync(path.parent)
+
+
 def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
     """Copy the current audit report to the history directory.
 
     Returns the path of the archived copy.
     """
-    history_dir.mkdir(parents=True, exist_ok=True)
     dest = history_dir / report_path.name
-    shutil.copy2(report_path, dest)
+    from github_repo_auditor.refresh_directory import (
+        publication_read,
+        publication_replace,
+        publication_sync,
+        refresh_history,
+        stage_refresh_bytes,
+    )
+
+    if refresh_history() is not None:
+        staged = stage_refresh_bytes(
+            dest, publication_read(report_path), metadata_source=report_path
+        )
+        publication_replace(staged, dest)
+        publication_sync(history_dir)
+    else:
+        history_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(report_path, dest)
 
     # Update the history index
     _update_index(dest, history_dir)
@@ -28,12 +130,12 @@ def find_previous(current_name: str, history_dir: Path = HISTORY_DIR) -> Path | 
 
     Returns the path, or None if no previous report exists.
     """
-    if not history_dir.exists():
+    if not _history_directory_exists(history_dir):
         return None
 
     reports = sorted(
-        [f for f in history_dir.glob("audit-report-*.json") if f.name != current_name],
-        key=lambda f: f.stat().st_mtime,
+        [f for f in _history_reports(history_dir) if f.name != current_name],
+        key=_history_mtime,
         reverse=True,
     )
 
@@ -43,10 +145,10 @@ def find_previous(current_name: str, history_dir: Path = HISTORY_DIR) -> Path | 
 def load_history_index(history_dir: Path = HISTORY_DIR) -> list[dict]:
     """Load the history index, or return empty list if none exists."""
     index_path = history_dir / "index.json"
-    if not index_path.is_file():
+    if not _history_file_exists(index_path):
         return []
     try:
-        return json.loads(index_path.read_text())
+        return json.loads(_history_read(index_path))
     except (json.JSONDecodeError, OSError):
         return []
 
@@ -56,19 +158,19 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
 
     Returns list of {date, average_score, tier_distribution, top_repos: {name: score}}.
     """
-    if not history_dir.exists():
+    if not _history_directory_exists(history_dir):
         return []
 
     reports = sorted(
-        history_dir.glob("audit-report-*.json"),
-        key=lambda f: f.stat().st_mtime,
+        _history_reports(history_dir),
+        key=_history_mtime,
         reverse=True,
     )[:max_runs]
 
     trends: list[dict] = []
     for report_path in reversed(reports):  # chronological order
         try:
-            data = json.loads(report_path.read_text())
+            data = json.loads(_history_read(report_path))
             # Extract per-repo scores for top 20
             top_repos: dict[str, float] = {}
             for audit in sorted(
@@ -101,19 +203,19 @@ def load_repo_score_history(
 
     Returns {repo_name: [score_run1, score_run2, ...]} in chronological order.
     """
-    if not history_dir.exists():
+    if not _history_directory_exists(history_dir):
         return {}
 
     reports = sorted(
-        history_dir.glob("audit-report-*.json"),
-        key=lambda f: f.stat().st_mtime,
+        _history_reports(history_dir),
+        key=_history_mtime,
         reverse=True,
     )[:max_runs]
 
     history: dict[str, list[float]] = {}
     for report_path in reversed(reports):  # chronological order
         try:
-            data = json.loads(report_path.read_text())
+            data = json.loads(_history_read(report_path))
             for audit in data.get("audits", []):
                 name = audit.get("metadata", {}).get("name", "")
                 if name:
@@ -134,12 +236,12 @@ def load_language_trends(
     sorted by current_count descending.
     Category: "Adopt" (growing >20%), "Trial" (new), "Hold" (stable), "Decline" (shrinking >20%).
     """
-    if not history_dir.exists():
+    if not _history_directory_exists(history_dir):
         return []
 
     reports = sorted(
-        history_dir.glob("audit-report-*.json"),
-        key=lambda f: f.stat().st_mtime,
+        _history_reports(history_dir),
+        key=_history_mtime,
         reverse=True,
     )[:max_runs]
 
@@ -148,7 +250,7 @@ def load_language_trends(
     runs: list[dict[str, int]] = []
     for report_path in reversed(reports):
         try:
-            data = json.loads(report_path.read_text())
+            data = json.loads(_history_read(report_path))
             lang_counts: dict[str, int] = {}
             for audit in data.get("audits", []):
                 lang = audit.get("metadata", {}).get("language")
@@ -212,10 +314,10 @@ def load_complexity_trends(output_dir: Path) -> dict[str, list[dict]]:
 
     for entry in index:
         report_path = history_dir / entry["filename"]
-        if not report_path.is_file():
+        if not _history_file_exists(report_path):
             continue
         try:
-            data = json.loads(report_path.read_text())
+            data = json.loads(_history_read(report_path))
         except (json.JSONDecodeError, OSError):
             continue
 
@@ -246,7 +348,7 @@ def _update_index(report_path: Path, history_dir: Path) -> None:
     index = load_history_index(history_dir)
 
     try:
-        data = json.loads(report_path.read_text())
+        data = json.loads(_history_read(report_path))
         entry = {
             "filename": report_path.name,
             "generated_at": data.get("generated_at", ""),
@@ -267,7 +369,7 @@ def _update_index(report_path: Path, history_dir: Path) -> None:
     # Keep sorted by date, most recent first
     index.sort(key=lambda e: e.get("generated_at", ""), reverse=True)
 
-    index_path.write_text(json.dumps(index, indent=2))
+    _history_write(index_path, json.dumps(index, indent=2))
 
 
 # ── Fingerprints for incremental audits ──────────────────────────────

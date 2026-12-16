@@ -2257,6 +2257,14 @@ def _validate_bound_proposal_operation(args, parser) -> None:
 def main() -> None:
     argv = sys.argv[1:]
     flag = "--expected-refresh-output-identity"
+    if any(
+        len(arg.split("=", 1)[0]) > 2
+        and arg.startswith("--")
+        and arg.split("=", 1)[0] != flag
+        and flag.startswith(arg.split("=", 1)[0])
+        for arg in argv
+    ):
+        raise SystemExit("Bound refresh requires the full identity option name.")
     if any(arg == flag or arg.startswith(flag + "=") for arg in argv):
         from github_repo_auditor.refresh_directory import (
             RefreshOutputUncertain,
@@ -2350,6 +2358,10 @@ def _validate_refresh_arguments(argv: list[str]) -> None:
         )
     ):
         raise ValueError("Unsupported bound refresh operation.")
+    if (
+        "--ghas-alerts" in modes or "--portfolio-truth" in modes
+    ) and "--catalog" not in seen:
+        raise ValueError("Bound refresh requires an explicit checkout catalog.")
 
 
 def _main() -> None:
@@ -2407,6 +2419,20 @@ def _main() -> None:
         is_legacy = False  # --serve / --help / empty: not a deprecated invocation
 
     _validate_bound_proposal_operation(args, parser)
+    if getattr(args, "expected_refresh_output_identity", None):
+        from github_repo_auditor.refresh_directory import refresh_checkout_config
+
+        config_dir = refresh_checkout_config()
+        catalog = config_dir / "portfolio-catalog.yaml"
+        config = config_dir.parent / "audit-config.yaml"
+        if Path(args.catalog) != catalog or (
+            args.config and Path(args.config) != config
+        ):
+            raise ValueError(
+                "Bound refresh requires the verified checkout configuration."
+            )
+        args.config = str(config)
+        args.scorecards = config_dir / "scorecards.yaml"
 
     from github_repo_auditor.approval_ledger import default_approval_reviewer
 
@@ -2627,7 +2653,10 @@ def _main() -> None:
         return
 
     _prepare_reckoning_export(args, parser)
-    _run_main_audit_cycle(args, config_inspection)
+    from github_repo_auditor.refresh_directory import pin_refresh_history
+
+    with pin_refresh_history():
+        _run_main_audit_cycle(args, config_inspection)
 
 
 if __name__ == "__main__":

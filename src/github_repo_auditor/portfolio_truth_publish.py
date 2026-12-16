@@ -1019,30 +1019,18 @@ def _stage_text(target: Path, content: str) -> Path:
         return Path(handle.name)
 
 
-def _stage_bytes(target: Path, content: bytes) -> Path:
+def _stage_bytes(
+    target: Path, content: bytes, *, metadata_source: Path | None = None
+) -> Path:
     from github_repo_auditor.refresh_directory import (
         refresh_directory,
     )
 
     if refresh_directory() is not None:
+        from github_repo_auditor.refresh_directory import stage_refresh_bytes
+
         require_refresh_directory()
-        _, directory_fd = publication_location(target)
-        staged = target.parent / f".{target.name}.{uuid4().hex}.tmp"
-        fd = os.open(
-            staged.name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=directory_fd,
-        )
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except BaseException:
-            publication_unlink(staged)
-            raise
-        return staged
+        return stage_refresh_bytes(target, content, metadata_source=metadata_source)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "wb", delete=False, dir=target.parent, suffix=f".{target.name}.bak"
@@ -1102,6 +1090,11 @@ def _write_publish_journal(
         payload["output_identity"] = pin[2]
         workspace = refresh_workspace()
         payload["workspace_identity"] = workspace[2] if workspace is not None else None
+        # The journal must never become durable before the entries it references.
+        for parent in {path.parent for path in temp_files.values()} | {
+            path.parent for path in backups.values() if path is not None
+        }:
+            _fsync_directory(parent)
     staged_journal = _stage_text(
         journal_path, json.dumps(payload, indent=2, sort_keys=True) + "\n"
     )
@@ -1306,7 +1299,9 @@ def _recover_interrupted_publication(
                 raise PortfolioTruthPublishError(
                     f"Cannot recover interrupted publication: backup missing for {target}"
                 )
-            restored = _stage_bytes(target, publication_read(backup))
+            restored = _stage_bytes(
+                target, publication_read(backup), metadata_source=backup
+            )
             require_refresh_directory()
             publication_replace(restored, target)
             backup_paths.append(backup)

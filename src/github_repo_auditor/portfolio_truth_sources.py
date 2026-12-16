@@ -930,11 +930,15 @@ def load_legacy_registry_rows(path: Path | None) -> dict[str, dict[str, str]]:
 
 
 def load_safe_notion_project_context(
-    config_dir: Path = Path("config"),
+    config_dir: Path | None = None,
     snapshot_path: Path | None = None,
     *,
     now: datetime | None = None,
 ) -> dict[str, dict[str, str]]:
+    if config_dir is None:
+        from github_repo_auditor.refresh_directory import refresh_checkout_config
+
+        config_dir = refresh_checkout_config()
     raw_context = load_notion_project_context(config_dir)
     source_mode = "live"
     observed_at: str | None = None
