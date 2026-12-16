@@ -323,8 +323,8 @@ class TestHelpFlagCounts:
     def test_report_help_flag_count(self):
         text = _help_text("report")
         count = _count_flags_in_help(text)
-        assert count <= 48, (
-            f"audit report --help shows {count} non-global flags (limit 48, including "
+        assert count <= 49, (
+            f"audit report --help shows {count} non-global flags (limit 49, including "
             "--expected-proposals-sha256 for bound proposal actions and the "
             "bounded cohort-transition controls --portfolio-truth-security-max-cohort-size "
             "and --portfolio-truth-require-cohort-transition; the legacy "

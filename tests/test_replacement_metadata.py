@@ -74,8 +74,8 @@ def test_replacement_stages_restrictive_acl_in_private_directory(
     )
     copied = []
 
-    def observe(source, fd):
-        result = copy_replacement_metadata(source, fd)
+    def observe(source, fd, **kwargs):
+        result = copy_replacement_metadata(source, fd, **kwargs)
         directories = list(tmp_path.glob(".replacement-*"))
         assert len(directories) == 1
         assert directories[0].stat().st_mode & 0o777 == 0o700

@@ -6987,7 +6987,9 @@ def test_context_recovery_apply_writes_primary_context_and_catalog_seed(
     assert "<!-- portfolio-context:start -->" in agents_text
     assert "## What This Project Is" in agents_text
     assert "## Next Recommended Move" in agents_text
-    assert "FreshRecover:" in portfolio_catalog.read_text()
+    from github_repo_auditor.portfolio_catalog import load_catalog_yaml
+
+    assert "FreshRecover" in load_catalog_yaml(portfolio_catalog.read_text())["repos"]
 
 
 def test_context_recovery_preserves_fenced_run_commands(
