@@ -195,7 +195,12 @@ def execute_approved_proposals(
                 branch_prefix=branch_prefix,
                 default_branch=default_branch,
             )
-        except (AutomationExecutionError, OSError, ProposalApprovalError, ValueError) as error:
+        except (
+            AutomationExecutionError,
+            OSError,
+            ProposalApprovalError,
+            ValueError,
+        ) as error:
             result = ExecutionResult(proposal.proposal_id, "failed", str(error).strip())
 
         results.append(result)
