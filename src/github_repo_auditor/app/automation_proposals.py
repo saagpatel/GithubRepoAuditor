@@ -41,9 +41,9 @@ def run_automation_proposals_mode(args) -> None:
     if getattr(args, "approve_proposal", None) or getattr(
         args, "reject_proposal", None
     ):
-        with proposal_queue_lock(proposals_path):
+        with proposal_queue_lock(proposals_path) as locked_queue_path:
             try:
-                proposals = load_proposals(proposals_path)
+                proposals = load_proposals(locked_queue_path)
                 if getattr(args, "approve_proposal", None):
                     updated = approve_proposal(
                         proposals,
@@ -51,7 +51,7 @@ def run_automation_proposals_mode(args) -> None:
                         approved_by="local-operator",
                         approved_at=now,
                     )
-                    revoke_approval(proposals_path, args.approve_proposal)
+                    revoke_approval(locked_queue_path, args.approve_proposal)
                     label = f"Approved proposal {args.approve_proposal!r}."
                 else:
                     updated = reject_proposal(
@@ -65,10 +65,10 @@ def run_automation_proposals_mode(args) -> None:
                 approved = next(
                     p for p in updated if p.proposal_id == args.approve_proposal
                 )
-                record_approval(proposals_path, approved)
+                record_approval(locked_queue_path, approved)
             else:
-                revoke_approval(proposals_path, args.reject_proposal)
-            save_proposals(proposals_path, updated)
+                revoke_approval(locked_queue_path, args.reject_proposal)
+            save_proposals(locked_queue_path, updated)
         print_info(label)
         return
 
@@ -107,8 +107,8 @@ def run_automation_proposals_mode(args) -> None:
         candidates = select_automation_candidates(
             truth, decision_quality_status=decision_quality_status
         )
-        with proposal_queue_lock(proposals_path):
-            existing = load_proposals(proposals_path)
+        with proposal_queue_lock(proposals_path) as locked_queue_path:
+            existing = load_proposals(locked_queue_path)
             merged = build_automation_proposals(
                 candidates,
                 action_type=ACTION_CONTEXT_PR,
@@ -121,7 +121,7 @@ def run_automation_proposals_mode(args) -> None:
                 created_at=now,
                 existing=merged,
             )
-            save_proposals(proposals_path, merged)
+            save_proposals(locked_queue_path, merged)
         print_info(
             f"Proposal queue: {len(merged)} total ({len(merged) - len(existing)} new) "
             f"from {len(candidates)} eligible candidate(s)."

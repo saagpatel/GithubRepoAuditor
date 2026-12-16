@@ -145,7 +145,7 @@ def proposal_queue_lock(queue_path: Path):
     )
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        yield queue_path
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
@@ -208,15 +208,22 @@ def reserve_approval(queue_path: Path, proposal: "AutomationProposal") -> None:
             raise ProposalApprovalError(
                 "Approval is already reserved or consumed; reconcile before retry."
             ) from error
-        with os.fdopen(fd, "w") as stream:
-            stream.write(_approval_subject(queue_path, proposal) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+            with os.fdopen(fd, "w") as stream:
+                stream.write(_approval_subject(queue_path, proposal) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            # Dispatch has not started. Do not strand an approval because the
+            # reservation could not be made durable. The lock prevents another
+            # local operation from observing a partially initialized marker.
+            receipt.unlink(missing_ok=True)
+            raise
 
 
 def release_approval_reservation(queue_path: Path, proposal_id: str) -> None:

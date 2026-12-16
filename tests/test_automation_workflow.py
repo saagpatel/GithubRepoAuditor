@@ -500,6 +500,42 @@ def test_catalog_receipt_rejects_slug_to_same_text_name_lookup(
     assert not catalog_path.exists()
 
 
+@pytest.mark.parametrize("scenario", ["renamed", "duplicate-catalog-key"])
+def test_catalog_apply_requires_unique_approved_catalog_key(
+    tmp_path: Path, scenario: str
+) -> None:
+    proposals_path = tmp_path / "pending-proposals.json"
+    approved = _proposal(
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Alpha",
+        repo_full_name="owner/alpha",
+    )
+    _write(proposals_path, approved)
+    if scenario == "renamed":
+        projects = (
+            _project(display_name="Beta", path="Alpha", repo_full_name="owner/alpha"),
+        )
+    else:
+        projects = (
+            _project(display_name="Alpha", path="A", repo_full_name="owner/alpha"),
+            _project(display_name="Alpha", path="B", repo_full_name="owner/other"),
+        )
+    catalog_path = tmp_path / "catalog.yaml"
+
+    results = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(*projects),
+        workspace_root=tmp_path,
+        catalog_path=catalog_path,
+        executed_at=NOW,
+        dry_run=False,
+    )
+
+    assert [result.outcome for result in results] == ["failed"]
+    assert "catalog-target-" in results[0].detail
+    assert not catalog_path.exists()
+
+
 def test_tampered_approval_isolated_from_valid_proposal_in_same_batch(
     tmp_path: Path,
 ) -> None:
@@ -571,6 +607,51 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
     assert load_proposals(queue)[0].status == STATUS_EXECUTED
 
 
+def test_apply_keeps_original_queue_if_alias_retargets_during_dispatch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    original_queue = tmp_path / "original.json"
+    replacement_queue = tmp_path / "replacement.json"
+    alias = tmp_path / "queue.json"
+    alias.symlink_to(original_queue)
+    _write(alias, _proposal())
+    _write(
+        replacement_queue,
+        _proposal(
+            display_name="Pending",
+            repo_full_name="owner/Pending",
+            status=STATUS_PENDING,
+        ),
+    )
+    (tmp_path / "MyRepo").mkdir()
+
+    def retarget_then_apply(proposal, plan, *, dry_run, runner):
+        alias.unlink()
+        alias.symlink_to(replacement_queue)
+        return ExecutionResult(proposal.proposal_id, "applied", "ok")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr",
+        retarget_then_apply,
+    )
+    results = execute_approved_proposals(
+        proposals_path=alias,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+
+    assert [result.outcome for result in results] == ["applied"]
+    assert alias.resolve() == replacement_queue
+    assert load_proposals(original_queue)[0].status == STATUS_EXECUTED
+    assert load_proposals(replacement_queue)[0].status == STATUS_PENDING
+
+
 def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -608,13 +689,69 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     assert effects == ["context-pr:owner/MyRepo"]
 
 
+def test_timeout_is_isolated_and_successful_siblings_are_persisted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import subprocess
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    (tmp_path / "MyRepo").mkdir()
+    (tmp_path / "Third").mkdir()
+    queue = tmp_path / "pending-proposals.json"
+    first = _proposal()
+    timed_out = _proposal(display_name="Second", repo_full_name="owner/Second")
+    third = _proposal(display_name="Third", repo_full_name="owner/Third")
+    _write(queue, first, timed_out, third)
+    effects = []
+
+    def dispatch(proposal, plan, *, dry_run, runner):
+        effects.append(proposal.proposal_id)
+        if proposal.proposal_id == timed_out.proposal_id:
+            raise subprocess.TimeoutExpired(cmd="gh pr create", timeout=120)
+        return ExecutionResult(proposal.proposal_id, "applied", "ok")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr", dispatch
+    )
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(),
+            _project(
+                display_name="Second", path="Second", repo_full_name="owner/Second"
+            ),
+            _project(display_name="Third", path="Third", repo_full_name="owner/Third"),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+
+    assert [result.outcome for result in results] == ["applied", "failed", "applied"]
+    assert "timed out" in results[1].detail.lower()
+    assert "outcome may be uncertain" in results[1].detail.lower()
+    assert effects == [first.proposal_id, timed_out.proposal_id, third.proposal_id]
+    statuses = {item.proposal_id: item.status for item in load_proposals(queue)}
+    assert statuses == {
+        first.proposal_id: STATUS_EXECUTED,
+        timed_out.proposal_id: STATUS_APPROVED,
+        third.proposal_id: STATUS_EXECUTED,
+    }
+
+
 def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
     tmp_path: Path, monkeypatch
 ) -> None:
+    import os
+
     (tmp_path / "MyRepo").mkdir()
     queue = tmp_path / "pending-proposals.json"
     _write(queue, _proposal())
     effects = []
+
+    real_fsync = os.fsync
 
     def fail_sync(_fd):
         raise OSError("simulated fsync failure")
@@ -638,6 +775,30 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
     assert result.outcome == "failed"
     assert "outcome may be uncertain" not in result.detail.lower()
     assert effects == []
+
+    # A known pre-dispatch storage failure removed its partial reservation;
+    # after storage recovers, the same approval can dispatch exactly once.
+    monkeypatch.setattr("github_repo_auditor.automation_proposals.os.fsync", real_fsync)
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr",
+        lambda proposal, plan, **kwargs: (
+            effects.append(proposal.proposal_id)
+            or ExecutionResult(proposal.proposal_id, "applied", "ok")
+        ),
+    )
+    retried = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+    assert [item.outcome for item in retried] == ["applied"]
+    assert effects == ["context-pr:owner/MyRepo"]
 
 
 def test_name_only_proposal_skips_ambiguous_duplicate_project_name(

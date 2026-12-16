@@ -22,6 +22,7 @@ Design rules carried from the earlier phases:
 from __future__ import annotations
 
 import re
+import subprocess
 from functools import partial
 from pathlib import Path
 
@@ -192,9 +193,9 @@ def execute_approved_proposals(
             branch_prefix=branch_prefix,
             default_branch=default_branch,
         )
-    with proposal_queue_lock(proposals_path):
+    with proposal_queue_lock(proposals_path) as locked_queue_path:
         return _execute_approved_proposals_locked(
-            proposals_path=proposals_path,
+            proposals_path=locked_queue_path,
             snapshot=snapshot,
             workspace_root=workspace_root,
             catalog_path=catalog_path,
@@ -241,7 +242,7 @@ def _execute_approved_proposals_locked(
         try:
             require_recorded_approval(proposals_path, proposal)
             preflight = _preflight_proposal(
-                proposal, project, workspace_root=workspace_root
+                proposal, project, snapshot=snapshot, workspace_root=workspace_root
             )
             if preflight is not None:
                 result = preflight
@@ -264,10 +265,15 @@ def _execute_approved_proposals_locked(
             AutomationExecutionError,
             OSError,
             ProposalApprovalError,
+            subprocess.TimeoutExpired,
             ValueError,
         ) as error:
             detail = str(error).strip()
-            if isinstance(error, OSError) and dispatch_started:
+            if isinstance(error, subprocess.TimeoutExpired):
+                detail = f"Command timed out: {error}"
+            if dispatch_started and isinstance(
+                error, (OSError, subprocess.TimeoutExpired)
+            ):
                 detail += " Outcome may be uncertain; inspect the target state before retrying."
             result = ExecutionResult(proposal.proposal_id, "failed", detail)
 
@@ -292,6 +298,7 @@ def _preflight_proposal(
     proposal: AutomationProposal,
     project: PortfolioTruthProject | None,
     *,
+    snapshot: PortfolioTruthSnapshot,
     workspace_root: Path,
 ) -> ExecutionResult | None:
     """Return a known pre-effect skip/block before consuming an approval."""
@@ -301,6 +308,25 @@ def _preflight_proposal(
         authority_reason = decide(project, workspace_root=workspace_root).blocker
         if authority_reason:
             return ExecutionResult(proposal.proposal_id, "failed", authority_reason)
+    if proposal.action_type == ACTION_CATALOG_SEED:
+        catalog_key = _catalog_repo_key(project)
+        matching_projects = [
+            candidate
+            for candidate in snapshot.projects
+            if _catalog_repo_key(candidate) == catalog_key
+        ]
+        if catalog_key != proposal.display_name:
+            return ExecutionResult(
+                proposal.proposal_id,
+                "failed",
+                "catalog-target-changed: approved catalog key does not match the current project name",
+            )
+        if len(matching_projects) != 1:
+            return ExecutionResult(
+                proposal.proposal_id,
+                "failed",
+                "catalog-target-ambiguous: catalog key does not identify exactly one project",
+            )
     if proposal.action_type == ACTION_CONTEXT_PR and not proposal.repo_full_name:
         return ExecutionResult(proposal.proposal_id, "skipped", "no-repo-full-name")
     if proposal.action_type not in {ACTION_CONTEXT_PR, ACTION_CATALOG_SEED}:
