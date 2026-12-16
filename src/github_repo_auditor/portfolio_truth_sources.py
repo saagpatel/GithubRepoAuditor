@@ -1595,21 +1595,13 @@ def _git_remote_observation(
     seen: set[tuple[str, str]] = set()
     remotes: list[tuple[str, str]] = []
     for line in result.stdout.splitlines():
-        parts = line.split()
-        valid_filter = (
-            len(parts) == 4
-            and parts[2] == "(fetch)"
-            and re.fullmatch(r"\[[^\]\r\n]+\]", parts[3]) is not None
-        )
-        if (len(parts) != 3 and not valid_filter) or parts[2] not in {
-            "(fetch)",
-            "(push)",
-        }:
+        remote_name, separator, remainder = line.partition("\t")
+        match = re.fullmatch(r"(.+) \((fetch|push)\)(?: \[[^\]\r\n]+\])?", remainder)
+        if not separator or not remote_name or match is None:
             return [], False, bool(result.stdout.strip())
-        if parts[2] != "(fetch)":
+        if match.group(2) != "fetch":
             continue
-        remote_name = parts[0].strip()
-        full_name = _extract_github_full_name(parts[1])
+        full_name = _extract_github_full_name(match.group(1))
         if not remote_name or not full_name:
             continue
         key = (remote_name, full_name.lower())

@@ -144,6 +144,11 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
+        if args[:3] == ["git", "worktree", "list"]:
+            return CommandResult(
+                0,
+                f"worktree {cwd.resolve()}\0HEAD {BASE_OID}\0branch refs/heads/main\0\0",
+            )
         if args[:2] == ["git", "ls-tree"]:
             return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "rev-parse"]:
@@ -281,6 +286,11 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
     def conditional_remote(args, cwd):
         nonlocal checked_out
         calls.append(list(args))
+        if args[:3] == ["git", "worktree", "list"]:
+            return CommandResult(
+                0,
+                f"worktree {cwd.resolve()}\0HEAD {BASE_OID}\0branch refs/heads/main\0\0",
+            )
         if args[:2] == ["git", "rev-parse"]:
             return _fake_revision(args)
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
@@ -710,6 +720,32 @@ def test_context_pr_never_inspects_dirty_worktree(tmp_path: Path) -> None:
     assert not any("status" in args for args in runner.command_args)
 
 
+def test_context_pr_refuses_new_linked_worktree_before_reserving(
+    tmp_path: Path,
+) -> None:
+    class ChangedTopology(FakeRunner):
+        def __call__(self, args, cwd):
+            if args[:3] == ["git", "worktree", "list"]:
+                return CommandResult(
+                    0,
+                    f"worktree {cwd}\0HEAD {BASE_OID}\0\0worktree /other\0HEAD {BASE_OID}\0\0",
+                )
+            return super().__call__(args, cwd)
+
+    reserved = []
+    runner = ChangedTopology()
+    with pytest.raises(AutomationExecutionError, match="topology changed"):
+        execute_context_pr(
+            _approved(),
+            _plan(tmp_path, []),
+            dry_run=False,
+            runner=runner,
+            before_mutation=lambda: reserved.append(True),
+        )
+    assert not reserved
+    assert not any("push" in args or "create" in args for args in runner.command_args)
+
+
 def test_context_pr_skips_when_no_git(tmp_path: Path) -> None:
     runner = FakeRunner()
     applied: list[Path] = []
@@ -889,6 +925,11 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
 
     def record_runner(args: list[str], cwd: Path) -> CommandResult:
         order.append(" ".join(args[:2]))
+        if args[:3] == ["git", "worktree", "list"]:
+            return CommandResult(
+                0,
+                f"worktree {cwd.resolve()}\0HEAD {BASE_OID}\0branch refs/heads/main\0\0",
+            )
         if args[:2] == ["git", "rev-parse"]:
             return _fake_revision(args)
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):

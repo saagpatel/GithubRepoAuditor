@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -204,7 +205,7 @@ def inspect_canonical_producer(
         commit = _git(repo_root, "rev-parse", "HEAD")
         expected_commit = _git(repo_root, "rev-parse", "--verify", expected_ref)
         status = _git(repo_root, "status", "--porcelain", "--untracked-files=all")
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return ProducerPreflightResult(
             state="unknown",
             checks={"expected_ref_available": "unknown"},
@@ -331,7 +332,7 @@ def _verified_git_value(
 ) -> str:
     try:
         return operation()
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError(
             f"Unable to verify producer {label} after preflight: {exc}"
         ) from exc
@@ -347,12 +348,66 @@ def _origin_repository(repo_root: Path) -> str:
 
 
 def _git(repo_root: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    allowed = {
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_NO_REPLACE_OBJECTS": "1",
+    }
+    if any(
+        key.startswith("GIT_")
+        and key != "GIT_PAGER"
+        and (key not in allowed or value != allowed[key])
+        for key, value in os.environ.items()
+    ):
+        raise ValueError(
+            "Git environment overrides are not supported for producer verification."
+        )
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    env.update({key: value for key, value in os.environ.items() if key in allowed})
+    env.update(
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+
+    def run(*command: str, check: bool = True):
+        return subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "log.showSignature=false",
+                "-C",
+                str(repo_root),
+                *command,
+            ],
+            check=check,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+
+    if args[0] == "status":
+        filters = run("config", "--get-regexp", r"^filter\.", check=False)
+        if filters.returncode != 1:
+            raise ValueError(
+                "Producer worktree uses unsupported Git filter configuration."
+            )
+        entries = run("ls-files", "--stage", "-z").stdout.split("\0")
+        if any(entry.startswith("160000 ") for entry in entries):
+            raise ValueError("Producer worktree contains unsupported Git submodules.")
+        if run("rev-parse", "--show-toplevel").stdout.strip() != str(
+            repo_root.resolve()
+        ):
+            raise ValueError("Producer worktree root differs from the checkout.")
+    return run(*args).stdout.strip()
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -104,6 +104,26 @@ def test_reject_proposal_transitions_and_persists(
     assert load_proposals(proposals_path)[0].status == STATUS_REJECTED
 
 
+def test_legacy_unbound_catalog_can_be_rejected_but_not_approved(monkeypatch, tmp_path):
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type="catalog-seed",
+        display_name="Local",
+        repo_full_name="",
+        description="legacy",
+        status=STATUS_PENDING,
+        created_at=NOW,
+    )
+    queue = tmp_path / "pending-proposals.json"
+    save_proposals(queue, [proposal])
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, tmp_path, "--approve-proposal", proposal.proposal_id)
+    assert load_proposals(queue)[0].status == STATUS_PENDING
+    assert read_approval_receipt(queue, proposal.proposal_id) is None
+    _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
+    assert load_proposals(queue)[0].status == STATUS_REJECTED
+
+
 def test_reject_approved_withdraws_unused_receipt(
     monkeypatch, tmp_path, capsys
 ) -> None:
@@ -1472,7 +1492,8 @@ def test_interrupted_receipt_write_can_be_retried(monkeypatch, tmp_path, next_ac
     )
 
 
-def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("direct", [False, True])
+def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, direct):
     import subprocess
 
     from github_repo_auditor.automation_proposals import (
@@ -1482,6 +1503,8 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path):
     from github_repo_auditor.portfolio_truth_reconcile import (
         build_portfolio_truth_snapshot,
     )
+    from github_repo_auditor.portfolio_truth_sources import bounded_proposal_discovery
+    from github_repo_auditor.automation_workflow import execute_approved_proposals
 
     workspace = tmp_path / "workspace"
     project = workspace / "Local"
@@ -1517,6 +1540,26 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path):
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
+
+    if direct:
+        with bounded_proposal_discovery():
+            snapshot = build_portfolio_truth_snapshot(
+                workspace_root=workspace, catalog_path=catalog, include_notion=False
+            ).snapshot
+        git("remote", "add", "origin", "git@github.com:owner/Local.git")
+        results = execute_approved_proposals(
+            proposals_path=queue,
+            catalog_path=catalog,
+            workspace_root=workspace,
+            snapshot=snapshot,
+            executed_at=NOW,
+            dry_run=False,
+        )
+        assert results[0].outcome == "failed"
+        assert not catalog.exists()
+        assert load_proposals(queue)[0].status == STATUS_APPROVED
+        require_available_approval(queue, proposal.proposal_id)
+        return
 
     def add_remote(**kwargs):
         result = build_portfolio_truth_snapshot(**kwargs)

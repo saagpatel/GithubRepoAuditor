@@ -76,6 +76,36 @@ def test_canonical_producer_fails_dirty_worktree(tmp_path: Path) -> None:
     assert result.checks["worktree_clean"] == "fail"
 
 
+def test_verification_never_runs_checkout_fsmonitor_and_rejects_filters(
+    tmp_path: Path,
+) -> None:
+    repo, _ = _repo(tmp_path)
+    marker = tmp_path / "executed"
+    monitor = tmp_path / "monitor"
+    monitor.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
+    monitor.chmod(0o700)
+    _git(repo, "config", "core.fsmonitor", str(monitor))
+    result = inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert result.state == "pass"
+    assert result.evidence is not None
+    verify_evidence_still_current(repo, result.evidence)
+    assert not marker.exists()
+    _git(repo, "config", "filter.fixture.clean", str(monitor))
+    result = inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert result.state != "pass"
+    assert not marker.exists()
+
+
 def test_publication_runtime_files_preserve_clean_producer(tmp_path: Path) -> None:
     from github_repo_auditor.portfolio_truth_publish import (
         _portfolio_truth_publication_lock,

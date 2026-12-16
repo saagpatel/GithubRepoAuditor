@@ -85,6 +85,31 @@ def default_command_runner(args: list[str], cwd: Path) -> CommandResult:
             GIT_NO_REPLACE_OBJECTS="1",
             GIT_TERMINAL_PROMPT="0",
         )
+    if (
+        not isolated
+        and args[:1] == ["git"]
+        and args[1:2]
+        in (
+            ["rev-parse"],
+            ["ls-tree"],
+            ["diff-tree"],
+            ["worktree"],
+            ["remote"],
+            ["status"],
+            ["config"],
+        )
+    ):
+        # Restrict read-only verification without changing publication policy.
+        args = [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "log.showSignature=false",
+            *args[1:],
+        ]
     proc = subprocess.run(
         args,
         cwd=cwd,
@@ -708,6 +733,23 @@ def _execute_context_pr(
         if _checkout_context_file(plan.repo_path) != plan.context_file:
             raise AutomationExecutionError(
                 "Workspace context target changed; refresh the proposal."
+            )
+        worktrees = runner(
+            ["git", "worktree", "list", "--porcelain", "-z"], plan.repo_path
+        )
+        records = [record for record in worktrees.stdout.split("\0\0") if record]
+        fields = records[0].split("\0") if len(records) == 1 else []
+        if (
+            worktrees.returncode
+            or not fields
+            or not fields[0].startswith("worktree ")
+            or Path(fields[0].removeprefix("worktree ")).resolve()
+            != plan.repo_path.resolve()
+            or f"HEAD {base_commit}" not in fields
+            or "bare" in fields
+        ):
+            raise AutomationExecutionError(
+                "Checkout topology changed; refresh the proposal."
             )
         if before_mutation is not None:
             before_mutation()

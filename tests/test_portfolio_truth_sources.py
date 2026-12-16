@@ -1064,3 +1064,23 @@ def test_remote_observation_keeps_identity_with_partial_clone_filter(
     assert observed and has_remotes
     assert ("origin", "owner/Repo") in remotes
     assert ("secondary", "other/Other") in remotes
+
+
+def test_remote_observation_handles_local_remote_with_spaces(tmp_path):
+    import subprocess
+
+    from github_repo_auditor.portfolio_truth_sources import _git_remote_observation
+
+    subprocess.run(
+        ["git", "init", "-b", "main", str(tmp_path)], check=True, capture_output=True
+    )
+    for name, url in [
+        ("origin", "git@github.com:owner/Repo.git"),
+        ("backup", "/local path/backup"),
+    ]:
+        subprocess.run(
+            ["git", "-C", str(tmp_path), "remote", "add", name, url], check=True
+        )
+    remotes, observed, has_remotes = _git_remote_observation(tmp_path)
+    assert observed and has_remotes
+    assert remotes == [("origin", "owner/Repo")]

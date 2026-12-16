@@ -463,8 +463,7 @@ def _execute_approved_proposals_locked(
             check_queue()
             if proposal.action_type == ACTION_CATALOG_SEED:
                 check_catalog_snapshot()
-                if expected_catalog_sha256 is not None:
-                    _verify_catalog_project(project, workspace_root)
+                _verify_catalog_project(project, workspace_root)
             require_writable_regular_file(proposals_path)
             reserve_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
@@ -501,8 +500,7 @@ def _execute_approved_proposals_locked(
                         "Portfolio catalog target changed before dispatch."
                     )
                 check_catalog_snapshot()
-                if expected_catalog_sha256 is not None:
-                    _verify_catalog_project(project, workspace_root)
+                _verify_catalog_project(project, workspace_root)
             require_recorded_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
             )

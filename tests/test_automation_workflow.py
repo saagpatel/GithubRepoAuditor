@@ -129,6 +129,12 @@ def _fake_revision(args):
 @pytest.fixture(autouse=True)
 def isolated_approval_state(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    # These orchestration tests supply synthetic discovery snapshots. Real
+    # checkout revalidation is exercised by the CLI integration tests.
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._verify_catalog_project",
+        lambda *args: None,
+    )
 
 
 class FakeRunner:
@@ -146,6 +152,11 @@ class FakeRunner:
                 return CommandResult(0)
             args = ["git", *args[3:]]
         self.calls.append((list(args), cwd))
+        if args[:3] == ["git", "worktree", "list"]:
+            return CommandResult(
+                0,
+                f"worktree {cwd.resolve()}\0HEAD {BASE_OID}\0branch refs/heads/main\0\0",
+            )
         private = private_index_result(args, self._results)
         if private is not None:
             return private
@@ -1271,6 +1282,11 @@ def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> No
 
     def runner(args, cwd):
         nonlocal status_calls
+        if args[:3] == ["git", "worktree", "list"]:
+            return CommandResult(
+                0,
+                f"worktree {cwd.resolve()}\0HEAD {BASE_OID}\0branch refs/heads/main\0\0",
+            )
         if args[:2] == ["git", "--git-dir"]:
             if "init" in args:
                 return CommandResult(0)
