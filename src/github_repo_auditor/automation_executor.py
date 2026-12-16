@@ -203,7 +203,7 @@ def _effective_push_matches(
     return result.returncode == 0 and pushes == [f"{name}\t{destination} (push)"]
 
 
-def execute_context_pr(
+def _execute_context_pr(
     proposal: AutomationProposal,
     plan: ExecutionPlan,
     *,
@@ -215,6 +215,8 @@ def execute_context_pr(
     require_approved(
         proposal, expected_action=ACTION_CONTEXT_PR
     )  # hard gate — raises if not approved
+    if not dry_run and before_mutation is None:
+        raise AutomationExecutionError("Apply requires the queue-backed workflow.")
 
     branch = plan.branch_name.strip()
     default_branch = plan.default_branch.strip()
@@ -361,7 +363,7 @@ def execute_context_pr(
     )
 
 
-def execute_catalog_seed(
+def _execute_catalog_seed(
     proposal: AutomationProposal,
     *,
     catalog_path: Path,
@@ -374,6 +376,8 @@ def execute_catalog_seed(
 ) -> ExecutionResult:
     """Apply catalog seed updates for an APPROVED proposal (local + reversible)."""
     require_approved(proposal, expected_action=ACTION_CATALOG_SEED)  # hard gate
+    if not dry_run and before_mutation is None:
+        raise AutomationExecutionError("Apply requires the queue-backed workflow.")
 
     if set(seeds) != {proposal.display_name}:
         raise AutomationExecutionError(
@@ -419,4 +423,32 @@ def execute_catalog_seed(
         "applied",
         f"Filled missing catalog fields for: {repo_keys}.",
         reference=str(catalog_path),
+    )
+
+
+def execute_context_pr(
+    proposal: AutomationProposal,
+    plan: ExecutionPlan,
+    *,
+    dry_run: bool = True,
+    runner: CommandRunner = default_command_runner,
+) -> ExecutionResult:
+    """Preview a context PR. Apply through execute_approved_proposals."""
+    if not dry_run:
+        raise AutomationExecutionError("Apply requires the queue-backed workflow.")
+    return _execute_context_pr(proposal, plan, dry_run=True, runner=runner)
+
+
+def execute_catalog_seed(
+    proposal: AutomationProposal,
+    *,
+    catalog_path: Path,
+    seeds: dict[str, dict[str, str]],
+    dry_run: bool = True,
+) -> ExecutionResult:
+    """Preview a catalog seed. Apply through execute_approved_proposals."""
+    if not dry_run:
+        raise AutomationExecutionError("Apply requires the queue-backed workflow.")
+    return _execute_catalog_seed(
+        proposal, catalog_path=catalog_path, seeds=seeds, dry_run=True
     )

@@ -2143,6 +2143,12 @@ def _run_pr_head_evidence_mode(args) -> None:
 
 # ── Main entry point ──────────────────────────────────────────────────
 def _validate_bound_proposal_operation(args, parser) -> None:
+    if (
+        getattr(args, "execute_proposals", False)
+        and getattr(args, "apply", False)
+        and getattr(args, "dry_run", False)
+    ):
+        parser.error("--execute-proposals cannot combine --apply and --dry-run")
     if getattr(args, "expected_proposals_sha256", None) is None:
         return
     selected = [

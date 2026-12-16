@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from github_repo_auditor.automation_proposals import (
+    _sync_directory,
     ACTION_CONTEXT_PR,
     STATUS_APPROVED,
     STATUS_PENDING,
@@ -233,12 +234,10 @@ def test_failed_withdrawal_save_is_nonzero_and_preserves_approval(
 def test_withdrawal_sync_failure_never_restores_removed_authority(
     monkeypatch, tmp_path, failure
 ) -> None:
-    import github_repo_auditor.automation_proposals as proposals
-
     queue = _seed(tmp_path, status=STATUS_APPROVED)
     proposal = load_proposals(queue)[0]
     record_approval(queue, proposal)
-    sync = proposals._sync_directory
+    sync = _sync_directory
 
     def fail_sync(path):
         is_queue = path == tmp_path
@@ -246,7 +245,9 @@ def test_withdrawal_sync_failure_never_restores_removed_authority(
             raise OSError("simulated directory sync failure")
         return sync(path)
 
-    monkeypatch.setattr(proposals, "_sync_directory", fail_sync)
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals._sync_directory", fail_sync
+    )
     with pytest.raises(SystemExit) as exc:
         _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
     assert exc.value.code == 2
@@ -398,6 +399,34 @@ def test_bound_triage_deleted_queue_is_not_recreated(monkeypatch, tmp_path) -> N
     assert exc.value.code == 2
     assert not queue.exists()
     assert not list((tmp_path / "private-state").rglob("*.json"))
+
+
+def test_bound_execution_rejects_apply_and_dry_run(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    queue = _seed(tmp_path)
+    before = queue.read_bytes()
+
+    def no_execute(*args, **kwargs):
+        pytest.fail("conflicting flags must not dispatch")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_approved_proposals", no_execute
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--apply",
+            "--dry-run",
+            "--expected-proposals-sha256",
+            hashlib.sha256(before).hexdigest(),
+        )
+    assert exc.value.code == 2
+    assert "cannot combine" in capsys.readouterr().err
+    assert queue.read_bytes() == before
+    assert not list((tmp_path / "private-state").rglob("*.use"))
 
 
 @pytest.mark.parametrize(
@@ -620,7 +649,7 @@ def test_expected_digest_cli_failure_is_nonzero(
         )
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr", failed_dispatch
+        "github_repo_auditor.automation_workflow._execute_context_pr", failed_dispatch
     )
     flags = ["--execute-proposals"]
     if bound:

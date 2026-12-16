@@ -18,8 +18,8 @@ from github_repo_auditor.automation_executor import (
     ExecutionPlan,
     _effective_push_matches,
     default_command_runner,
-    execute_catalog_seed,
-    execute_context_pr,
+    _execute_catalog_seed,
+    _execute_context_pr,
 )
 from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
@@ -32,6 +32,19 @@ from github_repo_auditor.automation_proposals import (
     ProposalNotFoundError,
     mark_executed,
 )
+
+
+# Exercise internal mechanics with injected effects; production apply goes
+# through execute_approved_proposals.
+def execute_context_pr(*args, **kwargs):
+    kwargs.setdefault("before_mutation", lambda: None)
+    return _execute_context_pr(*args, **kwargs)
+
+
+def execute_catalog_seed(*args, **kwargs):
+    kwargs.setdefault("before_mutation", lambda: None)
+    return _execute_catalog_seed(*args, **kwargs)
+
 
 NOW = "2026-04-14T12:00:00+00:00"
 
@@ -384,6 +397,68 @@ def test_catalog_edit_during_reservation_is_preserved(tmp_path: Path) -> None:
             before_mutation=lambda: catalog.write_text(edited),
         )
     assert catalog.read_text() == edited
+
+
+@pytest.mark.parametrize("document", ["", "# catalog comment\n"])
+def test_empty_catalog_can_be_initialized(tmp_path: Path, document: str) -> None:
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(document)
+    preview = execute_catalog_seed(
+        _approved(ACTION_CATALOG_SEED),
+        catalog_path=catalog,
+        seeds={"Repo": {"path_confidence": "high"}},
+    )
+    assert preview.outcome == "dry-run"
+    assert catalog.read_text() == document
+    applied = execute_catalog_seed(
+        _approved(ACTION_CATALOG_SEED),
+        catalog_path=catalog,
+        seeds={"Repo": {"path_confidence": "high"}},
+        dry_run=False,
+    )
+    assert applied.outcome == "applied"
+
+
+@pytest.mark.parametrize("receipt_state", ["missing", "mismatched", "consumed"])
+def test_public_executors_cannot_apply_without_queue_workflow(
+    tmp_path: Path, monkeypatch, receipt_state: str
+) -> None:
+    from dataclasses import replace
+    from github_repo_auditor.automation_executor import (
+        execute_catalog_seed as public_catalog,
+        execute_context_pr as public_context,
+    )
+    from github_repo_auditor.automation_proposals import (
+        record_approval,
+        reserve_approval,
+        save_proposals,
+    )
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    queue = tmp_path / "queue.json"
+    context = _approved()
+    catalog_proposal = _approved(ACTION_CATALOG_SEED)
+    save_proposals(queue, [context, catalog_proposal])
+    if receipt_state != "missing":
+        for proposal in (context, catalog_proposal):
+            record_approval(queue, proposal)
+            if receipt_state == "consumed":
+                reserve_approval(queue, proposal)
+    if receipt_state == "mismatched":
+        context = replace(context, display_name="Other")
+        catalog_proposal = replace(catalog_proposal, display_name="Other")
+    runner = FakeRunner()
+    with pytest.raises(AutomationExecutionError, match="queue-backed"):
+        public_context(context, _plan(tmp_path, []), dry_run=False, runner=runner)
+    with pytest.raises(AutomationExecutionError, match="queue-backed"):
+        public_catalog(
+            catalog_proposal,
+            catalog_path=tmp_path / "catalog.yaml",
+            seeds={catalog_proposal.display_name: {"owner": "x"}},
+            dry_run=False,
+        )
+    assert runner.calls == []
+    assert not (tmp_path / "catalog.yaml").exists()
 
 
 def test_executors_reject_approval_for_a_different_action(tmp_path: Path) -> None:

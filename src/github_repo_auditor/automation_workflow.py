@@ -34,8 +34,8 @@ from github_repo_auditor.automation_executor import (
     ExecutionPlan,
     ExecutionResult,
     default_command_runner,
-    execute_catalog_seed,
-    execute_context_pr,
+    _execute_catalog_seed,
+    _execute_context_pr,
 )
 from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
@@ -76,6 +76,11 @@ CONTRACT_VERSION = "automation_workflow_v1"
 # (the new default) means "auto-detect per repo".
 DEFAULT_BRANCH_PREFIX = "auto/context-"
 DEFAULT_DEFAULT_BRANCH = "main"
+
+
+class ProposalQueueChanged(ProposalApprovalError):
+    """The queue changed before a pending effect could be authorized."""
+
 
 # Collapse any run of characters git/gh would dislike into a single hyphen.
 _BRANCH_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -311,6 +316,19 @@ def _execute_approved_proposals_locked(
 
     working = list(proposals)
     results: list[ExecutionResult] = []
+    queue_drift = False
+
+    def check_queue() -> None:
+        try:
+            current = proposal_queue_identity(proposals_path)
+        except (OSError, ValueError, ProposalApprovalError) as error:
+            raise ProposalQueueChanged(
+                "Proposal queue changed; reconcile before retrying."
+            ) from error
+        if current != queue_identity:
+            raise ProposalQueueChanged(
+                "Proposal queue changed; reconcile before retrying."
+            )
 
     for proposal in executable_proposals(proposals):
         project = _resolve_project(proposal, by_slug, by_name)
@@ -318,6 +336,7 @@ def _execute_approved_proposals_locked(
 
         def reserve_before_mutation() -> None:
             nonlocal reservation_created
+            check_queue()
             reserve_approval(proposals_path, proposal, queue_key=queue_key)
             reservation_created = True
 
@@ -361,6 +380,10 @@ def _execute_approved_proposals_locked(
                 snapshot=snapshot,
                 before_mutation=(None if dry_run else reserve_before_mutation),
             )
+        except ProposalQueueChanged as error:
+            results.append(ExecutionResult(proposal.proposal_id, "failed", str(error)))
+            queue_drift = True
+            break
         except (
             AutomationExecutionError,
             OSError,
@@ -398,6 +421,17 @@ def _execute_approved_proposals_locked(
                 execution_ref=result.reference,
             )
 
+    if queue_drift:
+        return [
+            ExecutionResult(
+                result.proposal_id,
+                "failed",
+                "Effect may have completed but the queue changed; reconcile before retrying.",
+            )
+            if result.outcome == "applied"
+            else result
+            for result in results
+        ]
     if any(result.outcome == "applied" for result in results):
         try:
             save_proposals(
@@ -560,7 +594,7 @@ def _dispatch_proposal(
             branch_prefix=branch_prefix,
             default_branch=default_branch,
         )
-        return execute_context_pr(
+        return _execute_context_pr(
             proposal,
             plan,
             dry_run=dry_run,
@@ -569,7 +603,7 @@ def _dispatch_proposal(
         )
 
     if proposal.action_type == ACTION_CATALOG_SEED:
-        return execute_catalog_seed(
+        return _execute_catalog_seed(
             proposal,
             catalog_path=catalog_path,
             seeds=build_catalog_seeds_for(project),

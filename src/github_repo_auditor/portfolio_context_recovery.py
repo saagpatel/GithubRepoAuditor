@@ -477,6 +477,8 @@ def _prepare_catalog_seeds(
         data = load_catalog_yaml(raw.decode("utf-8")) if raw is not None else {}
     except yaml.YAMLError as error:
         raise ValueError(f"Malformed portfolio catalog YAML: {error}") from error
+    if data is None:
+        data = {}
     if not isinstance(data, dict):
         raise ValueError("Portfolio catalog root must be a mapping")
     repos = data.setdefault("repos", {})

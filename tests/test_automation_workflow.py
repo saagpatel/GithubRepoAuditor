@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-import concurrent.futures
+from concurrent.futures import ThreadPoolExecutor
 import time
 
 import pytest
@@ -255,6 +255,51 @@ def test_catalog_seed_rejects_case_equivalent_project_names(tmp_path: Path) -> N
     assert "ambiguous" in result.detail
     assert catalog.read_text() == "repos: {}\n"
     assert not list((tmp_path / "private-state").rglob("*.use"))
+
+
+def test_batch_stops_when_queue_is_withdrawn_between_effects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    queue = tmp_path / "pending-proposals.json"
+    first = _proposal()
+    second = _proposal(display_name="Second", repo_full_name="owner/Second")
+    _write(queue, first, second)
+    (tmp_path / "MyRepo").mkdir()
+    (tmp_path / "Second").mkdir()
+    effects = []
+    withdrawn = []
+
+    def dispatch(proposal, plan, *, before_mutation, **kwargs):
+        before_mutation()
+        effects.append(proposal.proposal_id)
+        if proposal.proposal_id == first.proposal_id:
+            save_proposals(queue, [first])
+            withdrawn.append(queue.read_bytes())
+        return ExecutionResult(proposal.proposal_id, "applied", "synthetic effect")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._execute_context_pr", dispatch
+    )
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(),
+            _project(
+                display_name="Second", path="Second", repo_full_name="owner/Second"
+            ),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert effects == [first.proposal_id]
+    assert [result.outcome for result in results] == ["failed", "failed"]
+    assert "reconcile" in results[0].detail.lower()
+    assert queue.read_bytes() == withdrawn[0]
+    assert len(list((tmp_path / "private-state").rglob("*.use"))) == 1
 
 
 @pytest.mark.parametrize("bound", [False, True])
@@ -834,7 +879,7 @@ def test_duplicate_queue_ids_rejected_before_any_effect_or_reservation(
         return ExecutionResult(proposal.proposal_id, "applied", "ok")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr", dispatch
+        "github_repo_auditor.automation_workflow._execute_context_pr", dispatch
     )
     with pytest.raises(ValueError, match="duplicate proposal identifiers"):
         execute_approved_proposals(
@@ -879,7 +924,7 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
         return ExecutionResult(proposal.proposal_id, "applied", "ok")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr", effect
+        "github_repo_auditor.automation_workflow._execute_context_pr", effect
     )
 
     def apply_once():
@@ -893,7 +938,7 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
             runner=FakeRunner(),
         )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         outcomes = list(pool.map(lambda _: apply_once(), range(2)))
     assert len(effects) == 1
     assert sorted(result.outcome for batch in outcomes for result in batch) == [
@@ -929,7 +974,7 @@ def test_apply_keeps_original_queue_if_alias_retargets_during_dispatch(
         return ExecutionResult(proposal.proposal_id, "applied", "ok")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr",
+        "github_repo_auditor.automation_workflow._execute_context_pr",
         retarget_then_apply,
     )
     results = execute_approved_proposals(
@@ -976,7 +1021,7 @@ def test_apply_refuses_to_replace_queue_entry_swapped_for_symlink(
         return ExecutionResult(proposal.proposal_id, "applied", "effect happened")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr",
+        "github_repo_auditor.automation_workflow._execute_context_pr",
         swap_locked_entry,
     )
     results = execute_approved_proposals(
@@ -1018,7 +1063,7 @@ def test_apply_preserves_in_place_queue_edit_during_dispatch(
         return ExecutionResult(proposal.proposal_id, "applied", "effect happened")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr", edit_in_place
+        "github_repo_auditor.automation_workflow._execute_context_pr", edit_in_place
     )
     results = execute_approved_proposals(
         proposals_path=queue,
@@ -1051,7 +1096,7 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
         raise OSError("transport failed after remote accepted request")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr", effect
+        "github_repo_auditor.automation_workflow._execute_context_pr", effect
     )
 
     def apply_once():
@@ -1195,7 +1240,7 @@ def test_timeout_is_isolated_and_successful_siblings_are_persisted(
         return ExecutionResult(proposal.proposal_id, "applied", "ok")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr", dispatch
+        "github_repo_auditor.automation_workflow._execute_context_pr", dispatch
     )
     results = execute_approved_proposals(
         proposals_path=queue,
@@ -1250,7 +1295,7 @@ def test_malformed_catalog_isolated_before_reservation_and_siblings_persist(
         return ExecutionResult(proposal.proposal_id, "applied", "ok")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr",
+        "github_repo_auditor.automation_workflow._execute_context_pr",
         dispatch_context,
     )
     results = execute_approved_proposals(
@@ -1344,7 +1389,7 @@ def test_digest_bound_run_reports_existing_reservation_without_mutation(
     queue_bytes = queue.read_bytes()
     executor_calls = []
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_catalog_seed",
+        "github_repo_auditor.automation_workflow._execute_catalog_seed",
         lambda *args, **kwargs: executor_calls.append((args, kwargs)),
     )
 
@@ -1381,7 +1426,7 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
 
     monkeypatch.setattr("github_repo_auditor.automation_proposals.os.fsync", fail_sync)
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr",
+        "github_repo_auditor.automation_workflow._execute_context_pr",
         lambda *args, before_mutation, **kwargs: before_mutation() or effects.append(1),
     )
 
@@ -1405,7 +1450,7 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
     from github_repo_auditor.automation_executor import ExecutionResult
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_context_pr",
+        "github_repo_auditor.automation_workflow._execute_context_pr",
         lambda proposal, plan, *, before_mutation, **kwargs: (
             before_mutation()
             or effects.append(proposal.proposal_id)
@@ -1718,7 +1763,7 @@ def test_catalog_alias_retargeted_during_batch_does_not_lock_queue(
         pytest.fail("retargeted catalog must be rejected before dispatch")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_catalog_seed",
+        "github_repo_auditor.automation_workflow._execute_catalog_seed",
         no_catalog_dispatch,
     )
     results = execute_approved_proposals(
@@ -1743,7 +1788,6 @@ def test_waiting_queue_lock_rejects_retargeted_entry(
 ) -> None:
     import fcntl
     import os
-    from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     queue = tmp_path / "queue.json"
