@@ -69,6 +69,20 @@ def test_checkout_inputs_never_come_from_output(tmp_path, monkeypatch, mode):
 
     def capture(args, *unused):
         seen.append(args)
+        if mode == "report":
+            from datetime import datetime, timezone
+
+            from github_repo_auditor.refresh_directory import (
+                mark_refresh_ghas_written,
+                write_refresh_text,
+            )
+
+            path = Path(
+                f"ghas-alerts-user-{datetime.now(timezone.utc).date().isoformat()}.json"
+            )
+            content = '{"fixture":{}}'
+            write_refresh_text(path, content)
+            mark_refresh_ghas_written(path, content.encode())
 
     monkeypatch.setattr("github_repo_auditor.cli._run_main_audit_cycle", capture)
     monkeypatch.setattr("github_repo_auditor.cli._run_portfolio_truth_mode", capture)
@@ -193,14 +207,17 @@ def test_workspace_sync_failure_prevents_journal_and_replacement(tmp_path, monke
         stage = publish._stage_text(target, "new")
         backup = publish._stage_bytes(target, b"old")
         journal = Path(publish._PUBLISH_JOURNAL_NAME)
-        original_sync = publish._fsync_directory
+        import os
 
-        def fail_workspace(path):
-            if path == workspace:
+        original_sync = os.fsync
+        workspace_info = workspace.stat()
+
+        def fail_workspace(fd):
+            if os.path.samestat(os.fstat(fd), workspace_info):
                 raise OSError("synthetic workspace sync failure")
-            original_sync(path)
+            original_sync(fd)
 
-        monkeypatch.setattr(publish, "_fsync_directory", fail_workspace)
+        monkeypatch.setattr(os, "fsync", fail_workspace)
         with pytest.raises(OSError, match="workspace sync failure"):
             publish._write_publish_journal(
                 journal, temp_files={target: stage}, backups={target: backup}
