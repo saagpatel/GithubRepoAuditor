@@ -144,7 +144,12 @@ def test_bound_owner_pages_are_complete_and_scoped(monkeypatch, case):
     client = github_client.GitHubClient(token="synthetic")
     calls = []
     first = {"id": 101, "name": "public", "full_name": "owner/public"}
-    second = {"id": 102, "name": "private", "full_name": "owner/private", "private": True}
+    second = {
+        "id": 102,
+        "name": "private",
+        "full_name": "owner/private",
+        "private": True,
+    }
     base = "https://api.github.com/user/repos?per_page=100&type=owner&page="
 
     def request(url, *args):
