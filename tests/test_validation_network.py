@@ -1,0 +1,158 @@
+"""Offline tests for bound GitHub requests and authority JSON."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+from github_repo_auditor import bound_github as github
+from github_repo_auditor.bound_github_pages import fetch_bound_pages
+from github_repo_auditor.strict_json import load_unique_json
+
+URL = "https://api.github.com/repositories/123/secret-scanning/alerts"
+PARAMS = {"state": "open", "per_page": "100", "hide_secret": "true"}
+
+
+def response(data, *, status=200, link=""):
+    body = data if isinstance(data, bytes) else json.dumps(data).encode()
+    return SimpleNamespace(
+        status_code=status, content=body, headers={"Link": link} if link else {}
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://api.github.com/x",
+        "https://api.github.com.evil.invalid/x",
+        "https://api.github.com@evil.invalid/x",
+        "https://api.github.com:443/x",
+        "https://api.github.com/x#fragment",
+        "https://api.github.com/\\evil",
+    ],
+)
+def test_bound_origin_rejects_noncanonical_urls(url):
+    with pytest.raises(github.BoundOriginViolation):
+        github.validate_github_url(url)
+
+
+def test_origin_pin_nesting_and_environment(monkeypatch):
+    monkeypatch.setattr(github, "GITHUB_API_BASE_URL", "https://api.github.com")
+    monkeypatch.setenv("GITHUB_API_BASE_URL", "https://api.github.com")
+    assert not github.bound_github_active()
+    with github.pin_bound_github_origin():
+        assert isinstance(github.github_session(), github.BoundGitHubSession)
+        with github.pin_bound_github_origin():
+            assert github.bound_github_active()
+        assert github.bound_github_active()
+    assert not github.bound_github_active()
+    monkeypatch.setenv("GITHUB_API_BASE_URL", "https://evil.invalid")
+    with pytest.raises(github.BoundOriginViolation):
+        with github.pin_bound_github_origin():
+            pytest.fail("unexpected pin")
+
+
+def test_bound_session_refuses_redirect_without_following(monkeypatch):
+    seen = []
+
+    def fake_send(self, request, **kwargs):
+        seen.append(kwargs)
+        result = requests.Response()
+        result.status_code = 302
+        result._content = b""
+        result._content_consumed = True
+        return result
+
+    monkeypatch.setattr(requests.Session, "send", fake_send)
+    session = github.BoundGitHubSession()
+    with pytest.raises(github.BoundOriginViolation):
+        session.get(URL, allow_redirects=True)
+    assert len(seen) == 1 and seen[0]["allow_redirects"] is False
+
+
+def test_bound_session_blocks_foreign_request_before_transport(monkeypatch):
+    def no_send(*args, **kwargs):
+        pytest.fail("transport must not run")
+
+    monkeypatch.setattr(requests.Session, "send", no_send)
+    with pytest.raises(github.BoundOriginViolation):
+        github.BoundGitHubSession().get("https://evil.invalid/x")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b'{"x":1,"x":2}', b'{"x":{"y":1,"y":2}}', b"NaN", b"Infinity", b"-Infinity"],
+)
+def test_authority_json_rejects_ambiguous_or_nonfinite(payload):
+    with pytest.raises(ValueError):
+        load_unique_json(payload)
+
+
+def test_authority_json_accepts_nested_values():
+    assert load_unique_json(b'{"x":[1,{"y":true}]}') == {"x": [1, {"y": True}]}
+
+
+def test_pages_preserve_fixed_filters_and_collect_all():
+    next_url = URL + "?state=open&per_page=100&hide_secret=true&page=2"
+    calls = []
+
+    def get(url, params):
+        calls.append((url, params))
+        if len(calls) == 1:
+            return response([{"number": 1}], link=f'<{next_url}>; rel="next"')
+        return response([{"number": 2}])
+
+    assert fetch_bound_pages(get, URL, PARAMS) == [{"number": 1}, {"number": 2}]
+    assert calls == [(URL, PARAMS), (next_url, {})]
+
+
+@pytest.mark.parametrize(
+    "next_url",
+    [
+        URL.replace("123", "456") + "?state=open&per_page=100&hide_secret=true&page=2",
+        URL.replace("api.github.com", "evil.invalid")
+        + "?state=open&per_page=100&hide_secret=true&page=2",
+        URL + "?state=open&per_page=100&hide_secret=false&page=2",
+        URL + "?state=open&per_page=100&page=2",
+        URL + "?state=open&per_page=100&hide_secret=true&page=3",
+    ],
+)
+def test_pages_refuse_scope_or_sequence_changes(next_url):
+    calls = []
+
+    def get(url, params):
+        calls.append(url)
+        return response([1], link=f'<{next_url}>; rel="next"')
+
+    with pytest.raises(ValueError):
+        fetch_bound_pages(get, URL, PARAMS)
+    assert calls == [URL]
+
+
+def test_unavailable_only_on_first_page():
+    assert (
+        fetch_bound_pages(
+            lambda *_: response([], status=403), URL, PARAMS, unavailable=True
+        )
+        is None
+    )
+    with pytest.raises(ValueError):
+        fetch_bound_pages(lambda *_: response([], status=403), URL, PARAMS)
+    next_url = URL + "?state=open&per_page=100&hide_secret=true&page=2"
+    pages = iter(
+        [response([1], link=f'<{next_url}>; rel="next"'), response([], status=403)]
+    )
+    with pytest.raises(ValueError):
+        fetch_bound_pages(lambda *_: next(pages), URL, PARAMS, unavailable=True)
+
+
+def test_cursor_cannot_repeat():
+    next_url = URL + "?state=open&per_page=100&hide_secret=true&after=abc"
+    with pytest.raises(ValueError):
+        fetch_bound_pages(
+            lambda *_: response([1], link=f'<{next_url}>; rel="next"'),
+            URL,
+            PARAMS,
+            pagination="cursor",
+        )

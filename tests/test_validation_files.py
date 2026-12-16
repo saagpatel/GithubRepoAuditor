@@ -1,0 +1,111 @@
+"""Offline file custody checks for proposal and replacement helpers."""
+
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from github_repo_auditor.local_identity import (
+    local_project_identity,
+    readable_local_identity,
+    require_local_identity,
+    valid_local_identity,
+)
+from github_repo_auditor.queue_directory import (
+    parse_output_identity,
+    pin_queue_directory,
+    queue_location,
+    require_queue_pin,
+    verify_queue_directory,
+)
+from github_repo_auditor.replacement_metadata import (
+    copy_replacement_metadata,
+    private_replacement_file,
+    verify_replacement_metadata,
+)
+
+
+@pytest.mark.parametrize(
+    "value", ["0:1", "0:0:1", "0:1:0", "0:1:01", "0:1:-1", f"0:1:{2**64}"]
+)
+def test_invalid_output_identity(value):
+    with pytest.raises(ValueError):
+        parse_output_identity(value)
+
+
+def test_legacy_identity_is_readable_only(tmp_path: Path):
+    parent = str(tmp_path.resolve())
+    identity = local_project_identity(parent)
+    assert valid_local_identity(identity)
+    assert identity == parse_output_identity(
+        f"{identity['device']}:{identity['inode']}:{identity['birth_ns']}"
+    )
+    require_local_identity(parent, identity)
+    legacy = dict(version=1, device=identity["device"], inode=identity["inode"])
+    assert readable_local_identity(legacy)
+    assert not valid_local_identity(legacy)
+    with pytest.raises(ValueError):
+        require_local_identity(parent, legacy)
+
+
+def test_queue_pin_tracks_original_directory(tmp_path: Path):
+    parent = tmp_path.resolve() / "queue"
+    parent.mkdir()
+    path = parent / "pending.json"
+    expected = local_project_identity(str(parent))
+    with pin_queue_directory(path, expected):
+        name, fd = queue_location(path)
+        assert name == path.name and fd is not None
+        assert os.path.samestat(os.fstat(fd), parent.stat())
+        with pin_queue_directory(path, expected):
+            require_queue_pin(path)
+        with pytest.raises(ValueError), pin_queue_directory(parent.parent / path.name):
+            pytest.fail("nested directory change")
+        with pytest.raises(ValueError), pin_queue_directory(path, {}):
+            pytest.fail("nested identity change")
+        parent.rename(parent.with_name("previous"))
+        parent.mkdir()
+        with pytest.raises(ValueError):
+            verify_queue_directory(path)
+        with pytest.raises(ValueError):
+            require_local_identity(str(parent), expected)
+    with pytest.raises(ValueError):
+        require_queue_pin(path)
+    with pytest.raises(ValueError), pin_queue_directory(path, expected):
+        pytest.fail("stale identity accepted")
+
+
+def test_replacement_preserves_mode_and_checks_source(tmp_path: Path):
+    path = tmp_path / "source"
+    with private_replacement_file(tmp_path) as (fd, directory):
+        assert stat.S_IMODE(os.fstat(directory).st_mode) == 0o700
+        assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
+        assert copy_replacement_metadata(path, fd) is None
+        verify_replacement_metadata(path, None)
+        path.write_bytes(b"original")
+        with pytest.raises(OSError):
+            verify_replacement_metadata(path, None)
+        path.chmod(0o640)
+        snapshot = copy_replacement_metadata(path, fd)
+        assert snapshot is not None
+        assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o640
+        verify_replacement_metadata(path, snapshot)
+        path.chmod(0o600)
+        with pytest.raises(OSError):
+            verify_replacement_metadata(path, snapshot)
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("link", ["hard", "symbolic"])
+def test_linked_replacement_refused(tmp_path: Path, link):
+    path = tmp_path / "source"
+    path.write_bytes(b"original")
+    alias = tmp_path / "alias"
+    if link == "hard":
+        alias.hardlink_to(path)
+    else:
+        alias.symlink_to(path)
+    with private_replacement_file(tmp_path) as (fd, _), pytest.raises(OSError):
+        copy_replacement_metadata(alias, fd)
