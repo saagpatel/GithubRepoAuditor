@@ -939,11 +939,11 @@ def _execute_approved_proposals_locked(
                 default_branch=default_branch,
                 snapshot=snapshot,
                 before_mutation=(None if dry_run else reserve_before_mutation),
+                verify_before_write=check_queue,
                 **(
                     {
                         "resolve_plan": True,
                         "expected_plan_sha256": expected_plan_sha256,
-                        "verify_before_write": check_queue,
                     }
                     if expected_truth_sha256 is not None
                     else {}
@@ -970,7 +970,9 @@ def _execute_approved_proposals_locked(
             if reservation_created and isinstance(
                 error, (OSError, subprocess.TimeoutExpired)
             ):
-                detail += " Outcome may be uncertain; inspect the target state before retrying."
+                raise ProposalPublicationUncertain(
+                    f"Outcome may be uncertain; inspect the target state before retrying: {detail}"
+                ) from error
             result = ExecutionResult(proposal.proposal_id, "failed", detail)
 
         results.append(result)
@@ -989,14 +991,23 @@ def _execute_approved_proposals_locked(
                 )
                 results[-1] = result
         if result.outcome == "applied":
-            working = mark_executed(
-                working,
-                proposal.proposal_id,
-                executed_at=executed_at,
-                execution_ref=result.reference,
-            )
+            try:
+                working = mark_executed(
+                    working,
+                    proposal.proposal_id,
+                    executed_at=executed_at,
+                    execution_ref=result.reference,
+                )
+            except (ValueError, ProposalApprovalError) as error:
+                raise ProposalPublicationUncertain(
+                    "Effect completed but queue transition failed; reconcile before retrying."
+                ) from error
 
     if queue_drift:
+        if any(result.outcome == "applied" for result in results):
+            raise ProposalPublicationUncertain(
+                "Effect completed but the queue changed; reconcile before retrying."
+            )
         return [
             ExecutionResult(
                 result.proposal_id,
@@ -1017,16 +1028,9 @@ def _execute_approved_proposals_locked(
                 expected_identity=queue_identity,
             )
         except (OSError, ProposalApprovalError, ValueError) as error:
-            results = [
-                ExecutionResult(
-                    result.proposal_id,
-                    "failed",
-                    f"Effect may have completed but queue persistence failed; reconcile before retrying: {error}",
-                )
-                if result.outcome == "applied"
-                else result
-                for result in results
-            ]
+            raise ProposalPublicationUncertain(
+                f"Effect completed but queue persistence failed; reconcile before retrying: {error}"
+            ) from error
 
     return results
 
@@ -1212,11 +1216,11 @@ def _dispatch_proposal(
             dry_run=dry_run,
             runner=runner,
             before_mutation=before_mutation,
+            verify_before_write=verify_before_write,
             **(
                 {
                     "resolve_plan": True,
                     "expected_plan_sha256": expected_plan_sha256,
-                    "verify_before_write": verify_before_write,
                 }
                 if resolve_plan
                 else {}

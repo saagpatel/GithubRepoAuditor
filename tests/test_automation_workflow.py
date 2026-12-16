@@ -88,6 +88,8 @@ def private_index_result(args, overrides=None):
         return CommandResult(0, "credential.helper osxkeychain\n")
     if args[:3] == ["git", "config", "--get-regexp"]:
         return CommandResult(1)
+    if args[:3] == ["git", "ls-tree", "-z"]:
+        return CommandResult(0, "")
     if args[:2] == ["git", "ls-tree"]:
         return CommandResult(0, "AGENTS.md\0")
     if args[:2] == ["git", "--git-dir"]:
@@ -111,9 +113,12 @@ def private_index_result(args, overrides=None):
             + ref
             + "\n",
         )
-    if not (len(args) >= 4 and args[0] == "env" and args[3] == "git"):
+    if args[:1] != ["env"] or "git" not in args:
         return None
-    command = args[8:] if args[4:5] == ["-c"] else args[4:]
+    index = args.index("git") + 1
+    while args[index : index + 1] == ["-c"]:
+        index += 2
+    command = args[index:]
     overrides = overrides or {}
     if command[0] == "commit-tree" and ("git", "commit") in overrides:
         return overrides[("git", "commit")]
@@ -521,19 +526,22 @@ def test_catalog_directory_sync_failure_leaves_approval_reserved(
         return sync(fd)
 
     monkeypatch.setattr(os, "fsync", fail_after_replace)
-    result = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(
-            _project(display_name="Alpha", path="Alpha", repo_full_name="owner/Alpha")
-        ),
-        workspace_root=tmp_path,
-        catalog_path=catalog,
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )[0]
-    assert result.outcome == "failed"
-    assert "outcome may be uncertain" in result.detail.lower()
+    from github_repo_auditor.automation_executor import ProposalPublicationUncertain
+
+    with pytest.raises(ProposalPublicationUncertain, match="durability"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(
+                _project(
+                    display_name="Alpha", path="Alpha", repo_full_name="owner/Alpha"
+                )
+            ),
+            workspace_root=tmp_path,
+            catalog_path=catalog,
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
     assert load_proposals(queue)[0].status == STATUS_APPROVED
     assert list((tmp_path / "private-state").rglob("*.use"))
 
@@ -1001,7 +1009,15 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
     _write(queue, _proposal())
     effects = []
 
-    def effect(proposal, plan, *, dry_run, runner, before_mutation=None):
+    def effect(
+        proposal,
+        plan,
+        *,
+        dry_run,
+        runner,
+        before_mutation=None,
+        verify_before_write=None,
+    ):
         before_mutation()
         effects.append(proposal.proposal_id)
         time.sleep(0.05)
@@ -1051,7 +1067,15 @@ def test_apply_keeps_original_queue_if_alias_retargets_during_dispatch(
     )
     (tmp_path / "MyRepo").mkdir()
 
-    def retarget_then_apply(proposal, plan, *, dry_run, runner, before_mutation=None):
+    def retarget_then_apply(
+        proposal,
+        plan,
+        *,
+        dry_run,
+        runner,
+        before_mutation=None,
+        verify_before_write=None,
+    ):
         before_mutation()
         alias.unlink()
         alias.symlink_to(replacement_queue)
@@ -1098,7 +1122,9 @@ def test_apply_refuses_to_replace_queue_entry_swapped_for_symlink(
     alias.symlink_to(queue)
     (tmp_path / "MyRepo").mkdir()
 
-    def swap_locked_entry(proposal, plan, *, dry_run, runner, before_mutation):
+    def swap_locked_entry(
+        proposal, plan, *, dry_run, runner, before_mutation, verify_before_write=None
+    ):
         before_mutation()
         queue.rename(moved_original)
         queue.symlink_to(replacement)
@@ -1108,18 +1134,19 @@ def test_apply_refuses_to_replace_queue_entry_swapped_for_symlink(
         "github_repo_auditor.automation_workflow._execute_context_pr",
         swap_locked_entry,
     )
-    results = execute_approved_proposals(
-        proposals_path=alias,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
+    from github_repo_auditor.automation_executor import ProposalPublicationUncertain
 
-    assert [result.outcome for result in results] == ["failed"]
-    assert "queue persistence failed" in results[0].detail.lower()
+    with pytest.raises(ProposalPublicationUncertain, match="queue persistence failed"):
+        execute_approved_proposals(
+            proposals_path=alias,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
+
     assert queue.is_symlink()
     assert load_proposals(moved_original)[0].status == STATUS_APPROVED
     assert load_proposals(replacement)[0].status == STATUS_PENDING
@@ -1149,18 +1176,19 @@ def test_apply_preserves_in_place_queue_edit_during_dispatch(
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow._execute_context_pr", edit_in_place
     )
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
+    from github_repo_auditor.automation_executor import ProposalPublicationUncertain
 
-    assert [result.outcome for result in results] == ["failed"]
-    assert "queue persistence failed" in results[0].detail.lower()
+    with pytest.raises(ProposalPublicationUncertain, match="queue persistence failed"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
+
     persisted = {item.proposal_id: item for item in load_proposals(queue)}
     assert persisted[approved.proposal_id].status == STATUS_APPROVED
     assert persisted[added.proposal_id].status == STATUS_PENDING
@@ -1174,7 +1202,15 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     _write(queue, _proposal())
     effects = []
 
-    def effect(proposal, plan, *, dry_run, runner, before_mutation=None):
+    def effect(
+        proposal,
+        plan,
+        *,
+        dry_run,
+        runner,
+        before_mutation=None,
+        verify_before_write=None,
+    ):
         before_mutation()
         effects.append(proposal.proposal_id)
         raise OSError("transport failed after remote accepted request")
@@ -1194,11 +1230,12 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
             runner=FakeRunner(),
         )
 
-    first = apply_once()[0]
+    from github_repo_auditor.automation_executor import ProposalPublicationUncertain
+
+    with pytest.raises(ProposalPublicationUncertain, match="uncertain"):
+        apply_once()
     retry = apply_once()[0]
 
-    assert first.outcome == "failed"
-    assert "outcome may be uncertain" in first.detail.lower()
     assert retry.outcome == "failed"
     assert "already reserved or consumed" in retry.detail.lower()
     assert effects == ["context-pr:owner/MyRepo"]
@@ -2057,3 +2094,44 @@ def test_direct_context_writer_creates_private_file_and_preserves_existing_mode(
     target.chmod(0o640)
     write_managed_context_block(_project(), tmp_path)
     assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+def test_verified_context_pr_with_failed_queue_save_is_uncertain(tmp_path, monkeypatch):
+    from github_repo_auditor.automation_executor import (
+        ExecutionResult,
+        ProposalPublicationUncertain,
+    )
+    from github_repo_auditor import automation_workflow as workflow
+
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal())
+    (tmp_path / "MyRepo").mkdir()
+    before = queue.read_bytes()
+
+    def publish(proposal, plan, *, before_mutation, **kwargs):
+        before_mutation()
+        return ExecutionResult(
+            proposal.proposal_id,
+            "applied",
+            "Verified PR",
+            reference="https://github.com/owner/MyRepo/pull/1",
+        )
+
+    monkeypatch.setattr(workflow, "_execute_context_pr", publish)
+    monkeypatch.setattr(
+        workflow,
+        "save_proposals",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(ProposalPublicationUncertain, match="queue persistence failed"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
+    assert queue.read_bytes() == before
+    assert list((tmp_path / "private-state").rglob("*.use"))

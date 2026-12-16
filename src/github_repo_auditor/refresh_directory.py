@@ -19,10 +19,40 @@ from github_repo_auditor.queue_directory import parse_output_identity
 _REFRESH = ContextVar("refresh_output_directory", default=None)
 _STAGED = ContextVar("refresh_staged_metadata", default=None)
 _HISTORY = ContextVar("refresh_history_directory", default=None)
+_REPORT_EFFECTS = ContextVar("refresh_report_effects", default=None)
 
 
 class RefreshOutputUncertain(RuntimeError):
     """A replacement occurred but durability could not be confirmed."""
+
+
+@contextmanager
+def guard_refresh_report_outputs():
+    """Track the legacy report writer's potentially partial output sequence."""
+    if _REFRESH.get() is None:
+        yield
+        return
+    state = [False]
+    token = _REPORT_EFFECTS.set(state)
+    try:
+        yield
+    except (Exception, SystemExit) as error:
+        if isinstance(error, SystemExit) and error.code in (None, 0):
+            raise
+        if state[0] and not isinstance(error, RefreshOutputUncertain):
+            raise RefreshOutputUncertain(
+                "Report output may be partially published; reconcile before retrying."
+            ) from error
+        raise
+    finally:
+        _REPORT_EFFECTS.reset(token)
+
+
+def mark_refresh_report_outputs_started() -> None:
+    """Mark the boundary before invoking legacy output writers."""
+    state = _REPORT_EFFECTS.get()
+    if state is not None:
+        state[0] = True
 
 
 @contextmanager
@@ -221,6 +251,46 @@ def replace_refresh_and_sync(staged: Path, path: Path) -> None:
     finally:
         if not replaced:
             publication_unlink(staged)
+
+
+def publish_refresh_outputs(
+    outputs: list[tuple[Path, bytes, Path | None]],
+    *,
+    expected_inputs: dict[Path, bytes | None] | None = None,
+) -> None:
+    """Stage a bound output group before publishing, tracking partial effects."""
+    staged = []
+    published = False
+    try:
+        for target, content, metadata_source in outputs:
+            staged.append(
+                (
+                    stage_refresh_bytes(
+                        target, content, metadata_source=metadata_source
+                    ),
+                    target,
+                )
+            )
+        for path, expected in (expected_inputs or {}).items():
+            current = publication_read(path) if publication_exists(path) else None
+            if current != expected:
+                raise ValueError("Refresh input changed before publication.")
+        for source, target in staged:
+            replace_refresh_and_sync(source, target)
+            published = True
+    except (OSError, ValueError, RuntimeError) as error:
+        if published and not isinstance(error, RefreshOutputUncertain):
+            raise RefreshOutputUncertain(
+                "A refresh output was published but the group is incomplete."
+            ) from error
+        raise
+    finally:
+        for source, _ in staged:
+            try:
+                publication_unlink(source)
+            except (OSError, ValueError):
+                # A remaining private stage is safe to reconcile with the output.
+                pass
 
 
 def validate_refresh_output_tree() -> None:

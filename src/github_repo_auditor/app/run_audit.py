@@ -1062,6 +1062,11 @@ def _write_report_outputs(
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
 ) -> dict[str, object]:
+    from github_repo_auditor.refresh_directory import (
+        mark_refresh_report_outputs_started,
+    )
+
+    mark_refresh_report_outputs_started()
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
     from github_repo_auditor.history import (

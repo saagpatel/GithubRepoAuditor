@@ -190,10 +190,17 @@ def test_archive_partial_failure_is_uncertain(tmp_path, monkeypatch, failure):
                 lambda _: (_ for _ in ()).throw(OSError("sync")),
             )
         else:
+            original = refresh.publication_replace
+
+            def fail_index(source, target):
+                if target.name == "index.json":
+                    raise OSError("index")
+                original(source, target)
+
             monkeypatch.setattr(
-                history,
-                "_update_index",
-                lambda *a: (_ for _ in ()).throw(OSError("index")),
+                refresh,
+                "publication_replace",
+                fail_index,
             )
         with pytest.raises(refresh.RefreshOutputUncertain):
             history.archive_report(report, Path("history"))

@@ -801,82 +801,8 @@ def _commit_rendered_context(
 def _prepare_context_commit(
     plan: ExecutionPlan, base: str, runner: CommandRunner
 ) -> str:
-    """Render from the approved tree using a private index and directory."""
-    with tempfile.TemporaryDirectory(prefix="ghra-context-") as temporary:
-        root = Path(temporary)
-        tree = root / "checkout" / plan.repo_path.name
-        tree.mkdir(parents=True)
-        prefix = [
-            "env",
-            f"GIT_INDEX_FILE={root / 'index'}",
-            f"GIT_WORK_TREE={tree}",
-            "git",
-            "-c",
-            f"core.hooksPath={os.devnull}",
-            "-c",
-            "core.fsmonitor=false",
-        ]
-
-        def git(*args: str) -> str:
-            result = runner([*prefix, *args], plan.repo_path)
-            if result.returncode:
-                raise AutomationExecutionError(f"{args[0]}: {result.stderr}".strip())
-            return result.stdout
-
-        git("read-tree", base)
-        inputs = _inspect_context_inputs(plan, git, prefix, runner)
-        for name, oid in inputs:
-            if name.startswith(".gitattributes") or name.endswith("/.gitattributes"):
-                continue
-            target = tree / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if name in {
-                plan.context_file,
-                "README.md",
-                "package.json",
-            } or name.startswith(".github/workflows/"):
-                target.write_bytes(git("cat-file", "blob", oid).encode("utf-8"))
-                if git("hash-object", "--no-filters", "--", str(target)).strip() != oid:
-                    raise AutomationExecutionError(
-                        "Context input is not supported UTF-8 text."
-                    )
-            else:
-                target.touch()
-        validate_managed_context_inputs(tree, plan.context_file)
-        plan.apply_change(tree)
-        validate_managed_context_inputs(tree, plan.context_file)
-        blob = git(
-            "hash-object",
-            "-w",
-            "--no-filters",
-            "--",
-            str(tree / plan.context_file),
-        ).strip()
-        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", blob):
-            raise AutomationExecutionError("Could not identify rendered context blob.")
-        entry = git("ls-files", "--stage", "--", plan.context_file)
-        mode = entry.split(" ", 1)[0] if entry else "100644"
-        if mode not in {"100644", "100755"}:
-            raise AutomationExecutionError("Unsupported context file mode.")
-        git(
-            "update-index", "--add", "--cacheinfo", f"{mode},{blob},{plan.context_file}"
-        )
-        changed = git("diff", "--no-ext-diff", "--cached", "--name-only", "-z", base)
-        if changed != plan.context_file + "\0":
-            raise AutomationExecutionError(
-                "Staged paths differ from the managed context file."
-            )
-        tree_oid = git("write-tree").strip()
-        commit_oid = git(
-            "commit-tree", tree_oid, "-p", base, "-m", plan.commit_message
-        ).strip()
-        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit_oid):
-            raise AutomationExecutionError("Could not identify committed context.")
-        if git("rev-parse", f"{commit_oid}:{plan.context_file}").strip() != blob:
-            raise AutomationExecutionError(
-                "Committed context blob differs from rendered content."
-            )
-        return commit_oid
+    """Render once and commit the resulting bytes in a private index."""
+    return _commit_rendered_context(plan, base, runner)
 
 
 def _resolved_plan_digest(value: dict) -> str:
@@ -1056,14 +982,23 @@ def _execute_context_pr(
     configuration = _publication_configuration(plan.repo_path, push_destination, runner)
     if isinstance(configuration, CommandResult):
         return ExecutionResult(proposal.proposal_id, "failed", configuration.stderr)
-    rendered = None
-    plan_digest = None
-    if resolve_plan or expected_plan_sha256 is not None:
+    try:
         rendered = _render_context_bytes(plan, base_commit, runner)
         if _context_matches_base(plan, base_commit, rendered, runner):
             return ExecutionResult(
                 proposal.proposal_id, "skipped", "Managed context is already current."
             )
+    except (
+        OSError,
+        ValueError,
+        AutomationExecutionError,
+        subprocess.SubprocessError,
+    ) as error:
+        return ExecutionResult(
+            proposal.proposal_id, "failed", f"prepare-context: {error}"
+        )
+    plan_digest = None
+    if resolve_plan or expected_plan_sha256 is not None:
         content, mode = rendered
         plan_digest = _resolved_plan_digest(
             {
@@ -1106,10 +1041,8 @@ def _execute_context_pr(
     try:
         if verify_before_write is not None:
             verify_before_write()
-        commit_oid = (
-            _commit_rendered_context(plan, base_commit, runner, rendered=rendered)
-            if rendered is not None
-            else _prepare_context_commit(plan, base_commit, runner)
+        commit_oid = _commit_rendered_context(
+            plan, base_commit, runner, rendered=rendered
         )
     except Exception as error:  # noqa: BLE001 - preserve the failed execution outcome
         return ExecutionResult(

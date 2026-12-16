@@ -195,6 +195,9 @@ running as the same OS user remain outside the local trust model.
 An uncertain bound publication exits 79 and requires reconciliation before
 another mutation. A successful rollback or a refusal before publication does
 not use this exit.
+Bound history updates validate the existing index before replacing the archive
+and stage both files before publication. Burndown outputs are also staged
+together. A partial output sequence requires reconciliation.
 
 Legacy proposal rows may omit the local path, local identity and GitHub
 repository ID. Explicit approval requires fresh evidence where applicable.

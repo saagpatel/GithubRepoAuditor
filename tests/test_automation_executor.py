@@ -121,6 +121,8 @@ def private_index_result(args, overrides=None):
         return CommandResult(
             0, "".join(name + "\0filter\0unspecified\0" for name in names)
         )
+    if args[:3] == ["git", "ls-tree", "-z"]:
+        return CommandResult(0, "")
     if args[:2] == ["git", "-c"] and "ls-remote" in args:
         ref = args[-1]
         return CommandResult(
@@ -133,9 +135,12 @@ def private_index_result(args, overrides=None):
             + ref
             + "\n",
         )
-    if not (len(args) >= 4 and args[0] == "env" and args[3] == "git"):
+    if args[:1] != ["env"] or "git" not in args:
         return None
-    command = args[8:] if args[4:5] == ["-c"] else args[4:]
+    index = args.index("git") + 1
+    while args[index : index + 1] == ["-c"]:
+        index += 2
+    command = args[index:]
     overrides = overrides or {}
     if command[0] == "commit-tree" and ("git", "commit") in overrides:
         return overrides[("git", "commit")]
@@ -195,6 +200,8 @@ class FakeRunner:
                 f"worktree {cwd.resolve()}\0HEAD {BASE_OID}\0branch refs/heads/main\0\0",
             )
         if args[:2] == ["git", "ls-tree"]:
+            if args[2:3] == ["-z"]:
+                return CommandResult(0, "")
             return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "rev-parse"]:
             return self._results.get(
@@ -257,6 +264,11 @@ def _plan(tmp_path: Path, applied: list[Path], **overrides) -> ExecutionPlan:
             ).stdout.strip()
             or BASE_OID
         )
+
+    def apply_fixture(path):
+        applied.append(path)
+        (path / "AGENTS.md").write_text("generated")
+
     defaults = dict(
         repo_path=tmp_path,
         default_branch="main",
@@ -264,7 +276,7 @@ def _plan(tmp_path: Path, applied: list[Path], **overrides) -> ExecutionPlan:
         commit_message="docs: refresh managed context block",
         pr_title="docs: refresh managed context block",
         pr_body="Automated context improvement.",
-        apply_change=lambda path: applied.append(path),
+        apply_change=apply_fixture,
         has_git=True,
         repo_full_name="owner/Repo",
         checkout_head=head,
@@ -827,7 +839,7 @@ def test_context_pr_never_inspects_dirty_worktree(tmp_path: Path) -> None:
         _approved(), _plan(tmp_path, applied), dry_run=True, runner=runner
     )
     assert result.outcome == "dry-run"
-    assert applied == []
+    assert len(applied) == 1 and applied[0] != tmp_path and not applied[0].exists()
     assert not any("status" in args for args in runner.command_args)
 
 
@@ -929,23 +941,11 @@ def test_context_pr_dry_run_is_default_and_mutates_nothing(tmp_path: Path) -> No
         _approved(), _plan(tmp_path, applied), runner=runner
     )  # no dry_run arg
     assert result.outcome == "dry-run"
-    assert applied == []
-    # Only read-only destination and base checks ran; no planned commands ran.
-    assert runner.command_args == [
-        ["git", "remote", "get-url", "--push", "--all", "origin"],
-        ["git", "remote", "get-url", "--all", "origin"],
-        ["git", "rev-parse", "HEAD", "refs/remotes/origin/main"],
-        [
-            "git",
-            "ls-tree",
-            "--name-only",
-            "-z",
-            BASE_OID,
-            "--",
-            "CLAUDE.md",
-            "AGENTS.md",
-        ],
-    ]
+    assert len(applied) == 1 and applied[0] != tmp_path and not applied[0].exists()
+    assert not any(
+        "-w" in args or "commit-tree" in args or "push" in args
+        for args in runner.command_args
+    )
     assert any("gh pr create" in cmd for cmd in result.commands)
     assert any("commit-tree" in cmd for cmd in result.commands)
 
@@ -1226,7 +1226,14 @@ def test_private_render_preserves_checkout_name(tmp_path: Path) -> None:
     seen = []
     result = execute_context_pr(
         _approved(),
-        _plan(repo, [], apply_change=lambda path: seen.append(path.name)),
+        _plan(
+            repo,
+            [],
+            apply_change=lambda path: (
+                seen.append(path.name),
+                (path / "AGENTS.md").write_text("generated"),
+            ),
+        ),
         dry_run=False,
         runner=FakeRunner(),
     )
@@ -1257,7 +1264,14 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
             return CommandResult(0, "https://github.com/owner/Repo.git\n")
         return CommandResult(0, "")
 
-    plan = _plan(tmp_path, [], apply_change=lambda path: order.append("APPLY"))
+    plan = _plan(
+        tmp_path,
+        [],
+        apply_change=lambda path: (
+            order.append("APPLY"),
+            (path / "AGENTS.md").write_text("generated"),
+        ),
+    )
     with pytest.raises(ProposalPublicationUncertain, match="reconcile"):
         execute_context_pr(_approved(), plan, dry_run=False, runner=record_runner)
     assert "git checkout" not in order
@@ -2392,3 +2406,26 @@ def test_reviewed_context_plan_rejects_changed_render_before_git_write(
     assert not any(
         "-w" in args or "commit-tree" in args for args in runner.command_args
     )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_standalone_unchanged_context_skips_without_reservation(
+    tmp_path, monkeypatch, dry_run
+):
+    from github_repo_auditor import automation_executor as executor
+
+    monkeypatch.setattr(
+        executor, "_render_context_bytes", lambda *a: (b"existing", "100644")
+    )
+    monkeypatch.setattr(executor, "_context_matches_base", lambda *a: True)
+    runner = FakeRunner()
+    result = execute_context_pr(
+        _approved(),
+        _plan(tmp_path, []),
+        dry_run=dry_run,
+        runner=runner,
+        before_mutation=lambda: pytest.fail("must not reserve"),
+    )
+    assert result.outcome == "skipped"
+    assert result.plan_sha256 is None
+    assert not any("push" in args or "-w" in args for args in runner.command_args)

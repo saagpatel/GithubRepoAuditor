@@ -2710,9 +2710,12 @@ def _main(bound_argv: list[str] | None = None) -> None:
         return
 
     _prepare_reckoning_export(args, parser)
-    from github_repo_auditor.refresh_directory import pin_refresh_history
+    from github_repo_auditor.refresh_directory import (
+        guard_refresh_report_outputs,
+        pin_refresh_history,
+    )
 
-    with pin_refresh_history():
+    with pin_refresh_history(), guard_refresh_report_outputs():
         _run_main_audit_cycle(args, config_inspection)
 
 

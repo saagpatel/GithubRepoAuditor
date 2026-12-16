@@ -100,31 +100,40 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
     """
     dest = history_dir / report_path.name
     from github_repo_auditor.refresh_directory import (
-        RefreshOutputUncertain,
+        publish_refresh_outputs,
+        publication_exists,
         publication_read,
         refresh_history,
-        replace_refresh_and_sync,
-        stage_refresh_bytes,
     )
 
     if refresh_history() is not None:
-        staged = stage_refresh_bytes(
-            dest, publication_read(report_path), metadata_source=report_path
+        index_path = history_dir / "index.json"
+        index_bytes = (
+            publication_read(index_path) if publication_exists(index_path) else None
         )
-        replace_refresh_and_sync(staged, dest)
+        report_bytes = publication_read(report_path)
+        index = _build_history_index(
+            report_path,
+            history_dir,
+            strict=True,
+            index_text=index_bytes.decode("utf-8") if index_bytes is not None else None,
+            report_text=report_bytes.decode("utf-8"),
+        )
+        publish_refresh_outputs(
+            [
+                (dest, report_bytes, report_path),
+                (
+                    history_dir / "index.json",
+                    json.dumps(index, indent=2).encode(),
+                    None,
+                ),
+            ],
+            expected_inputs={index_path: index_bytes, report_path: report_bytes},
+        )
     else:
         history_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(report_path, dest)
-
-    # Update the history index
-    try:
         _update_index(dest, history_dir)
-    except (OSError, ValueError) as error:
-        if refresh_history() is not None:
-            raise RefreshOutputUncertain(
-                "Archived report was replaced but its index update is uncertain."
-            ) from error
-        raise
 
     return dest
 
@@ -346,13 +355,49 @@ def load_complexity_trends(output_dir: Path) -> dict[str, list[dict]]:
     return trends
 
 
-def _update_index(report_path: Path, history_dir: Path) -> None:
-    """Add an entry to the history index."""
-    index_path = history_dir / "index.json"
-    index = load_history_index(history_dir)
+def _build_history_index(
+    report_path: Path,
+    history_dir: Path,
+    *,
+    strict: bool = False,
+    index_text: str | None = None,
+    report_text: str | None = None,
+) -> list[dict]:
+    """Build the next index, validating existing evidence before mutation."""
+    if strict and index_text is not None:
+        from github_repo_auditor.strict_json import load_unique_json
+
+        index = load_unique_json(index_text)
+        if not isinstance(index, list) or any(
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("filename"), str)
+            or not entry["filename"]
+            or entry["filename"] in {".", ".."}
+            or Path(entry["filename"]).name != entry["filename"]
+            or ("generated_at" in entry and not isinstance(entry["generated_at"], str))
+            for entry in index
+        ):
+            raise ValueError(
+                "Existing history index is malformed; reconcile before writing."
+            )
+        if len({entry["filename"] for entry in index}) != len(index):
+            raise ValueError("Existing history index has duplicate filenames.")
+    elif strict:
+        index = []
+    else:
+        index = load_history_index(history_dir)
 
     try:
-        data = json.loads(_history_read(report_path))
+        if strict:
+            from github_repo_auditor.strict_json import load_unique_json
+
+            if report_text is None:
+                raise ValueError("Missing report snapshot.")
+            data = load_unique_json(report_text)
+        else:
+            data = json.loads(_history_read(report_path))
+        if strict and not isinstance(data, dict):
+            raise ValueError("Report must be a JSON object before archiving.")
         entry = {
             "filename": report_path.name,
             "generated_at": data.get("generated_at", ""),
@@ -361,6 +406,8 @@ def _update_index(report_path: Path, history_dir: Path) -> None:
             "tier_distribution": data.get("tier_distribution", {}),
         }
     except (json.JSONDecodeError, OSError):
+        if strict:
+            raise
         entry = {
             "filename": report_path.name,
             "archived_at": datetime.now(timezone.utc).isoformat(),
@@ -372,8 +419,13 @@ def _update_index(report_path: Path, history_dir: Path) -> None:
 
     # Keep sorted by date, most recent first
     index.sort(key=lambda e: e.get("generated_at", ""), reverse=True)
+    return index
 
-    _history_write(index_path, json.dumps(index, indent=2))
+
+def _update_index(report_path: Path, history_dir: Path) -> None:
+    """Add an entry to the history index."""
+    index = _build_history_index(report_path, history_dir)
+    _history_write(history_dir / "index.json", json.dumps(index, indent=2))
 
 
 # ── Fingerprints for incremental audits ──────────────────────────────

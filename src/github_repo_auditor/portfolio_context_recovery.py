@@ -493,32 +493,49 @@ def _merge_catalog_seeds_locked(
         and hashlib.sha256(content.encode()).hexdigest() == identity[2]
     ):
         return None
-    with private_replacement_file(catalog_path.parent) as (fd, directory_fd):
-        encoded = content.encode("utf-8")
-        with os.fdopen(fd, "wb", closefd=False) as stream:
-            stream.write(encoded)
-            stream.flush()
-            metadata = copy_replacement_metadata(catalog_path, stream.fileno())
-            os.fsync(stream.fileno())
-        if _catalog_snapshot(catalog_path)[1] != identity:
-            raise ValueError("Portfolio catalog changed while preparing the update.")
-        if before_write is not None:
-            before_write()
-        from github_repo_auditor.queue_directory import verify_pinned_queue_directory
-
-        verify_pinned_queue_directory()
-        if _catalog_snapshot(catalog_path)[1] != identity:
-            raise OSError(
-                "Portfolio catalog changed before replacement; reconcile before retrying."
+    replaced = False
+    try:
+        with private_replacement_file(catalog_path.parent) as (fd, directory_fd):
+            encoded = content.encode("utf-8")
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(encoded)
+                stream.flush()
+                metadata = copy_replacement_metadata(catalog_path, stream.fileno())
+                os.fsync(stream.fileno())
+            if _catalog_snapshot(catalog_path)[1] != identity:
+                raise ValueError(
+                    "Portfolio catalog changed while preparing the update."
+                )
+            if before_write is not None:
+                before_write()
+            from github_repo_auditor.queue_directory import (
+                verify_pinned_queue_directory,
             )
-        verify_replacement_metadata(catalog_path, metadata)
-        os.replace("replacement", catalog_path, src_dir_fd=directory_fd)
-        directory_fd = os.open(catalog_path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-        return hashlib.sha256(encoded).hexdigest()
+
+            verify_pinned_queue_directory()
+            if _catalog_snapshot(catalog_path)[1] != identity:
+                raise OSError(
+                    "Portfolio catalog changed before replacement; reconcile before retrying."
+                )
+            verify_replacement_metadata(catalog_path, metadata)
+            os.replace("replacement", catalog_path, src_dir_fd=directory_fd)
+            replaced = True
+            directory_fd = os.open(catalog_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            return hashlib.sha256(encoded).hexdigest()
+    except (OSError, ValueError) as error:
+        if replaced:
+            from github_repo_auditor.automation_executor import (
+                ProposalPublicationUncertain,
+            )
+
+            raise ProposalPublicationUncertain(
+                "Catalog was replaced but durability is uncertain; reconcile before retrying."
+            ) from error
+        raise
 
 
 def _catalog_snapshot(
