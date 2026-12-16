@@ -371,6 +371,7 @@ def _merge_catalog_seeds(
     seeds: dict[str, dict[str, str]],
     *,
     before_write: Callable[[], None] | None = None,
+    catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
 ) -> None:
     if yaml is None:
         raise ValueError("YAML support is required to update the portfolio catalog")
@@ -381,7 +382,12 @@ def _merge_catalog_seeds(
     if not catalog_path.parent.is_dir():
         raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
     with proposal_queue_lock(catalog_path) as (catalog_path, _):
-        _merge_catalog_seeds_locked(catalog_path, seeds, before_write=before_write)
+        _merge_catalog_seeds_locked(
+            catalog_path,
+            seeds,
+            before_write=before_write,
+            catalog_projects=catalog_projects,
+        )
 
 
 def _merge_catalog_seeds_locked(
@@ -389,6 +395,7 @@ def _merge_catalog_seeds_locked(
     seeds: dict[str, dict[str, str]],
     *,
     before_write: Callable[[], None] | None,
+    catalog_projects: list[tuple[bool, dict[str, str]]] | None,
 ) -> None:
     assert yaml is not None
     from github_repo_auditor.portfolio_catalog import _normalize_key, load_catalog_yaml
@@ -428,6 +435,11 @@ def _merge_catalog_seeds_locked(
             if not isinstance(raw_aliases, list):
                 raise ValueError("Portfolio catalog aliases must be a list")
             aliases.update(_normalize_key(str(alias)) for alias in raw_aliases)
+    seed_keys = [_normalize_key(key) for key in seeds]
+    if len(set(seed_keys)) != len(seed_keys):
+        raise ValueError(
+            "Portfolio catalog seed targets have duplicate normalized keys"
+        )
     for repo_key, seed in seeds.items():
         normalized = _normalize_key(repo_key)
         if normalized in aliases:
@@ -449,6 +461,29 @@ def _merge_catalog_seeds_locked(
             if value and not existing.get(field_name):
                 existing[field_name] = value
         repos[actual_key] = existing
+    if catalog_projects is not None:
+        from github_repo_auditor.portfolio_catalog import (
+            _normalize_repo_entries,
+            catalog_entry_for_repo,
+        )
+
+        errors: list[str] = []
+        normalized_repos = _normalize_repo_entries(repos, {}, errors, [])
+        if errors:
+            raise ValueError(f"Invalid portfolio catalog: {errors[0]}")
+        updated_keys = {
+            _normalize_key(normalized_keys.get(key, original))
+            for key, original in zip(seed_keys, seeds)
+        }
+        for approved, metadata in catalog_projects:
+            match = catalog_entry_for_repo(metadata, {"repos": normalized_repos})
+            matched_key = _normalize_key(str(match.get("catalog_key") or ""))
+            if (approved and matched_key not in updated_keys) or (
+                not approved and matched_key in updated_keys
+            ):
+                raise ValueError(
+                    "Portfolio catalog update resolves to an unapproved or ambiguous project"
+                )
     content = yaml.safe_dump(data, sort_keys=False)
     mode = stat.S_IMODE(catalog_path.stat().st_mode) if exists else 0o600
     fd, temporary = tempfile.mkstemp(

@@ -359,6 +359,18 @@ def test_catalog_seed_updates_existing_normalized_key(tmp_path: Path) -> None:
     assert repos[" repo "]["path_confidence"] == "high"
 
 
+def test_catalog_bulk_seed_rejects_new_normalized_collisions(tmp_path: Path) -> None:
+    from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
+
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    with pytest.raises(ValueError, match="duplicate normalized"):
+        _merge_catalog_seeds(
+            catalog, {"Alpha": {"owner": "a"}, "alpha": {"owner": "b"}}
+        )
+    assert catalog.read_text() == "repos: {}\n"
+
+
 def test_executors_reject_approval_for_a_different_action(tmp_path: Path) -> None:
     runner = FakeRunner()
     callback_calls = []

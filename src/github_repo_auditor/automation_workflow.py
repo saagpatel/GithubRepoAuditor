@@ -280,7 +280,11 @@ def _execute_approved_proposals_locked(
             if proposal_bytes is not None
             else load_proposals(proposals_path)
         )
-    if proposals_path.resolve() == catalog_path.resolve() and any(
+    try:
+        same_catalog = proposals_path.samefile(catalog_path)
+    except FileNotFoundError:
+        same_catalog = proposals_path.resolve() == catalog_path.resolve()
+    if same_catalog and any(
         proposal.action_type == ACTION_CATALOG_SEED
         for proposal in executable_proposals(proposals)
     ):
@@ -323,6 +327,7 @@ def _execute_approved_proposals_locked(
                 runner=runner,
                 branch_prefix=branch_prefix,
                 default_branch=default_branch,
+                snapshot=snapshot,
                 before_mutation=(None if dry_run else reserve_before_mutation),
             )
         except (
@@ -495,6 +500,7 @@ def _dispatch_proposal(
     runner: CommandRunner,
     branch_prefix: str,
     default_branch: str,
+    snapshot: PortfolioTruthSnapshot,
     before_mutation: Callable[[], None] | None,
 ) -> ExecutionResult:
     """Route one APPROVED proposal to the right executor entry point.
@@ -537,6 +543,18 @@ def _dispatch_proposal(
             seeds=build_catalog_seeds_for(project),
             dry_run=dry_run,
             before_mutation=before_mutation,
+            catalog_projects=[
+                (
+                    candidate is project,
+                    {
+                        "name": candidate.identity.display_name,
+                        "full_name": candidate.identity.repo_full_name
+                        or candidate.identity.display_name,
+                        "path": candidate.identity.path,
+                    },
+                )
+                for candidate in snapshot.projects
+            ],
         )
 
     return ExecutionResult(

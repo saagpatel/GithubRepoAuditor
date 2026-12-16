@@ -257,6 +257,73 @@ def test_catalog_seed_rejects_case_equivalent_project_names(tmp_path: Path) -> N
     assert not list((tmp_path / "private-state").rglob("*.use"))
 
 
+def test_catalog_seed_rejects_alias_used_by_another_project(tmp_path: Path) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    catalog = tmp_path / "catalog.yaml"
+    original = "repos:\n  Alpha:\n    aliases: [Beta]\n"
+    catalog.write_text(original)
+    _write(
+        queue,
+        _proposal(
+            action_type=ACTION_CATALOG_SEED,
+            display_name="Alpha",
+            repo_full_name="owner/Alpha",
+        ),
+    )
+    result = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(display_name="Alpha", path="Alpha", repo_full_name="owner/Alpha"),
+            _project(display_name="Beta", path="Beta", repo_full_name="owner/Beta"),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=catalog,
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )[0]
+    assert result.outcome == "failed"
+    assert catalog.read_text() == original
+    assert not list((tmp_path / "private-state").rglob("*.use"))
+
+
+def test_unhashable_catalog_key_does_not_lose_successful_sibling(
+    tmp_path: Path,
+) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    catalog = tmp_path / "catalog.yaml"
+    original = "repos:\n  ? [invalid, key]\n  : value\n"
+    catalog.write_text(original)
+    (tmp_path / "MyRepo").mkdir()
+    _write(
+        queue,
+        _proposal(),
+        _proposal(
+            action_type=ACTION_CATALOG_SEED,
+            display_name="Cat",
+            repo_full_name="owner/Cat",
+        ),
+    )
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(
+            _project(),
+            _project(display_name="Cat", path="Cat", repo_full_name="owner/Cat"),
+        ),
+        workspace_root=tmp_path,
+        catalog_path=catalog,
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+    assert [result.outcome for result in results] == ["applied", "failed"]
+    assert catalog.read_text() == original
+    assert [proposal.status for proposal in load_proposals(queue)] == [
+        STATUS_EXECUTED,
+        STATUS_APPROVED,
+    ]
+
+
 @pytest.mark.parametrize("alias", [False, True])
 def test_queue_and_catalog_cannot_share_lock(
     tmp_path: Path, monkeypatch, alias: bool
@@ -273,6 +340,24 @@ def test_queue_and_catalog_cannot_share_lock(
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow._dispatch_proposal", no_dispatch
     )
+    with pytest.raises(ValueError, match="distinct files"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=catalog,
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
+
+
+def test_case_variant_queue_and_catalog_cannot_share_lock(tmp_path: Path) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal(action_type=ACTION_CATALOG_SEED))
+    catalog = tmp_path / "PENDING-PROPOSALS.JSON"
+    if not catalog.exists() or not queue.samefile(catalog):
+        pytest.skip("filesystem is case sensitive")
     with pytest.raises(ValueError, match="distinct files"):
         execute_approved_proposals(
             proposals_path=queue,

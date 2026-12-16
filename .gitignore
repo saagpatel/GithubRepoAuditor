@@ -14,6 +14,8 @@ output/.badge-gist-id
 output/.github-security-coverage-latest.json.lock
 # Stable flock inode used to serialize portfolio truth publishers.
 output/.portfolio-truth-latest.json.lock
+output/.pending-proposals.json.lock
+config/.portfolio-catalog.yaml.lock
 # Local run output written by PortfolioCommandCenter before truth publication.
 output/pcc-auditor-run.log
 output/doc-truth-up-*

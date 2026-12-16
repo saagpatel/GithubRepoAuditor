@@ -368,6 +368,7 @@ def execute_catalog_seed(
     dry_run: bool = True,
     apply_seeds: Callable[[Path, dict[str, dict[str, str]]], None] | None = None,
     before_mutation: Callable[[], None] | None = None,
+    catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
 ) -> ExecutionResult:
     """Apply catalog seed updates for an APPROVED proposal (local + reversible)."""
     require_approved(proposal, expected_action=ACTION_CATALOG_SEED)  # hard gate
@@ -388,7 +389,12 @@ def execute_catalog_seed(
     if apply_seeds is None:
         from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
 
-        _merge_catalog_seeds(catalog_path, seeds, before_write=before_mutation)
+        _merge_catalog_seeds(
+            catalog_path,
+            seeds,
+            before_write=before_mutation,
+            catalog_projects=catalog_projects,
+        )
     else:
         if before_mutation is not None:
             before_mutation()

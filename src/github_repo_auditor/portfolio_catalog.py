@@ -69,6 +69,15 @@ def load_catalog_yaml(raw: str) -> Any:
         mapping: dict[Any, Any] = {}
         for key_node, value_node in node.value:
             key = loader.construct_object(key_node, deep=deep)
+            try:
+                hash(key)
+            except TypeError as error:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable mapping key",
+                    key_node.start_mark,
+                ) from error
             if key in mapping:
                 raise yaml.constructor.ConstructorError(
                     "while constructing a mapping",
