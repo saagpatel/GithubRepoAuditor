@@ -175,9 +175,10 @@ def test_bound_group_rechecks_inputs_between_replacements(tmp_path, monkeypatch)
     replace = refresh.publication_replace
 
     def change_after_first(staged, target):
-        replace(staged, target)
+        binding = replace(staged, target)
         if target == first:
             source.write_bytes(b"new input")
+        return binding
 
     monkeypatch.setattr(refresh, "publication_replace", change_after_first)
     with (

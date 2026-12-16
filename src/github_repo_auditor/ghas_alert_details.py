@@ -276,7 +276,11 @@ def fetch_bound_ghas_evidence(audits: list[dict], *, token: str | None, session=
                     url, params=params, timeout=30, allow_redirects=False
                 ),
                 f"{GITHUB_API_BASE_URL}/repositories/{metadata['repository_id']}/{endpoint}/alerts",
-                {"state": "open", "per_page": "100"},
+                {
+                    "state": "open",
+                    "per_page": "100",
+                    **({"hide_secret": "true"} if kind == "secret_scanning" else {}),
+                },
                 unavailable=True,
             )
             buckets = (

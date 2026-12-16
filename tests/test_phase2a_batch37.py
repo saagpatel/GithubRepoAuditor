@@ -208,7 +208,7 @@ def test_archive_partial_failure_is_uncertain(tmp_path, monkeypatch, failure):
             def fail_index(source, target):
                 if target.name == "index.json":
                     raise OSError("index")
-                original(source, target)
+                return original(source, target)
 
             monkeypatch.setattr(
                 refresh,

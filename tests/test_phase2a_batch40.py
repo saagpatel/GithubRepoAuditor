@@ -143,7 +143,7 @@ def test_bound_burndown_partial_write_exits_79(tmp_path, monkeypatch, capsys):
     def replace(source, target):
         if target == js:
             raise OSError("second replacement failed")
-        original(source, target)
+        return original(source, target)
 
     monkeypatch.setattr(refresh, "publication_replace", replace)
     monkeypatch.setattr(

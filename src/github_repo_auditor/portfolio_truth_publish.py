@@ -62,8 +62,6 @@ from github_repo_auditor.project_registry import (
 )
 from github_repo_auditor.refresh_directory import (
     RefreshOutputUncertain,
-    publication_access_fingerprint,
-    publication_file_identity,
     publication_exists,
     publication_location,
     publication_read,
@@ -728,11 +726,42 @@ def _publish_portfolio_truth_locked(
                 f"receipt={declared_prior_truth_sha256!r}; "
                 f"observed={prior_security_evidence.content_sha256!r}."
             )
+    # The registry can be both discovery input and publication target. Select
+    # its bytes before discovery, and retain that exact authority throughout.
+    from github_repo_auditor.refresh_directory import (
+        capture_publication_binding,
+        publication_key,
+        verify_publication_binding,
+    )
+    from github_repo_auditor.portfolio_truth_sources import parse_legacy_registry_rows
+
+    bound = refresh_directory() is not None
+    markdown_bindings = (
+        {
+            path: capture_publication_binding(path)
+            for path in (registry_output, portfolio_report_output)
+        }
+        if bound
+        else {}
+    )
+    legacy_binding = (
+        capture_publication_binding(legacy_registry_path)
+        if bound and legacy_registry_path is not None
+        else None
+    )
+    legacy_rows_override = (
+        parse_legacy_registry_rows(
+            (legacy_binding[2] or b"").decode("utf-8", errors="replace")
+        )
+        if legacy_binding is not None
+        else None
+    )
     try:
         build_result = build_portfolio_truth_snapshot(
             workspace_root=workspace_root,
             catalog_path=catalog_path,
             legacy_registry_path=legacy_registry_path,
+            legacy_rows_override=legacy_rows_override,
             include_notion=include_notion,
             notion_context_fallback=notion_context_fallback,
             release_count_by_name=release_count_by_name,
@@ -852,44 +881,27 @@ def _publish_portfolio_truth_locked(
         portfolio_report_output: report_markdown,
         project_registry_path: project_registry_json,
     }
-    # Bind all Markdown decisions, including absence, to the first observation.
-    # A later staging pass must never adopt an intervening operator edit.
-    markdown_bindings = {}
     rendered_markdown = {
         registry_output: registry_markdown,
         portfolio_report_output: report_markdown,
     }
     changed = {snapshot_path: True, latest_path: True, project_registry_path: True}
     for path, content in rendered_markdown.items():
-        if refresh_directory() is None:
+        if not bound:
             changed[path] = _content_changed(path, content)
-            continue
-        identity = publication_file_identity(path)
-        original = publication_read(path) if identity is not None else None
-        access = publication_access_fingerprint(path) if identity is not None else None
-        if publication_file_identity(path) != identity:
-            raise PortfolioTruthPublishError(
-                "Markdown target changed during observation."
-            )
-        markdown_bindings[path] = (identity, access, original)
-        changed[path] = original != content.encode("utf-8")
+        else:
+            changed[path] = markdown_bindings[path][2] != content.encode("utf-8")
 
-    def verify_markdown_outputs(*, skipped_only=False):
-        for path, (identity, access, original) in markdown_bindings.items():
-            if skipped_only and changed[path]:
-                continue
-            if publication_file_identity(path) != identity:
-                raise PortfolioTruthPublishError(
-                    "Markdown target changed during publication."
-                )
-            if identity is not None and (
-                publication_read(path) != original
-                or publication_access_fingerprint(path) != access
-                or publication_file_identity(path) != identity
-            ):
-                raise PortfolioTruthPublishError(
-                    "Markdown target changed during publication."
-                )
+    def verify_markdown_outputs():
+        try:
+            for path, binding in markdown_bindings.items():
+                verify_publication_binding(path, binding)
+            if legacy_binding is not None:
+                verify_publication_binding(legacy_registry_path, legacy_binding)
+        except ValueError as error:
+            raise PortfolioTruthPublishError(
+                "Markdown target changed during publication."
+            ) from error
 
     if build_result.cohort_transition is not None:
         targets[cohort_transition_path] = _build_cohort_transition_json(
@@ -961,6 +973,8 @@ def _publish_portfolio_truth_locked(
                 )
             if prior_security_evidence is not None:
                 _verify_prior_security_evidence_current(prior_security_evidence)
+            verify_markdown_outputs()
+            installed_bindings = {}
             for path, staged in temp_files.items():
                 if (
                     path in {registry_output, portfolio_report_output}
@@ -972,9 +986,21 @@ def _publish_portfolio_truth_locked(
                 )
 
                 require_refresh_directory()
-                publication_replace(staged, path)
+                installed = publication_replace(staged, path)
                 _fsync_directory(path.parent)
-            verify_markdown_outputs(skipped_only=True)
+                if bound:
+                    binding = (*installed, targets[path].encode("utf-8"))
+                    installed_bindings[path] = binding
+                    if path in markdown_bindings:
+                        markdown_bindings[path] = binding
+                    # The legacy input may use another spelling of this child.
+                    if legacy_registry_path is not None and publication_key(
+                        legacy_registry_path
+                    ) == publication_key(path):
+                        legacy_binding = binding
+            verify_markdown_outputs()
+            for path, binding in installed_bindings.items():
+                verify_publication_binding(path, binding)
     except BaseException as exc:
         try:
             _recover_interrupted_publication(
@@ -1147,6 +1173,22 @@ def _write_publish_journal(
     def journal_name(path: Path) -> str:
         if pin is not None:
             publication_location(path)
+            workspace = refresh_workspace()
+            if (
+                workspace is not None
+                and workspace[0] != pin[0]
+                and path.is_absolute()
+                and (
+                    path.parent == workspace[0]
+                    or (
+                        path.parent.parent == workspace[0]
+                        and re.fullmatch(
+                            r"\.ghra-publish-[0-9a-f]{32}", path.parent.name
+                        )
+                    )
+                )
+            ):
+                return str(path)
             if path.is_absolute() and path.is_relative_to(pin[0]):
                 return str(path.relative_to(pin[0]))
             return str(path)
@@ -1418,7 +1460,43 @@ def _recover_interrupted_publication_impl(
             # V6 journals may contain absolute output paths. Normalize every
             # role, including private stages and backups, into the same
             # pinned namespace before checking their relationships.
-            if path.is_absolute() and path.is_relative_to(pin[0]):
+            # Older V6 writers could serialize a nested workspace relative
+            # to the output. Re-anchor only paths belonging to the pinned
+            # workspace, including its private stage directories.
+            if (
+                workspace is not None
+                and workspace[0] != pin[0]
+                and not path.is_absolute()
+            ):
+                candidate = pin[0] / path
+                if (
+                    candidate.parent == workspace[0]
+                    and candidate.name
+                    in {"project-registry.md", "PORTFOLIO-AUDIT-REPORT.md"}
+                ) or (
+                    candidate.parent.parent == workspace[0]
+                    and re.fullmatch(
+                        r"\.ghra-publish-[0-9a-f]{32}", candidate.parent.name
+                    )
+                ):
+                    path = candidate
+            if (
+                path.is_absolute()
+                and path.is_relative_to(pin[0])
+                and (
+                    workspace is None
+                    or workspace[0] == pin[0]
+                    or not (
+                        path.parent == workspace[0]
+                        or (
+                            path.parent.parent == workspace[0]
+                            and re.fullmatch(
+                                r"\.ghra-publish-[0-9a-f]{32}", path.parent.name
+                            )
+                        )
+                    )
+                )
+            ):
                 path = path.relative_to(pin[0])
             if path.name in {"", ".", ".."} or ".." in path.parts:
                 raise PortfolioTruthPublishError("Invalid publication journal path.")

@@ -544,11 +544,12 @@ def replace_refresh_and_sync(staged: Path, path: Path) -> None:
     """Publish a staged output, classifying failures after replacement."""
     replaced = False
     try:
-        publication_replace(staged, path)
+        binding = publication_replace(staged, path)
         replaced = True
         publication_sync(path.parent)
         verify_bound_report_input()
         publication_unlink(staged)
+        return binding
     except (OSError, ValueError) as error:
         if replaced:
             raise RefreshOutputUncertain(
@@ -558,6 +559,32 @@ def replace_refresh_and_sync(staged: Path, path: Path) -> None:
     finally:
         if not replaced:
             publication_unlink(staged)
+
+
+def publication_key(path: Path):
+    """Identify a logical child by its pinned parent, independent of spelling."""
+    name, fd = publication_location(path)
+    if fd is None:
+        return str(path)
+    parent = os.fstat(fd)
+    return parent.st_dev, parent.st_ino, name
+
+
+def capture_publication_binding(path: Path):
+    """Capture a pinned file's bytes, identity and access controls, including absence."""
+    identity = publication_file_identity(path)
+    if identity is None:
+        return (None, None, None)
+    content = publication_read(path)
+    access = publication_access_fingerprint(path)
+    if publication_file_identity(path) != identity:
+        raise ValueError("Publication input changed during observation.")
+    return (identity, access, content)
+
+
+def verify_publication_binding(path: Path, binding) -> None:
+    if capture_publication_binding(path) != binding:
+        raise ValueError("Publication input or output changed.")
 
 
 def publish_refresh_outputs(
@@ -579,6 +606,7 @@ def publish_refresh_outputs(
                 )
             )
         inputs = dict(expected_inputs or {})
+        installed = {}
 
         def verify_inputs():
             for path, expected in inputs.items():
@@ -588,11 +616,14 @@ def publish_refresh_outputs(
 
         for (source, target), (_, content, _) in zip(staged, outputs):
             verify_inputs()
-            replace_refresh_and_sync(source, target)
+            identity, access = replace_refresh_and_sync(source, target)
             published = True
+            installed[target] = (identity, access, content)
             if target in inputs:
                 inputs[target] = content
         verify_inputs()
+        for target, binding in installed.items():
+            verify_publication_binding(target, binding)
     except (OSError, ValueError, RuntimeError) as error:
         if published and not isinstance(error, RefreshOutputUncertain):
             raise RefreshOutputUncertain(
@@ -843,6 +874,7 @@ def _verified_file_replace(source: Path, target: Path, *, fingerprint, digest, a
         state = _REPORT_EFFECTS.get()
         if state is not None:
             state[2][target] = installed_identity
+        return installed_identity, access
     except (OSError, ValueError) as error:
         if replaced:
             raise RefreshOutputUncertain(
@@ -884,10 +916,11 @@ def publication_replace(source: Path, target: Path) -> None:
     access = publication_access_fingerprint(source)
     verify_bound_report_input()
     verify_report_destination(target)
-    _verified_file_replace(
+    binding = _verified_file_replace(
         source, target, fingerprint=fingerprint, digest=digest, access=access
     )
     staged.pop(source, None)
+    return binding
 
 
 def restore_verified_backup(

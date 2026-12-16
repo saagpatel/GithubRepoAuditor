@@ -882,6 +882,11 @@ def load_legacy_registry_rows(path: Path | None) -> dict[str, dict[str, str]]:
             return {}
         content = path.read_text(errors="replace")
 
+    return parse_legacy_registry_rows(content)
+
+
+def parse_legacy_registry_rows(content: str) -> dict[str, dict[str, str]]:
+    """Parse the exact registry bytes selected by the caller."""
     rows: dict[str, dict[str, str]] = {}
     section = ""
     header: list[str] = []

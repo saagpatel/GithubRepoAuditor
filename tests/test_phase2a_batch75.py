@@ -253,8 +253,9 @@ def test_installed_report_cannot_adopt_editor_inode(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("writer_absolute", [False, True])
 @pytest.mark.parametrize("reader_absolute", [False, True])
+@pytest.mark.parametrize("layout", ["disjoint", "nested", "same"])
 def test_journal_recovers_with_equivalent_output_paths(
-    tmp_path, monkeypatch, writer_absolute, reader_absolute
+    tmp_path, monkeypatch, writer_absolute, reader_absolute, layout
 ):
     from pathlib import Path
 
@@ -262,9 +263,14 @@ def test_journal_recovers_with_equivalent_output_paths(
     from github_repo_auditor import refresh_directory as refresh
     from github_repo_auditor.local_identity import local_project_identity
 
-    out, workspace = tmp_path / "out", tmp_path / "workspace"
+    out = tmp_path / "out"
     out.mkdir()
-    workspace.mkdir()
+    workspace = {
+        "disjoint": tmp_path / "workspace",
+        "nested": out / "workspace",
+        "same": out,
+    }[layout]
+    workspace.mkdir(exist_ok=True)
     monkeypatch.chdir(out)
     ident = local_project_identity(str(out.resolve()))
     token = ":".join(ident[k] for k in ("device", "inode", "birth_ns"))
@@ -295,6 +301,22 @@ def test_journal_recovers_with_equivalent_output_paths(
             production=True,
         )
         refresh.publication_replace(stages[targets[0]], targets[0])
+    if layout == "nested" and writer_absolute:
+        # Earlier V6 writers could store workspace children relative to output.
+        import json
+
+        journal = out / publish._PUBLISH_JOURNAL_NAME
+        data = json.loads(journal.read_bytes())
+        for row in data["targets"]:
+            for role in ("target", "staged", "backup"):
+                value = row[role]
+                if (
+                    value
+                    and Path(value).is_absolute()
+                    and Path(value).is_relative_to(workspace)
+                ):
+                    row[role] = str(Path(value).relative_to(out))
+        journal.write_text(json.dumps(data))
     with refresh.pin_refresh_directory(token), refresh.pin_refresh_workspace(workspace):
         publish._recover_interrupted_publication(
             read,
@@ -319,3 +341,127 @@ def test_isolated_git_publication_disables_redirects(tmp_path):
         check=True,
     )
     assert result.stdout.strip() == "false"
+
+
+def test_registry_edit_after_discovery_is_preserved(tmp_path, monkeypatch):
+    import subprocess
+    from datetime import datetime, timezone
+
+    from github_repo_auditor import portfolio_truth_publish as publish
+    from github_repo_auditor import refresh_directory as refresh
+    from github_repo_auditor.local_identity import local_project_identity
+
+    workspace, output = tmp_path / "workspace", tmp_path / "output"
+    repo = workspace / "sample"
+    repo.mkdir(parents=True)
+    output.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "README.md").write_text("Sample")
+    monkeypatch.setattr(
+        publish,
+        "load_source_paths",
+        lambda _: dict(bridge_db=None, notion_snapshot=None, memory_dir=None),
+    )
+    registry = workspace / "project-registry.md"
+    options = dict(
+        workspace_root=workspace,
+        output_dir=output,
+        registry_output=registry,
+        portfolio_report_output=workspace / "PORTFOLIO-AUDIT-REPORT.md",
+        legacy_registry_path=registry,
+        catalog_path=tmp_path / "missing.yaml",
+        include_notion=False,
+        now=datetime(2026, 12, 16, tzinfo=timezone.utc),
+    )
+    publish.publish_portfolio_truth(**options)
+    original = publish.build_portfolio_truth_snapshot
+
+    def edit_after_discovery(**kwargs):
+        result = original(**kwargs)
+        registry.write_bytes(b"operator edit")
+        return result
+
+    monkeypatch.setattr(publish, "build_portfolio_truth_snapshot", edit_after_discovery)
+    ident = local_project_identity(str(output.resolve()))
+    token = ":".join(ident[k] for k in ("device", "inode", "birth_ns"))
+    monkeypatch.chdir(output)
+    with refresh.pin_refresh_directory(token), refresh.pin_refresh_workspace(workspace):
+        with pytest.raises(
+            publish.PortfolioTruthPublishError, match="Markdown target changed"
+        ):
+            publish.publish_portfolio_truth(**options)
+    assert registry.read_bytes() == b"operator edit"
+
+
+def test_group_preserves_edited_first_output_and_reports_uncertainty(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    from github_repo_auditor import refresh_directory as refresh
+    from github_repo_auditor.local_identity import local_project_identity
+
+    monkeypatch.chdir(tmp_path)
+    ident = local_project_identity(str(tmp_path.resolve()))
+    token = ":".join(ident[k] for k in ("device", "inode", "birth_ns"))
+    first, second = Path("report.md"), Path("report.json")
+    first.write_bytes(b"old")
+    second.write_bytes(b"old")
+    replace = refresh.publication_replace
+
+    def edit_during_second(stage, target):
+        result = replace(stage, target)
+        if target == second:
+            first.write_bytes(b"operator edit")
+        return result
+
+    monkeypatch.setattr(refresh, "publication_replace", edit_during_second)
+    with (
+        refresh.pin_refresh_directory(token),
+        pytest.raises(refresh.RefreshOutputUncertain),
+    ):
+        refresh.publish_refresh_outputs([(first, b"new", None), (second, b"new", None)])
+    assert first.read_bytes() == b"operator edit"
+    assert second.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("hide", ["true", "false", None])
+def test_secret_pagination_requires_hidden_secrets(hide):
+    import json
+
+    calls = []
+
+    def get(url, params, **kwargs):
+        calls.append((url, params))
+        if "secret-scanning" not in url:
+            return SimpleNamespace(status_code=200, content=b"[]", headers={})
+        if len([u for u, _ in calls if "secret-scanning" in u]) == 1:
+            query = "state=open&per_page=100&page=2"
+            if hide is not None:
+                query += "&hide_secret=" + hide
+            return SimpleNamespace(
+                status_code=200,
+                content=b"[]",
+                headers={"Link": f'<{url}?{query}>; rel="next"'},
+            )
+        return SimpleNamespace(
+            status_code=200,
+            content=json.dumps([{"state": "open", "number": 1}]).encode(),
+            headers={},
+        )
+
+    audits = [
+        {"metadata": {"name": "repo", "full_name": "owner/repo", "repository_id": 123}}
+    ]
+    if hide == "true":
+        result = fetch_bound_ghas_evidence(
+            audits, token="synthetic", session=SimpleNamespace(get=get)
+        )
+        assert result["repo"]["secret_scanning"]["open"] == 1
+    else:
+        with pytest.raises(ValueError, match="scope"):
+            fetch_bound_ghas_evidence(
+                audits, token="synthetic", session=SimpleNamespace(get=get)
+            )
+    secret_calls = [(url, params) for url, params in calls if "secret-scanning" in url]
+    assert secret_calls[0][1]["hide_secret"] == "true"

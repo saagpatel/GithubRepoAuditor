@@ -903,6 +903,7 @@ def build_materialization_context(
     workspace_root: Path,
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
+    legacy_rows_override: dict[str, dict[str, str]] | None = None,
     include_notion: bool = True,
     notion_context_fallback: dict[str, dict[str, str]] | None = None,
     now: datetime | None = None,
@@ -913,7 +914,11 @@ def build_materialization_context(
     """Load catalog, registry, Notion context, and workspace discovery once."""
     now = normalize_report_clock(now or datetime.now(timezone.utc))
     catalog_data = load_portfolio_catalog(catalog_path)
-    legacy_rows = load_legacy_registry_rows(legacy_registry_path)
+    legacy_rows = (
+        legacy_rows_override
+        if legacy_rows_override is not None
+        else load_legacy_registry_rows(legacy_registry_path)
+    )
     notion_context = load_safe_notion_project_context(now=now) if include_notion else {}
     notion_source_mode = str(getattr(notion_context, "source_mode", "live") or "live")
     notion_observed_at = getattr(notion_context, "observed_at", None)
@@ -1009,6 +1014,7 @@ def build_portfolio_truth_snapshot(
     workspace_root: Path,
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
+    legacy_rows_override: dict[str, dict[str, str]] | None = None,
     include_notion: bool = True,
     notion_context_fallback: dict[str, dict[str, str]] | None = None,
     now: datetime | None = None,
@@ -1030,6 +1036,7 @@ def build_portfolio_truth_snapshot(
         workspace_root=workspace_root,
         catalog_path=catalog_path,
         legacy_registry_path=legacy_registry_path,
+        legacy_rows_override=legacy_rows_override,
         include_notion=include_notion,
         notion_context_fallback=notion_context_fallback,
         now=now,
