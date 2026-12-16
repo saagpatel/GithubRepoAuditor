@@ -535,7 +535,6 @@ def test_tampered_approval_isolated_from_valid_proposal_in_same_batch(
 def test_concurrent_apply_serializes_queue_and_dispatches_once(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import github_repo_auditor.automation_workflow as workflow
     from github_repo_auditor.automation_executor import ExecutionResult
 
     (tmp_path / "MyRepo").mkdir()
@@ -548,10 +547,12 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
         time.sleep(0.05)
         return ExecutionResult(proposal.proposal_id, "applied", "ok")
 
-    monkeypatch.setattr(workflow, "execute_context_pr", effect)
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr", effect
+    )
 
     def apply_once():
-        return workflow.execute_approved_proposals(
+        return execute_approved_proposals(
             proposals_path=queue,
             snapshot=_snapshot(_project()),
             workspace_root=tmp_path,
@@ -573,8 +574,6 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
 def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import github_repo_auditor.automation_workflow as workflow
-
     (tmp_path / "MyRepo").mkdir()
     queue = tmp_path / "pending-proposals.json"
     _write(queue, _proposal())
@@ -584,10 +583,12 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
         effects.append(proposal.proposal_id)
         raise OSError("transport failed after remote accepted request")
 
-    monkeypatch.setattr(workflow, "execute_context_pr", effect)
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr", effect
+    )
 
     def apply_once():
-        return workflow.execute_approved_proposals(
+        return execute_approved_proposals(
             proposals_path=queue,
             snapshot=_snapshot(_project()),
             workspace_root=tmp_path,
@@ -610,9 +611,6 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
 def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import github_repo_auditor.automation_proposals as proposals
-    import github_repo_auditor.automation_workflow as workflow
-
     (tmp_path / "MyRepo").mkdir()
     queue = tmp_path / "pending-proposals.json"
     _write(queue, _proposal())
@@ -621,12 +619,13 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
     def fail_sync(_fd):
         raise OSError("simulated fsync failure")
 
-    monkeypatch.setattr(proposals.os, "fsync", fail_sync)
+    monkeypatch.setattr("github_repo_auditor.automation_proposals.os.fsync", fail_sync)
     monkeypatch.setattr(
-        workflow, "execute_context_pr", lambda *args, **kwargs: effects.append(1)
+        "github_repo_auditor.automation_workflow.execute_context_pr",
+        lambda *args, **kwargs: effects.append(1),
     )
 
-    result = workflow.execute_approved_proposals(
+    result = execute_approved_proposals(
         proposals_path=queue,
         snapshot=_snapshot(_project()),
         workspace_root=tmp_path,
