@@ -52,6 +52,7 @@ from github_repo_auditor.automation_proposals import (
     reserve_approval,
     release_approval_reservation,
     proposal_queue_lock,
+    require_bound_queue_path,
     proposal_queue_identity,
     parse_proposals_bytes,
     read_regular_queue_snapshot,
@@ -529,10 +530,15 @@ def execute_approved_proposals(
             default_branch=default_branch,
             expected_catalog_sha256=expected_catalog_sha256,
         )
-    with proposal_queue_lock(proposals_path) as (
+    bound = expected_proposals_sha256 is not None
+    if bound:
+        proposals_path = require_bound_queue_path(proposals_path)
+    with proposal_queue_lock(proposals_path, pinned=bound) as (
         locked_queue_path,
         queue_key,
     ):
+        if bound:
+            require_bound_queue_path(proposals_path)
         if expected_proposals_sha256 is not None:
             payload, proposals, queue_identity = _read_expected_queue_snapshot(
                 locked_queue_path, expected_proposals_sha256
@@ -891,9 +897,11 @@ def _read_expected_queue_snapshot(
 def _capture_expected_proposals(
     proposals_path: Path, expected: str
 ) -> tuple[bytes, list[AutomationProposal]]:
-    payload, proposals, _ = _read_expected_queue_snapshot(
-        proposals_path.resolve(), expected
-    )
+    try:
+        path = require_bound_queue_path(proposals_path)
+    except (OSError, ValueError, ProposalApprovalError) as error:
+        raise ProposalDigestRejected(str(error)) from error
+    payload, proposals, _ = _read_expected_queue_snapshot(path, expected)
     return payload, proposals
 
 

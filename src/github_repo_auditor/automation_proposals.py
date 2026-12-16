@@ -265,6 +265,14 @@ def _approval_lock(root: Path):
         os.close(fd)
 
 
+def require_bound_queue_path(path: Path) -> Path:
+    """Reject aliases before resolving a queue used with a bound approval."""
+    absolute = path.absolute()
+    if absolute != canonical_queue_path(absolute):
+        raise ValueError("Bound proposal queue must use its canonical nonlinked path.")
+    return absolute
+
+
 @contextmanager
 def proposal_queue_lock(queue_path: Path, *, pinned: bool = False):
     # Resolve queue symlinks before selecting the shared lock. A mutation made

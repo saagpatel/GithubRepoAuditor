@@ -394,10 +394,22 @@ def _publish_context_commit(
     object_path = objects.stdout.rstrip("\n")
     if objects.returncode or not Path(object_path).is_absolute() or "\n" in object_path:
         return CommandResult(1, stderr="Could not identify source Git objects.")
+    format_result = runner(["git", "rev-parse", "--show-object-format=storage"], repo)
+    object_format = format_result.stdout.strip()
+    if format_result.returncode or object_format not in {"sha1", "sha256"}:
+        return CommandResult(1, stderr="Could not identify source Git object format.")
     with tempfile.TemporaryDirectory(prefix="ghra-publish-") as temporary:
         git_dir = Path(temporary) / "repo.git"
         init = runner(
-            ["git", "--git-dir", str(git_dir), "init", "--bare", "--template="],
+            [
+                "git",
+                "--git-dir",
+                str(git_dir),
+                "init",
+                "--bare",
+                "--template=",
+                f"--object-format={object_format}",
+            ],
             Path(temporary),
         )
         if init.returncode:

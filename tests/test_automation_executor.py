@@ -124,6 +124,8 @@ COMMIT_OID = "b" * 40
 
 
 def _fake_revision(args):
+    if "--show-object-format=storage" in args:
+        return CommandResult(0, "sha1\n")
     if "--git-path" in args:
         return CommandResult(0, "/tmp/fixture-objects\n")
     if args[-1] == "HEAD^{commit}":
@@ -1214,8 +1216,9 @@ def test_context_pr_isolated_from_original_checkout_changes(
 
 
 @pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
 def test_context_pr_creates_only_new_remote_branch(
-    tmp_path: Path, existing: bool
+    tmp_path: Path, existing: bool, object_format: str
 ) -> None:
     import subprocess
 
@@ -1227,9 +1230,9 @@ def test_context_pr_creates_only_new_remote_branch(
             ["git", *args], cwd=repo, check=True, capture_output=True, text=True
         ).stdout.strip()
 
-    git("init", "--bare", str(remote))
+    git("init", "--bare", f"--object-format={object_format}", str(remote))
     git("--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/main")
-    git("init", "-b", "main")
+    git("init", "-b", "main", f"--object-format={object_format}")
     git("config", "user.name", "Fixture")
     git("config", "user.email", "fixture@example.invalid")
     git("remote", "add", "origin", "git@github.com:owner/Repo.git")

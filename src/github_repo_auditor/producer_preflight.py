@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from github_repo_auditor.git_filter_guard import (
     FILTER_DRIVER_PATTERN,
@@ -135,9 +134,11 @@ class ProducerEvidence:
             ) from exc
         if parsed_verified_at.tzinfo is None:
             raise ValueError("Producer evidence verified_at must include a timezone.")
-        if len(commit) != 40 or any(char not in "0123456789abcdef" for char in commit):
+        if len(commit) not in {40, 64} or any(
+            char not in "0123456789abcdef" for char in commit
+        ):
             raise ValueError(
-                "Producer evidence commit must be a lowercase 40-character SHA."
+                "Producer evidence commit must be a lowercase Git object ID."
             )
         if payload["worktree_clean"] is not True:
             raise ValueError("Producer evidence must declare a clean worktree.")
@@ -344,12 +345,25 @@ def _verified_git_value(
 
 
 def _origin_repository(repo_root: Path) -> str:
-    remote = _git(repo_root, "remote", "get-url", "origin")
-    if remote.startswith("git@") and ":" in remote:
-        path = remote.split(":", 1)[1]
-    else:
-        path = urlparse(remote).path
-    return path.strip("/").removesuffix(".git")
+    raw = _git(repo_root, "config", "--get-all", "remote.origin.url").splitlines()
+    effective = _git(repo_root, "remote", "get-url", "--all", "origin").splitlines()
+    if len(raw) != 1 or raw != effective:
+        raise ValueError("Producer origin must have one unrewritten GitHub URL.")
+    value = raw[0]
+    patterns = (
+        r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+        r"ssh://git@github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+        r"git@github\.com:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+    )
+    match = next(
+        (m for pattern in patterns if (m := re.fullmatch(pattern, value))), None
+    )
+    if match is None:
+        raise ValueError("Producer origin must be a supported GitHub URL.")
+    slug = match[1].removesuffix(".git")
+    if any(part in {".", ".."} for part in slug.split("/")):
+        raise ValueError("Producer origin has an invalid repository identity.")
+    return slug
 
 
 def _git(repo_root: Path, *args: str) -> str:
@@ -414,35 +428,6 @@ def _git(repo_root: Path, *args: str) -> str:
             raise ValueError("Could not inspect producer Git filters.")
         if ambiguous_filter_drivers(drivers.stdout):
             raise ValueError("Producer worktree uses ambiguous Git filter names.")
-        entries = run("ls-files", "--stage", "-z", binary=True).stdout.split(b"\0")
-        if any(entry.startswith(b"160000 ") for entry in entries):
-            raise ValueError("Producer worktree contains unsupported Git submodules.")
-        paths = []
-        for entry in filter(None, entries):
-            metadata, separator, path = entry.partition(b"\t")
-            if not separator or not path or metadata.split()[-1:] != [b"0"]:
-                raise ValueError("Producer index contains unsupported entries.")
-            paths.append(path)
-        for offset in range(0, len(paths), 100):
-            batch = paths[offset : offset + 100]
-            attributes = run(
-                "check-attr",
-                "-z",
-                "filter",
-                "--",
-                *(os.fsdecode(p) for p in batch),
-                binary=True,
-            ).stdout.split(b"\0")
-            if attributes[-1:] != [b""] or len(attributes[:-1]) != 3 * len(batch):
-                raise ValueError("Could not verify producer worktree filters.")
-            for index, path in enumerate(batch):
-                name, attribute, value = attributes[index * 3 : index * 3 + 3]
-                if (
-                    name != path
-                    or attribute != b"filter"
-                    or value not in {b"unspecified", b"unset"}
-                ):
-                    raise ValueError("Producer worktree uses unsupported Git filters.")
         if run("rev-parse", "--show-toplevel").stdout.strip() != str(
             repo_root.resolve()
         ):
@@ -471,10 +456,44 @@ def _git(repo_root: Path, *args: str) -> str:
             GIT_CONFIG_GLOBAL=os.devnull,
             GIT_ATTR_NOSYSTEM="1",
         )
+        object_format = run("rev-parse", "--show-object-format=storage").stdout.strip()
+        if object_format not in {"sha1", "sha256"}:
+            raise ValueError("Unsupported producer Git object format.")
+        info_attributes = Path(
+            run(
+                "rev-parse", "--path-format=absolute", "--git-path", "info/attributes"
+            ).stdout.strip()
+        )
+        if info_attributes.exists() or info_attributes.is_symlink():
+            raise ValueError("Producer Git info attributes require manual handling.")
+        conversion_options: list[str] = []
+        allowed_settings = {
+            "core.autocrlf": {"true", "false", "input"},
+            "core.eol": {"native", "lf", "crlf"},
+            "core.filemode": {"true", "false"},
+            "core.symlinks": {"true", "false"},
+            "core.safecrlf": {"true", "false", "warn"},
+        }
+        for setting, allowed_values in allowed_settings.items():
+            result = run("config", "--get", setting, check=False)
+            if result.returncode not in {0, 1}:
+                raise ValueError("Could not inspect producer Git conversion settings.")
+            if result.returncode == 0:
+                value = result.stdout.strip().lower()
+                if value not in allowed_values:
+                    raise ValueError("Unsupported producer Git conversion setting.")
+                conversion_options.extend(["-c", f"{setting}={value}"])
         with tempfile.TemporaryDirectory(prefix="ghra-status-") as temporary:
             git_dir = Path(temporary) / "repo.git"
             subprocess.run(
-                ["git", "init", "--bare", "--template=", str(git_dir)],
+                [
+                    "git",
+                    "init",
+                    "--bare",
+                    "--template=",
+                    f"--object-format={object_format}",
+                    str(git_dir),
+                ],
                 check=True,
                 capture_output=True,
                 env=isolated_env,
@@ -543,6 +562,77 @@ def _git(repo_root: Path, *args: str) -> str:
                 env=isolated_env,
                 timeout=30,
             ).stdout
+            paths = []
+            for entry in filter(None, entries.split(b"\0")):
+                metadata, separator, path = entry.partition(b"\t")
+                fields = metadata.split()
+                if (
+                    not separator
+                    or not path
+                    or len(fields) != 3
+                    or fields[0] not in {b"100644", b"100755", b"120000"}
+                    or fields[2] != b"0"
+                ):
+                    raise ValueError("Producer index contains unsupported entries.")
+                paths.append(path)
+            for offset in range(0, len(paths), 100):
+                batch = paths[offset : offset + 100]
+                attributes = run(
+                    "check-attr",
+                    "-z",
+                    "filter",
+                    "--",
+                    *(os.fsdecode(p) for p in batch),
+                    binary=True,
+                ).stdout.split(b"\0")
+                if attributes[-1:] != [b""] or len(attributes[:-1]) != 3 * len(batch):
+                    raise ValueError("Could not verify producer worktree filters.")
+                for i, path in enumerate(batch):
+                    name, attribute, value = attributes[i * 3 : i * 3 + 3]
+                    if (
+                        name != path
+                        or attribute != b"filter"
+                        or value not in {b"unspecified", b"unset"}
+                    ):
+                        raise ValueError(
+                            "Producer worktree uses unsupported Git filters."
+                        )
+            # Compare all supported content-conversion attributes with the
+            # source view. Private metadata disables executable filters.
+            attr_names = ("text", "eol", "crlf", "ident", "working-tree-encoding")
+            for offset in range(0, len(paths), 100):
+                batch = paths[offset : offset + 100]
+                names = [os.fsdecode(path) for path in batch]
+                source_attrs = run(
+                    "check-attr", "-z", *attr_names, "--", *names, binary=True
+                ).stdout
+                private_attrs = subprocess.run(
+                    [
+                        "git",
+                        "--git-dir",
+                        str(git_dir),
+                        "--work-tree",
+                        str(repo_root),
+                        "-c",
+                        "core.bare=false",
+                        *conversion_options,
+                        "-c",
+                        f"core.attributesFile={os.devnull}",
+                        "check-attr",
+                        "-z",
+                        *attr_names,
+                        "--",
+                        *names,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    env=isolated_env,
+                    timeout=30,
+                ).stdout
+                if source_attrs != private_attrs:
+                    raise ValueError(
+                        "Producer Git conversion attributes require manual handling."
+                    )
             # Rebuild the private index without cached worktree stat data.
             # Copying the index gives it a new timestamp and can otherwise
             # conceal a same-size edit made during the original timestamp tick.
@@ -571,6 +661,7 @@ def _git(repo_root: Path, *args: str) -> str:
                     str(repo_root),
                     "-c",
                     "core.bare=false",
+                    *conversion_options,
                     "-c",
                     "core.fsmonitor=false",
                     "-c",

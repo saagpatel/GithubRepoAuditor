@@ -566,7 +566,7 @@ Preview and apply the remaining target, then explicitly approve and preview the
 next target before applying it. Reserved approvals require reconciliation first.
 A changed queue requires a fresh preview.
 
-Catalog targets that depend on aliases or YAML anchors require manual handling.
+Catalogs containing YAML anchors or aliases require manual handling for all seed writes. Targets that depend on catalog aliases also require manual handling.
 Review and edit the catalog directly, or simplify the target to an unambiguous
 entry before approving it again. Context publication refuses configured Git
 signing policies that the isolated publisher cannot preserve; handle those

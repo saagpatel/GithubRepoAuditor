@@ -131,6 +131,8 @@ COMMIT_OID = "b" * 40
 
 
 def _fake_revision(args):
+    if "--show-object-format=storage" in args:
+        return CommandResult(0, "sha1\n")
     if "--git-path" in args:
         return CommandResult(0, "/tmp/fixture-objects\n")
     if args[-1] == "HEAD^{commit}":

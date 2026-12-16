@@ -2231,3 +2231,30 @@ def test_digest_preview_redacts_untrusted_fields(monkeypatch, tmp_path, capsys):
     )
     result = json.loads(line.removeprefix("GHRA_PREVIEW_V1 "))
     assert "<redacted>" in result["proposal_id"] and "<redacted>" in result["detail"]
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        ["--approve-proposal", "context-pr:owner/MyRepo"],
+        ["--reject-proposal", "context-pr:owner/MyRepo"],
+        ["--execute-proposals"],
+        ["--execute-proposals", "--apply"],
+    ],
+)
+def test_bound_actions_refuse_queue_alias_without_effects(
+    monkeypatch, tmp_path, capsys, action
+):
+    queue = _seed(tmp_path)
+    original = queue.read_bytes()
+    digest = hashlib.sha256(original).hexdigest()
+    real = tmp_path / "real-queue"
+    queue.rename(real)
+    queue.symlink_to(real)
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, *action, "--expected-proposals-sha256", digest)
+    assert exc.value.code == 78
+    assert "GHRA_PROPOSAL_DIGEST_REJECTED_V1" in capsys.readouterr().err.splitlines()
+    assert queue.is_symlink() and real.read_bytes() == original
+    assert not list((tmp_path / "private-state").rglob("*.json"))
+    assert not list(tmp_path.glob(".*.lock"))

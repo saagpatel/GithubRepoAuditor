@@ -47,6 +47,7 @@ def run_automation_proposals_mode(args) -> None:
         revoke_approval,
         save_proposals,
     )
+    from github_repo_auditor.automation_proposals import require_bound_queue_path
     from github_repo_auditor.portfolio_automation import select_automation_candidates
 
     output_dir = Path(args.output_dir)
@@ -56,10 +57,21 @@ def run_automation_proposals_mode(args) -> None:
     if getattr(args, "approve_proposal", None) or getattr(
         args, "reject_proposal", None
     ):
-        with proposal_queue_lock(proposals_path) as (
+        bound = getattr(args, "expected_proposals_sha256", None) is not None
+        if bound:
+            try:
+                proposals_path = require_bound_queue_path(proposals_path)
+            except (OSError, ValueError, ProposalApprovalError) as exc:
+                _reject_proposal_digest(ValueError(str(exc)))
+        with proposal_queue_lock(proposals_path, pinned=bound) as (
             locked_queue_path,
             queue_key,
         ):
+            if bound:
+                try:
+                    require_bound_queue_path(proposals_path)
+                except (OSError, ValueError, ProposalApprovalError) as exc:
+                    _reject_proposal_digest(ValueError(str(exc)))
             receipt_snapshot = None
             receipt_snapshot_captured = False
             try:
