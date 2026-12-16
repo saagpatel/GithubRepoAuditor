@@ -24,6 +24,8 @@ from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
     CommandResult,
 )
+from github_repo_auditor.local_identity import local_project_identity
+
 from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
     ACTION_CONTEXT_PR,
@@ -124,6 +126,15 @@ def private_index_result(args, overrides=None):
         return CommandResult(0, "c" * 40 + "\n")
     return CommandResult(0)
 
+
+def fixture_local_identity(path):
+    try:
+        return local_project_identity(str(path))
+    except (OSError, ValueError):
+        return None
+
+
+pytestmark = pytest.mark.usefixtures("offline_github_identity")
 
 NOW = "2026-04-14T12:00:00+00:00"
 BASE_OID = "a" * 40
@@ -336,6 +347,7 @@ def _proposal(
         description="d",
         status=status,
         created_at=NOW,
+        github_repository_id="123",
     )
 
 
@@ -1384,6 +1396,7 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
 def test_name_only_proposal_skips_ambiguous_duplicate_project_name(
     tmp_path: Path,
 ) -> None:
+    (tmp_path / "A").mkdir()
     proposal = AutomationProposal(
         proposal_id="catalog-seed:Duplicate",
         action_type=ACTION_CATALOG_SEED,
@@ -1392,6 +1405,8 @@ def test_name_only_proposal_skips_ambiguous_duplicate_project_name(
         local_project_path=str((tmp_path / "A").resolve()),
         description="d",
         status=STATUS_APPROVED,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str((tmp_path / "A").resolve())),
     )
     proposals_path = tmp_path / "pending-proposals.json"
     _write(proposals_path, proposal)

@@ -11,6 +11,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from github_repo_auditor.github_identity import (
+    github_repository_id as read_real_repository_id,
+)
 
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
@@ -118,6 +121,8 @@ def private_index_result(args, overrides=None):
     return CommandResult(0)
 
 
+pytestmark = pytest.mark.usefixtures("offline_github_identity")
+
 NOW = "2026-04-14T12:00:00+00:00"
 BASE_OID = "a" * 40
 COMMIT_OID = "b" * 40
@@ -186,6 +191,7 @@ def _approved(action_type: str = ACTION_CONTEXT_PR) -> AutomationProposal:
         description="d",
         status=STATUS_APPROVED,
         created_at=NOW,
+        github_repository_id="123",
     )
 
 
@@ -237,6 +243,7 @@ def test_context_pr_requires_approved_proposal(tmp_path: Path) -> None:
         repo_full_name="owner/Repo",
         description="d",
         status=STATUS_PENDING,
+        github_repository_id="123",
     )
     runner = FakeRunner()
     with pytest.raises(ProposalApprovalError):
@@ -891,6 +898,64 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
     )
 
 
+@pytest.mark.parametrize(
+    "failure", ["transfer", "reused-name", "invalid-id", "lost-after-push"]
+)
+def test_context_publication_rechecks_immutable_github_identity(
+    tmp_path, monkeypatch, failure
+):
+    from github_repo_auditor import automation_executor
+    import json
+
+    monkeypatch.setattr(
+        automation_executor, "github_repository_id", read_real_repository_id
+    )
+    fake = FakeRunner()
+    metadata_calls = []
+    reservations = []
+
+    def runner(args, cwd):
+        if args[:2] == ["gh", "api"]:
+            metadata_calls.append(args)
+            assert args[2:5] == ["--hostname", "github.com", "repos/owner/Repo"]
+            if failure == "lost-after-push" and len(metadata_calls) == 2:
+                return CommandResult(1, stderr="unavailable")
+            name = "other/Repo" if failure == "transfer" else "owner/Repo"
+            identifier = (
+                456
+                if failure == "reused-name"
+                else "123"
+                if failure == "invalid-id"
+                else 123
+            )
+            return CommandResult(0, json.dumps({"id": identifier, "full_name": name}))
+        return fake(args, cwd)
+
+    if failure == "lost-after-push":
+        result = execute_context_pr(
+            _approved(),
+            _plan(tmp_path, []),
+            dry_run=False,
+            runner=runner,
+            before_mutation=lambda: reservations.append(True),
+        )
+        assert result.outcome == "failed" and "reconcile" in result.detail
+        assert reservations == [True]
+        assert any("push" in args for args in fake.command_args)
+    else:
+        with pytest.raises(AutomationExecutionError, match="identity"):
+            execute_context_pr(
+                _approved(),
+                _plan(tmp_path, []),
+                dry_run=False,
+                runner=runner,
+                before_mutation=lambda: reservations.append(True),
+            )
+        assert not reservations
+        assert not any("push" in args for args in fake.command_args)
+    assert not any(args[:3] == ["gh", "pr", "create"] for args in fake.command_args)
+
+
 def test_context_pr_applied_with_no_pr_url_surfaces_missing_reference(
     tmp_path: Path,
 ) -> None:
@@ -1478,6 +1543,7 @@ def test_catalog_seed_requires_approved(tmp_path: Path) -> None:
         repo_full_name="owner/Repo",
         description="d",
         status=STATUS_PENDING,
+        github_repository_id="123",
     )
     with pytest.raises(ProposalApprovalError):
         execute_catalog_seed(
@@ -1603,6 +1669,7 @@ def test_mark_executed_rejects_non_approved() -> None:
         repo_full_name="owner/Repo",
         description="d",
         status=STATUS_PENDING,
+        github_repository_id="123",
     )
     with pytest.raises(ProposalApprovalError):
         mark_executed(
@@ -1821,12 +1888,13 @@ def test_publication_refuses_git_protocol_policy(tmp_path):
 
 
 @pytest.mark.parametrize("proxy", ["http://proxy.example.invalid", ""])
-def test_publication_refuses_origin_proxy_configuration(tmp_path, proxy):
+@pytest.mark.parametrize("setting", ["proxy", "vcs", "receivepack", "uploadpack"])
+def test_publication_refuses_origin_proxy_configuration(tmp_path, proxy, setting):
     import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(
-        ["git", "config", "remote.origin.proxy", proxy], cwd=tmp_path, check=True
+        ["git", "config", f"remote.origin.{setting}", proxy], cwd=tmp_path, check=True
     )
 
     def runner(args, cwd):

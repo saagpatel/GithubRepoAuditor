@@ -384,6 +384,14 @@ def _verified_git_value(
 
 
 def _origin_repository(repo_root: Path) -> str:
+    names = _git(repo_root, "config", "--name-only", "--list").splitlines()
+    if any(
+        re.fullmatch(
+            r"remote\.origin\.(vcs|receivepack|uploadpack|proxy|proxyauthmethod)", name
+        )
+        for name in names
+    ):
+        raise ValueError("Producer origin transport overrides require manual handling.")
     raw = _git(repo_root, "config", "--get-all", "remote.origin.url").splitlines()
     effective = _git(repo_root, "remote", "get-url", "--all", "origin").splitlines()
     if len(raw) != 1 or raw != effective:
@@ -474,7 +482,6 @@ def _git(repo_root: Path, *args: str, certified_commit: str | None = None) -> st
         # The checkout's attributes can change after check-attr. Run status
         # against private metadata with no checkout filter configuration, so
         # even a racing attribute change cannot launch a configured helper.
-        import shutil
         import stat
         import tempfile
 
@@ -547,7 +554,7 @@ def _git(repo_root: Path, *args: str, certified_commit: str | None = None) -> st
                 "* -filter\n", encoding="ascii"
             )
 
-            def copy_index(source_path: Path, destination: Path) -> None:
+            def index_snapshot(source_path: Path, destination: Path | None = None):
                 fd = os.open(source_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
                 try:
                     info = os.fstat(fd)
@@ -555,15 +562,43 @@ def _git(repo_root: Path, *args: str, certified_commit: str | None = None) -> st
                         raise ValueError(
                             "Producer index must be a regular unlinked file."
                         )
-                    with (
-                        os.fdopen(fd, "rb", closefd=False) as source,
-                        destination.open("wb") as target,
-                    ):
-                        shutil.copyfileobj(source, target)
+                    digest = hashlib.sha256()
+                    with os.fdopen(fd, "rb", closefd=False) as source:
+                        target = destination.open("wb") if destination else None
+                        try:
+                            while chunk := source.read(1024 * 1024):
+                                digest.update(chunk)
+                                if target:
+                                    target.write(chunk)
+                        finally:
+                            if target:
+                                target.close()
+
+                    def identity(value):
+                        return (
+                            value.st_dev,
+                            value.st_ino,
+                            value.st_mode,
+                            value.st_nlink,
+                            value.st_size,
+                            value.st_mtime_ns,
+                            value.st_ctime_ns,
+                        )
+
+                    if identity(os.fstat(fd)) != identity(info) or identity(
+                        source_path.lstat()
+                    ) != identity(info):
+                        raise ValueError("Producer index changed during capture.")
+                    # Git may freshen shared-index timestamps when reading it.
+                    # Compare durable identity and bytes across separate reads.
+                    return identity(info)[:5], digest.hexdigest()
                 finally:
                     os.close(fd)
 
-            copy_index(Path(index), git_dir / "index")
+            index_path = Path(index)
+            index_identity = index_snapshot(index_path, git_dir / "index")
+            shared_identity = None
+            shared_path = None
             shared = run(
                 "rev-parse", "--path-format=absolute", "--shared-index-path"
             ).stdout.strip()
@@ -575,7 +610,7 @@ def _git(repo_root: Path, *args: str, certified_commit: str | None = None) -> st
                 if not match or shared_path.parent != Path(index).parent:
                     raise ValueError("Producer shared index path is unsupported.")
                 shared_copy = git_dir / shared_path.name
-                copy_index(shared_path, shared_copy)
+                shared_identity = index_snapshot(shared_path, shared_copy)
                 data = shared_copy.read_bytes()
                 digest_size = len(match.group(1)) // 2
                 algorithm = hashlib.sha1 if digest_size == 20 else hashlib.sha256
@@ -717,6 +752,19 @@ def _git(repo_root: Path, *args: str, certified_commit: str | None = None) -> st
                 env=isolated_env,
                 timeout=30,
             )
+            if (
+                index_snapshot(index_path) != index_identity
+                or run(
+                    "rev-parse", "--path-format=absolute", "--shared-index-path"
+                ).stdout.strip()
+                != shared
+                or (
+                    shared_path is not None
+                    and index_snapshot(shared_path) != shared_identity
+                )
+                or index_snapshot(index_path) != index_identity
+            ):
+                raise ValueError("Producer index changed during verification.")
             return result.stdout.strip()
 
     return run(*args).stdout.strip()

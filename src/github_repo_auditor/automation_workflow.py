@@ -236,6 +236,9 @@ def _resolve_project(
         or not proposal.local_project_path
     ):
         return None
+    from github_repo_auditor.local_identity import require_local_identity
+
+    require_local_identity(proposal.local_project_path, proposal.local_project_identity)
     try:
         root = workspace_root.resolve(strict=True)
         target = (root / candidate.identity.path).resolve(strict=True)
@@ -367,6 +370,7 @@ def _verify_catalog_project(
     workspace_root: Path,
     *,
     approved_local_path: str | None = None,
+    approved_local_identity: object = None,
 ) -> None:
     """Recheck the bounded identity immediately before a catalog effect."""
     from github_repo_auditor.portfolio_truth_sources import (
@@ -389,6 +393,10 @@ def _verify_catalog_project(
             raise ValueError("project path changed")
         if approved_local_path is not None and str(path) != approved_local_path:
             raise ValueError("approved local path changed")
+        if approved_local_path is not None:
+            from github_repo_auditor.local_identity import require_local_identity
+
+            require_local_identity(approved_local_path, approved_local_identity)
         path.relative_to(root)
         with bounded_proposal_discovery():
             facts = _gather_git_facts(path)
@@ -678,6 +686,7 @@ def _execute_approved_proposals_locked(
                         if not proposal.repo_full_name
                         else None
                     ),
+                    approved_local_identity=proposal.local_project_identity,
                 )
             check_queue()
             require_writable_regular_file(proposals_path)
@@ -761,6 +770,7 @@ def _execute_approved_proposals_locked(
                         if not proposal.repo_full_name
                         else None
                     ),
+                    approved_local_identity=proposal.local_project_identity,
                 )
             preflight = _preflight_proposal(
                 proposal, project, snapshot=snapshot, workspace_root=workspace_root

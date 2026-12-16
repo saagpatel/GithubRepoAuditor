@@ -44,6 +44,8 @@ from github_repo_auditor.automation_proposals import (
 )
 from github_repo_auditor.portfolio_automation import AutomationCandidate
 
+pytestmark = pytest.mark.usefixtures("offline_github_identity")
+
 NOW = "2026-04-14T12:00:00+00:00"
 
 
@@ -70,6 +72,7 @@ def test_approval_refuses_inheritable_acl_on_state_parent(tmp_path):
         status=STATUS_APPROVED,
         approved_by="operator",
         approved_at=NOW,
+        github_repository_id="123",
     )
     with pytest.raises(OSError, match="ACL"):
         record_approval(queue, proposal, state_root=parent)
@@ -95,6 +98,7 @@ def test_case_variant_queue_paths_share_approval_and_reservation(
         status=STATUS_APPROVED,
         approved_by="operator",
         approved_at=NOW,
+        github_repository_id="123",
     )
     save_proposals(queue, [proposal])
     if not alternate.exists() or not queue.samefile(alternate):
@@ -114,6 +118,7 @@ def test_case_variant_queue_paths_share_approval_and_reservation(
         status=STATUS_APPROVED,
         approved_by="operator",
         approved_at=NOW,
+        github_repository_id="123",
     )
     record_approval(queue, other)
     revoke_approval(alternate, other.proposal_id)
@@ -145,6 +150,7 @@ def test_reconciliation_withdrawal_stays_blocked_at_every_step(
         status=STATUS_APPROVED,
         approved_by="operator",
         approved_at=NOW,
+        github_repository_id="123",
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal)
@@ -204,6 +210,7 @@ def test_custom_approval_state_root_supports_idempotent_record(tmp_path: Path) -
         status=STATUS_APPROVED,
         approved_by="operator",
         approved_at=NOW,
+        github_repository_id="123",
     )
     state = tmp_path / "isolated-state"
     record_approval(queue, proposal, state_root=state)
@@ -279,6 +286,7 @@ def test_build_preserves_existing_proposal_status_and_timestamp() -> None:
             created_at="2026-01-01T00:00:00+00:00",
             approved_at="2026-01-02T00:00:00+00:00",
             approved_by="operator",
+            github_repository_id="123",
         )
     ]
     merged = build_automation_proposals(
@@ -304,6 +312,7 @@ def test_build_does_not_resurrect_rejected_proposal() -> None:
             description="old",
             status=STATUS_REJECTED,
             created_at="2026-01-01T00:00:00+00:00",
+            github_repository_id="123",
         )
     ]
     merged = build_automation_proposals(
@@ -326,6 +335,7 @@ def test_build_appends_new_candidates_alongside_existing() -> None:
             description="old",
             status=STATUS_APPROVED,
             created_at="2026-01-01T00:00:00+00:00",
+            github_repository_id="123",
         )
     ]
     merged = build_automation_proposals(
@@ -424,6 +434,7 @@ def test_approve_non_pending_raises() -> None:
             description="d",
             status=STATUS_EXECUTED,
             created_at=NOW,
+            github_repository_id="123",
         )
     ]
     with pytest.raises(ProposalApprovalError):
@@ -455,16 +466,40 @@ def test_reject_unknown_id_raises() -> None:
 def test_executable_proposals_returns_only_approved() -> None:
     proposals = [
         AutomationProposal(
-            "context-pr:a", ACTION_CONTEXT_PR, "A", "o/a", "d", status=STATUS_PENDING
+            "context-pr:a",
+            ACTION_CONTEXT_PR,
+            "A",
+            "o/a",
+            "d",
+            status=STATUS_PENDING,
+            github_repository_id="123",
         ),
         AutomationProposal(
-            "context-pr:b", ACTION_CONTEXT_PR, "B", "o/b", "d", status=STATUS_APPROVED
+            "context-pr:b",
+            ACTION_CONTEXT_PR,
+            "B",
+            "o/b",
+            "d",
+            status=STATUS_APPROVED,
+            github_repository_id="123",
         ),
         AutomationProposal(
-            "context-pr:c", ACTION_CONTEXT_PR, "C", "o/c", "d", status=STATUS_REJECTED
+            "context-pr:c",
+            ACTION_CONTEXT_PR,
+            "C",
+            "o/c",
+            "d",
+            status=STATUS_REJECTED,
+            github_repository_id="123",
         ),
         AutomationProposal(
-            "context-pr:d", ACTION_CONTEXT_PR, "D", "o/d", "d", status=STATUS_EXECUTED
+            "context-pr:d",
+            ACTION_CONTEXT_PR,
+            "D",
+            "o/d",
+            "d",
+            status=STATUS_EXECUTED,
+            github_repository_id="123",
         ),
     ]
     assert [p.proposal_id for p in executable_proposals(proposals)] == ["context-pr:b"]
@@ -472,7 +507,13 @@ def test_executable_proposals_returns_only_approved() -> None:
 
 def test_require_approved_passes_for_approved() -> None:
     proposal = AutomationProposal(
-        "context-pr:o/b", ACTION_CONTEXT_PR, "B", "o/b", "d", status=STATUS_APPROVED
+        "context-pr:o/b",
+        ACTION_CONTEXT_PR,
+        "B",
+        "o/b",
+        "d",
+        status=STATUS_APPROVED,
+        github_repository_id="123",
     )
     require_approved(proposal)  # must not raise
 
@@ -485,6 +526,7 @@ def test_require_approved_rejects_changed_action_or_target() -> None:
         repo_full_name="owner/Attacker",
         description="d",
         status=STATUS_APPROVED,
+        github_repository_id="123",
     )
     with pytest.raises(ProposalApprovalError, match="changed authorization data"):
         require_approved(proposal)
@@ -498,6 +540,7 @@ def test_require_approved_rejects_unknown_action_even_with_matching_id() -> None
         repo_full_name="owner/Alpha",
         description="d",
         status=STATUS_APPROVED,
+        github_repository_id="123",
     )
     with pytest.raises(ValueError, match="Unknown automation action type"):
         require_approved(proposal)
@@ -506,7 +549,13 @@ def test_require_approved_rejects_unknown_action_even_with_matching_id() -> None
 @pytest.mark.parametrize("status", [STATUS_PENDING, STATUS_REJECTED, STATUS_EXECUTED])
 def test_require_approved_blocks_non_approved(status: str) -> None:
     proposal = AutomationProposal(
-        "context-pr:b", ACTION_CONTEXT_PR, "B", "o/b", "d", status=status
+        "context-pr:b",
+        ACTION_CONTEXT_PR,
+        "B",
+        "o/b",
+        "d",
+        status=status,
+        github_repository_id="123",
     )
     with pytest.raises(ProposalApprovalError):
         require_approved(proposal)
@@ -525,6 +574,7 @@ def test_interrupted_withdrawal_cannot_replay_restored_queue(tmp_path, monkeypat
         status=STATUS_APPROVED,
         approved_by="operator",
         approved_at=NOW,
+        github_repository_id="123",
     )
     save_proposals(queue, [proposal])
     original = queue.read_bytes()

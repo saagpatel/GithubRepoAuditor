@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fcntl
 import os
 import stat
+import struct
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -143,7 +145,18 @@ def _copy_attributes(source: int, destination: int) -> None:
         raise OSError("File access controls cannot be preserved on this platform.")
 
 
-def _require_replaceable(info: os.stat_result) -> None:
+def _linux_inode_flags(fd: int) -> int:
+    # FS_IOC_GETFLAGS uses the native long size in the ioctl request.
+    request = 0x80000000 | (struct.calcsize("l") << 16) | (ord("f") << 8) | 1
+    data = bytearray(struct.calcsize("l"))
+    try:
+        fcntl.ioctl(fd, request, data, True)
+    except OSError as error:
+        raise OSError("Cannot verify Linux inode flags for replacement.") from error
+    return struct.unpack("l", data)[0]
+
+
+def _require_replaceable(info: os.stat_result, fd: int) -> None:
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
@@ -151,6 +164,10 @@ def _require_replaceable(info: os.stat_result) -> None:
         or getattr(info, "st_flags", 0)
     ):
         raise OSError("Unsupported file ownership, links, or flags for replacement.")
+    if sys.platform.startswith("linux"):
+        # FS_EXTENT_FL describes storage format. Other flags may carry policy.
+        if _linux_inode_flags(fd) & ~0x00080000:
+            raise OSError("Unsupported Linux inode flags for replacement.")
 
 
 def require_private_access(fd: int, *, directory: bool, parent: bool = False) -> None:
@@ -182,7 +199,7 @@ def require_writable_regular_file(path: Path) -> None:
     fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     try:
         info = os.fstat(fd)
-        _require_replaceable(info)
+        _require_replaceable(info, fd)
     finally:
         os.close(fd)
 
@@ -195,7 +212,7 @@ def copy_replacement_metadata(path: Path, destination: int) -> tuple[int, ...] |
         return None
     try:
         info = os.fstat(source)
-        _require_replaceable(info)
+        _require_replaceable(info, source)
         target = os.fstat(destination)
         if (target.st_uid, target.st_gid) != (info.st_uid, info.st_gid):
             os.fchown(destination, info.st_uid, info.st_gid)

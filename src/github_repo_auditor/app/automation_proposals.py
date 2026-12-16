@@ -108,11 +108,34 @@ def run_automation_proposals_mode(args) -> None:
                     getattr(args, "approve_proposal", None) or args.reject_proposal
                 )
                 if getattr(args, "approve_proposal", None):
+                    current = next(
+                        (
+                            p
+                            for p in proposals
+                            if p.proposal_id == args.approve_proposal
+                        ),
+                        None,
+                    )
+                    repository_id = ""
+                    if current is not None and current.action_type == ACTION_CONTEXT_PR:
+                        from github_repo_auditor.automation_executor import (
+                            default_command_runner,
+                        )
+                        from github_repo_auditor.github_identity import (
+                            github_repository_id,
+                        )
+
+                        repository_id = github_repository_id(
+                            current.repo_full_name,
+                            locked_queue_path.parent,
+                            default_command_runner,
+                        )
                     updated = approve_proposal(
                         proposals,
                         args.approve_proposal,
                         approved_by="local-operator",
                         approved_at=now,
+                        github_repository_id=repository_id,
                     )
                     approved = next(
                         p for p in updated if p.proposal_id == args.approve_proposal
@@ -352,10 +375,12 @@ def run_automation_proposals_mode(args) -> None:
                 require_available_approval(proposals_path, proposal.proposal_id)
                 available += 1
             except (OSError, ValueError, ProposalApprovalError) as exc:
-                print_warning(f"{proposal.proposal_id}: {exc}")
+                from github_repo_auditor.cli_output import redact_sensitive_text
+
+                print_warning(redact_sensitive_text(f"{proposal.proposal_id}: {exc}"))
                 preflight_failed = True
         if not available:
-            if expected_digest is not None and not getattr(args, "apply", False):
+            if not getattr(args, "apply", False):
                 from github_repo_auditor.cli_output import redact_sensitive_text
 
                 for proposal in executable_proposals(preflight_proposals):
@@ -424,8 +449,12 @@ def run_automation_proposals_mode(args) -> None:
                     file=sys.stderr,
                 )
             else:
+                from github_repo_auditor.cli_output import redact_sensitive_text
+
                 print_info(
-                    f"  {result.outcome}: {result.proposal_id} — {result.detail}"
+                    redact_sensitive_text(
+                        f"  {result.outcome}: {result.proposal_id} — {result.detail}"
+                    )
                 )
         mode = "apply" if apply else "dry-run"
         summary = f"Execute proposals ({mode}): {len(results)} approved proposal(s) processed."
@@ -433,11 +462,15 @@ def run_automation_proposals_mode(args) -> None:
             print(summary, file=sys.stderr)
         else:
             print_info(summary)
-        if preflight_failed or (
-            (expected_digest is not None or apply)
-            and any(
-                result.outcome not in ({"dry-run"} if not apply else {"applied"})
-                for result in results
+        if (
+            preflight_failed
+            or any(result.outcome == "failed" for result in results)
+            or (
+                (expected_digest is not None or apply)
+                and any(
+                    result.outcome not in ({"dry-run"} if not apply else {"applied"})
+                    for result in results
+                )
             )
         ):
             raise SystemExit(2)

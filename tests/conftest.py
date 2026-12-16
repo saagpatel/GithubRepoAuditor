@@ -8,6 +8,26 @@ import pytest
 from github_repo_auditor.models import RepoMetadata
 
 
+@pytest.fixture
+def offline_github_identity(monkeypatch):
+    """Supply synthetic GitHub metadata to legacy automation fixtures."""
+    import json
+    from github_repo_auditor import automation_executor, github_identity
+
+    read_identity = github_identity.github_repository_id
+
+    def fixture_identity(slug, cwd, runner):
+        def metadata_transport(args, cwd):
+            return automation_executor.CommandResult(
+                0, json.dumps({"id": 123, "full_name": slug})
+            )
+
+        return read_identity(slug, cwd, metadata_transport)
+
+    monkeypatch.setattr(github_identity, "github_repository_id", fixture_identity)
+    monkeypatch.setattr(automation_executor, "github_repository_id", fixture_identity)
+
+
 @pytest.fixture(autouse=True)
 def clear_reckoning_overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Private runtime settings must not affect fixture exports."""

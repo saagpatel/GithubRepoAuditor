@@ -36,6 +36,7 @@ from github_repo_auditor.automation_proposals import (
     require_approved,
 )
 from github_repo_auditor.portfolio_context_contract import SUPPORTING_CONTEXT_FILES
+from github_repo_auditor.github_identity import github_repository_id
 from github_repo_auditor.portfolio_context_recovery import (
     validate_managed_context_inputs,
 )
@@ -114,7 +115,7 @@ def default_command_runner(args: list[str], cwd: Path) -> CommandResult:
         args,
         cwd=cwd,
         capture_output=True,
-        timeout=_GIT_TIMEOUT_SECONDS,
+        timeout=15 if args[:2] == ["gh", "api"] else _GIT_TIMEOUT_SECONDS,
         check=False,
         env=env,
     )
@@ -353,12 +354,18 @@ def _publish_context_commit(
             stderr="Configured Git transport is not supported in isolated publication.",
         )
     proxy = runner(
-        ["git", "config", "--get-regexp", r"^remote\.origin\.(proxy|proxyauthmethod)$"],
+        [
+            "git",
+            "config",
+            "--get-regexp",
+            r"^remote\.origin\.(proxy|proxyauthmethod|vcs|receivepack|uploadpack)$",
+        ],
         repo,
     )
     if proxy.returncode != 1:
         return CommandResult(
-            1, stderr="Origin proxy settings are not supported in isolated publication."
+            1,
+            stderr="Origin proxy or transport overrides are not supported in isolated publication.",
         )
     credential_options: list[str] = []
     if destination.startswith("https://"):
@@ -776,6 +783,18 @@ def _execute_context_pr(
         return ExecutionResult(proposal.proposal_id, "failed", "committed paths differ")
 
     def reserve_for_publish() -> None:
+        try:
+            actual_id = github_repository_id(
+                proposal.repo_full_name, plan.repo_path, runner
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise AutomationExecutionError(
+                "GitHub repository identity could not be verified."
+            ) from error
+        if actual_id != proposal.github_repository_id:
+            raise AutomationExecutionError(
+                "GitHub repository identity changed; refresh approval."
+            )
         if _checkout_context_file(plan.repo_path) != plan.context_file:
             raise AutomationExecutionError(
                 "Workspace context target changed; refresh the proposal."
@@ -820,6 +839,19 @@ def _execute_context_pr(
             proposal.proposal_id,
             "failed",
             "Push did not report creation of the requested branch; reconcile before retrying.",
+        )
+
+    try:
+        if (
+            github_repository_id(proposal.repo_full_name, plan.repo_path, runner)
+            != proposal.github_repository_id
+        ):
+            raise ValueError("GitHub repository identity changed.")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "Repository identity changed or is unavailable after push; reconcile before retrying.",
         )
 
     pr = runner(

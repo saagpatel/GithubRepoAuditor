@@ -199,3 +199,107 @@ def test_direct_catalog_writer_refuses_anchors_before_effect(tmp_path):
             before_write=lambda: effects.append(True),
         )
     assert catalog.read_bytes() == original and not effects
+
+
+@pytest.mark.parametrize("setting", ["vcs", "receivepack", "uploadpack", "proxy"])
+def test_producer_rejects_origin_transport_overrides(tmp_path, setting):
+    repo = fixture_repo(tmp_path)
+    git(repo, "config", f"remote.origin.{setting}", "unsupported")
+    with pytest.raises(ValueError, match="transport overrides"):
+        _origin_repository(repo)
+
+
+@pytest.mark.parametrize("currentness", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_live_index_change_during_private_status_is_rejected(
+    tmp_path, monkeypatch, currentness, split
+):
+    from github_repo_auditor import producer_preflight as module
+
+    repo = fixture_repo(tmp_path)
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    if split:
+        git(repo, "update-index", "--split-index")
+    options = dict(
+        repo_root=repo,
+        expected_repository="owner/repo",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    evidence = module.inspect_canonical_producer(**options).evidence
+    assert evidence is not None
+    real_run = subprocess.run
+    changed = False
+
+    def mutate_after_status(args, *a, **kw):
+        nonlocal changed
+        result = real_run(args, *a, **kw)
+        if (
+            isinstance(args, list)
+            and "--git-dir" in args
+            and "status" in args
+            and not changed
+        ):
+            changed = True
+            if split:
+                shared = Path(
+                    git(
+                        repo,
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--shared-index-path",
+                    )
+                )
+                data = shared.read_bytes()
+                shared.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            else:
+                git(repo, "update-index", "--force-remove", "file")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", mutate_after_status)
+    if currentness:
+        with pytest.raises(ValueError):
+            module.verify_evidence_still_current(repo, evidence)
+    else:
+        assert module.inspect_canonical_producer(**options).state == "unknown"
+    assert changed
+
+
+@pytest.mark.parametrize("flags", [0x40, 0x800, 0x40000000])
+def test_linux_policy_flags_refuse_replacement(tmp_path, monkeypatch, flags):
+    from github_repo_auditor import replacement_metadata as metadata
+
+    path = tmp_path / "queue.json"
+    path.write_bytes(b"original")
+    monkeypatch.setattr(metadata.sys, "platform", "linux")
+    monkeypatch.setattr(metadata, "_linux_inode_flags", lambda fd: flags | 0x80000)
+    with pytest.raises(OSError, match="inode flags"):
+        metadata.require_writable_regular_file(path)
+    assert path.read_bytes() == b"original"
+
+
+@pytest.mark.skipif(
+    not __import__("sys").platform.startswith("linux"), reason="Linux inode flags"
+)
+def test_linux_nodump_file_is_preserved(tmp_path):
+    import fcntl
+    import os
+    import struct
+    from github_repo_auditor import replacement_metadata as metadata
+
+    path = tmp_path / "queue.json"
+    path.write_bytes(b"original")
+    fd = os.open(path, os.O_RDWR)
+    request = 0x40000000 | (struct.calcsize("l") << 16) | (ord("f") << 8) | 2
+    try:
+        try:
+            flags = metadata._linux_inode_flags(fd)
+            fcntl.ioctl(fd, request, struct.pack("l", flags | 0x40))
+        except OSError as error:
+            pytest.skip(f"Filesystem does not support setting nodump: {error}")
+        with pytest.raises(OSError, match="inode flags"):
+            metadata.require_writable_regular_file(path)
+        assert path.read_bytes() == b"original"
+        assert metadata._linux_inode_flags(fd) & 0x40
+    finally:
+        os.close(fd)

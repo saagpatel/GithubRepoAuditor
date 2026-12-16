@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import tempfile
 import hashlib
@@ -29,6 +30,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from github_repo_auditor.portfolio_automation import AutomationCandidate
+from github_repo_auditor.local_identity import (
+    local_project_identity,
+    require_local_identity,
+    valid_local_identity,
+)
 from github_repo_auditor.replacement_metadata import (
     copy_replacement_metadata,
     private_replacement_file,
@@ -175,6 +181,16 @@ def _approval_subject(
         catalog_target = str(canonical_queue_path(catalog_path))
         if not proposal.repo_full_name:
             _require_local_project_path(proposal.local_project_path)
+            if not valid_local_identity(proposal.local_project_identity):
+                raise ProposalApprovalError(
+                    "Local project identity is missing; propose again."
+                )
+    if proposal.action_type == ACTION_CONTEXT_PR and not re.fullmatch(
+        r"[1-9][0-9]*", proposal.github_repository_id
+    ):
+        raise ProposalApprovalError(
+            "GitHub repository identity is missing; approve again."
+        )
     key = queue_key if queue_key is not None else str(canonical_queue_path(queue_path))
     material = json.dumps(
         [
@@ -189,12 +205,22 @@ def _approval_subject(
         ]
         + (
             [catalog_target]
-            + ([proposal.local_project_path] if not proposal.repo_full_name else [])
+            + (
+                [proposal.local_project_path, proposal.local_project_identity]
+                if not proposal.repo_full_name
+                else []
+            )
             if proposal.action_type == ACTION_CATALOG_SEED
+            else []
+        )
+        + (
+            [proposal.github_repository_id]
+            if proposal.action_type == ACTION_CONTEXT_PR
             else []
         ),
         separators=(",", ":"),
         ensure_ascii=False,
+        sort_keys=True,
     )
     return hashlib.sha256(material.encode()).hexdigest()
 
@@ -319,6 +345,13 @@ def record_approval(
     queue_key: str | None = None,
     catalog_path: Path | None = None,
 ) -> None:
+    if proposal.action_type == ACTION_CATALOG_SEED and not proposal.repo_full_name:
+        try:
+            require_local_identity(
+                proposal.local_project_path, proposal.local_project_identity
+            )
+        except (OSError, ValueError) as error:
+            raise ProposalApprovalError(str(error)) from error
     root = approval_record_path(queue_path, state_root=state_root, queue_key=queue_key)
     with _approval_lock(root):
         if not root.exists():
@@ -609,8 +642,10 @@ class AutomationProposal:
     executed_at: str = ""
     execution_ref: str = ""
     local_project_path: str = ""
+    local_project_identity: dict[str, int | str] | None = None
+    github_repository_id: str = ""
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
@@ -644,6 +679,12 @@ class AutomationProposal:
             executed_at=str(data.get("executed_at", "")),
             execution_ref=str(data.get("execution_ref", "")),
             local_project_path=str(data.get("local_project_path", "")),
+            local_project_identity=data.get("local_project_identity")
+            if valid_local_identity(data.get("local_project_identity"))
+            else None,
+            github_repository_id=data.get("github_repository_id", "")
+            if isinstance(data.get("github_repository_id", ""), str)
+            else "",
         )
 
 
@@ -667,6 +708,12 @@ def proposal_for_candidate(
 ) -> AutomationProposal:
     """Build a fresh PENDING proposal for one candidate + action type."""
     _require_action_type(action_type)
+    local_identity = None
+    if action_type == ACTION_CATALOG_SEED and not candidate.repo_full_name:
+        try:
+            local_identity = local_project_identity(candidate.local_project_path)
+        except (OSError, ValueError):
+            pass
     return AutomationProposal(
         proposal_id=make_proposal_id(action_type, candidate),
         action_type=action_type,
@@ -682,6 +729,7 @@ def proposal_for_candidate(
             if action_type == ACTION_CATALOG_SEED and not candidate.repo_full_name
             else ""
         ),
+        local_project_identity=local_identity,
     )
 
 
@@ -709,7 +757,11 @@ def build_automation_proposals(
                 for index, previous in enumerate(merged):
                     if (
                         previous.proposal_id == proposal.proposal_id
-                        and previous.local_project_path != proposal.local_project_path
+                        and (
+                            previous.local_project_path != proposal.local_project_path
+                            or previous.local_project_identity
+                            != proposal.local_project_identity
+                        )
                         and previous.status in {STATUS_PENDING, STATUS_REJECTED}
                     ):
                         merged[index] = proposal
@@ -824,6 +876,7 @@ def approve_proposal(
     *,
     approved_by: str,
     approved_at: str,
+    github_repository_id: str | None = None,
 ) -> list[AutomationProposal]:
     """Approve or explicitly reapprove a proposal, stamping operator + timestamp."""
     items = list(proposals)
@@ -845,6 +898,11 @@ def approve_proposal(
         status=STATUS_APPROVED,
         approved_by=approved_by,
         approved_at=approved_at,
+        github_repository_id=(
+            current.github_repository_id
+            if github_repository_id is None
+            else github_repository_id
+        ),
     )
 
 
@@ -948,6 +1006,18 @@ def require_approved(
     _require_action_type(proposal.action_type)
     if proposal.action_type == ACTION_CATALOG_SEED and not proposal.repo_full_name:
         _require_local_project_path(proposal.local_project_path)
+        try:
+            require_local_identity(
+                proposal.local_project_path, proposal.local_project_identity
+            )
+        except (OSError, ValueError) as error:
+            raise ProposalApprovalError(str(error)) from error
+    if proposal.action_type == ACTION_CONTEXT_PR and not re.fullmatch(
+        r"[1-9][0-9]*", proposal.github_repository_id
+    ):
+        raise ProposalApprovalError(
+            "GitHub repository identity is missing; approve again."
+        )
     if expected_action is not None and proposal.action_type != expected_action:
         raise ProposalApprovalError(
             f"Proposal action {proposal.action_type!r} does not authorize "

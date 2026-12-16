@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from github_repo_auditor.local_identity import local_project_identity
+
 from github_repo_auditor.automation_proposals import (
     _sync_directory,
     ACTION_CONTEXT_PR,
@@ -32,6 +34,16 @@ from github_repo_auditor.automation_proposals import (
     reserve_approval,
     save_proposals,
 )
+
+
+def fixture_local_identity(path):
+    try:
+        return local_project_identity(str(path))
+    except (OSError, ValueError):
+        return None
+
+
+pytestmark = pytest.mark.usefixtures("offline_github_identity")
 
 NOW = "2026-04-14T12:00:00+00:00"
 
@@ -54,6 +66,7 @@ def _seed(output_dir: Path, status: str = STATUS_PENDING) -> Path:
                 description="Open an auto-PR improving the managed context block for MyRepo.",
                 status=status,
                 created_at=NOW,
+                github_repository_id="123",
             )
         ],
     )
@@ -115,6 +128,7 @@ def test_legacy_unbound_catalog_can_be_rejected_but_not_approved(monkeypatch, tm
         description="legacy",
         status=STATUS_PENDING,
         created_at=NOW,
+        github_repository_id="123",
     )
     queue = tmp_path / "pending-proposals.json"
     save_proposals(queue, [proposal])
@@ -1133,6 +1147,8 @@ def test_catalog_seed_local_project_uses_only_selected_catalog(
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -1226,6 +1242,8 @@ def test_catalog_seed_rejects_change_after_discovery(monkeypatch, tmp_path):
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -1295,6 +1313,8 @@ def test_direct_catalog_apply_rejects_changed_inherited_owner(tmp_path):
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -1351,6 +1371,8 @@ def test_catalog_seed_refuses_local_git_with_linked_worktree(monkeypatch, tmp_pa
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -1468,6 +1490,8 @@ def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -1547,6 +1571,8 @@ def test_name_only_catalog_approval_binds_workspace_and_remote_observation(
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(original.resolve())),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -1636,6 +1662,8 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -1736,6 +1764,10 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(
+            str(repo.resolve()) if local_only else ""
+        ),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -1794,6 +1826,8 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(first / "Local")),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -1876,6 +1910,7 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
             status=STATUS_APPROVED,
             approved_by="local-operator",
             approved_at=NOW,
+            github_repository_id="123",
         )
         for action in (
             (ACTION_CONTEXT_PR, ACTION_CATALOG_SEED)
@@ -1929,6 +1964,8 @@ def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(old.resolve())),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -2026,6 +2063,8 @@ def test_alias_preview_reports_manual_handling_without_mutation(
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     save_proposals(queue, [proposal])
     record_approval(queue, proposal, catalog_path=catalog)
@@ -2120,16 +2159,25 @@ def test_missing_catalog_project_does_not_abort_sibling_preview(
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     missing = replace(
         valid,
         proposal_id="catalog-seed:Missing",
         display_name="Missing",
         local_project_path=str((workspace / "Missing").resolve()),
+        local_project_identity=None,
+    )
+    (workspace / "Missing").mkdir()
+    missing = replace(
+        missing,
+        local_project_identity=fixture_local_identity(missing.local_project_path),
     )
     save_proposals(queue, [missing, valid])
     for proposal in (missing, valid):
         record_approval(queue, proposal, catalog_path=catalog)
+    (workspace / "Missing").rmdir()
     original = queue.read_bytes()
     with pytest.raises(SystemExit) as exc:
         _run(
@@ -2179,6 +2227,8 @@ def test_withdraw_unused_approval_then_freshly_approve_and_apply_next(
                 status=STATUS_APPROVED,
                 approved_by="local-operator",
                 approved_at=NOW,
+                github_repository_id="123",
+                local_project_identity=fixture_local_identity(str(project.resolve())),
             )
         )
     save_proposals(queue, proposals)
@@ -2233,6 +2283,33 @@ def test_digest_preview_redacts_untrusted_fields(monkeypatch, tmp_path, capsys):
     assert "<redacted>" in result["proposal_id"] and "<redacted>" in result["detail"]
 
 
+def test_unbound_preview_failure_exits_nonzero(monkeypatch, tmp_path):
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    record_approval(queue, proposal)
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        lambda **kwargs: SimpleNamespace(snapshot=None, catalog_data={}),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_approved_proposals",
+        lambda **kwargs: [
+            ExecutionResult(proposal.proposal_id, "failed", "origin changed")
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--workspace-root",
+            str(tmp_path),
+        )
+    assert error.value.code == 2
+
+
 @pytest.mark.parametrize(
     "action",
     [
@@ -2260,8 +2337,9 @@ def test_bound_actions_refuse_queue_alias_without_effects(
     assert not list(tmp_path.glob(".*.lock"))
 
 
-def test_bound_preview_reports_unavailable_without_discovery(
-    monkeypatch, tmp_path, capsys
+@pytest.mark.parametrize("bound", [False, True])
+def test_preview_reports_unavailable_without_discovery(
+    monkeypatch, tmp_path, capsys, bound
 ):
     import json
 
@@ -2280,8 +2358,11 @@ def test_bound_preview_reports_unavailable_without_discovery(
             monkeypatch,
             tmp_path,
             "--execute-proposals",
-            "--expected-proposals-sha256",
-            hashlib.sha256(before).hexdigest(),
+            *(
+                ("--expected-proposals-sha256", hashlib.sha256(before).hexdigest())
+                if bound
+                else ()
+            ),
         )
     assert exc.value.code == 2
     lines = capsys.readouterr().err.splitlines()
