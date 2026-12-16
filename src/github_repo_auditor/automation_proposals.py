@@ -917,6 +917,17 @@ def executable_proposals(
     return [proposal for proposal in proposals if proposal.status == STATUS_APPROVED]
 
 
+class MultipleProposalTargetsRefused(ProposalApprovalError):
+    """Apply was refused before any effect because multiple rows are approved."""
+
+
+def require_single_apply_target(proposals: Iterable[AutomationProposal]) -> None:
+    if len(executable_proposals(proposals)) > 1:
+        raise MultipleProposalTargetsRefused(
+            "Apply requires one approved proposal. Withdraw other approvals, then preview again."
+        )
+
+
 def require_approved(
     proposal: AutomationProposal, *, expected_action: str | None = None
 ) -> None:

@@ -320,6 +320,14 @@ def _publish_context_commit(
         validate_checkout_git_environment()
     except AutomationExecutionError as error:
         return CommandResult(1, stderr=str(error))
+    signing = runner(
+        ["git", "config", "--get-regexp", r"^(push|commit)\.gpgsign$"], repo
+    )
+    if signing.returncode != 1:
+        return CommandResult(
+            1,
+            stderr="Configured Git signing policy is not supported in isolated publication.",
+        )
     protocol = runner(["git", "config", "--get-regexp", r"^protocol\."], repo)
     if protocol.returncode != 1:
         return CommandResult(

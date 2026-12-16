@@ -1605,7 +1605,7 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
     def runner(args, cwd):
         calls.append(args)
         if args[:3] == ["git", "config", "--get-regexp"]:
-            if "protocol" in args[-1]:
+            if "protocol" in args[-1] or "gpgsign" in args[-1]:
                 return CommandResult(1)
             return CommandResult(0, "custom transport configured\n")
         pytest.fail("No publication commands may run")
@@ -1622,7 +1622,7 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
     )
     assert result.returncode != 0
     assert "transport" in result.stderr
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize(
@@ -1636,7 +1636,9 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
 def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, scoped):
     def runner(args, cwd):
         if args[:3] == ["git", "config", "--get-regexp"]:
-            if "http" in args[-1] or "protocol" in args[-1] or "remote" in args[-1]:
+            if any(
+                key in args[-1] for key in ("http", "protocol", "remote", "gpgsign")
+            ):
                 return CommandResult(1)
             return CommandResult(
                 scoped, "credential.helper osxkeychain\ncredential.usehttppath true\n"
@@ -1886,3 +1888,33 @@ def test_context_executor_rejects_foreign_git_dir_before_checkout_commands(
     after = sorted((second / ".git" / "objects").rglob("*"))
     assert result.outcome == "failed"
     assert before == after
+
+
+@pytest.mark.parametrize("setting", ["push.gpgSign", "commit.gpgSign"])
+def test_publication_refuses_signing_policy_before_reservation(tmp_path, setting):
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", str(tmp_path / "repo")], check=True)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "config", setting, "true"], cwd=repo, check=True)
+    calls = []
+
+    def runner(args, cwd):
+        calls.append(args)
+        assert args[:3] == ["git", "config", "--get-regexp"]
+        result = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+        return CommandResult(result.returncode, result.stdout, result.stderr)
+
+    result = _publish_context_commit(
+        repo,
+        "git@github.com:owner/Repo.git",
+        "main",
+        BASE_OID,
+        COMMIT_OID,
+        "auto/context-repo",
+        runner,
+        lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.returncode != 0
+    assert "signing policy" in result.stderr
+    assert len(calls) == 1

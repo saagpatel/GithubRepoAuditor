@@ -554,3 +554,17 @@ python scripts/validate_proof_package.py docs/demo-proof/2026-06-07/proof-packag
 ## License
 
 MIT
+
+### Applying approved proposals
+
+Preview may include multiple approved proposals. Apply accepts exactly one approved
+proposal at a time; multiple approvals are refused before discovery or dispatch
+(exit 79, with `GHRA_MULTI_TARGET_APPLY_REFUSED_V1` on stderr). Withdraw other
+approvals with `--reject-proposal ID`, preview the remaining target again, and
+apply only after reviewing it. A changed queue requires a fresh preview.
+
+Catalog targets that depend on aliases or YAML anchors require manual handling.
+Review and edit the catalog directly, or simplify the target to an unambiguous
+entry before approving it again. Context publication refuses configured Git
+signing policies that the isolated publisher cannot preserve; handle those
+changes through the repository's normal signed workflow.

@@ -383,51 +383,6 @@ def test_catalog_seed_rejects_case_equivalent_project_names(tmp_path: Path) -> N
     assert not list((tmp_path / "private-state").rglob("*.use"))
 
 
-def test_batch_stops_when_queue_is_withdrawn_between_effects(
-    tmp_path: Path, monkeypatch
-) -> None:
-    from github_repo_auditor.automation_executor import ExecutionResult
-
-    queue = tmp_path / "pending-proposals.json"
-    first = _proposal()
-    second = _proposal(display_name="Second", repo_full_name="owner/Second")
-    _write(queue, first, second)
-    (tmp_path / "MyRepo").mkdir()
-    (tmp_path / "Second").mkdir()
-    effects = []
-    withdrawn = []
-
-    def dispatch(proposal, plan, *, before_mutation, **kwargs):
-        before_mutation()
-        effects.append(proposal.proposal_id)
-        if proposal.proposal_id == first.proposal_id:
-            save_proposals(queue, [first])
-            withdrawn.append(queue.read_bytes())
-        return ExecutionResult(proposal.proposal_id, "applied", "synthetic effect")
-
-    monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow._execute_context_pr", dispatch
-    )
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(
-            _project(),
-            _project(
-                display_name="Second", path="Second", repo_full_name="owner/Second"
-            ),
-        ),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-    )
-    assert effects == [first.proposal_id]
-    assert [result.outcome for result in results] == ["failed", "failed"]
-    assert "reconcile" in results[0].detail.lower()
-    assert queue.read_bytes() == withdrawn[0]
-    assert len(list((tmp_path / "private-state").rglob("*.use"))) == 1
-
-
 @pytest.mark.parametrize("bound", [False, True])
 def test_deleted_queue_after_snapshot_never_dispatches_or_recreates(
     tmp_path: Path, monkeypatch, bound: bool
@@ -495,48 +450,13 @@ def test_catalog_seed_rejects_alias_used_by_another_project(
         dry_run=dry_run,
         runner=FakeRunner(),
     )[0]
-    assert result.outcome == "failed"
+    assert result.outcome == ("skipped" if dry_run else "failed")
+    if dry_run:
+        assert "Manual handling required" in result.detail
     assert catalog.read_text() == original
     assert not list((tmp_path / "private-state").rglob("*.use"))
     if dry_run:
         assert not (tmp_path / ".catalog.yaml.lock").exists()
-
-
-def test_unhashable_catalog_key_does_not_lose_successful_sibling(
-    tmp_path: Path,
-) -> None:
-    queue = tmp_path / "pending-proposals.json"
-    catalog = tmp_path / "catalog.yaml"
-    original = "repos:\n  ? [invalid, key]\n  : value\n"
-    catalog.write_text(original)
-    (tmp_path / "MyRepo").mkdir()
-    _write(
-        queue,
-        _proposal(),
-        _proposal(
-            action_type=ACTION_CATALOG_SEED,
-            display_name="Cat",
-            repo_full_name="owner/Cat",
-        ),
-    )
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(
-            _project(),
-            _project(display_name="Cat", path="Cat", repo_full_name="owner/Cat"),
-        ),
-        workspace_root=tmp_path,
-        catalog_path=catalog,
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
-    assert [result.outcome for result in results] == ["applied", "failed"]
-    assert catalog.read_text() == original
-    assert [proposal.status for proposal in load_proposals(queue)] == [
-        STATUS_EXECUTED,
-        STATUS_APPROVED,
-    ]
 
 
 def test_catalog_directory_sync_failure_leaves_approval_reserved(
@@ -832,56 +752,6 @@ def test_execute_ignores_non_approved(tmp_path: Path) -> None:
         executed_at=NOW,
     )
     assert results == []
-
-
-def test_catalog_verification_skips_unapproved_receipt_and_rechecks_queue(
-    tmp_path, monkeypatch
-):
-    from dataclasses import replace
-    from github_repo_auditor import automation_workflow
-    from github_repo_auditor.automation_proposals import revoke_approval
-
-    queue = tmp_path / "pending-proposals.json"
-    invalid = _proposal(
-        action_type=ACTION_CATALOG_SEED, display_name="Bad", repo_full_name="owner/Bad"
-    )
-    valid = _proposal(
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Good",
-        repo_full_name="owner/Good",
-    )
-    _write(queue, invalid, valid)
-    revoke_approval(queue, invalid.proposal_id)
-    verified = []
-
-    def verify(project, *args, **kwargs):
-        verified.append(project.identity.display_name)
-        if len(verified) == 2:
-            save_proposals(queue, [invalid, replace(valid, status=STATUS_REJECTED)])
-
-    def dispatch(proposal, project, **kwargs):
-        kwargs["before_mutation"]()
-        pytest.fail("withdrawn queue must not dispatch")
-
-    monkeypatch.setattr(automation_workflow, "_verify_catalog_project", verify)
-    monkeypatch.setattr(automation_workflow, "_dispatch_proposal", dispatch)
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(
-            _project(display_name="Bad", path="Bad", repo_full_name="owner/Bad"),
-            _project(display_name="Good", path="Good", repo_full_name="owner/Good"),
-        ),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-    )
-    assert verified == ["Good", "Good"]
-    assert [r.outcome for r in results] == ["failed", "failed"]
-    assert not (tmp_path / "catalog.yaml").exists()
-    from github_repo_auditor.automation_proposals import require_available_approval
-
-    require_available_approval(queue, valid.proposal_id)
 
 
 def test_slugged_proposal_does_not_fall_back_to_same_name_project(
@@ -1298,56 +1168,6 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     assert effects == ["context-pr:owner/MyRepo"]
 
 
-def test_reservation_release_failure_does_not_hide_prior_success(
-    tmp_path: Path, monkeypatch
-) -> None:
-    from github_repo_auditor.automation_executor import ExecutionResult
-
-    queue = tmp_path / "pending-proposals.json"
-    first = _proposal()
-    second = _proposal(display_name="Second", repo_full_name="owner/Second")
-    _write(queue, first, second)
-    (tmp_path / "MyRepo").mkdir()
-    (tmp_path / "Second").mkdir()
-
-    def dispatch(proposal, plan, *, before_mutation, **kwargs):
-        before_mutation()
-        if proposal.proposal_id == second.proposal_id:
-            return ExecutionResult(proposal.proposal_id, "skipped", "test-skip")
-        return ExecutionResult(proposal.proposal_id, "applied", "ok")
-
-    def fail_release(*args, **kwargs):
-        raise OSError("simulated receipt cleanup failure")
-
-    monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow._dispatch_proposal", dispatch
-    )
-    monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.release_approval_reservation",
-        fail_release,
-    )
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(
-            _project(),
-            _project(
-                display_name="Second", path="Second", repo_full_name="owner/Second"
-            ),
-        ),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
-
-    assert [result.outcome for result in results] == ["applied", "failed"]
-    assert "could not release" in results[1].detail.lower()
-    statuses = {item.proposal_id: item.status for item in load_proposals(queue)}
-    assert statuses[first.proposal_id] == STATUS_EXECUTED
-    assert statuses[second.proposal_id] == STATUS_APPROVED
-
-
 def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> None:
     import subprocess
 
@@ -1412,115 +1232,6 @@ def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> No
     assert "outcome may be uncertain" not in first.detail.lower()
     assert second.outcome == "applied"
     assert status_calls == 2
-
-
-def test_timeout_is_isolated_and_successful_siblings_are_persisted(
-    tmp_path: Path, monkeypatch
-) -> None:
-    import subprocess
-    from github_repo_auditor.automation_executor import ExecutionResult
-
-    (tmp_path / "MyRepo").mkdir()
-    (tmp_path / "Third").mkdir()
-    queue = tmp_path / "pending-proposals.json"
-    first = _proposal()
-    timed_out = _proposal(display_name="Second", repo_full_name="owner/Second")
-    third = _proposal(display_name="Third", repo_full_name="owner/Third")
-    _write(queue, first, timed_out, third)
-    effects = []
-
-    def dispatch(proposal, plan, *, dry_run, runner, before_mutation=None):
-        before_mutation()
-        effects.append(proposal.proposal_id)
-        if proposal.proposal_id == timed_out.proposal_id:
-            raise subprocess.TimeoutExpired(cmd="gh pr create", timeout=120)
-        return ExecutionResult(proposal.proposal_id, "applied", "ok")
-
-    monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow._execute_context_pr", dispatch
-    )
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(
-            _project(),
-            _project(
-                display_name="Second", path="Second", repo_full_name="owner/Second"
-            ),
-            _project(display_name="Third", path="Third", repo_full_name="owner/Third"),
-        ),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
-
-    assert [result.outcome for result in results] == ["applied", "failed", "applied"]
-    assert "timed out" in results[1].detail.lower()
-    assert "outcome may be uncertain" in results[1].detail.lower()
-    assert effects == [first.proposal_id, timed_out.proposal_id, third.proposal_id]
-    statuses = {item.proposal_id: item.status for item in load_proposals(queue)}
-    assert statuses == {
-        first.proposal_id: STATUS_EXECUTED,
-        timed_out.proposal_id: STATUS_APPROVED,
-        third.proposal_id: STATUS_EXECUTED,
-    }
-
-
-def test_malformed_catalog_isolated_before_reservation_and_siblings_persist(
-    tmp_path: Path, monkeypatch
-) -> None:
-    import hashlib
-    from github_repo_auditor.automation_executor import ExecutionResult
-
-    queue = tmp_path / "pending-proposals.json"
-    first = _proposal()
-    catalog_proposal = _proposal(
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Catalog",
-        repo_full_name="owner/Catalog",
-    )
-    third = _proposal(display_name="Third", repo_full_name="owner/Third")
-    _write(queue, first, catalog_proposal, third)
-    (tmp_path / "MyRepo").mkdir()
-    (tmp_path / "Third").mkdir()
-    catalog_path = tmp_path / "catalog.yaml"
-    catalog_path.write_text("repos: [\n")
-
-    def dispatch_context(proposal, plan, *, before_mutation, **kwargs):
-        before_mutation()
-        return ExecutionResult(proposal.proposal_id, "applied", "ok")
-
-    monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow._execute_context_pr",
-        dispatch_context,
-    )
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(
-            _project(),
-            _project(
-                display_name="Catalog", path="Catalog", repo_full_name="owner/Catalog"
-            ),
-            _project(display_name="Third", path="Third", repo_full_name="owner/Third"),
-        ),
-        workspace_root=tmp_path,
-        catalog_path=catalog_path,
-        executed_at=NOW,
-        dry_run=False,
-    )
-
-    assert [result.outcome for result in results] == ["applied", "failed", "applied"]
-    assert "malformed portfolio catalog yaml" in results[1].detail.lower()
-    statuses = {item.proposal_id: item.status for item in load_proposals(queue)}
-    assert statuses[first.proposal_id] == STATUS_EXECUTED
-    assert statuses[catalog_proposal.proposal_id] == STATUS_APPROVED
-    assert statuses[third.proposal_id] == STATUS_EXECUTED
-    reservation = (
-        approval_record_path(queue)
-        / f"{hashlib.sha256(catalog_proposal.proposal_id.encode()).hexdigest()}.use"
-    )
-    assert not reservation.exists()
 
 
 def test_expected_queue_digest_is_validated_before_dispatch(tmp_path: Path) -> None:
@@ -1957,58 +1668,6 @@ assert results[0].outcome == 'failed', results
     assert not list((tmp_path / "private-state").rglob("*.use"))
 
 
-@pytest.mark.parametrize("loop", [False, True])
-def test_catalog_alias_retargeted_during_batch_does_not_lock_queue(
-    tmp_path: Path, monkeypatch, loop: bool
-) -> None:
-    queue = tmp_path / "pending-proposals.json"
-    catalog = tmp_path / "catalog.yaml"
-    alias = tmp_path / "catalog-alias.yaml"
-    catalog.write_text("repos: {}\n")
-    alias.symlink_to(catalog)
-    (tmp_path / "MyRepo").mkdir()
-    _write(
-        queue,
-        _proposal(),
-        _proposal(
-            action_type=ACTION_CATALOG_SEED,
-            display_name="Cat",
-            repo_full_name="owner/Cat",
-        ),
-    )
-    fake = FakeRunner()
-
-    def retarget(args, cwd):
-        result = fake(args, cwd)
-        if args[:3] == ["gh", "pr", "create"]:
-            alias.unlink()
-            alias.symlink_to(alias if loop else queue)
-        return result
-
-    def no_catalog_dispatch(*args, **kwargs):
-        pytest.fail("retargeted catalog must be rejected before dispatch")
-
-    monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow._execute_catalog_seed",
-        no_catalog_dispatch,
-    )
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(
-            _project(),
-            _project(display_name="Cat", path="Cat", repo_full_name="owner/Cat"),
-        ),
-        workspace_root=tmp_path,
-        catalog_path=alias,
-        executed_at=NOW,
-        dry_run=False,
-        runner=retarget,
-    )
-    assert [result.outcome for result in results] == ["applied", "failed"]
-    assert "catalog target" in results[1].detail.lower()
-    assert catalog.read_text() == "repos: {}\n"
-
-
 @pytest.mark.parametrize("dry_run", [True, False])
 @pytest.mark.parametrize("filename", ["AGENTS.md", "README.md"])
 def test_context_symlink_in_checkout_is_never_followed(tmp_path, dry_run, filename):
@@ -2194,52 +1853,6 @@ def test_execute_skips_proposal_with_no_matching_project(tmp_path: Path) -> None
 
     assert results[0].outcome == "skipped"
     assert results[0].detail == "project-not-found"
-
-
-@pytest.mark.parametrize("invalid_parent", [False, True])
-def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
-    tmp_path: Path,
-    invalid_parent: bool,
-) -> None:
-    # A catalog-seed pointed at a path whose parent is missing raises OSError
-    # inside the merge; that must become a `failed` result for THAT proposal and
-    # leave the following context-PR proposal free to apply.
-    catalog = _project(display_name="Cat", path="Cat", repo_full_name="owner/cat")
-    pr = _project(display_name="MyRepo", path="MyRepo", repo_full_name="owner/MyRepo")
-    (tmp_path / "MyRepo").mkdir()
-    if invalid_parent:
-        (tmp_path / "missing-dir").write_text("not a directory")
-    proposals_path = tmp_path / "pending-proposals.json"
-    _write(
-        proposals_path,
-        _proposal(
-            action_type=ACTION_CATALOG_SEED,
-            display_name="Cat",
-            repo_full_name="owner/cat",
-        ),
-        _proposal(),  # context-pr for MyRepo
-        catalog_path=tmp_path / "missing-dir" / "catalog.yaml",
-    )
-
-    results = execute_approved_proposals(
-        proposals_path=proposals_path,
-        snapshot=_snapshot(catalog, pr),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path
-        / "missing-dir"
-        / "catalog.yaml",  # parent absent -> OSError
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
-
-    assert [r.outcome for r in results] == ["failed", "applied"]
-    assert "catalog parent does not exist" in results[0].detail.lower()
-    by_id = {p.proposal_id: p for p in load_proposals(proposals_path)}
-    assert (
-        by_id["catalog-seed:owner/cat"].status == STATUS_APPROVED
-    )  # failed -> retryable
-    assert by_id["context-pr:owner/MyRepo"].status == STATUS_EXECUTED
 
 
 def test_context_render_ignores_untracked_stack_signals(tmp_path):

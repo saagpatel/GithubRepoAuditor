@@ -235,7 +235,11 @@ def run_automation_proposals_mode(args) -> None:
         return
 
     if getattr(args, "execute_proposals", False):
-        from github_repo_auditor.automation_proposals import executable_proposals
+        from github_repo_auditor.automation_proposals import (
+            MultipleProposalTargetsRefused,
+            executable_proposals,
+            require_single_apply_target,
+        )
         from github_repo_auditor.automation_workflow import (
             ProposalDigestRejected,
             _capture_expected_proposals,
@@ -258,6 +262,13 @@ def run_automation_proposals_mode(args) -> None:
             print_warning(str(exc))
             raise SystemExit(2) from exc
 
+        if getattr(args, "apply", False):
+            try:
+                require_single_apply_target(preflight_proposals)
+            except MultipleProposalTargetsRefused as exc:
+                print_warning(str(exc))
+                print("GHRA_MULTI_TARGET_APPLY_REFUSED_V1", file=sys.stderr)
+                raise SystemExit(79) from exc
         if not executable_proposals(preflight_proposals):
             print_info("No approved bounded-automation proposals to execute.")
             return

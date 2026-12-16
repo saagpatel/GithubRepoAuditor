@@ -1053,11 +1053,11 @@ def test_execute_processes_valid_sibling_but_reports_unbound_approval(
         flags.append("--apply")
     with pytest.raises(SystemExit) as exc:
         _run(monkeypatch, tmp_path, *flags)
-    assert exc.value.code == 2
-    assert effects == ([valid.proposal_id] if apply else [])
+    assert exc.value.code == (79 if apply else 2)
+    assert effects == []
     statuses = {p.proposal_id: p.status for p in load_proposals(queue)}
     assert statuses[unbound.proposal_id] == STATUS_APPROVED
-    assert statuses[valid.proposal_id] == ("executed" if apply else STATUS_APPROVED)
+    assert statuses[valid.proposal_id] == STATUS_APPROVED
 
 
 @pytest.mark.parametrize(
@@ -1370,73 +1370,62 @@ def test_catalog_seed_refuses_local_git_with_linked_worktree(monkeypatch, tmp_pa
     require_available_approval(queue, proposal.proposal_id)
 
 
-@pytest.mark.parametrize("external_edit", [False, True])
-def test_catalog_batch_advances_only_its_own_digest(
-    monkeypatch, tmp_path, external_edit
+@pytest.mark.parametrize("bound", [False, True])
+def test_multi_target_apply_refused_before_discovery(
+    monkeypatch, tmp_path, capsys, bound
 ):
-    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
-    from github_repo_auditor.automation_executor import _execute_catalog_seed
+    from github_repo_auditor.automation_proposals import MultipleProposalTargetsRefused
+    from github_repo_auditor.automation_workflow import execute_approved_proposals
 
-    workspace = tmp_path / "workspace"
-    for name in ("Alpha", "Beta"):
-        project = workspace / name
-        project.mkdir(parents=True)
-        (project / "README.md").write_text("Local project\n")
-    catalog = tmp_path / "catalog.yaml"
-    catalog.write_text("repos: {}\n")
-    queue = tmp_path / "pending-proposals.json"
-    proposals = [
-        AutomationProposal(
-            proposal_id=f"catalog-seed:{name}",
-            action_type=ACTION_CATALOG_SEED,
-            display_name=name,
-            repo_full_name="",
-            local_project_path=str((workspace / name).resolve()),
-            description="fixture",
-            status=STATUS_APPROVED,
-            approved_by="local-operator",
-            approved_at=NOW,
-        )
-        for name in ("Alpha", "Beta")
-    ]
-    save_proposals(queue, proposals)
-    for proposal in proposals:
-        record_approval(queue, proposal, catalog_path=catalog)
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    first = load_proposals(queue)[0]
+    from dataclasses import replace
 
-    def after_first(proposal, **kwargs):
-        result = _execute_catalog_seed(proposal, **kwargs)
-        if external_edit and proposal.proposal_id == "catalog-seed:Alpha":
-            with catalog.open("a") as stream:
-                stream.write("# external edit\n")
-        return result
+    second = replace(
+        first,
+        proposal_id="context-pr:owner/Other",
+        repo_full_name="owner/Other",
+        display_name="Other",
+    )
+    save_proposals(queue, [first, second])
+    record_approval(queue, first)
+    record_approval(queue, second)
+    original = queue.read_bytes()
+    digest = hashlib.sha256(original).hexdigest()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("No discovery or dispatch is permitted for multi-target apply")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow._execute_catalog_seed", after_first
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        forbidden,
     )
-    flags = (
-        "--execute-proposals",
-        "--apply",
-        "--catalog",
-        str(catalog),
-        "--workspace-root",
-        str(workspace),
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._dispatch_proposal", forbidden
     )
-    if external_edit:
-        with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, tmp_path, *flags)
-        assert exc.value.code == 2
-    else:
+    flags = ["--execute-proposals", "--apply", "--workspace-root", str(tmp_path)]
+    if bound:
+        flags += ["--expected-proposals-sha256", digest]
+    with pytest.raises(SystemExit) as exc:
         _run(monkeypatch, tmp_path, *flags)
-    statuses = {p.proposal_id: p.status for p in load_proposals(queue)}
-    assert statuses["catalog-seed:Alpha"] == "executed"
-    assert statuses["catalog-seed:Beta"] == (
-        STATUS_APPROVED if external_edit else "executed"
-    )
-    assert ("Beta" in catalog.read_text()) is not external_edit
-    if external_edit:
-        from github_repo_auditor.automation_proposals import require_available_approval
+    assert exc.value.code == 79
+    assert "GHRA_MULTI_TARGET_APPLY_REFUSED_V1" in capsys.readouterr().err
+    assert queue.read_bytes() == original
+    with pytest.raises(MultipleProposalTargetsRefused):
+        execute_approved_proposals(
+            proposals_path=queue,
+            catalog_path=tmp_path / "catalog.yaml",
+            workspace_root=tmp_path,
+            snapshot=None,
+            executed_at=NOW,
+            dry_run=False,
+            expected_proposals_sha256=digest if bound else None,
+        )
+    assert queue.read_bytes() == original
+    from github_repo_auditor.automation_proposals import require_available_approval
 
-        require_available_approval(queue, "catalog-seed:Beta")
+    for proposal in (first, second):
+        require_available_approval(queue, proposal.proposal_id)
 
 
 def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_path):
@@ -1859,7 +1848,7 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
     (repo / "AGENTS.md").write_text("context\n")
     git("-C", str(repo), "add", "AGENTS.md")
     git("-C", str(repo), "commit", "-m", "base")
-    catalog, queue = tmp_path / "catalog.yaml", tmp_path / "pending-proposals.json"
+    catalog = tmp_path / "catalog.yaml"
     with bounded_proposal_discovery():
         snapshot = build_portfolio_truth_snapshot(
             workspace_root=workspace, catalog_path=catalog, include_notion=False
@@ -1891,9 +1880,6 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
             else (ACTION_CATALOG_SEED,)
         )
     ]
-    save_proposals(queue, proposals)
-    for proposal in proposals:
-        record_approval(queue, proposal, catalog_path=catalog)
     attempts, effects = [], []
 
     def dispatch(proposal, project, **kwargs):
@@ -1903,19 +1889,21 @@ def test_new_independent_clone_blocks_both_actions_before_reservation(
         pytest.fail("changed checkout group must not dispatch")
 
     monkeypatch.setattr(automation_workflow, "_dispatch_proposal", dispatch)
-    results = automation_workflow.execute_approved_proposals(
-        proposals_path=queue,
-        catalog_path=catalog,
-        workspace_root=workspace,
-        snapshot=snapshot,
-        executed_at=NOW,
-        dry_run=False,
-    )
-    assert attempts == [p.proposal_id for p in proposals]
-    assert [r.outcome for r in results] == ["failed"] * len(proposals)
+    for index, proposal in enumerate(proposals):
+        single_queue = tmp_path / f"queue-{index}.json"
+        save_proposals(single_queue, [proposal])
+        record_approval(single_queue, proposal, catalog_path=catalog)
+        results = automation_workflow.execute_approved_proposals(
+            proposals_path=single_queue,
+            catalog_path=catalog,
+            workspace_root=workspace,
+            snapshot=snapshot,
+            executed_at=NOW,
+            dry_run=False,
+        )
+        assert [r.outcome for r in results] == ["failed"]
+        require_available_approval(single_queue, proposal.proposal_id)
     assert not effects and not catalog.exists()
-    for proposal in proposals:
-        require_available_approval(queue, proposal.proposal_id)
 
 
 def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp_path):
@@ -1975,3 +1963,86 @@ def test_propose_refreshes_moved_local_project_after_withdrawal(monkeypatch, tmp
         str(catalog),
     )
     require_recorded_approval(queue, load_proposals(queue)[0], catalog_path=catalog)
+
+
+@pytest.mark.parametrize(
+    "catalog_text",
+    [
+        "repos:\n  Local:\n    aliases: [Other]\n",
+        "repos:\n  Other:\n    aliases: [Local]\n",
+        "repos:\n  Local: &entry {}\n  Other: *entry\n",
+    ],
+)
+def test_catalog_aliases_require_manual_handling_before_reservation(
+    tmp_path, catalog_text
+):
+    from types import SimpleNamespace
+    from github_repo_auditor.automation_proposals import ProposalApprovalError
+    from github_repo_auditor.automation_workflow import _require_simple_catalog_target
+
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(catalog_text)
+    project = SimpleNamespace(
+        identity=SimpleNamespace(path="Local", repo_full_name="", display_name="Local")
+    )
+    with pytest.raises(ProposalApprovalError, match="manual"):
+        _require_simple_catalog_target(catalog, project, "Local")
+    assert catalog.read_text() == catalog_text
+
+
+@pytest.mark.parametrize(
+    "catalog_text",
+    [
+        "repos:\n  Local:\n    aliases: [Other]\n",
+        "repos:\n  Other:\n    aliases: [Local]\n",
+        "repos:\n  Local: &entry {}\n  Other: *entry\n",
+    ],
+)
+def test_alias_preview_reports_manual_handling_without_mutation(
+    monkeypatch, tmp_path, capsys, catalog_text
+):
+    from github_repo_auditor.automation_proposals import (
+        ACTION_CATALOG_SEED,
+        require_available_approval,
+    )
+
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("Local project\n")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(catalog_text)
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(project.resolve()),
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    original = queue.read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--catalog",
+            str(catalog),
+            "--workspace-root",
+            str(workspace),
+            "--expected-proposals-sha256",
+            hashlib.sha256(original).hexdigest(),
+        )
+    assert exc.value.code == 2
+    output = capsys.readouterr().err
+    assert "GHRA_PREVIEW_V1 " in output
+    assert "Manual handling required" in output
+    assert catalog.read_text() == catalog_text
+    assert queue.read_bytes() == original
+    require_available_approval(queue, proposal.proposal_id)

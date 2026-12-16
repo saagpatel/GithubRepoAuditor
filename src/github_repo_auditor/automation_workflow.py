@@ -56,6 +56,7 @@ from github_repo_auditor.automation_proposals import (
     parse_proposals_bytes,
     read_regular_queue_snapshot,
     require_available_approval,
+    require_single_apply_target,
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
@@ -241,6 +242,62 @@ def _resolve_project(
     except (OSError, ValueError):
         return None
     return candidate if str(target) == proposal.local_project_path else None
+
+
+def _require_simple_catalog_target(
+    catalog_path: Path, project: PortfolioTruthProject, target: str
+) -> None:
+    """Refuse writes whose catalog identity depends on aliases or YAML sharing."""
+    import yaml
+
+    from github_repo_auditor.portfolio_catalog import _normalize_key, load_catalog_yaml
+    from github_repo_auditor.portfolio_context_recovery import _catalog_snapshot
+
+    raw, _ = _catalog_snapshot(catalog_path)
+    if raw is None:
+        return
+    try:
+        content = raw.decode("utf-8")
+        if any(
+            isinstance(token, (yaml.tokens.AnchorToken, yaml.tokens.AliasToken))
+            for token in yaml.scan(content)
+        ):
+            raise ProposalApprovalError(
+                "Catalog YAML anchors and aliases require manual handling."
+            )
+        data = load_catalog_yaml(content) or {}
+        if not isinstance(data, dict):
+            raise ValueError("Catalog root must be a mapping.")
+        repos = data.get("repos") or {}
+        if not isinstance(repos, dict):
+            raise ValueError("Catalog repos must be a mapping.")
+        identities = {
+            _normalize_key(value)
+            for value in (
+                target,
+                project.identity.path,
+                project.identity.repo_full_name,
+                project.identity.repo_full_name.rsplit("/", 1)[-1],
+            )
+            if value
+        }
+        for key, entry in repos.items():
+            if not isinstance(key, str) or not isinstance(entry, dict):
+                continue
+            aliases = entry.get("aliases") or []
+            if not isinstance(aliases, list) or any(
+                not isinstance(a, str) for a in aliases
+            ):
+                raise ValueError("Catalog aliases must be strings in a list.")
+            if aliases and (
+                _normalize_key(key) in identities
+                or any(_normalize_key(alias) in identities for alias in aliases)
+            ):
+                raise ProposalApprovalError(
+                    "Catalog target uses aliases; handle it manually."
+                )
+    except yaml.YAMLError as error:
+        raise ValueError(f"Malformed catalog YAML: {error}") from error
 
 
 def _verify_workspace_checkout_group(
@@ -494,6 +551,7 @@ def execute_approved_proposals(
             raise ProposalApprovalError(
                 "Proposal queue changed after reading its snapshot."
             )
+        require_single_apply_target(proposals)
         if queue_identity is not None:
             try:
                 require_writable_regular_file(locked_queue_path)
@@ -588,7 +646,7 @@ def _execute_approved_proposals_locked(
             )
 
     for proposal in executable_proposals(proposals):
-        project = _resolve_project(proposal, by_slug, by_name, workspace_root)
+        project = None
         reservation_created = False
 
         def reserve_before_mutation() -> None:
@@ -603,6 +661,9 @@ def _execute_approved_proposals_locked(
             )
             if proposal.action_type == ACTION_CATALOG_SEED:
                 check_catalog_snapshot()
+                _require_simple_catalog_target(
+                    catalog_path, project, proposal.display_name
+                )
                 _verify_catalog_project(
                     project,
                     workspace_root,
@@ -639,6 +700,12 @@ def _execute_approved_proposals_locked(
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.
         try:
+            try:
+                project = _resolve_project(proposal, by_slug, by_name, workspace_root)
+            except (OSError, ValueError, RuntimeError) as error:
+                raise ProposalApprovalError(
+                    "Could not resolve proposal project; refresh the proposal."
+                ) from error
             require_recorded_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
             )
@@ -659,6 +726,20 @@ def _execute_approved_proposals_locked(
                         "Portfolio catalog target changed before dispatch."
                     )
                 check_catalog_snapshot()
+                if dry_run:
+                    try:
+                        _require_simple_catalog_target(
+                            catalog_path, project, proposal.display_name
+                        )
+                    except ProposalApprovalError as error:
+                        results.append(
+                            ExecutionResult(
+                                proposal.proposal_id,
+                                "skipped",
+                                f"Manual handling required: {error}",
+                            )
+                        )
+                        continue
                 _verify_catalog_project(
                     project,
                     workspace_root,
