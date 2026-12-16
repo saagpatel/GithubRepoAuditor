@@ -299,9 +299,11 @@ def run_automation_proposals_mode(args) -> None:
         for result in results:
             print_info(f"  {result.outcome}: {result.proposal_id} — {result.detail}")
         mode = "apply" if apply else "dry-run"
-        print_info(
-            f"Execute proposals ({mode}): {len(results)} approved proposal(s) processed."
-        )
+        summary = f"Execute proposals ({mode}): {len(results)} approved proposal(s) processed."
+        if expected_digest is not None:
+            print(summary, file=sys.stderr)
+        else:
+            print_info(summary)
         if (expected_digest is not None or apply) and any(
             result.outcome not in ({"dry-run"} if not apply else {"applied"})
             for result in results

@@ -605,6 +605,7 @@ def test_expected_digest_cli_failure_is_nonzero(
     from datetime import datetime, timezone
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    monkeypatch.setenv("COLUMNS", "20")
     proposals_path = _seed(tmp_path, status=STATUS_APPROVED)
     approved = load_proposals(proposals_path)[0]
     # Give the fixture the same proposal fields as the explicit receipt binds.
@@ -677,7 +678,14 @@ def test_expected_digest_cli_failure_is_nonzero(
         _run(monkeypatch, tmp_path, *flags)
 
     assert exc.value.code == 2
-    assert "failed" in capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    assert "failed" in stderr
+    if bound:
+        mode = "apply" if apply else "dry-run"
+        assert (
+            f"Execute proposals ({mode}): 1 approved proposal(s) processed."
+            in stderr.splitlines()
+        )
 
 
 def test_approve_unknown_proposal_warns_and_leaves_queue(

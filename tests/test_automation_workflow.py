@@ -2188,6 +2188,19 @@ def test_context_render_ignores_untracked_stack_signals(tmp_path):
     assert dirty_text == clean_text
     assert "Rust" not in dirty_text
     assert "PRIVATE CATALOG MARKER" not in dirty_text
+    alternate = replace(
+        dirty_project,
+        derived=replace(
+            dirty_project.derived, activity_status="private-classification"
+        ),
+    )
+    alternate_plan = build_context_pr_plan(alternate, workspace_root=tmp_path)
+    alternate_commit = _prepare_context_commit(
+        alternate_plan, base, default_command_runner
+    )
+    alternate_text = git("show", f"{alternate_commit}:AGENTS.md")
+    assert alternate_text == dirty_text
+    assert "private-classification" not in alternate_text
     assert (repo / "Cargo.toml").exists()
     git("add", "Cargo.toml")
     git("commit", "-m", "track Rust manifest")
@@ -2217,4 +2230,28 @@ def test_catalog_seed_does_not_shadow_existing_slug_entry(tmp_path, dry_run):
     )[0]
     assert result.outcome == "failed"
     assert catalog.read_text() == original
+    assert not list((tmp_path / "private-state").rglob("*.use"))
+
+
+@pytest.mark.skipif(
+    __import__("os").getuid() == 0, reason="Root bypasses file write permissions"
+)
+def test_read_only_queue_refuses_apply_before_dispatch(tmp_path):
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal())
+    original = queue.read_bytes()
+    queue.chmod(0o444)
+    runner = FakeRunner()
+    with pytest.raises(PermissionError):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=runner,
+        )
+    assert queue.read_bytes() == original
+    assert not runner.calls
     assert not list((tmp_path / "private-state").rglob("*.use"))

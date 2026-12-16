@@ -115,12 +115,21 @@ def _copy_attributes(source: int, destination: int) -> None:
         raise OSError("File access controls cannot be preserved on this platform.")
 
 
+def require_writable_regular_file(path: Path) -> None:
+    """Check write permission without truncating or replacing the file."""
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("Expected a writable regular unlinked file.")
+    finally:
+        os.close(fd)
+
+
 def copy_replacement_metadata(path: Path, destination: int) -> tuple[int, ...] | None:
     """Copy access controls from a pinned source descriptor or refuse."""
     try:
-        source = os.open(
-            path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
-        )
+        source = os.open(path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return None
     try:

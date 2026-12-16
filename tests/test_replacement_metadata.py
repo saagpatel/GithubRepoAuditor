@@ -46,7 +46,8 @@ def test_replacement_preserves_acl_and_extended_attributes(tmp_path, kind):
         text=True,
         check=True,
     ).stdout.strip()
-    assert acl() == before
+    after = acl()
+    assert after == before
     assert value == "preserve"
     assert path.stat().st_mode & 0o777 == 0o640
 
@@ -66,3 +67,21 @@ def test_replacement_refuses_linked_or_changed_source(tmp_path):
             copy_replacement_metadata(path, fd)
     finally:
         os.close(fd)
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="Root bypasses file write permissions")
+@pytest.mark.parametrize("kind", ["queue", "catalog"])
+def test_replacement_refuses_read_only_file(tmp_path, kind):
+    path = tmp_path / ("queue.json" if kind == "queue" else "catalog.yaml")
+    if kind == "queue":
+        save_proposals(path, [])
+    else:
+        path.write_text("repos: {}\n")
+    original = path.read_bytes()
+    path.chmod(0o444)
+    with pytest.raises(PermissionError):
+        if kind == "queue":
+            save_proposals(path, [])
+        else:
+            _merge_catalog_seeds(path, {"Repo": {"purpose": "fixture"}})
+    assert path.read_bytes() == original

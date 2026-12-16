@@ -695,7 +695,9 @@ def _build_context_sections(
         readme_sections.get("current state"),
         readme_sections.get("status"),
         readme_sections.get("current phase"),
-        (
+        "No current state is recorded in the tracked context or README."
+        if public_only
+        else (
             f"Portfolio truth currently marks this project as `{project.derived.activity_status}` with "
             f"`{project.derived.context_quality}` context. Phase 104 recovered minimum-viable context so future "
             f"sessions can resume without rediscovery."

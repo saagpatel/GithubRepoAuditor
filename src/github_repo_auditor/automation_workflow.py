@@ -66,6 +66,7 @@ from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthProject,
     PortfolioTruthSnapshot,
 )
+from github_repo_auditor.replacement_metadata import require_writable_regular_file
 from github_repo_auditor.write_authority import checkout_authority_path, decide
 
 CONTRACT_VERSION = "automation_workflow_v1"
@@ -273,6 +274,13 @@ def execute_approved_proposals(
             raise ProposalApprovalError(
                 "Proposal queue changed after reading its snapshot."
             )
+        if queue_identity is not None:
+            try:
+                require_writable_regular_file(locked_queue_path)
+            except FileNotFoundError as error:
+                raise ProposalApprovalError(
+                    "Proposal queue changed after reading its snapshot."
+                ) from error
         return _execute_approved_proposals_locked(
             proposals_path=locked_queue_path,
             queue_key=queue_key,
@@ -364,6 +372,7 @@ def _execute_approved_proposals_locked(
         def reserve_before_mutation() -> None:
             nonlocal reservation_created
             check_queue()
+            require_writable_regular_file(proposals_path)
             reserve_approval(
                 proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
             )

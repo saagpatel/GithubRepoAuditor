@@ -1132,6 +1132,13 @@ def test_context_pr_creates_only_new_remote_branch(
     if existing:
         refs.append("HEAD:refs/heads/auto/context-repo")
     git("push", str(remote), *refs)
+
+    def local_git(args, cwd):
+        result = subprocess.run(
+            args, cwd=cwd, capture_output=True, text=True, check=False
+        )
+        return CommandResult(result.returncode, result.stdout, result.stderr)
+
     pushes = []
     hook_ran = tmp_path / "hook-ran"
     hook = repo / ".git" / "hooks" / "post-index-change"
@@ -1149,14 +1156,13 @@ def test_context_pr_creates_only_new_remote_branch(
                 "ghra-approved-push\tgit@github.com:owner/Repo.git (push)\n",
             )
         if args[:2] == ["git", "-c"] and "ls-remote" in args:
-            return default_command_runner(
-                ["git", "ls-remote", "--symref", str(remote), "HEAD", args[-1]],
-                cwd,
+            return local_git(
+                ["git", "ls-remote", "--symref", str(remote), "HEAD", args[-1]], repo
             )
         if args[:2] == ["git", "-c"] and "push" in args:
             lease = next(arg for arg in args if arg.startswith("--force-with-lease="))
             pushes.append(lease)
-            return default_command_runner(
+            return local_git(
                 ["git", "push", "--porcelain", lease, str(remote), args[-1]], repo
             )
         if args[:2] == ["gh", "pr"]:
@@ -1485,7 +1491,7 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
 def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, scoped):
     def runner(args, cwd):
         if args[:3] == ["git", "config", "--get-regexp"]:
-            if "http" in args[-1] or "protocol" in args[-1]:
+            if "http" in args[-1] or "protocol" in args[-1] or "remote" in args[-1]:
                 return CommandResult(1)
             return CommandResult(
                 scoped, "credential.helper osxkeychain\ncredential.usehttppath true\n"
@@ -1642,3 +1648,72 @@ def test_publication_refuses_git_protocol_policy(tmp_path):
     )
     assert result.returncode != 0
     assert "protocol" in result.stderr
+
+
+@pytest.mark.parametrize("proxy", ["http://proxy.example.invalid", ""])
+def test_publication_refuses_origin_proxy_configuration(tmp_path, proxy):
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "remote.origin.proxy", proxy], cwd=tmp_path, check=True
+    )
+
+    def runner(args, cwd):
+        if "ls-remote" in args or "push" in args:
+            pytest.fail("Proxy settings must be checked before remote contact")
+        return default_command_runner(args, cwd)
+
+    result = _publish_context_commit(
+        tmp_path,
+        "https://github.com/owner/Repo.git",
+        "main",
+        BASE_OID,
+        COMMIT_OID,
+        "auto/context-repo",
+        runner,
+        lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.returncode != 0
+    assert "proxy" in result.stderr
+
+
+def test_missing_promisor_blob_never_contacts_remote(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    def git(*args, input=None):
+        return subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            input=input,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    oid = git("hash-object", "-w", "--stdin", input="missing fixture blob")
+    (tmp_path / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+    git("config", "extensions.partialClone", "evil")
+    git("config", "remote.evil.promisor", "true")
+    git("config", "remote.evil.url", "fixture::dummy")
+    git("config", "protocol.fixture.allow", "always")
+    helper = tmp_path / "git-remote-fixture"
+    sentinel = tmp_path / "transport-called"
+    helper.write_text(f"#!/bin/sh\nprintf invoked > '{sentinel}'\n")
+    helper.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + ":" + os.environ["PATH"])
+    baseline = subprocess.run(
+        ["git", "cat-file", "blob", oid],
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert baseline.returncode != 0
+    assert sentinel.exists()
+    sentinel.unlink()
+    result = default_command_runner(["git", "cat-file", "blob", oid], tmp_path)
+    assert result.returncode != 0
+    assert not sentinel.exists()

@@ -71,7 +71,12 @@ CommandRunner = Callable[[list[str], Path], CommandResult]
 def default_command_runner(args: list[str], cwd: Path) -> CommandResult:
     """Run a command via subprocess (the production ``CommandRunner``)."""
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
-    if args[:2] == ["git", "--git-dir"]:
+    isolated = args[:2] == ["git", "--git-dir"]
+    checkout_git = args[:1] == ["git"] or (args[:1] == ["env"] and args[3:4] == ["git"])
+    if checkout_git and not isolated:
+        # Reading an incomplete partial clone must never contact its promisor.
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+    if isolated:
         # Isolated publication must not inherit checkout or injected Git config.
         env = {key: value for key, value in env.items() if not key.startswith("GIT_")}
         env.update(
@@ -299,6 +304,14 @@ def _publish_context_commit(
         return CommandResult(
             1,
             stderr="Configured Git transport is not supported in isolated publication.",
+        )
+    proxy = runner(
+        ["git", "config", "--get-regexp", r"^remote\.origin\.(proxy|proxyauthmethod)$"],
+        repo,
+    )
+    if proxy.returncode != 1:
+        return CommandResult(
+            1, stderr="Origin proxy settings are not supported in isolated publication."
         )
     credential_options: list[str] = []
     if destination.startswith("https://"):

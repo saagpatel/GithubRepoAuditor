@@ -1,0 +1,27 @@
+import argparse
+import json
+from importlib.resources import files
+
+
+from github_repo_auditor.cli import _add_automation_proposal_flags
+
+
+def test_proposal_capability_manifest_matches_cli():
+    manifest = json.loads(
+        files("github_repo_auditor").joinpath("proposal_capabilities.json").read_text()
+    )
+    assert manifest == {
+        "version": 1,
+        "digest_bound_proposal_actions": ["execute", "approve", "reject"],
+    }
+    parser = argparse.ArgumentParser()
+    _add_automation_proposal_flags(parser)
+    digest = "a" * 64
+    for args, field in (
+        (["--execute-proposals"], "execute_proposals"),
+        (["--approve-proposal", "id"], "approve_proposal"),
+        (["--reject-proposal", "id"], "reject_proposal"),
+    ):
+        parsed = parser.parse_args([*args, "--expected-proposals-sha256", digest])
+        assert getattr(parsed, field)
+        assert parsed.expected_proposals_sha256 == digest
