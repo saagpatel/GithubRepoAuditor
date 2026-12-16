@@ -42,14 +42,16 @@ Deploy the producer with digest-bound proposal actions v1 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository, recheck Git's effective push destination after
-checkout, and explicitly select github.com for PR creation. The checkout must
-match the approved origin's local remote-tracking default branch; the executor
-checks the resulting commit's parent before pushing the verified commit OID.
+execution, and explicitly select github.com for PR creation. The checkout must
+match the approved origin's local remote-tracking default branch. The executor
+renders from that base in a private directory and Git index, creates a commit
+with an explicit parent, and pushes the verified commit OID. The operator's
+checkout and branch are left untouched.
 Existing context files must match the tracked base, and context inputs are read
 without following links. The tracking ref may be
 stale, so refresh it through the normal repository workflow before applying.
-Context writes
-refuse linked files, stage only the managed file, and check staged and committed
+Context writes refuse linked files, update only the managed file in the private
+index, and check staged and committed
 paths before pushing. Catalog updates
 serialize on the canonical catalog path and replace the file atomically.
 Writers outside that lock are checked by file identity and digest before

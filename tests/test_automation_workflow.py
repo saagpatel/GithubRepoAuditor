@@ -56,6 +56,29 @@ from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthSnapshot,
 )
 
+
+def private_index_result(args, overrides=None):
+    if not (len(args) >= 4 and args[0] == "env" and args[3] == "git"):
+        return None
+    command = args[4:]
+    overrides = overrides or {}
+    if command[0] == "commit-tree" and ("git", "commit") in overrides:
+        return overrides[("git", "commit")]
+    if command[0] == "diff" and ("git", "diff") in overrides:
+        return overrides[("git", "diff")]
+    if command[0] == "hash-object":
+        return CommandResult(0, "c" * 40 + "\n")
+    if command[0] == "diff":
+        return CommandResult(0, "AGENTS.md\0")
+    if command[0] == "write-tree":
+        return CommandResult(0, "a" * 40 + "\n")
+    if command[0] == "commit-tree":
+        return CommandResult(0, "b" * 40 + "\n")
+    if command[0] == "rev-parse":
+        return CommandResult(0, "c" * 40 + "\n")
+    return CommandResult(0)
+
+
 NOW = "2026-04-14T12:00:00+00:00"
 BASE_OID = "a" * 40
 COMMIT_OID = "b" * 40
@@ -85,6 +108,9 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
+        private = private_index_result(args, self._results)
+        if private is not None:
+            return private
         if args[:2] == ["git", "rev-parse"]:
             return _fake_revision(args)
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
@@ -1202,6 +1228,9 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
 
     def runner(args, cwd):
         nonlocal status_calls
+        private = private_index_result(args)
+        if private is not None:
+            return private
         if args[:2] == ["git", "rev-parse"]:
             return _fake_revision(args)
         if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
@@ -1584,15 +1613,15 @@ def test_execute_context_pr_applies_and_persists_executed(tmp_path: Path) -> Non
 
     assert [r.outcome for r in results] == ["applied"]
     assert results[0].reference == "https://github.com/owner/MyRepo/pull/1"
-    # Managed block actually written on the new branch.
-    assert MANAGED_CONTEXT_START in (tmp_path / "MyRepo" / "AGENTS.md").read_text()
+    # The original checkout is untouched; rendering happens in a private directory.
+    assert not (tmp_path / "MyRepo" / "AGENTS.md").exists()
     # Real apply transitions + persists EXECUTED with the PR ref + timestamp.
     persisted = load_proposals(proposals_path)[0]
     assert persisted.status == STATUS_EXECUTED
     assert persisted.executed_at == NOW
     assert persisted.execution_ref == "https://github.com/owner/MyRepo/pull/1"
-    # Never commits onto the default branch — checks out a feature branch first.
-    assert ["git", "checkout", "-b", "auto/context-myrepo"] in runner.command_args
+    # The executor leaves the operator's checkout and branches untouched.
+    assert not any(args[:2] == ["git", "checkout"] for args in runner.command_args)
 
 
 def test_execute_failed_push_keeps_proposal_approved(tmp_path: Path) -> None:

@@ -38,12 +38,43 @@ from github_repo_auditor.automation_proposals import (
 # through execute_approved_proposals.
 def execute_context_pr(*args, **kwargs):
     kwargs.setdefault("before_mutation", lambda: None)
+    real_git = kwargs.pop("real_git", False)
+    runner = kwargs.get("runner")
+    if runner is not None and not real_git:
+
+        def wrapped(args, cwd):
+            result = private_index_result(args, getattr(runner, "_results", None))
+            return result if result is not None else runner(args, cwd)
+
+        kwargs["runner"] = wrapped
     return _execute_context_pr(*args, **kwargs)
 
 
 def execute_catalog_seed(*args, **kwargs):
     kwargs.setdefault("before_mutation", lambda: None)
     return _execute_catalog_seed(*args, **kwargs)
+
+
+def private_index_result(args, overrides=None):
+    if not (len(args) >= 4 and args[0] == "env" and args[3] == "git"):
+        return None
+    command = args[4:]
+    overrides = overrides or {}
+    if command[0] == "commit-tree" and ("git", "commit") in overrides:
+        return overrides[("git", "commit")]
+    if command[0] == "diff" and ("git", "diff") in overrides:
+        return overrides[("git", "diff")]
+    if command[0] == "hash-object":
+        return CommandResult(0, "c" * 40 + "\n")
+    if command[0] == "diff":
+        return CommandResult(0, "AGENTS.md\0")
+    if command[0] == "write-tree":
+        return CommandResult(0, "a" * 40 + "\n")
+    if command[0] == "commit-tree":
+        return CommandResult(0, "b" * 40 + "\n")
+    if command[0] == "rev-parse":
+        return CommandResult(0, "c" * 40 + "\n")
+    return CommandResult(0)
 
 
 NOW = "2026-04-14T12:00:00+00:00"
@@ -610,7 +641,7 @@ def test_context_pr_apply_change_failure_preserves_worktree_and_branch(
     result = execute_context_pr(_approved(), plan, dry_run=False, runner=runner)
     assert result.outcome == "failed"
     assert "disk full" in result.detail
-    assert "reconcile" in result.detail
+    assert "prepare-context" in result.detail
     assert not any("-f" in args or "-D" in args for args in runner.command_args)
     assert not any(args[:2] == ["git", "commit"] for args in runner.command_args)
     assert not any(args[:2] == ["gh", "pr"] for args in runner.command_args)
@@ -669,7 +700,7 @@ def test_context_pr_dry_run_is_default_and_mutates_nothing(tmp_path: Path) -> No
         ["git", "ls-files", "--stage", "--", "AGENTS.md"],
     ]
     assert any("gh pr create" in cmd for cmd in result.commands)
-    assert any("checkout -b auto/context-repo" in cmd for cmd in result.commands)
+    assert any("commit-tree" in cmd for cmd in result.commands)
 
 
 # --- apply -----------------------------------------------------------------
@@ -685,59 +716,20 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
     )
     assert result.outcome == "applied"
     assert result.reference == "https://github.com/owner/Repo/pull/7"
-    assert applied == [tmp_path]  # change applied exactly once
-
+    assert len(applied) == 1 and applied[0] != tmp_path
+    assert not applied[0].exists()
     cmds = runner.command_args
-    assert cmds == [
-        ["git", "remote", "get-url", "--push", "--all", "origin"],
-        ["git", "status", "--porcelain"],
-        ["git", "remote", "get-url", "--all", "origin"],
-        ["git", "rev-parse", "HEAD", "refs/remotes/origin/main"],
-        ["git", "ls-files", "--stage", "--", "AGENTS.md"],
-        ["git", "checkout", "-b", "auto/context-repo"],
-        ["git", "add", "--", "AGENTS.md"],
-        ["git", "diff", "--cached", "--name-only", "-z"],
-        ["git", "commit", "-m", "docs: refresh managed context block"],
-        ["git", "rev-parse", "--verify", "HEAD^{commit}"],
-        ["git", "rev-parse", COMMIT_OID + "^"],
-        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", COMMIT_OID],
-        [
-            "git",
-            "-c",
-            "remote.ghra-approved-push.url=git@github.com:owner/Repo.git",
-            "-c",
-            "remote.ghra-approved-push.mirror=false",
-            "remote",
-            "-v",
-        ],
-        [
-            "git",
-            "-c",
-            "remote.ghra-approved-push.url=git@github.com:owner/Repo.git",
-            "-c",
-            "remote.ghra-approved-push.mirror=false",
-            "push",
-            "--no-follow-tags",
-            "--recurse-submodules=no",
-            "ghra-approved-push",
-            f"{COMMIT_OID}:refs/heads/auto/context-repo",
-        ],
-        [
-            "gh",
-            "pr",
-            "create",
-            "--repo",
-            "github.com/owner/Repo",
-            "--base",
-            "main",
-            "--head",
-            "auto/context-repo",
-            "--title",
-            "docs: refresh managed context block",
-            "--body",
-            "Automated context improvement.",
-        ],
-    ]
+    assert not any(
+        args[:2] in (["git", "checkout"], ["git", "commit"]) for args in cmds
+    )
+    assert any(
+        "push" in args and f"{COMMIT_OID}:refs/heads/auto/context-repo" in args
+        for args in cmds
+    )
+    assert any(
+        args[:3] == ["gh", "pr", "create"] and "github.com/owner/Repo" in args
+        for args in cmds
+    )
 
 
 def test_context_pr_applied_with_no_pr_url_surfaces_missing_reference(
@@ -781,7 +773,8 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
 
     plan = _plan(tmp_path, [], apply_change=lambda path: order.append("APPLY"))
     execute_context_pr(_approved(), plan, dry_run=False, runner=record_runner)
-    assert order.index("git checkout") < order.index("APPLY") < order.index("git add")
+    assert "git checkout" not in order
+    assert order.index("APPLY") < order.index("gh pr")
 
 
 def test_context_pr_rejects_unrelated_staged_paths(tmp_path: Path) -> None:
@@ -792,7 +785,6 @@ def test_context_pr_rejects_unrelated_staged_paths(tmp_path: Path) -> None:
         _approved(), _plan(tmp_path, []), dry_run=False, runner=runner
     )
     assert result.outcome == "failed"
-    assert ["git", "add", "--", "AGENTS.md"] in runner.command_args
     assert not any(args[:2] == ["git", "commit"] for args in runner.command_args)
 
 
@@ -852,12 +844,47 @@ def test_context_pr_refuses_hidden_untracked_managed_file(
         return default_command_runner(args, cwd)
 
     result = execute_context_pr(
-        _approved(), _plan(tmp_path, []), dry_run=dry_run, runner=runner
+        _approved(), _plan(tmp_path, []), dry_run=dry_run, runner=runner, real_git=True
     )
     assert result.outcome == "failed"
     assert "tracked and clean" in result.detail
     assert not any(args[:2] == ["git", "checkout"] for args in calls)
     assert managed.read_text() == "private local text"
+
+
+def test_context_pr_accepts_clean_crlf_but_rejects_modified_readme(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    (tmp_path / ".gitattributes").write_text("README.md text eol=crlf\n")
+    readme = tmp_path / "README.md"
+    readme.write_bytes(b"base\nreadme\n")
+    git("add", ".gitattributes", "README.md")
+    git("commit", "-m", "initial")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    readme.unlink()
+    git("checkout-index", "--force", "--", "README.md")
+    assert readme.read_bytes() == b"base\r\nreadme\r\n"
+    git("add", "README.md")  # Refresh the index stat cache after checkout-index.
+    clean = execute_context_pr(
+        _approved(), _plan(tmp_path, []), runner=default_command_runner, real_git=True
+    )
+    assert clean.outcome == "dry-run", clean.detail
+    readme.write_bytes(b"private\r\n")
+    dirty = execute_context_pr(
+        _approved(), _plan(tmp_path, []), runner=default_command_runner, real_git=True
+    )
+    assert dirty.outcome in {"failed", "skipped"}
 
 
 def test_context_pr_does_not_push_if_commit_contains_unrelated_paths(
@@ -874,7 +901,7 @@ def test_context_pr_does_not_push_if_commit_contains_unrelated_paths(
     assert not any("push" in args for args in runner.command_args)
 
 
-def test_context_pr_does_not_commit_hidden_untracked_files(tmp_path: Path) -> None:
+def test_context_pr_isolated_from_original_checkout_changes(tmp_path: Path) -> None:
     import subprocess
 
     def git(*args):
@@ -887,41 +914,52 @@ def test_context_pr_does_not_commit_hidden_untracked_files(tmp_path: Path) -> No
     git("config", "user.email", "fixture@example.invalid")
     git("config", "status.showUntrackedFiles", "no")
     git("remote", "add", "origin", "git@github.com:owner/Repo.git")
-    (tmp_path / "AGENTS.md").write_text("original")
-    git("add", "AGENTS.md")
+    (tmp_path / "AGENTS.md").write_text("base context")
+    (tmp_path / "README.md").write_text("base readme")
+    git("add", "AGENTS.md", "README.md")
     git("commit", "-m", "initial")
+    base = git("rev-parse", "HEAD").strip()
     git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("checkout", "-b", "operator")
     (tmp_path / "unrelated.txt").write_text("keep local")
     pushed = []
+    switched = False
 
     def runner(args, cwd):
+        nonlocal switched
+        if args[0] == "env" and not switched:
+            git("checkout", "main")
+            (tmp_path / "AGENTS.md").write_text("private context edit")
+            (tmp_path / "README.md").write_text("private readme edit")
+            switched = True
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
-            # Another process advances the branch after the commit was checked.
-            git("add", "unrelated.txt")
-            git("commit", "-m", "concurrent change")
             return CommandResult(
                 0, "ghra-approved-push\tgit@github.com:owner/Repo.git (push)\n"
             )
         if args[:2] == ["git", "-c"] and "push" in args:
-            pushed.append(args[-1])
+            pushed.append(args[-1].split(":", 1)[0])
             return CommandResult(0)
         if args[:2] == ["gh", "pr"]:
             return CommandResult(0, "https://github.com/owner/Repo/pull/1")
         return default_command_runner(args, cwd)
 
-    def change(path):
-        (path / "AGENTS.md").write_text("updated")
+    def change(tree):
+        original = (tree / "AGENTS.md").read_text()
+        readme = (tree / "README.md").read_text()
+        (tree / "AGENTS.md").write_text(original + ": " + readme)
 
     plan = _plan(tmp_path, [], apply_change=change)
-    result = execute_context_pr(_approved(), plan, dry_run=False, runner=runner)
-    assert result.outcome == "applied"
-    assert (
-        git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD^").strip()
-        == "AGENTS.md"
+    result = execute_context_pr(
+        _approved(), plan, dry_run=False, runner=runner, real_git=True
     )
-    assert pushed == [
-        git("rev-parse", "HEAD^").strip() + ":refs/heads/auto/context-repo"
-    ]
+    assert result.outcome == "applied", result.detail
+    assert switched and len(pushed) == 1
+    main_oid = git("rev-parse", "main").strip()
+    operator_oid = git("rev-parse", "operator").strip()
+    outgoing = git("show", f"{pushed[0]}:AGENTS.md")
+    assert main_oid == operator_oid == base
+    assert outgoing == "base context: base readme"
+    assert (tmp_path / "AGENTS.md").read_text() == "private context edit"
     assert (tmp_path / "unrelated.txt").read_text() == "keep local"
 
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -207,6 +208,84 @@ def _effective_push_matches(
     return result.returncode == 0 and pushes == [f"{name}\t{destination} (push)"]
 
 
+def _prepare_context_commit(
+    plan: ExecutionPlan, base: str, runner: CommandRunner
+) -> str:
+    """Render from the approved tree using a private index and directory."""
+    with tempfile.TemporaryDirectory(prefix="ghra-context-") as temporary:
+        root = Path(temporary)
+        tree = root / "tree"
+        tree.mkdir()
+        prefix = [
+            "env",
+            f"GIT_INDEX_FILE={root / 'index'}",
+            f"GIT_WORK_TREE={tree}",
+            "git",
+        ]
+
+        def git(*args: str) -> str:
+            result = runner([*prefix, *args], plan.repo_path)
+            if result.returncode:
+                raise AutomationExecutionError(f"{args[0]}: {result.stderr}".strip())
+            return result.stdout
+
+        git("read-tree", base)
+        paths = git(
+            "ls-files",
+            "-z",
+            "--",
+            plan.context_file,
+            "README.md",
+            "package.json",
+            "Cargo.toml",
+            "runner.py",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lockb",
+            ".gitattributes",
+            ".github/.gitattributes",
+            ".github/workflows",
+        ).split("\0")
+        paths = [path for path in paths if path]
+        if paths:
+            git("checkout-index", f"--prefix={tree}/", "--", *paths)
+        validate_managed_context_inputs(tree, plan.context_file)
+        plan.apply_change(tree)
+        validate_managed_context_inputs(tree, plan.context_file)
+        blob = git(
+            "hash-object",
+            "-w",
+            f"--path={plan.context_file}",
+            "--",
+            str(tree / plan.context_file),
+        ).strip()
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", blob):
+            raise AutomationExecutionError("Could not identify rendered context blob.")
+        entry = git("ls-files", "--stage", "--", plan.context_file)
+        mode = entry.split(" ", 1)[0] if entry else "100644"
+        if mode not in {"100644", "100755"}:
+            raise AutomationExecutionError("Unsupported context file mode.")
+        git(
+            "update-index", "--add", "--cacheinfo", f"{mode},{blob},{plan.context_file}"
+        )
+        changed = git("diff", "--cached", "--name-only", "-z", base)
+        if changed != plan.context_file + "\0":
+            raise AutomationExecutionError(
+                "Staged paths differ from the managed context file."
+            )
+        tree_oid = git("write-tree").strip()
+        commit_oid = git(
+            "commit-tree", tree_oid, "-p", base, "-m", plan.commit_message
+        ).strip()
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit_oid):
+            raise AutomationExecutionError("Could not identify committed context.")
+        if git("rev-parse", f"{commit_oid}:{plan.context_file}").strip() != blob:
+            raise AutomationExecutionError(
+                "Committed context blob differs from rendered content."
+            )
+        return commit_oid
+
+
 def _execute_context_pr(
     proposal: AutomationProposal,
     plan: ExecutionPlan,
@@ -256,11 +335,9 @@ def _execute_context_pr(
         return ExecutionResult(proposal.proposal_id, "failed", reason)
 
     planned = [
-        f"git checkout -b {branch}",
-        "<apply managed-context change>",
-        f"git add -- {plan.context_file}",
-        f"git commit -m {plan.commit_message!r}",
-        f"git -c remote.{_PUSH_REMOTE}.url={push_destination} push {_PUSH_REMOTE} {branch}:refs/heads/{branch}",
+        "<render managed context from the approved base in a private index>",
+        f"git commit-tree <tree> -p <base> -m {plan.commit_message!r}",
+        f"git -c remote.{_PUSH_REMOTE}.url={push_destination} push {_PUSH_REMOTE} <verified-commit>:refs/heads/{branch}",
         f"gh pr create --repo github.com/{proposal.repo_full_name} --base {default_branch} --head {branch} ...",
     ]
 
@@ -312,7 +389,7 @@ def _execute_context_pr(
                 tracked.stdout,
             )
             blob = runner(
-                ["git", "hash-object", "--no-filters", "--", name], plan.repo_path
+                ["git", "hash-object", f"--path={name}", "--", name], plan.repo_path
             )
             base_blob = runner(
                 ["git", "rev-parse", f"{base_commit}:{name}"], plan.repo_path
@@ -339,69 +416,25 @@ def _execute_context_pr(
             commands=tuple(planned),
         )
 
-    # Run checkout first, then apply the change, then stage/commit/push/PR.
+    # Never check out or commit on the operator's current branch.
     if before_mutation is not None:
         before_mutation()
-    checkout = runner(["git", "checkout", "-b", branch], plan.repo_path)
-    if checkout.returncode != 0:
-        return ExecutionResult(
-            proposal.proposal_id, "failed", f"checkout: {checkout.stderr}".strip()
-        )
-
     try:
-        plan.apply_change(plan.repo_path)
-    except Exception as error:  # noqa: BLE001 - surface as a failed result, not a strand
-        # Another process may have changed the worktree or branch. Preserve both.
+        commit_oid = _prepare_context_commit(plan, base_commit, runner)
+    except Exception as error:  # noqa: BLE001 - preserve the failed execution outcome
         return ExecutionResult(
-            proposal.proposal_id,
-            "failed",
-            f"apply-change: {error}; reconcile the worktree and branch before retrying",
+            proposal.proposal_id, "failed", f"prepare-context: {error}"
         )
 
-    result = runner(["git", "add", "--", plan.context_file], plan.repo_path)
-    if result.returncode != 0:
-        return ExecutionResult(
-            proposal.proposal_id, "failed", f"add: {result.stderr}".strip()
-        )
-    staged = runner(["git", "diff", "--cached", "--name-only", "-z"], plan.repo_path)
-    if staged.returncode != 0 or staged.stdout != plan.context_file + "\0":
-        return ExecutionResult(
-            proposal.proposal_id,
-            "failed",
-            "staged paths differ from the managed context file",
-        )
-    commit = runner(["git", "commit", "-m", plan.commit_message], plan.repo_path)
-    if commit.returncode != 0:
-        return ExecutionResult(
-            proposal.proposal_id, "failed", f"commit: {commit.stderr}".strip()
-        )
-    resolved_commit = runner(
-        ["git", "rev-parse", "--verify", "HEAD^{commit}"], plan.repo_path
-    )
-    commit_oid = resolved_commit.stdout.strip()
-    if resolved_commit.returncode or not re.fullmatch(
-        r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit_oid
-    ):
-        return ExecutionResult(
-            proposal.proposal_id, "failed", "could not identify committed context"
-        )
     parent = runner(["git", "rev-parse", f"{commit_oid}^"], plan.repo_path)
     if parent.returncode != 0 or parent.stdout.strip() != base_commit:
-        return ExecutionResult(
-            proposal.proposal_id,
-            "failed",
-            "commit base changed; reconcile before pushing",
-        )
+        return ExecutionResult(proposal.proposal_id, "failed", "commit base differs")
     committed = runner(
         ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit_oid],
         plan.repo_path,
     )
     if committed.returncode != 0 or committed.stdout != plan.context_file + "\0":
-        return ExecutionResult(
-            proposal.proposal_id,
-            "failed",
-            "committed paths differ; reconcile before pushing",
-        )
+        return ExecutionResult(proposal.proposal_id, "failed", "committed paths differ")
 
     if not _effective_push_matches(plan.repo_path, push_destination, runner):
         return ExecutionResult(
