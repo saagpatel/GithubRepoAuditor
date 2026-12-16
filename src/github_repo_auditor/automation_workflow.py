@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Callable
@@ -94,6 +95,31 @@ def _branch_slug(project: PortfolioTruthProject) -> str:
     return slug or "repo"
 
 
+def _write_pinned_context(project: PortfolioTruthProject, tree: Path) -> None:
+    from github_repo_auditor.portfolio_context_contract import (
+        SUPPORTING_CONTEXT_FILES,
+        analyze_project_context,
+    )
+    from github_repo_auditor.portfolio_truth_sources import _detect_stack
+
+    context_names = [
+        item.name
+        for item in tree.iterdir()
+        if item.name in SUPPORTING_CONTEXT_FILES
+        or item.name in {"AGENTS.md", "CLAUDE.md"}
+    ]
+    analysis = analyze_project_context(tree, context_names)
+    pinned = replace(
+        project,
+        derived=replace(
+            project.derived,
+            stack=_detect_stack(tree),
+            context_quality=analysis.context_quality,
+        ),
+    )
+    write_managed_context_block(pinned, tree)
+
+
 def build_context_pr_plan(
     project: PortfolioTruthProject,
     *,
@@ -132,7 +158,7 @@ def build_context_pr_plan(
         commit_message=commit_message,
         pr_title=commit_message,
         pr_body=pr_body,
-        apply_change=partial(write_managed_context_block, project),
+        apply_change=partial(_write_pinned_context, project),
         has_git=project.identity.has_git,
         repo_full_name=project.identity.repo_full_name,
         context_file=project.derived.primary_context_file,

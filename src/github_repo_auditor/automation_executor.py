@@ -35,6 +35,7 @@ from github_repo_auditor.automation_proposals import (
     canonical_queue_path,
     require_approved,
 )
+from github_repo_auditor.portfolio_context_contract import SUPPORTING_CONTEXT_FILES
 from github_repo_auditor.portfolio_context_recovery import (
     validate_managed_context_inputs,
 )
@@ -262,10 +263,22 @@ def _publish_context_commit(
 ) -> CommandResult:
     """Publish from private Git metadata, independent of checkout configuration."""
     if any(
-        key in os.environ for key in ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT")
+        key in os.environ
+        for key in (
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_SSH_VARIANT",
+            "GIT_ALLOW_PROTOCOL",
+            "GIT_PROTOCOL_FROM_USER",
+        )
     ):
         return CommandResult(
-            1, stderr="Git SSH environment overrides are not supported."
+            1, stderr="Git transport environment overrides are not supported."
+        )
+    protocol = runner(["git", "config", "--get-regexp", r"^protocol\."], repo)
+    if protocol.returncode != 1:
+        return CommandResult(
+            1, stderr="Git protocol policy is not supported in isolated publication."
         )
     # Refuse transport configuration that would be lost in the isolated Git
     # context rather than silently changing the operator's transport identity.
@@ -389,10 +402,19 @@ def _prepare_context_commit(
             "-z",
             "--",
             plan.context_file,
+            *sorted(SUPPORTING_CONTEXT_FILES),
             "README.md",
             "package.json",
             "Cargo.toml",
             "runner.py",
+            "pyproject.toml",
+            "requirements.txt",
+            "Package.swift",
+            "project.godot",
+            "tsconfig.json",
+            "tauri.conf.json",
+            "src-tauri/tauri.conf.json",
+            "*.xcodeproj/**",
             "pnpm-lock.yaml",
             "yarn.lock",
             "bun.lockb",
@@ -433,9 +455,11 @@ def _prepare_context_commit(
                 continue
             target = tree / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            if name in {plan.context_file, "README.md"} or name.startswith(
-                ".github/workflows/"
-            ):
+            if name in {
+                plan.context_file,
+                "README.md",
+                "package.json",
+            } or name.startswith(".github/workflows/"):
                 target.write_bytes(git("cat-file", "blob", oid).encode("utf-8"))
                 if git("hash-object", "--no-filters", "--", str(target)).strip() != oid:
                     raise AutomationExecutionError(

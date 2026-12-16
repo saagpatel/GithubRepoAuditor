@@ -32,7 +32,7 @@ from github_repo_auditor.automation_proposals import (
     reject_proposal,
     record_approval,
     reserve_approval,
-    release_approval_reservation,
+    withdraw_reserved_approval,
     reopen_rejected_proposal,
     require_recorded_approval,
     revoke_approval,
@@ -123,9 +123,7 @@ def test_reconciliation_withdrawal_stays_blocked_at_every_step(tmp_path: Path) -
         )
         save_proposals(path, rejected, resolve_path=False, expected_identity=identity)
         assert executable_proposals(load_proposals(path)) == []
-        release_approval_reservation(path, proposal.proposal_id, queue_key=key)
-        assert executable_proposals(load_proposals(path)) == []
-        revoke_approval(path, proposal.proposal_id, queue_key=key)
+        withdraw_reserved_approval(path, proposal.proposal_id, queue_key=key)
         assert executable_proposals(load_proposals(path)) == []
         identity = proposal_queue_identity(path)
         pending = reopen_rejected_proposal(load_proposals(path), proposal.proposal_id)
@@ -463,3 +461,39 @@ def test_require_approved_blocks_non_approved(status: str) -> None:
     )
     with pytest.raises(ProposalApprovalError):
         require_approved(proposal)
+
+
+def test_interrupted_withdrawal_cannot_replay_restored_queue(tmp_path, monkeypatch):
+    import github_repo_auditor.automation_proposals as module
+
+    queue = tmp_path / "pending-proposals.json"
+    proposal = AutomationProposal(
+        proposal_id="context-pr:owner/Repo",
+        action_type=ACTION_CONTEXT_PR,
+        display_name="Repo",
+        repo_full_name="owner/Repo",
+        description="d",
+        status=STATUS_APPROVED,
+        approved_by="operator",
+        approved_at=NOW,
+    )
+    save_proposals(queue, [proposal])
+    original = queue.read_bytes()
+    record_approval(queue, proposal)
+    reserve_approval(queue, proposal)
+
+    def interrupted(root):
+        raise OSError("simulated interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_sync_directory", interrupted)
+        with pytest.raises(module.CommitUncertain):
+            withdraw_reserved_approval(queue, proposal.proposal_id)
+    queue.write_bytes(original)
+    with pytest.raises(ProposalApprovalError):
+        require_recorded_approval(queue, proposal)
+    root = approval_record_path(queue)
+    assert len(list(root.glob("*.use"))) == 1
+    withdraw_reserved_approval(queue, proposal.proposal_id)
+    with pytest.raises(ProposalApprovalError):
+        require_recorded_approval(queue, proposal)

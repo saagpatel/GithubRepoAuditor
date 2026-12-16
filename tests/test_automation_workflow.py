@@ -2147,3 +2147,70 @@ def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
         by_id["catalog-seed:owner/cat"].status == STATUS_APPROVED
     )  # failed -> retryable
     assert by_id["context-pr:owner/MyRepo"].status == STATUS_EXECUTED
+
+
+def test_context_render_ignores_untracked_stack_signals(tmp_path):
+    import subprocess
+    from dataclasses import replace
+
+    from github_repo_auditor.automation_executor import (
+        _prepare_context_commit,
+        default_command_runner,
+    )
+
+    repo = tmp_path / "MyRepo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    (repo / "AGENTS.md").write_text("# Context\n")
+    git("add", "AGENTS.md")
+    git("commit", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    project = _project()
+    clean = build_context_pr_plan(project, workspace_root=tmp_path)
+    clean_commit = _prepare_context_commit(clean, base, default_command_runner)
+    (repo / "Cargo.toml").write_text("[package]\nname = 'untracked'\n")
+    dirty_project = replace(project, derived=replace(project.derived, stack=["Rust"]))
+    dirty = build_context_pr_plan(dirty_project, workspace_root=tmp_path)
+    dirty_commit = _prepare_context_commit(dirty, base, default_command_runner)
+    clean_text = git("show", f"{clean_commit}:AGENTS.md")
+    dirty_text = git("show", f"{dirty_commit}:AGENTS.md")
+    assert dirty_text == clean_text
+    assert "Rust" not in dirty_text
+    assert (repo / "Cargo.toml").exists()
+    git("add", "Cargo.toml")
+    git("commit", "-m", "track Rust manifest")
+    tracked_base = git("rev-parse", "HEAD")
+    tracked_commit = _prepare_context_commit(
+        clean, tracked_base, default_command_runner
+    )
+    tracked_text = git("show", f"{tracked_commit}:AGENTS.md")
+    assert "Rust" in tracked_text
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_catalog_seed_does_not_shadow_existing_slug_entry(tmp_path, dry_run):
+    queue = tmp_path / "pending-proposals.json"
+    catalog = tmp_path / "catalog.yaml"
+    original = "repos:\n  owner/MyRepo:\n    purpose: Preserve purpose\n    notes: Preserve notes\n"
+    catalog.write_text(original)
+    _write(queue, _proposal(action_type=ACTION_CATALOG_SEED))
+    result = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=catalog,
+        executed_at=NOW,
+        dry_run=dry_run,
+        runner=FakeRunner(),
+    )[0]
+    assert result.outcome == "failed"
+    assert catalog.read_text() == original
+    assert not list((tmp_path / "private-state").rglob("*.use"))

@@ -433,6 +433,37 @@ def release_approval_reservation(
                 ) from error
 
 
+def withdraw_reserved_approval(
+    queue_path: Path, proposal_id: str, *, queue_key: str | None = None
+) -> None:
+    """Revoke durably before releasing a reconciled, effect-free reservation."""
+    root = approval_record_path(queue_path, queue_key=queue_key)
+    with _approval_lock(root):
+        _read_approval_records(root)
+        stem = hashlib.sha256(proposal_id.encode()).hexdigest()
+        reservation = root / f"{stem}.use"
+        info = reservation.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o077
+        ):
+            raise ProposalApprovalError("Approval reservation is unsafe.")
+        receipt = root / f"{stem}.json"
+        # Validate the receipt if present. It may already have been removed by
+        # an interrupted withdrawal while the reservation remained intact.
+        if _read_approval(queue_path, proposal_id, queue_key=queue_key) is not None:
+            receipt.unlink()
+        try:
+            _sync_directory(root)
+            reservation.unlink()
+            _sync_directory(root)
+        except OSError as error:
+            raise CommitUncertain(
+                "Withdrawal durability is uncertain; reconcile before retry."
+            ) from error
+
+
 def revoke_approval(
     queue_path: Path, proposal_id: str, *, queue_key: str | None = None
 ) -> None:

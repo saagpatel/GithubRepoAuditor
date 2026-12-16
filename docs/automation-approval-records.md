@@ -57,9 +57,11 @@ checkout files. Publication uses separate bare Git metadata with no checkout
 configuration. SSH uses the approved SSH destination; HTTPS requires one
 explicit supported credential helper (osxkeychain or gh auth git-credential).
 Other helper configurations, credential settings, custom SSH commands or variants,
-SSH environment overrides, and Git HTTP transport configuration are refused.
+SSH environment overrides, Git protocol policies and environment overrides, and
+Git HTTP transport configuration are refused.
 Preparation disables Git hooks and filesystem monitors. A checkout-only primary
-context filename that differs from the pinned tree is refused; refresh the proposal. The tracking ref may be
+context filename that differs from the pinned tree is refused; refresh the proposal.
+Stack and context quality for rendering are derived from the pinned tree. The tracking ref may be
 stale, so refresh it through the normal repository workflow before applying.
 Context writes refuse linked files, update only the managed file in the private
 index, and check staged and committed
@@ -96,9 +98,9 @@ Keep the reservation as replay protection.
 For a confirmed absence of effects, first use `reject_proposal(proposals, id,
 rejected_at=...)` and the guarded `save_proposals` call above **while the
 reservation remains in place**. Only after that save succeeds, use
-`release_approval_reservation(locked_queue_path, id, queue_key=key)` and then
-`revoke_approval(locked_queue_path, id, queue_key=key)`. An interruption leaves the queue
-rejected or the reservation intact. If cleanup was interrupted, confirm the
+`withdraw_reserved_approval(locked_queue_path, id, queue_key=key)`. This holds
+the approval lock and durably revokes the receipt before releasing the reservation.
+An interruption leaves the queue rejected or the reservation intact. If cleanup was interrupted, confirm the
 rejected queue and target again before releasing or revoking anything.
 
 For a withdrawal, leave the proposal rejected. For a retry after confirming

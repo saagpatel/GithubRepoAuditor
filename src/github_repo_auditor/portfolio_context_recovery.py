@@ -577,6 +577,28 @@ def _prepare_catalog_seeds(
             if not isinstance(raw_aliases, list):
                 raise ValueError("Portfolio catalog aliases must be a list")
             aliases.update(_normalize_key(str(alias)) for alias in raw_aliases)
+    original_matches = []
+    if catalog_projects is not None:
+        from github_repo_auditor.portfolio_catalog import (
+            _normalize_repo_entries,
+            catalog_entry_for_repo,
+        )
+
+        errors: list[str] = []
+        original_repos = _normalize_repo_entries(repos, {}, errors, [])
+        if errors:
+            raise ValueError(f"Invalid portfolio catalog: {errors[0]}")
+        original_matches = [
+            _normalize_key(
+                str(
+                    catalog_entry_for_repo(metadata, {"repos": original_repos}).get(
+                        "catalog_key"
+                    )
+                    or ""
+                )
+            )
+            for _, metadata in catalog_projects
+        ]
     seed_keys = [_normalize_key(key) for key in seeds]
     if len(set(seed_keys)) != len(seed_keys):
         raise ValueError(
@@ -617,11 +639,18 @@ def _prepare_catalog_seeds(
             _normalize_key(normalized_keys.get(key, original))
             for key, original in zip(seed_keys, seeds)
         }
-        for approved, metadata in catalog_projects:
+        for (approved, metadata), original_key in zip(
+            catalog_projects, original_matches
+        ):
             match = catalog_entry_for_repo(metadata, {"repos": normalized_repos})
             matched_key = _normalize_key(str(match.get("catalog_key") or ""))
-            if (approved and matched_key not in updated_keys) or (
-                not approved and matched_key in updated_keys
+            if (
+                (approved and matched_key not in updated_keys)
+                or (original_key and matched_key != original_key)
+                or (
+                    not approved
+                    and (matched_key != original_key or matched_key in updated_keys)
+                )
             ):
                 raise ValueError(
                     "Portfolio catalog update resolves to an unapproved or ambiguous project"

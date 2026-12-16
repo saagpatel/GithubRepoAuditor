@@ -1454,6 +1454,8 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
     def runner(args, cwd):
         calls.append(args)
         if args[:3] == ["git", "config", "--get-regexp"]:
+            if "protocol" in args[-1]:
+                return CommandResult(1)
             return CommandResult(0, "custom transport configured\n")
         pytest.fail("No publication commands may run")
 
@@ -1469,7 +1471,7 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
     )
     assert result.returncode != 0
     assert "transport" in result.stderr
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize(
@@ -1483,7 +1485,7 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
 def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, scoped):
     def runner(args, cwd):
         if args[:3] == ["git", "config", "--get-regexp"]:
-            if "http" in args[-1]:
+            if "http" in args[-1] or "protocol" in args[-1]:
                 return CommandResult(1)
             return CommandResult(
                 scoped, "credential.helper osxkeychain\ncredential.usehttppath true\n"
@@ -1508,7 +1510,16 @@ def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, s
     assert "credential" in result.stderr
 
 
-@pytest.mark.parametrize("variable", ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT"])
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH_VARIANT",
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_PROTOCOL_FROM_USER",
+    ],
+)
 def test_publication_refuses_ssh_environment_overrides(tmp_path, monkeypatch, variable):
     monkeypatch.setenv(variable, "custom")
     result = _publish_context_commit(
@@ -1603,3 +1614,30 @@ def test_publication_refuses_credential_scope_without_invoking_helper(
     assert result.returncode != 0
     assert "credential" in result.stderr
     assert not sentinel.exists()
+
+
+def test_publication_refuses_git_protocol_policy(tmp_path):
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "protocol.ssh.allow", "never"], cwd=tmp_path, check=True
+    )
+
+    def runner(args, cwd):
+        if "ls-remote" in args or "push" in args:
+            pytest.fail("Restricted transport must not contact the remote")
+        return default_command_runner(args, cwd)
+
+    result = _publish_context_commit(
+        tmp_path,
+        "git@github.com:owner/Repo.git",
+        "main",
+        BASE_OID,
+        COMMIT_OID,
+        "auto/context-repo",
+        runner,
+        lambda: pytest.fail("Must not reserve"),
+    )
+    assert result.returncode != 0
+    assert "protocol" in result.stderr
