@@ -16,6 +16,8 @@ from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
     CommandResult,
     ExecutionPlan,
+    _effective_push_matches,
+    default_command_runner,
     execute_catalog_seed,
     execute_context_pr,
 )
@@ -45,6 +47,10 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
+        if args[:2] == ["git", "-c"]:
+            return CommandResult(
+                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+            )
         key = tuple(args[:2])
         if key == ("git", "remote"):
             return self._results.get(
@@ -171,6 +177,10 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
         if args[:3] == ["git", "remote", "get-url"]:
             target = "other/Repo" if checked_out else "owner/Repo"
             return CommandResult(0, f"git@github.com:{target}.git\n")
+        if args[:2] == ["git", "-c"]:
+            return CommandResult(
+                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+            )
         if args[:2] == ["git", "checkout"]:
             checked_out = True
         return CommandResult(0)
@@ -186,6 +196,83 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
         "auto/context-repo:refs/heads/auto/context-repo",
     ] in calls
     assert not any(args[:3] == ["git", "push", "origin"] for args in calls)
+
+
+def test_git_branch_conditional_push_rewrite_is_rejected(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import subprocess
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, timeout=15
+        )
+
+    git("init", "-b", "main")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    conditional = tmp_path / "conditional.config"
+    conditional.write_text(
+        '[url "https://other.example/"]\n\tpushInsteadOf = https://github.com/\n'
+    )
+    git("config", "includeIf.onbranch:auto/**.path", str(conditional))
+    destination = "https://github.com/owner/Repo.git"
+    assert _effective_push_matches(tmp_path, destination, default_command_runner)
+    git("checkout", "-b", "auto/context")
+    assert not _effective_push_matches(tmp_path, destination, default_command_runner)
+
+
+@pytest.mark.parametrize(
+    "payload", ["- a\n- b\n", "repos:\n  - a\n  - b\n", "repos:\n  Repo: [a, b]\n"]
+)
+def test_catalog_rejects_incompatible_structure_without_reservation(
+    tmp_path: Path, payload: str
+) -> None:
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(payload)
+    calls = []
+    with pytest.raises(ValueError, match="Portfolio catalog"):
+        execute_catalog_seed(
+            _approved(ACTION_CATALOG_SEED),
+            catalog_path=catalog,
+            seeds={"Repo": {"path_confidence": "high"}},
+            dry_run=False,
+            before_mutation=lambda: calls.append("reserved"),
+        )
+    assert catalog.read_text() == payload
+    assert calls == []
+
+
+def test_concurrent_catalog_updates_preserve_both_entries(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    import yaml
+
+    from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
+
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    barrier = Barrier(2)
+
+    def update(name):
+        barrier.wait(timeout=10)
+        _merge_catalog_seeds(catalog, {name: {"path_confidence": "high"}})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(update, ("First", "Second")))
+    assert set(yaml.safe_load(catalog.read_text())["repos"]) == {"First", "Second"}
 
 
 def test_executors_reject_approval_for_a_different_action(tmp_path: Path) -> None:
@@ -400,6 +487,13 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
         ["git", "commit", "-m", "docs: refresh managed context block"],
         [
             "git",
+            "-c",
+            "remote.ghra-approved-push.url=git@github.com:owner/Repo.git",
+            "remote",
+            "-v",
+        ],
+        [
+            "git",
             "push",
             "git@github.com:owner/Repo.git",
             "auto/context-repo:refs/heads/auto/context-repo",
@@ -409,7 +503,7 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
             "pr",
             "create",
             "--repo",
-            "owner/Repo",
+            "github.com/owner/Repo",
             "--base",
             "main",
             "--head",
@@ -449,6 +543,10 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
 
     def record_runner(args: list[str], cwd: Path) -> CommandResult:
         order.append(" ".join(args[:2]))
+        if args[:2] == ["git", "-c"]:
+            return CommandResult(
+                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+            )
         if args[:3] == ["git", "remote", "get-url"]:
             return CommandResult(0, "git@github.com:owner/Repo.git\n")
         return CommandResult(0, "")

@@ -515,7 +515,7 @@ def _add_automation_proposal_flags(parser: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         metavar="HEX",
-        help="Require this SHA-256 of pending-proposals.json before execution",
+        help="digest-bound proposal actions v1: require this SHA-256 for execute, approve, or reject",
     )
     parser.add_argument(
         "--apply",
@@ -2142,6 +2142,79 @@ def _run_pr_head_evidence_mode(args) -> None:
 
 
 # ── Main entry point ──────────────────────────────────────────────────
+def _validate_bound_proposal_operation(args, parser) -> None:
+    if getattr(args, "expected_proposals_sha256", None) is None:
+        return
+    selected = [
+        name
+        for name in ("execute_proposals", "approve_proposal", "reject_proposal")
+        if getattr(args, name, None)
+    ]
+    # Keep this list aligned with the standalone dispatch branches in main.
+    competing = (
+        "list_proposals",
+        "propose_automation",
+        "auto_apply_approved",
+        "doctor",
+        "control_center",
+        "approval_center",
+        "portfolio_truth",
+        "portfolio_context_recovery",
+        "apply_context_recovery",
+        "campaign",
+        "campaign_from_ledger",
+        "generate_manifest",
+        "apply_metadata",
+        "apply_readmes",
+        "writeback_target",
+        "writeback_apply",
+        "upload_badges",
+        "notion_sync",
+        "tier_gaps",
+        "tier_recalibration_report",
+        "context_triage",
+        "semantic_search",
+        "ask",
+        "acknowledge_target",
+        "acknowledge_kind",
+        "approve_governance",
+        "approve_packet",
+        "review_governance",
+        "review_packet",
+        "reset_prefs",
+        "serve",
+        "watch",
+        "plan_campaign",
+        "draft_readmes",
+        "set_initiative",
+        "initiatives",
+        "close_initiative",
+        "suggest_initiatives",
+        "accept_suggestion",
+        "dismiss_suggestion",
+        "undo_dismiss",
+        "list_dismissed",
+        "expire_dismissals",
+        "dismissal_history",
+    )
+    conflict = any(
+        (value := getattr(args, name, None)) is not None
+        and value is not False
+        and value != ""
+        for name in competing
+    )
+    if (
+        getattr(args, "_subcommand", None) not in {None, "report"}
+        or len(selected) != 1
+        or conflict
+        or (getattr(args, "apply", False) and selected != ["execute_proposals"])
+    ):
+        parser.error(
+            "--expected-proposals-sha256 requires exactly one of --execute-proposals, "
+            "--approve-proposal or --reject-proposal as the sole selected operation"
+        )
+
+
 def main() -> None:
     raw_argv = sys.argv[1:]
 
@@ -2195,57 +2268,7 @@ def main() -> None:
         parser = legacy_parser
         is_legacy = False  # --serve / --help / empty: not a deprecated invocation
 
-    expected_queue_digest = getattr(args, "expected_proposals_sha256", None)
-    if expected_queue_digest is not None:
-        competing_modes = (
-            "approve_proposal",
-            "reject_proposal",
-            "list_proposals",
-            "propose_automation",
-            "auto_apply_approved",
-            "doctor",
-            "control_center",
-            "approval_center",
-            "portfolio_truth",
-            "portfolio_context_recovery",
-            "apply_context_recovery",
-            "campaign",
-            "campaign_from_ledger",
-            "generate_manifest",
-            "apply_metadata",
-            "apply_readmes",
-            "writeback_target",
-            "writeback_apply",
-            "upload_badges",
-            "notion_sync",
-            "tier_gaps",
-            "tier_recalibration_report",
-            "context_triage",
-            "semantic_search",
-            "ask",
-            "acknowledge_target",
-            "acknowledge_kind",
-            "approve_governance",
-            "approve_packet",
-            "review_governance",
-            "review_packet",
-            "reset_prefs",
-            "serve",
-        )
-        selected_subcommand = getattr(args, "_subcommand", None)
-        if (
-            selected_subcommand not in {None, "report"}
-            or not getattr(args, "execute_proposals", False)
-            or any(
-                (value := getattr(args, flag, None)) is not None
-                and value is not False
-                and value != ""
-                for flag in competing_modes
-            )
-        ):
-            parser.error(
-                "--expected-proposals-sha256 requires --execute-proposals as the sole selected operation"
-            )
+    _validate_bound_proposal_operation(args, parser)
 
     from github_repo_auditor.approval_ledger import default_approval_reviewer
 
@@ -2261,6 +2284,7 @@ def main() -> None:
     config_inspection = inspect_config(Path(args.config) if args.config else None)
     if config_inspection.data:
         merge_config_with_args(args, config_inspection.data)
+    _validate_bound_proposal_operation(args, parser)
     setattr(args, "_preflight_summary", {})
     if not getattr(args, "approval_reviewer", None):
         args.approval_reviewer = default_approval_reviewer()
@@ -2277,10 +2301,6 @@ def main() -> None:
         )
 
     mode_state = validate_cli_mode_args(args, parser.error)
-    if getattr(args, "expected_proposals_sha256", None) is not None and not getattr(
-        args, "execute_proposals", False
-    ):
-        parser.error("--expected-proposals-sha256 requires --execute-proposals")
     portfolio_truth_mode = mode_state.portfolio_truth_mode
     portfolio_context_recovery_mode = mode_state.portfolio_context_recovery_mode
 

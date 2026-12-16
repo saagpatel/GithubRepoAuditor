@@ -39,6 +39,11 @@ from github_repo_auditor.portfolio_automation import AutomationCandidate
 NOW = "2026-04-14T12:00:00+00:00"
 
 
+@pytest.fixture(autouse=True)
+def isolated_approval_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+
+
 @pytest.mark.parametrize("configured", ["", "relative/state"])
 def test_invalid_xdg_state_home_uses_stable_home_fallback(
     monkeypatch, tmp_path: Path, configured: str

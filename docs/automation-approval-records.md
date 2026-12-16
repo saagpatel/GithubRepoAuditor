@@ -16,9 +16,11 @@ reserved the approval, rejection is refused until the uncertain outcome is
 reconciled. Reapproving an executed proposal is not allowed by the queue
 transition rules.
 
-The `--execute-proposals --expected-proposals-sha256 HEX` option binds an
-execution to the exact lowercase SHA-256 of the raw `pending-proposals.json`
-bytes. The CLI checks and parses it before the no-approved early return or
+The `--expected-proposals-sha256 HEX` option binds exactly one of
+`--execute-proposals`, `--approve-proposal ID`, or `--reject-proposal ID` to
+the exact lowercase SHA-256 of the raw `pending-proposals.json` bytes. Triage
+checks and parses the bytes under the queue lock before changing any receipt
+or queue entry. The CLI checks and parses execution input before the no-approved early return or
 portfolio snapshot build. Apply then reads the queue under its canonical lock,
 checks the digest again, and parses and dispatches that same byte snapshot.
 Dry-run checks and parses the exact bytes before previewing. Missing,
@@ -26,6 +28,13 @@ malformed, stale, or non-lowercase digest-bound input exits unsuccessfully
 before dispatch; any failed or uncertain proposal also returns a nonzero exit.
 Callers that omit the digest retain the local CLI's existing approval and
 reservation gates.
+
+Deploy the producer with digest-bound proposal actions v1 before a client that
+uses the flag. The CLI help advertises this marker for capability detection;
+older producers must not be used for bound actions. Context PRs bind the
+approved GitHub repository, recheck Git's effective push destination after
+checkout, and explicitly select github.com for PR creation. Catalog updates
+serialize on the canonical catalog path and replace the file atomically.
 
 The receipt protects against accidental or queue-only edits and replay by
 separate processes. It is local operator-owned state, not a cryptographic

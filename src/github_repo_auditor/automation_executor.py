@@ -172,6 +172,25 @@ def _push_destination_matches(
     return targets[0][1], ""
 
 
+def _effective_push_matches(
+    repo_path: Path, destination: str, runner: CommandRunner
+) -> bool:
+    # Git can rewrite even an explicit URL, including through conditional config
+    # activated by the feature branch. Ask Git to resolve its push URL again
+    # after checkout and commit, immediately before dispatch.
+    name = "ghra-approved-push"
+    result = runner(
+        ["git", "-c", f"remote.{name}.url={destination}", "remote", "-v"],
+        repo_path,
+    )
+    pushes = [
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith(f"{name}\t") and line.endswith(" (push)")
+    ]
+    return result.returncode == 0 and pushes == [f"{name}\t{destination} (push)"]
+
+
 def execute_context_pr(
     proposal: AutomationProposal,
     plan: ExecutionPlan,
@@ -223,7 +242,7 @@ def execute_context_pr(
         "git add -A",
         f"git commit -m {plan.commit_message!r}",
         f"git push {push_destination} {branch}:refs/heads/{branch}",
-        f"gh pr create --repo {proposal.repo_full_name} --base {default_branch} --head {branch} ...",
+        f"gh pr create --repo github.com/{proposal.repo_full_name} --base {default_branch} --head {branch} ...",
     ]
 
     if _dirty_worktree(plan.repo_path, runner):
@@ -262,21 +281,25 @@ def execute_context_pr(
             proposal.proposal_id, "failed", f"apply-change: {error}".strip()
         )
 
-    for args in (
-        ["git", "add", "-A"],
-        ["git", "commit", "-m", plan.commit_message],
-        [
-            "git",
-            "push",
-            push_destination,
-            f"{branch}:refs/heads/{branch}",
-        ],
-    ):
+    for args in (["git", "add", "-A"], ["git", "commit", "-m", plan.commit_message]):
         result = runner(args, plan.repo_path)
         if result.returncode != 0:
             return ExecutionResult(
                 proposal.proposal_id, "failed", f"{args[1]}: {result.stderr}".strip()
             )
+
+    if not _effective_push_matches(plan.repo_path, push_destination, runner):
+        return ExecutionResult(
+            proposal.proposal_id, "failed", "effective Git push destination changed"
+        )
+    push = runner(
+        ["git", "push", push_destination, f"{branch}:refs/heads/{branch}"],
+        plan.repo_path,
+    )
+    if push.returncode != 0:
+        return ExecutionResult(
+            proposal.proposal_id, "failed", f"push: {push.stderr}".strip()
+        )
 
     pr = runner(
         [
@@ -284,7 +307,7 @@ def execute_context_pr(
             "pr",
             "create",
             "--repo",
-            proposal.repo_full_name,
+            f"github.com/{proposal.repo_full_name}",
             "--base",
             default_branch,
             "--head",

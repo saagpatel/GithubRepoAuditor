@@ -26,6 +26,7 @@ def run_automation_proposals_mode(args) -> None:
         approve_proposal,
         build_automation_proposals,
         load_proposals,
+        parse_proposals_bytes,
         reject_proposal,
         record_approval,
         read_approval_receipt,
@@ -48,10 +49,26 @@ def run_automation_proposals_mode(args) -> None:
             locked_queue_path,
             queue_key,
         ):
-            queue_identity = proposal_queue_identity(locked_queue_path)
             receipt_snapshot = None
             receipt_snapshot_captured = False
             try:
+                expected = getattr(args, "expected_proposals_sha256", None)
+                if expected is not None:
+                    from github_repo_auditor.automation_workflow import (
+                        _read_queue_bytes,
+                        _verify_proposals_digest,
+                    )
+
+                    payload = _verify_proposals_digest(
+                        _read_queue_bytes(locked_queue_path), expected
+                    )
+                    proposals = parse_proposals_bytes(payload, path=locked_queue_path)
+                    queue_identity = proposal_queue_identity(
+                        locked_queue_path, queue_bytes=payload
+                    )
+                else:
+                    queue_identity = proposal_queue_identity(locked_queue_path)
+                    proposals = load_proposals(locked_queue_path)
                 target_id = (
                     getattr(args, "approve_proposal", None) or args.reject_proposal
                 )
@@ -59,7 +76,6 @@ def run_automation_proposals_mode(args) -> None:
                     locked_queue_path, target_id, queue_key=queue_key
                 )
                 receipt_snapshot_captured = True
-                proposals = load_proposals(locked_queue_path)
                 if getattr(args, "approve_proposal", None):
                     updated = approve_proposal(
                         proposals,

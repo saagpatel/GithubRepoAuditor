@@ -75,6 +75,10 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
+        if args[:2] == ["git", "-c"]:
+            return CommandResult(
+                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+            )
         configured = self._results.get(tuple(args[:2]))
         if configured is not None:
             return configured
@@ -900,6 +904,10 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
 
     def runner(args, cwd):
         nonlocal status_calls
+        if args[:2] == ["git", "-c"]:
+            return CommandResult(
+                0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
+            )
         if args[:3] == ["git", "remote", "get-url"]:
             return CommandResult(0, "git@github.com:owner/MyRepo.git\n")
         if args == ["git", "status", "--porcelain"]:
@@ -1527,7 +1535,7 @@ def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
     )
 
     assert [r.outcome for r in results] == ["failed", "applied"]
-    assert "outcome may be uncertain" in results[0].detail.lower()
+    assert "catalog parent does not exist" in results[0].detail.lower()
     by_id = {p.proposal_id: p for p in load_proposals(proposals_path)}
     assert (
         by_id["catalog-seed:owner/cat"].status == STATUS_APPROVED

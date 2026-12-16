@@ -35,6 +35,11 @@ from github_repo_auditor.automation_proposals import (
 NOW = "2026-04-14T12:00:00+00:00"
 
 
+@pytest.fixture(autouse=True)
+def isolated_approval_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+
+
 def _seed(output_dir: Path, status: str = STATUS_PENDING) -> Path:
     proposals_path = output_dir / "pending-proposals.json"
     save_proposals(
@@ -245,6 +250,63 @@ def test_digest_execution_cannot_start_serve_subcommand(monkeypatch, capsys) -> 
     assert exc.value.code == 2
     assert "sole selected operation" in capsys.readouterr().err
     assert serve_calls == []
+
+
+@pytest.mark.parametrize("action", ["--approve-proposal", "--reject-proposal"])
+def test_digest_bound_triage_checks_exact_queue_before_mutation(
+    monkeypatch, tmp_path, capsys, action
+) -> None:
+    queue = _seed(tmp_path)
+    original = queue.read_bytes()
+    expected = hashlib.sha256(original).hexdigest()
+    queue.write_bytes(original + b" ")
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            action,
+            "context-pr:owner/MyRepo",
+            "--expected-proposals-sha256",
+            expected,
+        )
+    assert exc.value.code == 2
+    assert "does not match" in capsys.readouterr().err
+    assert queue.read_bytes() == original + b" "
+    assert not list((tmp_path / "private-state").rglob("*.json"))
+    _run(
+        monkeypatch,
+        tmp_path,
+        action,
+        "context-pr:owner/MyRepo",
+        "--expected-proposals-sha256",
+        hashlib.sha256(queue.read_bytes()).hexdigest(),
+    )
+    assert load_proposals(queue)[0].status == (
+        STATUS_APPROVED if action == "--approve-proposal" else STATUS_REJECTED
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [["--plan-campaign", "x"], ["--initiatives"], ["--reject-proposal", "other"]],
+)
+def test_bound_execution_rejects_conflicting_modes(
+    monkeypatch, tmp_path, capsys, mode
+) -> None:
+    queue = _seed(tmp_path)
+    before = queue.read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--expected-proposals-sha256",
+            hashlib.sha256(before).hexdigest(),
+            *mode,
+        )
+    assert exc.value.code == 2
+    assert "sole selected operation" in capsys.readouterr().err
+    assert queue.read_bytes() == before
 
 
 def test_expected_digest_is_checked_before_empty_queue_early_return(

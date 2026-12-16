@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-import json
-import re
-import subprocess
 import copy
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -370,24 +373,42 @@ def _merge_catalog_seeds(
     before_write: Callable[[], None] | None = None,
 ) -> None:
     if yaml is None:
-        return
+        raise ValueError("YAML support is required to update the portfolio catalog")
+    from github_repo_auditor.automation_proposals import proposal_queue_lock
+
+    # Different proposal queues can target the same catalog. Serialize on the
+    # canonical catalog path as well as the caller's queue lock.
+    if not catalog_path.parent.is_dir():
+        raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
+    with proposal_queue_lock(catalog_path) as (catalog_path, _):
+        _merge_catalog_seeds_locked(catalog_path, seeds, before_write=before_write)
+
+
+def _merge_catalog_seeds_locked(
+    catalog_path: Path,
+    seeds: dict[str, dict[str, str]],
+    *,
+    before_write: Callable[[], None] | None,
+) -> None:
+    assert yaml is not None
+    exists = catalog_path.exists()
     try:
-        data = (
-            yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
-        )
+        data = yaml.safe_load(catalog_path.read_text()) if exists else {}
     except yaml.YAMLError as error:
         raise ValueError(f"Malformed portfolio catalog YAML: {error}") from error
     if not isinstance(data, dict):
-        data = {}
+        raise ValueError("Portfolio catalog root must be a mapping")
     repos = data.setdefault("repos", {})
     if not isinstance(repos, dict):
-        repos = {}
+        raise ValueError("Portfolio catalog repos must be a mapping")
     # Isolate the catalog section from any YAML alias elsewhere in the file.
     repos = copy.deepcopy(repos)
     data["repos"] = repos
     for repo_key, seed in seeds.items():
         existing = repos.get(repo_key)
-        if not isinstance(existing, dict):
+        if repo_key in repos and not isinstance(existing, dict):
+            raise ValueError("Portfolio catalog repository entry must be a mapping")
+        if existing is None:
             existing = {}
         else:
             # YAML anchors can make separate repository entries share the same
@@ -398,9 +419,23 @@ def _merge_catalog_seeds(
             if value and not existing.get(field_name):
                 existing[field_name] = value
         repos[repo_key] = existing
+    content = yaml.safe_dump(data, sort_keys=False)
+    mode = stat.S_IMODE(catalog_path.stat().st_mode) if exists else 0o600
     if before_write is not None:
         before_write()
-    catalog_path.write_text(yaml.safe_dump(data, sort_keys=False))
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{catalog_path.name}.", dir=catalog_path.parent
+    )
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, catalog_path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def _build_context_sections(
