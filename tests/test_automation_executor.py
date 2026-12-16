@@ -1539,12 +1539,12 @@ def test_catalog_seed_apply_writes_only_missing_fields(tmp_path: Path) -> None:
     assert "should-not-overwrite" not in text
 
 
-def test_catalog_seed_does_not_mutate_yaml_alias_sibling(tmp_path: Path) -> None:
+def test_catalog_seed_does_not_mutate_equal_content_sibling(tmp_path: Path) -> None:
     import yaml
 
     catalog = tmp_path / "catalog.yaml"
     catalog.write_text(
-        "repos:\n  Repo: &shared\n    purpose: existing\n  Other: *shared\n"
+        "repos:\n  Repo:\n    purpose: existing\n  Other:\n    purpose: existing\n"
     )
     result = execute_catalog_seed(
         _approved(ACTION_CATALOG_SEED),
@@ -1556,6 +1556,26 @@ def test_catalog_seed_does_not_mutate_yaml_alias_sibling(tmp_path: Path) -> None
     repos = yaml.safe_load(catalog.read_text())["repos"]
     assert repos["Repo"]["path_confidence"] == "high"
     assert repos["Other"] == {"purpose": "existing"}
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_catalog_seed_refuses_yaml_aliases_without_changes(
+    tmp_path: Path, dry_run: bool
+) -> None:
+    catalog = tmp_path / "catalog.yaml"
+    original = b"repos:\n  Repo: &shared\n    purpose: existing\n  Other: *shared\n"
+    catalog.write_bytes(original)
+    effects = []
+    with pytest.raises(ValueError, match="anchors and aliases"):
+        execute_catalog_seed(
+            _approved(ACTION_CATALOG_SEED),
+            catalog_path=catalog,
+            seeds={"Repo": {"path_confidence": "high"}},
+            dry_run=dry_run,
+            before_mutation=lambda: effects.append(True),
+        )
+    assert catalog.read_bytes() == original
+    assert not effects
 
 
 # --- mark_executed lifecycle ----------------------------------------------
