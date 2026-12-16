@@ -15,6 +15,7 @@ def fetch_bound_pages(
     *,
     unavailable=False,
     pagination="page",
+    verified_repository_id: int | None = None,
 ):
     """Return a complete list, or None for an explicitly unavailable first page."""
     if any(
@@ -47,8 +48,17 @@ def fetch_bound_pages(
         raise ValueError("Invalid bound GitHub endpoint.")
     if pagination not in {"page", "cursor"}:
         raise ValueError("Invalid bound GitHub pagination mode.")
-    # Pagination may never change the endpoint, including slug/ID aliases.
     allowed_paths = {origin.path}
+    # An ID can only come from separate repository evidence, never a Link.
+    if verified_repository_id is not None:
+        slug = re.fullmatch(r"/repos/[^/]+/[^/]+(/.+)", origin.path)
+        if (
+            not slug
+            or type(verified_repository_id) is not int
+            or not 0 < verified_repository_id < 2**64
+        ):
+            raise ValueError("Invalid verified GitHub repository identity.")
+        allowed_paths.add(f"/repositories/{verified_repository_id}{slug[1]}")
     result = []
     total_bytes = 0
     page, last_page, next_url = 1, None, url
@@ -129,7 +139,8 @@ def fetch_bound_pages(
                     **params,
                     **{key: values[0] for key, values in locator.items()},
                 }
-                links[match[2]] = (location, url + "?" + urlencode(validated))
+                endpoint = "https://api.github.com" + target.path
+                links[match[2]] = (location, endpoint + "?" + urlencode(validated))
         if pagination == "page":
             if "last" in links:
                 if last_page is not None and last_page != links["last"][0]:

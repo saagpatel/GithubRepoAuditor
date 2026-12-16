@@ -46,6 +46,7 @@ def observe_remote_transports(
     read: Callable[..., tuple[int, bytes]],
 ) -> dict[str, RemoteTransport]:
     """Read exact NUL-delimited configuration and exact effective URL records."""
+    require_unsuppressed_source_git()
     code, output = read("config", "--null", "--get-regexp", r"^remote\.")
     if len(output) > 65536:
         raise ValueError("Git remote configuration exceeds the inspection limit.")
@@ -59,6 +60,9 @@ def observe_remote_transports(
     groups: dict[str, dict[str, list[str]]] = {}
     for entry in entries[:-1]:
         key, separator, value = entry.partition(b"\n")
+        if key == b"remote.pushdefault" and separator:
+            # Both observation and publication select their remote explicitly.
+            continue
         match = re.fullmatch(
             rb"remote\.([A-Za-z0-9_][A-Za-z0-9_./-]*)\.([a-z][a-z0-9-]*)", key
         )
@@ -77,6 +81,20 @@ def observe_remote_transports(
             group[setting].append(url)
     if len(groups) > 16:
         raise ValueError("Too many Git remotes.")
+    urls = {
+        url for group in groups.values() for values in group.values() for url in values
+    }
+    if len(urls) > 32:
+        raise ValueError("Too many Git transport destinations.")
+    for url in sorted(urls):
+        # Ask Git to resolve URL-specific precedence and normalize booleans.
+        verification = read(
+            "config", "--null", "--type=bool", "--get-urlmatch", "http.sslVerify", url
+        )
+        if verification not in ((1, b""), (0, b"true\0")):
+            raise ValueError(
+                "Git HTTPS certificate verification is disabled or unavailable."
+            )
     result: dict[str, RemoteTransport] = {}
     for name, group in groups.items():
         fetch = group["url"]

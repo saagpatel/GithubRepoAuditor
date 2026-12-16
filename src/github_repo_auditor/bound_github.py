@@ -82,10 +82,20 @@ class BoundGitHubSession(requests.Session):
         validate_github_url(request.url)
         kwargs["allow_redirects"] = False
         kwargs["verify"] = True
+        # Check status before Requests can materialize even a redirect body.
+        caller_streams = kwargs.get("stream", False)
+        kwargs["stream"] = True
         response = super().send(request, **kwargs)
         if 300 <= response.status_code < 400:
             response.close()
             raise BoundOriginViolation("Bound refresh refuses GitHub API redirects.")
+        if not caller_streams:
+            try:
+                # Preserve the normal reusable Response.content/json() contract.
+                response._content = read_bounded_response(response, 16 * 1024 * 1024)
+                response._content_consumed = True
+            finally:
+                response.close()
         return response
 
 

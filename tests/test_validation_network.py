@@ -316,7 +316,8 @@ def test_dotted_repository_path_allowed():
     assert fetch_bound_pages(lambda *a, **k: response([1]), url, PARAMS) == [1]
 
 
-def test_bound_redirect_is_refused_without_reading_the_body(monkeypatch):
+@pytest.mark.parametrize("options", [{}, {"stream": True}, {"stream": False}])
+def test_bound_redirect_is_refused_without_reading_the_body(monkeypatch, options):
     calls = []
     closed = []
 
@@ -342,7 +343,7 @@ def test_bound_redirect_is_refused_without_reading_the_body(monkeypatch):
         github.BoundGitHubSession() as session,
         pytest.raises(github.BoundOriginViolation),
     ):
-        session.get(URL, stream=True)
+        session.get(URL, **options)
     assert calls == [URL] and closed == [True]
 
 
@@ -362,3 +363,60 @@ def test_collector_closes_failed_or_unavailable_pages(status):
         with pytest.raises(ValueError):
             fetch_bound_pages(get, URL, PARAMS)
     assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    "repo_id,alias,allowed",
+    [
+        (123, "123/issues", True),
+        (123, "456/issues", False),
+        (None, "123/issues", False),
+        (123, "123/pulls", False),
+        (True, "1/issues", False),
+        (0, "0/issues", False),
+    ],
+)
+def test_numeric_continuation_bound_to_verified_slug(repo_id, alias, allowed):
+    slug = "https://api.github.com/repos/example/project.js/issues"
+    link = f"https://api.github.com/repositories/{alias}?state=open&page=2"
+    calls = []
+
+    def get(url, params, *, stream):
+        calls.append(url)
+        return (
+            response([1], link=f'<{link}>; rel="next"')
+            if url == slug
+            else response([2])
+        )
+
+    def collect():
+        return fetch_bound_pages(
+            get, slug, {"state": "open"}, verified_repository_id=repo_id
+        )
+
+    if allowed:
+        assert collect() == [1, 2]
+        assert calls == [slug, link]
+    else:
+        with pytest.raises(ValueError):
+            collect()
+        assert calls in [[], [slug]]
+
+
+def test_default_response_can_be_read_twice(monkeypatch):
+    import io
+
+    def send(self, request, **kwargs):
+        assert kwargs["stream"]
+        result = requests.Response()
+        result.status_code = 200
+        result.raw = io.BytesIO(b"[1]")
+        result.request = request
+        result.url = request.url
+        return result
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    with github.BoundGitHubSession() as session:
+        result = session.get(URL)
+        assert result.json() == [1]
+        assert result.content == b"[1]"

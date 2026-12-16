@@ -161,6 +161,8 @@ def transport_reader(config, *, rewritten=False):
     def read(*args):
         if args[:3] == ("config", "--null", "--get-regexp"):
             return (1, b"") if args[3].startswith("^(core") else (0, config)
+        if args[:4] == ("config", "--null", "--type=bool", "--get-urlmatch"):
+            return 1, b""
         if args[:2] == ("remote", "get-url"):
             if rewritten:
                 return 0, b"https://github.com/fixture/replacement.git\n"
@@ -272,3 +274,77 @@ def test_ssh_is_not_publication_evidence():
         observe_remote_transports(
             transport_reader(b"remote.origin.url\ngit@github.com:fixture/example.git\0")
         )
+
+
+@pytest.mark.parametrize(
+    "setting,allowed",
+    [
+        (None, True),
+        ("http.sslVerify", False),
+        ("http.https://github.com/.sslVerify", False),
+        ("http.https://github.com/fixture/example.git.sslVerify", False),
+        ("http.https://github.com/fixture/elsewhere.git.sslVerify", True),
+    ],
+)
+def test_real_git_https_policy_and_push_default(
+    tmp_path, monkeypatch, setting, allowed
+):
+    import os
+    import subprocess
+
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+
+    def read(*args):
+        p = subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            env={
+                "HOME": str(tmp_path),
+                "PATH": os.environ["PATH"],
+                "GIT_CONFIG_NOSYSTEM": "1",
+            },
+            capture_output=True,
+            timeout=5,
+        )
+        return p.returncode, p.stdout
+
+    assert read("init", "-q")[0] == 0
+    assert (
+        read("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
+        == 0
+    )
+    assert read("config", "remote.pushDefault", "origin")[0] == 0
+    if setting:
+        assert read("config", "--global", setting, "false")[0] == 0
+    if allowed:
+        assert set(observe_remote_transports(read)) == {"origin"}
+    else:
+        with pytest.raises(ValueError, match="certificate"):
+            observe_remote_transports(read)
+    assert (
+        read("config", "http.https://github.com/fixture/example.git.sslVerify", "true")[
+            0
+        ]
+        == 0
+    )
+    assert set(observe_remote_transports(read)) == {"origin"}
+    monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
+    with pytest.raises(ValueError, match="environment"):
+        observe_remote_transports(read)
+
+
+def test_matching_push_url_also_needs_verification():
+    config = (
+        b"remote.origin.url\nhttps://github.com/fixture/main.git\0"
+        b"remote.origin.pushurl\nhttps://github.com/fixture/publish.git\0"
+    )
+
+    def read(*args):
+        if args[-1].endswith("/publish.git"):
+            return 0, b"false\0"
+        return transport_reader(config)(*args)
+
+    with pytest.raises(ValueError, match="certificate"):
+        observe_remote_transports(read)
