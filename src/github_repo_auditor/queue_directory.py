@@ -31,14 +31,19 @@ def _require_leaf(path: Path) -> None:
         raise ValueError("Invalid proposal queue filename.")
 
 
+def _canonical_parent(path: Path) -> Path:
+    parent = path.parent
+    if not parent.is_absolute() or str(parent.resolve(strict=True)) != str(parent):
+        raise ValueError("Proposal output must be a canonical nonlinked directory.")
+    return parent
+
+
 @contextmanager
 def pin_queue_directory(path: Path, expected: object = None):
     _require_leaf(path)
     if expected is not None and not valid_local_identity(expected):
         raise ValueError("Invalid proposal output identity.")
-    parent = path.parent
-    if not parent.is_absolute() or str(parent.resolve(strict=True)) != str(parent):
-        raise ValueError("Proposal output must be a canonical nonlinked directory.")
+    parent = _canonical_parent(path)
     existing = _PIN.get()
     if existing is not None:
         if existing[0] != parent:
@@ -68,7 +73,9 @@ def pin_queue_directory(path: Path, expected: object = None):
 def verify_queue_directory(path: Path) -> None:
     _require_leaf(path)
     pin = _PIN.get()
-    if pin is not None and path.parent == pin[0]:
+    if pin is not None:
+        if path.parent != pin[0]:
+            raise ValueError("A different proposal directory is already pinned.")
         if (
             local_project_identity(str(pin[0])) != pin[2]
             or _descriptor_identity(pin[1]) != pin[2]
@@ -92,7 +99,7 @@ def require_queue_pin(path: Path) -> None:
 def queue_location(path: Path) -> tuple[str | Path, int | None]:
     _require_leaf(path)
     pin = _PIN.get()
-    if pin is not None and path.parent == pin[0]:
+    if pin is not None:
         verify_queue_directory(path)
         return path.name, pin[1]
     return path, None
@@ -101,7 +108,7 @@ def queue_location(path: Path) -> tuple[str | Path, int | None]:
 def output_identity(path: Path) -> dict[str, int | str]:
     _require_leaf(path)
     pin = _PIN.get()
-    if pin is not None and path.parent == pin[0]:
+    if pin is not None:
         verify_queue_directory(path)
-        return pin[2]
-    return local_project_identity(str(path.resolve().parent.resolve(strict=True)))
+        return dict(pin[2])
+    return local_project_identity(str(_canonical_parent(path)))

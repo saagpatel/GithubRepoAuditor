@@ -60,7 +60,9 @@ def test_repository_and_ref_match_exact_identity():
     run, calls = response_runner({"id": 123, "full_name": "fixture/example"})
     assert github_repository_id("fixture/example", Path("."), run) == "123"
     assert calls[0][0][4] == "repos/fixture/example"
-    run, calls = response_runner({"ref": "refs/heads/auto/test", "sha": "a" * 40})
+    run, calls = response_runner(
+        {"ref": "refs/heads/auto/test", "object": {"type": "commit", "sha": "a" * 40}}
+    )
     require_github_ref("fixture/example", "auto/test", "a" * 40, Path("."), run)
     assert calls[0][0][4] == "repos/fixture/example/git/ref/heads/auto/test"
 
@@ -82,14 +84,16 @@ def test_repository_identity_refuses(payload, code):
 
 def test_pull_requires_both_repo_ids_and_exact_heads():
     slug = "fixture/example"
-    base = {"ref": "main", "sha": "a" * 40, "id": 123, "name": slug}
-    head = {"ref": "auto/test", "sha": "b" * 40, "id": 123, "name": slug}
+    base = {"ref": "main", "sha": "a" * 40, "repo": {"id": 123, "full_name": slug}}
+    head = {"ref": "auto/test", "sha": "b" * 40, "repo": {"id": 123, "full_name": slug}}
     payload = {"number": 7, "base": base, "head": head}
     run, _ = response_runner(payload)
     require_github_pull(
         slug, "7", "123", "main", "a" * 40, "auto/test", "b" * 40, Path("."), run
     )
-    run, _ = response_runner({**payload, "head": {**head, "id": 456}})
+    run, _ = response_runner(
+        {**payload, "head": {**head, "repo": {"id": 456, "full_name": slug}}}
+    )
     with pytest.raises(ValueError):
         require_github_pull(
             slug, "7", "123", "main", "a" * 40, "auto/test", "b" * 40, Path("."), run
@@ -189,3 +193,51 @@ def test_source_environment_overrides_refused(monkeypatch):
 )
 def test_filter_driver_ambiguity(name, ambiguous):
     assert ambiguous_filter_drivers(name) is ambiguous
+
+
+def test_raw_repository_validation():
+    def run(args, cwd):
+        assert args == [
+            "gh",
+            "api",
+            "--hostname",
+            "github.com",
+            "repos/fixture/example",
+        ]
+        return SimpleNamespace(
+            returncode=0, stdout='{"id":456,"id":123,"full_name":"fixture/example"}'
+        )
+
+    with pytest.raises(ValueError):
+        github_repository_id("fixture/example", Path("."), run)
+    for size, accepted in [(8192, True), (2**20, False)]:
+        run, _ = response_runner(
+            {"id": 123, "full_name": "fixture/example", "description": "a" * size}
+        )
+        if accepted:
+            assert github_repository_id("fixture/example", Path("."), run) == "123"
+        else:
+            with pytest.raises(ValueError):
+                github_repository_id("fixture/example", Path("."), run)
+
+
+def test_duplicate_nested_pull_identity():
+    slug = "fixture/example"
+    repo = {"id": 123, "full_name": slug}
+    payload = {
+        "number": 7,
+        "base": {"ref": "main", "sha": "a" * 40, "repo": repo},
+        "head": {"ref": "auto/test", "sha": "b" * 40, "repo": repo},
+    }
+
+    def run(args, cwd):
+        assert "--jq" not in args
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(payload).replace('"id": 123', '"id": 456, "id": 123', 1),
+        )
+
+    with pytest.raises(ValueError):
+        require_github_pull(
+            slug, "7", "123", "main", "a" * 40, "auto/test", "b" * 40, Path("."), run
+        )

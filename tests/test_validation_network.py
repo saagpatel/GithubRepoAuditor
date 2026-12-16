@@ -187,3 +187,50 @@ def test_scope_cannot_hide_empty_values(extra):
 
     with pytest.raises(ValueError):
         fetch_bound_pages(get, URL, PARAMS)
+
+
+def test_reused_unbound_session_cannot_dispatch_during_pin(monkeypatch):
+    session = github.github_session()
+    monkeypatch.setattr(github, "GITHUB_API_BASE_URL", "https://api.github.com")
+    monkeypatch.delenv("GITHUB_API_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        requests.Session, "send", lambda *a, **k: pytest.fail("unexpected transport")
+    )
+    with github.pin_bound_github_origin(), pytest.raises(github.BoundOriginViolation):
+        session.get("https://evil.invalid/")
+
+
+@pytest.mark.parametrize("pagination", ["page", "cursor"])
+@pytest.mark.parametrize("key", ["page", "after", "before"])
+def test_pages_start_at_beginning(pagination, key):
+    with pytest.raises(ValueError):
+        fetch_bound_pages(
+            lambda *_: pytest.fail("unexpected transport"),
+            URL,
+            {**PARAMS, key: "2"},
+            pagination=pagination,
+        )
+
+
+@pytest.mark.parametrize("control", ["\t", "\n", "\r", "\x00", "\x7f"])
+def test_no_control_in_endpoint_or_filter(control):
+    with pytest.raises(ValueError):
+        fetch_bound_pages(
+            lambda *_: pytest.fail("unexpected transport"), URL + control, PARAMS
+        )
+    link = URL + f"?state=o{control}pen&per_page=100&hide_secret=true&page=2"
+
+    def get(url, params):
+        assert url == URL
+        return response([1], link=f'<{link}>; rel="next"')
+
+    with pytest.raises(ValueError):
+        fetch_bound_pages(get, URL, PARAMS)
+
+
+@pytest.mark.parametrize("suffix", ["?", "#", "/../alerts", "/%2e%2e/alerts"])
+def test_only_canonical_endpoint_paths(suffix):
+    with pytest.raises(ValueError):
+        fetch_bound_pages(
+            lambda *_: pytest.fail("unexpected transport"), URL + suffix, PARAMS
+        )

@@ -186,7 +186,10 @@ def access_metadata_fingerprint(fd: int) -> str:
         attrs = {os.fsencode(name): os.getxattr(fd, name) for name in os.listxattr(fd)}
     else:
         raise OSError("File access controls cannot be verified on this platform.")
-    digest = hashlib.sha256(b"ghra-access-metadata-v1\0")
+    digest = hashlib.sha256(b"ghra-access-metadata-v2\0")
+    digest.update(
+        struct.pack(">QQQ", before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode))
+    )
     for value in [b"0" if acl is None else b"1" + acl]:
         digest.update(len(value).to_bytes(8, "big"))
         digest.update(value)

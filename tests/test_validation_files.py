@@ -129,3 +129,45 @@ def test_queue_leaf_and_expected_identity(tmp_path):
             pytest.fail("nonintegral version type")
         with pytest.raises(ValueError):
             require_queue_pin(parent.parent / file.name)
+
+
+def test_queue_parent_owns_identity_even_for_linked_leaf(tmp_path, monkeypatch):
+    from github_repo_auditor.queue_directory import output_identity
+
+    parent = tmp_path.resolve()
+    other = parent / "other"
+    other.mkdir()
+    queue = parent / "queue"
+    queue.symlink_to(other / "queue")
+    assert output_identity(queue) == local_project_identity(str(parent))
+    alias = parent / "alias"
+    alias.symlink_to(other, target_is_directory=True)
+    with pytest.raises(ValueError):
+        output_identity(alias / "queue")
+    monkeypatch.chdir(parent)
+    with pytest.raises(ValueError):
+        output_identity(Path("queue"))
+
+
+def test_mode_is_part_of_metadata_fingerprint(tmp_path):
+    from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
+
+    path = tmp_path / "file"
+    with path.open("xb") as file:
+        path.chmod(0o600)
+        before = access_metadata_fingerprint(file.fileno())
+        path.chmod(0o644)
+        assert access_metadata_fingerprint(file.fileno()) != before
+
+
+def test_active_pin_cannot_fall_back_to_another_directory(tmp_path):
+    from github_repo_auditor.queue_directory import output_identity
+
+    path = tmp_path.resolve() / "queue"
+    with pin_queue_directory(path):
+        identity = output_identity(path)
+        identity.clear()
+        assert valid_local_identity(output_identity(path))
+        for check in (output_identity, queue_location, verify_queue_directory):
+            with pytest.raises(ValueError):
+                check(path.parent.parent / path.name)

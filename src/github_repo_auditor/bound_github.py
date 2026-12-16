@@ -18,6 +18,8 @@ class BoundOriginViolation(BaseException):
 
 def validate_github_url(url: str) -> None:
     try:
+        if not isinstance(url, str) or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+            raise ValueError
         parsed = urlsplit(url)
         valid = (
             parsed.scheme == "https"
@@ -81,5 +83,16 @@ def bound_github_active() -> bool:
         return _ACTIVE_PINS > 0
 
 
+class _OrdinarySession(requests.Session):
+    """A request prepared outside the guard cannot acquire bound authority."""
+
+    def send(self, request, **kwargs):
+        if bound_github_active():
+            raise BoundOriginViolation(
+                "Bound refresh requires a dedicated GitHub session."
+            )
+        return super().send(request, **kwargs)
+
+
 def github_session():
-    return BoundGitHubSession() if bound_github_active() else requests.Session()
+    return BoundGitHubSession() if bound_github_active() else _OrdinarySession()
