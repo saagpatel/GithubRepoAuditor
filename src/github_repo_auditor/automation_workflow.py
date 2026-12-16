@@ -135,6 +135,7 @@ def build_context_pr_plan(
         apply_change=partial(write_managed_context_block, project),
         has_git=project.identity.has_git,
         repo_full_name=project.identity.repo_full_name,
+        context_file=project.derived.primary_context_file,
     )
 
 
@@ -337,7 +338,9 @@ def _execute_approved_proposals_locked(
         def reserve_before_mutation() -> None:
             nonlocal reservation_created
             check_queue()
-            reserve_approval(proposals_path, proposal, queue_key=queue_key)
+            reserve_approval(
+                proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
+            )
             reservation_created = True
 
         # One proposal's failure must never abandon the rest of the batch: a
@@ -357,7 +360,9 @@ def _execute_approved_proposals_locked(
                     raise AutomationExecutionError(
                         "Portfolio catalog target changed before dispatch."
                     )
-            require_recorded_approval(proposals_path, proposal, queue_key=queue_key)
+            require_recorded_approval(
+                proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
+            )
             require_available_approval(
                 proposals_path, proposal.proposal_id, queue_key=queue_key
             )

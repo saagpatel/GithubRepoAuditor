@@ -162,6 +162,19 @@ def write_context_recovery_plan_artifacts(
     return json_path, markdown_path
 
 
+def validate_managed_context_target(project_path: Path, name: str) -> None:
+    """Accept only a direct, regular context file within the checkout."""
+    if name not in {"AGENTS.md", "CLAUDE.md"}:
+        raise ValueError("Unsupported managed context filename.")
+    target = project_path / name
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Managed context target must be a regular unlinked file.")
+
+
 def write_managed_context_block(
     project: PortfolioTruthProject, project_path: Path
 ) -> None:
@@ -171,14 +184,32 @@ def write_managed_context_block(
     shared by ``apply_context_recovery_plan`` (direct apply) and the Arc D
     automation executor's context-PR path so the two render byte-identical blocks.
     """
-    target_file = project_path / project.derived.primary_context_file
-    existing_text = (
-        target_file.read_text(errors="replace") if target_file.exists() else ""
-    )
+    name = project.derived.primary_context_file
+    validate_managed_context_target(project_path, name)
     managed_block = render_managed_context_block(
         _build_context_sections(project, project_path)
     )
-    target_file.write_text(upsert_managed_context_block(existing_text, managed_block))
+    directory = os.open(project_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(
+            name,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o644,
+            dir_fd=directory,
+        )
+        with os.fdopen(fd, "r+", errors="replace") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(
+                    "Managed context target must be a regular unlinked file."
+                )
+            existing_text = stream.read()
+            updated = upsert_managed_context_block(existing_text, managed_block)
+            stream.seek(0)
+            stream.write(updated)
+            stream.truncate()
+    finally:
+        os.close(directory)
 
 
 def apply_context_recovery_plan(

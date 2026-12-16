@@ -60,6 +60,13 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
+        if args[:2] == ["git", "rev-parse"]:
+            return self._results.get(
+                ("git", "rev-parse"),
+                CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n"),
+            )
+        if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
+            return self._results.get(tuple(args[:2]), CommandResult(0, "AGENTS.md\0"))
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
@@ -187,6 +194,10 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
     def conditional_remote(args, cwd):
         nonlocal checked_out
         calls.append(list(args))
+        if args[:2] == ["git", "rev-parse"]:
+            return CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n")
+        if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
+            return CommandResult(0, "AGENTS.md\0")
         if args[:3] == ["git", "remote", "get-url"]:
             target = "other/Repo" if checked_out else "owner/Repo"
             return CommandResult(0, f"git@github.com:{target}.git\n")
@@ -441,9 +452,11 @@ def test_public_executors_cannot_apply_without_queue_workflow(
     save_proposals(queue, [context, catalog_proposal])
     if receipt_state != "missing":
         for proposal in (context, catalog_proposal):
-            record_approval(queue, proposal)
+            record_approval(queue, proposal, catalog_path=tmp_path / "catalog.yaml")
             if receipt_state == "consumed":
-                reserve_approval(queue, proposal)
+                reserve_approval(
+                    queue, proposal, catalog_path=tmp_path / "catalog.yaml"
+                )
     if receipt_state == "mismatched":
         context = replace(context, display_name="Other")
         catalog_proposal = replace(catalog_proposal, display_name="Other")
@@ -644,6 +657,8 @@ def test_context_pr_dry_run_is_default_and_mutates_nothing(tmp_path: Path) -> No
     assert runner.command_args == [
         ["git", "remote", "get-url", "--push", "--all", "origin"],
         ["git", "status", "--porcelain"],
+        ["git", "remote", "get-url", "--all", "origin"],
+        ["git", "rev-parse", "HEAD", "refs/remotes/origin/main"],
     ]
     assert any("gh pr create" in cmd for cmd in result.commands)
     assert any("checkout -b auto/context-repo" in cmd for cmd in result.commands)
@@ -668,9 +683,14 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
     assert cmds == [
         ["git", "remote", "get-url", "--push", "--all", "origin"],
         ["git", "status", "--porcelain"],
+        ["git", "remote", "get-url", "--all", "origin"],
+        ["git", "rev-parse", "HEAD", "refs/remotes/origin/main"],
         ["git", "checkout", "-b", "auto/context-repo"],
-        ["git", "add", "-A"],
+        ["git", "add", "--", "AGENTS.md"],
+        ["git", "diff", "--cached", "--name-only", "-z"],
         ["git", "commit", "-m", "docs: refresh managed context block"],
+        ["git", "rev-parse", "HEAD^"],
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"],
         [
             "git",
             "-c",
@@ -737,6 +757,10 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
 
     def record_runner(args: list[str], cwd: Path) -> CommandResult:
         order.append(" ".join(args[:2]))
+        if args[:2] == ["git", "rev-parse"]:
+            return CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n")
+        if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
+            return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
@@ -748,6 +772,102 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
     plan = _plan(tmp_path, [], apply_change=lambda path: order.append("APPLY"))
     execute_context_pr(_approved(), plan, dry_run=False, runner=record_runner)
     assert order.index("git checkout") < order.index("APPLY") < order.index("git add")
+
+
+def test_context_pr_rejects_unrelated_staged_paths(tmp_path: Path) -> None:
+    runner = FakeRunner(
+        {("git", "diff"): CommandResult(0, "AGENTS.md\0unrelated.txt\0")}
+    )
+    result = execute_context_pr(
+        _approved(), _plan(tmp_path, []), dry_run=False, runner=runner
+    )
+    assert result.outcome == "failed"
+    assert ["git", "add", "--", "AGENTS.md"] in runner.command_args
+    assert not any(args[:2] == ["git", "commit"] for args in runner.command_args)
+
+
+@pytest.mark.parametrize("base", ["different\nbase\n", "", "base\n"])
+def test_context_pr_refuses_unknown_or_divergent_base(
+    tmp_path: Path, base: str
+) -> None:
+    runner = FakeRunner({("git", "rev-parse"): CommandResult(0, base)})
+    result = execute_context_pr(
+        _approved(), _plan(tmp_path, []), dry_run=False, runner=runner
+    )
+    assert result.outcome == "failed"
+    assert not any(args[:2] == ["git", "checkout"] for args in runner.command_args)
+
+
+def test_context_pr_refuses_fetch_from_another_repository(tmp_path: Path) -> None:
+    fake = FakeRunner()
+
+    def runner(args, cwd):
+        if args == ["git", "remote", "get-url", "--all", "origin"]:
+            return CommandResult(0, "git@github.com:other/Repo.git\n")
+        return fake(args, cwd)
+
+    result = execute_context_pr(
+        _approved(), _plan(tmp_path, []), dry_run=False, runner=runner
+    )
+    assert result.outcome == "failed"
+    assert not any(args[:2] == ["git", "checkout"] for args in fake.command_args)
+
+
+def test_context_pr_does_not_push_if_commit_contains_unrelated_paths(
+    tmp_path: Path,
+) -> None:
+    runner = FakeRunner(
+        {("git", "diff-tree"): CommandResult(0, "AGENTS.md\0unrelated.txt\0")}
+    )
+    result = execute_context_pr(
+        _approved(), _plan(tmp_path, []), dry_run=False, runner=runner
+    )
+    assert result.outcome == "failed"
+    assert "committed paths" in result.detail
+    assert not any("push" in args for args in runner.command_args)
+
+
+def test_context_pr_does_not_commit_hidden_untracked_files(tmp_path: Path) -> None:
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "status.showUntrackedFiles", "no")
+    git("remote", "add", "origin", "git@github.com:owner/Repo.git")
+    (tmp_path / "AGENTS.md").write_text("original")
+    git("add", "AGENTS.md")
+    git("commit", "-m", "initial")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    (tmp_path / "unrelated.txt").write_text("keep local")
+
+    def runner(args, cwd):
+        if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
+            return CommandResult(
+                0, "ghra-approved-push\tgit@github.com:owner/Repo.git (push)\n"
+            )
+        if args[:2] == ["git", "-c"] and "push" in args:
+            return CommandResult(0)
+        if args[:2] == ["gh", "pr"]:
+            return CommandResult(0, "https://github.com/owner/Repo/pull/1")
+        return default_command_runner(args, cwd)
+
+    def change(path):
+        (path / "AGENTS.md").write_text("updated")
+
+    plan = _plan(tmp_path, [], apply_change=change)
+    result = execute_context_pr(_approved(), plan, dry_run=False, runner=runner)
+    assert result.outcome == "applied"
+    assert (
+        git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").strip()
+        == "AGENTS.md"
+    )
+    assert (tmp_path / "unrelated.txt").read_text() == "keep local"
 
 
 def test_context_pr_aborts_on_commit_failure(tmp_path: Path) -> None:

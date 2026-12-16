@@ -110,7 +110,17 @@ def run_automation_proposals_mode(args) -> None:
                     approved = next(
                         p for p in updated if p.proposal_id == args.approve_proposal
                     )
-                    record_approval(locked_queue_path, approved, queue_key=queue_key)
+                    catalog_path = (
+                        Path(args.catalog)
+                        if getattr(args, "catalog", None)
+                        else Path("config/portfolio-catalog.yaml")
+                    )
+                    record_approval(
+                        locked_queue_path,
+                        approved,
+                        queue_key=queue_key,
+                        catalog_path=catalog_path,
+                    )
                     label = f"Approved proposal {args.approve_proposal!r}."
                 else:
                     updated = reject_proposal(

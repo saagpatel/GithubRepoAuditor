@@ -33,6 +33,9 @@ from github_repo_auditor.automation_proposals import (
     canonical_queue_path,
     require_approved,
 )
+from github_repo_auditor.portfolio_context_recovery import (
+    validate_managed_context_target,
+)
 
 CONTRACT_VERSION = "automation_execution_v1"
 
@@ -92,6 +95,7 @@ class ExecutionPlan:
     apply_change: Callable[[Path], None]
     has_git: bool = True
     repo_full_name: str = ""
+    context_file: str = "AGENTS.md"
 
 
 @dataclass(frozen=True)
@@ -234,6 +238,7 @@ def _execute_context_pr(
 
     if not plan.has_git:
         return ExecutionResult(proposal.proposal_id, "skipped", "no-git-repo")
+    validate_managed_context_target(plan.repo_path, plan.context_file)
     if not proposal.repo_full_name:
         raise AutomationExecutionError(
             "approved context-PR proposal is missing its GitHub repository target"
@@ -253,7 +258,7 @@ def _execute_context_pr(
     planned = [
         f"git checkout -b {branch}",
         "<apply managed-context change>",
-        "git add -A",
+        f"git add -- {plan.context_file}",
         f"git commit -m {plan.commit_message!r}",
         f"git -c remote.{_PUSH_REMOTE}.url={push_destination} push {_PUSH_REMOTE} {branch}:refs/heads/{branch}",
         f"gh pr create --repo github.com/{proposal.repo_full_name} --base {default_branch} --head {branch} ...",
@@ -261,6 +266,37 @@ def _execute_context_pr(
 
     if _dirty_worktree(plan.repo_path, runner):
         return ExecutionResult(proposal.proposal_id, "skipped", "dirty-worktree")
+
+    fetch = runner(["git", "remote", "get-url", "--all", "origin"], plan.repo_path)
+    fetch_urls = fetch.stdout.splitlines()
+    fetch_target = _github_push_target(fetch_urls[0]) if len(fetch_urls) == 1 else None
+    if (
+        fetch.returncode != 0
+        or fetch_target is None
+        or fetch_target[0].casefold() != proposal.repo_full_name.casefold()
+    ):
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "origin fetch destination does not match the approved repository",
+        )
+    base = runner(
+        ["git", "rev-parse", "HEAD", f"refs/remotes/origin/{default_branch}"],
+        plan.repo_path,
+    )
+    base_lines = base.stdout.splitlines()
+    if (
+        base.returncode != 0
+        or len(base_lines) != 2
+        or not base_lines[0]
+        or base_lines[0] != base_lines[1]
+    ):
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "checkout must match the remote-tracking default branch before opening a context PR",
+        )
+    base_commit = base_lines[0]
 
     if dry_run:
         return ExecutionResult(
@@ -295,12 +331,40 @@ def _execute_context_pr(
             proposal.proposal_id, "failed", f"apply-change: {error}".strip()
         )
 
-    for args in (["git", "add", "-A"], ["git", "commit", "-m", plan.commit_message]):
-        result = runner(args, plan.repo_path)
-        if result.returncode != 0:
-            return ExecutionResult(
-                proposal.proposal_id, "failed", f"{args[1]}: {result.stderr}".strip()
-            )
+    result = runner(["git", "add", "--", plan.context_file], plan.repo_path)
+    if result.returncode != 0:
+        return ExecutionResult(
+            proposal.proposal_id, "failed", f"add: {result.stderr}".strip()
+        )
+    staged = runner(["git", "diff", "--cached", "--name-only", "-z"], plan.repo_path)
+    if staged.returncode != 0 or staged.stdout != plan.context_file + "\0":
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "staged paths differ from the managed context file",
+        )
+    commit = runner(["git", "commit", "-m", plan.commit_message], plan.repo_path)
+    if commit.returncode != 0:
+        return ExecutionResult(
+            proposal.proposal_id, "failed", f"commit: {commit.stderr}".strip()
+        )
+    parent = runner(["git", "rev-parse", "HEAD^"], plan.repo_path)
+    if parent.returncode != 0 or parent.stdout.strip() != base_commit:
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "commit base changed; reconcile before pushing",
+        )
+    committed = runner(
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"],
+        plan.repo_path,
+    )
+    if committed.returncode != 0 or committed.stdout != plan.context_file + "\0":
+        return ExecutionResult(
+            proposal.proposal_id,
+            "failed",
+            "committed paths differ; reconcile before pushing",
+        )
 
     if not _effective_push_matches(plan.repo_path, push_destination, runner):
         return ExecutionResult(

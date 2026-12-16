@@ -257,6 +257,22 @@ def test_withdrawal_sync_failure_never_restores_removed_authority(
     )
 
 
+@pytest.mark.parametrize("operation", ["--approve-proposal", "--reject-proposal"])
+def test_triage_dry_run_never_changes_queue_or_receipt(
+    monkeypatch, tmp_path, operation
+):
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    record_approval(queue, proposal)
+    before = queue.read_bytes()
+    receipt = read_approval_receipt(queue, proposal.proposal_id)
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, operation, proposal.proposal_id, "--dry-run")
+    assert exc.value.code == 2
+    assert queue.read_bytes() == before
+    assert read_approval_receipt(queue, proposal.proposal_id) == receipt
+
+
 def test_digest_execution_cannot_start_serve_subcommand(monkeypatch, capsys) -> None:
     from github_repo_auditor.cli import main
 

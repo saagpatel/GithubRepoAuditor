@@ -4,7 +4,9 @@ Approved proposals are bound to a separate local receipt under
 `$XDG_STATE_HOME/github-repo-auditor/approvals` (default
 `~/.local/state/github-repo-auditor/approvals`). The receipt records the
 canonical queue path, proposal identifier, action, repository target, operator
-label and approval time. It is created exclusively with mode `0600` inside a
+label and approval time. Catalog approvals also bind the canonical catalog
+destination selected by `--catalog` (or its default). Use the same destination
+when executing. Older catalog receipts require a fresh approval. It is created exclusively with mode `0600` inside a
 mode `0700` directory. Apply checks the receipt before dispatch and reserves it
 once. An existing reservation means reconcile the prior result before retrying.
 
@@ -29,6 +31,7 @@ before dispatch; any failed or uncertain proposal also returns a nonzero exit.
 Pre-dispatch queue input rejection returns exit 78 with the exact stderr line
 `GHRA_PROPOSAL_DIGEST_REJECTED_V1`. Clients must require both signals to identify
 that result; other failures may follow a mutation.
+Approval and rejection cannot be combined with `--dry-run`.
 Callers that omit the digest retain the local CLI's existing approval and
 reservation gates.
 
@@ -36,7 +39,13 @@ Deploy the producer with digest-bound proposal actions v1 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository, recheck Git's effective push destination after
-checkout, and explicitly select github.com for PR creation. Catalog updates
+checkout, and explicitly select github.com for PR creation. The checkout must
+match the approved origin's local remote-tracking default branch; the executor
+checks the resulting commit's parent before pushing. The tracking ref may be
+stale, so refresh it through the normal repository workflow before applying.
+Context writes
+refuse linked files, stage only the managed file, and check staged and committed
+paths before pushing. Catalog updates
 serialize on the canonical catalog path and replace the file atomically.
 Writers outside that lock are checked by file identity and digest before
 reservation and replacement. An external writer can still race the final
@@ -57,7 +66,8 @@ acting on the proposal while reconciling. Use the same `XDG_STATE_HOME` and
 queue path that were used for apply.
 
 Under `proposal_queue_lock`, load the queue and verify the proposal with
-`require_recorded_approval(..., queue_key=key)`. Capture
+`require_recorded_approval(..., queue_key=key, catalog_path=path)` for a
+catalog proposal (omit `catalog_path` for a context proposal). Capture
 `proposal_queue_identity(path)` before updating. For a confirmed effect, use
 `mark_executed(proposals, id, executed_at=..., execution_ref=...)` and
 `save_proposals(path, updated, resolve_path=False, expected_identity=identity)`.

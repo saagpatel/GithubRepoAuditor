@@ -2143,6 +2143,11 @@ def _run_pr_head_evidence_mode(args) -> None:
 
 # ── Main entry point ──────────────────────────────────────────────────
 def _validate_bound_proposal_operation(args, parser) -> None:
+    if getattr(args, "dry_run", False) and (
+        getattr(args, "approve_proposal", None)
+        or getattr(args, "reject_proposal", None)
+    ):
+        parser.error("--dry-run cannot be combined with proposal approval or rejection")
     if (
         getattr(args, "execute_proposals", False)
         and getattr(args, "apply", False)

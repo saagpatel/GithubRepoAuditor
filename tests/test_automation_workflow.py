@@ -75,6 +75,10 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
+        if args[:2] == ["git", "rev-parse"]:
+            return CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n")
+        if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
+            return self._results.get(("git", "diff"), CommandResult(0, "AGENTS.md\0"))
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
@@ -219,11 +223,19 @@ def _proposal(
     )
 
 
-def _write(proposals_path: Path, *proposals: AutomationProposal) -> None:
+def _write(
+    proposals_path: Path,
+    *proposals: AutomationProposal,
+    catalog_path: Path | None = None,
+) -> None:
     save_proposals(proposals_path, proposals)
     for proposal in proposals:
         if proposal.status == STATUS_APPROVED:
-            record_approval(proposals_path, proposal)
+            record_approval(
+                proposals_path,
+                proposal,
+                catalog_path=catalog_path or proposals_path.parent / "catalog.yaml",
+            )
 
 
 def test_catalog_seed_rejects_case_equivalent_project_names(tmp_path: Path) -> None:
@@ -1180,6 +1192,10 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
 
     def runner(args, cwd):
         nonlocal status_calls
+        if args[:2] == ["git", "rev-parse"]:
+            return CommandResult(0, "base\n" if args[-1] == "HEAD^" else "base\nbase\n")
+        if args[:2] in (["git", "diff"], ["git", "diff-tree"]):
+            return CommandResult(0, "AGENTS.md\0")
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
@@ -1383,7 +1399,7 @@ def test_digest_bound_run_reports_existing_reservation_without_mutation(
     queue = tmp_path / "pending-proposals.json"
     proposal = _proposal(action_type=ACTION_CATALOG_SEED)
     _write(queue, proposal)
-    reserve_approval(queue, proposal)
+    reserve_approval(queue, proposal, catalog_path=tmp_path / "catalog.yaml")
     receipt_root = approval_record_path(queue)
     before = {path.name: path.read_bytes() for path in receipt_root.iterdir()}
     queue_bytes = queue.read_bytes()
@@ -1727,7 +1743,7 @@ assert results[0].outcome == 'failed', results
         check=True,
         timeout=8,
     )
-    require_recorded_approval(queue, proposal)
+    require_recorded_approval(queue, proposal, catalog_path=fifo)
     assert not list((tmp_path / "private-state").rglob("*.use"))
 
 
@@ -1781,6 +1797,55 @@ def test_catalog_alias_retargeted_during_batch_does_not_lock_queue(
     assert [result.outcome for result in results] == ["applied", "failed"]
     assert "catalog target" in results[1].detail.lower()
     assert catalog.read_text() == "repos: {}\n"
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_context_symlink_refused_without_consuming_approval(tmp_path, dry_run):
+    repo = tmp_path / "MyRepo"
+    repo.mkdir()
+    external = tmp_path / "shared.md"
+    external.write_text("keep")
+    (repo / "AGENTS.md").symlink_to(external)
+    queue = tmp_path / "pending-proposals.json"
+    proposal = _proposal()
+    _write(queue, proposal)
+    result = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=dry_run,
+        runner=FakeRunner(),
+    )
+    assert [r.outcome for r in result] == ["failed"]
+    assert external.read_text() == "keep"
+    require_recorded_approval(queue, proposal)
+
+
+def test_catalog_approval_cannot_move_to_retargeted_alias(tmp_path):
+    first, second = tmp_path / "first.yaml", tmp_path / "second.yaml"
+    first.write_text("repos: {}\n")
+    second.write_text("repos: {}\n")
+    alias = tmp_path / "catalog.yaml"
+    alias.symlink_to(first)
+    queue = tmp_path / "pending-proposals.json"
+    proposal = _proposal(action_type=ACTION_CATALOG_SEED)
+    _write(queue, proposal)
+    alias.unlink()
+    alias.symlink_to(second)
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=alias,
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )
+    assert [r.outcome for r in results] == ["failed"]
+    assert first.read_text() == second.read_text() == "repos: {}\n"
+    require_recorded_approval(queue, proposal, catalog_path=first)
 
 
 def test_waiting_queue_lock_rejects_retargeted_entry(
@@ -1940,6 +2005,7 @@ def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
             repo_full_name="owner/cat",
         ),
         _proposal(),  # context-pr for MyRepo
+        catalog_path=tmp_path / "missing-dir" / "catalog.yaml",
     )
 
     results = execute_approved_proposals(

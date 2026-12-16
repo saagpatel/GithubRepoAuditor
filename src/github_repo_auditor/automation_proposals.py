@@ -148,7 +148,15 @@ def _approval_subject(
     proposal: "AutomationProposal",
     *,
     queue_key: str | None = None,
+    catalog_path: Path | None = None,
 ) -> str:
+    catalog_target = None
+    if proposal.action_type == ACTION_CATALOG_SEED:
+        if catalog_path is None:
+            raise ProposalApprovalError(
+                "Catalog approval requires its destination path."
+            )
+        catalog_target = str(canonical_queue_path(catalog_path))
     key = queue_key if queue_key is not None else str(canonical_queue_path(queue_path))
     material = json.dumps(
         [
@@ -160,7 +168,8 @@ def _approval_subject(
             proposal.display_name,
             proposal.approved_by,
             proposal.approved_at,
-        ],
+        ]
+        + ([catalog_target] if proposal.action_type == ACTION_CATALOG_SEED else []),
         separators=(",", ":"),
         ensure_ascii=False,
     )
@@ -266,6 +275,7 @@ def record_approval(
     *,
     state_root: Path | None = None,
     queue_key: str | None = None,
+    catalog_path: Path | None = None,
 ) -> None:
     root = approval_record_path(queue_path, state_root=state_root, queue_key=queue_key)
     with _approval_lock(root):
@@ -275,7 +285,9 @@ def record_approval(
         path = (
             root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.json"
         )
-        subject = _approval_subject(queue_path, proposal, queue_key=queue_key)
+        subject = _approval_subject(
+            queue_path, proposal, queue_key=queue_key, catalog_path=catalog_path
+        )
         if path.exists():
             if (
                 _read_approval(
@@ -313,10 +325,13 @@ def require_recorded_approval(
     proposal: "AutomationProposal",
     *,
     queue_key: str | None = None,
+    catalog_path: Path | None = None,
 ) -> None:
     if _read_approval(
         queue_path, proposal.proposal_id, queue_key=queue_key
-    ) != _approval_subject(queue_path, proposal, queue_key=queue_key):
+    ) != _approval_subject(
+        queue_path, proposal, queue_key=queue_key, catalog_path=catalog_path
+    ):
         raise ProposalApprovalError(
             "No matching private approval record; approve this proposal again."
         )
@@ -352,11 +367,17 @@ def require_available_approval(
 
 
 def reserve_approval(
-    queue_path: Path, proposal: "AutomationProposal", *, queue_key: str | None = None
+    queue_path: Path,
+    proposal: "AutomationProposal",
+    *,
+    queue_key: str | None = None,
+    catalog_path: Path | None = None,
 ) -> None:
     root = approval_record_path(queue_path, queue_key=queue_key)
     with _approval_lock(root):
-        require_recorded_approval(queue_path, proposal, queue_key=queue_key)
+        require_recorded_approval(
+            queue_path, proposal, queue_key=queue_key, catalog_path=catalog_path
+        )
         receipt = (
             root / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.use"
         )
@@ -373,7 +394,13 @@ def reserve_approval(
         try:
             with os.fdopen(fd, "w") as stream:
                 stream.write(
-                    _approval_subject(queue_path, proposal, queue_key=queue_key) + "\n"
+                    _approval_subject(
+                        queue_path,
+                        proposal,
+                        queue_key=queue_key,
+                        catalog_path=catalog_path,
+                    )
+                    + "\n"
                 )
                 stream.flush()
                 os.fsync(stream.fileno())
