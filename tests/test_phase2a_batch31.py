@@ -97,17 +97,38 @@ def test_checkout_inputs_never_come_from_output(tmp_path, monkeypatch, mode):
 
 
 def test_checkout_handoff_rejects_mismatched_root(tmp_path, monkeypatch):
+    from github_repo_auditor.cli import main
+
     out = tmp_path / "output"
     out.mkdir()
     wrong = tmp_path / "wrong"
-    wrong.mkdir()
+    (wrong / "config").mkdir(parents=True)
+    (wrong / "config" / "portfolio-catalog.yaml").write_text("catalog")
+    (wrong / "config" / "scorecards.yaml").write_text("scorecards")
+    monkeypatch.setattr(publish, "_CONFIG_DIR", tmp_path / "other" / "config")
     monkeypatch.setenv("GHRA_PRODUCER_REPO_ROOT", str(wrong))
     monkeypatch.chdir(out)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "--portfolio-truth",
+            "--portfolio-truth-include-security",
+            "user",
+            "--output-dir",
+            ".",
+            "--expected-refresh-output-identity",
+            identity(out),
+            "--catalog",
+            str(wrong / "config" / "portfolio-catalog.yaml"),
+        ],
+    )
     with (
-        refresh.pin_refresh_directory(identity(out)),
-        pytest.raises(ValueError, match="does not match"),
+        pytest.raises(SystemExit, match="does not match"),
     ):
-        refresh.refresh_checkout_config()
+        main()
+    assert list(out.iterdir()) == []
 
 
 def test_history_uses_selected_root_and_archives_there(tmp_path, monkeypatch):

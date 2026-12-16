@@ -62,6 +62,17 @@ def run_automation_proposals_mode(args) -> None:
         context = pin_queue_directory(path)
         context.__enter__()
     try:
+        if digest is not None:
+            from github_repo_auditor.automation_workflow import verify_expected_truth
+            import re
+
+            try:
+                plan = getattr(args, "expected_plan_sha256", None)
+                if plan is not None and not re.fullmatch(r"[0-9a-f]{64}", plan):
+                    raise ValueError("Expected plan SHA-256 is invalid.")
+                verify_expected_truth(path, args.expected_truth_sha256)
+            except ValueError as exc:
+                _reject_proposal_digest(exc)
         return _run_automation_proposals_mode(args)
     finally:
         context.__exit__(None, None, None)
@@ -221,6 +232,14 @@ def _run_automation_proposals_mode(args) -> None:
                     )
                     require_approved(approved)
                     prepared = prepare_proposals(updated)
+                    if bound:
+                        from github_repo_auditor.automation_workflow import (
+                            verify_expected_truth,
+                        )
+
+                        verify_expected_truth(
+                            locked_queue_path, args.expected_truth_sha256
+                        )
                     revoke_approval(
                         locked_queue_path,
                         args.approve_proposal,
@@ -243,6 +262,14 @@ def _run_automation_proposals_mode(args) -> None:
                         proposals, args.reject_proposal, rejected_at=now
                     )
                     prepared = prepare_proposals(updated)
+                    if bound:
+                        from github_repo_auditor.automation_workflow import (
+                            verify_expected_truth,
+                        )
+
+                        verify_expected_truth(
+                            locked_queue_path, args.expected_truth_sha256
+                        )
                     revoke_approval(
                         locked_queue_path,
                         args.reject_proposal,
@@ -258,6 +285,12 @@ def _run_automation_proposals_mode(args) -> None:
                         == "approved"
                         else f"Rejected proposal {args.reject_proposal!r}."
                     )
+                if bound:
+                    from github_repo_auditor.automation_workflow import (
+                        verify_expected_truth,
+                    )
+
+                    verify_expected_truth(locked_queue_path, args.expected_truth_sha256)
                 save_proposals(
                     locked_queue_path,
                     prepared,
@@ -285,6 +318,12 @@ def _run_automation_proposals_mode(args) -> None:
                         )
                         raise SystemExit(2) from rollback_error
                 print_warning(str(exc))
+                from github_repo_auditor.automation_workflow import (
+                    ProposalDigestRejected,
+                )
+
+                if isinstance(exc, ProposalDigestRejected):
+                    _reject_proposal_digest(exc)
                 raise SystemExit(2) from exc
         if (
             bound
@@ -519,7 +558,15 @@ def _run_automation_proposals_mode(args) -> None:
                 catalog_path=catalog_path,
                 executed_at=now,
                 dry_run=not apply,
-                expected_proposals_sha256=execution_digest,
+                expected_proposals_sha256=expected_digest,
+                standalone_queue_snapshot_sha256=(
+                    execution_digest if expected_digest is None else None
+                ),
+                expected_truth_sha256=getattr(args, "expected_truth_sha256", None),
+                expected_plan_sha256=getattr(args, "expected_plan_sha256", None),
+                expected_output_identity=getattr(
+                    args, "expected_output_identity", None
+                ),
                 expected_catalog_sha256=getattr(build_result, "catalog_data", {}).get(
                     "source_sha256", "unavailable"
                 ),
@@ -578,3 +625,9 @@ def _run_automation_proposals_mode(args) -> None:
             )
         ):
             raise SystemExit(2)
+        if expected_digest is not None and not apply:
+            if len(results) > 1:
+                return  # Informational preview only. Apply requires a single target.
+            if not results[0].plan_sha256:
+                raise SystemExit(2)
+            print(f"GHRA_PLAN_V1 {results[0].plan_sha256}", file=sys.stderr)

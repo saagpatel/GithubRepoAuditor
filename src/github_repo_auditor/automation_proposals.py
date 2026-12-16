@@ -109,6 +109,7 @@ def ensure_durable_directory(path: Path) -> None:
                 try:
                     os.mkdir(part, mode=0o700, dir_fd=fd)
                 except FileExistsError:
+                    # The next no-follow open validates the existing directory.
                     pass
                 child = os.open(part, flags, dir_fd=fd)
             try:
@@ -305,6 +306,7 @@ def _read_approval_records(path: Path) -> dict[str, str]:
         with _private_path(path, directory=True):
             pass
     except FileNotFoundError:
+        # A missing receipt directory contains no approvals.
         pass
     return {}
 
@@ -879,6 +881,7 @@ def proposal_for_candidate(
         try:
             local_identity = local_project_identity(candidate.local_project_path)
         except (OSError, ValueError):
+            # Leave the identity unbound when the local directory is unavailable.
             pass
     return AutomationProposal(
         proposal_id=make_proposal_id(action_type, candidate),

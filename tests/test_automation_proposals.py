@@ -603,7 +603,7 @@ def test_require_approved_blocks_non_approved(status: str) -> None:
 
 
 def test_interrupted_withdrawal_cannot_replay_restored_queue(tmp_path, monkeypatch):
-    import github_repo_auditor.automation_proposals as module
+    from github_repo_auditor import automation_proposals as module
 
     queue = tmp_path / "pending-proposals.json"
     proposal = AutomationProposal(

@@ -1184,6 +1184,7 @@ def _inspect_project_dir(
                     "observation_scope": "git-topology-only",
                 }
         except (OSError, ValueError, subprocess.SubprocessError):
+            # An unavailable topology observation leaves local authority unknown.
             pass
 
     return {

@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
+    ResolvedPlanMismatch,
     CommandRunner,
     ExecutionPlan,
     ExecutionResult,
@@ -522,8 +523,31 @@ def execute_approved_proposals(
     default_branch: str = "",
     expected_proposals_sha256: str | None = None,
     expected_catalog_sha256: str | None = None,
+    expected_truth_sha256: str | None = None,
+    expected_plan_sha256: str | None = None,
+    expected_output_identity: str | None = None,
+    standalone_queue_snapshot_sha256: str | None = None,
 ) -> list[ExecutionResult]:
     """Pin the physical queue directory for every public execution entry point."""
+    if expected_proposals_sha256 is not None:
+        if (
+            expected_output_identity is None
+            or expected_truth_sha256 is None
+            or (not dry_run and expected_plan_sha256 is None)
+        ):
+            raise ProposalDigestRejected(
+                "Bound execution requires truth and an apply plan digest."
+            )
+    elif (
+        expected_truth_sha256 is not None
+        or expected_plan_sha256 is not None
+        or expected_output_identity is not None
+    ):
+        raise ProposalDigestRejected("Bound execution requires a proposal digest.")
+    if standalone_queue_snapshot_sha256 is not None:
+        if expected_proposals_sha256 is not None:
+            raise ProposalDigestRejected("Conflicting queue bindings.")
+        expected_proposals_sha256 = standalone_queue_snapshot_sha256
     path = (
         require_bound_queue_path(proposals_path)
         if expected_proposals_sha256 is not None
@@ -533,7 +557,14 @@ def execute_approved_proposals(
         if expected_proposals_sha256 is not None:
             _capture_expected_proposals(path, expected_proposals_sha256)
         return []
-    with pin_queue_directory(path):
+    from github_repo_auditor.queue_directory import parse_output_identity
+
+    identity = (
+        parse_output_identity(expected_output_identity)
+        if expected_output_identity is not None
+        else None
+    )
+    with pin_queue_directory(path, identity):
         return _execute_approved_proposals(
             proposals_path=path,
             snapshot=snapshot,
@@ -546,6 +577,8 @@ def execute_approved_proposals(
             default_branch=default_branch,
             expected_proposals_sha256=expected_proposals_sha256,
             expected_catalog_sha256=expected_catalog_sha256,
+            expected_truth_sha256=expected_truth_sha256,
+            expected_plan_sha256=expected_plan_sha256,
         )
 
 
@@ -562,6 +595,8 @@ def _execute_approved_proposals(
     default_branch: str = "",
     expected_proposals_sha256: str | None = None,
     expected_catalog_sha256: str | None = None,
+    expected_truth_sha256: str | None = None,
+    expected_plan_sha256: str | None = None,
 ) -> list[ExecutionResult]:
     snapshot_digest = getattr(snapshot, "catalog_source_sha256", None)
     snapshot_path = getattr(snapshot, "catalog_source_path", None)
@@ -578,6 +613,8 @@ def _execute_approved_proposals(
     # takes the shared lock before reading its authoritative state.
     if dry_run:
         if expected_proposals_sha256 is not None:
+            if expected_truth_sha256 is not None:
+                verify_expected_truth(proposals_path, expected_truth_sha256)
             payload, proposals = _capture_expected_proposals(
                 proposals_path, expected_proposals_sha256
             )
@@ -594,6 +631,8 @@ def _execute_approved_proposals(
                 branch_prefix=branch_prefix,
                 default_branch=default_branch,
                 expected_catalog_sha256=expected_catalog_sha256,
+                expected_truth_sha256=expected_truth_sha256,
+                expected_plan_sha256=expected_plan_sha256,
             )
         return _execute_approved_proposals_locked(
             proposals_path=proposals_path,
@@ -606,6 +645,8 @@ def _execute_approved_proposals(
             branch_prefix=branch_prefix,
             default_branch=default_branch,
             expected_catalog_sha256=expected_catalog_sha256,
+            expected_truth_sha256=expected_truth_sha256,
+            expected_plan_sha256=expected_plan_sha256,
         )
     bound = expected_proposals_sha256 is not None
     if bound:
@@ -616,6 +657,8 @@ def _execute_approved_proposals(
     ):
         if bound:
             require_bound_queue_path(proposals_path)
+        if expected_truth_sha256 is not None:
+            verify_expected_truth(locked_queue_path, expected_truth_sha256)
         if expected_proposals_sha256 is not None:
             payload, proposals, queue_identity = _read_expected_queue_snapshot(
                 locked_queue_path, expected_proposals_sha256
@@ -662,6 +705,8 @@ def _execute_approved_proposals(
             branch_prefix=branch_prefix,
             default_branch=default_branch,
             expected_catalog_sha256=expected_catalog_sha256,
+            expected_truth_sha256=expected_truth_sha256,
+            expected_plan_sha256=expected_plan_sha256,
         )
 
 
@@ -681,6 +726,8 @@ def _execute_approved_proposals_locked(
     branch_prefix: str = DEFAULT_BRANCH_PREFIX,
     default_branch: str = "",
     expected_catalog_sha256: str | None = None,
+    expected_truth_sha256: str | None = None,
+    expected_plan_sha256: str | None = None,
 ) -> list[ExecutionResult]:
     """Execute every APPROVED proposal in the queue, behind the executor's rails.
 
@@ -725,6 +772,8 @@ def _execute_approved_proposals_locked(
     queue_drift = False
 
     def check_queue() -> None:
+        if expected_truth_sha256 is not None:
+            verify_expected_truth(proposals_path, expected_truth_sha256)
         try:
             current = proposal_queue_identity(proposals_path)
         except (OSError, ValueError, ProposalApprovalError) as error:
@@ -889,7 +938,18 @@ def _execute_approved_proposals_locked(
                 default_branch=default_branch,
                 snapshot=snapshot,
                 before_mutation=(None if dry_run else reserve_before_mutation),
+                **(
+                    {
+                        "resolve_plan": True,
+                        "expected_plan_sha256": expected_plan_sha256,
+                        "verify_before_write": check_queue,
+                    }
+                    if expected_truth_sha256 is not None
+                    else {}
+                ),
             )
+        except ResolvedPlanMismatch as error:
+            raise ProposalDigestRejected(str(error)) from error
         except ProposalQueueChanged as error:
             results.append(ExecutionResult(proposal.proposal_id, "failed", str(error)))
             queue_drift = True
@@ -946,6 +1006,7 @@ def _execute_approved_proposals_locked(
         ]
     if any(result.outcome == "applied" for result in results):
         try:
+            check_queue()
             save_proposals(
                 proposals_path,
                 working,
@@ -969,6 +1030,27 @@ def _execute_approved_proposals_locked(
 
 class ProposalDigestRejected(ValueError):
     """Expected queue input was rejected before any proposal mutation."""
+
+
+def verify_expected_truth(proposals_path: Path, expected: str) -> None:
+    """Verify the exact displayed truth bytes through the pinned output directory."""
+    from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
+    from github_repo_auditor.strict_json import load_unique_json
+
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ProposalDigestRejected("Expected truth SHA-256 is invalid.")
+    try:
+        payload, _ = read_regular_queue_snapshot(
+            proposals_path.parent / TRUTH_LATEST_FILENAME
+        )
+        if hashlib.sha256(payload).hexdigest() != expected:
+            raise ProposalDigestRejected(
+                "Displayed portfolio truth changed; reload and preview again."
+            )
+        if not isinstance(load_unique_json(payload), dict):
+            raise ValueError("Portfolio truth must be an object.")
+    except (OSError, ValueError, RecursionError, UnicodeError) as error:
+        raise ProposalDigestRejected(str(error)) from error
 
 
 def _verify_proposals_digest(payload: bytes | None, expected: str) -> bytes:
@@ -1087,6 +1169,9 @@ def _dispatch_proposal(
     default_branch: str,
     snapshot: PortfolioTruthSnapshot,
     before_mutation: Callable[[], None] | None,
+    resolve_plan: bool = False,
+    expected_plan_sha256: str | None = None,
+    verify_before_write: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Route one APPROVED proposal to the right executor entry point.
 
@@ -1124,6 +1209,15 @@ def _dispatch_proposal(
             dry_run=dry_run,
             runner=runner,
             before_mutation=before_mutation,
+            **(
+                {
+                    "resolve_plan": True,
+                    "expected_plan_sha256": expected_plan_sha256,
+                    "verify_before_write": verify_before_write,
+                }
+                if resolve_plan
+                else {}
+            ),
         )
 
     if proposal.action_type == ACTION_CATALOG_SEED:
@@ -1134,6 +1228,11 @@ def _dispatch_proposal(
             dry_run=dry_run,
             before_mutation=before_mutation,
             catalog_is_pinned=True,
+            **(
+                {"resolve_plan": True, "expected_plan_sha256": expected_plan_sha256}
+                if resolve_plan
+                else {}
+            ),
             catalog_projects=[
                 (
                     candidate is project,

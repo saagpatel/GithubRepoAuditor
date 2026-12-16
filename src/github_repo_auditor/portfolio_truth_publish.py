@@ -58,6 +58,7 @@ from github_repo_auditor.project_registry import (
     load_source_paths,
 )
 from github_repo_auditor.refresh_directory import (
+    RefreshOutputUncertain,
     publication_exists,
     publication_location,
     publication_read,
@@ -912,6 +913,10 @@ def _publish_portfolio_truth_locked(
                 output_dir, allowed_targets=allowed_targets
             )
         except (OSError, ValueError, PortfolioTruthPublishError) as recovery_error:
+            if refresh_directory() is not None:
+                raise RefreshOutputUncertain(
+                    f"Publication rollback failed; preserve the journal: {recovery_error}"
+                ) from exc
             raise PortfolioTruthPublishError(
                 "Publication outcome is uncertain; preserve the journal and reconcile "
                 f"before retrying: {recovery_error}"
@@ -920,7 +925,16 @@ def _publish_portfolio_truth_locked(
             raise PortfolioTruthPublishError(str(exc)) from exc
         raise
 
-    _cleanup_publish_transaction(journal_path, temp_files.values(), backups.values())
+    try:
+        _cleanup_publish_transaction(
+            journal_path, temp_files.values(), backups.values()
+        )
+    except (OSError, ValueError, PortfolioTruthPublishError) as error:
+        if refresh_directory() is not None:
+            raise RefreshOutputUncertain(
+                f"Publication completed but cleanup is uncertain: {error}"
+            ) from error
+        raise
 
     collision_summary = build_result.snapshot.source_summary["checkout_collisions"]
     return PortfolioTruthPublishResult(

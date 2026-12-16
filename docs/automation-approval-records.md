@@ -64,7 +64,7 @@ Multiple checkouts with unknown worktree state remain blocked. Context output
 is rendered from the pinned Git tree and publication verifies the repository and
 base before reserving the approval. Git environment overrides are refused.
 
-Deploy the producer with digest-bound proposal actions v6 before a client that
+Deploy the producer with digest-bound proposal actions v7 before a client that
 uses the flag. The CLI help advertises this marker for capability detection;
 older producers must not be used for bound actions. Context PRs bind the
 approved GitHub repository and explicitly select github.com for PR creation. The checkout must
@@ -81,6 +81,14 @@ After a successful durable digest-bound context approval, stderr contains one
 the verified input queue digest. The fields come from the exact saved approval.
 Consumers must require a successful exit and a matching marker before recording
 approval evidence. Missing output after a committed save requires reconciliation.
+Every bound proposal action requires `--expected-truth-sha256` alongside the
+queue digest and output identity. The producer verifies the exact displayed
+truth bytes through the pinned directory before effects. A successful single-target
+preview emits one `GHRA_PLAN_V1 <sha256>` line on stderr. The plan binds the
+resolved destination, base and rendered content, plus publication metadata or
+the catalog identity and proposed bytes. Bound apply requires
+`--expected-plan-sha256` from that preview and refuses a changed plan before
+writing. Multiple-target previews are informational and emit no plan marker.
 The push uses an empty expected OID lease so it cannot update an existing
 remote branch, and requires Git to report creation of the exact new ref before
 opening a PR. A failed preparation leaves the approval available for retry.
@@ -155,7 +163,7 @@ and inspect the queue, receipt, and target again.
 
 ## Bound portfolio refresh
 
-Capability v6 also supports `--expected-refresh-output-identity
+Capability v7 also supports `--expected-refresh-output-identity
 DEV:INO:BIRTH_NS`. The caller must start each phase with the reviewed output
 directory as its working directory and pass `--output-dir .`. The supported
 phases are `report USER --ghas-alerts`, `security-burndown USER`, and
@@ -179,14 +187,17 @@ refuses legacy journals without this evidence. An operator must reconcile
 those journals before resuming. The output directory and workspace report
 destinations must be controlled by the operator. Concurrent hostile processes
 running as the same OS user remain outside the local trust model.
+An uncertain bound publication exits 79 and requires reconciliation before
+another mutation. A successful rollback or a refusal before publication does
+not use this exit.
 
 Legacy proposal rows may omit the local path, local identity and GitHub
 repository ID. Explicit approval requires fresh evidence where applicable.
 An existing receipt that cannot be verified against its subject requires
 operator reconciliation.
 
-Direct workflow execution pins the queue directory at entry. A digest-only
-in-process caller receives continuity from entry, while the desktop CLI
-requires the external output identity as well as the queue digest. Unsupported
+Direct workflow execution pins the queue directory at entry. Bound callers
+provide the output identity, queue and truth digests, and the reviewed plan
+digest for apply. Standalone execution remains available without these bindings. Unsupported
 queue contracts and unknown fields are refused before a write. Context previews
 validate the same pinned tree and local publication prerequisites as applies.

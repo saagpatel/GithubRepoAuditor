@@ -36,6 +36,7 @@ def private_replacement_file(parent: Path):
             try:
                 os.unlink("replacement", dir_fd=directory_fd)
             except FileNotFoundError:
+                # The staged entry may already have been moved into place.
                 pass
         os.close(directory_fd)
         directory.rmdir()
@@ -278,6 +279,7 @@ def private_replacement_file_at(parent_fd: int):
             try:
                 os.unlink("replacement", dir_fd=directory_fd)
             except FileNotFoundError:
+                # The staged entry may already have been moved into place.
                 pass
         os.close(directory_fd)
         os.rmdir(name, dir_fd=parent_fd)

@@ -531,6 +531,16 @@ def _add_automation_proposal_flags(parser: argparse.ArgumentParser) -> None:
         help="Physical proposal output directory identity, required with the bound digest",
     )
     parser.add_argument(
+        "--expected-truth-sha256",
+        metavar="HEX",
+        help="Exact displayed portfolio truth digest for bound proposal actions",
+    )
+    parser.add_argument(
+        "--expected-plan-sha256",
+        metavar="HEX",
+        help="Exact reviewed plan digest for bound proposal apply",
+    )
+    parser.add_argument(
         "--apply",
         action="store_true",
         help="With --execute-proposals: actually apply (open PRs / write catalog seeds)",
@@ -2178,10 +2188,25 @@ def _validate_bound_proposal_operation(args, parser) -> None:
         parser.error("--execute-proposals cannot combine --apply and --dry-run")
     digest = getattr(args, "expected_proposals_sha256", None)
     identity = getattr(args, "expected_output_identity", None)
-    if (digest is None) != (identity is None):
+    truth = getattr(args, "expected_truth_sha256", None)
+    plan = getattr(args, "expected_plan_sha256", None)
+    if (digest is None) != (identity is None) or (digest is None) != (truth is None):
         parser.error(
-            "--expected-proposals-sha256 and --expected-output-identity must be supplied together"
+            "Bound proposals require queue digest, output identity and truth digest together"
         )
+    if plan is not None and not (
+        digest
+        and getattr(args, "execute_proposals", False)
+        and getattr(args, "apply", False)
+    ):
+        parser.error("--expected-plan-sha256 requires bound proposal apply")
+    if (
+        digest
+        and getattr(args, "execute_proposals", False)
+        and getattr(args, "apply", False)
+        and plan is None
+    ):
+        parser.error("Bound proposal apply requires --expected-plan-sha256")
     if digest is None:
         return
     selected = [
@@ -2256,6 +2281,20 @@ def _validate_bound_proposal_operation(args, parser) -> None:
 
 def main() -> None:
     argv = sys.argv[1:]
+    binding_flags = (
+        "--expected-proposals-sha256",
+        "--expected-output-identity",
+        "--expected-truth-sha256",
+        "--expected-plan-sha256",
+    )
+    for flag_name in binding_flags:
+        matches = [
+            arg
+            for arg in argv
+            if arg.startswith("--") and flag_name.startswith(arg.split("=", 1)[0])
+        ]
+        if matches and (len(matches) != 1 or matches[0] != flag_name):
+            raise SystemExit("Bound proposals require full, unique option names.")
     flag = "--expected-refresh-output-identity"
     if any(
         len(arg.split("=", 1)[0]) > 2
@@ -2286,9 +2325,11 @@ def main() -> None:
                 validate_refresh_output_tree()
                 _main()
         except RefreshOutputUncertain as error:
-            raise SystemExit(
-                f"Bound refresh outcome uncertain; reconcile output: {error}"
-            ) from error
+            print(
+                f"Bound refresh outcome uncertain; reconcile output: {error}",
+                file=sys.stderr,
+            )
+            raise SystemExit(79) from error
         except (OSError, ValueError) as error:
             raise SystemExit(f"Bound refresh refused: {error}") from error
         return
@@ -2339,7 +2380,6 @@ def _validate_refresh_arguments(argv: list[str]) -> None:
             positional.append(arg)
             i += 1
     modes = seen & switches
-    import re
 
     if not positional or not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", positional[-1]
@@ -2421,8 +2461,13 @@ def _main() -> None:
     _validate_bound_proposal_operation(args, parser)
     if getattr(args, "expected_refresh_output_identity", None):
         from github_repo_auditor.refresh_directory import refresh_checkout_config
+        from github_repo_auditor import portfolio_truth_publish as publish
 
         config_dir = refresh_checkout_config()
+        if publish._CONFIG_DIR != config_dir:
+            raise ValueError(
+                "Bound refresh publisher configuration does not match the producer."
+            )
         catalog = config_dir / "portfolio-catalog.yaml"
         config = config_dir.parent / "audit-config.yaml"
         if Path(args.catalog) != catalog or (

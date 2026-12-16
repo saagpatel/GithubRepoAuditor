@@ -75,7 +75,6 @@ def _seed(output_dir: Path, status: str = STATUS_PENDING) -> Path:
 
 def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *flags: str) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
-    from github_repo_auditor.cli import main
 
     if "--workspace-root" not in flags:
         flags = (*flags, "--workspace-root", str(tmp_path))
@@ -92,7 +91,7 @@ def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *flags: str) -> None:
     monkeypatch.setattr(
         sys, "argv", ["audit", "--output-dir", str(tmp_path), "user", *flags]
     )
-    main()
+    _run_v7_fixture_cli()
 
 
 def test_list_proposals_empty(monkeypatch, tmp_path, capsys) -> None:
@@ -365,7 +364,6 @@ def test_triage_dry_run_never_changes_queue_or_receipt(
 
 
 def test_digest_execution_cannot_start_serve_subcommand(monkeypatch, capsys) -> None:
-    from github_repo_auditor.cli import main
 
     serve_calls = []
     monkeypatch.setattr("github_repo_auditor.cli._run_serve_mode", serve_calls.append)
@@ -380,10 +378,12 @@ def test_digest_execution_cannot_start_serve_subcommand(monkeypatch, capsys) -> 
             "invalid",
             "--expected-output-identity",
             "1:2:3",
+            "--expected-truth-sha256",
+            "0" * 64,
         ],
     )
     with pytest.raises(SystemExit) as exc:
-        main()
+        _run_v7_fixture_cli()
     assert exc.value.code == 2
     assert "sole selected operation" in capsys.readouterr().err
     assert serve_calls == []
@@ -484,7 +484,7 @@ def test_bound_triage_save_failure_is_not_digest_rejection(
 
 
 def test_bound_triage_deleted_queue_is_not_recreated(monkeypatch, tmp_path) -> None:
-    import github_repo_auditor.automation_workflow as workflow
+    from github_repo_auditor import automation_workflow as workflow
 
     queue = _seed(tmp_path)
     digest = hashlib.sha256(queue.read_bytes()).hexdigest()
@@ -492,7 +492,8 @@ def test_bound_triage_deleted_queue_is_not_recreated(monkeypatch, tmp_path) -> N
 
     def delete_after_read(path):
         result = read(path)
-        queue.unlink()
+        if path == queue:
+            queue.unlink()
         return result
 
     monkeypatch.setattr(workflow, "read_regular_queue_snapshot", delete_after_read)
@@ -553,6 +554,8 @@ def test_digest_bound_fifo_is_rejected_without_blocking(
     import subprocess
 
     os.mkfifo(tmp_path / "pending-proposals.json")
+    truth = tmp_path / "portfolio-truth-latest.json"
+    truth.write_bytes(b'{"fixture":true}')
     value = local_project_identity(str(tmp_path.resolve()))
     output_identity = ":".join(str(value[k]) for k in ("device", "inode", "birth_ns"))
     result = subprocess.run(
@@ -568,6 +571,8 @@ def test_digest_bound_fifo_is_rejected_without_blocking(
             "0" * 64,
             "--expected-output-identity",
             output_identity,
+            "--expected-truth-sha256",
+            hashlib.sha256(truth.read_bytes()).hexdigest(),
         ],
         capture_output=True,
         text=True,
@@ -1137,7 +1142,7 @@ def test_approve_invalid_row_preserves_existing_receipt(monkeypatch, tmp_path, c
 
 @pytest.mark.parametrize("local_git", [False, True])
 def test_catalog_seed_local_project_uses_only_selected_catalog(
-    monkeypatch, tmp_path, local_git
+    monkeypatch, tmp_path, local_git, capsys
 ):
     from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
 
@@ -1195,6 +1200,22 @@ def test_catalog_seed_local_project_uses_only_selected_catalog(
         monkeypatch,
         tmp_path,
         "--execute-proposals",
+        "--catalog",
+        str(catalog),
+        "--workspace-root",
+        str(workspace),
+        "--expected-proposals-sha256",
+        digest,
+    )
+    plan = next(
+        line.removeprefix("GHRA_PLAN_V1 ")
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith("GHRA_PLAN_V1 ")
+    )
+    _run(
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
         "--apply",
         "--catalog",
         str(catalog),
@@ -1202,6 +1223,8 @@ def test_catalog_seed_local_project_uses_only_selected_catalog(
         str(workspace),
         "--expected-proposals-sha256",
         digest,
+        "--expected-plan-sha256",
+        plan,
     )
     assert load_proposals(queue)[0].status == "executed"
     assert catalog.exists()
@@ -1472,6 +1495,7 @@ def test_multi_target_apply_refused_before_discovery(
     assert "GHRA_MULTI_TARGET_APPLY_REFUSED_V1" in capsys.readouterr().err
     assert queue.read_bytes() == original
     with pytest.raises(MultipleProposalTargetsRefused):
+        value = local_project_identity(str(tmp_path.resolve()))
         execute_approved_proposals(
             proposals_path=queue,
             catalog_path=tmp_path / "catalog.yaml",
@@ -1480,6 +1504,17 @@ def test_multi_target_apply_refused_before_discovery(
             executed_at=NOW,
             dry_run=False,
             expected_proposals_sha256=digest if bound else None,
+            expected_truth_sha256=hashlib.sha256(
+                (tmp_path / "portfolio-truth-latest.json").read_bytes()
+            ).hexdigest()
+            if bound
+            else None,
+            expected_output_identity=":".join(
+                str(value[k]) for k in ("device", "inode", "birth_ns")
+            )
+            if bound
+            else None,
+            expected_plan_sha256="0" * 64 if bound else None,
         )
     assert queue.read_bytes() == original
     from github_repo_auditor.automation_proposals import require_available_approval
@@ -2240,7 +2275,10 @@ def test_legacy_apply_pins_queue_alias_once(monkeypatch, tmp_path):
 
     def execute(**kw):
         assert kw["proposals_path"] == target
-        assert kw["expected_proposals_sha256"] == hashlib.sha256(original).hexdigest()
+        assert (
+            kw["standalone_queue_snapshot_sha256"]
+            == hashlib.sha256(original).hexdigest()
+        )
         save_proposals(target, [replace(proposal, status=STATUS_EXECUTED)])
         return [ExecutionResult(proposal.proposal_id, "applied", "fixture")]
 
@@ -2400,7 +2438,11 @@ def test_digest_preview_redacts_untrusted_fields(monkeypatch, tmp_path, capsys):
     )
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow.execute_approved_proposals",
-        lambda **kwargs: [ExecutionResult("id:" + token, "dry-run", "token=" + token)],
+        lambda **kwargs: [
+            ExecutionResult(
+                "id:" + token, "dry-run", "token=" + token, plan_sha256="a" * 64
+            )
+        ],
     )
     _run(
         monkeypatch,
@@ -3185,3 +3227,29 @@ def test_absent_receipt_or_reservation_retry_syncs_directory(
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     monkeypatch.setattr(proposals, "_sync_directory", sync)
     perform()
+
+
+def _run_v7_fixture_cli():
+    # Existing queue-focused tests provide a synthetic displayed truth and, for
+    # apply, a placeholder plan binding. Dedicated v7 tests exercise real plans.
+    from github_repo_auditor.cli import main
+
+    argv = list(sys.argv)
+    if (
+        "--expected-proposals-sha256" in argv
+        and "--expected-output-identity" in argv
+        and "--output-dir" in argv
+    ):
+        output = Path(argv[argv.index("--output-dir") + 1])
+        truth = output / "portfolio-truth-latest.json"
+        if not truth.exists():
+            truth.write_bytes(b'{"fixture":true}')
+        if "--expected-truth-sha256" not in argv:
+            argv += [
+                "--expected-truth-sha256",
+                hashlib.sha256(truth.read_bytes()).hexdigest(),
+            ]
+        if "--apply" in argv and "--expected-plan-sha256" not in argv:
+            argv += ["--expected-plan-sha256", "0" * 64]
+    sys.argv = argv
+    main()

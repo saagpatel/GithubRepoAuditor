@@ -58,17 +58,16 @@ def refresh_directory():
 def refresh_checkout_config() -> Path:
     if _REFRESH.get() is None:
         return Path("config")
-    from github_repo_auditor import portfolio_truth_publish as publish
-
-    directory = publish._CONFIG_DIR
     checkout = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
-    if checkout and (
-        not Path(checkout).is_absolute()
-        or Path(checkout).resolve() / "config" != directory
+    if (
+        not checkout
+        or not Path(checkout).is_absolute()
+        or str(Path(checkout).resolve()) != checkout
     ):
         raise ValueError(
             "Bound refresh checkout configuration does not match the producer."
         )
+    directory = Path(checkout) / "config"
     for path in (
         directory,
         directory / "portfolio-catalog.yaml",
@@ -101,6 +100,7 @@ def pin_refresh_history():
         try:
             os.mkdir("history", 0o700, dir_fd=output[1])
         except FileExistsError:
+            # The subsequent no-follow directory open verifies the existing entry.
             pass
         os.fsync(output[1])
         fd = os.open(
@@ -207,7 +207,7 @@ def write_refresh_text(path: Path, content: str) -> None:
         publication_replace(staged, path)
         replaced = True
         publication_sync(path.parent)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         if replaced:
             raise RefreshOutputUncertain(
                 "Refresh output durability is uncertain."

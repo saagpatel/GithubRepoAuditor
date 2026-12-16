@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 import os
 import hashlib
+import json
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -160,6 +161,11 @@ class ExecutionResult:
     reference: str = ""
     commands: tuple[str, ...] = ()
     catalog_sha256: str | None = None
+    plan_sha256: str | None = None
+
+
+class ResolvedPlanMismatch(AutomationExecutionError):
+    """The current resolved action differs from the reviewed preview."""
 
 
 def _dirty_worktree(repo_path: Path, runner: CommandRunner) -> bool:
@@ -613,6 +619,118 @@ def _validate_context_tree(
         _inspect_context_inputs(plan, git, prefix, runner)
 
 
+def _render_context_bytes(
+    plan: ExecutionPlan, base: str, runner: CommandRunner
+) -> tuple[bytes, str]:
+    """Render the exact managed bytes without writing the repository object store."""
+    with tempfile.TemporaryDirectory(prefix="ghra-context-") as temporary:
+        root = Path(temporary)
+        tree = root / "checkout" / plan.repo_path.name
+        tree.mkdir(parents=True)
+        prefix = [
+            "env",
+            f"GIT_INDEX_FILE={root / 'index'}",
+            f"GIT_WORK_TREE={tree}",
+            "git",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.fsmonitor=false",
+        ]
+
+        def git(*args: str) -> str:
+            result = runner([*prefix, *args], plan.repo_path)
+            if result.returncode:
+                raise AutomationExecutionError(f"{args[0]}: {result.stderr}".strip())
+            return result.stdout
+
+        git("read-tree", base)
+        inputs = _inspect_context_inputs(plan, git, prefix, runner)
+        for name, oid in inputs:
+            if name.startswith(".gitattributes") or name.endswith("/.gitattributes"):
+                continue
+            target = tree / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if name in {
+                plan.context_file,
+                "README.md",
+                "package.json",
+            } or name.startswith(".github/workflows/"):
+                target.write_bytes(git("cat-file", "blob", oid).encode("utf-8"))
+                if git("hash-object", "--no-filters", "--", str(target)).strip() != oid:
+                    raise AutomationExecutionError(
+                        "Context input is not supported UTF-8 text."
+                    )
+            else:
+                target.touch()
+        validate_managed_context_inputs(tree, plan.context_file)
+        plan.apply_change(tree)
+        validate_managed_context_inputs(tree, plan.context_file)
+        entry = git("ls-files", "--stage", "--", plan.context_file)
+        mode = entry.split(" ", 1)[0] if entry else "100644"
+        if mode not in {"100644", "100755"}:
+            raise AutomationExecutionError("Unsupported context file mode.")
+        return (tree / plan.context_file).read_bytes(), mode
+
+
+def _commit_rendered_context(
+    plan: ExecutionPlan,
+    base: str,
+    runner: CommandRunner,
+    *,
+    rendered: tuple[bytes, str] | None = None,
+) -> str:
+    """Commit the already reviewed bytes using a private index."""
+    content, mode = (
+        rendered if rendered is not None else _render_context_bytes(plan, base, runner)
+    )
+    with tempfile.TemporaryDirectory(prefix="ghra-context-commit-") as temporary:
+        root = Path(temporary)
+        target = root / "context"
+        target.write_bytes(content)
+        prefix = [
+            "env",
+            f"GIT_INDEX_FILE={root / 'index'}",
+            "git",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "core.fsmonitor=false",
+        ]
+
+        def git(*args: str) -> str:
+            result = runner([*prefix, *args], plan.repo_path)
+            if result.returncode:
+                raise AutomationExecutionError(f"{args[0]}: {result.stderr}".strip())
+            return result.stdout
+
+        git("read-tree", base)
+        blob = git("hash-object", "-w", "--no-filters", "--", str(target)).strip()
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", blob):
+            raise AutomationExecutionError("Could not identify rendered context blob.")
+        git(
+            "update-index", "--add", "--cacheinfo", f"{mode},{blob},{plan.context_file}"
+        )
+        if (
+            git("diff", "--no-ext-diff", "--cached", "--name-only", "-z", base)
+            != plan.context_file + "\0"
+        ):
+            raise AutomationExecutionError(
+                "Staged paths differ from the managed context file."
+            )
+        tree_oid = git("write-tree").strip()
+        commit_oid = git(
+            "commit-tree", tree_oid, "-p", base, "-m", plan.commit_message
+        ).strip()
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit_oid):
+            raise AutomationExecutionError("Could not identify committed context.")
+        if git("rev-parse", f"{commit_oid}:{plan.context_file}").strip() != blob:
+            raise AutomationExecutionError(
+                "Committed context blob differs from rendered content."
+            )
+        return commit_oid
+
+
 def _prepare_context_commit(
     plan: ExecutionPlan, base: str, runner: CommandRunner
 ) -> str:
@@ -694,6 +812,13 @@ def _prepare_context_commit(
         return commit_oid
 
 
+def _resolved_plan_digest(value: dict) -> str:
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _checkout_context_file(path: Path) -> str:
     """Choose the live top-level name without opening checkout files."""
     with os.scandir(path) as entries:
@@ -710,6 +835,9 @@ def _execute_context_pr(
     dry_run: bool = True,
     runner: CommandRunner = default_command_runner,
     before_mutation: Callable[[], None] | None = None,
+    resolve_plan: bool = False,
+    expected_plan_sha256: str | None = None,
+    verify_before_write: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Open a context-improvement PR for an APPROVED proposal, behind every rail."""
     try:
@@ -861,17 +989,57 @@ def _execute_context_pr(
     configuration = _publication_configuration(plan.repo_path, push_destination, runner)
     if isinstance(configuration, CommandResult):
         return ExecutionResult(proposal.proposal_id, "failed", configuration.stderr)
+    rendered = None
+    plan_digest = None
+    if resolve_plan or expected_plan_sha256 is not None:
+        rendered = _render_context_bytes(plan, base_commit, runner)
+        content, mode = rendered
+        plan_digest = _resolved_plan_digest(
+            {
+                "version": 1,
+                "action": ACTION_CONTEXT_PR,
+                "proposal_id": proposal.proposal_id,
+                "repository": proposal.repo_full_name,
+                "repository_id": proposal.github_repository_id,
+                "base": base_commit,
+                "default_branch": default_branch,
+                "branch": branch,
+                "destination": plan.context_file,
+                "mode": mode,
+                "content_sha256": hashlib.sha256(content).hexdigest(),
+                "commit_message": plan.commit_message,
+                "pr_title": plan.pr_title,
+                "pr_body": plan.pr_body,
+            }
+        )
+        if expected_plan_sha256 is not None and plan_digest != expected_plan_sha256:
+            raise ResolvedPlanMismatch("Resolved context plan changed; preview again.")
     if dry_run:
+        detail = f"Would open a PR on branch {branch}."
+        if rendered is not None:
+            detail += (
+                f" Base {base_commit}; destination {plan.context_file}; "
+                f"content SHA-256 {hashlib.sha256(rendered[0]).hexdigest()}; "
+                f"repository {proposal.repo_full_name} ({proposal.github_repository_id}); "
+                f"base branch {default_branch}; title {plan.pr_title}."
+            )
         return ExecutionResult(
             proposal.proposal_id,
             "dry-run",
-            f"Would open a PR on branch {branch}.",
+            detail,
             commands=tuple(planned),
+            plan_sha256=plan_digest,
         )
 
     # Prepare in a private index without consuming the approval.
     try:
-        commit_oid = _prepare_context_commit(plan, base_commit, runner)
+        if verify_before_write is not None:
+            verify_before_write()
+        commit_oid = (
+            _commit_rendered_context(plan, base_commit, runner, rendered=rendered)
+            if rendered is not None
+            else _prepare_context_commit(plan, base_commit, runner)
+        )
     except Exception as error:  # noqa: BLE001 - preserve the failed execution outcome
         return ExecutionResult(
             proposal.proposal_id, "failed", f"prepare-context: {error}"
@@ -1043,6 +1211,8 @@ def _execute_catalog_seed(
     before_mutation: Callable[[], None] | None = None,
     catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
     catalog_is_pinned: bool = False,
+    resolve_plan: bool = False,
+    expected_plan_sha256: str | None = None,
 ) -> ExecutionResult:
     """Apply catalog seed updates for an APPROVED proposal (local + reversible)."""
     require_approved(proposal, expected_action=ACTION_CATALOG_SEED)  # hard gate
@@ -1055,6 +1225,54 @@ def _execute_catalog_seed(
         )
 
     repo_keys = ", ".join(sorted(seeds)) or "(none)"
+    plan_digest = None
+    if resolve_plan or expected_plan_sha256 is not None:
+        from github_repo_auditor.portfolio_context_recovery import (
+            _prepare_catalog_seeds,
+        )
+
+        def current_plan_digest() -> tuple[str, str | None, str | None]:
+            content, _, identity = _prepare_catalog_seeds(
+                catalog_path, seeds, catalog_projects=catalog_projects
+            )
+            content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            original_hash = identity[2] if identity is not None else None
+            digest = _resolved_plan_digest(
+                {
+                    "version": 1,
+                    "action": ACTION_CATALOG_SEED,
+                    "proposal_id": proposal.proposal_id,
+                    "repository_id": proposal.github_repository_id,
+                    "local_identity": proposal.local_project_identity,
+                    "target": str(catalog_path),
+                    "original_identity": identity,
+                    "content_sha256": content_hash,
+                    "seeds": seeds,
+                }
+            )
+            return digest, original_hash, content_hash
+
+        plan_digest, original_hash, content_hash = current_plan_digest()
+        if expected_plan_sha256 is not None and plan_digest != expected_plan_sha256:
+            raise ResolvedPlanMismatch("Resolved catalog plan changed; preview again.")
+        if original_hash is not None and original_hash == content_hash:
+            return ExecutionResult(
+                proposal.proposal_id,
+                "skipped",
+                "Catalog already contains these fields.",
+            )
+        if not dry_run:
+            original_before_mutation = before_mutation
+
+            def checked_before_mutation() -> None:
+                if current_plan_digest()[0] != plan_digest:
+                    raise ResolvedPlanMismatch(
+                        "Resolved catalog plan changed; preview again."
+                    )
+                if original_before_mutation is not None:
+                    original_before_mutation()
+
+            before_mutation = checked_before_mutation
     if dry_run:
         if apply_seeds is None:
             from github_repo_auditor.portfolio_context_recovery import (
@@ -1080,7 +1298,13 @@ def _execute_catalog_seed(
         return ExecutionResult(
             proposal.proposal_id,
             "dry-run",
-            f"Would fill missing catalog fields for: {repo_keys}.",
+            f"Would fill missing catalog fields for: {repo_keys}."
+            + (
+                f" Target {catalog_path}; content SHA-256 {content_hash}."
+                if plan_digest
+                else ""
+            ),
+            plan_sha256=plan_digest,
         )
 
     installed_digest = None

@@ -72,6 +72,10 @@ def execute_approved_proposals(**kwargs):
         except (OSError, ValueError):
             digest = "unavailable"
         kwargs["expected_catalog_sha256"] = digest
+    if "expected_proposals_sha256" in kwargs:
+        kwargs["standalone_queue_snapshot_sha256"] = kwargs.pop(
+            "expected_proposals_sha256"
+        )
     return _execute_approved_proposals(**kwargs)
 
 

@@ -58,8 +58,8 @@ def test_replacement_stages_restrictive_acl_in_private_directory(
     tmp_path, monkeypatch, kind
 ):
     import pwd
-    import github_repo_auditor.automation_proposals as proposals
-    import github_repo_auditor.portfolio_context_recovery as catalog
+    from github_repo_auditor import automation_proposals as proposals
+    from github_repo_auditor import portfolio_context_recovery as catalog
 
     path = tmp_path / ("queue.json" if kind == "queue" else "catalog.yaml")
     if kind == "queue":

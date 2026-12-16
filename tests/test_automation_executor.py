@@ -1887,7 +1887,7 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
             if "protocol" in args[-1] or "gpgsign" in args[-1]:
                 return CommandResult(1)
             return CommandResult(0, "custom transport configured\n")
-        pytest.fail("No publication commands may run")
+        raise AssertionError("No publication commands may run")
 
     result = _publish_context_commit(
         tmp_path,
@@ -1926,7 +1926,7 @@ def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, s
             return CommandResult(0, "osxkeychain\n")
         if args[:3] == ["git", "config", "--get-all"]:
             return CommandResult(0, configured)
-        pytest.fail("No publication commands may run")
+        raise AssertionError("No publication commands may run")
 
     result = _publish_context_commit(
         tmp_path,
@@ -2244,7 +2244,7 @@ def test_ssh_publication_refuses_before_transport_or_reservation(
                 else "https://github.com/owner/Repo.git"
             )
             return CommandResult(0, remote + "\n")
-        pytest.fail("No transport or other Git command may run")
+        raise AssertionError("No transport or other Git command may run")
 
     result = _execute_context_pr(
         _approved(),
@@ -2346,4 +2346,34 @@ def test_publication_checks_local_helper_before_preview_or_reservation(
     assert "credential helper" in result.detail
     assert not any(
         "ls-remote" in args or "push" in args or args[0] == "gh" for args in calls
+    )
+
+
+def test_reviewed_context_plan_rejects_changed_render_before_git_write(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor import automation_executor as executor
+
+    rendered = [b"reviewed"]
+    monkeypatch.setattr(
+        executor, "_render_context_bytes", lambda *a: (rendered[0], "100644")
+    )
+    runner = FakeRunner()
+    plan = _plan(tmp_path, [])
+    preview = execute_context_pr(_approved(), plan, runner=runner, resolve_plan=True)
+    assert preview.outcome == "dry-run" and preview.plan_sha256
+    assert "destination AGENTS.md" in preview.detail
+    rendered[0] = b"changed"
+    with pytest.raises(executor.ResolvedPlanMismatch):
+        execute_context_pr(
+            _approved(),
+            plan,
+            runner=runner,
+            dry_run=False,
+            resolve_plan=True,
+            expected_plan_sha256=preview.plan_sha256,
+            before_mutation=lambda: pytest.fail("must not reserve"),
+        )
+    assert not any(
+        "-w" in args or "commit-tree" in args for args in runner.command_args
     )

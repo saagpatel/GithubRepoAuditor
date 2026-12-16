@@ -51,7 +51,6 @@ def state(monkeypatch, tmp_path):
 def test_changed_approved_row_cannot_replace_or_revoke_receipt(
     state, monkeypatch, operation
 ):
-    from github_repo_auditor.cli import main
 
     queue = state / "pending-proposals.json"
     original = approved()
@@ -67,7 +66,7 @@ def test_changed_approved_row_cannot_replace_or_revoke_receipt(
         ["audit", "user", "--output-dir", str(state), operation, original.proposal_id],
     )
     with pytest.raises(SystemExit):
-        main()
+        _run_v7_fixture_cli()
     assert queue.read_bytes() == before
     assert proposals.read_approval_receipt(queue, original.proposal_id) == receipt
 
@@ -303,7 +302,6 @@ def test_ssh_overrides_block_both_producer_and_discovery(
     "option", ["writeback_apply", "notion_sync", "token", "output_dir"]
 )
 def test_bound_config_cannot_add_authority(tmp_path, monkeypatch, option):
-    from github_repo_auditor.cli import main
 
     monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
     out = tmp_path / "output"
@@ -340,12 +338,11 @@ def test_bound_config_cannot_add_authority(tmp_path, monkeypatch, option):
         ],
     )
     with pytest.raises(SystemExit, match="Bound refresh refused"):
-        main()
+        _run_v7_fixture_cli()
     assert not list(out.iterdir())
 
 
 def test_wrong_catalog_cannot_withdraw_approved_subject(state, monkeypatch):
-    from github_repo_auditor.cli import main
 
     queue = state / "pending-proposals.json"
     item = replace(
@@ -379,13 +376,12 @@ def test_wrong_catalog_cannot_withdraw_approved_subject(state, monkeypatch):
         ],
     )
     with pytest.raises(SystemExit):
-        main()
+        _run_v7_fixture_cli()
     assert queue.read_bytes() == original
     assert proposals.read_approval_receipt(queue, item.proposal_id) == receipt
 
 
 def test_bound_proposals_refuse_config_redirection(state, monkeypatch):
-    from github_repo_auditor.cli import main
 
     queue = state / "pending-proposals.json"
     item = approved()
@@ -413,7 +409,7 @@ def test_bound_proposals_refuse_config_redirection(state, monkeypatch):
         ],
     )
     with pytest.raises(ValueError, match="unsupported options"):
-        main()
+        _run_v7_fixture_cli()
     assert queue.read_bytes() == original
 
 
@@ -477,7 +473,6 @@ def test_failed_reservation_cleans_marker(state, monkeypatch):
 
 
 def test_failed_queue_write_restores_only_own_revocation(state, monkeypatch):
-    from github_repo_auditor.cli import main
 
     queue = state / "pending-proposals.json"
     item = approved()
@@ -503,7 +498,7 @@ def test_failed_queue_write_restores_only_own_revocation(state, monkeypatch):
         ],
     )
     with pytest.raises(SystemExit):
-        main()
+        _run_v7_fixture_cli()
     assert queue.read_bytes() == original_queue
     assert proposals.read_approval_receipt(queue, item.proposal_id) == original_receipt
 
@@ -513,7 +508,6 @@ def test_failed_queue_write_restores_only_own_revocation(state, monkeypatch):
 def test_legacy_omissions_remain_withdrawable_or_freshly_approvable(
     state, monkeypatch, bound, status
 ):
-    from github_repo_auditor.cli import main
     from github_repo_auditor.github_identity import github_repository_id
 
     del github_repository_id
@@ -543,7 +537,7 @@ def test_legacy_omissions_remain_withdrawable_or_freshly_approvable(
     monkeypatch.setattr(
         sys, "argv", ["audit", "user", "--output-dir", str(state), *flags]
     )
-    main()
+    _run_v7_fixture_cli()
     result = proposals.load_proposals(queue)[0]
     assert result.status == ("approved" if status == "pending" else "pending")
     assert result.github_repository_id == ("123" if status == "pending" else "")
@@ -551,7 +545,6 @@ def test_legacy_omissions_remain_withdrawable_or_freshly_approvable(
 
 
 def test_legacy_name_only_catalog_cannot_be_approved(state, monkeypatch):
-    from github_repo_auditor.cli import main
 
     item = replace(
         approved(),
@@ -585,7 +578,7 @@ def test_legacy_name_only_catalog_cannot_be_approved(state, monkeypatch):
         ],
     )
     with pytest.raises(SystemExit):
-        main()
+        _run_v7_fixture_cli()
     assert queue.read_bytes() == raw
     assert proposals.read_approval_receipt(queue, item.proposal_id) is None
 
@@ -652,3 +645,29 @@ def test_workspace_rejects_linked_and_nonstandard_destinations(tmp_path, monkeyp
             with pin_refresh_workspace(workspace, report=tmp_path / "elsewhere"):
                 pytest.fail("external destination accepted")
     assert other.read_text() == "keep"
+
+
+def _run_v7_fixture_cli():
+    # Existing queue-focused tests provide a synthetic displayed truth and, for
+    # apply, a placeholder plan binding. Dedicated v7 tests exercise real plans.
+    from github_repo_auditor.cli import main
+
+    argv = list(sys.argv)
+    if (
+        "--expected-proposals-sha256" in argv
+        and "--expected-output-identity" in argv
+        and "--output-dir" in argv
+    ):
+        output = Path(argv[argv.index("--output-dir") + 1])
+        truth = output / "portfolio-truth-latest.json"
+        if not truth.exists():
+            truth.write_bytes(b'{"fixture":true}')
+        if "--expected-truth-sha256" not in argv:
+            argv += [
+                "--expected-truth-sha256",
+                hashlib.sha256(truth.read_bytes()).hexdigest(),
+            ]
+        if "--apply" in argv and "--expected-plan-sha256" not in argv:
+            argv += ["--expected-plan-sha256", "0" * 64]
+    sys.argv = argv
+    main()

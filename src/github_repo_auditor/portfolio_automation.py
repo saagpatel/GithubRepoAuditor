@@ -125,6 +125,7 @@ def select_automation_candidates(
                 if target != root:
                     local_path = str(target)
             except (OSError, ValueError):
+                # An unresolved local path cannot be used for an automatic write.
                 pass
         candidates.append(
             AutomationCandidate(
