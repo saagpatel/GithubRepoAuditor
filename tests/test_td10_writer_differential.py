@@ -257,6 +257,10 @@ def test_checkout_writers_match_archived_cf405a8(tmp_path, baseline_source, case
 
     actual = _run(ROOT, workspace, saved_snapshot, use_saved=case == "historical-bare")
     after_candidate = _files(root)
+    # The catalog writer now leaves a persistent flock inode for concurrent
+    # updates. Account for that metadata while comparing all content writes.
+    lock = root / ".catalog.yaml.lock"
+    assert after_candidate.pop(lock, b"") == b""
 
     assert actual == expected
     if case in {"single", "dirty", "historical-bare"}:

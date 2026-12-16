@@ -56,6 +56,36 @@ def _declared_operating_path(entry: dict[str, Any]) -> str:
     ).lower()
 
 
+def load_catalog_yaml(raw: str) -> Any:
+    """Parse catalog YAML without silently discarding duplicate keys."""
+    import yaml
+
+    class UniqueKeyLoader(yaml.SafeLoader):
+        pass
+
+    def construct_unique_mapping(
+        loader: Any, node: Any, deep: bool = False
+    ) -> dict[Any, Any]:
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"duplicate mapping key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    UniqueKeyLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
+    )
+
+    return yaml.load(raw, Loader=UniqueKeyLoader)
+
+
 def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
     catalog_path = path or DEFAULT_CATALOG_PATH
     if not catalog_path.is_file():
@@ -84,32 +114,9 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
             "repos": {},
         }
 
-    class UniqueKeyLoader(yaml.SafeLoader):
-        pass
-
-    def construct_unique_mapping(
-        loader: Any, node: Any, deep: bool = False
-    ) -> dict[Any, Any]:
-        mapping: dict[Any, Any] = {}
-        for key_node, value_node in node.value:
-            key = loader.construct_object(key_node, deep=deep)
-            if key in mapping:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"duplicate mapping key {key!r}",
-                    key_node.start_mark,
-                )
-            mapping[key] = loader.construct_object(value_node, deep=deep)
-        return mapping
-
-    UniqueKeyLoader.add_constructor(
-        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
-    )
-
     try:
         raw = catalog_path.read_text(encoding="utf-8")
-        loaded = yaml.load(raw, Loader=UniqueKeyLoader) or {}
+        loaded = load_catalog_yaml(raw) or {}
     except UnicodeDecodeError as exc:
         return {
             "path": str(catalog_path),

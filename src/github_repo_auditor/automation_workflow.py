@@ -221,14 +221,17 @@ def execute_approved_proposals(
         locked_queue_path,
         queue_key,
     ):
-        payload = _read_queue_bytes(locked_queue_path)
         if expected_proposals_sha256 is not None:
-            _verify_proposals_digest(payload, expected_proposals_sha256)
-        proposals = (
-            parse_proposals_bytes(payload, path=locked_queue_path)
-            if payload is not None
-            else []
-        )
+            payload, proposals = _read_expected_proposals(
+                locked_queue_path, expected_proposals_sha256
+            )
+        else:
+            payload = _read_queue_bytes(locked_queue_path)
+            proposals = (
+                parse_proposals_bytes(payload, path=locked_queue_path)
+                if payload is not None
+                else []
+            )
         queue_identity = proposal_queue_identity(locked_queue_path, queue_bytes=payload)
         return _execute_approved_proposals_locked(
             proposals_path=locked_queue_path,
@@ -277,6 +280,11 @@ def _execute_approved_proposals_locked(
             if proposal_bytes is not None
             else load_proposals(proposals_path)
         )
+    if proposals_path.resolve() == catalog_path.resolve() and any(
+        proposal.action_type == ACTION_CATALOG_SEED
+        for proposal in executable_proposals(proposals)
+    ):
+        raise ValueError("Proposal queue and portfolio catalog must be distinct files.")
     by_slug, by_name = _index_projects(snapshot)
 
     working = list(proposals)
@@ -377,6 +385,10 @@ def _execute_approved_proposals_locked(
     return results
 
 
+class ProposalDigestRejected(ValueError):
+    """Expected queue input was rejected before any proposal mutation."""
+
+
 def _read_queue_bytes(proposals_path: Path) -> bytes | None:
     try:
         return proposals_path.read_bytes()
@@ -386,22 +398,35 @@ def _read_queue_bytes(proposals_path: Path) -> bytes | None:
 
 def _verify_proposals_digest(payload: bytes | None, expected: str) -> bytes:
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
-        raise ValueError(
+        raise ProposalDigestRejected(
             "Expected proposal SHA-256 must be 64 lowercase hexadecimal characters."
         )
     if payload is None:
-        raise ValueError("Expected proposals file is missing.")
+        raise ProposalDigestRejected("Expected proposals file is missing.")
     actual = hashlib.sha256(payload).hexdigest()
     if actual != expected:
-        raise ValueError("Proposal queue SHA-256 does not match the expected digest.")
+        raise ProposalDigestRejected(
+            "Proposal queue SHA-256 does not match the expected digest."
+        )
     return payload
+
+
+def _read_expected_proposals(
+    proposals_path: Path, expected: str
+) -> tuple[bytes, list[AutomationProposal]]:
+    try:
+        payload = _verify_proposals_digest(_read_queue_bytes(proposals_path), expected)
+        return payload, parse_proposals_bytes(payload, path=proposals_path)
+    except ProposalDigestRejected:
+        raise
+    except (OSError, ValueError) as error:
+        raise ProposalDigestRejected(str(error)) from error
 
 
 def _capture_expected_proposals(
     proposals_path: Path, expected: str
 ) -> tuple[bytes, list[AutomationProposal]]:
-    payload = _verify_proposals_digest(_read_queue_bytes(proposals_path), expected)
-    return payload, parse_proposals_bytes(payload, path=proposals_path)
+    return _read_expected_proposals(proposals_path, expected)
 
 
 def _preflight_proposal(
@@ -419,11 +444,23 @@ def _preflight_proposal(
         if authority_reason:
             return ExecutionResult(proposal.proposal_id, "failed", authority_reason)
     if proposal.action_type == ACTION_CATALOG_SEED:
+        from github_repo_auditor.portfolio_catalog import _normalize_key
+
         catalog_key = _catalog_repo_key(project)
         matching_projects = [
             candidate
             for candidate in snapshot.projects
-            if _catalog_repo_key(candidate) == catalog_key
+            if _normalize_key(catalog_key)
+            in {
+                _normalize_key(value)
+                for value in (
+                    candidate.identity.display_name,
+                    candidate.identity.path,
+                    candidate.identity.repo_full_name,
+                    candidate.identity.repo_full_name.rsplit("/", 1)[-1],
+                )
+                if value
+            }
         ]
         if catalog_key != proposal.display_name:
             return ExecutionResult(

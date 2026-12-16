@@ -7,11 +7,18 @@ loading and its approval/execution safety boundaries.
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 from github_repo_auditor.cli_output import print_info, print_warning
 from github_repo_auditor.control_center_report_state import refresh_latest_report_state
 
 DEFAULT_PORTFOLIO_WORKSPACE = Path.home() / "Projects"
+
+
+def _reject_proposal_digest(exc: ValueError) -> None:
+    print_warning(str(exc))
+    print("GHRA_PROPOSAL_DIGEST_REJECTED_V1", file=sys.stderr)
+    raise SystemExit(78) from exc
 
 
 def run_automation_proposals_mode(args) -> None:
@@ -26,7 +33,6 @@ def run_automation_proposals_mode(args) -> None:
         approve_proposal,
         build_automation_proposals,
         load_proposals,
-        parse_proposals_bytes,
         reject_proposal,
         record_approval,
         read_approval_receipt,
@@ -55,14 +61,16 @@ def run_automation_proposals_mode(args) -> None:
                 expected = getattr(args, "expected_proposals_sha256", None)
                 if expected is not None:
                     from github_repo_auditor.automation_workflow import (
-                        _read_queue_bytes,
-                        _verify_proposals_digest,
+                        ProposalDigestRejected,
+                        _read_expected_proposals,
                     )
 
-                    payload = _verify_proposals_digest(
-                        _read_queue_bytes(locked_queue_path), expected
-                    )
-                    proposals = parse_proposals_bytes(payload, path=locked_queue_path)
+                    try:
+                        payload, proposals = _read_expected_proposals(
+                            locked_queue_path, expected
+                        )
+                    except ProposalDigestRejected as exc:
+                        _reject_proposal_digest(exc)
                     queue_identity = proposal_queue_identity(
                         locked_queue_path, queue_bytes=payload
                     )
@@ -197,6 +205,7 @@ def run_automation_proposals_mode(args) -> None:
     if getattr(args, "execute_proposals", False):
         from github_repo_auditor.automation_proposals import executable_proposals
         from github_repo_auditor.automation_workflow import (
+            ProposalDigestRejected,
             _capture_expected_proposals,
             execute_approved_proposals,
         )
@@ -211,6 +220,8 @@ def run_automation_proposals_mode(args) -> None:
                 if expected_digest is not None
                 else load_proposals(proposals_path)
             )
+        except ProposalDigestRejected as exc:
+            _reject_proposal_digest(exc)
         except (OSError, ValueError) as exc:
             print_warning(str(exc))
             raise SystemExit(2) from exc
@@ -252,6 +263,8 @@ def run_automation_proposals_mode(args) -> None:
                 dry_run=not apply,
                 expected_proposals_sha256=expected_digest,
             )
+        except ProposalDigestRejected as exc:
+            _reject_proposal_digest(exc)
         except (OSError, ValueError) as exc:
             print_warning(str(exc))
             if expected_digest is not None:

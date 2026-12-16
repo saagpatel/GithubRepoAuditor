@@ -47,7 +47,7 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
-        if args[:2] == ["git", "-c"]:
+        if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
             )
@@ -177,7 +177,7 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
         if args[:3] == ["git", "remote", "get-url"]:
             target = "other/Repo" if checked_out else "owner/Repo"
             return CommandResult(0, f"git@github.com:{target}.git\n")
-        if args[:2] == ["git", "-c"]:
+        if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
             )
@@ -191,8 +191,14 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
     assert result.outcome == "applied"
     assert [
         "git",
+        "-c",
+        "remote.ghra-approved-push.url=git@github.com:owner/Repo.git",
+        "-c",
+        "remote.ghra-approved-push.mirror=false",
         "push",
-        "git@github.com:owner/Repo.git",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+        "ghra-approved-push",
         "auto/context-repo:refs/heads/auto/context-repo",
     ] in calls
     assert not any(args[:3] == ["git", "push", "origin"] for args in calls)
@@ -230,6 +236,16 @@ def test_git_branch_conditional_push_rewrite_is_rejected(
     destination = "https://github.com/owner/Repo.git"
     assert _effective_push_matches(tmp_path, destination, default_command_runner)
     git("checkout", "-b", "auto/context")
+    assert not _effective_push_matches(tmp_path, destination, default_command_runner)
+    # A named remote's explicit pushurl overrides pushInsteadOf. The executor
+    # must use this same named remote and command-scoped configuration to push.
+    git("config", "remote.ghra-approved-push.pushurl", destination)
+    assert _effective_push_matches(tmp_path, destination, default_command_runner)
+    git(
+        "config",
+        "remote.ghra-approved-push.pushurl",
+        "https://other.example/owner/Repo.git",
+    )
     assert not _effective_push_matches(tmp_path, destination, default_command_runner)
 
 
@@ -273,6 +289,74 @@ def test_concurrent_catalog_updates_preserve_both_entries(tmp_path: Path) -> Non
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(update, ("First", "Second")))
     assert set(yaml.safe_load(catalog.read_text())["repos"]) == {"First", "Second"}
+
+
+def test_duplicate_yaml_key_preserves_catalog_and_approval(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.yaml"
+    original = "repos:\n  Other: {purpose: first}\n  Other: {owner: second}\n"
+    catalog.write_text(original)
+    calls = []
+    with pytest.raises(ValueError, match="duplicate mapping key"):
+        execute_catalog_seed(
+            _approved(ACTION_CATALOG_SEED),
+            catalog_path=catalog,
+            seeds={"Repo": {"path_confidence": "high"}},
+            dry_run=False,
+            before_mutation=lambda: calls.append("reserved"),
+        )
+    assert catalog.read_text() == original
+    assert calls == []
+
+
+def test_catalog_temp_write_failure_does_not_reserve_and_can_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    calls = []
+
+    def fail_sync(fd):
+        raise OSError("simulated storage failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "github_repo_auditor.portfolio_context_recovery.os.fsync", fail_sync
+        )
+        with pytest.raises(OSError, match="storage failure"):
+            execute_catalog_seed(
+                _approved(ACTION_CATALOG_SEED),
+                catalog_path=catalog,
+                seeds={"Repo": {"path_confidence": "high"}},
+                dry_run=False,
+                before_mutation=lambda: calls.append("reserved"),
+            )
+    assert catalog.read_text() == "repos: {}\n"
+    assert calls == []
+    result = execute_catalog_seed(
+        _approved(ACTION_CATALOG_SEED),
+        catalog_path=catalog,
+        seeds={"Repo": {"path_confidence": "high"}},
+        dry_run=False,
+        before_mutation=lambda: calls.append("reserved"),
+    )
+    assert result.outcome == "applied"
+    assert calls == ["reserved"]
+
+
+def test_catalog_seed_updates_existing_normalized_key(tmp_path: Path) -> None:
+    import yaml
+
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text('repos:\n  " repo ": {purpose: existing}\n')
+    execute_catalog_seed(
+        _approved(ACTION_CATALOG_SEED),
+        catalog_path=catalog,
+        seeds={"Repo": {"path_confidence": "high"}},
+        dry_run=False,
+    )
+    repos = yaml.safe_load(catalog.read_text())["repos"]
+    assert set(repos) == {" repo "}
+    assert repos[" repo "]["path_confidence"] == "high"
 
 
 def test_executors_reject_approval_for_a_different_action(tmp_path: Path) -> None:
@@ -489,13 +573,21 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
             "git",
             "-c",
             "remote.ghra-approved-push.url=git@github.com:owner/Repo.git",
+            "-c",
+            "remote.ghra-approved-push.mirror=false",
             "remote",
             "-v",
         ],
         [
             "git",
+            "-c",
+            "remote.ghra-approved-push.url=git@github.com:owner/Repo.git",
+            "-c",
+            "remote.ghra-approved-push.mirror=false",
             "push",
-            "git@github.com:owner/Repo.git",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "ghra-approved-push",
             "auto/context-repo:refs/heads/auto/context-repo",
         ],
         [
@@ -543,7 +635,7 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
 
     def record_runner(args: list[str], cwd: Path) -> CommandResult:
         order.append(" ".join(args[:2]))
-        if args[:2] == ["git", "-c"]:
+        if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
             )

@@ -391,9 +391,15 @@ def _merge_catalog_seeds_locked(
     before_write: Callable[[], None] | None,
 ) -> None:
     assert yaml is not None
+    from github_repo_auditor.portfolio_catalog import _normalize_key, load_catalog_yaml
+
     exists = catalog_path.exists()
     try:
-        data = yaml.safe_load(catalog_path.read_text()) if exists else {}
+        data = (
+            load_catalog_yaml(catalog_path.read_text(encoding="utf-8"))
+            if exists
+            else {}
+        )
     except yaml.YAMLError as error:
         raise ValueError(f"Malformed portfolio catalog YAML: {error}") from error
     if not isinstance(data, dict):
@@ -404,9 +410,33 @@ def _merge_catalog_seeds_locked(
     # Isolate the catalog section from any YAML alias elsewhere in the file.
     repos = copy.deepcopy(repos)
     data["repos"] = repos
+    normalized_keys: dict[str, str] = {}
+    aliases: set[str] = set()
+    for key, entry in repos.items():
+        if not isinstance(key, str) or not _normalize_key(key):
+            raise ValueError(
+                "Portfolio catalog repository keys must be nonempty strings"
+            )
+        normalized = _normalize_key(key)
+        if normalized in normalized_keys:
+            raise ValueError(
+                "Portfolio catalog contains duplicate normalized repository keys"
+            )
+        normalized_keys[normalized] = key
+        if isinstance(entry, dict):
+            raw_aliases = entry.get("aliases") or []
+            if not isinstance(raw_aliases, list):
+                raise ValueError("Portfolio catalog aliases must be a list")
+            aliases.update(_normalize_key(str(alias)) for alias in raw_aliases)
     for repo_key, seed in seeds.items():
-        existing = repos.get(repo_key)
-        if repo_key in repos and not isinstance(existing, dict):
+        normalized = _normalize_key(repo_key)
+        if normalized in aliases:
+            raise ValueError(
+                "Portfolio catalog target conflicts with a repository alias"
+            )
+        actual_key = normalized_keys.get(normalized, repo_key)
+        existing = repos.get(actual_key)
+        if actual_key in repos and not isinstance(existing, dict):
             raise ValueError("Portfolio catalog repository entry must be a mapping")
         if existing is None:
             existing = {}
@@ -418,11 +448,9 @@ def _merge_catalog_seeds_locked(
         for field_name, value in seed.items():
             if value and not existing.get(field_name):
                 existing[field_name] = value
-        repos[repo_key] = existing
+        repos[actual_key] = existing
     content = yaml.safe_dump(data, sort_keys=False)
     mode = stat.S_IMODE(catalog_path.stat().st_mode) if exists else 0o600
-    if before_write is not None:
-        before_write()
     fd, temporary = tempfile.mkstemp(
         prefix=f".{catalog_path.name}.", dir=catalog_path.parent
     )
@@ -432,6 +460,8 @@ def _merge_catalog_seeds_locked(
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_write is not None:
+            before_write()
         os.replace(temporary, catalog_path)
     finally:
         if os.path.exists(temporary):

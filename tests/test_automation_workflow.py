@@ -75,10 +75,12 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
-        if args[:2] == ["git", "-c"]:
+        if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
             )
+        if args[:2] == ["git", "-c"] and "push" in args:
+            return self._results.get(("git", "push"), CommandResult(0))
         configured = self._results.get(tuple(args[:2]))
         if configured is not None:
             return configured
@@ -222,6 +224,65 @@ def _write(proposals_path: Path, *proposals: AutomationProposal) -> None:
     for proposal in proposals:
         if proposal.status == STATUS_APPROVED:
             record_approval(proposals_path, proposal)
+
+
+def test_catalog_seed_rejects_case_equivalent_project_names(tmp_path: Path) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    _write(
+        queue,
+        _proposal(
+            action_type=ACTION_CATALOG_SEED,
+            display_name="Alpha",
+            repo_full_name="owner/one",
+        ),
+    )
+    snapshot = _snapshot(
+        _project(display_name="Alpha", path="Alpha", repo_full_name="owner/one"),
+        _project(display_name="alpha", path="alpha", repo_full_name="owner/two"),
+    )
+    result = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=snapshot,
+        workspace_root=tmp_path,
+        catalog_path=catalog,
+        executed_at=NOW,
+        dry_run=False,
+        runner=FakeRunner(),
+    )[0]
+    assert result.outcome == "failed"
+    assert "ambiguous" in result.detail
+    assert catalog.read_text() == "repos: {}\n"
+    assert not list((tmp_path / "private-state").rglob("*.use"))
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_queue_and_catalog_cannot_share_lock(
+    tmp_path: Path, monkeypatch, alias: bool
+) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    _write(queue, _proposal(action_type=ACTION_CATALOG_SEED))
+    catalog = tmp_path / "alias.yaml" if alias else queue
+    if alias:
+        catalog.symlink_to(queue)
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("identical queue and catalog must be rejected before dispatch")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow._dispatch_proposal", no_dispatch
+    )
+    with pytest.raises(ValueError, match="distinct files"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=catalog,
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
 
 
 # --- build_context_pr_plan -------------------------------------------------
@@ -904,7 +965,7 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
 
     def runner(args, cwd):
         nonlocal status_calls
-        if args[:2] == ["git", "-c"]:
+        if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0, "ghra-approved-push\t" + args[2].split("=", 1)[1] + " (push)\n"
             )

@@ -269,8 +269,10 @@ def test_digest_bound_triage_checks_exact_queue_before_mutation(
             "--expected-proposals-sha256",
             expected,
         )
-    assert exc.value.code == 2
-    assert "does not match" in capsys.readouterr().err
+    assert exc.value.code == 78
+    stderr = capsys.readouterr().err
+    assert "does not match" in stderr
+    assert "GHRA_PROPOSAL_DIGEST_REJECTED_V1" in stderr.splitlines()
     assert queue.read_bytes() == original + b" "
     assert not list((tmp_path / "private-state").rglob("*.json"))
     _run(
@@ -284,6 +286,64 @@ def test_digest_bound_triage_checks_exact_queue_before_mutation(
     assert load_proposals(queue)[0].status == (
         STATUS_APPROVED if action == "--approve-proposal" else STATUS_REJECTED
     )
+
+
+@pytest.mark.parametrize("action", ["--approve-proposal", "--reject-proposal"])
+@pytest.mark.parametrize("kind", ["missing", "malformed", "invalid-digest"])
+def test_bound_triage_input_rejection_is_78_without_effects(
+    monkeypatch, tmp_path, capsys, action, kind
+) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    if kind == "malformed":
+        queue.write_bytes(b"not json")
+        digest = hashlib.sha256(queue.read_bytes()).hexdigest()
+    elif kind == "invalid-digest":
+        _seed(tmp_path)
+        digest = "invalid"
+    else:
+        digest = "0" * 64
+    before = queue.read_bytes() if queue.exists() else None
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            action,
+            "context-pr:owner/MyRepo",
+            "--expected-proposals-sha256",
+            digest,
+        )
+    assert exc.value.code == 78
+    assert "GHRA_PROPOSAL_DIGEST_REJECTED_V1" in capsys.readouterr().err.splitlines()
+    assert (queue.read_bytes() if queue.exists() else None) == before
+    assert not list((tmp_path / "private-state").rglob("*.json"))
+
+
+def test_bound_triage_save_failure_is_not_digest_rejection(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    queue = _seed(tmp_path)
+    digest = hashlib.sha256(queue.read_bytes()).hexdigest()
+
+    def fail_save(*args, **kwargs):
+        raise OSError("simulated failure")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals.save_proposals", fail_save
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--approve-proposal",
+            "context-pr:owner/MyRepo",
+            "--expected-proposals-sha256",
+            digest,
+        )
+    assert exc.value.code == 2
+    assert (
+        "GHRA_PROPOSAL_DIGEST_REJECTED_V1" not in capsys.readouterr().err.splitlines()
+    )
+    assert hashlib.sha256(queue.read_bytes()).hexdigest() == digest
 
 
 @pytest.mark.parametrize(
@@ -325,7 +385,7 @@ def test_expected_digest_is_checked_before_empty_queue_early_return(
             expected,
         )
 
-    assert exc.value.code == 2
+    assert exc.value.code == 78
     assert "does not match" in capsys.readouterr().err
 
 
@@ -350,7 +410,7 @@ def test_expected_digest_rejects_missing_or_malformed_queue(
             expected,
         )
 
-    assert exc.value.code == 2
+    assert exc.value.code == 78
     assert capsys.readouterr().err
 
 

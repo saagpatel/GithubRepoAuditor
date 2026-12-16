@@ -43,6 +43,7 @@ PROTECTED_BRANCHES = frozenset({"main", "master"})
 _SAFE_BRANCH = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]*$")
 
 _GIT_TIMEOUT_SECONDS = 120
+_PUSH_REMOTE = "ghra-approved-push"
 
 
 class AutomationExecutionError(RuntimeError):
@@ -172,15 +173,25 @@ def _push_destination_matches(
     return targets[0][1], ""
 
 
+def _push_git_prefix(destination: str) -> list[str]:
+    return [
+        "git",
+        "-c",
+        f"remote.{_PUSH_REMOTE}.url={destination}",
+        "-c",
+        f"remote.{_PUSH_REMOTE}.mirror=false",
+    ]
+
+
 def _effective_push_matches(
     repo_path: Path, destination: str, runner: CommandRunner
 ) -> bool:
     # Git can rewrite even an explicit URL, including through conditional config
     # activated by the feature branch. Ask Git to resolve its push URL again
     # after checkout and commit, immediately before dispatch.
-    name = "ghra-approved-push"
+    name = _PUSH_REMOTE
     result = runner(
-        ["git", "-c", f"remote.{name}.url={destination}", "remote", "-v"],
+        [*_push_git_prefix(destination), "remote", "-v"],
         repo_path,
     )
     pushes = [
@@ -241,7 +252,7 @@ def execute_context_pr(
         "<apply managed-context change>",
         "git add -A",
         f"git commit -m {plan.commit_message!r}",
-        f"git push {push_destination} {branch}:refs/heads/{branch}",
+        f"git -c remote.{_PUSH_REMOTE}.url={push_destination} push {_PUSH_REMOTE} {branch}:refs/heads/{branch}",
         f"gh pr create --repo github.com/{proposal.repo_full_name} --base {default_branch} --head {branch} ...",
     ]
 
@@ -293,7 +304,14 @@ def execute_context_pr(
             proposal.proposal_id, "failed", "effective Git push destination changed"
         )
     push = runner(
-        ["git", "push", push_destination, f"{branch}:refs/heads/{branch}"],
+        [
+            *_push_git_prefix(push_destination),
+            "push",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            _PUSH_REMOTE,
+            f"{branch}:refs/heads/{branch}",
+        ],
         plan.repo_path,
     )
     if push.returncode != 0:

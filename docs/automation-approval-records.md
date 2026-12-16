@@ -26,6 +26,9 @@ checks the digest again, and parses and dispatches that same byte snapshot.
 Dry-run checks and parses the exact bytes before previewing. Missing,
 malformed, stale, or non-lowercase digest-bound input exits unsuccessfully
 before dispatch; any failed or uncertain proposal also returns a nonzero exit.
+Pre-dispatch queue input rejection returns exit 78 with the exact stderr line
+`GHRA_PROPOSAL_DIGEST_REJECTED_V1`. Clients must require both signals to identify
+that result; other failures may follow a mutation.
 Callers that omit the digest retain the local CLI's existing approval and
 reservation gates.
 
