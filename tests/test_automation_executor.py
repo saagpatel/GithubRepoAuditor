@@ -1901,6 +1901,19 @@ def test_mark_executed_unknown_id_raises() -> None:
         mark_executed([], "context-pr:ghost", executed_at=NOW, execution_ref="x")
 
 
+def _publish_fixture(repo, runner, destination="https://github.com/owner/Repo.git"):
+    return _publish_context_commit(
+        repo,
+        destination,
+        "main",
+        BASE_OID,
+        COMMIT_OID,
+        "auto/context-repo",
+        runner,
+        lambda: pytest.fail("Must not reserve"),
+    )
+
+
 @pytest.mark.parametrize(
     "destination",
     [
@@ -1919,16 +1932,7 @@ def test_publication_refuses_unrepresentable_transport(tmp_path, destination):
             return CommandResult(0, "custom transport configured\n")
         raise AssertionError("No publication commands may run")
 
-    result = _publish_context_commit(
-        tmp_path,
-        destination,
-        "main",
-        BASE_OID,
-        COMMIT_OID,
-        "auto/context-repo",
-        runner,
-        lambda: pytest.fail("Must not reserve"),
-    )
+    result = _publish_fixture(tmp_path, runner, destination=destination)
     assert result.returncode != 0
     assert "transport" in result.stderr or "manual handling" in result.stderr
     assert len(calls) == (3 if destination.startswith("https://") else 0)
@@ -1958,16 +1962,7 @@ def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, s
             return CommandResult(0, configured)
         raise AssertionError("No publication commands may run")
 
-    result = _publish_context_commit(
-        tmp_path,
-        "https://github.com/owner/Repo.git",
-        "main",
-        BASE_OID,
-        COMMIT_OID,
-        "auto/context-repo",
-        runner,
-        lambda: pytest.fail("Must not reserve"),
-    )
+    result = _publish_fixture(tmp_path, runner)
     assert result.returncode != 0
     assert "credential" in result.stderr
 
@@ -1985,15 +1980,8 @@ def test_publication_refuses_ambiguous_https_credentials(tmp_path, configured, s
 )
 def test_publication_refuses_ssh_environment_overrides(tmp_path, monkeypatch, variable):
     monkeypatch.setenv(variable, "custom")
-    result = _publish_context_commit(
-        tmp_path,
-        "https://github.com/owner/Repo.git",
-        "main",
-        BASE_OID,
-        COMMIT_OID,
-        "auto/context-repo",
-        lambda *args: pytest.fail("No Git commands may run"),
-        lambda: pytest.fail("Must not reserve"),
+    result = _publish_fixture(
+        tmp_path, lambda *args: pytest.fail("No Git commands may run")
     )
     assert result.returncode != 0
     assert "environment" in result.stderr
@@ -2064,16 +2052,7 @@ def test_publication_refuses_credential_scope_without_invoking_helper(
             pytest.fail("No remote contact for unsupported credentials")
         return default_command_runner(args, cwd)
 
-    result = _publish_context_commit(
-        repo,
-        "https://github.com/owner/Repo.git",
-        "main",
-        BASE_OID,
-        COMMIT_OID,
-        "auto/context-repo",
-        runner,
-        lambda: pytest.fail("Must not reserve"),
-    )
+    result = _publish_fixture(repo, runner)
     assert result.returncode != 0
     assert "credential" in result.stderr
     assert not sentinel.exists()
@@ -2092,16 +2071,7 @@ def test_publication_refuses_git_protocol_policy(tmp_path):
             pytest.fail("Restricted transport must not contact the remote")
         return default_command_runner(args, cwd)
 
-    result = _publish_context_commit(
-        tmp_path,
-        "https://github.com/owner/Repo.git",
-        "main",
-        BASE_OID,
-        COMMIT_OID,
-        "auto/context-repo",
-        runner,
-        lambda: pytest.fail("Must not reserve"),
-    )
+    result = _publish_fixture(tmp_path, runner)
     assert result.returncode != 0
     assert "protocol" in result.stderr
 
@@ -2121,16 +2091,7 @@ def test_publication_refuses_origin_proxy_configuration(tmp_path, proxy, setting
             pytest.fail("Proxy settings must be checked before remote contact")
         return default_command_runner(args, cwd)
 
-    result = _publish_context_commit(
-        tmp_path,
-        "https://github.com/owner/Repo.git",
-        "main",
-        BASE_OID,
-        COMMIT_OID,
-        "auto/context-repo",
-        runner,
-        lambda: pytest.fail("Must not reserve"),
-    )
+    result = _publish_fixture(tmp_path, runner)
     assert result.returncode != 0
     assert "proxy" in result.stderr
 
@@ -2215,16 +2176,7 @@ def test_publication_refuses_signing_policy_before_reservation(tmp_path, setting
         result = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
         return CommandResult(result.returncode, result.stdout, result.stderr)
 
-    result = _publish_context_commit(
-        repo,
-        "https://github.com/owner/Repo.git",
-        "main",
-        BASE_OID,
-        COMMIT_OID,
-        "auto/context-repo",
-        runner,
-        lambda: pytest.fail("Must not reserve"),
-    )
+    result = _publish_fixture(repo, runner)
     assert result.returncode != 0
     assert "signing policy" in result.stderr
     assert len(calls) == 1
@@ -2239,15 +2191,8 @@ def test_publication_refuses_suppressed_global_signing_policy(tmp_path, monkeypa
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    result = _publish_context_commit(
-        tmp_path,
-        "https://github.com/owner/Repo.git",
-        "main",
-        BASE_OID,
-        COMMIT_OID,
-        "auto/context-repo",
-        lambda *a: pytest.fail("Policy must be checked first"),
-        lambda: pytest.fail("Must not reserve"),
+    result = _publish_fixture(
+        tmp_path, lambda *a: pytest.fail("Policy must be checked first")
     )
     assert result.returncode != 0
     assert "environment overrides" in result.stderr

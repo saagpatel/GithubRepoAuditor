@@ -94,6 +94,28 @@ def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *flags: str) -> None:
     _run_v7_fixture_cli()
 
 
+def _record_local_catalog(queue, project, catalog):
+    """Record the same local-only approval for isolated catalog scenarios."""
+    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
+
+    proposal = AutomationProposal(
+        proposal_id="catalog-seed:Local",
+        action_type=ACTION_CATALOG_SEED,
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(project.resolve()),
+        description="fixture",
+        status=STATUS_APPROVED,
+        approved_by="local-operator",
+        approved_at=NOW,
+        github_repository_id="123",
+        local_project_identity=fixture_local_identity(str(project.resolve())),
+    )
+    save_proposals(queue, [proposal])
+    record_approval(queue, proposal, catalog_path=catalog)
+    return proposal
+
+
 def test_list_proposals_empty(monkeypatch, tmp_path, capsys) -> None:
     _run(monkeypatch, tmp_path, "--list-proposals")
     assert "No bounded-automation proposals in the queue." in capsys.readouterr().err
@@ -1149,7 +1171,6 @@ def test_approve_invalid_row_preserves_existing_receipt(monkeypatch, tmp_path, c
 def test_catalog_seed_local_project_uses_only_selected_catalog(
     monkeypatch, tmp_path, local_git, capsys
 ):
-    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
 
     monkeypatch.chdir(tmp_path)
     default = tmp_path / "config" / "portfolio-catalog.yaml"
@@ -1185,21 +1206,7 @@ def test_catalog_seed_local_project_uses_only_selected_catalog(
         )
     catalog = tmp_path / "custom.yaml"
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        local_project_path=str(project.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
-        local_project_identity=fixture_local_identity(str(project.resolve())),
-    )
-    save_proposals(queue, [proposal])
-    record_approval(queue, proposal, catalog_path=catalog)
+    _record_local_catalog(queue, project, catalog)
     digest = hashlib.sha256(queue.read_bytes()).hexdigest()
     _run(
         monkeypatch,
@@ -1284,7 +1291,6 @@ def test_context_checkout_name_mismatch_refuses_before_remote(monkeypatch, tmp_p
 
 
 def test_catalog_seed_rejects_change_after_discovery(monkeypatch, tmp_path):
-    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
     from github_repo_auditor.portfolio_truth_reconcile import (
         build_portfolio_truth_snapshot,
     )
@@ -1298,21 +1304,7 @@ def test_catalog_seed_rejects_change_after_discovery(monkeypatch, tmp_path):
         "groups:\n  group:\n    path_prefixes: [Local]\n    owner: old-owner\n"
     )
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        local_project_path=str(project.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
-        local_project_identity=fixture_local_identity(str(project.resolve())),
-    )
-    save_proposals(queue, [proposal])
-    record_approval(queue, proposal, catalog_path=catalog)
+    proposal = _record_local_catalog(queue, project, catalog)
 
     def change_after_discovery(**kwargs):
         result = build_portfolio_truth_snapshot(**kwargs)
@@ -1346,7 +1338,6 @@ def test_catalog_seed_rejects_change_after_discovery(monkeypatch, tmp_path):
 
 def test_direct_catalog_apply_rejects_changed_inherited_owner(tmp_path):
     from github_repo_auditor.automation_proposals import (
-        ACTION_CATALOG_SEED,
         require_available_approval,
     )
     from github_repo_auditor.automation_workflow import execute_approved_proposals
@@ -1369,21 +1360,7 @@ def test_direct_catalog_apply_rejects_changed_inherited_owner(tmp_path):
         "groups:\n  group:\n    path_prefixes: [Local]\n    owner: new-owner\n"
     )
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        local_project_path=str(project.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
-        local_project_identity=fixture_local_identity(str(project.resolve())),
-    )
-    save_proposals(queue, [proposal])
-    record_approval(queue, proposal, catalog_path=catalog)
+    proposal = _record_local_catalog(queue, project, catalog)
     results = execute_approved_proposals(
         proposals_path=queue,
         catalog_path=catalog,
@@ -1401,7 +1378,6 @@ def test_catalog_seed_refuses_local_git_with_linked_worktree(monkeypatch, tmp_pa
     import subprocess
 
     from github_repo_auditor.automation_proposals import (
-        ACTION_CATALOG_SEED,
         require_available_approval,
     )
 
@@ -1427,21 +1403,7 @@ def test_catalog_seed_refuses_local_git_with_linked_worktree(monkeypatch, tmp_pa
     git("worktree", "add", "-b", "other", str(tmp_path / "linked"))
     catalog = tmp_path / "catalog.yaml"
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        local_project_path=str(project.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
-        local_project_identity=fixture_local_identity(str(project.resolve())),
-    )
-    save_proposals(queue, [proposal])
-    record_approval(queue, proposal, catalog_path=catalog)
+    proposal = _record_local_catalog(queue, project, catalog)
     with pytest.raises(SystemExit) as exc:
         _run(
             monkeypatch,
@@ -1532,7 +1494,6 @@ def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_
     import subprocess
 
     from github_repo_auditor.automation_proposals import (
-        ACTION_CATALOG_SEED,
         require_available_approval,
     )
 
@@ -1558,21 +1519,7 @@ def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_
     git("remote", "add", "origin", "https://github.com/owner/Local.git")
     catalog = tmp_path / "catalog.yaml"
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        local_project_path=str(project.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
-        local_project_identity=fixture_local_identity(str(project.resolve())),
-    )
-    save_proposals(queue, [proposal])
-    record_approval(queue, proposal, catalog_path=catalog)
+    proposal = _record_local_catalog(queue, project, catalog)
     with pytest.raises(SystemExit) as exc:
         _run(
             monkeypatch,
@@ -1596,7 +1543,6 @@ def test_name_only_catalog_approval_binds_workspace_and_remote_observation(
     import subprocess
 
     from github_repo_auditor.automation_proposals import (
-        ACTION_CATALOG_SEED,
         require_available_approval,
     )
 
@@ -1639,21 +1585,7 @@ def test_name_only_catalog_approval_binds_workspace_and_remote_observation(
         )
     catalog = tmp_path / "catalog.yaml"
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        local_project_path=str(original.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
-        local_project_identity=fixture_local_identity(str(original.resolve())),
-    )
-    save_proposals(queue, [proposal])
-    record_approval(queue, proposal, catalog_path=catalog)
+    proposal = _record_local_catalog(queue, original, catalog)
     workspace = original.parent if remote_lookup_failed else replacement.parent
     with pytest.raises(SystemExit) as exc:
         _run(
@@ -1700,7 +1632,6 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
     import subprocess
 
     from github_repo_auditor.automation_proposals import (
-        ACTION_CATALOG_SEED,
         require_available_approval,
     )
     from github_repo_auditor.portfolio_truth_reconcile import (
@@ -1730,21 +1661,7 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
     )
     catalog = tmp_path / "catalog.yaml"
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        local_project_path=str(project.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
-        local_project_identity=fixture_local_identity(str(project.resolve())),
-    )
-    save_proposals(queue, [proposal])
-    record_approval(queue, proposal, catalog_path=catalog)
+    proposal = _record_local_catalog(queue, project, catalog)
 
     if direct:
         with bounded_proposal_discovery():
@@ -2167,7 +2084,6 @@ def test_alias_preview_reports_manual_handling_without_mutation(
     monkeypatch, tmp_path, capsys, catalog_text
 ):
     from github_repo_auditor.automation_proposals import (
-        ACTION_CATALOG_SEED,
         require_available_approval,
     )
 
@@ -2178,21 +2094,7 @@ def test_alias_preview_reports_manual_handling_without_mutation(
     catalog = tmp_path / "catalog.yaml"
     catalog.write_text(catalog_text)
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        local_project_path=str(project.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
-        local_project_identity=fixture_local_identity(str(project.resolve())),
-    )
-    save_proposals(queue, [proposal])
-    record_approval(queue, proposal, catalog_path=catalog)
+    proposal = _record_local_catalog(queue, project, catalog)
     original = queue.read_bytes()
     with pytest.raises(SystemExit) as exc:
         _run(
