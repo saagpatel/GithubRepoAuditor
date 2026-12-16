@@ -2195,6 +2195,53 @@ def main() -> None:
         parser = legacy_parser
         is_legacy = False  # --serve / --help / empty: not a deprecated invocation
 
+    expected_queue_digest = getattr(args, "expected_proposals_sha256", None)
+    if expected_queue_digest is not None:
+        competing_modes = (
+            "approve_proposal",
+            "reject_proposal",
+            "list_proposals",
+            "propose_automation",
+            "auto_apply_approved",
+            "doctor",
+            "control_center",
+            "approval_center",
+            "portfolio_truth",
+            "portfolio_context_recovery",
+            "apply_context_recovery",
+            "campaign",
+            "campaign_from_ledger",
+            "generate_manifest",
+            "apply_metadata",
+            "apply_readmes",
+            "writeback_target",
+            "writeback_apply",
+            "upload_badges",
+            "notion_sync",
+            "tier_gaps",
+            "tier_recalibration_report",
+            "context_triage",
+            "semantic_search",
+            "ask",
+            "acknowledge_target",
+            "acknowledge_kind",
+            "approve_governance",
+            "approve_packet",
+            "review_governance",
+            "review_packet",
+            "reset_prefs",
+            "serve",
+        )
+        if not getattr(args, "execute_proposals", False) or any(
+            (value := getattr(args, flag, None)) is not None
+            and value is not False
+            and value != ""
+            for flag in competing_modes
+        ):
+            parser.error(
+                "--expected-proposals-sha256 requires --execute-proposals as the sole selected operation"
+            )
+
     from github_repo_auditor.approval_ledger import default_approval_reviewer
 
     # ── Subcommand: serve ────────────────────────────────────────────

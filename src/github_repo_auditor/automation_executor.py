@@ -24,6 +24,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
 
 from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
@@ -88,6 +89,7 @@ class ExecutionPlan:
     pr_body: str
     apply_change: Callable[[Path], None]
     has_git: bool = True
+    repo_full_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,45 @@ def _dirty_worktree(repo_path: Path, runner: CommandRunner) -> bool:
         # A failed status check is treated as "do not touch" (conservative).
         return True
     return bool(result.stdout.strip())
+
+
+def _github_slug_from_remote(remote: str) -> str | None:
+    value = remote.strip()
+    if value.startswith("git@"):
+        host_and_path = value[4:]
+        if ":" not in host_and_path:
+            return None
+        host, path = host_and_path.split(":", 1)
+    else:
+        parsed = urlparse(value)
+        host = parsed.hostname or ""
+        path = parsed.path
+    if host.lower() != "github.com":
+        return None
+    slug = path.strip("/")
+    if slug.endswith(".git"):
+        slug = slug[:-4]
+    parts = slug.split("/")
+    return "/".join(parts) if len(parts) == 2 and all(parts) else None
+
+
+def _push_destination_matches(
+    repo_path: Path, approved_slug: str, runner: CommandRunner
+) -> tuple[bool, str]:
+    result = runner(
+        ["git", "remote", "get-url", "--push", "--all", "origin"], repo_path
+    )
+    if result.returncode != 0:
+        return False, "could not read origin push destination"
+    destinations = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    slugs = [_github_slug_from_remote(destination) for destination in destinations]
+    if (
+        len(slugs) != 1
+        or slugs[0] is None
+        or slugs[0].casefold() != approved_slug.casefold()
+    ):
+        return False, "origin push destination does not match the approved repository"
+    return True, ""
 
 
 def execute_context_pr(
@@ -136,6 +177,15 @@ def execute_context_pr(
 
     if not plan.has_git:
         return ExecutionResult(proposal.proposal_id, "skipped", "no-git-repo")
+    if not plan.repo_full_name:
+        raise AutomationExecutionError(
+            "context-PR plan is missing the approved GitHub repository target"
+        )
+    matches, reason = _push_destination_matches(
+        plan.repo_path, plan.repo_full_name, runner
+    )
+    if not matches:
+        return ExecutionResult(proposal.proposal_id, "failed", reason)
 
     planned = [
         f"git checkout -b {branch}",
@@ -143,7 +193,7 @@ def execute_context_pr(
         "git add -A",
         f"git commit -m {plan.commit_message!r}",
         f"git push -u origin {branch}",
-        f"gh pr create --base {default_branch} --head {branch} ...",
+        f"gh pr create --repo {plan.repo_full_name} --base {default_branch} --head {branch} ...",
     ]
 
     if _dirty_worktree(plan.repo_path, runner):
@@ -198,6 +248,8 @@ def execute_context_pr(
             "gh",
             "pr",
             "create",
+            "--repo",
+            plan.repo_full_name,
             "--base",
             default_branch,
             "--head",
@@ -243,6 +295,11 @@ def execute_catalog_seed(
 ) -> ExecutionResult:
     """Apply catalog seed updates for an APPROVED proposal (local + reversible)."""
     require_approved(proposal, expected_action=ACTION_CATALOG_SEED)  # hard gate
+
+    if set(seeds) != {proposal.display_name}:
+        raise AutomationExecutionError(
+            "catalog seed keys must contain only the approved catalog target"
+        )
 
     repo_keys = ", ".join(sorted(seeds)) or "(none)"
     if dry_run:

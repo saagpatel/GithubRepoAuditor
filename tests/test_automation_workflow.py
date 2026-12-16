@@ -35,6 +35,7 @@ from github_repo_auditor.automation_proposals import (
     ProposalApprovalError,
     approval_record_path,
     record_approval,
+    reserve_approval,
     require_recorded_approval,
     proposal_queue_lock,
     revoke_approval,
@@ -74,6 +75,12 @@ class FakeRunner:
 
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
+        configured = self._results.get(tuple(args[:2]))
+        if configured is not None:
+            return configured
+        if args[:3] == ["git", "remote", "get-url"]:
+            slug = cwd.name.replace(" ", "-").replace("&", "and")
+            return CommandResult(0, f"git@github.com:owner/{slug}.git\n")
         return self._results.get(tuple(args[:2]), CommandResult(returncode=0))
 
     @property
@@ -432,7 +439,7 @@ def test_slugged_proposal_does_not_fall_back_to_same_name_project(
         catalog_path=tmp_path / "catalog.yaml",
         executed_at=NOW,
         dry_run=False,
-        runner=runner,
+        runner=FakeRunner(),
     )
     assert [result.outcome for result in results] == ["skipped"]
     assert runner.calls == []
@@ -570,6 +577,54 @@ def test_tampered_approval_isolated_from_valid_proposal_in_same_batch(
     )
     assert [result.outcome for result in results] == ["failed", "dry-run"]
     assert runner.calls
+
+
+def test_duplicate_queue_ids_rejected_before_any_effect_or_reservation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    queue = tmp_path / "pending-proposals.json"
+    approved = _proposal()
+    duplicate_pending = _proposal(status=STATUS_PENDING)
+    sibling = _proposal(display_name="Other", repo_full_name="owner/Other")
+    _write(queue, approved, duplicate_pending, sibling)
+    original = queue.read_bytes()
+    effects = []
+
+    def dispatch(proposal, plan, *, before_mutation, **kwargs):
+        before_mutation()
+        effects.append(proposal.proposal_id)
+        return ExecutionResult(proposal.proposal_id, "applied", "ok")
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_context_pr", dispatch
+    )
+    with pytest.raises(ValueError, match="duplicate proposal identifiers"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(
+                _project(),
+                _project(
+                    display_name="Other", path="Other", repo_full_name="owner/Other"
+                ),
+            ),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+        )
+
+    assert effects == []
+    assert queue.read_bytes() == original
+    receipt_root = approval_record_path(queue)
+    for proposal in (approved, sibling):
+        marker = (
+            receipt_root
+            / f"{hashlib.sha256(proposal.proposal_id.encode()).hexdigest()}.use"
+        )
+        assert not marker.exists()
 
 
 def test_concurrent_apply_serializes_queue_and_dispatches_once(
@@ -845,6 +900,8 @@ def test_git_status_timeout_does_not_consume_approval(tmp_path: Path) -> None:
 
     def runner(args, cwd):
         nonlocal status_calls
+        if args[:3] == ["git", "remote", "get-url"]:
+            return CommandResult(0, "git@github.com:owner/MyRepo.git\n")
         if args == ["git", "status", "--porcelain"]:
             status_calls += 1
             if status_calls == 1:
@@ -1029,6 +1086,43 @@ def test_expected_queue_digest_is_validated_before_dispatch(tmp_path: Path) -> N
             expected_proposals_sha256="A" * 64,
         )
     assert len(runner.calls) == calls_after_valid_preview
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_digest_bound_run_reports_existing_reservation_without_mutation(
+    tmp_path: Path,
+    monkeypatch,
+    dry_run: bool,
+) -> None:
+    import hashlib
+
+    queue = tmp_path / "pending-proposals.json"
+    proposal = _proposal(action_type=ACTION_CATALOG_SEED)
+    _write(queue, proposal)
+    reserve_approval(queue, proposal)
+    receipt_root = approval_record_path(queue)
+    before = {path.name: path.read_bytes() for path in receipt_root.iterdir()}
+    queue_bytes = queue.read_bytes()
+    executor_calls = []
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_catalog_seed",
+        lambda *args, **kwargs: executor_calls.append((args, kwargs)),
+    )
+
+    results = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=dry_run,
+        expected_proposals_sha256=hashlib.sha256(queue_bytes).hexdigest(),
+    )
+
+    assert [result.outcome for result in results] == ["failed"]
+    assert "already reserved or consumed" in results[0].detail.lower()
+    assert executor_calls == []
+    assert {path.name: path.read_bytes() for path in receipt_root.iterdir()} == before
 
 
 def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
@@ -1342,6 +1436,10 @@ def test_execute_resolves_spaced_repo_by_slug(tmp_path: Path) -> None:
         _proposal(display_name="Signal & Noise", repo_full_name="owner/signal-noise"),
     )
 
+    runner = FakeRunner()
+    runner._results[("git", "remote")] = CommandResult(
+        0, "git@github.com:owner/signal-noise.git\n"
+    )
     results = execute_approved_proposals(
         proposals_path=proposals_path,
         snapshot=_snapshot(project),
@@ -1349,7 +1447,7 @@ def test_execute_resolves_spaced_repo_by_slug(tmp_path: Path) -> None:
         catalog_path=tmp_path / "catalog.yaml",
         executed_at=NOW,
         dry_run=False,
-        runner=FakeRunner(),
+        runner=runner,
     )
 
     assert results[0].outcome == "applied"

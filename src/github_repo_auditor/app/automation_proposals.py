@@ -197,9 +197,7 @@ def run_automation_proposals_mode(args) -> None:
             )
         except (OSError, ValueError) as exc:
             print_warning(str(exc))
-            if expected_digest is not None:
-                raise SystemExit(2) from exc
-            return
+            raise SystemExit(2) from exc
 
         if not executable_proposals(preflight_proposals):
             print_info("No approved bounded-automation proposals to execute.")

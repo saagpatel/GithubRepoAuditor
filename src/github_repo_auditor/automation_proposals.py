@@ -240,6 +240,35 @@ def require_recorded_approval(
         )
 
 
+def require_available_approval(
+    queue_path: Path,
+    proposal_id: str,
+    *,
+    queue_key: str | None = None,
+) -> None:
+    """Read-only check that the one-use approval has not been reserved."""
+    root = approval_record_path(queue_path, queue_key=queue_key)
+    if not root.exists():
+        return
+    _read_approval_records(root)
+    reservation = root / f"{hashlib.sha256(proposal_id.encode()).hexdigest()}.use"
+    try:
+        info = reservation.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ProposalApprovalError(
+            "Approval reservation is not a regular private file."
+        )
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise ProposalApprovalError(
+            "Approval reservation owner or permissions are unsafe."
+        )
+    raise ProposalApprovalError(
+        "Approval is already reserved or consumed; reconcile before retry."
+    )
+
+
 def reserve_approval(
     queue_path: Path, proposal: "AutomationProposal", *, queue_key: str | None = None
 ) -> None:
@@ -484,7 +513,11 @@ def parse_proposals_bytes(
         raise ValueError(f"Malformed proposals file at {path}: {error}") from error
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list):
         raise ValueError(f"Proposals file at {path} is missing a 'proposals' list.")
-    return [AutomationProposal.from_dict(entry) for entry in data["proposals"]]
+    proposals = [AutomationProposal.from_dict(entry) for entry in data["proposals"]]
+    ids = [proposal.proposal_id for proposal in proposals]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Proposal queue contains duplicate proposal identifiers.")
+    return proposals
 
 
 def save_proposals(
@@ -492,7 +525,7 @@ def save_proposals(
     proposals: Iterable[AutomationProposal],
     *,
     resolve_path: bool = True,
-    expected_identity: tuple[int, int] | None = None,
+    expected_identity: tuple[int, int, str] | None = None,
 ) -> None:
     """Persist proposals to ``path`` as JSON, creating parent dirs as needed."""
     if resolve_path:

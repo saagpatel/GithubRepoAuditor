@@ -240,6 +240,46 @@ def test_expected_digest_rejects_missing_or_malformed_queue(
     assert capsys.readouterr().err
 
 
+def test_malformed_queue_without_digest_exits_nonzero(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    queue = tmp_path / "pending-proposals.json"
+    queue.write_text("not json")
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, tmp_path, "--execute-proposals")
+    assert exc.value.code == 2
+    assert "malformed proposals file" in capsys.readouterr().err.lower()
+
+
+def test_digest_execution_cannot_be_combined_with_approval(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    record_approval(queue, proposal)
+    receipt_before = read_approval_receipt(queue, proposal.proposal_id)
+    queue.write_text(queue.read_text() + " ")
+    queue_before = queue.read_bytes()
+    stale_digest = hashlib.sha256(queue_before[:-1]).hexdigest()
+
+    with pytest.raises(SystemExit) as exc:
+        _run(
+            monkeypatch,
+            tmp_path,
+            "--execute-proposals",
+            "--approve-proposal",
+            proposal.proposal_id,
+            "--expected-proposals-sha256",
+            stale_digest,
+        )
+
+    assert exc.value.code == 2
+    assert "sole selected operation" in capsys.readouterr().err
+    assert queue.read_bytes() == queue_before
+    assert read_approval_receipt(queue, proposal.proposal_id) == receipt_before
+
+
 @pytest.mark.parametrize("apply", [False, True])
 def test_expected_digest_cli_failure_is_nonzero(
     monkeypatch, tmp_path, capsys, apply

@@ -52,6 +52,7 @@ from github_repo_auditor.automation_proposals import (
     proposal_queue_lock,
     proposal_queue_identity,
     parse_proposals_bytes,
+    require_available_approval,
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
@@ -126,6 +127,7 @@ def build_context_pr_plan(
         pr_body=pr_body,
         apply_change=partial(write_managed_context_block, project),
         has_git=project.identity.has_git,
+        repo_full_name=project.identity.repo_full_name,
     )
 
 
@@ -294,6 +296,9 @@ def _execute_approved_proposals_locked(
         # for that proposal, and the loop continues.
         try:
             require_recorded_approval(proposals_path, proposal, queue_key=queue_key)
+            require_available_approval(
+                proposals_path, proposal.proposal_id, queue_key=queue_key
+            )
             preflight = _preflight_proposal(
                 proposal, project, snapshot=snapshot, workspace_root=workspace_root
             )

@@ -46,6 +46,10 @@ class FakeRunner:
     def __call__(self, args: list[str], cwd: Path) -> CommandResult:
         self.calls.append((list(args), cwd))
         key = tuple(args[:2])
+        if key == ("git", "remote"):
+            return self._results.get(
+                key, CommandResult(0, "git@github.com:owner/Repo.git\n", "")
+            )
         return self._results.get(key, CommandResult(returncode=0, stdout="", stderr=""))
 
     @property
@@ -75,6 +79,7 @@ def _plan(tmp_path: Path, applied: list[Path], **overrides) -> ExecutionPlan:
         pr_body="Automated context improvement.",
         apply_change=lambda path: applied.append(path),
         has_git=True,
+        repo_full_name="owner/Repo",
     )
     defaults.update(overrides)
     return ExecutionPlan(**defaults)
@@ -96,6 +101,27 @@ def test_context_pr_requires_approved_proposal(tmp_path: Path) -> None:
     with pytest.raises(ProposalApprovalError):
         execute_context_pr(pending, _plan(tmp_path, []), dry_run=False, runner=runner)
     assert runner.calls == []  # nothing ran
+
+
+def test_context_pr_rejects_changed_push_destination_before_mutation(
+    tmp_path: Path,
+) -> None:
+    applied = []
+    runner = FakeRunner(
+        {("git", "remote"): CommandResult(0, "git@github.com:other/Repo.git\n")}
+    )
+    result = execute_context_pr(
+        _approved(),
+        _plan(tmp_path, applied),
+        dry_run=False,
+        runner=runner,
+    )
+    assert result.outcome == "failed"
+    assert "push destination" in result.detail
+    assert applied == []
+    assert runner.command_args == [
+        ["git", "remote", "get-url", "--push", "--all", "origin"]
+    ]
 
 
 def test_executors_reject_approval_for_a_different_action(tmp_path: Path) -> None:
@@ -245,8 +271,11 @@ def test_context_pr_skips_dirty_worktree(tmp_path: Path) -> None:
     assert result.outcome == "skipped"
     assert "dirty" in result.detail
     assert applied == []  # change never applied
-    # Only the read-only status check ran; no mutating commands.
-    assert runner.command_args == [["git", "status", "--porcelain"]]
+    # Local remote configuration and git status are read-only checks.
+    assert runner.command_args == [
+        ["git", "remote", "get-url", "--push", "--all", "origin"],
+        ["git", "status", "--porcelain"],
+    ]
 
 
 def test_context_pr_skips_when_no_git(tmp_path: Path) -> None:
@@ -274,8 +303,11 @@ def test_context_pr_dry_run_is_default_and_mutates_nothing(tmp_path: Path) -> No
     )  # no dry_run arg
     assert result.outcome == "dry-run"
     assert applied == []
-    # Only the read-only dirty check ran; planned commands are reported, not run.
-    assert runner.command_args == [["git", "status", "--porcelain"]]
+    # Only read-only destination and dirty checks ran; no planned commands ran.
+    assert runner.command_args == [
+        ["git", "remote", "get-url", "--push", "--all", "origin"],
+        ["git", "status", "--porcelain"],
+    ]
     assert any("gh pr create" in cmd for cmd in result.commands)
     assert any("checkout -b auto/context-repo" in cmd for cmd in result.commands)
 
@@ -297,6 +329,7 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
 
     cmds = runner.command_args
     assert cmds == [
+        ["git", "remote", "get-url", "--push", "--all", "origin"],
         ["git", "status", "--porcelain"],
         ["git", "checkout", "-b", "auto/context-repo"],
         ["git", "add", "-A"],
@@ -306,6 +339,8 @@ def test_context_pr_apply_runs_full_sequence_and_opens_pr(tmp_path: Path) -> Non
             "gh",
             "pr",
             "create",
+            "--repo",
+            "owner/Repo",
             "--base",
             "main",
             "--head",
@@ -345,6 +380,8 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
 
     def record_runner(args: list[str], cwd: Path) -> CommandResult:
         order.append(" ".join(args[:2]))
+        if args[:3] == ["git", "remote", "get-url"]:
+            return CommandResult(0, "git@github.com:owner/Repo.git\n")
         return CommandResult(0, "")
 
     plan = _plan(tmp_path, [], apply_change=lambda path: order.append("APPLY"))
@@ -386,7 +423,7 @@ def test_catalog_seed_requires_approved(tmp_path: Path) -> None:
         execute_catalog_seed(
             pending,
             catalog_path=tmp_path / "catalog.yaml",
-            seeds={"repo": {"path_confidence": "high"}},
+            seeds={"Repo": {"path_confidence": "high"}},
             dry_run=False,
         )
 
@@ -396,19 +433,43 @@ def test_catalog_seed_dry_run_does_not_write(tmp_path: Path) -> None:
     result = execute_catalog_seed(
         _approved(ACTION_CATALOG_SEED),
         catalog_path=catalog,
-        seeds={"repo": {"path_confidence": "high"}},
+        seeds={"Repo": {"path_confidence": "high"}},
     )  # dry_run defaults True
     assert result.outcome == "dry-run"
     assert not catalog.exists()
 
 
+@pytest.mark.parametrize(
+    "seeds",
+    [
+        {"Other": {"owner": "d"}},
+        {"Repo": {"owner": "d"}, "Other": {"owner": "d"}},
+    ],
+)
+def test_catalog_seed_rejects_unapproved_seed_keys_before_callback(
+    tmp_path: Path, seeds
+) -> None:
+    callback_calls = []
+    catalog = tmp_path / "catalog.yaml"
+    with pytest.raises(AutomationExecutionError, match="approved catalog target"):
+        execute_catalog_seed(
+            _approved(ACTION_CATALOG_SEED),
+            catalog_path=catalog,
+            seeds=seeds,
+            dry_run=False,
+            before_mutation=lambda: callback_calls.append("mutation"),
+        )
+    assert callback_calls == []
+    assert not catalog.exists()
+
+
 def test_catalog_seed_apply_writes_only_missing_fields(tmp_path: Path) -> None:
     catalog = tmp_path / "catalog.yaml"
-    catalog.write_text("repos:\n  repo:\n    purpose: existing\n")
+    catalog.write_text("repos:\n  Repo:\n    purpose: existing\n")
     result = execute_catalog_seed(
         _approved(ACTION_CATALOG_SEED),
         catalog_path=catalog,
-        seeds={"repo": {"path_confidence": "high", "purpose": "should-not-overwrite"}},
+        seeds={"Repo": {"path_confidence": "high", "purpose": "should-not-overwrite"}},
         dry_run=False,
     )
     assert result.outcome == "applied"
