@@ -1,6 +1,7 @@
 """Offline contracts for GitHub identity, Git transport, and filter guards."""
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +21,19 @@ from github_repo_auditor.git_transport_identity import (
     observe_remote_transports,
     require_unsuppressed_source_git,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_transport_environment(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("GIT_") or key in {
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "CURL_CA_BUNDLE",
+            "CURL_SSL_BACKEND",
+            "SSLKEYLOGFILE",
+        }:
+            monkeypatch.delenv(key)
 
 
 @pytest.mark.parametrize("value", ["1", "18446744073709551615"])
@@ -202,7 +216,6 @@ def test_transport_observation_refuses(config, rewritten):
 
 
 def test_source_environment_overrides_refused(monkeypatch):
-    import os
 
     for key in list(os.environ):
         if key.startswith("GIT_"):
@@ -289,7 +302,6 @@ def test_ssh_is_not_publication_evidence():
 def test_real_git_https_policy_and_push_default(
     tmp_path, monkeypatch, setting, allowed
 ):
-    import os
     import subprocess
 
     for key in list(os.environ):
@@ -361,7 +373,6 @@ def test_matching_push_url_also_needs_verification():
     ],
 )
 def test_transport_refuses_effective_trust_overrides(tmp_path, monkeypatch, key):
-    import os
     import subprocess
 
     for name in list(os.environ):

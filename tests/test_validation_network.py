@@ -485,3 +485,27 @@ def test_cursor_placeholders_never_hide_scope_or_order_errors(relation, query):
     with pytest.raises(ValueError):
         fetch_bound_pages(get, URL, PARAMS, pagination="cursor")
     assert calls == [URL]
+
+
+@pytest.mark.parametrize(
+    "mode,relation,locator",
+    [
+        ("page", "prev", "page=1"),
+        ("cursor", "prev", "before=back"),
+        *(
+            ("page", relation, "page=0")
+            for relation in ("first", "last", "next", "prev")
+        ),
+    ],
+)
+def test_first_forward_page_refuses_incomplete_or_zero_links(mode, relation, locator):
+    calls = []
+
+    def get(url, params, *, stream):
+        calls.append(url)
+        link = f'<{URL}?state=open&per_page=100&hide_secret=true&{locator}>; rel="{relation}"'
+        return response([1], link=link)
+
+    with pytest.raises(ValueError):
+        fetch_bound_pages(get, URL, PARAMS, pagination=mode)
+    assert calls == [URL]

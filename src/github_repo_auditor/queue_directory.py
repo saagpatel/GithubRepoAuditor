@@ -41,6 +41,7 @@ def _canonical_parent(path: Path) -> Path:
 
 @contextmanager
 def pin_queue_directory(path: Path, expected: object = None):
+    """Pin directory identity for observation. Writes require require_queue_pin."""
     _require_leaf(path)
     if expected is not None and not valid_local_identity(expected):
         raise ValueError("Invalid proposal output identity.")
@@ -89,14 +90,24 @@ def verify_queue_directory(path: Path) -> None:
 def verify_pinned_queue_directory() -> None:
     pin = _PIN.get()
     if pin is not None:
-        verify_queue_directory(pin[0] / "pending-proposals.json")
+        require_queue_pin(pin[0] / "pending-proposals.json")
+
+
+def require_observation_pin(path: Path) -> None:
+    pin = _PIN.get()
+    if pin is None or path.parent != pin[0]:
+        raise ValueError("Proposal access requires a pinned queue directory.")
+    verify_queue_directory(path)
 
 
 def require_queue_pin(path: Path) -> None:
-    pin = _PIN.get()
-    if pin is None or path.parent != pin[0]:
-        raise ValueError("Proposal execution requires a pinned queue directory.")
-    verify_queue_directory(path)
+    """Require verified write support as well as a current physical pin."""
+    from github_repo_auditor.replacement_metadata import (
+        require_verified_replacement_support,
+    )
+
+    require_observation_pin(path)
+    require_verified_replacement_support()
 
 
 def queue_location(path: Path) -> tuple[str | Path, int | None]:

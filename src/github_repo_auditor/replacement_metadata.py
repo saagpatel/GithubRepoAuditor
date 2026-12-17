@@ -91,6 +91,8 @@ def _darwin_acl_text(libc: ctypes.CDLL, fd: int) -> bytes | None:
         if not text:
             raise OSError("Could not serialize file ACL.")
         try:
+            if not 0 <= length.value <= 1024 * 1024:
+                raise OSError("File ACL exceeds the verification limit.")
             return ctypes.string_at(text, length.value)
         finally:
             free(text)
@@ -113,18 +115,29 @@ def _darwin_xattrs(libc: ctypes.CDLL, fd: int) -> dict[bytes, bytes]:
     )
     getter.restype = ctypes.c_ssize_t
 
+    remaining = 16 * 1024 * 1024
+
     def read(call, *args):
+        nonlocal remaining
         size = call(*args, None, 0, *(() if call is listing else (0,)), 0)
-        if size < 0 or size > 16 * 1024 * 1024:
+        if size < 0 or size > remaining:
             raise OSError("Could not safely read file attributes.")
+        remaining -= size
         buffer = ctypes.create_string_buffer(size)
         actual = call(*args, buffer, size, *(() if call is listing else (0,)), 0)
         if actual != size:
             raise OSError("File attributes changed during replacement.")
         return buffer.raw[:size]
 
-    names = read(listing, fd).split(b"\0")
-    return {name: read(getter, fd, name) for name in names if name}
+    raw = read(listing, fd)
+    if not raw:
+        return {}
+    if not raw.endswith(b"\0") or raw.count(b"\0") > 1024:
+        raise OSError("Invalid or oversized file attribute list.")
+    names = raw[:-1].split(b"\0")
+    if not all(names) or len(set(names)) != len(names):
+        raise OSError("Ambiguous file attribute list.")
+    return {name: read(getter, fd, name) for name in names}
 
 
 def _copy_darwin_attributes(source: int, destination: int) -> None:

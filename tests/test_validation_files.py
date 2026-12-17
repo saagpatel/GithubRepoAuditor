@@ -18,6 +18,7 @@ from github_repo_auditor.queue_directory import (
     pin_queue_directory,
     queue_location,
     require_queue_pin,
+    require_observation_pin,
     verify_queue_directory,
 )
 from github_repo_auditor.replacement_metadata import (
@@ -60,7 +61,12 @@ def test_queue_pin_tracks_original_directory(tmp_path: Path):
         assert name == path.name and fd is not None
         assert os.path.samestat(os.fstat(fd), parent.stat())
         with pin_queue_directory(path, expected):
-            require_queue_pin(path)
+            require_observation_pin(path)
+            if sys.platform == "darwin":
+                require_queue_pin(path)
+            else:
+                with pytest.raises(OSError):
+                    require_queue_pin(path)
         with pytest.raises(ValueError), pin_queue_directory(parent.parent / path.name):
             pytest.fail("nested directory change")
         with pytest.raises(ValueError), pin_queue_directory(path, {}):
@@ -307,7 +313,7 @@ def test_queue_pin_rechecks_volume_ownership(tmp_path, monkeypatch):
     assert queue_location(path) == (path, None)
     allowed = True
     with pin_queue_directory(path):
-        require_queue_pin(path)
+        require_observation_pin(path)
         pinned = seen[-1]
         allowed = False
         for op in (verify_queue_directory, require_queue_pin, queue_location):
@@ -329,7 +335,72 @@ def test_non_darwin_queue_observation_does_not_require_replacement_support(
 
     monkeypatch.setattr(metadata, "sys", SimpleNamespace(platform="linux"))
     with pin_queue_directory(path):
-        require_queue_pin(path)
+        from github_repo_auditor.queue_directory import verify_pinned_queue_directory
+
+        require_observation_pin(path)
+        with pytest.raises(OSError):
+            require_queue_pin(path)
+        with pytest.raises(OSError):
+            verify_pinned_queue_directory()
         with pytest.raises(OSError):
             metadata.require_verified_replacement_support()
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "names", [b"a\x00b\x00", b"a\x00a\x00", b"missing", b"x\x00" * 1025, b"\x00"]
+)
+def test_attribute_budget_rejects_before_allocating_excess(names, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from github_repo_auditor import replacement_metadata as metadata
+
+    reads = []
+
+    def listing(fd, buf, size, options):
+        if buf is not None:
+            buf.raw = names
+        return len(names)
+
+    def getter(fd, name, buf, size, position, options):
+        if buf is not None:
+            reads.append(name)
+        return 8 * 1024 * 1024
+
+    allocations = []
+    allocate = ctypes.create_string_buffer
+
+    def tracked(size):
+        allocations.append(size)
+        return allocate(size)
+
+    monkeypatch.setattr(ctypes, "create_string_buffer", tracked)
+    with pytest.raises(OSError):
+        metadata._darwin_xattrs(
+            SimpleNamespace(flistxattr=listing, fgetxattr=getter), 42
+        )
+    assert sum(allocations) <= 16 * 1024 * 1024
+    assert reads == ([b"a"] if names == b"a\x00b\x00" else [])
+
+
+@pytest.mark.parametrize("size", [-1, 1024 * 1024 + 1])
+def test_acl_length_checked_before_read(size, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from github_repo_auditor import replacement_metadata as metadata
+
+    released = []
+
+    def text(acl, length):
+        length._obj.value = size
+        return 2
+
+    libc = SimpleNamespace(
+        acl_get_fd_np=lambda *a: 1,
+        acl_to_text=text,
+        acl_free=lambda p: released.append(p),
+    )
+    monkeypatch.setattr(ctypes, "string_at", lambda *a: pytest.fail("unsafe length"))
+    with pytest.raises(OSError, match="verification limit"):
+        metadata._darwin_acl_text(libc, 42)
+    assert released == [2, 1]

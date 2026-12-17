@@ -96,6 +96,8 @@ def fetch_bound_pages(
                 )
                 if not match or match[2] in links:
                     raise ValueError("Bound GitHub pagination is malformed.")
+                if page == 1 and match[2] == "prev":
+                    raise ValueError("Initial GitHub page advertises earlier results.")
                 if any(ord(c) <= 32 or ord(c) == 127 for c in match[1]):
                     raise ValueError("Invalid GitHub pagination URL.")
                 target = urlsplit(match[1])
@@ -130,7 +132,7 @@ def fetch_bound_pages(
                     raw = locator.get("page", ["1"])[0]
                     if (
                         set(locator) - {"page"}
-                        or not raw.isdigit()
+                        or not re.fullmatch(r"[1-9][0-9]{0,3}", raw)
                         or str(int(raw)) != raw
                     ):
                         raise ValueError("Bound GitHub page number is invalid.")
