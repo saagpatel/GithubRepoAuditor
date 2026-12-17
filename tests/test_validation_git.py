@@ -28,7 +28,9 @@ from github_repo_auditor.git_transport_identity import (
 @pytest.fixture(autouse=True)
 def isolated_transport_environment(monkeypatch):
     for key in list(os.environ):
-        if key.startswith("GIT_") or key in {
+        if key.startswith("GIT_") or key.upper() in {
+            "HTTPS_PROXY",
+            "ALL_PROXY",
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
             "CURL_CA_BUNDLE",
@@ -507,3 +509,36 @@ def test_native_git_rejects_excessive_remote_configuration(tmp_path, monkeypatch
         )
     with pytest.raises(ValueError, match="inspection limit"):
         observe_remote_transports(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "Https_Proxy",
+        "All_Proxy",
+    ],
+)
+def test_git_rejects_ambient_proxy(tmp_path, monkeypatch, key):
+    read = isolated_git(tmp_path, monkeypatch)
+    assert read("init", "-q")[0] == 0
+    assert (
+        read("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
+        == 0
+    )
+    assert set(observe_remote_transports(tmp_path)) == {"origin"}
+    monkeypatch.setenv(key, "https://example.invalid")
+    with pytest.raises(ValueError, match="environment"):
+        observe_remote_transports(tmp_path)
+
+
+def test_identity_refuses_tls_logging_outside_origin_pin(monkeypatch, tmp_path):
+    run, calls = response_runner({"id": 123, "full_name": "fixture/example"})
+    monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "forbidden"))
+    with pytest.raises(ValueError, match="identity"):
+        github_repository_id("fixture/example", tmp_path, run)
+    assert calls == []
+    assert not list(tmp_path.iterdir())

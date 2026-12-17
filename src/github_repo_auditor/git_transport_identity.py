@@ -26,8 +26,9 @@ _URL = re.compile(
 _OVERRIDE = {"vcs", "receivepack", "uploadpack", "proxy", "proxyauthmethod"}
 
 
-def require_unsuppressed_source_git() -> None:
+def require_unsuppressed_source_git() -> dict[str, str]:
     """Source observations must include the operator's effective Git configuration."""
+    snapshot = dict(os.environ)
     overrides = {
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
@@ -35,10 +36,13 @@ def require_unsuppressed_source_git() -> None:
         "CURL_SSL_BACKEND",
         "SSLKEYLOGFILE",
     }
-    if overrides.intersection(os.environ) or any(
-        key.startswith("GIT_") and key != "GIT_PAGER" for key in os.environ
+    if overrides.intersection(snapshot) or any(
+        (key.startswith("GIT_") and key != "GIT_PAGER")
+        or key.upper() in {"HTTPS_PROXY", "ALL_PROXY"}
+        for key in snapshot
     ):
         raise ValueError("Git environment overrides are not supported.")
+    return snapshot
 
 
 def github_transport_slug(url: str) -> str:
@@ -102,17 +106,16 @@ def _bounded_output(
 
 
 class _Reader(Protocol):
-    def __call__(self, *args: str, max_bytes: int) -> tuple[int, bytes]: ...
+    def __call__(self, *args: str, max_bytes: int) -> tuple[int, bytes]:
+        raise NotImplementedError
 
 
 def observe_remote_transports(
     repo_root: Path, *, timeout: int = 5
 ) -> dict[str, RemoteTransport]:
     """Use one bounded, network-disabled reader for all transport evidence."""
-    require_unsuppressed_source_git()
-    env = {
-        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
-    }
+    snapshot = require_unsuppressed_source_git()
+    env = {key: value for key, value in snapshot.items() if not key.startswith("GIT_")}
     env.update(
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_NO_LAZY_FETCH="1",

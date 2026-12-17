@@ -533,3 +533,40 @@ def test_staging_parent_and_successful_move(tmp_path):
         os.rename("replacement", installed, src_dir_fd=directory)
     assert list(tmp_path.iterdir()) == [installed]
     assert installed.read_bytes() == b"installed"
+
+
+@pytest.mark.parametrize(
+    "change", ["unchanged", "substitute", "opened-substitute", "occupied"]
+)
+def test_staging_open_failure_preserves_foreign_entries(tmp_path, monkeypatch, change):
+    import errno
+
+    original = os.open
+    observed = []
+
+    def opening(path, flags, *args, **kwargs):
+        if str(path).startswith(".replacement-"):
+            stage = tmp_path / path
+            observed.append(stage)
+            if change in ("substitute", "opened-substitute"):
+                stage.rename(tmp_path / "saved")
+                stage.mkdir(mode=0o700)
+                if change == "opened-substitute":
+                    return original(path, flags, *args, **kwargs)
+            if change == "occupied":
+                (stage / "other").write_bytes(b"keep")
+            raise OSError(errno.EMFILE, "synthetic open failure")
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+    with pytest.raises(OSError) as exc, private_replacement_file(tmp_path):
+        pytest.fail("staging must fail")
+    (stage,) = observed
+    if change == "unchanged":
+        assert exc.value.errno == errno.EMFILE
+        assert not list(tmp_path.iterdir())
+    elif change == "occupied":
+        assert (stage / "other").read_bytes() == b"keep"
+    else:
+        assert stage.is_dir() and (tmp_path / "saved").is_dir()
+        assert not list(stage.iterdir())

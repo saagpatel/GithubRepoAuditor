@@ -80,6 +80,18 @@ class BoundGitHubSession(requests.Session):
 
     def send(self, request, **kwargs):
         validate_github_url(request.url)
+        # urllib3 reads the key log independently of Requests' trust_env.
+        if "SSLKEYLOGFILE" in os.environ:
+            raise BoundOriginViolation("Bound refresh forbids TLS key logging.")
+        if (
+            self.trust_env
+            or self.proxies
+            or kwargs.get("proxies")
+            or self.cert
+            or kwargs.get("cert")
+        ):
+            raise BoundOriginViolation("Bound refresh requires direct TLS.")
+        kwargs["proxies"] = {}
         kwargs["allow_redirects"] = False
         kwargs["verify"] = True
         # Check status before Requests can materialize even a redirect body.

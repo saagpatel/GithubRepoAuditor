@@ -313,9 +313,31 @@ def private_replacement_file_at(parent_fd: int):
     require_private_access(parent_fd, directory=True, parent=True)
     name = ".replacement-" + secrets.token_hex(16)
     os.mkdir(name, mode=0o700, dir_fd=parent_fd)
-    directory_fd = os.open(
-        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-    )
+    created = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if (
+        not stat.S_ISDIR(created.st_mode)
+        or created.st_uid != os.getuid()
+        or stat.S_IMODE(created.st_mode) & 0o077
+    ):
+        raise OSError("Unsafe replacement staging directory.")
+    try:
+        directory_fd = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+    except OSError:
+        # Even descriptor exhaustion permits a relative stat and rmdir.
+        # Never clean up a substituted name, or recurse through its contents.
+        require_private_access(parent_fd, directory=True, parent=True)
+        named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if _identity(named) == _identity(created):
+            os.rmdir(name, dir_fd=parent_fd)
+        raise
+    try:
+        if _identity(os.fstat(directory_fd)) != _identity(created):
+            raise OSError("Replacement staging entry changed.")
+    except BaseException:
+        os.close(directory_fd)
+        raise
     fd = None
     try:
         require_private_access(directory_fd, directory=True)

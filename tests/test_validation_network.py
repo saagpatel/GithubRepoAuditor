@@ -574,3 +574,29 @@ def test_literal_comma_inside_fixed_filter(bad):
     else:
         assert fetch_bound_pages(get, URL, params) == [1, 2]
         assert calls == [(URL, params), (target.replace(",", "%2C"), {})]
+
+
+@pytest.mark.parametrize(
+    "change", ["keylog", "proxy", "session-proxy", "client-cert", "trust-env"]
+)
+def test_dispatch_rechecks_tls_policy(monkeypatch, tmp_path, change):
+    monkeypatch.delenv("SSLKEYLOGFILE", raising=False)
+    with github.BoundGitHubSession() as session:
+        adapter = session.get_adapter(URL)
+        monkeypatch.setattr(
+            adapter, "send", lambda *a, **kw: pytest.fail("unexpected dispatch")
+        )
+        options = {}
+        if change == "keylog":
+            monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "forbidden"))
+        elif change == "proxy":
+            options["proxies"] = {"https": "https://example.invalid"}
+        elif change == "session-proxy":
+            session.proxies["https"] = "https://example.invalid"
+        elif change == "client-cert":
+            options["cert"] = "fixture"
+        else:
+            session.trust_env = True
+        with pytest.raises(github.BoundOriginViolation):
+            session.get(URL, **options)
+        assert not list(tmp_path.iterdir())
