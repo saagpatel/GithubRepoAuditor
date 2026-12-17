@@ -509,3 +509,22 @@ def test_first_forward_page_refuses_incomplete_or_zero_links(mode, relation, loc
     with pytest.raises(ValueError):
         fetch_bound_pages(get, URL, PARAMS, pagination=mode)
     assert calls == [URL]
+
+
+@pytest.mark.parametrize("next_page", [True, False])
+def test_empty_last_matches_the_initial_cursor_only(next_page):
+    url = URL + "?state=open&per_page=100&hide_secret=true"
+    link = f'<{url}&after=>; rel="last"'
+    if next_page:
+        link += f', <{url}&after=more>; rel="next"'
+
+    def collect():
+        return fetch_bound_pages(
+            lambda *a, **k: response([1], link=link), URL, PARAMS, pagination="cursor"
+        )
+
+    if next_page:
+        with pytest.raises(ValueError):
+            collect()
+    else:
+        assert collect() == [1]

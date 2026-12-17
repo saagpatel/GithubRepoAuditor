@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import asyncio
+import threading
+from dataclasses import dataclass
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -14,7 +17,40 @@ from github_repo_auditor.local_identity import (
 )
 from github_repo_auditor.replacement_metadata import require_ownership_mount
 
-_PIN = ContextVar("proposal_queue_directory", default=None)
+
+def _task():
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+@dataclass
+class _QueuePin:
+    parent: Path
+    fd: int
+    identity: dict[str, int | str]
+    pid: int
+    thread: threading.Thread
+    task: object
+    active: bool = True
+
+
+_PIN: ContextVar[_QueuePin | None] = ContextVar(
+    "proposal_queue_directory", default=None
+)
+
+
+def _current_pin() -> _QueuePin | None:
+    pin = _PIN.get()
+    if pin is not None and (
+        not pin.active
+        or pin.pid != os.getpid()
+        or pin.thread is not threading.current_thread()
+        or pin.task is not _task()
+    ):
+        raise ValueError("Expired or foreign proposal directory pin.")
+    return pin
 
 
 def parse_output_identity(value: str) -> dict[str, int | str]:
@@ -46,12 +82,12 @@ def pin_queue_directory(path: Path, expected: object = None):
     if expected is not None and not valid_local_identity(expected):
         raise ValueError("Invalid proposal output identity.")
     parent = _canonical_parent(path)
-    existing = _PIN.get()
+    existing = _current_pin()
     if existing is not None:
-        if existing[0] != parent:
+        if existing.parent != parent:
             raise ValueError("A different proposal directory is already pinned.")
         verify_queue_directory(path)
-        if expected is not None and existing[2] != expected:
+        if expected is not None and existing.identity != expected:
             raise ValueError("Proposal output identity changed.")
         yield
         return
@@ -64,38 +100,45 @@ def pin_queue_directory(path: Path, expected: object = None):
             expected is not None and identity != expected
         ):
             raise ValueError("Proposal output identity changed or is unavailable.")
-        token = _PIN.set((parent, fd, identity))
+        pin = _QueuePin(
+            parent, fd, identity, os.getpid(), threading.current_thread(), _task()
+        )
+        token = _PIN.set(pin)
         verify_queue_directory(path)
         yield
     finally:
-        if token is not None:
-            _PIN.reset(token)
-        os.close(fd)
+        try:
+            if token is not None:
+                # Copies share the lease, even when they retain this ContextVar.
+                pin.active = False
+                _PIN.reset(token)
+        finally:
+            os.close(fd)
 
 
 def verify_queue_directory(path: Path) -> None:
     _require_leaf(path)
-    pin = _PIN.get()
+    pin = _current_pin()
     if pin is not None:
-        if path.parent != pin[0]:
+        if path.parent != pin.parent:
             raise ValueError("A different proposal directory is already pinned.")
-        require_ownership_mount(pin[1])
+        require_ownership_mount(pin.fd)
         if (
-            local_project_identity(str(pin[0])) != pin[2]
-            or _descriptor_identity(pin[1]) != pin[2]
+            local_project_identity(str(pin.parent)) != pin.identity
+            or _descriptor_identity(pin.fd) != pin.identity
         ):
             raise ValueError("Proposal output directory identity changed.")
 
 
 def verify_pinned_queue_directory() -> None:
-    pin = _PIN.get()
+    pin = _current_pin()
     if pin is not None:
-        require_queue_pin(pin[0] / "pending-proposals.json")
+        require_queue_pin(pin.parent / "pending-proposals.json")
 
 
 def require_observation_pin(path: Path) -> None:
-    pin = _PIN.get()
-    if pin is None or path.parent != pin[0]:
+    pin = _current_pin()
+    if pin is None or path.parent != pin.parent:
         raise ValueError("Proposal access requires a pinned queue directory.")
     verify_queue_directory(path)
 
@@ -111,18 +154,19 @@ def require_queue_pin(path: Path) -> None:
 
 
 def queue_location(path: Path) -> tuple[str | Path, int | None]:
+    """Borrow the descriptor for synchronous use inside the owning scope only."""
     _require_leaf(path)
-    pin = _PIN.get()
+    pin = _current_pin()
     if pin is not None:
         verify_queue_directory(path)
-        return path.name, pin[1]
+        return path.name, pin.fd
     return path, None
 
 
 def output_identity(path: Path) -> dict[str, int | str]:
     _require_leaf(path)
-    pin = _PIN.get()
+    pin = _current_pin()
     if pin is not None:
         verify_queue_directory(path)
-        return dict(pin[2])
+        return dict(pin.identity)
     return local_project_identity(str(_canonical_parent(path)))

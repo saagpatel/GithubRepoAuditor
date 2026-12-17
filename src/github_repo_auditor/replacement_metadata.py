@@ -309,7 +309,7 @@ def verify_replacement_metadata(
 @contextmanager
 def private_replacement_file_at(parent_fd: int):
     """Stage inside a private directory relative to the pinned parent."""
-    require_ownership_mount(parent_fd)
+    require_private_access(parent_fd, directory=True, parent=True)
     name = ".replacement-" + secrets.token_hex(16)
     os.mkdir(name, mode=0o700, dir_fd=parent_fd)
     directory_fd = os.open(
@@ -327,12 +327,29 @@ def private_replacement_file_at(parent_fd: int):
         require_private_access(fd, directory=False)
         yield fd, directory_fd
     finally:
-        if fd is not None:
-            os.close(fd)
+        try:
+            require_private_access(parent_fd, directory=True, parent=True)
+            require_private_access(directory_fd, directory=True)
+
+            def verify_name(parent: int, leaf: str, opened: int) -> None:
+                named = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                if not os.path.samestat(named, os.fstat(opened)):
+                    raise OSError("Replacement staging entry changed.")
+
+            verify_name(parent_fd, name, directory_fd)
+            if fd is not None:
+                try:
+                    verify_name(directory_fd, "replacement", fd)
+                except FileNotFoundError:
+                    # Publication already moved this entry into place.
+                    pass
+                else:
+                    os.unlink("replacement", dir_fd=directory_fd)
+            verify_name(parent_fd, name, directory_fd)
+            os.rmdir(name, dir_fd=parent_fd)
+        finally:
             try:
-                os.unlink("replacement", dir_fd=directory_fd)
-            except FileNotFoundError:
-                # The staged entry may already have been moved into place.
-                pass
-        os.close(directory_fd)
-        os.rmdir(name, dir_fd=parent_fd)
+                if fd is not None:
+                    os.close(fd)
+            finally:
+                os.close(directory_fd)

@@ -66,7 +66,7 @@ def fetch_bound_pages(
     total_bytes = 0
     page, last_page, next_url = 1, None, url
     seen_cursors = set()
-    current_cursor = None
+    current_cursor = ()  # Normalized initial after=, distinct from unknown last.
     last_cursor = None
     while page <= 1000:
         maximum = min(16 * 1024 * 1024, 64 * 1024 * 1024 - total_bytes)

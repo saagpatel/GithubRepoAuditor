@@ -404,3 +404,90 @@ def test_acl_length_checked_before_read(size, monkeypatch):
     with pytest.raises(OSError, match="verification limit"):
         metadata._darwin_acl_text(libc, 42)
     assert released == [2, 1]
+
+
+def test_queue_scope_cannot_be_replayed_on_reused_descriptor(tmp_path):
+    import contextvars
+    from github_repo_auditor.queue_directory import (
+        output_identity,
+        verify_pinned_queue_directory,
+    )
+
+    path = tmp_path.resolve() / "queue"
+    with pin_queue_directory(path):
+        saved = contextvars.copy_context()
+        _, fd = queue_location(path)
+    # Reserve the same number without closing or overwriting any unrelated fd.
+    with pin_queue_directory(path):
+        _, live = queue_location(path)
+        assert live == fd
+        for operation in (
+            lambda: queue_location(path),
+            lambda: require_queue_pin(path),
+            lambda: verify_queue_directory(path),
+            lambda: output_identity(path),
+            verify_pinned_queue_directory,
+        ):
+            with pytest.raises(ValueError, match="Expired"):
+                saved.run(operation)
+        require_observation_pin(path)
+        assert os.path.samestat(os.fstat(live), tmp_path.stat())
+
+
+def test_queue_scope_cannot_be_inherited_by_other_workers(tmp_path):
+    import asyncio
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path.resolve() / "queue"
+
+    def foreign():
+        with pytest.raises(ValueError, match="foreign"):
+            queue_location(path)
+        with pytest.raises(ValueError, match="foreign"), pin_queue_directory(path):
+            pytest.fail("foreign scope accepted")
+
+    async def worker():
+        foreign()
+
+    async def run():
+        with pin_queue_directory(path):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(contextvars.copy_context().run, foreign).result(timeout=5)
+            await asyncio.create_task(worker())
+            require_observation_pin(path)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("target", ["directory", "file"])
+def test_cleanup_never_removes_a_substituted_entry(tmp_path, target):
+    with pytest.raises(OSError, match="staging entry changed"):
+        with private_replacement_file(tmp_path) as (fd, directory):
+            (stage,) = tmp_path.iterdir()
+            victim = stage if target == "directory" else stage / "replacement"
+            victim.rename(tmp_path / "retained")
+            if target == "directory":
+                victim.mkdir()
+            else:
+                victim.write_bytes(b"unrelated")
+            replacement = victim.stat()
+    assert os.path.samestat(victim.stat(), replacement)
+    assert (tmp_path / "retained").exists()
+    for number in (fd, directory):
+        with pytest.raises(OSError):
+            os.fstat(number)
+
+
+def test_staging_parent_and_successful_move(tmp_path):
+    tmp_path.chmod(0o770)
+    with pytest.raises(OSError), private_replacement_file(tmp_path):
+        pytest.fail("writable parent accepted")
+    assert not list(tmp_path.iterdir())
+    tmp_path.chmod(0o755)
+    installed = tmp_path / "installed"
+    with private_replacement_file(tmp_path) as (fd, directory):
+        os.write(fd, b"installed")
+        os.rename("replacement", installed, src_dir_fd=directory)
+    assert list(tmp_path.iterdir()) == [installed]
+    assert installed.read_bytes() == b"installed"
