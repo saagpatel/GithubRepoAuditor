@@ -109,6 +109,13 @@ def fetch_bound_pages(
                 for key in ("page", "after", "before"):
                     if key in query:
                         locator[key] = query.pop(key)
+                if pagination == "cursor":
+                    # An empty opposite-direction locator is a placeholder.
+                    # Remove only singleton empty cursors so duplicates and
+                    # blank page numbers still fail the scope check below.
+                    for key in ("after", "before"):
+                        if locator.get(key) == [""]:
+                            del locator[key]
                 if (
                     (target.scheme, target.netloc, target.fragment)
                     != (origin.scheme, origin.netloc, "")

@@ -284,3 +284,52 @@ def test_final_check_rechecks_attributes_with_unchanged_stat(tmp_path, monkeypat
         with pytest.raises(OSError, match="access controls changed"):
             verify_replacement_metadata(path, expected)
         assert path.read_bytes() == b"original"
+
+
+def test_queue_pin_rechecks_volume_ownership(tmp_path, monkeypatch):
+    from github_repo_auditor import queue_directory as queues
+
+    path = tmp_path.resolve() / "pending.json"
+    allowed = False
+    seen = []
+
+    def check(fd):
+        assert os.path.samestat(os.fstat(fd), tmp_path.stat())
+        seen.append(fd)
+        if not allowed:
+            raise OSError("volume ownership")
+
+    monkeypatch.setattr(queues, "require_ownership_mount", check)
+    with pytest.raises(OSError, match="volume ownership"), pin_queue_directory(path):
+        pytest.fail("unsafe volume pinned")
+    with pytest.raises(ValueError):
+        require_queue_pin(path)
+    assert queue_location(path) == (path, None)
+    allowed = True
+    with pin_queue_directory(path):
+        require_queue_pin(path)
+        pinned = seen[-1]
+        allowed = False
+        for op in (verify_queue_directory, require_queue_pin, queue_location):
+            with pytest.raises(OSError, match="volume ownership"):
+                op(path)
+            assert seen[-1] == pinned
+        with pytest.raises(OSError), pin_queue_directory(path):
+            pytest.fail("nested pin on changed volume")
+    assert queue_location(path) == (path, None)
+
+
+def test_non_darwin_queue_observation_does_not_require_replacement_support(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor import replacement_metadata as metadata
+
+    path = tmp_path.resolve() / "pending.json"
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(metadata, "sys", SimpleNamespace(platform="linux"))
+    with pin_queue_directory(path):
+        require_queue_pin(path)
+        with pytest.raises(OSError):
+            metadata.require_verified_replacement_support()
+    assert not path.exists()

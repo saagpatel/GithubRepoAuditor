@@ -12,6 +12,7 @@ from github_repo_auditor.local_identity import (
     local_project_identity,
     valid_local_identity,
 )
+from github_repo_auditor.replacement_metadata import require_ownership_mount
 
 _PIN = ContextVar("proposal_queue_directory", default=None)
 
@@ -56,6 +57,7 @@ def pin_queue_directory(path: Path, expected: object = None):
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     token = None
     try:
+        require_ownership_mount(fd)
         identity = _descriptor_identity(fd)
         if not valid_local_identity(identity) or (
             expected is not None and identity != expected
@@ -76,6 +78,7 @@ def verify_queue_directory(path: Path) -> None:
     if pin is not None:
         if path.parent != pin[0]:
             raise ValueError("A different proposal directory is already pinned.")
+        require_ownership_mount(pin[1])
         if (
             local_project_identity(str(pin[0])) != pin[2]
             or _descriptor_identity(pin[1]) != pin[2]

@@ -437,3 +437,51 @@ def test_cursor_collector_starts_forward_without_changing_filters():
     assert fetch_bound_pages(get, URL, options, pagination="cursor") == [1, 2]
     assert calls == [(URL, {**PARAMS, "after": ""}), (next_url, {})]
     assert options == PARAMS
+
+
+def test_cursor_placeholders_on_forward_and_backward_links():
+    prefix = URL + "?state=open&per_page=100&hide_secret=true"
+    calls = []
+
+    def get(url, params, *, stream):
+        calls.append((url, params))
+        assert stream
+        first = f'<{prefix}&after=>; rel="first"'
+        last = f'<{prefix}&after=abc&before=>; rel="last"'
+        if len(calls) == 1:
+            return response(
+                [1], link=f'{first}, <{prefix}&before=&after=abc>; rel="next", {last}'
+            )
+        return response(
+            [2], link=f'{first}, <{prefix}&before=back&after=>; rel="prev", {last}'
+        )
+
+    assert fetch_bound_pages(get, URL, PARAMS, pagination="cursor") == [1, 2]
+    assert calls == [(URL, {**PARAMS, "after": ""}), (prefix + "&after=abc", {})]
+
+
+@pytest.mark.parametrize(
+    "relation,query",
+    [
+        ("next", "after=&before="),
+        ("next", "after=x&after="),
+        ("next", "before=&before=&after=x"),
+        ("next", "after=x&before=y"),
+        ("prev", "after=x&before="),
+        ("first", "after=nonempty"),
+        ("last", "after=unreached"),
+        ("next", "page=&after=x"),
+        ("next", "after=x&state="),
+    ],
+)
+def test_cursor_placeholders_never_hide_scope_or_order_errors(relation, query):
+    calls = []
+
+    def get(url, params, *, stream):
+        calls.append(url)
+        link = f'<{URL}?state=open&per_page=100&hide_secret=true&{query}>; rel="{relation}"'
+        return response([1], link=link)
+
+    with pytest.raises(ValueError):
+        fetch_bound_pages(get, URL, PARAMS, pagination="cursor")
+    assert calls == [URL]
