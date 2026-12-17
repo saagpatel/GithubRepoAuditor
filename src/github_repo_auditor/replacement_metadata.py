@@ -69,13 +69,16 @@ def _identity(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
-def _darwin_acl_text(libc: ctypes.CDLL, fd: int) -> bytes | None:
+def _darwin_acl_bytes(libc: ctypes.CDLL, fd: int) -> bytes | None:
     get_acl = libc.acl_get_fd_np
     get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
     get_acl.restype = ctypes.c_void_p
-    to_text = libc.acl_to_text
-    to_text.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t))
-    to_text.restype = ctypes.c_void_p
+    size = libc.acl_size
+    size.argtypes = (ctypes.c_void_p,)
+    size.restype = ctypes.c_ssize_t
+    export = libc.acl_copy_ext
+    export.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ssize_t)
+    export.restype = ctypes.c_ssize_t
     free = libc.acl_free
     free.argtypes = (ctypes.c_void_p,)
     ctypes.set_errno(0)
@@ -86,16 +89,14 @@ def _darwin_acl_text(libc: ctypes.CDLL, fd: int) -> bytes | None:
             return None
         raise OSError(error, "Could not read file ACL.")
     try:
-        length = ctypes.c_ssize_t()
-        text = to_text(acl, ctypes.byref(length))
-        if not text:
-            raise OSError("Could not serialize file ACL.")
-        try:
-            if not 0 <= length.value <= 1024 * 1024:
-                raise OSError("File ACL exceeds the verification limit.")
-            return ctypes.string_at(text, length.value)
-        finally:
-            free(text)
+        # Text rendering can silently skip entries. Export every ACE.
+        length = size(acl)
+        if not 0 < length <= 1024 * 1024:
+            raise OSError("File ACL outside the verification limit.")
+        buffer = ctypes.create_string_buffer(length)
+        if export(buffer, acl, length) != length:
+            raise OSError("Incomplete file ACL export.")
+        return buffer.raw
     finally:
         free(acl)
 
@@ -150,7 +151,7 @@ def _copy_darwin_attributes(source: int, destination: int) -> None:
     if copy(source, destination, None, 1 | 4) != 0:  # COPYFILE_ACL | COPYFILE_XATTR
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
-    if _darwin_acl_text(libc, source) != _darwin_acl_text(libc, destination):
+    if _darwin_acl_bytes(libc, source) != _darwin_acl_bytes(libc, destination):
         raise OSError("Could not preserve file ACL.")
     if _darwin_xattrs(libc, source) != _darwin_xattrs(libc, destination):
         raise OSError("Could not preserve file attributes.")
@@ -181,7 +182,7 @@ def access_metadata_fingerprint(fd: int) -> str:
     before = os.fstat(fd)
     _require_replaceable(before, fd)
     libc = ctypes.CDLL(None, use_errno=True)
-    acl = _darwin_acl_text(libc, fd)
+    acl = _darwin_acl_bytes(libc, fd)
     attrs = _darwin_xattrs(libc, fd)
     digest = hashlib.sha256(b"ghra-access-metadata-v2\0")
     digest.update(
@@ -213,7 +214,7 @@ def require_private_access(fd: int, *, directory: bool, parent: bool = False) ->
     ):
         raise OSError("Private approval state has unsafe ownership or permissions.")
     if sys.platform == "darwin":
-        if _darwin_acl_text(ctypes.CDLL(None, use_errno=True), fd) is not None:
+        if _darwin_acl_bytes(ctypes.CDLL(None, use_errno=True), fd) is not None:
             raise OSError("Private approval state must not have an ACL.")
     elif hasattr(os, "listxattr"):
         if {"system.posix_acl_access", "system.posix_acl_default"} & set(

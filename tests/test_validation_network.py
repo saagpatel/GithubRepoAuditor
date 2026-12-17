@@ -528,3 +528,49 @@ def test_empty_last_matches_the_initial_cursor_only(next_page):
             collect()
     else:
         assert collect() == [1]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "duplicate",
+        "changed",
+        "extra",
+        "trailing",
+        "broken",
+        "leading",
+        "oversize",
+        "foreign",
+    ],
+)
+def test_literal_comma_inside_fixed_filter(bad):
+    params = {"labels": "bug,docs"}
+    target = URL + "?labels=bug,docs&page=2"
+    link = f'<{target}>; rel="next"'
+    header = {
+        "": link + f', <{target}>; rel="last"',
+        "duplicate": link + ", " + link,
+        "changed": link.replace("docs", "build"),
+        "extra": link.replace("&page", "&labels=bug,docs&page"),
+        "trailing": link + ", ",
+        "leading": ", " + link,
+        "broken": link.replace(">", ""),
+        "oversize": " " * 65536 + link,
+        "foreign": link.replace("api.github.com", "example.invalid"),
+    }[bad]
+    calls = []
+
+    def get(url, params, *, stream):
+        calls.append((url, params))
+        if len(calls) == 1:
+            return response([1], link=header)
+        return response([2])
+
+    if bad:
+        with pytest.raises(ValueError):
+            fetch_bound_pages(get, URL, params)
+        assert calls == [(URL, params)]
+    else:
+        assert fetch_bound_pages(get, URL, params) == [1, 2]
+        assert calls == [(URL, params), (target.replace(",", "%2C"), {})]

@@ -383,27 +383,69 @@ def test_attribute_budget_rejects_before_allocating_excess(names, monkeypatch):
     assert reads == ([b"a"] if names == b"a\x00b\x00" else [])
 
 
-@pytest.mark.parametrize("size", [-1, 1024 * 1024 + 1])
-def test_acl_length_checked_before_read(size, monkeypatch):
+@pytest.mark.parametrize(
+    "size, copied",
+    [(-1, None), (0, None), (1024 * 1024 + 1, None), (92, 91), (92, -1), (92, 93)],
+)
+def test_acl_export_requires_bounded_exact_length(size, copied, monkeypatch):
     import ctypes
     from types import SimpleNamespace
     from github_repo_auditor import replacement_metadata as metadata
 
     released = []
-
-    def text(acl, length):
-        length._obj.value = size
-        return 2
-
     libc = SimpleNamespace(
         acl_get_fd_np=lambda *a: 1,
-        acl_to_text=text,
+        acl_size=lambda acl: size,
+        acl_copy_ext=lambda *a: copied,
         acl_free=lambda p: released.append(p),
     )
-    monkeypatch.setattr(ctypes, "string_at", lambda *a: pytest.fail("unsafe length"))
-    with pytest.raises(OSError, match="verification limit"):
-        metadata._darwin_acl_text(libc, 42)
-    assert released == [2, 1]
+    if copied is None:
+        monkeypatch.setattr(
+            ctypes, "create_string_buffer", lambda *a: pytest.fail("unsafe length")
+        )
+    with pytest.raises(OSError, match="verification limit|Incomplete file ACL"):
+        metadata._darwin_acl_bytes(libc, 42)
+    assert released == [1]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin extended ACL")
+def test_preserve_multiple_acl_entries_and_detect_one_change(tmp_path):
+    import subprocess
+    from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
+
+    path = tmp_path / "source"
+    path.write_bytes(b"original")
+    for rule in ("group:everyone deny execute", "group:staff deny writeattr"):
+        subprocess.run(["/bin/chmod", "+a", rule, path], check=True)
+    with path.open("rb") as source, private_replacement_file(tmp_path) as (fd, _):
+        before = access_metadata_fingerprint(source.fileno())
+        snapshot = copy_replacement_metadata(path, fd)
+        assert access_metadata_fingerprint(fd) == before
+        verify_replacement_metadata(path, snapshot)
+        subprocess.run(["/bin/chmod", "-a#", "1", path], check=True)
+        assert access_metadata_fingerprint(source.fileno()) != before
+        with pytest.raises(OSError):
+            verify_replacement_metadata(path, snapshot)
+
+
+def test_copied_nested_queue_scope_expires_before_outer_exit(tmp_path):
+    from contextvars import copy_context
+
+    path = tmp_path.resolve() / "queue"
+    with pin_queue_directory(path):
+        outer = queue_location(path)
+        with pin_queue_directory(path):
+            assert queue_location(path) == outer
+            inner = copy_context()
+            inner.run(require_observation_pin, path)
+        for check in (require_observation_pin, require_queue_pin, queue_location):
+            with pytest.raises(ValueError, match="Expired"):
+                inner.run(check, path)
+        assert queue_location(path) == outer
+        require_observation_pin(path)
+        if sys.platform == "darwin":
+            require_queue_pin(path)
+    assert not path.exists()
 
 
 def test_queue_scope_cannot_be_replayed_on_reused_descriptor(tmp_path):

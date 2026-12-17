@@ -90,10 +90,15 @@ def fetch_bound_pages(
             raise ValueError("Bound GitHub list exceeds its limit.")
         links = {}
         if header:
-            for entry in header.split(","):
-                match = re.fullmatch(
-                    r'\s*<([^<>]+)>;\s*rel="(next|prev|first|last)"\s*', entry
-                )
+            if len(header) > 65536:
+                raise ValueError("Bound GitHub pagination exceeds its limit.")
+            # Commas inside a bracketed target belong to the URL.
+            entry = re.compile(
+                r'[ \t]*<([^<>]+)>;[ \t]*rel="(next|prev|first|last)"[ \t]*'
+            )
+            position = 0
+            while True:
+                match = entry.match(header, position)
                 if not match or match[2] in links:
                     raise ValueError("Bound GitHub pagination is malformed.")
                 if page == 1 and match[2] == "prev":
@@ -153,6 +158,12 @@ def fetch_bound_pages(
                 }
                 endpoint = "https://api.github.com" + target.path
                 links[match[2]] = (location, endpoint + "?" + urlencode(validated))
+                position = match.end()
+                if position == len(header):
+                    break
+                if header[position] != ",":
+                    raise ValueError("Bound GitHub pagination is malformed.")
+                position += 1
         if pagination == "page":
             if "last" in links:
                 if last_page is not None and last_page != links["last"][0]:

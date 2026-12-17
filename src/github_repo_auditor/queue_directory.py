@@ -33,6 +33,7 @@ class _QueuePin:
     pid: int
     thread: threading.Thread
     task: object
+    ancestor: _QueuePin | None = None
     active: bool = True
 
 
@@ -43,13 +44,16 @@ _PIN: ContextVar[_QueuePin | None] = ContextVar(
 
 def _current_pin() -> _QueuePin | None:
     pin = _PIN.get()
-    if pin is not None and (
-        not pin.active
-        or pin.pid != os.getpid()
-        or pin.thread is not threading.current_thread()
-        or pin.task is not _task()
-    ):
-        raise ValueError("Expired or foreign proposal directory pin.")
+    lease = pin
+    while lease is not None:
+        if (
+            not lease.active
+            or lease.pid != os.getpid()
+            or lease.thread is not threading.current_thread()
+            or lease.task is not _task()
+        ):
+            raise ValueError("Expired or foreign proposal directory pin.")
+        lease = lease.ancestor
     return pin
 
 
@@ -89,9 +93,9 @@ def pin_queue_directory(path: Path, expected: object = None):
         verify_queue_directory(path)
         if expected is not None and existing.identity != expected:
             raise ValueError("Proposal output identity changed.")
-        yield
-        return
-    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = existing.fd
+    else:
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     token = None
     try:
         require_ownership_mount(fd)
@@ -101,7 +105,13 @@ def pin_queue_directory(path: Path, expected: object = None):
         ):
             raise ValueError("Proposal output identity changed or is unavailable.")
         pin = _QueuePin(
-            parent, fd, identity, os.getpid(), threading.current_thread(), _task()
+            parent,
+            fd,
+            identity,
+            os.getpid(),
+            threading.current_thread(),
+            _task(),
+            ancestor=existing,
         )
         token = _PIN.set(pin)
         verify_queue_directory(path)
@@ -113,7 +123,8 @@ def pin_queue_directory(path: Path, expected: object = None):
                 pin.active = False
                 _PIN.reset(token)
         finally:
-            os.close(fd)
+            if existing is None:
+                os.close(fd)
 
 
 def verify_queue_directory(path: Path) -> None:
