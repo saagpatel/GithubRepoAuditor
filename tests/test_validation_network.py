@@ -707,3 +707,49 @@ def test_stream_read_error_preserves_requests_contract():
     reply = SimpleNamespace(headers={}, raw=SimpleNamespace(read=read))
     with pytest.raises(requests.exceptions.ChunkedEncodingError):
         github.read_bounded_response(reply, 256)
+
+
+def test_bound_tls_does_not_reuse_import_time_logging_context(tmp_path, monkeypatch):
+    import ssl
+    from urllib3.connectionpool import HTTPSConnectionPool
+    from urllib3.response import HTTPResponse
+
+    # Simulate preloading before the environment is cleared, with no connection.
+    monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "offline.log"))
+    preloaded = ssl.create_default_context(cafile=requests.certs.where())
+    assert preloaded.keylog_filename is not None
+    monkeypatch.delenv("SSLKEYLOGFILE")
+    monkeypatch.setattr(
+        requests.adapters, "_preloaded_ssl_context", preloaded, raising=False
+    )
+    select = getattr(requests.adapters, "_urllib3_request_context", None)
+    if select is not None:
+
+        def legacy(request, verify, *args, **kwargs):
+            host, options = select(request, verify, *args, **kwargs)
+            if verify is True:
+                options["ssl_context"] = preloaded
+            return host, options
+
+        monkeypatch.setattr(requests.adapters, "_urllib3_request_context", legacy)
+    selected = []
+
+    def offline(pool, connection, method, url, **kwargs):
+        selected.append(connection.ssl_context)
+        return HTTPResponse(status=304, preload_content=False)
+
+    monkeypatch.setattr(HTTPSConnectionPool, "_make_request", offline)
+    try:
+        with github.BoundGitHubSession() as session:
+            assert session.get(URL, verify=False).status_code == 304
+            (context,) = selected
+            assert context is session.get_adapter(URL).context
+            assert context is not preloaded and context.keylog_filename is None
+            assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+            assert context.cert_store_stats()["x509_ca"] > 0
+            context.check_hostname = False
+            with pytest.raises(github.BoundOriginViolation):
+                session.get(URL)
+            assert len(selected) == 1
+    finally:
+        preloaded.keylog_filename = None

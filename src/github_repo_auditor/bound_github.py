@@ -2,6 +2,7 @@
 
 import os
 import re
+import ssl
 from contextlib import contextmanager
 from threading import Condition
 from urllib.parse import urlsplit
@@ -69,12 +70,40 @@ class _PreserveAuthorization(requests.auth.AuthBase):
         return request
 
 
+class _DirectAdapter(requests.adapters.HTTPAdapter):
+    """Own TLS state independently of any context cached by Requests."""
+
+    def __init__(self):
+        # Construct directly. Default context factories can honor SSLKEYLOGFILE.
+        self.ca_file = requests.certs.where()
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.context.hostname_checks_common_name = False
+        self.context.load_verify_locations(cafile=self.ca_file)
+        super().__init__()
+
+    def init_poolmanager(self, connections, maxsize, block=False, **kwargs):
+        kwargs["ssl_context"] = self.context
+        super().init_poolmanager(connections, maxsize, block=block, **kwargs)
+
+    def verify_context(self):
+        if (
+            self.poolmanager.connection_pool_kw.get("ssl_context") is not self.context
+            or self.context.keylog_filename is not None
+            or self.context.verify_mode != ssl.CERT_REQUIRED
+            or not self.context.check_hostname
+            or self.ca_file != requests.certs.where()
+        ):
+            raise BoundOriginViolation("Invalid bound TLS configuration.")
+
+
 class BoundGitHubSession(requests.Session):
     def __init__(self):
         super().__init__()
-        # Keep the default HTTPS pool, but never let urllib3 drain a response
-        # to make a retry before the bounded reader takes ownership of it.
-        self._direct = self.adapters["https://"]
+        self.adapters["https://"].close()
+        self._direct = _DirectAdapter()
+        self.mount("https://", self._direct)
+        # Never drain an error response to make a retry.
         self._direct.max_retries = Retry(
             total=0,
             connect=0,
@@ -94,6 +123,7 @@ class BoundGitHubSession(requests.Session):
         adapter = super().get_adapter(url)
         if adapter is not self._direct:
             raise BoundOriginViolation("Bound refresh requires its direct adapter.")
+        self._direct.verify_context()
         retries = adapter.max_retries
         if (
             type(retries) is not Retry
@@ -141,7 +171,9 @@ class BoundGitHubSession(requests.Session):
             raise BoundOriginViolation("Bound refresh requires direct TLS.")
         kwargs["proxies"] = {}
         kwargs["allow_redirects"] = False
-        kwargs["verify"] = True
+        # A CA path keeps Requests 2.32.x from substituting its import-time
+        # SSL context for the one in our pool manager when verify is True.
+        kwargs["verify"] = self._direct.ca_file
         # Check status before Requests can materialize even a redirect body.
         caller_streams = kwargs.get("stream", False)
         kwargs["stream"] = True
