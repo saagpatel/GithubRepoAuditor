@@ -816,3 +816,43 @@ def test_direct_send_honors_session_stream_without_reusing_transport(monkeypatch
                 assert second.content == b"payload"
                 assert connections[0].ssl_context is not connections[1].ssl_context
             assert first.content == b"payload"
+
+
+def test_bound_pool_registry_is_private_and_rejects_substitutions(monkeypatch):
+    from urllib3 import PoolManager
+    from urllib3.connectionpool import HTTPSConnectionPool
+
+    class Replacement(HTTPSConnectionPool):
+        def __init__(self, *args, **kwargs):
+            pytest.fail("replacement must never be constructed")
+
+    untouched = PoolManager()
+    with github.BoundGitHubSession() as session, github.BoundGitHubSession() as other:
+        adapter = session.get_adapter(URL)
+        manager = adapter.poolmanager
+        second = other.get_adapter(URL).poolmanager
+        assert manager.pool_classes_by_scheme is not untouched.pool_classes_by_scheme
+        assert manager.pool_classes_by_scheme is not second.pool_classes_by_scheme
+        assert manager.key_fn_by_scheme["https"] is not second.key_fn_by_scheme["https"]
+        manager.pool_classes_by_scheme["https"] = Replacement
+        with pytest.raises(github.BoundOriginViolation):
+            session.get(URL)
+        assert untouched.pool_classes_by_scheme["https"] is HTTPSConnectionPool
+        assert second.pool_classes_by_scheme["https"] is HTTPSConnectionPool
+        monkeypatch.setattr(
+            requests.adapters.HTTPAdapter,
+            "cert_verify",
+            lambda *a, **k: pytest.fail("unexpected certificate setup"),
+        )
+        with pytest.raises(github.BoundOriginViolation):
+            adapter.cert_verify(object.__new__(Replacement), URL, True, None)
+
+
+def test_bound_pool_key_override_refused_before_use():
+    with github.BoundGitHubSession() as session:
+        manager = session.get_adapter(URL).poolmanager
+        manager.key_fn_by_scheme["https"] = lambda *_: pytest.fail(
+            "unexpected pool key"
+        )
+        with pytest.raises(github.BoundOriginViolation):
+            session.get(URL)
