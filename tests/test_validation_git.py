@@ -17,6 +17,8 @@ from github_repo_auditor.github_identity import (
 )
 from github_repo_auditor.git_filter_guard import ambiguous_filter_drivers
 from github_repo_auditor.git_transport_identity import (
+    _bounded_output,
+    _inspect_transports,
     github_transport_slug,
     observe_remote_transports,
     require_unsuppressed_source_git,
@@ -172,10 +174,11 @@ def test_transport_rejects_ambiguous_url(url):
 
 
 def transport_reader(config, *, rewritten=False):
-    def read(*args):
+    def read(*args, max_bytes):
         if args[:3] == ("config", "--null", "--get-regexp"):
             return (1, b"") if args[3].startswith("^(core") else (0, config)
-        if args[:4] == ("config", "--null", "--get-urlmatch", "http"):
+        if args[:5] == ("config", "--type=bool", "--null", "--get-urlmatch", "http"):
+            assert max_bytes == 64
             return 1, b""
         if args[:2] == ("remote", "get-url"):
             if rewritten:
@@ -197,7 +200,7 @@ def transport_reader(config, *, rewritten=False):
 
 def test_observe_exact_transport():
     config = b"remote.origin.url\nhttps://github.com/fixture/example.git\0"
-    remote = observe_remote_transports(transport_reader(config))["origin"]
+    remote = _inspect_transports(transport_reader(config))["origin"]
     assert remote.fetch == remote.push == ("https://github.com/fixture/example.git",)
     assert not remote.explicit_push
 
@@ -212,7 +215,7 @@ def test_observe_exact_transport():
 )
 def test_transport_observation_refuses(config, rewritten):
     with pytest.raises(ValueError):
-        observe_remote_transports(transport_reader(config, rewritten=rewritten))
+        _inspect_transports(transport_reader(config, rewritten=rewritten))
 
 
 def test_source_environment_overrides_refused(monkeypatch):
@@ -284,9 +287,39 @@ def test_identity_does_not_follow_redirect_to_matching_ref():
 
 def test_ssh_is_not_publication_evidence():
     with pytest.raises(ValueError):
-        observe_remote_transports(
+        _inspect_transports(
             transport_reader(b"remote.origin.url\ngit@github.com:fixture/example.git\0")
         )
+
+
+def isolated_git(tmp_path, monkeypatch):
+    import subprocess
+    from github_repo_auditor import git_transport_identity as transport
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    native = transport._bounded_output
+
+    def isolated(command, env, **kwargs):
+        return native(command, {**env, "GIT_CONFIG_NOSYSTEM": "1"}, **kwargs)
+
+    monkeypatch.setattr(transport, "_bounded_output", isolated)
+
+    def read(*args):
+        p = subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            env={
+                "HOME": str(tmp_path),
+                "PATH": os.environ["PATH"],
+                "GIT_CONFIG_NOSYSTEM": "1",
+            },
+            capture_output=True,
+            timeout=5,
+        )
+        return p.returncode, p.stdout
+
+    return read
 
 
 @pytest.mark.parametrize(
@@ -302,26 +335,7 @@ def test_ssh_is_not_publication_evidence():
 def test_real_git_https_policy_and_push_default(
     tmp_path, monkeypatch, setting, allowed
 ):
-    import subprocess
-
-    for key in list(os.environ):
-        if key.startswith("GIT_"):
-            monkeypatch.delenv(key)
-
-    def read(*args):
-        p = subprocess.run(
-            ["git", *args],
-            cwd=tmp_path,
-            env={
-                "HOME": str(tmp_path),
-                "PATH": os.environ["PATH"],
-                "GIT_CONFIG_NOSYSTEM": "1",
-            },
-            capture_output=True,
-            timeout=5,
-        )
-        return p.returncode, p.stdout
-
+    read = isolated_git(tmp_path, monkeypatch)
     assert read("init", "-q")[0] == 0
     assert (
         read("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
@@ -331,20 +345,20 @@ def test_real_git_https_policy_and_push_default(
     if setting:
         assert read("config", "--global", setting, "false")[0] == 0
     if allowed:
-        assert set(observe_remote_transports(read)) == {"origin"}
+        assert set(observe_remote_transports(tmp_path)) == {"origin"}
     else:
         with pytest.raises(ValueError, match="certificate"):
-            observe_remote_transports(read)
+            observe_remote_transports(tmp_path)
     assert (
         read("config", "http.https://github.com/fixture/example.git.sslVerify", "true")[
             0
         ]
         == 0
     )
-    assert set(observe_remote_transports(read)) == {"origin"}
+    assert set(observe_remote_transports(tmp_path)) == {"origin"}
     monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
     with pytest.raises(ValueError, match="environment"):
-        observe_remote_transports(read)
+        observe_remote_transports(tmp_path)
 
 
 def test_matching_push_url_also_needs_verification():
@@ -353,13 +367,13 @@ def test_matching_push_url_also_needs_verification():
         b"remote.origin.pushurl\nhttps://github.com/fixture/publish.git\0"
     )
 
-    def read(*args):
+    def read(*args, max_bytes):
         if args[-1].endswith("/publish.git"):
             return 0, b"false\0"
-        return transport_reader(config)(*args)
+        return transport_reader(config)(*args, max_bytes=max_bytes)
 
     with pytest.raises(ValueError, match="certificate"):
-        observe_remote_transports(read)
+        _inspect_transports(read)
 
 
 @pytest.mark.parametrize(
@@ -373,26 +387,7 @@ def test_matching_push_url_also_needs_verification():
     ],
 )
 def test_transport_refuses_effective_trust_overrides(tmp_path, monkeypatch, key):
-    import subprocess
-
-    for name in list(os.environ):
-        if name.startswith("GIT_"):
-            monkeypatch.delenv(name)
-
-    def read(*args):
-        p = subprocess.run(
-            ["git", *args],
-            cwd=tmp_path,
-            env={
-                "HOME": str(tmp_path),
-                "PATH": os.environ["PATH"],
-                "GIT_CONFIG_NOSYSTEM": "1",
-            },
-            capture_output=True,
-            timeout=5,
-        )
-        return p.returncode, p.stdout
-
+    read = isolated_git(tmp_path, monkeypatch)
     assert read("init", "-q")[0] == 0
     assert (
         read("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
@@ -402,10 +397,10 @@ def test_transport_refuses_effective_trust_overrides(tmp_path, monkeypatch, key)
     assert (
         read("config", "http.https://example.invalid/.sslCAInfo", "unrelated")[0] == 0
     )
-    assert set(observe_remote_transports(read)) == {"origin"}
+    assert set(observe_remote_transports(tmp_path)) == {"origin"}
     assert read("config", key, "untrusted")[0] == 0
     with pytest.raises(ValueError, match="certificate"):
-        observe_remote_transports(read)
+        observe_remote_transports(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -421,4 +416,94 @@ def test_transport_refuses_effective_trust_overrides(tmp_path, monkeypatch, key)
 def test_reject_ambient_trust_override(monkeypatch, variable):
     monkeypatch.setenv(variable, "fixture")
     with pytest.raises(ValueError, match="environment"):
-        observe_remote_transports(lambda *args: pytest.fail("unexpected command"))
+        observe_remote_transports(Path("."))
+
+
+@pytest.mark.parametrize(
+    "setting,allowed",
+    [
+        (None, True),
+        ("1", True),
+        ("yes", True),
+        ("On", True),
+        ("true", True),
+        ("0", False),
+        ("no", False),
+        ("off", False),
+        ("false", False),
+        ("", False),
+        ("invalid", False),
+    ],
+)
+def test_git_converts_effective_boolean(tmp_path, monkeypatch, setting, allowed):
+    read = isolated_git(tmp_path, monkeypatch)
+    assert read("init", "-q")[0] == 0
+    assert (
+        read("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
+        == 0
+    )
+    line = "sslVerify" if setting is None else f"sslVerify = {setting}"
+    with (tmp_path / ".git/config").open("a") as config:
+        config.write(f'\n[http "https://github.com/"]\n    {line}\n')
+    if allowed:
+        assert set(observe_remote_transports(tmp_path)) == {"origin"}
+    else:
+        with pytest.raises(ValueError, match="certificate"):
+            observe_remote_transports(tmp_path)
+    assert read("config", "http.followRedirects", "true")[0] == 0
+    with pytest.raises(ValueError, match="certificate"):
+        observe_remote_transports(tmp_path)
+
+
+@pytest.mark.parametrize("limit", [64, 65536])
+def test_git_output_stops_at_first_excess_byte(tmp_path, monkeypatch, limit):
+    import sys
+    import subprocess
+
+    children = []
+    launch = subprocess.Popen
+
+    def track(*args, **kwargs):
+        child = launch(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", track)
+    command = [sys.executable, "-I", "-B", "-c"]
+    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"]}
+    script = f"import sys;sys.stdout.buffer.write(b'x'*{limit});sys.exit(1)"
+    assert _bounded_output([*command, script], env, max_bytes=limit, timeout=5) == (
+        1,
+        b"x" * limit,
+    )
+    # A reader that waits for EOF instead of enforcing the cap would time out.
+    overflow = f"import sys,time;sys.stdout.buffer.write(b'x'*{limit + 1});sys.stdout.flush();time.sleep(30)"
+    with pytest.raises(ValueError, match="inspection limit"):
+        _bounded_output([*command, overflow], env, max_bytes=limit, timeout=5)
+    assert len(children) == 2
+    assert all(c.returncode is not None and c.stdout.closed for c in children)
+
+
+def test_git_read_deadline():
+    import sys
+
+    with pytest.raises(TimeoutError):
+        _bounded_output(
+            [sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"],
+            {},
+            max_bytes=64,
+            timeout=1,
+        )
+
+
+def test_native_git_rejects_excessive_remote_configuration(tmp_path, monkeypatch):
+    read = isolated_git(tmp_path, monkeypatch)
+    assert read("init", "-q")[0] == 0
+    with (tmp_path / ".git/config").open("a") as config:
+        config.write(
+            '\n[remote "origin"]\n    url = https://github.com/fixture/'
+            + "a" * 65536
+            + "\n"
+        )
+    with pytest.raises(ValueError, match="inspection limit"):
+        observe_remote_transports(tmp_path)

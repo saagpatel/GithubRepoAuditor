@@ -5,7 +5,11 @@ from __future__ import annotations
 import re
 import os
 from dataclasses import dataclass
-from typing import Callable
+from pathlib import Path
+from typing import Protocol
+import selectors
+import subprocess
+import time
 
 
 @dataclass(frozen=True)
@@ -51,12 +55,95 @@ def github_transport_slug(url: str) -> str:
     return f"{owner}/{repo}"
 
 
+def _bounded_output(
+    command: list[str], env: dict[str, str], *, max_bytes: int, timeout: int
+) -> tuple[int, bytes]:
+    """Drain only the permitted bytes plus one overflow sentinel."""
+    if type(max_bytes) is not int or not 0 < max_bytes <= 65536:
+        raise ValueError("Invalid Git inspection budget.")
+    if type(timeout) is not int or not 0 < timeout <= 30:
+        raise ValueError("Invalid Git inspection deadline.")
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    with subprocess.Popen(
+        command,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=0,
+    ) as child:
+        try:
+            assert child.stdout is not None
+            fd = child.stdout.fileno()
+            os.set_blocking(fd, False)
+            with selectors.DefaultSelector() as selector:
+                selector.register(fd, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise TimeoutError("Git inspection timed out.")
+                    try:
+                        block = os.read(fd, min(8192, max_bytes + 1 - len(data)))
+                    except BlockingIOError:
+                        continue
+                    if not block:
+                        break
+                    data.extend(block)
+                    if len(data) > max_bytes:
+                        raise ValueError("Git output exceeds the inspection limit.")
+            return child.wait(timeout=max(0.0, deadline - time.monotonic())), bytes(
+                data
+            )
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+
+
+class _Reader(Protocol):
+    def __call__(self, *args: str, max_bytes: int) -> tuple[int, bytes]: ...
+
+
 def observe_remote_transports(
-    read: Callable[..., tuple[int, bytes]],
+    repo_root: Path, *, timeout: int = 5
 ) -> dict[str, RemoteTransport]:
-    """Read exact NUL-delimited configuration and exact effective URL records."""
+    """Use one bounded, network-disabled reader for all transport evidence."""
     require_unsuppressed_source_git()
-    code, output = read("config", "--null", "--get-regexp", r"^remote\.")
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    env.update(
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+    prefix = [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "log.showSignature=false",
+        "-C",
+        str(repo_root),
+    ]
+
+    def read(*args: str, max_bytes: int) -> tuple[int, bytes]:
+        return _bounded_output(
+            [*prefix, *args], env, max_bytes=max_bytes, timeout=timeout
+        )
+
+    return _inspect_transports(read)
+
+
+def _inspect_transports(read: _Reader) -> dict[str, RemoteTransport]:
+    """Read exact NUL-delimited configuration and exact effective URL records."""
+    code, output = read(
+        "config", "--null", "--get-regexp", r"^remote\.", max_bytes=65536
+    )
     if len(output) > 65536:
         raise ValueError("Git remote configuration exceeds the inspection limit.")
     if code == 1 and not output:
@@ -98,14 +185,18 @@ def observe_remote_transports(
     for url in sorted(urls):
         # Only default trust or an explicit verification requirement is
         # supported. Let Git select the applicable URL-specific settings.
-        code, policy = read("config", "--null", "--get-urlmatch", "http", url)
+        code, policy = read(
+            "config",
+            "--type=bool",
+            "--null",
+            "--get-urlmatch",
+            "http",
+            url,
+            max_bytes=64,
+        )
         if not (
             (code == 1 and not policy)
-            or (
-                code == 0
-                and len(policy) <= 64
-                and policy.lower() == b"http.sslverify\ntrue\0"
-            )
+            or (code == 0 and len(policy) <= 64 and policy == b"http.sslverify\ntrue\0")
         ):
             raise ValueError(
                 "Git HTTPS certificate verification is disabled or unavailable."
@@ -118,7 +209,12 @@ def observe_remote_transports(
             raise ValueError("Git remote URL is missing.")
         for is_push, raw in ((False, fetch), (True, push)):
             code, effective = read(
-                "remote", "get-url", *(["--push"] if is_push else []), "--all", name
+                "remote",
+                "get-url",
+                *(["--push"] if is_push else []),
+                "--all",
+                name,
+                max_bytes=65536,
             )
             expected = b"".join(url.encode("ascii") + b"\n" for url in raw)
             if code or len(effective) > 65536 or effective != expected:
