@@ -600,3 +600,68 @@ def test_dispatch_rechecks_tls_policy(monkeypatch, tmp_path, change):
         with pytest.raises(github.BoundOriginViolation):
             session.get(URL, **options)
         assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "case", ["host", "port", "duplicate", "hook", "adapter", "retry", "bytes", "space"]
+)
+def test_bound_transport_rejects_conflicting_authority_or_retry(monkeypatch, case):
+    monkeypatch.setattr(
+        requests.adapters.HTTPAdapter,
+        "send",
+        lambda *a, **k: pytest.fail("unexpected transport"),
+    )
+    with github.BoundGitHubSession() as session:
+        request = session.prepare_request(requests.Request("GET", URL))
+        if case == "host":
+            request.headers["hOsT"] = "example.invalid"
+        elif case == "bytes":
+            request.headers[b"Host"] = "example.invalid"
+        elif case == "space":
+            request.headers["Host "] = "example.invalid"
+        elif case == "port":
+            request.headers["host"] = "api.github.com:443"
+        elif case == "duplicate":
+            request.headers = {"Host": "api.github.com", "host": "example.invalid"}
+        elif case == "hook":
+            request.register_hook("response", lambda *args: None)
+        elif case == "adapter":
+            session.mount("https://", requests.adapters.HTTPAdapter(max_retries=3))
+        else:
+            session.get_adapter(URL).max_retries.status_forcelist = {503}
+        with pytest.raises(github.BoundOriginViolation):
+            session.send(request)
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("stream", [True, False])
+def test_status_and_retry_after_never_drain_body(monkeypatch, status, stream):
+    from urllib3.connectionpool import HTTPSConnectionPool
+    from urllib3.response import HTTPResponse
+
+    calls = []
+    closed = []
+
+    class Unread(HTTPResponse):
+        def read(self, *args, **kwargs):
+            pytest.fail("error body must remain unread")
+
+        def drain_conn(self):
+            pytest.fail("retry must not drain the body")
+
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    def offline(pool, connection, method, url, **kwargs):
+        calls.append((method, url))
+        assert not kwargs["preload_content"]
+        return Unread(
+            status=status, headers={"Retry-After": "1"}, preload_content=False
+        )
+
+    monkeypatch.setattr(HTTPSConnectionPool, "_make_request", offline)
+    with github.BoundGitHubSession() as session:
+        result = session.get(URL, headers={"Host": "api.github.com"}, stream=stream)
+        assert result.status_code == status and result.content == b""
+        assert len(calls) == 1 and closed

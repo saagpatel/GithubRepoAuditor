@@ -1,11 +1,13 @@
 """Restrict authenticated GitHub requests in the bound refresh workflow."""
 
 import os
+import re
 from contextlib import contextmanager
 from threading import Condition
 from urllib.parse import urlsplit
 
 import requests
+from urllib3.util.retry import Retry
 
 _LOCK = Condition()
 _ORDINARY_SENDS = 0
@@ -69,9 +71,42 @@ class _PreserveAuthorization(requests.auth.AuthBase):
 class BoundGitHubSession(requests.Session):
     def __init__(self):
         super().__init__()
+        # Keep the default HTTPS pool, but never let urllib3 drain a response
+        # to make a retry before the bounded reader takes ownership of it.
+        self._direct = self.adapters["https://"]
+        self._direct.max_retries = Retry(
+            total=0,
+            connect=0,
+            read=False,
+            redirect=0,
+            status=0,
+            other=0,
+            status_forcelist=(),
+            respect_retry_after_header=False,
+            raise_on_status=False,
+        )
         self.auth = _PreserveAuthorization()
         self.trust_env = False
         self.headers["Accept-Encoding"] = "identity"
+
+    def get_adapter(self, url):
+        adapter = super().get_adapter(url)
+        if adapter is not self._direct:
+            raise BoundOriginViolation("Bound refresh requires its direct adapter.")
+        retries = adapter.max_retries
+        if (
+            type(retries) is not Retry
+            or retries.total != 0
+            or retries.status_forcelist
+            or retries.respect_retry_after_header
+            or retries.status != 0
+            or retries.connect != 0
+            or retries.read is not False
+            or retries.redirect != 0
+            or retries.other != 0
+        ):
+            raise BoundOriginViolation("Bound refresh forbids transport retries.")
+        return adapter
 
     def resolve_redirects(self, *args, **kwargs):
         # Requests otherwise prepares a follow-up and consumes the first response
@@ -80,6 +115,18 @@ class BoundGitHubSession(requests.Session):
 
     def send(self, request, **kwargs):
         validate_github_url(request.url)
+        hosts = []
+        for name, value in request.headers.items():
+            if not isinstance(name, str) or not re.fullmatch(
+                r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name
+            ):
+                raise BoundOriginViolation("Invalid bound request header name.")
+            if name.lower() == "host":
+                hosts.append(value)
+        if hosts and hosts != ["api.github.com"]:
+            raise BoundOriginViolation("Conflicting GitHub HTTP authority.")
+        if request.hooks.get("response"):
+            raise BoundOriginViolation("Bound refresh forbids response hooks.")
         # urllib3 reads the key log independently of Requests' trust_env.
         if "SSLKEYLOGFILE" in os.environ:
             raise BoundOriginViolation("Bound refresh forbids TLS key logging.")
@@ -101,6 +148,13 @@ class BoundGitHubSession(requests.Session):
         if 300 <= response.status_code < 400:
             response.close()
             raise BoundOriginViolation("Bound refresh refuses GitHub API redirects.")
+        if response.status_code >= 400:
+            # Preserve status and headers for availability handling. Never
+            # consume an error body, including a retryable one.
+            response.close()
+            response._content = b""
+            response._content_consumed = True
+            return response
         if not caller_streams:
             try:
                 # Preserve the normal reusable Response.content/json() contract.
