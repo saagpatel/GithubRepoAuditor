@@ -229,3 +229,58 @@ def test_native_attributes_survive_copy_and_change_fingerprint(tmp_path):
         assert access_metadata_fingerprint(fd) == expected
         assert os.pread(fd, 3, 0) == b"new"
         assert source.read() == b"old"
+
+
+@pytest.mark.parametrize("flags", [0, 0x00201000, None])
+def test_volume_ownership_must_be_provable(tmp_path, monkeypatch, flags):
+    from github_repo_auditor import replacement_metadata as meta
+
+    source = tmp_path / "source"
+    source.write_bytes(b"original")
+    with source.open("rb") as file, private_replacement_file(tmp_path) as (target, _):
+
+        def observe(fd):
+            assert os.fstat(fd).st_uid == os.getuid()
+            if flags is None:
+                raise OSError("Unavailable volume ownership.")
+            return flags
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "platform", "darwin")
+            patch.setattr(meta, "_darwin_mount_flags", observe)
+            for op in (
+                lambda: meta.require_writable_regular_file(source),
+                lambda: meta.access_metadata_fingerprint(file.fileno()),
+                lambda: copy_replacement_metadata(source, target),
+                lambda: meta.require_private_access(target, directory=False),
+            ):
+                with pytest.raises(OSError, match="volume ownership"):
+                    op()
+            with (
+                pytest.raises(OSError, match="volume ownership"),
+                private_replacement_file(tmp_path),
+            ):
+                pytest.fail("unsafe private stage accepted")
+            assert not os.fstat(target).st_size
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native descriptor attributes")
+def test_final_check_rechecks_attributes_with_unchanged_stat(tmp_path, monkeypatch):
+    import subprocess
+    from github_repo_auditor import replacement_metadata as meta
+
+    path = tmp_path / "source"
+    path.write_bytes(b"original")
+    with private_replacement_file(tmp_path) as (fd, _):
+        expected = copy_replacement_metadata(path, fd)
+        verify_replacement_metadata(path, expected)
+        subprocess.run(
+            ["/usr/bin/xattr", "-w", "org.example.fixture", "changed", str(path)],
+            check=True,
+            timeout=5,
+        )
+        monkeypatch.setattr(meta, "_identity", lambda info: expected.identity)
+        with pytest.raises(OSError, match="access controls changed"):
+            verify_replacement_metadata(path, expected)
+        assert path.read_bytes() == b"original"

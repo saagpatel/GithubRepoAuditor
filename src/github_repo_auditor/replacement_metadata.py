@@ -9,37 +9,52 @@ import os
 import stat
 import struct
 import sys
-import tempfile
 import secrets
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ReplacementMetadata:
+    identity: tuple[int, ...]
+    access: str
+
+
+def _darwin_mount_flags(fd: int) -> int:
+    # Darwin sys/mount.h, __DARWIN_STRUCT_STATFS64. Use the explicitly
+    # 64-bit API, including on Intel where fstatfs can use the legacy ABI.
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        query = libc.fstatfs64
+    except AttributeError as error:
+        raise OSError("Cannot verify volume ownership.") from error
+    query.argtypes = (ctypes.c_int, ctypes.c_void_p)
+    query.restype = ctypes.c_int
+    # The 2168-byte statfs64 has f_flags at byte 64. Reserve extra space.
+    data = (ctypes.c_uint64 * 512)()
+    if query(fd, ctypes.byref(data)) != 0:
+        raise OSError(ctypes.get_errno(), "Cannot inspect volume ownership.")
+    return struct.unpack_from("=I", data, 64)[0]
+
+
+def require_ownership_mount(fd: int) -> None:
+    if sys.platform == "darwin":
+        flags = _darwin_mount_flags(fd)
+        # Require MNT_LOCAL and refuse MNT_IGNORE_OWNERSHIP.
+        if not flags & 0x1000 or flags & 0x00200000:
+            raise OSError("Unverified volume ownership.")
 
 
 @contextmanager
 def private_replacement_file(parent: Path):
     """Stage on the destination filesystem without exposing copied access controls."""
-    directory = Path(tempfile.mkdtemp(prefix=".replacement-", dir=parent))
-    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    fd = None
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        require_private_access(directory_fd, directory=True)
-        fd = os.open(
-            "replacement",
-            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=directory_fd,
-        )
-        yield fd, directory_fd
+        with private_replacement_file_at(parent_fd) as stage:
+            yield stage
     finally:
-        if fd is not None:
-            os.close(fd)
-            try:
-                os.unlink("replacement", dir_fd=directory_fd)
-            except FileNotFoundError:
-                # The staged entry may already have been moved into place.
-                pass
-        os.close(directory_fd)
-        directory.rmdir()
+        os.close(parent_fd)
 
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
@@ -136,8 +151,9 @@ def require_verified_replacement_support() -> None:
         raise OSError("Cannot verify replacement metadata on this platform.")
 
 
-def _require_replaceable(info: os.stat_result) -> None:
+def _require_replaceable(info: os.stat_result, fd: int) -> None:
     require_verified_replacement_support()
+    require_ownership_mount(fd)
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
@@ -150,7 +166,7 @@ def _require_replaceable(info: os.stat_result) -> None:
 def access_metadata_fingerprint(fd: int) -> str:
     """Fingerprint supported access controls that survive a rename."""
     before = os.fstat(fd)
-    _require_replaceable(before)
+    _require_replaceable(before, fd)
     libc = ctypes.CDLL(None, use_errno=True)
     acl = _darwin_acl_text(libc, fd)
     attrs = _darwin_xattrs(libc, fd)
@@ -173,6 +189,7 @@ def access_metadata_fingerprint(fd: int) -> str:
 def require_private_access(fd: int, *, directory: bool, parent: bool = False) -> None:
     """Reject access controls that could expose or modify private approval state."""
     info = os.fstat(fd)
+    require_ownership_mount(fd)
     kind_ok = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
     forbidden_mode = 0o022 if parent else 0o077
     if (
@@ -203,14 +220,14 @@ def require_writable_regular_file(
     )
     try:
         info = os.fstat(fd)
-        _require_replaceable(info)
+        _require_replaceable(info, fd)
     finally:
         os.close(fd)
 
 
 def copy_replacement_metadata(
     path: Path | str, destination: int, *, dir_fd: int | None = None
-) -> tuple[int, ...] | None:
+) -> ReplacementMetadata | None:
     """Copy access controls from a pinned source descriptor or refuse."""
     try:
         source = os.open(
@@ -222,41 +239,64 @@ def copy_replacement_metadata(
         return None
     try:
         info = os.fstat(source)
-        _require_replaceable(info)
+        _require_replaceable(info, source)
+        access = access_metadata_fingerprint(source)
         target = os.fstat(destination)
+        _require_replaceable(target, destination)
+        if info.st_dev != target.st_dev or os.path.samestat(info, target):
+            raise OSError("Invalid replacement file identity.")
         if (target.st_uid, target.st_gid) != (info.st_uid, info.st_gid):
             os.fchown(destination, info.st_uid, info.st_gid)
         os.fchmod(destination, stat.S_IMODE(info.st_mode))
         _copy_darwin_attributes(source, destination)
         after = os.fstat(destination)
-        _require_replaceable(after)
+        _require_replaceable(after, destination)
         if (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode)) != (
             info.st_uid,
             info.st_gid,
             stat.S_IMODE(info.st_mode),
         ):
             raise OSError("Could not preserve file ownership and mode.")
-        if _identity(os.fstat(source)) != _identity(info):
+        if (
+            access_metadata_fingerprint(destination) != access
+            or access_metadata_fingerprint(source) != access
+            or _identity(os.fstat(source)) != _identity(info)
+        ):
             raise OSError("Source access controls changed during replacement.")
-        return _identity(info)
+        return ReplacementMetadata(_identity(info), access)
     finally:
         os.close(source)
 
 
 def verify_replacement_metadata(
-    path: Path | str, expected: tuple[int, ...] | None, *, dir_fd: int | None = None
+    path: Path | str, expected: ReplacementMetadata | None, *, dir_fd: int | None = None
 ) -> None:
     try:
-        current = _identity(os.stat(path, dir_fd=dir_fd, follow_symlinks=False))
+        named = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
-        current = None
-    if current != expected:
+        if expected is None:
+            return
+        raise
+    if expected is None or _identity(named) != expected.identity:
         raise OSError("Source access controls changed before replacement.")
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        if (
+            _identity(os.fstat(fd)) != expected.identity
+            or access_metadata_fingerprint(fd) != expected.access
+            or _identity(os.fstat(fd)) != expected.identity
+            or _identity(os.stat(path, dir_fd=dir_fd, follow_symlinks=False))
+            != expected.identity
+        ):
+            raise OSError("Source access controls changed before replacement.")
+    finally:
+        os.close(fd)
 
 
 @contextmanager
 def private_replacement_file_at(parent_fd: int):
     """Stage inside a private directory relative to the pinned parent."""
+    require_ownership_mount(parent_fd)
     name = ".replacement-" + secrets.token_hex(16)
     os.mkdir(name, mode=0o700, dir_fd=parent_fd)
     directory_fd = os.open(
@@ -271,6 +311,7 @@ def private_replacement_file_at(parent_fd: int):
             0o600,
             dir_fd=directory_fd,
         )
+        require_private_access(fd, directory=False)
         yield fd, directory_fd
     finally:
         if fd is not None:

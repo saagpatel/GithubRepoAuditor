@@ -420,3 +420,20 @@ def test_default_response_can_be_read_twice(monkeypatch):
         result = session.get(URL)
         assert result.json() == [1]
         assert result.content == b"[1]"
+
+
+def test_cursor_collector_starts_forward_without_changing_filters():
+    options = dict(PARAMS)
+    next_url = URL + "?state=open&per_page=100&hide_secret=true&after=token%2B1"
+    calls = []
+
+    def get(url, params, *, stream):
+        assert stream
+        calls.append((url, params))
+        if len(calls) == 1:
+            return response([1], link=f'<{next_url}>; rel="next"')
+        return response([2])
+
+    assert fetch_bound_pages(get, URL, options, pagination="cursor") == [1, 2]
+    assert calls == [(URL, {**PARAMS, "after": ""}), (next_url, {})]
+    assert options == PARAMS

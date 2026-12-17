@@ -24,7 +24,16 @@ _OVERRIDE = {"vcs", "receivepack", "uploadpack", "proxy", "proxyauthmethod"}
 
 def require_unsuppressed_source_git() -> None:
     """Source observations must include the operator's effective Git configuration."""
-    if any(key.startswith("GIT_") and key != "GIT_PAGER" for key in os.environ):
+    overrides = {
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "CURL_SSL_BACKEND",
+        "SSLKEYLOGFILE",
+    }
+    if overrides.intersection(os.environ) or any(
+        key.startswith("GIT_") and key != "GIT_PAGER" for key in os.environ
+    ):
         raise ValueError("Git environment overrides are not supported.")
 
 
@@ -87,11 +96,17 @@ def observe_remote_transports(
     if len(urls) > 32:
         raise ValueError("Too many Git transport destinations.")
     for url in sorted(urls):
-        # Ask Git to resolve URL-specific precedence and normalize booleans.
-        verification = read(
-            "config", "--null", "--type=bool", "--get-urlmatch", "http.sslVerify", url
-        )
-        if verification not in ((1, b""), (0, b"true\0")):
+        # Only default trust or an explicit verification requirement is
+        # supported. Let Git select the applicable URL-specific settings.
+        code, policy = read("config", "--null", "--get-urlmatch", "http", url)
+        if not (
+            (code == 1 and not policy)
+            or (
+                code == 0
+                and len(policy) <= 64
+                and policy.lower() == b"http.sslverify\ntrue\0"
+            )
+        ):
             raise ValueError(
                 "Git HTTPS certificate verification is disabled or unavailable."
             )

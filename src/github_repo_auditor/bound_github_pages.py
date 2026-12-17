@@ -59,6 +59,9 @@ def fetch_bound_pages(
         ):
             raise ValueError("Invalid verified GitHub repository identity.")
         allowed_paths.add(f"/repositories/{verified_repository_id}{slug[1]}")
+    first_params = dict(params)
+    if pagination == "cursor":
+        first_params["after"] = ""
     result = []
     total_bytes = 0
     page, last_page, next_url = 1, None, url
@@ -70,7 +73,7 @@ def fetch_bound_pages(
         if not maximum:
             raise ValueError("Bound GitHub list exceeds its limit.")
         with closing(
-            get(next_url, dict(params) if page == 1 else {}, stream=True)
+            get(next_url, first_params if page == 1 else {}, stream=True)
         ) as response:
             if unavailable and page == 1 and response.status_code in {403, 404, 410}:
                 return None
