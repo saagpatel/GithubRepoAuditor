@@ -608,11 +608,62 @@ def test_root_replacement_during_remote_observation(tmp_path, monkeypatch):
 
     def swap(reader):
         result = inspect(reader)
+        if root.with_name("retained").exists():
+            return result
         root.rename(root.with_name("retained"))
         root.mkdir()
         assert read("init", "-q")[0] == 0
+        assert (
+            read("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
+            == 0
+        )
         return result
 
     monkeypatch.setattr(transport, "_inspect_transports", swap)
     with pytest.raises(ValueError, match="changed"):
         observe_remote_transports(root)
+
+
+@pytest.mark.parametrize(
+    "change", ["local", "global", "included", "worktree", "enable", "push", "rewrite"]
+)
+def test_transport_must_remain_stable_across_reads(tmp_path, monkeypatch, change):
+    from github_repo_auditor import git_transport_identity as transport
+
+    root = tmp_path.resolve()
+    git = isolated_git(root, monkeypatch)
+    assert git("init", "-q")[0] == 0
+    url = "https://github.com/fixture/example.git"
+    assert git("remote", "add", "origin", url)[0] == 0
+    if change == "worktree":
+        assert git("config", "extensions.worktreeConfig", "true")[0] == 0
+    if change == "included":
+        assert git("config", "include.path", str(root / "included"))[0] == 0
+    marker = (root / ".git").stat()
+    native = transport._bounded_output
+    seen = []
+
+    def change_after_policy(command, env, **kwargs):
+        result = native(command, env, **kwargs)
+        if "--get-urlmatch" in command and not seen:
+            seen.append(True)
+            scope = {
+                "global": ["--global"],
+                "worktree": ["--worktree"],
+                "included": ["--file", str(root / "included")],
+            }.get(change, [])
+            key, value = {
+                "enable": ("http.sslVerify", "yes"),
+                "push": ("remote.origin.pushurl", url),
+                "rewrite": (
+                    "url.https://github.com/other/.insteadOf",
+                    "https://github.com/fixture/",
+                ),
+            }.get(change, ("http.sslVerify", "false"))
+            assert git("config", *scope, key, value)[0] == 0
+        return result
+
+    monkeypatch.setattr(transport, "_bounded_output", change_after_policy)
+    with pytest.raises(ValueError, match="certificate|changed|rewritten"):
+        observe_remote_transports(root)
+    assert seen and os.path.samestat(marker, (root / ".git").stat())

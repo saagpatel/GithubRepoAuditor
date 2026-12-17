@@ -7,6 +7,7 @@ from threading import Condition
 from urllib.parse import urlsplit
 
 import requests
+from urllib3 import exceptions as transport_errors
 from urllib3.util.retry import Retry
 
 _LOCK = Condition()
@@ -195,12 +196,35 @@ def read_bounded_response(response, maximum: int) -> bytes:
         raise ValueError("Unexpected GitHub response encoding.")
     if maximum <= 0:
         raise ValueError("GitHub response exceeds its limit.")
-    data = bytearray()
-    for chunk in response.iter_content(chunk_size=min(65536, maximum + 1)):
-        if len(chunk) > maximum - len(data):
+    if getattr(response, "_content_consumed", False) is True:
+        cached = response.content
+        if not isinstance(cached, bytes) or len(cached) > maximum:
             raise ValueError("GitHub response exceeds its limit.")
+        return cached
+    data = bytearray()
+    while True:
+        size = min(65536, maximum - len(data) + 1)
+        try:
+            # Requests sets decode_content=False on the underlying response.
+            # Only identity encoding is allowed above.
+            chunk = response.raw.read(size)
+        except transport_errors.ProtocolError as exc:
+            raise requests.exceptions.ChunkedEncodingError(exc) from exc
+        except transport_errors.DecodeError as exc:
+            raise requests.exceptions.ContentDecodingError(exc) from exc
+        except transport_errors.ReadTimeoutError as exc:
+            raise requests.exceptions.ConnectionError(exc) from exc
+        except transport_errors.SSLError as exc:
+            raise requests.exceptions.SSLError(exc) from exc
+        if (
+            not isinstance(chunk, bytes)
+            or len(chunk) > size
+            or len(chunk) > maximum - len(data)
+        ):
+            raise ValueError("GitHub response exceeds its limit.")
+        if not chunk:
+            return bytes(data)
         data.extend(chunk)
-    return bytes(data)
 
 
 def github_session():

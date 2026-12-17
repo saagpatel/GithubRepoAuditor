@@ -167,17 +167,32 @@ def observe_remote_transports(
             raise ValueError("Unsupported Git metadata.")
         return marker
 
+    def snapshot_transports():
+        # Compare the effective records themselves. An unchanged set of slugs
+        # would miss a new HTTP policy or different remote configuration.
+        records = []
+
+        def record(*args: str, max_bytes: int) -> tuple[int, bytes]:
+            result = read(*args, max_bytes=max_bytes)
+            records.append((args, result))
+            return result
+
+        return _inspect_transports(record), records
+
     fd = os.open(repo_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         marker = verify_root()
-        observed = _inspect_transports(read)
+        first = snapshot_transports()
+        second = snapshot_transports()
+        if first != second or require_unsuppressed_source_git() != snapshot:
+            raise ValueError("Git transport configuration changed during observation.")
         if (
             not os.path.samestat(marker, verify_root())
             or repo_root.resolve(strict=True) != repo_root
             or not os.path.samestat(os.fstat(fd), repo_root.lstat())
         ):
             raise ValueError("Git repository changed during observation.")
-        return observed
+        return second[0]
     finally:
         os.close(fd)
 

@@ -1,6 +1,7 @@
 """Offline tests for bound GitHub requests and authority JSON."""
 
 import json
+import io
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +19,7 @@ def response(data, *, status=200, link=""):
     body = data if isinstance(data, bytes) else json.dumps(data).encode()
     return SimpleNamespace(
         status_code=status,
-        iter_content=lambda chunk_size: iter([body]),
+        raw=io.BytesIO(body),
         close=lambda: None,
         headers={"Link": link} if link else {},
     )
@@ -291,24 +292,25 @@ def test_origin_guard_waits_for_ordinary_dispatch(monkeypatch):
 def test_streaming_refuses_at_page_boundary_and_closes():
     closed = []
 
-    def chunks(chunk_size):
-        assert chunk_size <= 65536
-        for i in range(257):
-            yield b"a" * 65536
-        pytest.fail("read beyond limit")
+    reads = []
+
+    def read(size):
+        assert 0 < size <= 65536 and len(reads) < 257
+        reads.append(size)
+        return b"a" * size
 
     def get(url, params, *, stream):
         assert stream
         return SimpleNamespace(
             status_code=200,
             headers={},
-            iter_content=chunks,
+            raw=SimpleNamespace(read=read),
             close=lambda: closed.append(True),
         )
 
     with pytest.raises(ValueError, match="limit"):
         fetch_bound_pages(get, URL, PARAMS)
-    assert closed == [True]
+    assert closed == [True] and reads == [65536] * 256 + [1]
 
 
 def test_dotted_repository_path_allowed():
@@ -665,3 +667,36 @@ def test_status_and_retry_after_never_drain_body(monkeypatch, status, stream):
         result = session.get(URL, headers={"Host": "api.github.com"}, stream=stream)
         assert result.status_code == status and result.content == b""
         assert len(calls) == 1 and closed
+
+
+@pytest.mark.parametrize("extra", [b"", b"x", b"xx"])
+@pytest.mark.parametrize("maximum", [1, 19, 65536, 1048576])
+def test_stream_read_stops_at_the_first_excess_byte(maximum, extra):
+    stream = io.BytesIO(b"a" * maximum + extra)
+    sizes = []
+
+    def read(size):
+        sizes.append((stream.tell(), size))
+        return stream.read(min(maximum, size, 49152))
+
+    reply = SimpleNamespace(headers={}, raw=SimpleNamespace(read=read))
+    if extra:
+        with pytest.raises(ValueError, match="limit"):
+            github.read_bounded_response(reply, maximum)
+    else:
+        assert github.read_bounded_response(reply, maximum) == b"a" * maximum
+    assert stream.tell() == maximum + bool(extra)
+    assert all(0 < size <= min(65536, maximum - start + 1) for start, size in sizes)
+    if not extra:
+        assert sizes[-1] == (maximum, 1)
+
+
+def test_stream_read_error_preserves_requests_contract():
+    from urllib3.exceptions import ProtocolError
+
+    def read(size):
+        raise ProtocolError("offline")
+
+    reply = SimpleNamespace(headers={}, raw=SimpleNamespace(read=read))
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        github.read_bounded_response(reply, 256)
