@@ -8,6 +8,9 @@ from github_repo_auditor.bound_github import read_bounded_response
 from github_repo_auditor.strict_json import load_unique_json
 
 
+_MAX_PAGES = 1000
+
+
 def fetch_bound_pages(
     get,
     url: str,
@@ -68,7 +71,7 @@ def fetch_bound_pages(
     seen_cursors = set()
     current_cursor = ()  # Normalized initial after=, distinct from unknown last.
     last_cursor = None
-    while page <= 1000:
+    while page <= _MAX_PAGES:
         maximum = min(16 * 1024 * 1024, 64 * 1024 * 1024 - total_bytes)
         if not maximum:
             raise ValueError("Bound GitHub list exceeds its limit.")
@@ -138,7 +141,7 @@ def fetch_bound_pages(
                     if (
                         set(locator) - {"page"}
                         or not re.fullmatch(r"[1-9][0-9]{0,3}", raw)
-                        or str(int(raw)) != raw
+                        or int(raw) > _MAX_PAGES
                     ):
                         raise ValueError("Bound GitHub page number is invalid.")
                     location = int(raw)

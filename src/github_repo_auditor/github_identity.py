@@ -47,7 +47,9 @@ def _require_slug(slug: str) -> None:
 def _identity_bytes(endpoint: str, cwd: Path, runner) -> bytes:
     """Use the selected CLI's credential with a redirect-free HTTPS request."""
     try:
-        result = runner(["gh", "auth", "token", "--hostname", "github.com"], cwd)
+        result = runner(
+            ["gh", "auth", "token", "--hostname", "github.com", "--no-refresh"], cwd
+        )
         token = result.stdout.rstrip("\r\n")
         if result.returncode or not re.fullmatch(r"[!-~]{1,4096}", token):
             raise ValueError

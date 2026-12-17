@@ -94,7 +94,14 @@ def response_runner(payload, *, code=0, status=200):
     response_runner.patch.setattr(requests.Session, "send", send)
 
     def run(args, cwd):
-        assert args == ["gh", "auth", "token", "--hostname", "github.com"]
+        assert args == [
+            "gh",
+            "auth",
+            "token",
+            "--hostname",
+            "github.com",
+            "--no-refresh",
+        ]
         return SimpleNamespace(returncode=code, stdout="offline-fixture")
 
     return run, calls
@@ -726,3 +733,18 @@ def test_linked_repository_metadata_is_pinned(tmp_path, monkeypatch, target):
     with pytest.raises(ValueError, match="changed"):
         observe_remote_transports(checkout)
     assert len(observations) == 2 and os.path.samestat(original, pointer.stat())
+
+
+@pytest.mark.parametrize("code,status", [(1, 200), (0, 401)])
+def test_identity_never_retries_credential_acquisition(code, status):
+    run, calls = response_runner({}, code=code, status=status)
+    attempts = []
+
+    def observe(args, cwd):
+        attempts.append(args)
+        return run(args, cwd)
+
+    with pytest.raises(ValueError):
+        github_repository_id("fixture/example", Path("."), observe)
+    assert len(attempts) == 1
+    assert len(calls) == (0 if code else 1)

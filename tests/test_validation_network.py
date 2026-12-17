@@ -856,3 +856,28 @@ def test_bound_pool_key_override_refused_before_use():
         )
         with pytest.raises(github.BoundOriginViolation):
             session.get(URL)
+
+
+@pytest.mark.parametrize("last", [1000, 1001])
+def test_bound_numeric_last_page_limit(last):
+    calls = []
+    prefix = URL + "?state=open&per_page=100&hide_secret=true&page="
+
+    def get(url, params, *, stream):
+        assert stream
+        number = len(calls) + 1
+        assert number <= (1 if last > 1000 else last)
+        assert url == (URL if number == 1 else prefix + str(number))
+        calls.append(number)
+        links = [f'<{prefix}{last}>; rel="last"']
+        if number != last:
+            links.append(f'<{prefix}{number + 1}>; rel="next"')
+        return response([number], link=", ".join(links))
+
+    if last > 1000:
+        with pytest.raises(ValueError, match="page number"):
+            fetch_bound_pages(get, URL, PARAMS)
+        assert calls == [1]
+    else:
+        assert fetch_bound_pages(get, URL, PARAMS) == list(range(1, last + 1))
+        assert len(calls) == last
