@@ -667,3 +667,62 @@ def test_transport_must_remain_stable_across_reads(tmp_path, monkeypatch, change
     with pytest.raises(ValueError, match="certificate|changed|rewritten"):
         observe_remote_transports(root)
     assert seen and os.path.samestat(marker, (root / ".git").stat())
+
+
+@pytest.mark.parametrize("target", ["pointer", "common", "metadata"])
+def test_linked_repository_metadata_is_pinned(tmp_path, monkeypatch, target):
+    from github_repo_auditor import git_transport_identity as transport
+    import shutil
+
+    root = tmp_path.resolve()
+    git = isolated_git(root, monkeypatch)
+    assert git("init", "-q")[0] == 0
+    assert (
+        git("remote", "add", "origin", "https://github.com/fixture/example.git")[0] == 0
+    )
+    assert (
+        git(
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        )[0]
+        == 0
+    )
+    assert git("worktree", "add", "--detach", "-q", "checkout")[0] == 0
+    checkout = root / "checkout"
+    pointer = checkout / ".git"
+    original = pointer.stat()
+    directory = Path(
+        git("-C", str(checkout), "rev-parse", "--absolute-git-dir")[1].decode().strip()
+    )
+    assert set(observe_remote_transports(checkout)) == {"origin"}
+    inspect = transport._inspect_transports
+    observations = []
+
+    def change(reader):
+        result = inspect(reader)
+        observations.append(True)
+        if len(observations) == 2:
+            if target == "pointer":
+                other = directory.with_name("other")
+                shutil.copytree(directory, other)
+                pointer.write_text(f"gitdir: {other}\n")
+            elif target == "metadata":
+                retained = directory.with_name("kept")
+                directory.rename(retained)
+                shutil.copytree(retained, directory)
+            else:
+                common = root / "new-common"
+                shutil.copytree(root / ".git", common)
+                (directory / "commondir").write_text(str(common) + "\n")
+        return result
+
+    monkeypatch.setattr(transport, "_inspect_transports", change)
+    with pytest.raises(ValueError, match="changed"):
+        observe_remote_transports(checkout)
+    assert len(observations) == 2 and os.path.samestat(original, pointer.stat())

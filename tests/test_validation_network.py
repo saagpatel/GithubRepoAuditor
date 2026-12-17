@@ -635,7 +635,7 @@ def test_bound_transport_rejects_conflicting_authority_or_retry(monkeypatch, cas
             session.send(request)
 
 
-@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("status", [304, 429, 503])
 @pytest.mark.parametrize("stream", [True, False])
 def test_status_and_retry_after_never_drain_body(monkeypatch, status, stream):
     from urllib3.connectionpool import HTTPSConnectionPool
@@ -659,12 +659,19 @@ def test_status_and_retry_after_never_drain_body(monkeypatch, status, stream):
         calls.append((method, url))
         assert not kwargs["preload_content"]
         return Unread(
-            status=status, headers={"Retry-After": "1"}, preload_content=False
+            status=status,
+            headers={"Retry-After": "1", "ETag": "fixture"},
+            preload_content=False,
         )
 
     monkeypatch.setattr(HTTPSConnectionPool, "_make_request", offline)
     with github.BoundGitHubSession() as session:
-        result = session.get(URL, headers={"Host": "api.github.com"}, stream=stream)
+        result = session.get(
+            URL,
+            headers={"Host": "api.github.com", "If-None-Match": "fixture"},
+            stream=stream,
+        )
+        assert result.headers["ETag"] == "fixture"
         assert result.status_code == status and result.content == b""
         assert len(calls) == 1 and closed
 

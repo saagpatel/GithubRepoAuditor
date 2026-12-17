@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 import stat
+from contextlib import ExitStack, contextmanager
 import selectors
 import subprocess
 import time
@@ -111,10 +112,8 @@ class _Reader(Protocol):
         raise NotImplementedError
 
 
-def observe_remote_transports(
-    repo_root: Path, *, timeout: int = 5, bare: bool = False
-) -> dict[str, RemoteTransport]:
-    """Use one bounded, network-disabled reader for all transport evidence."""
+@contextmanager
+def _root_reader(repo_root: Path, *, timeout: int, bare: bool):
     snapshot = require_unsuppressed_source_git()
     env = {key: value for key, value in snapshot.items() if not key.startswith("GIT_")}
     env.update(
@@ -150,24 +149,81 @@ def observe_remote_transports(
             [*prefix, *args], env, max_bytes=max_bytes, timeout=timeout
         )
 
-    def verify_root():
+    def layout():
+        marker_path = repo_root / ("HEAD" if bare else ".git")
         code, result = read(
             "rev-parse",
+            "--path-format=absolute",
             "--is-bare-repository",
             "--absolute-git-dir" if bare else "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
             max_bytes=65536,
         )
-        expected = (b"true\n" if bare else b"false\n") + os.fsencode(repo_root) + b"\n"
-        if code or result != expected:
-            raise ValueError("Git did not identify the expected repository root.")
-        marker = (repo_root / ("HEAD" if bare else ".git")).lstat()
-        if not (
-            stat.S_ISREG(marker.st_mode) or (not bare and stat.S_ISDIR(marker.st_mode))
+        lines = result.split(b"\n")
+        if (
+            code
+            or len(lines) != 5
+            or lines[-1]
+            or lines[0] != (b"true" if bare else b"false")
+            or lines[1] != os.fsencode(repo_root)
         ):
+            raise ValueError("Git did not identify the expected repository root.")
+        paths = []
+        for raw in lines[2:4]:
+            path = Path(os.fsdecode(raw))
+            if (
+                not path.is_absolute()
+                or os.fsencode(path) != raw
+                or any(byte < 32 or byte == 127 for byte in raw)
+                or path.resolve(strict=True) != path
+            ):
+                raise ValueError("Unsupported Git metadata path.")
+            paths.append(path)
+        marker = marker_path.lstat()
+        stamp = (marker.st_dev, marker.st_ino, marker.st_mode)
+        if stat.S_ISREG(marker.st_mode):
+            stamp += (marker.st_size, marker.st_mtime_ns, marker.st_ctime_ns)
+        elif bare or not stat.S_ISDIR(marker.st_mode):
             raise ValueError("Unsupported Git metadata.")
-        return marker
+        return stamp, paths
 
-    def snapshot_transports():
+    with ExitStack() as stack:
+
+        def pin(path):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            return path, fd
+
+        root = pin(repo_root)
+        marker, paths = layout()
+        pinned = [root, *(pin(path) for path in paths)]
+        yield read
+        if (
+            (marker, paths) != layout()
+            or any(
+                path.resolve(strict=True) != path
+                or not os.path.samestat(os.fstat(fd), path.lstat())
+                for path, fd in pinned
+            )
+            or require_unsuppressed_source_git() != snapshot
+        ):
+            raise ValueError("Git repository changed during observation.")
+
+
+@contextmanager
+def verified_git_root(repo_root: Path, *, timeout: int = 5, bare: bool = False):
+    """Check repository layout around display-only reads. Grants no transport authority."""
+    with _root_reader(repo_root, timeout=timeout, bare=bare):
+        yield
+
+
+def observe_remote_transports(
+    repo_root: Path, *, timeout: int = 5, bare: bool = False
+) -> dict[str, RemoteTransport]:
+    """Use one bounded, network-disabled reader for all transport evidence."""
+
+    def snapshot_transports(read: _Reader):
         # Compare the effective records themselves. An unchanged set of slugs
         # would miss a new HTTP policy or different remote configuration.
         records = []
@@ -179,22 +235,12 @@ def observe_remote_transports(
 
         return _inspect_transports(record), records
 
-    fd = os.open(repo_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        marker = verify_root()
-        first = snapshot_transports()
-        second = snapshot_transports()
-        if first != second or require_unsuppressed_source_git() != snapshot:
+    with _root_reader(repo_root, timeout=timeout, bare=bare) as read:
+        first = snapshot_transports(read)
+        second = snapshot_transports(read)
+        if first != second:
             raise ValueError("Git transport configuration changed during observation.")
-        if (
-            not os.path.samestat(marker, verify_root())
-            or repo_root.resolve(strict=True) != repo_root
-            or not os.path.samestat(os.fstat(fd), repo_root.lstat())
-        ):
-            raise ValueError("Git repository changed during observation.")
         return second[0]
-    finally:
-        os.close(fd)
 
 
 def _inspect_transports(read: _Reader) -> dict[str, RemoteTransport]:

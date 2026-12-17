@@ -146,11 +146,11 @@ class BoundGitHubSession(requests.Session):
         caller_streams = kwargs.get("stream", False)
         kwargs["stream"] = True
         response = super().send(request, **kwargs)
-        if 300 <= response.status_code < 400:
+        if 300 <= response.status_code < 400 and response.status_code != 304:
             response.close()
             raise BoundOriginViolation("Bound refresh refuses GitHub API redirects.")
-        if response.status_code >= 400:
-            # Preserve status and headers for availability handling. Never
+        if response.status_code == 304 or response.status_code >= 400:
+            # Keep conditional and error statuses and headers. Never
             # consume an error body, including a retryable one.
             response.close()
             response._content = b""
