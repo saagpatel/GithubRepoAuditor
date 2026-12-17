@@ -3,7 +3,7 @@
 import os
 import re
 import ssl
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from threading import Condition
 from urllib.parse import urlsplit
 
@@ -81,30 +81,8 @@ class _DirectAdapter(requests.adapters.HTTPAdapter):
         self.context.hostname_checks_common_name = False
         self.context.load_verify_locations(cafile=self.ca_file)
         super().__init__()
-
-    def init_poolmanager(self, connections, maxsize, block=False, **kwargs):
-        kwargs["ssl_context"] = self.context
-        super().init_poolmanager(connections, maxsize, block=block, **kwargs)
-
-    def verify_context(self):
-        if (
-            self.poolmanager.connection_pool_kw.get("ssl_context") is not self.context
-            or self.context.keylog_filename is not None
-            or self.context.verify_mode != ssl.CERT_REQUIRED
-            or not self.context.check_hostname
-            or self.ca_file != requests.certs.where()
-        ):
-            raise BoundOriginViolation("Invalid bound TLS configuration.")
-
-
-class BoundGitHubSession(requests.Session):
-    def __init__(self):
-        super().__init__()
-        self.adapters["https://"].close()
-        self._direct = _DirectAdapter()
-        self.mount("https://", self._direct)
         # Never drain an error response to make a retry.
-        self._direct.max_retries = Retry(
+        self.max_retries = Retry(
             total=0,
             connect=0,
             read=False,
@@ -115,6 +93,67 @@ class BoundGitHubSession(requests.Session):
             respect_retry_after_header=False,
             raise_on_status=False,
         )
+
+    def init_poolmanager(self, connections, maxsize, block=False, **kwargs):
+        kwargs["ssl_context"] = self.context
+        super().init_poolmanager(connections, maxsize, block=block, **kwargs)
+
+    def verify_context(self):
+        if (
+            self.poolmanager.connection_pool_kw
+            != {
+                "ssl_context": self.context,
+                "maxsize": requests.adapters.DEFAULT_POOLSIZE,
+                "block": False,
+            }
+            or len(self.poolmanager.pools)
+            or self.proxy_manager
+            or self.context.keylog_filename is not None
+            or self.context.verify_mode != ssl.CERT_REQUIRED
+            or not self.context.check_hostname
+            or self.ca_file != requests.certs.where()
+        ):
+            raise BoundOriginViolation("Invalid bound TLS configuration.")
+
+    def cert_verify(self, conn, url, verify, cert):
+        # Requests has now selected the effective pool. urllib3 can turn off
+        # hostname checks at handshake time even on a verifying SSLContext.
+        super().cert_verify(conn, url, verify, cert)
+        if (
+            conn.host != "api.github.com"
+            or conn.port != 443
+            or conn.proxy is not None
+            or conn.assert_hostname is not None
+            or conn.assert_fingerprint is not None
+            or conn.cert_reqs != "CERT_REQUIRED"
+            or conn.ca_certs != self.ca_file
+            or conn.ca_cert_dir is not None
+            or conn.cert_file is not None
+            or conn.key_file is not None
+            or conn.conn_kw.get("ssl_context") is not self.context
+            or conn.conn_kw.keys() - {"ssl_context", "blocksize"}
+            or conn.num_connections
+        ):
+            raise BoundOriginViolation("Invalid bound HTTPS pool.")
+
+
+class _DispatchAdapter(_DirectAdapter):
+    """Never lend session-visible pools or prior connections to a request."""
+
+    def send(self, request, **kwargs):
+        # Keep Session.send's cookie and streaming behavior. Clearing the
+        # one-shot pool leaves the in-flight response owned by the caller.
+        with closing(_DirectAdapter()) as transport:
+            transport.verify_context()
+            return transport.send(request, **kwargs)
+
+
+class BoundGitHubSession(requests.Session):
+    def __init__(self):
+        super().__init__()
+        self.adapters["https://"].close()
+        self._direct = _DispatchAdapter()
+        self.mount("https://", self._direct)
         self.auth = _PreserveAuthorization()
         self.trust_env = False
         self.headers["Accept-Encoding"] = "identity"
@@ -175,7 +214,7 @@ class BoundGitHubSession(requests.Session):
         # SSL context for the one in our pool manager when verify is True.
         kwargs["verify"] = self._direct.ca_file
         # Check status before Requests can materialize even a redirect body.
-        caller_streams = kwargs.get("stream", False)
+        caller_streams = kwargs.get("stream", self.stream)
         kwargs["stream"] = True
         response = super().send(request, **kwargs)
         if 300 <= response.status_code < 400 and response.status_code != 304:

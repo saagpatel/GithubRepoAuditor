@@ -743,13 +743,76 @@ def test_bound_tls_does_not_reuse_import_time_logging_context(tmp_path, monkeypa
         with github.BoundGitHubSession() as session:
             assert session.get(URL, verify=False).status_code == 304
             (context,) = selected
-            assert context is session.get_adapter(URL).context
+            assert context is not session.get_adapter(URL).context
             assert context is not preloaded and context.keylog_filename is None
             assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
             assert context.cert_store_stats()["x509_ca"] > 0
-            context.check_hostname = False
+            session.get_adapter(URL).context.check_hostname = False
             with pytest.raises(github.BoundOriginViolation):
                 session.get(URL)
             assert len(selected) == 1
     finally:
         preloaded.keylog_filename = None
+
+
+@pytest.mark.parametrize(
+    "where", ["defaults", "cached", "selected", "fingerprint", "sni"]
+)
+def test_no_override_of_bound_tls_identity(monkeypatch, where):
+    from urllib3.connectionpool import HTTPSConnectionPool
+
+    monkeypatch.setattr(
+        HTTPSConnectionPool,
+        "urlopen",
+        lambda *a, **k: pytest.fail("unexpected transport"),
+    )
+    with github.BoundGitHubSession() as session:
+        manager = session.get_adapter(URL).poolmanager
+        if where == "defaults":
+            manager.connection_pool_kw["assert_hostname"] = False
+        elif where == "cached":
+            manager.connection_from_url(URL).assert_hostname = False
+        else:
+            verify = requests.adapters.HTTPAdapter.cert_verify
+
+            def override(self, pool, *a, **k):
+                verify(self, pool, *a, **k)
+                assert pool.conn_kw["ssl_context"].check_hostname
+                if where == "selected":
+                    pool.assert_hostname = False
+                elif where == "fingerprint":
+                    pool.assert_fingerprint = "00" * 32
+                else:
+                    pool.conn_kw["server_hostname"] = "other.invalid"
+
+            monkeypatch.setattr(requests.adapters.HTTPAdapter, "cert_verify", override)
+        with pytest.raises(github.BoundOriginViolation):
+            session.get(URL)
+
+
+def test_direct_send_honors_session_stream_without_reusing_transport(monkeypatch):
+    from urllib3.connectionpool import HTTPSConnectionPool
+    from urllib3.response import HTTPResponse
+
+    bodies = []
+    connections = []
+
+    def offline(pool, connection, method, url, **kwargs):
+        bodies.append(io.BytesIO(b"payload"))
+        connections.append(connection)
+        assert connection.assert_hostname is None
+        assert connection.ssl_context.check_hostname
+        return HTTPResponse(body=bodies[-1], status=200, preload_content=False)
+
+    monkeypatch.setattr(HTTPSConnectionPool, "_make_request", offline)
+    with github.BoundGitHubSession() as session:
+        session.stream = True
+        request = session.prepare_request(requests.Request("GET", URL))
+        with session.send(request) as first:
+            assert bodies[0].tell() == 0
+            first.connection.poolmanager.connection_pool_kw["assert_hostname"] = False
+            connections[0].ssl_context.check_hostname = False
+            with session.send(request, stream=False) as second:
+                assert second.content == b"payload"
+                assert connections[0].ssl_context is not connections[1].ssl_context
+            assert first.content == b"payload"
