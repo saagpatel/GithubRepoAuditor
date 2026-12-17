@@ -542,3 +542,77 @@ def test_identity_refuses_tls_logging_outside_origin_pin(monkeypatch, tmp_path):
         github_repository_id("fixture/example", tmp_path, run)
     assert calls == []
     assert not list(tmp_path.iterdir())
+
+
+def test_repository_root_cannot_borrow_enclosing_remotes(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    read = isolated_git(root, monkeypatch)
+    assert read("init", "-q")[0] == 0
+    assert (
+        read("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
+        == 0
+    )
+    assert set(observe_remote_transports(root)) == {"origin"}
+    child = root / "ordinary"
+    child.mkdir()
+    with pytest.raises(ValueError, match="repository root"):
+        observe_remote_transports(child)
+    alias = root / "linked"
+    alias.symlink_to(root, target_is_directory=True)
+    with pytest.raises(ValueError):
+        observe_remote_transports(alias)
+    assert (
+        read(
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        )[0]
+        == 0
+    )
+    assert read("worktree", "add", "--detach", "-q", "checkout")[0] == 0
+    assert set(observe_remote_transports(root / "checkout")) == {"origin"}
+
+
+def test_bare_root_is_explicit_and_exact(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    read = isolated_git(root, monkeypatch)
+    assert read("init", "--bare", "-q")[0] == 0
+    assert (
+        read("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
+        == 0
+    )
+    with pytest.raises(ValueError):
+        observe_remote_transports(root)
+    assert set(observe_remote_transports(root, bare=True)) == {"origin"}
+    with pytest.raises(ValueError):
+        observe_remote_transports(root / "objects", bare=True)
+
+
+def test_root_replacement_during_remote_observation(tmp_path, monkeypatch):
+    from github_repo_auditor import git_transport_identity as transport
+
+    root = tmp_path.resolve() / "checkout"
+    root.mkdir()
+    read = isolated_git(root, monkeypatch)
+    assert read("init", "-q")[0] == 0
+    assert (
+        read("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
+        == 0
+    )
+    inspect = transport._inspect_transports
+
+    def swap(reader):
+        result = inspect(reader)
+        root.rename(root.with_name("retained"))
+        root.mkdir()
+        assert read("init", "-q")[0] == 0
+        return result
+
+    monkeypatch.setattr(transport, "_inspect_transports", swap)
+    with pytest.raises(ValueError, match="changed"):
+        observe_remote_transports(root)

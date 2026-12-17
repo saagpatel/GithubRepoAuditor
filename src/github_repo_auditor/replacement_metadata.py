@@ -202,6 +202,7 @@ def access_metadata_fingerprint(fd: int) -> str:
 
 def require_private_access(fd: int, *, directory: bool, parent: bool = False) -> None:
     """Reject access controls that could expose or modify private approval state."""
+    require_verified_replacement_support()
     info = os.fstat(fd)
     require_ownership_mount(fd)
     kind_ok = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
@@ -213,16 +214,8 @@ def require_private_access(fd: int, *, directory: bool, parent: bool = False) ->
         or stat.S_IMODE(info.st_mode) & forbidden_mode
     ):
         raise OSError("Private approval state has unsafe ownership or permissions.")
-    if sys.platform == "darwin":
-        if _darwin_acl_bytes(ctypes.CDLL(None, use_errno=True), fd) is not None:
-            raise OSError("Private approval state must not have an ACL.")
-    elif hasattr(os, "listxattr"):
-        if {"system.posix_acl_access", "system.posix_acl_default"} & set(
-            os.listxattr(fd)
-        ):
-            raise OSError("Private approval state must not have an ACL.")
-    else:
-        raise OSError("Cannot verify private approval access controls.")
+    if _darwin_acl_bytes(ctypes.CDLL(None, use_errno=True), fd) is not None:
+        raise OSError("Private approval state must not have an ACL.")
 
 
 def require_writable_regular_file(

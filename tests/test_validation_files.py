@@ -83,6 +83,7 @@ def test_queue_pin_tracks_original_directory(tmp_path: Path):
         pytest.fail("stale identity accepted")
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="native private staging")
 def test_replacement_preserves_mode_and_checks_source(tmp_path: Path):
     path = tmp_path / "source"
     with private_replacement_file(tmp_path) as (fd, directory):
@@ -94,11 +95,6 @@ def test_replacement_preserves_mode_and_checks_source(tmp_path: Path):
         with pytest.raises(OSError):
             verify_replacement_metadata(path, None)
         path.chmod(0o640)
-        if sys.platform != "darwin":
-            with pytest.raises(OSError, match="Cannot verify replacement metadata"):
-                copy_replacement_metadata(path, fd)
-            assert path.read_bytes() == b"original"
-            return
         snapshot = copy_replacement_metadata(path, fd)
         assert snapshot is not None
         assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o640
@@ -119,8 +115,8 @@ def test_linked_replacement_refused(tmp_path: Path, link):
         alias.hardlink_to(path)
     else:
         alias.symlink_to(path)
-    with private_replacement_file(tmp_path) as (fd, _), pytest.raises(OSError):
-        copy_replacement_metadata(alias, fd)
+    with (tmp_path / "target").open("xb") as target, pytest.raises(OSError):
+        copy_replacement_metadata(alias, target.fileno())
 
 
 def test_queue_leaf_and_expected_identity(tmp_path):
@@ -196,7 +192,8 @@ def test_restricted_attribute_listing_grants_no_authority(tmp_path, monkeypatch)
     source.write_bytes(b"original")
     source.chmod(0o640)
     original = source.stat()
-    with source.open("rb") as file, private_replacement_file(tmp_path) as (fd, _):
+    with source.open("rb") as file, (tmp_path / "target").open("xb") as dest:
+        fd = dest.fileno()
         staged = os.fstat(fd)
         # A restricted trusted.* attribute is absent from the visible list.
         monkeypatch.setattr(sys, "platform", "linux")
@@ -243,7 +240,10 @@ def test_volume_ownership_must_be_provable(tmp_path, monkeypatch, flags):
 
     source = tmp_path / "source"
     source.write_bytes(b"original")
-    with source.open("rb") as file, private_replacement_file(tmp_path) as (target, _):
+    import tempfile
+
+    with source.open("rb") as file, tempfile.TemporaryFile(dir=tmp_path) as dest:
+        target = dest.fileno()
 
         def observe(fd):
             assert os.fstat(fd).st_uid == os.getuid()
@@ -503,6 +503,7 @@ def test_queue_scope_cannot_be_inherited_by_other_workers(tmp_path):
 
 
 @pytest.mark.parametrize("target", ["directory", "file"])
+@pytest.mark.skipif(sys.platform != "darwin", reason="native private staging")
 def test_cleanup_never_removes_a_substituted_entry(tmp_path, target):
     with pytest.raises(OSError, match="staging entry changed"):
         with private_replacement_file(tmp_path) as (fd, directory):
@@ -521,6 +522,7 @@ def test_cleanup_never_removes_a_substituted_entry(tmp_path, target):
             os.fstat(number)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="native private staging")
 def test_staging_parent_and_successful_move(tmp_path):
     tmp_path.chmod(0o770)
     with pytest.raises(OSError), private_replacement_file(tmp_path):
@@ -538,6 +540,7 @@ def test_staging_parent_and_successful_move(tmp_path):
 @pytest.mark.parametrize(
     "change", ["unchanged", "substitute", "opened-substitute", "occupied"]
 )
+@pytest.mark.skipif(sys.platform != "darwin", reason="native private staging")
 def test_staging_open_failure_preserves_foreign_entries(tmp_path, monkeypatch, change):
     import errno
 
@@ -570,3 +573,23 @@ def test_staging_open_failure_preserves_foreign_entries(tmp_path, monkeypatch, c
     else:
         assert stage.is_dir() and (tmp_path / "saved").is_dir()
         assert not list(stage.iterdir())
+
+
+@pytest.mark.parametrize(
+    "attrs", [[], ["system.nfs4_acl"], ["system.posix_acl_default"], ["unknown.acl"]]
+)
+def test_linux_private_files_fail_before_staging(tmp_path, monkeypatch, attrs):
+    from github_repo_auditor import replacement_metadata as metadata
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "listxattr", lambda fd: attrs, raising=False)
+    monkeypatch.setattr(os, "mkdir", lambda *a, **kw: pytest.fail("unverified staging"))
+    with (
+        pytest.raises(OSError, match="Cannot verify replacement"),
+        private_replacement_file(tmp_path),
+    ):
+        pytest.fail("unverified staging")
+    with (tmp_path / "private").open("xb") as private:
+        with pytest.raises(OSError, match="Cannot verify replacement"):
+            metadata.require_private_access(private.fileno(), directory=False)
+    assert not list(tmp_path.glob(".replacement-*"))

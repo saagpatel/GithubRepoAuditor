@@ -7,6 +7,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+import stat
 import selectors
 import subprocess
 import time
@@ -111,7 +112,7 @@ class _Reader(Protocol):
 
 
 def observe_remote_transports(
-    repo_root: Path, *, timeout: int = 5
+    repo_root: Path, *, timeout: int = 5, bare: bool = False
 ) -> dict[str, RemoteTransport]:
     """Use one bounded, network-disabled reader for all transport evidence."""
     snapshot = require_unsuppressed_source_git()
@@ -122,6 +123,16 @@ def observe_remote_transports(
         GIT_ALLOW_PROTOCOL="",
         GIT_OPTIONAL_LOCKS="0",
     )
+    if (
+        type(bare) is not bool
+        or not repo_root.is_absolute()
+        or repo_root.resolve(strict=True) != repo_root
+        or any(ord(c) < 32 or ord(c) == 127 for c in str(repo_root))
+        or os.pathsep in str(repo_root.parent)
+    ):
+        raise ValueError("Expected a canonical Git root.")
+    # Never allow config or remote commands to discover an enclosing repository.
+    env["GIT_CEILING_DIRECTORIES"] = str(repo_root.parent)
     prefix = [
         "git",
         "-c",
@@ -139,7 +150,36 @@ def observe_remote_transports(
             [*prefix, *args], env, max_bytes=max_bytes, timeout=timeout
         )
 
-    return _inspect_transports(read)
+    def verify_root():
+        code, result = read(
+            "rev-parse",
+            "--is-bare-repository",
+            "--absolute-git-dir" if bare else "--show-toplevel",
+            max_bytes=65536,
+        )
+        expected = (b"true\n" if bare else b"false\n") + os.fsencode(repo_root) + b"\n"
+        if code or result != expected:
+            raise ValueError("Git did not identify the expected repository root.")
+        marker = (repo_root / ("HEAD" if bare else ".git")).lstat()
+        if not (
+            stat.S_ISREG(marker.st_mode) or (not bare and stat.S_ISDIR(marker.st_mode))
+        ):
+            raise ValueError("Unsupported Git metadata.")
+        return marker
+
+    fd = os.open(repo_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        marker = verify_root()
+        observed = _inspect_transports(read)
+        if (
+            not os.path.samestat(marker, verify_root())
+            or repo_root.resolve(strict=True) != repo_root
+            or not os.path.samestat(os.fstat(fd), repo_root.lstat())
+        ):
+            raise ValueError("Git repository changed during observation.")
+        return observed
+    finally:
+        os.close(fd)
 
 
 def _inspect_transports(read: _Reader) -> dict[str, RemoteTransport]:
