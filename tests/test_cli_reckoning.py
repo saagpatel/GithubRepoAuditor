@@ -151,8 +151,17 @@ def test_shared_artifact_refresh_passes_overlay_to_workbook(
     monkeypatch.setattr(shared, "write_markdown_report", lambda *_a, **_k: None)
     monkeypatch.setattr(shared, "write_pcc_export", lambda *_a, **_k: None)
     monkeypatch.setattr(shared, "write_raw_metadata", lambda *_a, **_k: None)
-    monkeypatch.setattr(shared, "load_trend_data", lambda: [])
-    monkeypatch.setattr(shared, "load_repo_score_history", lambda: {})
+    history_reads = []
+    monkeypatch.setattr(
+        shared,
+        "load_trend_data",
+        lambda directory: history_reads.append(directory) or [],
+    )
+    monkeypatch.setattr(
+        shared,
+        "load_repo_score_history",
+        lambda directory: history_reads.append(directory) or {},
+    )
     monkeypatch.setattr(
         shared, "export_excel", lambda *_a, **kwargs: captured.update(kwargs)
     )
@@ -175,5 +184,9 @@ def test_shared_artifact_refresh_passes_overlay_to_workbook(
     monkeypatch.setattr(shared, "write_warehouse_snapshot", lambda *_a, **_k: None)
 
     shared.refresh_shared_artifacts_from_report(report, tmp_path, args)
+
+    from github_repo_auditor.history import HISTORY_DIR
+
+    assert history_reads == [HISTORY_DIR, HISTORY_DIR]
 
     assert captured["reckoning_overlay"] is args.reckoning_overlay

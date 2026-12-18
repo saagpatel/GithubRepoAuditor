@@ -8,6 +8,37 @@ import pytest
 from github_repo_auditor.models import RepoMetadata
 
 
+@pytest.fixture
+def offline_github_identity(monkeypatch):
+    """Supply synthetic GitHub metadata to legacy automation fixtures."""
+    import json
+    from github_repo_auditor import automation_executor, github_identity
+
+    read_identity = github_identity.github_repository_id
+
+    def fixture_bytes(endpoint, cwd, runner):
+        result = runner(["gh", "api", "--hostname", "github.com", endpoint], cwd)
+        if result.returncode:
+            raise ValueError("Synthetic GitHub identity unavailable.")
+        return result.stdout.encode("utf-8")
+
+    monkeypatch.setattr(github_identity, "_identity_bytes", fixture_bytes)
+
+    def fixture_identity(slug, cwd, runner):
+        def metadata_transport(args, cwd):
+            return automation_executor.CommandResult(
+                0, json.dumps({"id": 123, "full_name": slug})
+            )
+
+        return read_identity(slug, cwd, metadata_transport)
+
+    monkeypatch.setattr(github_identity, "github_repository_id", fixture_identity)
+    monkeypatch.setattr(automation_executor, "github_repository_id", fixture_identity)
+    # Legacy orchestration fixtures do not model GitHub refs or pull metadata.
+    monkeypatch.setattr(automation_executor, "require_github_ref", lambda *a: None)
+    monkeypatch.setattr(automation_executor, "require_github_pull", lambda *a: None)
+
+
 @pytest.fixture(autouse=True)
 def clear_reckoning_overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Private runtime settings must not affect fixture exports."""
@@ -157,3 +188,60 @@ def xctest_repo(tmp_path: Path) -> Path:
         "import XCTest\nclass HelperTest: XCTestCase {}\n"
     )
     return repo
+
+
+@pytest.fixture(autouse=True)
+def default_verified_snapshot(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "src").stat()
+    monkeypatch.setenv("PCC_VERIFIED_CONFIG_ROOT", str(root))
+    monkeypatch.setenv(
+        "PCC_VERIFIED_SOURCE_IDENTITY", f"{source.st_dev}:{source.st_ino}"
+    )
+
+
+@pytest.fixture
+def bind_fixture_snapshot(monkeypatch):
+    from github_repo_auditor import refresh_directory
+
+    def bind(root):
+        source = root / "src"
+        module = source / "github_repo_auditor/refresh_directory.py"
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.write_text("# Synthetic snapshot identity fixture\n")
+        info = source.stat()
+        monkeypatch.setattr(refresh_directory, "__file__", str(module))
+        monkeypatch.setenv("PCC_VERIFIED_CONFIG_ROOT", str(root))
+        monkeypatch.setenv(
+            "PCC_VERIFIED_SOURCE_IDENTITY", f"{info.st_dev}:{info.st_ino}"
+        )
+
+    return bind
+
+
+@pytest.fixture(autouse=True)
+def synthetic_replacement_backend(request, monkeypatch):
+    """Exercise downstream transactions on Linux with a synthetic metadata backend.
+
+    Production Linux writes remain disabled. Native refusal tests bypass this
+    fixture, and Darwin tests use the real descriptor APIs.
+    """
+    import sys
+
+    if (
+        sys.platform != "linux"
+        or request.node.path.name.startswith("test_validation_")
+        or request.node.name.startswith(
+            (
+                "test_restricted_attribute_listing_grants_no_authority",
+                "test_mode_is_part_of_metadata_fingerprint",
+                "test_unverified_platform_",
+                "test_unverified_preview_",
+                "test_linux_",
+            )
+        )
+    ):
+        return
+    from tests.phase2a_fixtures import install_synthetic_replacement_backend
+
+    install_synthetic_replacement_backend(monkeypatch)

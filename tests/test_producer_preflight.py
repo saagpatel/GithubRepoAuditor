@@ -27,6 +27,16 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+def _inspect_fixture(repo, **options):
+    return inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+        **options,
+    )
+
+
 def _repo(tmp_path: Path) -> tuple[Path, str]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -41,7 +51,7 @@ def _repo(tmp_path: Path) -> tuple[Path, str]:
         "remote",
         "add",
         "origin",
-        "git@github.com:saagpatel/GithubRepoAuditor.git",
+        "https://github.com/saagpatel/GithubRepoAuditor.git",
     )
     commit = _git(repo, "rev-parse", "HEAD")
     _git(repo, "update-ref", "refs/remotes/origin/main", commit)
@@ -74,6 +84,65 @@ def test_canonical_producer_fails_dirty_worktree(tmp_path: Path) -> None:
     )
     assert result.state == "fail"
     assert result.checks["worktree_clean"] == "fail"
+
+
+def test_verification_never_runs_checkout_fsmonitor_and_rejects_filters(
+    tmp_path: Path,
+) -> None:
+    repo, _ = _repo(tmp_path)
+    marker = tmp_path / "executed"
+    monitor = tmp_path / "monitor"
+    monitor.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
+    monitor.chmod(0o700)
+    _git(repo, "config", "core.fsmonitor", str(monitor))
+    result = _inspect_fixture(repo)
+    assert result.state == "pass"
+    assert result.evidence is not None
+    verify_evidence_still_current(repo, result.evidence)
+    assert not marker.exists()
+    _git(repo, "config", "filter.fixture.clean", str(monitor))
+    result = _inspect_fixture(repo)
+    assert result.state == "pass"
+    assert not marker.exists()
+    (repo / ".gitattributes").write_text("README.md filter=fixture\n")
+    result = _inspect_fixture(repo)
+    assert result.state != "pass"
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("driver", ["unset", "unspecified"])
+def test_verification_rejects_ambiguous_filter_driver(
+    tmp_path: Path, driver: str
+) -> None:
+    repo, _ = _repo(tmp_path)
+    marker = tmp_path / "executed"
+    helper = tmp_path / "filter"
+    helper.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n")
+    helper.chmod(0o700)
+    _git(repo, "config", f"filter.{driver}.clean", str(helper))
+    (repo / ".gitattributes").write_text(f"README.md filter={driver}\n")
+    result = _inspect_fixture(repo)
+    assert result.state != "pass"
+    assert not marker.exists()
+
+
+def test_verification_preserves_carriage_return_in_indexed_path(tmp_path: Path) -> None:
+    repo, _ = _repo(tmp_path)
+    name = "bad\rname"
+    (repo / name).write_text("tracked\n")
+    _git(repo, "add", "--", name)
+    _git(repo, "commit", "-m", "carriage return path")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / ".gitattributes").write_text('"bad\\rname" filter=fixture\n')
+    marker = tmp_path / "executed"
+    helper = tmp_path / "filter"
+    helper.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n")
+    helper.chmod(0o700)
+    _git(repo, "config", "filter.fixture.clean", str(helper))
+    result = _inspect_fixture(repo)
+    assert result.state != "pass"
+    assert "filters" in result.detail
+    assert not marker.exists()
 
 
 def test_publication_runtime_files_preserve_clean_producer(tmp_path: Path) -> None:
@@ -426,7 +495,7 @@ def test_currentness_rechecks_origin_and_reports_missing_ref(
     assert result.evidence is not None
     evidence = result.evidence
 
-    _git(repo, "remote", "set-url", "origin", "git@github.com:attacker/other.git")
+    _git(repo, "remote", "set-url", "origin", "https://github.com/attacker/other.git")
     with pytest.raises(ValueError, match="origin repository changed"):
         verify_evidence_still_current(repo, evidence)
 
@@ -435,8 +504,76 @@ def test_currentness_rechecks_origin_and_reports_missing_ref(
         "remote",
         "set-url",
         "origin",
-        "git@github.com:saagpatel/GithubRepoAuditor.git",
+        "https://github.com/saagpatel/GithubRepoAuditor.git",
     )
     _git(repo, "update-ref", "-d", evidence.ref)
     with pytest.raises(ValueError, match="Unable to verify producer ref"):
         verify_evidence_still_current(repo, evidence)
+
+
+def test_status_cannot_run_filter_added_after_attribute_check(tmp_path, monkeypatch):
+    repo, _ = _repo(tmp_path)
+    marker = tmp_path / "executed"
+    helper = tmp_path / "filter"
+    helper.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n")
+    helper.chmod(0o700)
+    _git(repo, "config", "filter.fixture.clean", str(helper))
+    run = subprocess.run
+    changed = False
+
+    def race(args, **kwargs):
+        nonlocal changed
+        if "--work-tree" in args and "status" in args:
+            changed = True
+            (repo / ".gitattributes").write_text("README.md filter=fixture\n")
+            (repo / "README.md").write_text("changed\n")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", race)
+    result = _inspect_fixture(repo)
+    assert changed
+    assert result.state != "pass"
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_hidden_index_flags_cannot_hide_producer_changes(tmp_path, flag):
+    repo, _ = _repo(tmp_path)
+    _git(repo, "update-index", flag, "README.md")
+    (repo / "README.md").write_text("changed\n")
+    result = _inspect_fixture(repo)
+    assert result.state != "pass"
+
+
+def test_clean_split_index_is_verified_but_modified_file_is_not(tmp_path):
+    repo, _ = _repo(tmp_path)
+    _git(repo, "update-index", "--split-index")
+    options = dict(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert inspect_canonical_producer(**options).state == "pass"
+    (repo / "README.md").write_text("changed\n")
+    assert inspect_canonical_producer(**options).state != "pass"
+
+
+def test_clean_crlf_checkout_is_verified_and_edit_is_detected(tmp_path):
+    repo, _ = _repo(tmp_path)
+    (repo / ".gitattributes").write_text("README.md text eol=crlf\n")
+    _git(repo, "add", ".gitattributes", "README.md")
+    _git(repo, "commit", "-m", "CRLF policy")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / "README.md").unlink()
+    _git(repo, "checkout-index", "--force", "README.md")
+    assert (repo / "README.md").read_bytes() == b"fixture\r\n"
+    options = dict(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+    )
+    assert inspect_canonical_producer(**options).state == "pass"
+    (repo / "README.md").write_bytes(b"changed\r\n")
+    assert inspect_canonical_producer(**options).state != "pass"

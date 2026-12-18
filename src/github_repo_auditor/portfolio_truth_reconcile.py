@@ -37,6 +37,7 @@ from github_repo_auditor.portfolio_truth_metadata import (
 )
 from github_repo_auditor.portfolio_truth_precedence import build_precedence_matrix
 from github_repo_auditor.portfolio_truth_sources import (
+    bounded_discovery_active,
     discover_workspace_projects,
     load_legacy_registry_rows,
     load_safe_notion_project_context,
@@ -902,6 +903,7 @@ def build_materialization_context(
     workspace_root: Path,
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
+    legacy_rows_override: dict[str, dict[str, str]] | None = None,
     include_notion: bool = True,
     notion_context_fallback: dict[str, dict[str, str]] | None = None,
     now: datetime | None = None,
@@ -912,7 +914,11 @@ def build_materialization_context(
     """Load catalog, registry, Notion context, and workspace discovery once."""
     now = normalize_report_clock(now or datetime.now(timezone.utc))
     catalog_data = load_portfolio_catalog(catalog_path)
-    legacy_rows = load_legacy_registry_rows(legacy_registry_path)
+    legacy_rows = (
+        legacy_rows_override
+        if legacy_rows_override is not None
+        else load_legacy_registry_rows(legacy_registry_path)
+    )
     notion_context = load_safe_notion_project_context(now=now) if include_notion else {}
     notion_source_mode = str(getattr(notion_context, "source_mode", "live") or "live")
     notion_observed_at = getattr(notion_context, "observed_at", None)
@@ -1008,6 +1014,7 @@ def build_portfolio_truth_snapshot(
     workspace_root: Path,
     catalog_path: Path | None = None,
     legacy_registry_path: Path | None = None,
+    legacy_rows_override: dict[str, dict[str, str]] | None = None,
     include_notion: bool = True,
     notion_context_fallback: dict[str, dict[str, str]] | None = None,
     now: datetime | None = None,
@@ -1029,6 +1036,7 @@ def build_portfolio_truth_snapshot(
         workspace_root=workspace_root,
         catalog_path=catalog_path,
         legacy_registry_path=legacy_registry_path,
+        legacy_rows_override=legacy_rows_override,
         include_notion=include_notion,
         notion_context_fallback=notion_context_fallback,
         now=now,
@@ -1169,6 +1177,8 @@ def build_portfolio_truth_snapshot(
         schema_version=SCHEMA_VERSION,
         generated_at=now,
         workspace_root=workspace_root.as_posix(),
+        catalog_source_sha256=catalog_data.get("source_sha256"),
+        catalog_source_path=str(Path(catalog_data["path"]).resolve()),
         source_summary=source_summary,
         precedence_matrix=build_precedence_matrix(),
         warnings=warnings,
@@ -1545,7 +1555,10 @@ def _build_truth_project(
 
     project_path: Path | None = raw_project.get("project_path")
     has_git = bool(raw_project["has_git"])
-    derived_readme_char_count = _derive_readme_char_count(project_path, has_git)
+    proposal_snapshot = bounded_discovery_active()
+    derived_readme_char_count = (
+        0 if proposal_snapshot else _derive_readme_char_count(project_path, has_git)
+    )
     raw_context_quality = raw_project["context_quality"]
     context_quality = _catalog_supported_context_quality(
         raw_context_quality,
@@ -1764,9 +1777,15 @@ def _build_truth_project(
         )
 
     # ── Strict local-filesystem signals (Sprint 8.2) ─────────────────────────
-    derived_has_tests = _derive_has_tests(project_path, has_git)
-    derived_has_ci = _derive_has_ci(project_path, has_git)
-    derived_has_license = _derive_has_license(project_path, has_git)
+    derived_has_tests = (
+        False if proposal_snapshot else _derive_has_tests(project_path, has_git)
+    )
+    derived_has_ci = (
+        False if proposal_snapshot else _derive_has_ci(project_path, has_git)
+    )
+    derived_has_license = (
+        False if proposal_snapshot else _derive_has_license(project_path, has_git)
+    )
     derived_release_count: int | None = None
     if release_count_by_name is not None:
         derived_release_count = release_count_by_name.get(raw_project["name"])
@@ -1835,8 +1854,21 @@ def _build_truth_project(
         if security_entry is not None
         else None
     )
+    checkout_authority = raw_project.get("checkout_authority")
+    topology_only = proposal_snapshot and bool(raw_project["has_git"])
+    # Proposal discovery deliberately excludes worktree observations. In particular,
+    # git status can invoke repository-configured filters and filesystem monitors.
+    # Do not expand a bounded observation while materializing its snapshot.
     repository_state = (
-        observe_repository_state(
+        {
+            "state": "unknown",
+            "observed_at": now.isoformat(),
+            "reason_code": "topology_only",
+            "remote_default_branch": remote_default_branch
+            or {"state": "unknown", "reason_code": "not_requested"},
+        }
+        if topology_only
+        else observe_repository_state(
             project_path,
             observed_at=now,
             remote_default_branch=remote_default_branch,
@@ -1857,12 +1889,15 @@ def _build_truth_project(
             },
         }
     )
-    checkout_authority = raw_project.get("checkout_authority")
     if isinstance(checkout_authority, dict):
         repository_state = {
             **repository_state,
             "checkout_authority": checkout_authority,
         }
+    if proposal_snapshot and raw_project.get("_local_checkout_topology"):
+        repository_state["local_checkout_topology"] = raw_project[
+            "_local_checkout_topology"
+        ]
     return PortfolioTruthProject(
         identity=identity,
         declared=declared,

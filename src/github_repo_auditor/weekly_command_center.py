@@ -222,7 +222,12 @@ def load_latest_portfolio_truth(output_dir: Path) -> tuple[Path | None, dict[str
     path = latest_portfolio_truth_path(output_dir)
     if not path:
         return None, {}
-    return path, json.loads(path.read_text())
+    from github_repo_auditor.strict_json import load_unique_json
+
+    payload = load_unique_json(path.read_bytes())
+    if not isinstance(payload, dict):
+        raise ValueError("Portfolio truth must be a JSON object.")
+    return path, payload
 
 
 def build_weekly_command_center_digest(

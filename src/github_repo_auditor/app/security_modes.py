@@ -176,10 +176,30 @@ def run_security_burndown_mode(args: Any) -> None:
     """Dispatch for `audit security-burndown <username>`."""
     output_dir = Path(args.output_dir)
     username = args.username
-    ghas_files = sorted(
-        output_dir.glob(f"ghas-alerts-{username}-*.json"),
-        key=lambda p: p.stat().st_mtime,
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        publication_read,
     )
+
+    bound = refresh_directory() is not None
+    if bound:
+        from github_repo_auditor.refresh_directory import refresh_run_date
+
+        today = refresh_run_date().isoformat()
+        out_path = output_dir / f"security-burndown-{username}-{today}.md"
+        json_path = output_dir / f"security-burndown-{username}-{today}.json"
+        from github_repo_auditor.refresh_directory import capture_publication_binding
+
+        destinations = {
+            path: capture_publication_binding(path) for path in (out_path, json_path)
+        }
+        expected = output_dir / f"ghas-alerts-{username}-{today}.json"
+        ghas_files = [expected]
+    else:
+        ghas_files = sorted(
+            output_dir.glob(f"ghas-alerts-{username}-*.json"),
+            key=lambda p: p.stat().st_mtime,
+        )
     if not ghas_files:
         print_info(
             f"No ghas-alerts-{username}-*.json found in {output_dir}. "
@@ -188,14 +208,40 @@ def run_security_burndown_mode(args: Any) -> None:
         raise SystemExit(1)
     ghas_path = ghas_files[-1]
     try:
-        with ghas_path.open() as fh:
-            ghas_data = json.load(fh)
+        if bound:
+            from github_repo_auditor.strict_json import load_unique_json
+
+            import hashlib
+            import re
+
+            expected_digest = getattr(args, "expected_ghas_sha256", None)
+            if not isinstance(expected_digest, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", expected_digest
+            ):
+                raise ValueError(
+                    "Bound burndown requires the exact report GHAS digest."
+                )
+            ghas_bytes = publication_read(ghas_path)
+            if hashlib.sha256(ghas_bytes).hexdigest() != expected_digest:
+                raise ValueError("Bound burndown GHAS differs from the report.")
+            ghas_data = load_unique_json(ghas_bytes)
+        else:
+            with ghas_path.open() as fh:
+                ghas_data = json.load(fh)
     except Exception as exc:  # noqa: BLE001
         print_info(f"Could not read {ghas_path}: {exc}")
         raise SystemExit(1)
     if not isinstance(ghas_data, dict):
         print_info(f"{ghas_path} is not a name-keyed object — cannot build burndown.")
         raise SystemExit(1)
+    if bound:
+        from github_repo_auditor.ghas_alert_details import validate_bound_ghas_details
+
+        try:
+            validate_bound_ghas_details(ghas_data, require_complete=True)
+        except ValueError as error:
+            print_info(str(error))
+            raise SystemExit(2) from error
     has_details = any(
         isinstance(entry.get("dependabot_details"), list)
         for entry in ghas_data.values()
@@ -207,16 +253,35 @@ def run_security_burndown_mode(args: Any) -> None:
             "Re-run `audit report <username> --ghas-alerts` to capture detail, "
             "then retry security-burndown."
         )
-        raise SystemExit(0)
+        from github_repo_auditor.refresh_directory import refresh_directory
+
+        raise SystemExit(2 if refresh_directory() is not None else 0)
     report = build_security_burndown(ghas_data)
     markdown = render_burndown_markdown(report)
     print(markdown)
-    today = datetime.date.today().isoformat()
+    today = today if bound else datetime.date.today().isoformat()
     out_path = output_dir / f"security-burndown-{username}-{today}.md"
-    out_path.write_text(markdown, encoding="utf-8")
-    print_info(f"Burndown written to {out_path}")
     json_path = output_dir / f"security-burndown-{username}-{today}.json"
-    json_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+    from github_repo_auditor.refresh_directory import (
+        publish_refresh_outputs,
+        refresh_directory,
+        write_refresh_text,
+    )
+
+    json_content = json.dumps(report.to_dict(), indent=2)
+    if refresh_directory() is not None:
+        publish_refresh_outputs(
+            [
+                (out_path, markdown.encode(), None),
+                (json_path, json_content.encode(), None),
+            ],
+            expected_inputs={ghas_path: ghas_bytes},
+            expected_destinations=destinations,
+        )
+    else:
+        write_refresh_text(out_path, markdown)
+        write_refresh_text(json_path, json_content)
+    print_info(f"Burndown written to {out_path}")
     print_info(f"Burndown JSON written to {json_path}")
 
 

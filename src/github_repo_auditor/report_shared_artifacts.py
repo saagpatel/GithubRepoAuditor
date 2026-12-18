@@ -6,7 +6,11 @@ from pathlib import Path
 from typing import Any
 
 from github_repo_auditor.excel_export import export_excel
-from github_repo_auditor.history import load_repo_score_history, load_trend_data
+from github_repo_auditor.history import (
+    load_repo_score_history,
+    load_trend_data,
+    selected_history_dir,
+)
 from github_repo_auditor.models import AuditReport
 from github_repo_auditor.operator_approval_artifacts import (
     write_approval_center_artifacts,
@@ -40,8 +44,8 @@ def refresh_shared_artifacts_from_report(
     write_markdown_report(report, output_dir, diff_data=diff_dict)
     write_pcc_export(report, output_dir)
     write_raw_metadata(report, output_dir)
-    trend_data = load_trend_data()
-    score_history = load_repo_score_history()
+    trend_data = load_trend_data(selected_history_dir())
+    score_history = load_repo_score_history(selected_history_dir())
     export_excel(
         json_path,
         output_dir

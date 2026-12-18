@@ -6,14 +6,21 @@ import logging
 import os
 import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from github_repo_auditor.notion_registry import load_notion_project_context
+from github_repo_auditor.git_transport_identity import require_unsuppressed_source_git
 from github_repo_auditor.portfolio_catalog import group_entry_for_path
-from github_repo_auditor.portfolio_context_contract import analyze_project_context
+from github_repo_auditor.portfolio_context_contract import (
+    ContextAnalysis,
+    analyze_project_context,
+    choose_primary_context_file,
+)
 from github_repo_auditor.portfolio_truth_types import (
     CHECKOUT_COLLISION_SCHEMA_VERSION,
     CHECKOUT_COLLISION_SUMMARY_SCHEMA_VERSION,
@@ -22,6 +29,49 @@ from github_repo_auditor.portfolio_truth_types import (
 from github_repo_auditor.registry_parser import _normalize
 
 logger = logging.getLogger(__name__)
+
+_BOUNDED_DISCOVERY = ContextVar("bounded_proposal_discovery", default=False)
+
+
+def bounded_discovery_active() -> bool:
+    return _BOUNDED_DISCOVERY.get()
+
+
+@contextmanager
+def bounded_proposal_discovery():
+    """Observe Git topology without worktree helpers or network access."""
+    token = _BOUNDED_DISCOVERY.set(True)
+    try:
+        yield
+    finally:
+        _BOUNDED_DISCOVERY.reset(token)
+
+
+def _discovery_run(args, **kwargs):
+    if _BOUNDED_DISCOVERY.get():
+        source_env = require_unsuppressed_source_git()
+        if args[0] != "git":
+            raise ValueError("Unexpected discovery command.")
+        args = [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "log.showSignature=false",
+            *args[1:],
+        ]
+        env = {k: v for k, v in source_env.items() if not k.startswith("GIT_")}
+        env.update(
+            GIT_OPTIONAL_LOCKS="0",
+            GIT_NO_LAZY_FETCH="1",
+            GIT_NO_REPLACE_OBJECTS="1",
+            GIT_ALLOW_PROTOCOL="",
+        )
+        kwargs["env"] = env
+    return subprocess.run(args, **kwargs)
+
 
 MAX_CONTEXT_DEPTH = 2
 MAX_CONTEXT_BYTES = 32_000
@@ -188,6 +238,7 @@ def discover_workspace_projects(
     now: datetime | None = None,
     exclusion_counts: dict[str, int] | None = None,
     checkout_collisions: list[dict[str, Any]] | None = None,
+    checkout_observations: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     discovered: list[dict[str, Any]] = []
     now = now or datetime.now(timezone.utc)
@@ -217,6 +268,22 @@ def discover_workspace_projects(
                 depth=2,
                 exclusion_counts=exclusion_counts,
             )
+        )
+    if checkout_observations is not None:
+        # Preserve every bounded observation before origin grouping hides siblings.
+        checkout_observations.extend(
+            {
+                key: project.get(key)
+                for key in (
+                    "path",
+                    "has_git",
+                    "repo_full_name",
+                    "remote_observed",
+                    "has_remotes",
+                    "_remote_repo_full_names",
+                )
+            }
+            for project in discovered
         )
     return _dedupe_checkouts_by_origin(
         discovered,
@@ -279,7 +346,8 @@ def _dedupe_checkouts_by_origin(
             for project in authority_group
         )
         if (
-            len(authority_group) > 1
+            _BOUNDED_DISCOVERY.get()
+            or len(authority_group) > 1
             or has_checkout_declarations
             or has_topology_failure
         ):
@@ -554,6 +622,16 @@ def _checkout_collision_record(
         state = "unknown"
         reason_code = "checkout_observation_failed"
         reason = "one or more same-origin checkouts could not be observed completely"
+    elif (
+        _BOUNDED_DISCOVERY.get()
+        and len(group) > 1
+        and any(
+            _checkout_observation(project).get("dirty") is None for project in group
+        )
+    ):
+        state = "unknown"
+        reason_code = "checkout_worktree_state_unobserved"
+        reason = "multiple checkouts have unobserved worktree state"
     elif _checkout_observation(representative).get("bare") is True:
         state = "unknown"
         reason_code = "bare_representative_unusable"
@@ -612,6 +690,11 @@ def _checkout_collision_record(
     ]
     return {
         "schema_version": CHECKOUT_COLLISION_SCHEMA_VERSION,
+        **(
+            {"observation_scope": "git-topology-only"}
+            if _BOUNDED_DISCOVERY.get()
+            else {}
+        ),
         "origin": origin,
         "canonical_project_path": canonical_project_path,
         "checkout_count": len(group),
@@ -782,14 +865,33 @@ def _discover_nested_projects(
 
 
 def load_legacy_registry_rows(path: Path | None) -> dict[str, dict[str, str]]:
-    if path is None or not path.is_file():
-        return {}
+    from github_repo_auditor.refresh_directory import (
+        publication_exists,
+        publication_read,
+        refresh_workspace,
+    )
 
+    if path is None:
+        return {}
+    if refresh_workspace() is not None:
+        if not publication_exists(path):
+            return {}
+        content = publication_read(path).decode("utf-8", errors="replace")
+    else:
+        if not path.is_file():
+            return {}
+        content = path.read_text(errors="replace")
+
+    return parse_legacy_registry_rows(content)
+
+
+def parse_legacy_registry_rows(content: str) -> dict[str, dict[str, str]]:
+    """Parse the exact registry bytes selected by the caller."""
     rows: dict[str, dict[str, str]] = {}
     section = ""
     header: list[str] = []
 
-    for raw_line in path.read_text(errors="replace").splitlines():
+    for raw_line in content.splitlines():
         line = raw_line.strip()
         if line.startswith("## "):
             section = line[3:].strip()
@@ -833,11 +935,15 @@ def load_legacy_registry_rows(path: Path | None) -> dict[str, dict[str, str]]:
 
 
 def load_safe_notion_project_context(
-    config_dir: Path = Path("config"),
+    config_dir: Path | None = None,
     snapshot_path: Path | None = None,
     *,
     now: datetime | None = None,
 ) -> dict[str, dict[str, str]]:
+    if config_dir is None:
+        from github_repo_auditor.refresh_directory import refresh_checkout_config
+
+        config_dir = refresh_checkout_config()
     raw_context = load_notion_project_context(config_dir)
     source_mode = "live"
     observed_at: str | None = None
@@ -1001,18 +1107,90 @@ def _inspect_project_dir(
 ) -> dict[str, Any]:
     relative_path = project_path.relative_to(workspace_root).as_posix()
     group_entry = group_entry_for_path(relative_path, catalog_data)
-    context_files = _collect_context_files(project_path)
-    stack = _detect_stack(project_path)
     git_facts = _gather_git_facts(project_path)
     checkout_observation = (
         _observe_checkout(project_path, workspace_root=workspace_root)
         if git_facts.get("has_git")
         else {}
     )
-    last_activity = git_facts.get("last_commit_at") or _latest_meaningful_mtime(
-        project_path
-    )
-    context_analysis = analyze_project_context(project_path, context_files)
+    if _BOUNDED_DISCOVERY.get():
+        # Proposal snapshots need identity and authority, not an assessment of
+        # live files. Select the primary file from the committed tree only.
+        context_files = []
+        if git_facts.get("has_git") and checkout_observation.get("state") == "observed":
+            try:
+                entries = _git_read(
+                    project_path, "ls-tree", "HEAD", "--", "AGENTS.md", "CLAUDE.md"
+                )
+                context_files = [
+                    line.split("\t", 1)[1]
+                    for line in entries.splitlines()
+                    if line.startswith(("100644 blob ", "100755 blob "))
+                    and "\t" in line
+                ]
+            except (OSError, ValueError, subprocess.SubprocessError):
+                checkout_observation = {"state": "unknown"}
+        stack = ["Unknown"]
+        last_activity = git_facts.get("last_commit_at")
+        context_analysis = ContextAnalysis(
+            context_quality="none",
+            primary_context_file=choose_primary_context_file(context_files),
+            project_summary_present=False,
+            current_state_present=False,
+            stack_present=False,
+            run_instructions_present=False,
+            known_risks_present=False,
+            next_recommended_move_present=False,
+            missing_fields=[],
+            supporting_context_files=[],
+        )
+        tool_provenance = (
+            str(group_entry.get("tool_provenance", "") or "").strip().lower()
+        )
+        if not tool_provenance:
+            tool_provenance = (
+                "codex"
+                if "AGENTS.md" in context_files
+                else "claude-code"
+                if "CLAUDE.md" in context_files
+                else "unknown"
+            )
+    else:
+        context_files = _collect_context_files(project_path)
+        stack = _detect_stack(project_path)
+        last_activity = git_facts.get("last_commit_at") or _latest_meaningful_mtime(
+            project_path
+        )
+        context_analysis = analyze_project_context(project_path, context_files)
+        tool_provenance = _infer_tool_provenance(
+            project_path, group_entry, context_files
+        )
+
+    local_topology = None
+    if (
+        _BOUNDED_DISCOVERY.get()
+        and git_facts.get("has_git")
+        and not git_facts.get("repo_full_name")
+        and git_facts.get("remote_observed") is True
+        and git_facts.get("has_remotes") is False
+        and checkout_observation.get("state") == "observed"
+        and checkout_observation.get("bare") is False
+        and checkout_observation.get("head")
+        and checkout_observation.get("git_common_dir")
+        and not checkout_observation.get("declared_paths")
+    ):
+        try:
+            paths = _git_worktree_paths(project_path)
+            if len(paths) == 1 and paths[0].resolve() == project_path.resolve():
+                local_topology = {
+                    "path": relative_path,
+                    "head": checkout_observation["head"],
+                    "worktree_count": 1,
+                    "observation_scope": "git-topology-only",
+                }
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # An unavailable topology observation leaves local authority unknown.
+            pass
 
     return {
         "name": project_path.name.strip(),
@@ -1021,6 +1199,13 @@ def _inspect_project_dir(
         "top_level_dir": relative_path.split("/", 1)[0],
         "group_entry": group_entry,
         "has_git": bool(git_facts.get("has_git")),
+        "remote_observed": git_facts.get("remote_observed"),
+        "has_remotes": git_facts.get("has_remotes"),
+        **(
+            {"_remote_repo_full_names": git_facts.get("_remote_repo_full_names", ())}
+            if _BOUNDED_DISCOVERY.get()
+            else {}
+        ),
         "repo_full_name": str(git_facts.get("repo_full_name", "") or "").strip(),
         "default_branch": str(git_facts.get("default_branch", "") or "").strip(),
         "context_files": context_files,
@@ -1036,10 +1221,9 @@ def _inspect_project_dir(
         "supporting_context_files": context_analysis.supporting_context_files,
         "stack": stack,
         "last_meaningful_activity_at": last_activity,
-        "inferred_tool_provenance": _infer_tool_provenance(
-            project_path, group_entry, context_files
-        ),
+        "inferred_tool_provenance": tool_provenance,
         "_checkout_observation": checkout_observation,
+        "_local_checkout_topology": local_topology,
         "now": now,
     }
 
@@ -1048,6 +1232,8 @@ def _is_project_dir(path: Path) -> bool:
     try:
         children = list(path.iterdir())
     except OSError:
+        if _BOUNDED_DISCOVERY.get():
+            raise
         return False
     names = {child.name for child in children}
     if ".git" in names:
@@ -1152,7 +1338,19 @@ def _read_small_json(path: Path) -> dict[str, Any]:
 
 def _gather_git_facts(project_path: Path) -> dict[str, Any]:
     git_dir = project_path / ".git"
-    if not git_dir.exists() and not _is_bare_repository_root(project_path):
+    has_git_marker = os.path.lexists(git_dir)
+    if _BOUNDED_DISCOVERY.get() and git_dir.is_symlink():
+        raise ValueError("Linked Git metadata cannot establish checkout authority.")
+    bare = _is_bare_repository_root(project_path) if not has_git_marker else False
+    if (
+        _BOUNDED_DISCOVERY.get()
+        and not has_git_marker
+        and not bare
+        and (project_path / "HEAD").exists()
+        and (project_path / "objects").is_dir()
+    ):
+        raise ValueError("Could not establish bare Git repository identity.")
+    if not has_git_marker and not bare:
         return {
             "has_git": False,
             "last_commit_at": None,
@@ -1162,15 +1360,25 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
 
     # Computed once; ``last_commit_at`` is the only field the git-log probe below
     # can refine, so every error path returns this base unchanged.
+    if _BOUNDED_DISCOVERY.get():
+        remotes, remote_observed, has_remotes, identities = _bounded_remote_observation(
+            project_path, bare=bare
+        )
+    else:
+        remotes, remote_observed, has_remotes = _git_remote_observation(project_path)
+        identities = tuple(sorted({slug.casefold() for _, slug in remotes}))
     base = {
         "has_git": True,
         "last_commit_at": None,
-        "repo_full_name": _git_remote_full_name(project_path),
+        "repo_full_name": _select_portfolio_identity_remote(project_path.name, remotes),
+        "remote_observed": remote_observed,
+        "has_remotes": has_remotes,
+        "_remote_repo_full_names": identities,
         "default_branch": _git_default_branch(project_path),
     }
 
     try:
-        result = subprocess.run(
+        result = _discovery_run(
             ["git", "-C", str(project_path), "log", "-1", "--format=%cI"],
             capture_output=True,
             text=True,
@@ -1215,7 +1423,7 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             if bare
             else _git_read_optional(project_path, "branch", "--show-current")
         )
-        if bare:
+        if bare or _BOUNDED_DISCOVERY.get():
             dirty: bool | None = None
             dirty_path_count: int | None = None
         else:
@@ -1227,7 +1435,10 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             )
             dirty = bool(status)
             dirty_path_count = len(status.splitlines()) if status else 0
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        declared_paths = _declared_canonical_paths(
+            project_path, workspace_root=workspace_root
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
         return {
             "state": "unknown",
             "head": None,
@@ -1236,9 +1447,9 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             "dirty_path_count": None,
             "git_common_dir": None,
             "bare": None,
-            "declared_paths": _declared_canonical_paths(
-                project_path, workspace_root=workspace_root
-            ),
+            "declared_paths": []
+            if _BOUNDED_DISCOVERY.get()
+            else _declared_canonical_paths(project_path, workspace_root=workspace_root),
         }
     return {
         "state": "observed",
@@ -1248,14 +1459,12 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
         "dirty_path_count": dirty_path_count,
         "git_common_dir": common_dir or None,
         "bare": bare,
-        "declared_paths": _declared_canonical_paths(
-            project_path, workspace_root=workspace_root
-        ),
+        "declared_paths": declared_paths,
     }
 
 
 def _git_read(project_path: Path, *args: str) -> str:
-    result = subprocess.run(
+    result = _discovery_run(
         ["git", "--no-optional-locks", "-C", str(project_path), *args],
         capture_output=True,
         text=True,
@@ -1286,13 +1495,26 @@ def _declared_canonical_paths(
     declarations: list[dict[str, str]] = []
     resolved_workspace = workspace_root.resolve()
     for source_file in ("AGENTS.md", "CLAUDE.md"):
-        path = project_path / source_file
-        try:
-            if not path.is_file() or path.stat().st_size > MAX_CONTEXT_BYTES:
+        if _BOUNDED_DISCOVERY.get():
+            entry = _git_read(project_path, "ls-tree", "HEAD", "--", source_file)
+            if not entry:
                 continue
-            lines = path.read_text(errors="replace").splitlines()
-        except OSError:
-            continue
+            if not entry.startswith(("100644 blob ", "100755 blob ")):
+                raise ValueError("Unsupported tracked context file.")
+            size = int(_git_read(project_path, "cat-file", "-s", f"HEAD:{source_file}"))
+            if size > MAX_CONTEXT_BYTES:
+                raise ValueError("Tracked context file exceeds the inspection limit.")
+            lines = _git_read(
+                project_path, "cat-file", "blob", f"HEAD:{source_file}"
+            ).splitlines()
+        else:
+            path = project_path / source_file
+            try:
+                if not path.is_file() or path.stat().st_size > MAX_CONTEXT_BYTES:
+                    continue
+                lines = path.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
 
         section_level: int | None = None
         for line in lines:
@@ -1352,7 +1574,7 @@ def _path_is_within(candidate: Path, root: Path) -> bool:
 def _is_bare_repository_root(project_path: Path) -> bool:
     """Recognize a conventional bare repository without climbing into parents."""
     try:
-        result = subprocess.run(
+        result = _discovery_run(
             [
                 "git",
                 "-C",
@@ -1385,7 +1607,7 @@ def _git_default_branch(project_path: Path) -> str:
     cloned) — callers fall back to the portfolio default.
     """
     try:
-        result = subprocess.run(
+        result = _discovery_run(
             [
                 "git",
                 "-C",
@@ -1417,36 +1639,151 @@ def _git_remote_full_name(project_path: Path) -> str:
 
 
 def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
+    return _git_remote_observation(project_path)[0]
+
+
+def _bounded_remote_observation(project_path: Path, *, bare: bool = False):
+    from github_repo_auditor.git_transport_identity import (
+        _bounded_output,
+        github_transport_slug,
+        observe_remote_transports,
+        verified_git_root,
+    )
+
     try:
-        result = subprocess.run(
+        transports = observe_remote_transports(project_path, timeout=5, bare=bare)
+        remotes = [
+            (name, github_transport_slug(url))
+            for name, remote in transports.items()
+            for url in remote.fetch
+        ]
+        identities = tuple(
+            sorted(
+                {
+                    github_transport_slug(url).casefold()
+                    for remote in transports.values()
+                    for url in (*remote.fetch, *remote.push)
+                }
+            )
+        )
+        return remotes, True, bool(transports), identities
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        pass
+
+    # SSH is display-only. The shared root proof must succeed before and
+    # after observing it; unsupported transports never establish authority.
+    try:
+        with verified_git_root(project_path, timeout=5, bare=bare):
+            env = {
+                k: v
+                for k, v in require_unsuppressed_source_git().items()
+                if not k.startswith("GIT_")
+            }
+            env.update(
+                GIT_CEILING_DIRECTORIES=str(project_path.parent),
+                GIT_NO_REPLACE_OBJECTS="1",
+                GIT_NO_LAZY_FETCH="1",
+                GIT_ALLOW_PROTOCOL="",
+                GIT_OPTIONAL_LOCKS="0",
+            )
+            prefix = [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "log.showSignature=false",
+                "-C",
+                str(project_path),
+            ]
+            code, data = _bounded_output(
+                [*prefix, "remote", "-v"], env, max_bytes=65536, timeout=5
+            )
+            if code:
+                raise ValueError("Git observation unavailable.")
+            output = data.decode("utf-8")
+            remotes, complete, has_remotes = _parse_remote_observation(output)
+            ssh_only = all(
+                re.fullmatch(
+                    r"[^\t]+\t(?:ssh://git@github\.com/|git@github\.com:)"
+                    r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+ \((?:fetch|push)\)",
+                    line,
+                    re.IGNORECASE,
+                )
+                for line in output.splitlines()
+            )
+            if not complete or not ssh_only:
+                remotes = []
+        return remotes, False, has_remotes, ()
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return [], False, False, ()
+
+
+def _bounded_remote_identities(project_path: Path, *, bare: bool = False):
+    _, observed, _, identities = _bounded_remote_observation(project_path, bare=bare)
+    return identities if observed else None
+
+
+def _git_remote_observation(
+    project_path: Path,
+) -> tuple[list[tuple[str, str]], bool, bool]:
+    if _BOUNDED_DISCOVERY.get():
+        remotes, observed, has_remotes, _ = _bounded_remote_observation(
+            project_path,
+            bare=_is_bare_repository_root(project_path)
+            if not os.path.lexists(project_path / ".git")
+            else False,
+        )
+        return remotes, observed, has_remotes
+    try:
+        result = _discovery_run(
             ["git", "-C", str(project_path), "remote", "-v"],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return [], False, False
 
     if result.returncode != 0:
-        return []
+        return [], False, False
+    return _parse_remote_observation(result.stdout)
 
+
+def _parse_remote_observation(output: str) -> tuple[list[tuple[str, str]], bool, bool]:
     seen: set[tuple[str, str]] = set()
     remotes: list[tuple[str, str]] = []
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 3 or parts[2] != "(fetch)":
+    complete = True
+    for line in output.splitlines():
+        remote_name, separator, remainder = line.partition("\t")
+        match = re.fullmatch(r"(.+) \((fetch|push)\)(?: \[[^\]\r\n]+\])?", remainder)
+        if not separator or not remote_name or match is None:
+            return [], False, bool(output.strip())
+        if match.group(2) != "fetch":
             continue
-        remote_name = parts[0].strip()
-        full_name = _extract_github_full_name(parts[1])
-        if not remote_name or not full_name:
+        full_name = _extract_github_full_name(match.group(1))
+        canonical = re.fullmatch(
+            r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+            r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+            match.group(1),
+            re.IGNORECASE,
+        )
+        if (
+            not canonical
+            or any(part in {".", ".."} for part in canonical.groups())
+            or not full_name
+        ):
+            complete = False
+        if not full_name:
             continue
         key = (remote_name, full_name.lower())
         if key in seen:
             continue
         seen.add(key)
         remotes.append((remote_name, full_name))
-    return remotes
+    return remotes, complete, bool(output.strip())
 
 
 def _select_portfolio_identity_remote(
@@ -1458,6 +1795,8 @@ def _select_portfolio_identity_remote(
     remote wins, and archive/import origins can yield to a remote whose repo
     basename matches the local checkout directory.
     """
+    if not remotes:
+        return ""
     for remote_name, full_name in remotes:
         if remote_name == "canonical":
             return full_name

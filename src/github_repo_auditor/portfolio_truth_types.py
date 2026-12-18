@@ -36,6 +36,7 @@ DERIVATION_POLICY_VERSION = "portfolio_attention.v3"
 # The published "latest" portfolio-truth artifact. The producer
 # (portfolio_truth_publish) writes it; every reader resolves it through
 # truth_latest_path() so the filename lives in exactly one place.
+MAX_PORTFOLIO_TRUTH_BYTES = 64 * 1024 * 1024
 TRUTH_LATEST_FILENAME = "portfolio-truth-latest.json"
 
 
@@ -485,6 +486,9 @@ class PortfolioTruthSnapshot:
     derivation_policy_version: str = DERIVATION_POLICY_VERSION
     producer: dict[str, Any] = field(default_factory=dict)
     inputs: dict[str, Any] = field(default_factory=dict)
+    # In-process provenance for proposal execution; omitted from reports.
+    catalog_source_sha256: str | None = field(default=None, repr=False, compare=False)
+    catalog_source_path: str | None = field(default=None, repr=False, compare=False)
     coverage: list[dict[str, Any]] = field(default_factory=list)
     exclusions: dict[str, Any] = field(
         default_factory=lambda: {

@@ -67,10 +67,21 @@ def diff_reports(
     *,
     portfolio_profile: str = "default",
     collection_name: str | None = None,
+    current_bytes: bytes | None = None,
 ) -> AuditDiff:
     """Compare two audit-report JSON files and produce a diff."""
-    prev = json.loads(previous_path.read_text())
-    curr = json.loads(current_path.read_text())
+    from github_repo_auditor.refresh_directory import publication_read, refresh_history
+
+    if refresh_history() is not None:
+        prev = json.loads(publication_read(previous_path))
+        curr = json.loads(
+            current_bytes
+            if current_bytes is not None
+            else publication_read(current_path)
+        )
+    else:
+        prev = json.loads(previous_path.read_text())
+        curr = json.loads(current_path.read_text())
 
     prev_map = {a["metadata"]["name"]: a for a in prev["audits"]}
     curr_map = {a["metadata"]["name"]: a for a in curr["audits"]}

@@ -37,6 +37,7 @@ from github_repo_auditor.control_center_presentation import (
 from github_repo_auditor.github_client import GitHubClient
 from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
 from github_repo_auditor.recurring_review import FULL_REFRESH_DAYS
+from github_repo_auditor.refresh_directory import refresh_checkout_config
 from github_repo_auditor.report_enrichment import (
     build_run_change_counts,
     build_run_change_summary,
@@ -191,6 +192,12 @@ def _normalize_profile_name(profile_name: str | None) -> str:
 
 
 def _run_main_audit_cycle(args, config_inspection) -> None:
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    if refresh_directory() is not None and (
+        not isinstance(args.token, str) or not args.token.strip()
+    ):
+        raise ValueError("Bound report requires GitHub authentication.")
     from github_repo_auditor.diagnostics import (
         format_preflight_summary,
         run_diagnostics,
@@ -217,7 +224,10 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
             "  Set GITHUB_TOKEN or pass --token for private repo access."
         )
 
-    cache = None if args.no_cache else ResponseCache()
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    bound_refresh = refresh_directory() is not None
+    cache = None if args.no_cache or bound_refresh else ResponseCache()
     client = GitHubClient(token=args.token, cache=cache)
     output_dir = Path(args.output_dir)
 
@@ -229,6 +239,23 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         skip_archived=args.skip_archived,
     )
     _print_filter_summary(all_repos, repos, args)
+    bound_repositories = None
+    if bound_refresh:
+        if errors:
+            raise ValueError("Bound report repository discovery is incomplete.")
+        bound_repositories = [
+            {
+                "metadata": {
+                    "name": repo.name,
+                    "full_name": repo.full_name,
+                    "repository_id": client.bound_repository_ids.get(
+                        repo.full_name.casefold()
+                    ),
+                }
+            }
+            for repo in repos
+        ]
+        _validate_bound_repositories(bound_repositories)
 
     if getattr(args, "dry_run", False):
         _print_dry_run_summary(repos)
@@ -331,7 +358,12 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         report.runtime_breakdown = runtime_stats
         _apply_requested_reconciliation(report, args, audits)
         outputs = _write_report_outputs(
-            report, args, output_dir, client=client, cache=cache
+            report,
+            args,
+            output_dir,
+            client=client,
+            cache=cache,
+            bound_repositories=bound_repositories,
         )
         _print_output_summary(
             f"Audited {report.repos_audited} repos for {report.username}",
@@ -357,9 +389,9 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
 
         if getattr(args, "summary", False) and outputs.get("json_path"):
             from github_repo_auditor.diff import diff_reports, print_diff_summary
-            from github_repo_auditor.history import find_previous
+            from github_repo_auditor.history import find_previous, selected_history_dir
 
-            prev_path = find_previous(outputs["json_path"].name)
+            prev_path = find_previous(outputs["json_path"].name, selected_history_dir())
             if prev_path:
                 diff = diff_reports(
                     prev_path,
@@ -371,6 +403,10 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
 
         return
 
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    if refresh_directory() is not None:
+        raise ValueError("Bound report requires at least one audited repository.")
     raw_path = _write_json(
         args.username,
         repos,
@@ -512,8 +548,38 @@ def _use_analysis_progress(workers: int) -> bool:
 
 
 def _use_analyzer_cache(args, workers: int) -> bool:
-    """Use the SQLite analyzer cache only for single-worker analysis."""
-    return not getattr(args, "no_analyzer_cache", False) and workers == 1
+    """Use the SQLite analyzer cache only for standalone single-worker analysis."""
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    return (
+        refresh_directory() is None
+        and not getattr(args, "no_analyzer_cache", False)
+        and workers == 1
+    )
+
+
+def _validate_bound_repositories(repositories: list[dict]) -> None:
+    from github_repo_auditor.ghas_alert_details import valid_repository_identity
+
+    names, full_names, ids = set(), set(), set()
+    if not repositories:
+        raise ValueError("Bound report requires a nonempty repository cohort.")
+    for item in repositories:
+        metadata = item.get("metadata") or {}
+        name, full = metadata.get("name"), metadata.get("full_name")
+        repo_id = metadata.get("repository_id")
+        if (
+            type(repo_id) is not int
+            or repo_id <= 0
+            or repo_id in ids
+            or not valid_repository_identity(name, full)
+            or name.casefold() in names
+            or full.casefold() in full_names
+        ):
+            raise ValueError("Bound report repository identities are ambiguous.")
+        names.add(name.casefold())
+        full_names.add(full.casefold())
+        ids.add(repo_id)
 
 
 def _select_target_repos(
@@ -848,7 +914,7 @@ def _apply_requested_reconciliation(
         from github_repo_auditor.notion_registry import load_notion_registry
         from github_repo_auditor.registry_parser import reconcile
 
-        notion_projects = load_notion_registry(Path("config"))
+        notion_projects = load_notion_registry(refresh_checkout_config())
         if notion_projects:
             report.reconciliation = reconcile(notion_projects, audits)
             print_info(
@@ -1012,7 +1078,7 @@ def _apply_ops_writeback(
             notion_results, notion_refs, notion_drift = sync_campaign_actions(
                 actions,
                 campaign_summary,
-                config_dir=Path("config"),
+                config_dir=refresh_checkout_config(),
                 apply=True,
                 previous_state=previous_state,
                 sync_mode=args.campaign_sync_mode,
@@ -1060,6 +1126,7 @@ def _write_report_outputs(
     archive: bool = True,
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
+    bound_repositories: list[dict] | None = None,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1069,19 +1136,32 @@ def _write_report_outputs(
         load_repo_score_history,
         load_trend_data,
         save_fingerprints,
+        selected_history_dir,
     )
     from github_repo_auditor.warehouse import write_warehouse_snapshot
 
     output_start = perf_counter()
+    from github_repo_auditor.refresh_directory import (
+        bind_refresh_report,
+        refresh_directory,
+        verify_bound_report_input,
+    )
+    from github_repo_auditor.reporter import write_bound_json_report
+
+    bound_report = refresh_directory() is not None
+    report_bytes = None
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
-        json_path = write_json_report(report, output_dir)
+        if bound_report:
+            json_path, report_bytes = write_bound_json_report(report, output_dir)
+        else:
+            json_path = write_json_report(report, output_dir)
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
 
     if diff_source is None and write_json:
-        diff_source = find_previous(json_path.name)
+        diff_source = find_previous(json_path.name, selected_history_dir())
 
     diff_dict = None
     if diff_source:
@@ -1090,18 +1170,31 @@ def _write_report_outputs(
             json_path,
             portfolio_profile=args.portfolio_profile,
             collection_name=args.collection,
+            **({"current_bytes": report_bytes} if bound_report else {}),
         )
         diff_dict = diff.to_dict()
         diff_md_path = (
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.md"
         )
-        diff_md_path.write_text(format_diff_markdown(diff))
+        from github_repo_auditor.refresh_directory import (
+            refresh_directory,
+            write_pinned_refresh_text,
+        )
+
+        diff_markdown = format_diff_markdown(diff)
+        if refresh_directory() is not None:
+            write_pinned_refresh_text(diff_md_path, diff_markdown)
+        else:
+            diff_md_path.write_text(diff_markdown)
         diff_json_path = (
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.json"
         )
-        diff_json_path.write_text(json.dumps(diff_dict, indent=2))
+        if refresh_directory() is not None:
+            write_pinned_refresh_text(diff_json_path, json.dumps(diff_dict, indent=2))
+        else:
+            diff_json_path.write_text(json.dumps(diff_dict, indent=2))
         print_info(
             f"Diff: {len(diff.tier_changes)} tier changes, "
             f"{len([c for c in diff.score_changes if abs(c['delta']) > 0.05])} significant score changes"
@@ -1123,24 +1216,72 @@ def _write_report_outputs(
     report.run_change_counts = build_run_change_counts(diff_dict)
     report_data = report.to_dict()
     if write_json:
-        json_path = write_json_report(report, output_dir)
+        if bound_report:
+            json_path, report_bytes = write_bound_json_report(report, output_dir)
+            bind_refresh_report(json_path, report_bytes)
+        else:
+            json_path = write_json_report(report, output_dir)
 
-    trend_data = load_trend_data()
-    score_history = load_repo_score_history()
+    trend_data = load_trend_data(selected_history_dir())
+    score_history = load_repo_score_history(selected_history_dir())
     workbook_start = perf_counter()
-    excel_path = export_excel(
-        json_path,
+    excel_path = (
         output_dir
-        / f"audit-dashboard-{report.username}-{_date_str(report.generated_at)}.xlsx",
-        trend_data=trend_data,
-        diff_data=diff_dict,
-        score_history=score_history,
-        portfolio_profile=args.portfolio_profile,
-        collection=args.collection,
-        excel_mode=args.excel_mode,
-        truth_dir=output_dir,
-        reckoning_overlay=getattr(args, "reckoning_overlay", None),
+        / f"audit-dashboard-{report.username}-{_date_str(report.generated_at)}.xlsx"
     )
+    from github_repo_auditor.refresh_directory import (
+        publication_exists,
+        publication_read,
+        publish_refresh_outputs,
+        refresh_directory,
+    )
+
+    def build_workbook(source, destination, truth_dir):
+        return export_excel(
+            source,
+            destination,
+            trend_data=trend_data,
+            diff_data=diff_dict,
+            score_history=score_history,
+            portfolio_profile=args.portfolio_profile,
+            collection=args.collection,
+            excel_mode=args.excel_mode,
+            truth_dir=truth_dir,
+            reckoning_overlay=None
+            if bound_report
+            else getattr(args, "reckoning_overlay", None),
+        )
+
+    if refresh_directory() is not None:
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory(prefix="ghra-report-") as private:
+            from github_repo_auditor.portfolio_truth_types import truth_latest_path
+            from github_repo_auditor.portfolio_truth_types import (
+                MAX_PORTFOLIO_TRUTH_BYTES,
+            )
+
+            source = Path(private) / json_path.name
+            verify_bound_report_input()
+            if report_bytes is None:
+                raise ValueError("Bound workbook requires this run's report bytes.")
+            source.write_bytes(report_bytes)
+            truth_path = truth_latest_path(output_dir)
+            truth_bytes = (
+                publication_read(truth_path, max_bytes=MAX_PORTFOLIO_TRUTH_BYTES)
+                if publication_exists(truth_path)
+                else None
+            )
+            if truth_bytes is not None:
+                (Path(private) / truth_path.name).write_bytes(truth_bytes)
+            rendered = Path(private) / excel_path.name
+            build_workbook(source, rendered, Path(private))
+            publish_refresh_outputs(
+                [(excel_path, rendered.read_bytes(), None)],
+                expected_inputs={json_path: report_bytes, truth_path: truth_bytes},
+            )
+    else:
+        build_workbook(json_path, excel_path, output_dir)
     report.runtime_breakdown["workbook_build_seconds"] = round(
         perf_counter() - workbook_start, 3
     )
@@ -1154,7 +1295,13 @@ def _write_report_outputs(
         _maybe_run_reindex(report, warehouse_path, args)
 
     if archive and write_json:
-        archive_report(json_path)
+        if bound_report:
+            verify_bound_report_input()
+            archive_report(
+                json_path, selected_history_dir(), expected_report_bytes=report_bytes
+            )
+        else:
+            archive_report(json_path, selected_history_dir())
     if save_fingerprint_data:
         save_fingerprints(
             report_data["audits"], output_dir / ".audit-fingerprints.json"
@@ -1204,15 +1351,15 @@ def _write_report_outputs(
             f"({notion_result['event_count']} events, {len(notion_result['unmapped'])} unmapped)"
         )
         if args.notion_sync:
-            sync_notion_events(notion_result["events_path"], Path("config"))
+            sync_notion_events(notion_result["events_path"], refresh_checkout_config())
             sync_token = get_notion_token()
-            sync_config = load_notion_config(Path("config"))
+            sync_config = load_notion_config(refresh_checkout_config())
             if sync_token and sync_config:
                 from github_repo_auditor.notion_dashboard import create_notion_dashboard
                 from github_repo_auditor.quick_wins import find_quick_wins
 
                 quick_wins = find_quick_wins(report.audits)
-                project_map = _load_project_map(Path("config"))
+                project_map = _load_project_map(refresh_checkout_config())
                 create_recommendation_run(
                     report_data, quick_wins, sync_token, sync_config
                 )
@@ -1317,36 +1464,77 @@ def _write_report_outputs(
             print_info(f"Vulnerability report: {vuln_path}")
 
     if getattr(args, "ghas_alerts", False) or getattr(args, "vuln_check", False):
-        from github_repo_auditor.ghas_alert_details import fetch_dependabot_details
+        from github_repo_auditor.ghas_alert_details import (
+            fetch_dependabot_details,
+            validate_bound_ghas_details,
+        )
         from github_repo_auditor.ghas_alerts import (
             fetch_ghas_alerts,
             format_ghas_summary,
         )
 
         ghas_token: str | None = getattr(args, "token", None) or None
-        ghas_data = fetch_ghas_alerts(
-            report_data.get("audits", []),
-            token=ghas_token,
-            cache=cache,
-        )
+        from github_repo_auditor.refresh_directory import refresh_directory
+
+        bound = refresh_directory() is not None
+        ghas_audits = bound_repositories if bound else report_data.get("audits", [])
+        if bound:
+            if ghas_audits is None:
+                raise ValueError(
+                    "Bound GHAS requires the full filtered repository cohort."
+                )
+            _validate_bound_repositories(ghas_audits)
         # Enrich each repo entry with per-alert detail for security-burndown.
         # fetch_dependabot_details paginates the same endpoint as fetch_ghas_alerts
         # but lives in a separate module to keep ghas_alerts.py byte-identical to
         # main (editing it triggers ruff-format reflows that CodeQL flags).
-        dep_details = fetch_dependabot_details(
-            report_data.get("audits", []),
-            token=ghas_token,
-            cache=cache,
-        )
-        for repo_name in ghas_data:
-            ghas_data[repo_name]["dependabot_details"] = dep_details.get(repo_name, [])
+        from github_repo_auditor.refresh_directory import refresh_directory
+
+        bound = refresh_directory() is not None
+        if bound:
+            from github_repo_auditor.ghas_alert_details import (
+                fetch_bound_ghas_evidence,
+            )
+
+            ghas_data = fetch_bound_ghas_evidence(ghas_audits, token=ghas_token)
+            if set(ghas_data) != {item["metadata"]["name"] for item in ghas_audits}:
+                raise ValueError("Bound GHAS repository evidence is incomplete.")
+            if any(
+                not entry["dependabot"]["available"] for entry in ghas_data.values()
+            ):
+                print_info(
+                    "Dependabot coverage is incomplete; burndown requires complete evidence."
+                )
+        else:
+            ghas_data = fetch_ghas_alerts(ghas_audits, token=ghas_token, cache=cache)
+            dep_details = fetch_dependabot_details(
+                report_data.get("audits", []),
+                token=ghas_token,
+                cache=cache,
+            )
+            for repo_name in ghas_data:
+                ghas_data[repo_name]["dependabot_details"] = dep_details.get(
+                    repo_name, []
+                )
         print_info(format_ghas_summary(ghas_data))
         if ghas_data:
-            ghas_path = (
-                output_dir
-                / f"ghas-alerts-{report.username}-{_date_str(report.generated_at)}.json"
+            from github_repo_auditor.refresh_directory import refresh_run_date
+
+            report_date = (
+                refresh_run_date().isoformat()
+                if bound
+                else _date_str(report.generated_at)
             )
-            ghas_path.write_text(json.dumps(ghas_data, indent=2, default=str))
+            ghas_path = output_dir / f"ghas-alerts-{report.username}-{report_date}.json"
+            from github_repo_auditor.refresh_directory import write_refresh_text
+
+            content = json.dumps(ghas_data, indent=2, default=str)
+            if bound:
+                validate_bound_ghas_details(ghas_data)
+            write_refresh_text(ghas_path, content)
+            from github_repo_auditor.refresh_directory import mark_refresh_ghas_written
+
+            mark_refresh_ghas_written(ghas_path, content.encode("utf-8"))
             print_info(f"GHAS alerts report: {ghas_path}")
 
     if getattr(args, "ossf_scorecard", False):

@@ -66,8 +66,8 @@ def _environment(root: Path) -> dict[str, str]:
         "LANG": "C.UTF-8",
         "PYTHONPATH": str(Path(generation.__file__).resolve().parents[1]),
         "PYTHONDONTWRITEBYTECODE": "1",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        "HOME": str(root / "home"),
+        "XDG_CONFIG_HOME": str(root / "config"),
         "TMPDIR": str(root / "tmp"),
     }
 

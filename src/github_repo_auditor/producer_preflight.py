@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -10,7 +11,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+
+from github_repo_auditor.git_filter_guard import (
+    FILTER_DRIVER_PATTERN,
+    ambiguous_filter_drivers,
+)
+from github_repo_auditor.git_transport_identity import require_unsuppressed_source_git
 
 
 PREFLIGHT_SCHEMA_VERSION = "ghra_producer_preflight.v3"
@@ -201,10 +207,27 @@ def inspect_canonical_producer(
     checks: dict[str, str] = {}
     try:
         repository = _origin_repository(repo_root)
+        checkout_path = str(repo_root.resolve())
+        storage_format = _git(repo_root, "rev-parse", "--show-object-format=storage")
+        if storage_format != "sha1":
+            raise ValueError("Canonical producer evidence requires SHA-1 Git storage.")
         commit = _git(repo_root, "rev-parse", "HEAD")
         expected_commit = _git(repo_root, "rev-parse", "--verify", expected_ref)
-        status = _git(repo_root, "status", "--porcelain", "--untracked-files=all")
-    except (OSError, subprocess.CalledProcessError) as exc:
+        status = _git(
+            repo_root,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            certified_commit=commit,
+        )
+        if (
+            _git(repo_root, "rev-parse", "HEAD") != commit
+            or _git(repo_root, "rev-parse", "--verify", expected_ref) != expected_commit
+            or _origin_repository(repo_root) != repository
+            or str(repo_root.resolve()) != checkout_path
+        ):
+            raise ValueError("Producer identity changed during preflight.")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return ProducerPreflightResult(
             state="unknown",
             checks={"expected_ref_available": "unknown"},
@@ -244,7 +267,17 @@ def inspect_canonical_producer(
             verified_at=verified_at_text,
         ),
     )
-    return ProducerPreflightResult(state=state, checks=checks, evidence=evidence)
+    return ProducerPreflightResult(
+        state=state,
+        checks=checks,
+        evidence=evidence,
+        detail=(
+            "Private producer status ignores local and global exclude rules; "
+            "locally ignored untracked files count as dirty."
+            if status
+            else ""
+        ),
+    )
 
 
 def verify_evidence_still_current(repo_root: Path, evidence: ProducerEvidence) -> None:
@@ -292,10 +325,36 @@ def verify_evidence_still_current(repo_root: Path, evidence: ProducerEvidence) -
     status = _verified_git_value(
         repo_root,
         "worktree cleanliness",
-        lambda: _git(repo_root, "status", "--porcelain", "--untracked-files=all"),
+        lambda: _git(
+            repo_root,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            certified_commit=evidence.commit,
+        ),
     )
     if status:
-        raise ValueError("Producer worktree became dirty after preflight.")
+        raise ValueError(
+            "Producer worktree became dirty after preflight. Private status ignores local and global exclude rules."
+        )
+    if (
+        _verified_git_value(
+            repo_root, "HEAD", lambda: _git(repo_root, "rev-parse", "HEAD")
+        )
+        != evidence.commit
+        or _verified_git_value(
+            repo_root,
+            "ref",
+            lambda: _git(repo_root, "rev-parse", "--verify", evidence.ref),
+        )
+        != evidence.commit
+        or _verified_git_value(
+            repo_root, "origin", lambda: _origin_repository(repo_root)
+        )
+        != evidence.repository
+        or str(repo_root.resolve()) != evidence.checkout_path
+    ):
+        raise ValueError("Producer identity changed during currentness verification.")
 
 
 def load_producer_evidence(path: Path) -> ProducerEvidence:
@@ -331,28 +390,399 @@ def _verified_git_value(
 ) -> str:
     try:
         return operation()
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError(
             f"Unable to verify producer {label} after preflight: {exc}"
         ) from exc
 
 
 def _origin_repository(repo_root: Path) -> str:
-    remote = _git(repo_root, "remote", "get-url", "origin")
-    if remote.startswith("git@") and ":" in remote:
-        path = remote.split(":", 1)[1]
-    else:
-        path = urlparse(remote).path
-    return path.strip("/").removesuffix(".git")
+    from github_repo_auditor.git_transport_identity import (
+        github_transport_slug,
+        observe_remote_transports,
+    )
+
+    remotes = observe_remote_transports(repo_root, timeout=30)
+    origin = remotes.get("origin")
+    if not origin or len(origin.fetch) != 1 or len(origin.push) != 1:
+        raise ValueError("Producer origin must have one unrewritten GitHub URL.")
+    slug = github_transport_slug(origin.fetch[0])
+    if github_transport_slug(origin.push[0]).casefold() != slug.casefold():
+        raise ValueError("Producer origin transport identities conflict.")
+    return slug
 
 
-def _git(repo_root: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+def _git(
+    repo_root: Path,
+    *args: str,
+    certified_commit: str | None = None,
+) -> Any:
+    repo_root = repo_root.resolve()
+    source_env = require_unsuppressed_source_git()
+    env = {
+        key: value for key, value in source_env.items() if not key.startswith("GIT_")
+    }
+    env.update(
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+
+    def run(*command: str, check: bool = True, binary: bool = False):
+        return subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "log.showSignature=false",
+                "-C",
+                str(repo_root),
+                *command,
+            ],
+            check=check,
+            capture_output=True,
+            text=not binary,
+            env=env,
+            timeout=30,
+        )
+
+    if args[0] == "status":
+        # Git ignores only the publisher's narrow private namespace. Never
+        # accept unrelated entries in that namespace as a clean worktree.
+        from github_repo_auditor.refresh_directory import verify_owned_stage_directory
+
+        for directory in (
+            repo_root,
+            repo_root / "output",
+            repo_root / "output" / "history",
+        ):
+            if directory.is_symlink():
+                raise ValueError("Producer output directory is linked or invalid.")
+            if not directory.exists():
+                continue
+            if not directory.is_dir():
+                raise ValueError("Producer output directory is linked or invalid.")
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.startswith(
+                        ".ghra-publish-"
+                    ) and not verify_owned_stage_directory(Path(entry.path)):
+                        raise ValueError(
+                            "Unexpected private publication stage in producer checkout."
+                        )
+        # check-attr renders literal driver names "unset" and "unspecified"
+        # identically to its state labels. Reject configured drivers with
+        # either name before interpreting those labels.
+        drivers = run(
+            "config",
+            "--name-only",
+            "--get-regexp",
+            FILTER_DRIVER_PATTERN,
+            check=False,
+        )
+        if drivers.returncode not in {0, 1}:
+            raise ValueError("Could not inspect producer Git filters.")
+        if ambiguous_filter_drivers(drivers.stdout):
+            raise ValueError("Producer worktree uses ambiguous Git filter names.")
+        if run("rev-parse", "--show-toplevel").stdout.strip() != str(
+            repo_root.resolve()
+        ):
+            raise ValueError("Producer worktree root differs from the checkout.")
+        # The checkout's attributes can change after check-attr. Run status
+        # against private metadata with no checkout filter configuration, so
+        # even a racing attribute change cannot launch a configured helper.
+        import stat
+        import tempfile
+
+        head = certified_commit or run("rev-parse", "--verify", "HEAD").stdout.strip()
+        index = run(
+            "rev-parse", "--path-format=absolute", "--git-path", "index"
+        ).stdout.strip()
+        objects = run(
+            "rev-parse", "--path-format=absolute", "--git-path", "objects"
+        ).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) or any(
+            not Path(p).is_absolute() or "\n" in p for p in (index, objects)
+        ):
+            raise ValueError("Could not isolate producer worktree status.")
+        isolated_env = dict(
+            env,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_ATTR_NOSYSTEM="1",
+        )
+        object_format = run("rev-parse", "--show-object-format=storage").stdout.strip()
+        if object_format not in {"sha1", "sha256"}:
+            raise ValueError("Unsupported producer Git object format.")
+        info_attributes = Path(
+            run(
+                "rev-parse", "--path-format=absolute", "--git-path", "info/attributes"
+            ).stdout.strip()
+        )
+        if info_attributes.exists() or info_attributes.is_symlink():
+            raise ValueError("Producer Git info attributes require manual handling.")
+        conversion_options: list[str] = []
+        allowed_settings = {
+            "core.autocrlf": {"true", "false", "input"},
+            "core.eol": {"native", "lf", "crlf"},
+            "core.filemode": {"true", "false"},
+            "core.symlinks": {"true", "false"},
+            "core.safecrlf": {"true", "false", "warn"},
+        }
+        for setting, allowed_values in allowed_settings.items():
+            result = run("config", "--get", setting, check=False)
+            if result.returncode not in {0, 1}:
+                raise ValueError("Could not inspect producer Git conversion settings.")
+            if result.returncode == 0:
+                value = result.stdout.strip().lower()
+                if value not in allowed_values:
+                    raise ValueError("Unsupported producer Git conversion setting.")
+                conversion_options.extend(["-c", f"{setting}={value}"])
+        with tempfile.TemporaryDirectory(prefix="ghra-status-") as temporary:
+            git_dir = Path(temporary) / "repo.git"
+            subprocess.run(
+                [
+                    "git",
+                    "init",
+                    "--bare",
+                    "--template=",
+                    f"--object-format={object_format}",
+                    str(git_dir),
+                ],
+                check=True,
+                capture_output=True,
+                env=isolated_env,
+                timeout=30,
+            )
+            (git_dir / "HEAD").write_text(head + "\n", encoding="ascii")
+            (git_dir / "objects" / "info" / "alternates").write_text(
+                objects + "\n", encoding="utf-8"
+            )
+            (git_dir / "info").mkdir(exist_ok=True)
+            (git_dir / "info" / "attributes").write_text(
+                "* -filter\n", encoding="ascii"
+            )
+
+            def index_snapshot(source_path: Path, destination: Path | None = None):
+                fd = os.open(source_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError(
+                            "Producer index must be a regular unlinked file."
+                        )
+                    digest = hashlib.sha256()
+                    with os.fdopen(fd, "rb", closefd=False) as source:
+                        target = destination.open("wb") if destination else None
+                        try:
+                            while chunk := source.read(1024 * 1024):
+                                digest.update(chunk)
+                                if target:
+                                    target.write(chunk)
+                        finally:
+                            if target:
+                                target.close()
+
+                    def identity(value):
+                        return (
+                            value.st_dev,
+                            value.st_ino,
+                            value.st_mode,
+                            value.st_nlink,
+                            value.st_size,
+                            value.st_mtime_ns,
+                            value.st_ctime_ns,
+                        )
+
+                    if identity(os.fstat(fd)) != identity(info) or identity(
+                        source_path.lstat()
+                    ) != identity(info):
+                        raise ValueError("Producer index changed during capture.")
+                    # Git may freshen shared-index timestamps when reading it.
+                    # Compare durable identity and bytes across separate reads.
+                    return identity(info)[:5], digest.hexdigest()
+                finally:
+                    os.close(fd)
+
+            index_path = Path(index)
+            index_identity = index_snapshot(index_path, git_dir / "index")
+            shared_identity = None
+            shared_path = None
+            shared = run(
+                "rev-parse", "--path-format=absolute", "--shared-index-path"
+            ).stdout.strip()
+            if shared:
+                shared_path = Path(shared)
+                match = re.fullmatch(
+                    r"sharedindex\.([0-9a-f]{40}|[0-9a-f]{64})", shared_path.name
+                )
+                if not match or shared_path.parent != Path(index).parent:
+                    raise ValueError("Producer shared index path is unsupported.")
+                shared_copy = git_dir / shared_path.name
+                shared_identity = index_snapshot(shared_path, shared_copy)
+                data = shared_copy.read_bytes()
+                digest_size = len(match.group(1)) // 2
+                algorithm = hashlib.sha1 if digest_size == 20 else hashlib.sha256
+                if (
+                    len(data) < digest_size
+                    or data[-digest_size:].hex() != match.group(1)
+                    or algorithm(data[:-digest_size]).hexdigest() != match.group(1)
+                ):
+                    raise ValueError("Producer shared index checksum is invalid.")
+            flags = subprocess.run(
+                ["git", "--git-dir", str(git_dir), "ls-files", "-v", "-z"],
+                check=True,
+                capture_output=True,
+                env=isolated_env,
+                timeout=30,
+            ).stdout.split(b"\0")
+            if any(not entry.startswith(b"H ") for entry in filter(None, flags)):
+                raise ValueError("Producer index uses unsupported tracked-file flags.")
+            entries = subprocess.run(
+                ["git", "--git-dir", str(git_dir), "ls-files", "--stage", "-z"],
+                check=True,
+                capture_output=True,
+                env=isolated_env,
+                timeout=30,
+            ).stdout
+            paths = []
+            for entry in filter(None, entries.split(b"\0")):
+                metadata, separator, path = entry.partition(b"\t")
+                fields = metadata.split()
+                if (
+                    not separator
+                    or not path
+                    or len(fields) != 3
+                    or fields[0] not in {b"100644", b"100755", b"120000"}
+                    or fields[2] != b"0"
+                ):
+                    raise ValueError("Producer index contains unsupported entries.")
+                paths.append(path)
+            for offset in range(0, len(paths), 100):
+                batch = paths[offset : offset + 100]
+                attributes = run(
+                    "check-attr",
+                    "-z",
+                    "filter",
+                    "--",
+                    *(os.fsdecode(p) for p in batch),
+                    binary=True,
+                ).stdout.split(b"\0")
+                if attributes[-1:] != [b""] or len(attributes[:-1]) != 3 * len(batch):
+                    raise ValueError("Could not verify producer worktree filters.")
+                for i, path in enumerate(batch):
+                    name, attribute, value = attributes[i * 3 : i * 3 + 3]
+                    if (
+                        name != path
+                        or attribute != b"filter"
+                        or value not in {b"unspecified", b"unset"}
+                    ):
+                        raise ValueError(
+                            "Producer worktree uses unsupported Git filters."
+                        )
+            # Compare all supported content-conversion attributes with the
+            # source view. Private metadata disables executable filters.
+            attr_names = ("text", "eol", "crlf", "ident", "working-tree-encoding")
+            for offset in range(0, len(paths), 100):
+                batch = paths[offset : offset + 100]
+                names = [os.fsdecode(path) for path in batch]
+                source_attrs = run(
+                    "check-attr", "-z", *attr_names, "--", *names, binary=True
+                ).stdout
+                private_attrs = subprocess.run(
+                    [
+                        "git",
+                        "--git-dir",
+                        str(git_dir),
+                        "--work-tree",
+                        str(repo_root),
+                        "-c",
+                        "core.bare=false",
+                        *conversion_options,
+                        "-c",
+                        f"core.attributesFile={os.devnull}",
+                        "check-attr",
+                        "-z",
+                        *attr_names,
+                        "--",
+                        *names,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    env=isolated_env,
+                    cwd=repo_root,
+                    timeout=30,
+                ).stdout
+                if source_attrs != private_attrs:
+                    raise ValueError(
+                        "Producer Git conversion attributes require manual handling."
+                    )
+            # Rebuild the private index without cached worktree stat data.
+            # Copying the index gives it a new timestamp and can otherwise
+            # conceal a same-size edit made during the original timestamp tick.
+            (git_dir / "index").unlink()
+            subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(git_dir),
+                    "update-index",
+                    "-z",
+                    "--index-info",
+                ],
+                input=entries,
+                check=True,
+                capture_output=True,
+                env=isolated_env,
+                timeout=30,
+            )
+            result = subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(git_dir),
+                    "--work-tree",
+                    str(repo_root),
+                    "-c",
+                    "core.bare=false",
+                    *conversion_options,
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    f"core.hooksPath={os.devnull}",
+                    "-c",
+                    f"core.excludesFile={os.devnull}",
+                    "-c",
+                    f"core.attributesFile={os.devnull}",
+                    *args,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=isolated_env,
+                cwd=repo_root,
+                timeout=30,
+            )
+            if (
+                index_snapshot(index_path) != index_identity
+                or run(
+                    "rev-parse", "--path-format=absolute", "--shared-index-path"
+                ).stdout.strip()
+                != shared
+                or (
+                    shared_path is not None
+                    and index_snapshot(shared_path) != shared_identity
+                )
+                or index_snapshot(index_path) != index_identity
+            ):
+                raise ValueError("Producer index changed during verification.")
+            return result.stdout.strip()
+
+    return run(*args).stdout.strip()
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -81,3 +81,54 @@ def test_publish_cleanup_retires_journal_before_deleting_backups(
     publish_mod._cleanup_publish_transaction(journal, [staged], [backup])
 
     assert removed == [journal, staged, backup]
+
+
+def test_bound_v7_recovery_refuses_legacy_and_changed_access(tmp_path, monkeypatch):
+    import json
+
+    from github_repo_auditor import portfolio_truth_publish as publish
+    from github_repo_auditor import refresh_directory as refresh
+    from github_repo_auditor.local_identity import local_project_identity
+
+    root = tmp_path.resolve()
+    monkeypatch.chdir(root)
+    identity = local_project_identity(str(root))
+    token = ":".join(identity[k] for k in ("device", "inode", "birth_ns"))
+    target = root / "example.json"
+    target.write_bytes(b"original")
+    target.chmod(0o600)
+    journal = root / publish._PUBLISH_JOURNAL_NAME
+    with refresh.pin_refresh_directory(token):
+        staged = publish._stage_bytes(target, b"candidate")
+        backup = publish._stage_bytes(target, b"original")
+        publish._write_publish_journal(
+            journal, temp_files={target: staged}, backups={target: backup}
+        )
+        refresh.publication_replace(staged, target)
+    original_journal = journal.read_bytes()
+    document = json.loads(original_journal)
+    assert document["schema"] == "PortfolioTruthPublishJournalV7"
+    document["schema"] = "PortfolioTruthPublishJournalV6"
+    journal.write_text(json.dumps(document))
+    with (
+        refresh.pin_refresh_directory(token),
+        pytest.raises(refresh.RefreshOutputUncertain),
+    ):
+        publish._recover_interrupted_publication(root, allowed_targets={target})
+    assert target.read_bytes() == b"candidate"
+    assert journal.exists()
+    journal.write_bytes(original_journal)
+    target.chmod(0o644)
+    with (
+        refresh.pin_refresh_directory(token),
+        pytest.raises(refresh.RefreshOutputUncertain),
+    ):
+        publish._recover_interrupted_publication(root, allowed_targets={target})
+    assert target.read_bytes() == b"candidate"
+    assert target.stat().st_mode & 0o777 == 0o644
+    assert journal.exists()
+    target.chmod(0o600)
+    with refresh.pin_refresh_directory(token):
+        publish._recover_interrupted_publication(root, allowed_targets={target})
+    assert target.read_bytes() == b"original"
+    assert not journal.exists()

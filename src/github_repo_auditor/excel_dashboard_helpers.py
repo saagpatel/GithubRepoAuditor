@@ -668,12 +668,12 @@ def build_dashboard_story_blocks(
 def build_dashboard_portfolio_trend_sparkline(
     *,
     score_history: dict[str, list[float]] | None,
-    load_trends,
+    trend_data,
     render_sparkline,
 ) -> str:
     if not score_history:
         return ""
-    average_scores = [trend.get("average_score", 0) for trend in (load_trends() or [])]
+    average_scores = [trend.get("average_score", 0) for trend in (trend_data or [])]
     sparkline = render_sparkline(average_scores)
     if not sparkline:
         return ""
@@ -1026,7 +1026,7 @@ def build_dashboard_sheet(
     write_kpi_card,
     sheet_location,
     build_dashboard_portfolio_trend_sparkline,
-    load_trend_data,
+    trend_data,
     render_sparkline,
     build_dashboard_story_blocks,
     write_dashboard_story_sections,
@@ -1119,7 +1119,7 @@ def build_dashboard_sheet(
 
     trend_summary = build_dashboard_portfolio_trend_sparkline(
         score_history=score_history,
-        load_trends=load_trend_data,
+        trend_data=trend_data,
         render_sparkline=render_sparkline,
     )
     if trend_summary:
@@ -1249,7 +1249,7 @@ def build_dashboard_workbook_sheet(
     write_kpi_card,
     sheet_location,
     build_dashboard_portfolio_trend_sparkline,
-    load_trend_data,
+    trend_data,
     render_sparkline,
     build_dashboard_story_blocks,
     write_dashboard_story_sections,
@@ -1307,7 +1307,7 @@ def build_dashboard_workbook_sheet(
         write_kpi_card=write_kpi_card,
         sheet_location=sheet_location,
         build_dashboard_portfolio_trend_sparkline=build_dashboard_portfolio_trend_sparkline,
-        load_trend_data=load_trend_data,
+        trend_data=trend_data,
         render_sparkline=render_sparkline,
         build_dashboard_story_blocks=build_dashboard_story_blocks,
         write_dashboard_story_sections=write_dashboard_story_sections,

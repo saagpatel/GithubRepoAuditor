@@ -46,7 +46,12 @@ class GitHubClient:
     ) -> None:
         self.token = token
         self.cache = cache
-        self.session = requests.Session()
+        from github_repo_auditor.bound_github import (
+            BoundGitHubSession,
+            github_session,
+        )
+
+        self.session = github_session()
         self.session.headers.update(
             {
                 "Accept": "application/vnd.github.v3+json",
@@ -58,6 +63,9 @@ class GitHubClient:
             self.session.headers["Authorization"] = f"token {token}"
         self._authenticated_user: str | None = None
         self._authenticated_user_loaded = False
+        self.bound_repository_ids: dict[str, int] = {}
+        if isinstance(self.session, BoundGitHubSession):
+            return
         retry = Retry(
             total=3,
             connect=3,
@@ -95,9 +103,12 @@ class GitHubClient:
             )
             time.sleep(sleep_seconds)
 
-    def _request(self, url: str, params: dict | None = None) -> requests.Response:
+    def _request(
+        self, url: str, params: dict | None = None, *, stream: bool = False
+    ) -> requests.Response:
         """Make an authenticated request with rate-limit awareness."""
-        response = self.session.get(url, params=params, timeout=30)
+        options = {"stream": True} if stream else {}
+        response = self.session.get(url, params=params, timeout=30, **options)
         self._check_rate_limit(response)
         response.raise_for_status()
         return response
@@ -251,6 +262,32 @@ class GitHubClient:
 
     def get_authenticated_user(self) -> str | None:
         """Return the login of the authenticated user, or None."""
+        from github_repo_auditor.bound_github import bound_github_active
+
+        if bound_github_active():
+            if not self.token:
+                raise GitHubClientError("Bound discovery requires authentication.")
+            if not self._authenticated_user_loaded:
+                from github_repo_auditor.strict_json import load_unique_json
+
+                response = self._request(f"{API_BASE}/user")
+                if response.status_code != 200:
+                    raise GitHubClientError(
+                        "Bound discovery could not verify the user."
+                    )
+                data = load_unique_json(response.content)
+                login = data.get("login") if isinstance(data, dict) else None
+                import re
+
+                if not isinstance(login, str) or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login
+                ):
+                    raise GitHubClientError(
+                        "Bound discovery could not verify the user."
+                    )
+                self._authenticated_user = login
+                self._authenticated_user_loaded = True
+            return self._authenticated_user
         if self._authenticated_user_loaded:
             return self._authenticated_user
         self._authenticated_user_loaded = True
@@ -274,6 +311,43 @@ class GitHubClient:
 
     def list_repos(self, username: str) -> list[dict]:
         """Fetch all repos for a user. Uses /user/repos for the authenticated user."""
+        from github_repo_auditor.bound_github import bound_github_active
+
+        if bound_github_active():
+            login = self.get_authenticated_user()
+            if not login or login.casefold() != username.casefold():
+                raise GitHubClientError(
+                    "Bound discovery requires the authenticated owner."
+                )
+            repos = self._list_bound_owner_repos()
+            self.bound_repository_ids = {}
+            seen = set()
+            seen_ids = set()
+            for repo in repos:
+                full_name = repo.get("full_name") if isinstance(repo, dict) else None
+                if (
+                    not isinstance(full_name, str)
+                    or len(full_name.split("/")) != 2
+                    or not full_name.split("/", 1)[1]
+                    or repo.get("name") != full_name.split("/", 1)[1]
+                    or full_name.split("/", 1)[0].casefold() != login.casefold()
+                ):
+                    raise GitHubClientError(
+                        "Bound discovery returned an invalid owner."
+                    )
+                if full_name.casefold() in seen:
+                    raise GitHubClientError(
+                        "Bound discovery returned duplicate repositories."
+                    )
+                seen.add(full_name.casefold())
+                repo_id = repo.get("id")
+                if type(repo_id) is not int or repo_id <= 0 or repo_id in seen_ids:
+                    raise GitHubClientError(
+                        "Bound discovery returned an invalid repository ID."
+                    )
+                seen_ids.add(repo_id)
+                self.bound_repository_ids[full_name.casefold()] = repo_id
+            return repos
         # Check cache for the complete repo list
         cache_key = (
             f"{API_BASE}/list_repos/{username}/{self._repo_list_cache_scope(username)}"
@@ -302,6 +376,20 @@ class GitHubClient:
         if self.cache:
             self.cache.put(cache_key, None, repos)
         return repos
+
+    def _list_bound_owner_repos(self) -> list[dict]:
+        """Require complete, sequential GitHub owner pages for bound discovery."""
+        from github_repo_auditor.bound_github_pages import fetch_bound_pages
+
+        return fetch_bound_pages(
+            self._bound_page_request,
+            f"{API_BASE}/user/repos",
+            {"per_page": "100", "type": "owner"},
+        )
+
+    def _bound_page_request(self, url, params, *, stream):
+        """Leave status and effective request validation to the bound collector."""
+        return self.session.get(url, params=params, stream=stream, timeout=30)
 
     def get_languages(self, owner: str, repo: str) -> dict[str, int]:
         """Fetch language byte counts for a repo."""

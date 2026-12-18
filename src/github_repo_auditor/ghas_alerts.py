@@ -22,19 +22,17 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sys
 from collections import defaultdict
 
 import requests
 
+from github_repo_auditor.bound_github import GITHUB_API_BASE_URL
 from github_repo_auditor.cache import ResponseCache
 from github_repo_auditor.http_link_header import next_link_from_header
 
 logger = logging.getLogger(__name__)
 
-# Allow override via env var for testing / proxies (mirrors S1.2 pattern)
-GITHUB_API_BASE_URL = os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")
 
 # Sentinel params used to namespace GHAS cache entries separately from GitHub API
 _GHAS_CACHE_PARAMS = {"__source": "ghas-alerts"}
@@ -98,12 +96,24 @@ def _make_session(
 ) -> requests.Session:
     """Return a configured requests.Session with GitHub auth and retry."""
     if session is not None:
+        from github_repo_auditor.bound_github import (
+            BoundGitHubSession,
+            BoundOriginViolation,
+            bound_github_active,
+        )
+
+        if bound_github_active() and not isinstance(session, BoundGitHubSession):
+            raise BoundOriginViolation(
+                "Bound refresh requires a guarded GitHub session."
+            )
         return session
 
     from requests.adapters import HTTPAdapter
     from urllib3.util import Retry
 
-    s = requests.Session()
+    from github_repo_auditor.bound_github import BoundGitHubSession, github_session
+
+    s = github_session()
     s.headers.update(
         {
             "Accept": "application/vnd.github.v3+json",
@@ -113,6 +123,8 @@ def _make_session(
     )
     if token:
         s.headers["Authorization"] = f"token {token}"
+    if isinstance(s, BoundGitHubSession):
+        return s
 
     retry = Retry(
         total=3,

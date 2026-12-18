@@ -180,19 +180,30 @@ def _evaluate(workspace: Path, saved_snapshot: Path, use_saved: bool) -> dict:
 def _run(
     source: Path, workspace: Path, saved_snapshot: Path, use_saved: bool = False
 ) -> dict:
+    command = [sys.executable, __file__]
+    if source == ROOT:
+        # The candidate uses the synthetic Linux transaction backend. The
+        # archived implementation runs unchanged in its own interpreter.
+        bootstrap = (
+            "from tests.phase2a_fixtures import install_child_synthetic_backend; "
+            "install_child_synthetic_backend(); "
+            "import runpy, sys; sys.argv = sys.argv[1:]; "
+            "runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+        command = [sys.executable, "-c", bootstrap, __file__]
     result = subprocess.run(
         [
-            sys.executable,
-            __file__,
+            *command,
             str(workspace),
             str(saved_snapshot),
             str(int(use_saved)),
         ],
         cwd=source,
         env={
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
             "PYTHONPATH": str(source / "src"),
-            "GIT_CEILING_DIRECTORIES": str(workspace.parent),
+            "HOME": str(workspace.parent / "home"),
+            "XDG_CONFIG_HOME": str(workspace.parent / "config"),
         },
         check=True,
         capture_output=True,
@@ -257,12 +268,27 @@ def test_checkout_writers_match_archived_cf405a8(tmp_path, baseline_source, case
 
     actual = _run(ROOT, workspace, saved_snapshot, use_saved=case == "historical-bare")
     after_candidate = _files(root)
+    # The catalog writer now leaves a persistent flock inode for concurrent
+    # updates. Account for that metadata while comparing all content writes.
+    lock = root / ".catalog.yaml.lock"
+    lock_content = after_candidate.pop(lock, b"")
+    assert lock_content == b""
 
     assert actual == expected
     if case in {"single", "dirty", "historical-bare"}:
         assert any("target" in plan for plan in expected["plans"].values())
     if case == "single":
         assert expected["updated_projects"] == ["Repo"]
+    # The current catalog writer preserves formatting. Compare its parsed,
+    # duplicate-free data with the archived writer's reserialized catalog.
+    from github_repo_auditor.portfolio_catalog import load_catalog_yaml
+
+    catalog = root / "catalog.yaml"
+    expected_catalog = after_baseline.pop(catalog)
+    actual_catalog = after_candidate.pop(catalog)
+    assert json.dumps(
+        load_catalog_yaml(actual_catalog.decode()), sort_keys=True
+    ) == json.dumps(load_catalog_yaml(expected_catalog.decode()), sort_keys=True)
     assert after_candidate == after_baseline
 
 

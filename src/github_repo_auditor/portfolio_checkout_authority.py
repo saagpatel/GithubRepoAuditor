@@ -30,6 +30,7 @@ def validate_checkout_authority_envelope(
     *,
     identity_path: str | None = None,
     repo_full_name: str | None = None,
+    allow_topology_only: bool = False,
 ) -> ValidatedCheckoutAuthority:
     """Validate the complete CheckoutCollisionV1 group and its path binding."""
     if not isinstance(authority, Mapping):
@@ -50,6 +51,9 @@ def validate_checkout_authority_envelope(
     missing = sorted(required_group - authority.keys())
     if missing:
         raise ValueError(f"Checkout collision group is missing fields: {missing}")
+    topology_only = authority.get("observation_scope") == "git-topology-only"
+    if topology_only and not allow_topology_only:
+        raise ValueError("Topology-only observations cannot authorize this writer.")
     if authority.get("schema_version") != CHECKOUT_COLLISION_SCHEMA_VERSION:
         raise ValueError("Unexpected checkout collision schema version.")
 
@@ -170,7 +174,17 @@ def validate_checkout_authority_envelope(
                 raise ValueError(
                     "Selected checkout authority requires complete observations."
                 )
-            if bare is False and (dirty is not False or dirty_count != 0):
+            unobserved = (
+                topology_only
+                and checkout_count == 1
+                and dirty is None
+                and dirty_count is None
+            )
+            if (
+                bare is False
+                and not unobserved
+                and (dirty is not False or dirty_count != 0)
+            ):
                 raise ValueError(
                     "Selected checkout authority cannot contain local work."
                 )
@@ -233,7 +247,7 @@ def validate_checkout_authority_envelope(
         and selection.get("reason_code") == "worktree_enumeration_failed"
     )
     if checkout_count == 1 and not (
-        declared_evidence or unresolved_paths or topology_failure
+        declared_evidence or unresolved_paths or topology_failure or topology_only
     ):
         raise ValueError(
             "Single-checkout authority groups require declaration or "
@@ -273,6 +287,8 @@ def checkout_authority_blocker(
     project: Any,
     *,
     workspace_root: Path | None = None,
+    allow_topology_only: bool = False,
+    allow_local_topology: bool = False,
 ) -> str | None:
     """Return a stable automation blocker for unresolved checkout authority.
 
@@ -285,6 +301,20 @@ def checkout_authority_blocker(
     repository_state = _project_section(project, "repository_state")
     authority = repository_state.get("checkout_authority")
     if authority is None:
+        local = repository_state.get("local_checkout_topology")
+        if (
+            allow_topology_only
+            and allow_local_topology
+            and not identity.get("repo_full_name")
+            and repository_state.get("reason_code") == "topology_only"
+            and isinstance(local, Mapping)
+            and local.get("observation_scope") == "git-topology-only"
+            and local.get("path") == identity.get("path")
+            and type(local.get("worktree_count")) is int
+            and local["worktree_count"] == 1
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(local.get("head") or ""))
+        ):
+            return None
         return _repository_topology_blocker(repository_state, authority=None)
     project_path = str(identity.get("path") or "")
     repo_full_name = str(identity.get("repo_full_name") or "")
@@ -293,6 +323,7 @@ def checkout_authority_blocker(
             authority,
             identity_path=project_path,
             repo_full_name=repo_full_name or None,
+            allow_topology_only=allow_topology_only,
         )
     except ValueError:
         return "checkout-authority-malformed"
@@ -324,6 +355,7 @@ def checkout_authority_path(project: Any) -> str:
             authority,
             identity_path=project_path,
             repo_full_name=repo_full_name or None,
+            allow_topology_only=True,
         )
     except ValueError:
         return project_path
@@ -339,6 +371,13 @@ def _repository_topology_blocker(
 ) -> str | None:
     state = str(repository_state.get("state") or "")
     if state == "unknown":
+        if (
+            repository_state.get("reason_code") == "topology_only"
+            and authority is not None
+            and authority.get("observation_scope") == "git-topology-only"
+        ):
+            # The caller already validated this envelope with explicit opt-in.
+            return None
         reason_code = str(
             repository_state.get("reason_code") or "repository_observation_failed"
         )

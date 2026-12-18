@@ -83,7 +83,11 @@ def build_excel_workbook(
             (
                 build_dashboard,
                 (wb, data, diff_data, score_history),
-                {"excel_mode": excel_mode, "risk_lookup": risk_lookup},
+                {
+                    "excel_mode": excel_mode,
+                    "risk_lookup": risk_lookup,
+                    "trend_data": trend_data,
+                },
             ),
             (build_all_repos, (wb, data, score_history), {"risk_lookup": risk_lookup}),
             (

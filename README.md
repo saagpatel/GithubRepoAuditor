@@ -248,6 +248,9 @@ Expected outputs include `output/demo/demo-report.json`,
 `output/demo/security-burndown-demo.json`,
 `output/demo/pending-proposals.json`, and `output/demo/portfolio-warehouse.db`.
 
+Bounded automation approval receipts, replay behavior and legacy queue migration
+are documented in [Automation approval records](docs/automation-approval-records.md).
+
 To browse the same fixture in the local web UI:
 
 ```bash
@@ -264,6 +267,24 @@ producer commit separately so the artifact never needs a self-referential Git
 hash. Because the synthetic fixture is not emitted by an attested producer
 checkout, its canonical `producer` evidence is intentionally empty; partial or
 invented producer evidence fails the same validation gate used for publication.
+Producer cleanliness checks use isolated Git metadata. Repository-local
+`info/exclude` and global `core.excludesFile` rules are intentionally ignored,
+so untracked files matched only by those rules count as dirty. Tracked
+`.gitignore` rules continue to apply.
+
+Context publication checks the canonical repository ID and name, advertised
+base and branch head around publication. It verifies the created pull request
+before recording success. Git and GitHub use separate name-based requests, so
+these checks cannot make the network operations atomic against a hostile
+concurrent writer. An uncertain outcome retains its reservation for manual
+reconciliation. A pending proposal with a known repository ID cannot be
+reapproved for a different ID. Reject the old proposal and arrange a separately
+reviewed replacement if the repository has changed. The automatic generator
+does not recreate rejected proposals.
+
+Context publication supports a conservative subset of Git branch names.
+Names containing characters such as `+` are refused during preview and before
+any reservation or push. Branch names must also satisfy Git ref restrictions.
 Regenerate or verify it with:
 
 ```bash
@@ -551,3 +572,20 @@ python scripts/validate_proof_package.py docs/demo-proof/2026-06-07/proof-packag
 ## License
 
 MIT
+
+### Applying approved proposals
+
+Preview may include multiple approved proposals. Apply accepts exactly one approved
+proposal at a time; multiple approvals are refused before discovery or dispatch
+(exit 79, with `GHRA_MULTI_TARGET_APPLY_REFUSED_V1` on stderr). Withdraw other
+unused approvals with `--reject-proposal ID`; approved rows return to pending and
+their receipts are revoked. Pending rows are rejected by the same command.
+Preview and apply the remaining target, then explicitly approve and preview the
+next target before applying it. Reserved approvals require reconciliation first.
+A changed queue requires a fresh preview.
+
+Catalogs containing YAML anchors or aliases require manual handling for all seed writes. Targets that depend on catalog aliases also require manual handling.
+Review and edit the catalog directly, or simplify the target to an unambiguous
+entry before approving it again. Context publication refuses configured Git
+signing policies that the isolated publisher cannot preserve; handle those
+changes through the repository's normal signed workflow.

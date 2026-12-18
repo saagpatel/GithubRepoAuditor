@@ -108,10 +108,33 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
 
-    with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        write_pinned_refresh_text,
+    )
+
+    data = _sanitize_for_json(report.to_dict())
+    if refresh_directory() is not None:
+        write_pinned_refresh_text(path, json.dumps(data, indent=2))
+    else:
+        with open(path, "w") as stream:
+            json.dump(data, stream, indent=2)
 
     return path
+
+
+def write_bound_json_report(
+    report: AuditReport, output_dir: Path
+) -> tuple[Path, bytes]:
+    """Write and retain the exact serialized bytes used by this refresh."""
+    from github_repo_auditor.refresh_directory import write_pinned_refresh_text
+
+    path = _file_path(
+        output_dir, "audit-report", report.username, report.generated_at, "json"
+    )
+    text = json.dumps(_sanitize_for_json(report.to_dict()), indent=2)
+    write_pinned_refresh_text(path, text)
+    return path, text.encode("utf-8")
 
 
 # ── Raw metadata (backwards compat) ─────────────────────────────────
@@ -192,8 +215,16 @@ def write_raw_metadata(report: AuditReport, output_dir: Path) -> Path:
     if report.preflight_summary:
         data["preflight_summary"] = report.preflight_summary
 
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        write_pinned_refresh_text,
+    )
+
+    if refresh_directory() is not None:
+        write_pinned_refresh_text(path, json.dumps(data, indent=2))
+    else:
+        with open(path, "w") as stream:
+            json.dump(data, stream, indent=2)
 
     return path
 
@@ -227,8 +258,16 @@ def write_pcc_export(report: AuditReport, output_dir: Path) -> Path:
             }
         )
 
-    with open(path, "w") as f:
-        json.dump(records, f, indent=2)
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        write_pinned_refresh_text,
+    )
+
+    if refresh_directory() is not None:
+        write_pinned_refresh_text(path, json.dumps(records, indent=2))
+    else:
+        with open(path, "w") as stream:
+            json.dump(records, stream, indent=2)
 
     return path
 
@@ -2294,8 +2333,16 @@ def write_markdown_report(
         _write_reconciliation_section(lines, report)
 
     content = "\n".join(lines)
-    with open(path, "w") as f:
-        f.write(content)
+    from github_repo_auditor.refresh_directory import (
+        refresh_directory,
+        write_pinned_refresh_text,
+    )
+
+    if refresh_directory() is not None:
+        write_pinned_refresh_text(path, content)
+    else:
+        with open(path, "w") as stream:
+            stream.write(content)
 
     return path
 

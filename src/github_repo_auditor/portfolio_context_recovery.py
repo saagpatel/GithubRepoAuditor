@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import copy
+import fcntl
+import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from github_repo_auditor.portfolio_context_contract import (
     MANAGED_CONTEXT_END,
@@ -15,6 +21,11 @@ from github_repo_auditor.portfolio_context_contract import (
     render_managed_context_block,
     temporary_project_reason,
     upsert_managed_context_block,
+)
+from github_repo_auditor.replacement_metadata import (
+    copy_replacement_metadata,
+    private_replacement_file_at,
+    verify_replacement_metadata,
 )
 from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthProject,
@@ -29,6 +40,8 @@ except (
     ImportError
 ):  # pragma: no cover - repo already depends on PyYAML for catalog tests
     yaml = None
+
+_UNBOUND_CATALOG = object()
 
 
 @dataclass(frozen=True)
@@ -69,6 +82,7 @@ class ContextRecoveryApplyResult:
     skipped_projects: list[str]
     failed_projects: list[str]
     catalog_updated: bool
+    catalog_error: str | None = None
 
 
 def build_context_recovery_plan(
@@ -157,8 +171,62 @@ def write_context_recovery_plan_artifacts(
     return json_path, markdown_path
 
 
+def _read_checkout_text(root: Path, relative: Path) -> str | None:
+    """Read a regular file without following links anywhere in the checkout."""
+    if (
+        relative.is_absolute()
+        or not relative.parts
+        or any(p in {".", ".."} for p in relative.parts)
+    ):
+        raise ValueError("Invalid checkout input path.")
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in relative.parts[:-1]:
+            try:
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory
+                )
+            except FileNotFoundError:
+                return None
+            os.close(directory)
+            directory = child
+        try:
+            fd = os.open(
+                relative.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory,
+            )
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "r", errors="replace") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Checkout input must be a regular unlinked file.")
+            return stream.read()
+    finally:
+        os.close(directory)
+
+
+def validate_managed_context_target(project_path: Path, name: str) -> None:
+    """Accept only a direct, regular context file within the checkout."""
+    if name not in {"AGENTS.md", "CLAUDE.md"}:
+        raise ValueError("Unsupported managed context filename.")
+    target = project_path / name
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Managed context target must be a regular unlinked file.")
+
+
+def validate_managed_context_inputs(project_path: Path, name: str) -> None:
+    validate_managed_context_target(project_path, name)
+    _read_checkout_text(project_path, Path("README.md"))
+
+
 def write_managed_context_block(
-    project: PortfolioTruthProject, project_path: Path
+    project: PortfolioTruthProject, project_path: Path, *, public_only: bool = False
 ) -> None:
     """Refresh the managed context block in a project's primary context file.
 
@@ -166,14 +234,39 @@ def write_managed_context_block(
     shared by ``apply_context_recovery_plan`` (direct apply) and the Arc D
     automation executor's context-PR path so the two render byte-identical blocks.
     """
-    target_file = project_path / project.derived.primary_context_file
-    existing_text = (
-        target_file.read_text(errors="replace") if target_file.exists() else ""
-    )
+    name = project.derived.primary_context_file
+    validate_managed_context_target(project_path, name)
     managed_block = render_managed_context_block(
-        _build_context_sections(project, project_path)
+        _build_context_sections(project, project_path, public_only=public_only)
     )
-    target_file.write_text(upsert_managed_context_block(existing_text, managed_block))
+    directory = os.open(project_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        from github_repo_auditor.replacement_metadata import (
+            require_replacement_mount,
+            require_verified_replacement_support,
+        )
+
+        require_verified_replacement_support()
+        require_replacement_mount(directory)
+        fd = os.open(
+            name,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory,
+        )
+        with os.fdopen(fd, "r+", errors="replace") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(
+                    "Managed context target must be a regular unlinked file."
+                )
+            existing_text = stream.read()
+            updated = upsert_managed_context_block(existing_text, managed_block)
+            stream.seek(0)
+            stream.write(updated)
+            stream.truncate()
+    finally:
+        os.close(directory)
 
 
 def apply_context_recovery_plan(
@@ -197,9 +290,43 @@ def apply_context_recovery_plan(
     skipped: list[str] = []
     failed: list[str] = []
     catalog_seeds: dict[str, dict[str, str]] = {}
+    candidates = []
 
     for target in eligible_targets:
         project = project_index[target.project_key]
+        try:
+            authority_reason = decide(project, workspace_root=workspace_root).blocker
+            if authority_reason:
+                raise RuntimeError(authority_reason)
+            candidates.append((target, project))
+        except Exception:
+            failed.append(target.project_key)
+
+    if candidates:
+        from github_repo_auditor.replacement_metadata import (
+            require_verified_replacement_support,
+        )
+
+        require_verified_replacement_support()
+
+    catalog_parent_identity = None
+    catalog_identity = _UNBOUND_CATALOG
+    if catalog_path:
+        from github_repo_auditor.automation_proposals import canonical_queue_path
+
+        catalog_path = canonical_queue_path(catalog_path)
+        proposed = {
+            _catalog_repo_key(project): target.suggested_catalog_seed
+            for target, project in candidates
+            if target.suggested_catalog_seed
+        }
+        if proposed:
+            with pin_catalog_parent(catalog_path) as (fd, catalog_parent_identity):
+                _, _, catalog_identity = _prepare_catalog_seeds(
+                    catalog_path, proposed, dir_fd=fd
+                )
+
+    for target, project in candidates:
         project_path = workspace_root / checkout_authority_path(project)
         try:
             authority_reason = decide(project, workspace_root=workspace_root).blocker
@@ -214,8 +341,22 @@ def apply_context_recovery_plan(
         except Exception:
             failed.append(target.project_key)
 
+    catalog_updated = False
+    catalog_error = None
     if catalog_path and catalog_seeds:
-        _merge_catalog_seeds(catalog_path, catalog_seeds)
+        try:
+            catalog_updated = (
+                _merge_catalog_seeds(
+                    catalog_path,
+                    catalog_seeds,
+                    catalog_is_pinned=True,
+                    expected_parent_identity=catalog_parent_identity,
+                    expected_catalog_identity=catalog_identity,
+                )
+                is not None
+            )
+        except Exception as error:
+            catalog_error = str(error)
 
     for target in plan.projects:
         if target.status in {"skipped", "excluded"}:
@@ -225,7 +366,8 @@ def apply_context_recovery_plan(
         updated_projects=updated,
         skipped_projects=skipped,
         failed_projects=failed,
-        catalog_updated=bool(catalog_path and catalog_seeds),
+        catalog_updated=catalog_updated,
+        catalog_error=catalog_error,
     )
 
 
@@ -338,7 +480,11 @@ def _suggested_catalog_seed(project: PortfolioTruthProject) -> dict[str, str]:
         "owner": project.declared.owner or "d",
         "lifecycle_state": project.declared.lifecycle_state or "active",
         "review_cadence": project.declared.review_cadence
-        or ("weekly" if project.derived.activity_status == "active" else "monthly"),
+        or (
+            ("weekly" if project.derived.activity_status == "active" else "monthly")
+            if project.derived.last_meaningful_activity_at is not None
+            else ""
+        ),
         "intended_disposition": project.declared.intended_disposition
         or _infer_disposition(project),
     }
@@ -362,29 +508,498 @@ def _catalog_repo_key(project: PortfolioTruthProject) -> str:
     return project.identity.display_name
 
 
-def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -> None:
+def _merge_catalog_seeds(
+    catalog_path: Path,
+    seeds: dict[str, dict[str, str]],
+    *,
+    before_write: Callable[[], None] | None = None,
+    verify_before_write: Callable[[], None] | None = None,
+    catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
+    catalog_is_pinned: bool = False,
+    expected_parent_identity: dict | None = None,
+    expected_catalog_identity=_UNBOUND_CATALOG,
+) -> str | None:
+    from github_repo_auditor.replacement_metadata import (
+        require_verified_replacement_support,
+    )
+
+    require_verified_replacement_support()
     if yaml is None:
-        return
-    data = yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
-    if not isinstance(data, dict):
+        raise ValueError("YAML support is required to update the portfolio catalog")
+    from github_repo_auditor.automation_proposals import canonical_queue_path
+
+    if not catalog_is_pinned:
+        catalog_path = canonical_queue_path(catalog_path)
+
+    # Different proposal queues can target the same catalog. Serialize on the
+    # canonical catalog path as well as the caller's queue lock.
+    if not catalog_path.parent.is_dir():
+        raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
+    with pin_catalog_parent(catalog_path, expected_parent_identity) as (parent_fd, _):
+        from github_repo_auditor.replacement_metadata import (
+            require_replacement_mount,
+            require_private_access,
+        )
+
+        require_replacement_mount(parent_fd)
+        require_private_access(parent_fd, directory=True, parent=True)
+
+        lock_name = f".{catalog_path.name}.lock"
+        try:
+            lock_fd = os.open(
+                lock_name,
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=parent_fd,
+            )
+        except FileNotFoundError:
+            # Concurrent creation on macOS can return ENOENT even though the
+            # other creator installed the lock. Never retry through a pathname.
+            lock_fd = os.open(lock_name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent_fd)
+
+        def verify_lock() -> None:
+            if not os.path.samestat(
+                os.fstat(lock_fd),
+                os.stat(lock_name, dir_fd=parent_fd, follow_symlinks=False),
+            ):
+                raise ValueError("Portfolio catalog lock changed.")
+            require_private_access(lock_fd, directory=False)
+
+        def verify_write() -> None:
+            if verify_before_write is not None:
+                verify_before_write()
+            verify_lock()
+
+        try:
+            verify_lock()
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            verify_lock()
+            return _merge_catalog_seeds_locked(
+                catalog_path,
+                seeds,
+                parent_fd=parent_fd,
+                before_write=before_write,
+                verify_before_write=verify_write,
+                catalog_projects=catalog_projects,
+                expected_catalog_identity=expected_catalog_identity,
+            )
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+
+@contextmanager
+def pin_catalog_parent(path: Path, expected: dict | None = None):
+    from github_repo_auditor.local_identity import (
+        _descriptor_identity,
+        local_project_identity,
+    )
+
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        identity = _descriptor_identity(fd)
+        if identity != local_project_identity(str(path.parent)) or (
+            expected is not None and identity != expected
+        ):
+            raise ValueError("Portfolio catalog directory changed; preview again.")
+        yield fd, identity
+    finally:
+        os.close(fd)
+
+
+def _merge_catalog_seeds_locked(
+    catalog_path: Path,
+    seeds: dict[str, dict[str, str]],
+    *,
+    parent_fd: int,
+    before_write: Callable[[], None] | None,
+    verify_before_write: Callable[[], None] | None = None,
+    catalog_projects: list[tuple[bool, dict[str, str]]] | None,
+    expected_catalog_identity=_UNBOUND_CATALOG,
+) -> str | None:
+    def verify_parent() -> None:
+        if not os.path.samestat(
+            os.fstat(parent_fd), catalog_path.parent.stat(follow_symlinks=False)
+        ):
+            raise ValueError("Portfolio catalog directory changed.")
+
+    replaced = False
+    try:
+        verify_parent()
+        content, mode, identity = _prepare_catalog_seeds(
+            catalog_path, seeds, catalog_projects=catalog_projects, dir_fd=parent_fd
+        )
+        if expected_catalog_identity is not _UNBOUND_CATALOG and (
+            identity != expected_catalog_identity
+        ):
+            raise ValueError(
+                "Portfolio catalog changed after preflight; reconcile the update."
+            )
+        verify_parent()
+        if _catalog_snapshot(catalog_path, dir_fd=parent_fd)[1] != identity:
+            raise ValueError("Portfolio catalog changed while preparing the update.")
+        if (
+            identity is not None
+            and hashlib.sha256(content.encode()).hexdigest() == identity[2]
+        ):
+            return None
+        with private_replacement_file_at(parent_fd) as (fd, directory_fd):
+            encoded = content.encode("utf-8")
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(encoded)
+                stream.flush()
+                metadata = copy_replacement_metadata(
+                    catalog_path.name, fd, dir_fd=parent_fd
+                )
+                os.fsync(fd)
+            if before_write is not None:
+                before_write()
+            from github_repo_auditor.queue_directory import (
+                verify_pinned_queue_directory,
+            )
+
+            if verify_before_write is not None:
+                verify_before_write()
+            verify_pinned_queue_directory()
+            verify_parent()
+            if _catalog_snapshot(catalog_path, dir_fd=parent_fd)[1] != identity:
+                raise OSError(
+                    "Portfolio catalog changed before replacement; reconcile before retrying."
+                )
+            verify_replacement_metadata(catalog_path.name, metadata, dir_fd=parent_fd)
+            os.replace(
+                "replacement",
+                catalog_path.name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=parent_fd,
+            )
+            replaced = True
+            os.fsync(parent_fd)
+            return hashlib.sha256(encoded).hexdigest()
+    except (OSError, ValueError) as error:
+        if replaced:
+            from github_repo_auditor.automation_executor import (
+                ProposalPublicationUncertain,
+            )
+
+            raise ProposalPublicationUncertain(
+                "Catalog was replaced but durability is uncertain; reconcile before retrying."
+            ) from error
+        raise
+
+
+def _catalog_snapshot(
+    path: Path,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[bytes | None, tuple[int, int, str, int] | None]:
+    try:
+        fd = os.open(
+            path.name if dir_fd is not None else path,
+            os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=dir_fd,
+        )
+    except FileNotFoundError:
+        return None, None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Portfolio catalog must be a regular file.")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            content = stream.read()
+        identity = (
+            info.st_dev,
+            info.st_ino,
+            hashlib.sha256(content).hexdigest(),
+            stat.S_IMODE(info.st_mode),
+        )
+        return content, identity
+    finally:
+        os.close(fd)
+
+
+def _prepare_catalog_seeds(
+    catalog_path: Path,
+    seeds: dict[str, dict[str, str]],
+    *,
+    catalog_projects: list[tuple[bool, dict[str, str]]] | None = None,
+    dir_fd: int | None = None,
+) -> tuple[str, int, tuple[int, int, str, int] | None]:
+    if not catalog_path.parent.is_dir():
+        raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
+    if yaml is None:
+        raise ValueError("YAML support is required to update the portfolio catalog")
+    from github_repo_auditor.portfolio_catalog import _normalize_key, load_catalog_yaml
+
+    raw, identity = _catalog_snapshot(catalog_path, dir_fd=dir_fd)
+    try:
+        content = raw.decode("utf-8") if raw is not None else ""
+        if any(
+            isinstance(token, (yaml.tokens.AnchorToken, yaml.tokens.AliasToken))
+            for token in yaml.scan(content)
+        ):
+            raise ValueError(
+                "Catalog YAML anchors and aliases require manual handling."
+            )
+        data = load_catalog_yaml(content) if raw is not None else {}
+    except yaml.YAMLError as error:
+        raise ValueError(f"Malformed portfolio catalog YAML: {error}") from error
+    if data is None:
         data = {}
+    if not isinstance(data, dict):
+        raise ValueError("Portfolio catalog root must be a mapping")
     repos = data.setdefault("repos", {})
     if not isinstance(repos, dict):
-        repos = {}
-        data["repos"] = repos
+        raise ValueError("Portfolio catalog repos must be a mapping")
+    # Isolate the catalog section from any YAML alias elsewhere in the file.
+    repos = copy.deepcopy(repos)
+    data["repos"] = repos
+    normalized_keys: dict[str, str] = {}
+    aliases: set[str] = set()
+    for key, entry in repos.items():
+        if not isinstance(key, str) or not _normalize_key(key):
+            raise ValueError(
+                "Portfolio catalog repository keys must be nonempty strings"
+            )
+        normalized = _normalize_key(key)
+        if normalized in normalized_keys:
+            raise ValueError(
+                "Portfolio catalog contains duplicate normalized repository keys"
+            )
+        normalized_keys[normalized] = key
+        if isinstance(entry, dict):
+            raw_aliases = entry.get("aliases") or []
+            if not isinstance(raw_aliases, list):
+                raise ValueError("Portfolio catalog aliases must be a list")
+            aliases.update(_normalize_key(str(alias)) for alias in raw_aliases)
+    original_matches = []
+    if catalog_projects is not None:
+        from github_repo_auditor.portfolio_catalog import (
+            _normalize_repo_entries,
+            catalog_entry_for_repo,
+        )
+
+        errors: list[str] = []
+        original_repos = _normalize_repo_entries(repos, {}, errors, [])
+        if errors:
+            raise ValueError(f"Invalid portfolio catalog: {errors[0]}")
+        original_matches = [
+            _normalize_key(
+                str(
+                    catalog_entry_for_repo(metadata, {"repos": original_repos}).get(
+                        "catalog_key"
+                    )
+                    or ""
+                )
+            )
+            for _, metadata in catalog_projects
+        ]
+    seed_keys = [_normalize_key(key) for key in seeds]
+    if len(set(seed_keys)) != len(seed_keys):
+        raise ValueError(
+            "Portfolio catalog seed targets have duplicate normalized keys"
+        )
     for repo_key, seed in seeds.items():
-        existing = repos.get(repo_key)
-        if not isinstance(existing, dict):
+        normalized = _normalize_key(repo_key)
+        if normalized in aliases:
+            raise ValueError(
+                "Portfolio catalog target conflicts with a repository alias"
+            )
+        actual_key = normalized_keys.get(normalized, repo_key)
+        existing = repos.get(actual_key)
+        if actual_key in repos and not isinstance(existing, dict):
+            raise ValueError("Portfolio catalog repository entry must be a mapping")
+        if existing is None:
             existing = {}
+        else:
+            # YAML anchors can make separate repository entries share the same
+            # mapping object. Copy the approved entry before filling fields so
+            # sibling catalog keys never inherit this proposal's mutation.
+            existing = copy.deepcopy(existing)
         for field_name, value in seed.items():
             if value and not existing.get(field_name):
                 existing[field_name] = value
-        repos[repo_key] = existing
-    catalog_path.write_text(yaml.safe_dump(data, sort_keys=False))
+        repos[actual_key] = existing
+    if catalog_projects is not None:
+        from github_repo_auditor.portfolio_catalog import (
+            _normalize_repo_entries,
+            catalog_entry_for_repo,
+        )
+
+        errors: list[str] = []
+        normalized_repos = _normalize_repo_entries(repos, {}, errors, [])
+        if errors:
+            raise ValueError(f"Invalid portfolio catalog: {errors[0]}")
+        updated_keys = {
+            _normalize_key(normalized_keys.get(key, original))
+            for key, original in zip(seed_keys, seeds)
+        }
+        for (approved, metadata), original_key in zip(
+            catalog_projects, original_matches
+        ):
+            match = catalog_entry_for_repo(metadata, {"repos": normalized_repos})
+            matched_key = _normalize_key(str(match.get("catalog_key") or ""))
+            if (
+                (approved and matched_key not in updated_keys)
+                or (original_key and matched_key != original_key)
+                or (
+                    not approved
+                    and (matched_key != original_key or matched_key in updated_keys)
+                )
+            ):
+                raise ValueError(
+                    "Portfolio catalog update resolves to an unapproved or ambiguous project"
+                )
+    if raw is None or yaml.compose(content) is None:
+        prefix = content
+        if prefix and not prefix.endswith("\n"):
+            prefix += "\n"
+        content = prefix + yaml.safe_dump(data, sort_keys=False)
+    else:
+        content = _edit_catalog_yaml(content, data, seeds, normalized_keys)
+    mode = identity[3] if identity is not None else 0o600
+    return content, mode, identity
+
+
+def _edit_catalog_yaml(
+    content: str,
+    expected: dict,
+    seeds: dict[str, dict[str, str]],
+    normalized_keys: dict[str, str],
+) -> str:
+    """Insert missing fields without rewriting unrelated YAML or comments."""
+    from github_repo_auditor.portfolio_catalog import _normalize_key, load_catalog_yaml
+
+    def refuse():
+        raise ValueError("Catalog YAML layout requires manual handling.")
+
+    def scalar(value):
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", value):
+            if yaml.safe_load(value) == value:
+                return value
+        return json.dumps(value, ensure_ascii=False)
+
+    def flow_insert(node, values):
+        if node.start_mark.line != node.end_mark.line:
+            refuse()
+        start = node.start_mark.index
+        if content[start] != "{":
+            refuse()
+        pairs = ", ".join(scalar(k) + ": " + scalar(v) for k, v in values.items())
+        edits.append((start + 1, start + 1, pairs + (", " if node.value else "")))
+
+    def mapping(node):
+        if not isinstance(node, yaml.MappingNode):
+            refuse()
+        result = {}
+        for key, value in node.value:
+            if (
+                not isinstance(key, yaml.ScalarNode)
+                or key.tag != "tag:yaml.org,2002:str"
+            ):
+                refuse()
+            result[key.value] = value
+        return result
+
+    original = load_catalog_yaml(content) or {}
+    if original == expected:
+        return content
+    root = yaml.compose(content)
+    roots = mapping(root)
+    if "repos" not in roots:
+        refuse()
+    repos = roots["repos"]
+    entries = mapping(repos)
+    if repos.flow_style and repos.start_mark.line != repos.end_mark.line:
+        refuse()
+    newline = "\r\n" if "\r\n" in content else "\n"
+    edits: list[tuple[int, int, str]] = []
+
+    def insert_before_first(node, text: str, indent: int):
+        first = node.value[0][0].start_mark
+        start = content.rfind("\n", 0, first.index) + 1
+        if content[start : first.index] != " " * indent:
+            refuse()
+        edits.append((start, start, " " * indent + text + newline))
+
+    def replace_scalar(node, value):
+        if (
+            not isinstance(node, yaml.ScalarNode)
+            or node.start_mark.line != node.end_mark.line
+        ):
+            refuse()
+        start, end = node.start_mark.index, node.end_mark.index
+        replacement = json.dumps(value, ensure_ascii=False)
+        if start == end:
+            if not start or content[start - 1] != ":":
+                refuse()
+            replacement = " " + replacement
+        edits.append((start, end, replacement))
+
+    additions = {}
+    for seed_key, fields in seeds.items():
+        key = normalized_keys.get(_normalize_key(seed_key), seed_key)
+        if key not in entries:
+            additions[key] = expected["repos"][key]
+            continue
+        entry = entries[key]
+        values = mapping(entry)
+        old = original["repos"][key]
+        new = expected["repos"][key]
+        if old == new:
+            continue
+        if entry.flow_style:
+            added = {}
+            for field_name, value in new.items():
+                if field_name in old and old[field_name] == value:
+                    continue
+                if field_name in values:
+                    replace_scalar(values[field_name], value)
+                else:
+                    added[field_name] = value
+            if added:
+                flow_insert(entry, added)
+            continue
+        if not entry.value:
+            refuse()
+        indent = entry.value[0][0].start_mark.column
+        for field_name, value in new.items():
+            if field_name in old and old[field_name] == value:
+                continue
+            if field_name in values:
+                replace_scalar(values[field_name], value)
+            else:
+                insert_before_first(
+                    entry,
+                    scalar(field_name) + ": " + scalar(value),
+                    indent,
+                )
+    if additions:
+        if repos.flow_style:
+            flow_insert(repos, additions)
+        elif repos.value:
+            indent = repos.value[0][0].start_mark.column
+            for key, value in additions.items():
+                insert_before_first(
+                    repos,
+                    json.dumps(key, ensure_ascii=False)
+                    + ": "
+                    + json.dumps(value, ensure_ascii=False),
+                    indent,
+                )
+        else:
+            refuse()
+    for start, end, replacement in sorted(
+        edits, key=lambda e: (e[0], e[1]), reverse=True
+    ):
+        content = content[:start] + replacement + content[end:]
+    if load_catalog_yaml(content) != expected:
+        refuse()
+    return content
 
 
 def _build_context_sections(
-    project: PortfolioTruthProject, project_path: Path
+    project: PortfolioTruthProject, project_path: Path, *, public_only: bool = False
 ) -> dict[str, str]:
     primary_sections = _read_markdown_sections(
         project_path / project.derived.primary_context_file
@@ -401,8 +1016,10 @@ def _build_context_sections(
         readme_sections.get("product shape"),
         readme_sections.get("product goal"),
         _usable_summary(readme_sections.get("__preamble__", "")),
-        project.declared.purpose,
-        f"{project.identity.display_name} is an active local project in the ~/Projects portfolio.",
+        "" if public_only else project.declared.purpose,
+        "No project summary is recorded in the tracked context or README."
+        if public_only
+        else f"{project.identity.display_name} is an active local project in the ~/Projects portfolio.",
     )
     current_state = _first_nonempty(
         primary_sections.get("current state"),
@@ -411,7 +1028,9 @@ def _build_context_sections(
         readme_sections.get("current state"),
         readme_sections.get("status"),
         readme_sections.get("current phase"),
-        (
+        "No current state is recorded in the tracked context or README."
+        if public_only
+        else (
             f"Portfolio truth currently marks this project as `{project.derived.activity_status}` with "
             f"`{project.derived.context_quality}` context. Phase 104 recovered minimum-viable context so future "
             f"sessions can resume without rediscovery."
@@ -475,9 +1094,10 @@ def _build_context_sections(
 
 
 def _read_markdown_sections(path: Path) -> dict[str, str]:
-    if not path.is_file():
+    text = _read_checkout_text(path.parent, Path(path.name))
+    if text is None:
         return {}
-    text = _strip_managed_context_block(path.read_text(errors="replace"))
+    text = _strip_managed_context_block(text)
     return _split_markdown_sections(text)
 
 
@@ -548,8 +1168,12 @@ def _detect_package_manager(project_path: Path) -> str | None:
         for ext in ("*.yml", "*.yaml"):
             for workflow in workflows_dir.glob(ext):
                 try:
-                    text = workflow.read_text(errors="ignore")
+                    text = _read_checkout_text(
+                        project_path, workflow.relative_to(project_path)
+                    )
                 except OSError:
+                    continue
+                if text is None:
                     continue
                 for pm, markers in _CI_PM_MARKERS.items():
                     if any(marker in text for marker in markers):

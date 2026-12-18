@@ -126,6 +126,20 @@ def build_requested_baseline_context(args, *, scoring_profile: str) -> dict:
     }
 
 
+def project_baseline_reference(value: dict | None) -> dict[str, str]:
+    """Project persisted baseline metadata onto the report's public schema."""
+    if not isinstance(value, dict):
+        return {}
+    fields = ("run_id", "generated_at", "report_path", "baseline_signature")
+    return {
+        field: value[field]
+        for field in fields
+        if isinstance(value.get(field), str)
+        and len(value[field]) <= 4096
+        and not any(ord(character) < 32 for character in value[field])
+    }
+
+
 def build_watch_state(
     args,
     *,
@@ -167,7 +181,7 @@ def build_watch_state(
         ),
         "full_refresh_due": full_refresh_due,
         "full_refresh_interval_days": full_refresh_interval_days,
-        "latest_trusted_baseline": dict(latest_trusted_baseline or {}),
+        "latest_trusted_baseline": project_baseline_reference(latest_trusted_baseline),
         "filter_signature": build_filter_signature_from_args(
             args, scoring_profile=scoring_profile
         ),
@@ -258,5 +272,7 @@ def build_watch_guidance(watch_state: dict | None) -> dict:
             reason, full_refresh_days=state.get("full_refresh_interval_days")
         ),
         "full_refresh_due": bool(state.get("full_refresh_due", False)),
-        "latest_trusted_baseline": dict(state.get("latest_trusted_baseline") or {}),
+        "latest_trusted_baseline": project_baseline_reference(
+            state.get("latest_trusted_baseline")
+        ),
     }

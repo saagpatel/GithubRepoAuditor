@@ -2349,3 +2349,26 @@ def test_risk_summary_sheet_created() -> None:
         if ws.cell(row=r, column=1).value == "elevated"
     ]
     assert 3 in count_col_values
+
+
+def test_dashboard_uses_supplied_history_without_reloading(tmp_path, monkeypatch):
+    from github_repo_auditor import history
+
+    monkeypatch.setattr(
+        history,
+        "load_trend_data",
+        lambda *a, **kw: pytest.fail("Unscoped history read"),
+    )
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(_make_report()))
+    output = export_excel(
+        report_path,
+        tmp_path / "out.xlsx",
+        trend_data=[
+            {"date": "2026-01-01", "average_score": 20, "repos_audited": 1},
+            {"date": "2026-01-02", "average_score": 80, "repos_audited": 1},
+        ],
+        score_history={"example": [20, 80]},
+    )
+    workbook = load_workbook_allowing_native_sparklines(output)
+    assert str(workbook["Dashboard"]["C7"].value).startswith("Trend:")

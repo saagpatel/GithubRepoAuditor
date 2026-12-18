@@ -363,6 +363,7 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
             group,
             identity_path=project.identity.path,
             repo_full_name=project.identity.repo_full_name,
+            allow_topology_only=True,
         )
         if origin_key in seen_origins:
             raise ValueError(f"Duplicate checkout collision origin: {origin}")
@@ -2464,13 +2465,20 @@ def validate_publish_targets(
     registry_output: Path,
     portfolio_report_output: Path,
 ) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
+    from github_repo_auditor.automation_proposals import (
+        ensure_durable_directory,
+        require_existing_directory_mount,
+    )
+
     if not _is_within(workspace_root, registry_output):
         raise ValueError("Registry output must stay within the workspace root.")
     if not _is_within(workspace_root, portfolio_report_output):
         raise ValueError("Portfolio report output must stay within the workspace root.")
-    for path in (output_dir, registry_output.parent, portfolio_report_output.parent):
-        path.mkdir(parents=True, exist_ok=True)
+    targets = (output_dir, registry_output.parent, portfolio_report_output.parent)
+    for path in targets:
+        require_existing_directory_mount(path)
+    for path in targets:
+        ensure_durable_directory(path)
         if not path.exists():
             raise ValueError(f"Publish target is not available: {path}")
 
