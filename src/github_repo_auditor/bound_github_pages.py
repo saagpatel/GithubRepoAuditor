@@ -11,6 +11,21 @@ from github_repo_auditor.strict_json import load_unique_json
 _MAX_PAGES = 1000
 
 
+def _page_scope(url: str):
+    if (
+        not isinstance(url, str)
+        or "#" in url
+        or any(ord(c) <= 32 or ord(c) == 127 for c in url)
+        or re.search(r"%(?![0-9A-Fa-f]{2})", url)
+    ):
+        raise ValueError("Invalid effective GitHub page URL.")
+    target = urlsplit(url)
+    query = parse_qs(
+        target.query, strict_parsing=True, keep_blank_values=True, errors="strict"
+    )
+    return target.scheme, target.netloc, target.path, query
+
+
 def fetch_bound_pages(
     get,
     url: str,
@@ -75,9 +90,16 @@ def fetch_bound_pages(
         maximum = min(16 * 1024 * 1024, 64 * 1024 * 1024 - total_bytes)
         if not maximum:
             raise ValueError("Bound GitHub list exceeds its limit.")
-        with closing(
-            get(next_url, first_params if page == 1 else {}, stream=True)
-        ) as response:
+        options = dict(first_params) if page == 1 else {}
+        expected = _page_scope(next_url + ("?" + urlencode(options) if options else ""))
+        with closing(get(next_url, options, stream=True)) as response:
+            request = getattr(response, "request", None)
+            if (
+                getattr(request, "method", None) != "GET"
+                or _page_scope(getattr(request, "url", None)) != expected
+                or getattr(response, "url", None) != request.url
+            ):
+                raise ValueError("Effective GitHub page request changed scope.")
             if unavailable and page == 1 and response.status_code in {403, 404, 410}:
                 return None
             if response.status_code != 200:
@@ -106,15 +128,7 @@ def fetch_bound_pages(
                     raise ValueError("Bound GitHub pagination is malformed.")
                 if page == 1 and match[2] == "prev":
                     raise ValueError("Initial GitHub page advertises earlier results.")
-                if any(ord(c) <= 32 or ord(c) == 127 for c in match[1]):
-                    raise ValueError("Invalid GitHub pagination URL.")
-                target = urlsplit(match[1])
-                query = parse_qs(
-                    target.query,
-                    strict_parsing=True,
-                    keep_blank_values=True,
-                    errors="strict",
-                )
+                scheme, authority, path, query = _page_scope(match[1])
                 locator = {}
                 for key in ("page", "after", "before"):
                     if key in query:
@@ -127,9 +141,8 @@ def fetch_bound_pages(
                         if locator.get(key) == [""]:
                             del locator[key]
                 if (
-                    (target.scheme, target.netloc, target.fragment)
-                    != (origin.scheme, origin.netloc, "")
-                    or target.path not in allowed_paths
+                    (scheme, authority) != (origin.scheme, origin.netloc)
+                    or path not in allowed_paths
                     or query != {key: [value] for key, value in params.items()}
                     or any(
                         len(value) != 1 or not value[0] for value in locator.values()
@@ -159,7 +172,7 @@ def fetch_bound_pages(
                     **params,
                     **{key: values[0] for key, values in locator.items()},
                 }
-                endpoint = "https://api.github.com" + target.path
+                endpoint = "https://api.github.com" + path
                 links[match[2]] = (location, endpoint + "?" + urlencode(validated))
                 position = match.end()
                 if position == len(header):

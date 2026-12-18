@@ -4,7 +4,7 @@ import os
 import re
 import ssl
 from contextlib import closing, contextmanager
-from copy import deepcopy
+from functools import partial
 from threading import Condition
 from urllib.parse import urlsplit
 
@@ -12,6 +12,7 @@ import requests
 from urllib3 import exceptions as transport_errors
 from urllib3.connection import HTTPSConnection
 from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.poolmanager import PoolKey, _default_key_normalizer
 from urllib3.util.retry import Retry
 
 _LOCK = Condition()
@@ -103,7 +104,8 @@ class _DirectAdapter(requests.adapters.HTTPAdapter):
         # urllib3 shares its class registry and the partials used for pool
         # keys. Neither belongs to this authenticated transport.
         self.poolmanager.pool_classes_by_scheme = {"https": HTTPSConnectionPool}
-        self._pool_key = deepcopy(self.poolmanager.key_fn_by_scheme["https"])
+        self._pool_key = partial(_default_key_normalizer, PoolKey)
+        self._selected = None
         self.poolmanager.key_fn_by_scheme = {"https": self._pool_key}
 
     def verify_context(self):
@@ -114,7 +116,9 @@ class _DirectAdapter(requests.adapters.HTTPAdapter):
             is not HTTPSConnectionPool
             or HTTPSConnectionPool.ConnectionCls is not HTTPSConnection
             or self.poolmanager.key_fn_by_scheme.get("https") is not self._pool_key
-            or getattr(self._pool_key, "keywords", None)
+            or self._pool_key.func is not _default_key_normalizer
+            or self._pool_key.args != (PoolKey,)
+            or self._pool_key.keywords
             or self.poolmanager.connection_pool_kw
             != {
                 "ssl_context": self.context,
@@ -130,6 +134,16 @@ class _DirectAdapter(requests.adapters.HTTPAdapter):
         ):
             raise BoundOriginViolation("Invalid bound TLS configuration.")
 
+    def close(self):
+        # The raw response can retain the pool after PoolManager.clear().
+        # Closing the pool closes idle sockets and any later returned socket.
+        try:
+            if self._selected is not None:
+                self._selected.close()
+                self._selected = None
+        finally:
+            super().close()
+
     def cert_verify(self, conn, url, verify, cert):
         # Requests has now selected the effective pool. urllib3 can turn off
         # hostname checks at handshake time even on a verifying SSLContext.
@@ -138,6 +152,7 @@ class _DirectAdapter(requests.adapters.HTTPAdapter):
             or conn.ConnectionCls is not HTTPSConnection
         ):
             raise BoundOriginViolation("Unexpected bound HTTPS pool class.")
+        self._selected = conn
         super().cert_verify(conn, url, verify, cert)
         if (
             conn.host != "api.github.com"

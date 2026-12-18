@@ -8,11 +8,24 @@ import pytest
 import requests
 
 from github_repo_auditor import bound_github as github
-from github_repo_auditor.bound_github_pages import fetch_bound_pages
+from github_repo_auditor.bound_github_pages import fetch_bound_pages as collect_pages
 from github_repo_auditor.strict_json import load_unique_json
 
 URL = "https://api.github.com/repositories/123/secret-scanning/alerts"
 PARAMS = {"state": "open", "per_page": "100", "hide_secret": "true"}
+
+
+def fetch_bound_pages(get, *args, **kwargs):
+    """Prepare a real GET for the synthetic page fixtures below."""
+
+    def prepared(url, params, *, stream):
+        request = requests.Request("GET", url, params=params).prepare()
+        reply = get(url, params, stream=stream)
+        reply.request = request
+        reply.url = request.url
+        return reply
+
+    return collect_pages(prepared, *args, **kwargs)
 
 
 def response(data, *, status=200, link=""):
@@ -881,3 +894,110 @@ def test_bound_numeric_last_page_limit(last):
     else:
         assert fetch_bound_pages(get, URL, PARAMS) == list(range(1, last + 1))
         assert len(calls) == last
+
+
+@pytest.mark.parametrize("status", [200, 403, 404, 410])
+def test_page_proof_precedes_status_or_body_with_session_filters(monkeypatch, status):
+    def send(self, request, **kwargs):
+        assert "labels=docs" in request.url
+        reply = requests.Response()
+        reply.status_code = status
+        reply.request = request
+        reply.url = request.url
+        reply.raw = SimpleNamespace(
+            read=lambda *_: pytest.fail("body must remain unread"), close=lambda: None
+        )
+        return reply
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    with github.BoundGitHubSession() as session:
+        session.params["labels"] = "docs"
+        with pytest.raises(ValueError, match="changed scope"):
+            collect_pages(
+                lambda url, params, **kw: session.get(url, params=params, **kw),
+                URL,
+                PARAMS,
+                unavailable=True,
+            )
+
+
+@pytest.mark.parametrize(
+    "change", ["path", "missing", "repeat", "extra", "method", "response", "reorder"]
+)
+def test_effective_continuation_proof(change):
+    calls = []
+    following = URL + "?state=open&per_page=100&hide_secret=true&page=2"
+
+    def get(url, params, *, stream):
+        calls.append(url)
+        req = requests.Request("GET", url, params=params).prepare()
+        item = response(
+            [1], link=f'<{following}>; rel="next"' if len(calls) == 1 else ""
+        )
+        if len(calls) == 2:
+            if change == "path":
+                req.url = req.url.replace("/123/", "/124/")
+            elif change == "missing":
+                req.url = req.url.split("&page=")[0]
+            elif change == "repeat":
+                req.url += "&state=open"
+            elif change == "extra":
+                req.url += "&filter="
+            elif change == "method":
+                req.method = "POST"
+            elif change == "reorder":
+                req.url = URL + "?page=2&per_page=100&hide_secret=true&state=%6fpen"
+        item.request = req
+        item.url = req.url + (
+            "&page=3" if len(calls) == 2 and change == "response" else ""
+        )
+        return item
+
+    if change == "reorder":
+        assert collect_pages(get, URL, PARAMS) == [1, 1]
+    else:
+        with pytest.raises(ValueError, match="changed scope"):
+            collect_pages(get, URL, PARAMS)
+    assert calls == [URL, following]
+
+
+@pytest.mark.parametrize("mode", ["buffer", "stream", "early", "failed"])
+def test_closed_response_does_not_retain_an_idle_connection(monkeypatch, mode):
+    from urllib3 import poolmanager
+    from urllib3.connectionpool import HTTPSConnectionPool
+    from urllib3.response import HTTPResponse
+
+    pools = []
+    closed = []
+    monkeypatch.setitem(
+        poolmanager.key_fn_by_scheme,
+        "https",
+        lambda *_: pytest.fail("global registry used"),
+    )
+
+    def offline(pool, connection, method, url, **kwargs):
+        pools.append(pool)
+        if mode == "failed":
+            raise OSError("fixture failure")
+        monkeypatch.setattr(connection, "close", lambda: closed.append(True))
+        return HTTPResponse(
+            body=io.BytesIO(b"payload"),
+            status=200,
+            preload_content=False,
+            pool=pool,
+            connection=connection,
+        )
+
+    monkeypatch.setattr(HTTPSConnectionPool, "_make_request", offline)
+    with github.BoundGitHubSession() as session:
+        if mode == "failed":
+            with pytest.raises(requests.RequestException):
+                session.get(URL)
+        else:
+            result = session.get(URL, stream=mode != "buffer")
+            assert pools[0].pool is None
+            if mode != "early":
+                assert result.content == b"payload"
+            result.close()
+            assert closed and result.raw._pool is pools[0]
+        assert len(pools) == 1 and pools[0].pool is None
