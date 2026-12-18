@@ -1,6 +1,46 @@
 """Shared synthetic identities and alert rows for Phase 2A regression tests."""
 
+import os
+import sys
+
 from github_repo_auditor.local_identity import local_project_identity
+
+
+def install_synthetic_replacement_backend(monkeypatch):
+    """Exercise downstream transactions on Linux without granting production authority."""
+    if sys.platform != "linux":
+        return
+    from github_repo_auditor import replacement_metadata as metadata
+
+    def attributes(_libc, fd):
+        return {os.fsencode(key): os.getxattr(fd, key) for key in os.listxattr(fd)}
+
+    def copy_attributes(source, destination):
+        for key, value in attributes(None, source).items():
+            os.setxattr(destination, key, value)
+
+    monkeypatch.setattr(metadata, "require_verified_replacement_support", lambda: None)
+    monkeypatch.setattr(metadata, "_darwin_acl_bytes", lambda *_: None)
+    monkeypatch.setattr(metadata, "_darwin_xattrs", attributes)
+    monkeypatch.setattr(metadata, "_copy_darwin_attributes", copy_attributes)
+
+
+def install_child_synthetic_backend():
+    """Install the same test backend in a short-lived transaction-test child."""
+    import pytest
+
+    install_synthetic_replacement_backend(pytest.MonkeyPatch())
+
+
+def cli_child_command():
+    """Run the real CLI with the test-only transaction backend in the child."""
+    return [
+        sys.executable,
+        "-c",
+        "from tests.phase2a_fixtures import install_child_synthetic_backend; "
+        "install_child_synthetic_backend(); "
+        "import runpy; runpy.run_module('github_repo_auditor.cli', run_name='__main__')",
+    ]
 
 
 def identity(path):

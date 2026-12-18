@@ -208,7 +208,7 @@ def _add_global_flags(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--token",
-        default=os.environ.get("GITHUB_TOKEN") or _gh_auth_token(),
+        default=os.environ.get("GITHUB_TOKEN"),
         help="GitHub personal access token (default: $GITHUB_TOKEN or `gh auth token`)",
     )
     parser.add_argument(
@@ -895,7 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--token",
-        default=os.environ.get("GITHUB_TOKEN") or _gh_auth_token(),
+        default=os.environ.get("GITHUB_TOKEN"),
         help="GitHub personal access token (default: $GITHUB_TOKEN or `gh auth token`)",
     )
     parser.add_argument(
@@ -2579,21 +2579,29 @@ def _main(bound_argv: list[str] | None = None) -> None:
         parser = legacy_parser
         is_legacy = False  # --serve / --help / empty: not a deprecated invocation
 
+    # Parsing every subcommand must remain free of credential side effects.
+    # Only the selected unbound operation retains the historical fallback.
+    if (
+        bound_argv is None
+        and not getattr(args, "expected_proposals_sha256", None)
+        and not getattr(args, "token", None)
+    ):
+        args.token = _gh_auth_token()
     _validate_bound_proposal_operation(args, parser)
     if (
         getattr(args, "emit_bound_ghas_digest_fd", None) is not None
         and bound_argv is None
     ):
         parser.error("GHAS digest handoff requires a bound refresh.")
-    if getattr(args, "expected_refresh_output_identity", None) and getattr(
-        args, "ghas_alerts", False
+    if getattr(args, "expected_refresh_output_identity", None) and (
+        getattr(args, "ghas_alerts", False) or getattr(args, "portfolio_truth", False)
     ):
         if not isinstance(args.token, str) or not args.token.strip():
             args.token = _bound_gh_auth_token()
         if not isinstance(args.token, str) or not re.fullmatch(
             r"[!-~]{1,4096}", args.token
         ):
-            raise ValueError("Bound report requires GitHub authentication.")
+            raise ValueError("Bound refresh requires GitHub authentication.")
     if getattr(args, "expected_refresh_output_identity", None):
         from github_repo_auditor.refresh_directory import refresh_checkout_config
         from github_repo_auditor import portfolio_truth_publish as publish

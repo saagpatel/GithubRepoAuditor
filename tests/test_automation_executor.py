@@ -11,6 +11,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from tests.phase2a_fixtures import fixture_git, initialize_fixture_repo
+from tests.git_runner_fixtures import (
+    fake_push_remote_output,
+    fixture_https_credentials,
+    private_index_result,
+    _fake_revision,
+)
 
 import pytest
 from github_repo_auditor.github_identity import (
@@ -40,6 +46,12 @@ from github_repo_auditor.automation_proposals import (
     ProposalNotFoundError,
     mark_executed,
 )
+
+import subprocess
+import yaml
+import json
+from github_repo_auditor import automation_executor as executor
+import os
 
 
 # Exercise internal mechanics with injected effects; production apply goes
@@ -87,83 +99,9 @@ def execute_catalog_seed(*args, **kwargs):
     return _execute_catalog_seed(*args, **kwargs)
 
 
-def fixture_https_credentials(args):
-    """Supply synthetic helper policy without depending on host Git configuration."""
-    if args[:4] in (
-        ["git", "config", "--get-urlmatch", "credential.helper"],
-        ["git", "config", "--get-all", "credential.helper"],
-    ):
-        return CommandResult(0, "osxkeychain\n")
-    if args == ["git", "config", "--get-regexp", r"^credential\."]:
-        return CommandResult(0, "credential.helper osxkeychain\n")
-    return None
-
-
 def fixture_publication_runner(args, cwd):
     credentials = fixture_https_credentials(args)
     return credentials if credentials is not None else default_command_runner(args, cwd)
-
-
-def private_index_result(args, overrides=None):
-    credentials = fixture_https_credentials(args)
-    if credentials is not None:
-        return credentials
-    if args == ["git", "config", "--get-all", "remote.origin.url"]:
-        return CommandResult(0, "https://github.com/owner/Repo.git\n")
-    if args == ["git", "config", "--get-all", "remote.origin.pushurl"]:
-        return CommandResult(1)
-    if args[:3] == ["git", "config", "--get-regexp"]:
-        return CommandResult(1)
-    if args[:2] == ["git", "--git-dir"]:
-        if "init" in args:
-            return CommandResult(0)
-        args = ["git", *args[3:]]
-    if args[:2] == ["git", "check-attr"]:
-        names = args[args.index("--") + 1 :]
-        return CommandResult(
-            0, "".join(name + "\0filter\0unspecified\0" for name in names)
-        )
-    if args[:3] == ["git", "ls-tree", "-z"]:
-        return CommandResult(0, "")
-    if args[:2] == ["git", "-c"] and "ls-remote" in args:
-        ref = args[-1]
-        return CommandResult(
-            0,
-            f"ref: {ref}\tHEAD\n"
-            + "a" * 40
-            + "\tHEAD\n"
-            + "a" * 40
-            + "\t"
-            + ref
-            + "\n",
-        )
-    if args[:1] != ["env"] or "git" not in args:
-        return None
-    index = args.index("git") + 1
-    while args[index : index + 1] == ["-c"]:
-        index += 2
-    command = args[index:]
-    overrides = overrides or {}
-    if command[0] == "commit-tree" and ("git", "commit") in overrides:
-        return overrides[("git", "commit")]
-    if command[0] == "diff" and ("git", "diff") in overrides:
-        return overrides[("git", "diff")]
-    if command[0] == "check-attr":
-        names = command[command.index("--") + 1 :]
-        return CommandResult(
-            0, "".join(name + "\0filter\0unspecified\0" for name in names)
-        )
-    if command[0] == "hash-object":
-        return CommandResult(0, "c" * 40 + "\n")
-    if command[0] == "diff":
-        return CommandResult(0, "AGENTS.md\0")
-    if command[0] == "write-tree":
-        return CommandResult(0, "a" * 40 + "\n")
-    if command[0] == "commit-tree":
-        return CommandResult(0, "b" * 40 + "\n")
-    if command[0] == "rev-parse":
-        return CommandResult(0, "c" * 40 + "\n")
-    return CommandResult(0)
 
 
 pytestmark = pytest.mark.usefixtures("offline_github_identity")
@@ -171,18 +109,6 @@ pytestmark = pytest.mark.usefixtures("offline_github_identity")
 NOW = "2026-04-14T12:00:00+00:00"
 BASE_OID = "a" * 40
 COMMIT_OID = "b" * 40
-
-
-def _fake_revision(args):
-    if "--show-object-format=storage" in args:
-        return CommandResult(0, "sha1\n")
-    if "--git-path" in args:
-        return CommandResult(0, "/tmp/fixture-objects\n")
-    if args[-1] == "HEAD^{commit}":
-        return CommandResult(0, COMMIT_OID + "\n")
-    if args[-1] == COMMIT_OID + "^":
-        return CommandResult(0, BASE_OID + "\n")
-    return CommandResult(0, (BASE_OID + "\n") * 2)
 
 
 class FakeRunner:
@@ -215,7 +141,7 @@ class FakeRunner:
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
+                fake_push_remote_output(args),
             )
         key = tuple(args[:2])
         if key == ("gh", "pr") and key not in self._results:
@@ -386,7 +312,7 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
+                fake_push_remote_output(args),
             )
         if args[:2] == ["git", "checkout"]:
             checked_out = True
@@ -420,7 +346,6 @@ def test_context_pr_push_uses_pinned_url_after_branch_switch(tmp_path: Path) -> 
 def test_git_branch_conditional_push_rewrite_is_rejected(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import subprocess
 
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -486,8 +411,6 @@ def test_catalog_rejects_incompatible_structure_without_reservation(
 def test_concurrent_catalog_updates_preserve_both_entries(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
-
-    import yaml
 
     from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
 
@@ -557,7 +480,6 @@ def test_catalog_temp_write_failure_does_not_reserve_and_can_retry(
 
 
 def test_catalog_seed_updates_existing_normalized_key(tmp_path: Path) -> None:
-    import yaml
 
     catalog = tmp_path / "catalog.yaml"
     catalog.write_text('repos:\n  " repo ": {purpose: existing}\n')
@@ -891,7 +813,6 @@ def test_context_pr_refuses_advanced_checkout_before_render(tmp_path: Path) -> N
 
 
 def test_context_pr_refuses_advanced_real_head_and_tracking_ref(tmp_path: Path) -> None:
-    import subprocess
 
     def git(*args):
         return subprocess.run(
@@ -990,7 +911,6 @@ def test_context_publication_rechecks_immutable_github_identity(
     tmp_path, monkeypatch, failure
 ):
     from github_repo_auditor import automation_executor
-    import json
 
     monkeypatch.setattr(
         automation_executor, "github_repository_id", read_real_repository_id
@@ -1058,8 +978,6 @@ def test_context_publication_rechecks_immutable_github_identity(
 def test_publication_checks_final_remote_and_created_pull(
     tmp_path, monkeypatch, failure
 ):
-    import json
-    from github_repo_auditor import automation_executor as executor
 
     monkeypatch.setattr(executor, "github_repository_id", read_real_repository_id)
     monkeypatch.setattr(executor, "require_github_ref", require_github_ref)
@@ -1263,7 +1181,7 @@ def test_context_pr_apply_change_runs_after_branch_before_add(tmp_path: Path) ->
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
+                fake_push_remote_output(args),
             )
         if args[:3] == ["git", "remote", "get-url"]:
             return CommandResult(0, "https://github.com/owner/Repo.git\n")
@@ -1471,7 +1389,6 @@ def test_context_pr_isolated_from_original_checkout_changes(
 def test_context_pr_creates_only_new_remote_branch(
     tmp_path: Path, existing: bool, object_format: str
 ) -> None:
-    import subprocess
 
     repo, remote = tmp_path / "repo", tmp_path / "remote.git"
     repo.mkdir()
@@ -1594,7 +1511,6 @@ def test_context_pr_rejects_external_readme_filters(
     tmp_path: Path, dry_run: bool
 ) -> None:
     import shlex
-    import subprocess
     import sys
 
     def git(*args):
@@ -1642,7 +1558,6 @@ def test_context_pr_rejects_external_readme_filters(
 
 
 def test_context_pr_ignores_git_replacement_objects(tmp_path: Path) -> None:
-    import subprocess
 
     def git(*args):
         return subprocess.run(
@@ -1800,7 +1715,6 @@ def test_catalog_seed_apply_writes_only_missing_fields(tmp_path: Path) -> None:
 
 
 def test_catalog_seed_does_not_mutate_equal_content_sibling(tmp_path: Path) -> None:
-    import yaml
 
     catalog = tmp_path / "catalog.yaml"
     catalog.write_text(
@@ -2000,7 +1914,6 @@ def test_context_pr_refuses_checkout_only_primary_context(tmp_path):
 def test_publication_refuses_credential_scope_without_invoking_helper(
     tmp_path, monkeypatch, setting
 ):
-    import subprocess
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2027,7 +1940,6 @@ def test_publication_refuses_credential_scope_without_invoking_helper(
 
 
 def test_publication_refuses_git_protocol_policy(tmp_path):
-    import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(
@@ -2047,7 +1959,6 @@ def test_publication_refuses_git_protocol_policy(tmp_path):
 @pytest.mark.parametrize("proxy", ["http://proxy.example.invalid", ""])
 @pytest.mark.parametrize("setting", ["proxy", "vcs", "receivepack", "uploadpack"])
 def test_publication_refuses_origin_proxy_configuration(tmp_path, proxy, setting):
-    import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(
@@ -2065,8 +1976,6 @@ def test_publication_refuses_origin_proxy_configuration(tmp_path, proxy, setting
 
 
 def test_missing_promisor_blob_never_contacts_remote(tmp_path, monkeypatch):
-    import os
-    import subprocess
 
     def git(*args, input=None):
         return subprocess.run(
@@ -2108,7 +2017,6 @@ def test_missing_promisor_blob_never_contacts_remote(tmp_path, monkeypatch):
 def test_context_executor_rejects_foreign_git_dir_before_checkout_commands(
     tmp_path, monkeypatch
 ):
-    import subprocess
 
     first, second = tmp_path / "first", tmp_path / "second"
     first.mkdir()
@@ -2131,7 +2039,6 @@ def test_context_executor_rejects_foreign_git_dir_before_checkout_commands(
 
 @pytest.mark.parametrize("setting", ["push.gpgSign", "commit.gpgSign"])
 def test_publication_refuses_signing_policy_before_reservation(tmp_path, setting):
-    import subprocess
 
     subprocess.run(["git", "init", "-q", str(tmp_path / "repo")], check=True)
     repo = tmp_path / "repo"
@@ -2151,7 +2058,6 @@ def test_publication_refuses_signing_policy_before_reservation(tmp_path, setting
 
 
 def test_publication_refuses_suppressed_global_signing_policy(tmp_path, monkeypatch):
-    import os
 
     home = tmp_path / "home"
     home.mkdir()
@@ -2238,7 +2144,6 @@ def test_ssh_publication_refuses_before_transport_or_reservation(
 def test_origin_raw_and_effective_urls_must_be_canonical_and_unrewritten(
     tmp_path, origin, pushurls, rewrite, accepted
 ):
-    import subprocess
     from github_repo_auditor.automation_executor import _push_destination_matches
 
     def git(*args):
@@ -2295,7 +2200,6 @@ def test_publication_checks_local_helper_before_preview_or_reservation(
 def test_reviewed_context_plan_rejects_changed_render_before_git_write(
     tmp_path, monkeypatch
 ):
-    from github_repo_auditor import automation_executor as executor
 
     rendered = [b"reviewed"]
     monkeypatch.setattr(
@@ -2327,7 +2231,6 @@ def test_reviewed_context_plan_rejects_changed_render_before_git_write(
 def test_standalone_unchanged_context_skips_without_reservation(
     tmp_path, monkeypatch, dry_run
 ):
-    from github_repo_auditor import automation_executor as executor
 
     monkeypatch.setattr(
         executor, "_render_context_bytes", lambda *a: (b"existing", "100644")

@@ -677,11 +677,19 @@ def publish_refresh_outputs(
     outputs: list[tuple[Path, bytes, Path | None]],
     *,
     expected_inputs: dict[Path, bytes | None] | None = None,
+    expected_destinations: dict[Path, object] | None = None,
 ) -> None:
     """Stage a bound output group before publishing, tracking partial effects."""
     staged = []
     published = False
     try:
+        destinations = dict(expected_destinations or {})
+
+        def verify_destinations():
+            for path, binding in destinations.items():
+                verify_publication_binding(path, binding)
+
+        verify_destinations()
         for target, content, metadata_source in outputs:
             staged.append(
                 (
@@ -702,12 +710,15 @@ def publish_refresh_outputs(
 
         for (source, target), (_, content, _) in zip(staged, outputs):
             verify_inputs()
+            verify_destinations()
             identity, access = replace_refresh_and_sync(source, target)
             published = True
             installed[target] = (identity, access, content)
+            destinations.pop(target, None)
             if target in inputs:
                 inputs[target] = content
         verify_inputs()
+        verify_destinations()
         for target, binding in installed.items():
             verify_publication_binding(target, binding)
     except (OSError, ValueError, RuntimeError) as error:
@@ -1032,7 +1043,7 @@ def publication_replace(source: Path, target: Path) -> tuple[list[int], str] | N
 
 def restore_verified_backup(
     source: Path, target: Path, *, fingerprint, digest, access, verify_recovery=None
-) -> None:
+):
     """Move a journal-verified backup without adopting a replacement file."""
     original = publication_file_identity(target)
 
@@ -1042,7 +1053,7 @@ def restore_verified_backup(
         if publication_file_identity(target) != original:
             raise ValueError("Recovery destination changed before replacement.")
 
-    _verified_file_replace(
+    binding = _verified_file_replace(
         source,
         target,
         fingerprint=fingerprint,
@@ -1053,6 +1064,7 @@ def restore_verified_backup(
     staged = _STAGED.get()
     if staged is not None:
         staged.pop(source, None)
+    return binding
 
 
 def publication_unlink(path: Path) -> None:

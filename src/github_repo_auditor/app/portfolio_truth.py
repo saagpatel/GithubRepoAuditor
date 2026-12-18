@@ -175,6 +175,10 @@ def run_portfolio_truth_mode(args: Any) -> None:
         cache=None,
     )
     if repo_status_by_name is None:
+        if getattr(args, "expected_refresh_output_identity", None):
+            raise SystemExit(
+                "Bound truth requires a successful live repository status observation."
+            )
         repo_status_by_name = load_repo_status_from_audit_by_name(
             output_dir=output_dir,
             username=args.username,

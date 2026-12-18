@@ -17,6 +17,9 @@ from github_repo_auditor.refresh_directory import (
 )
 from tests.phase2a_fixtures import identity as identity_arg
 
+import os
+import subprocess
+
 
 def approved():
     return proposals.AutomationProposal(
@@ -271,8 +274,6 @@ def test_bound_refresh_arguments_reject_extra_actions(tmp_path):
 def test_ssh_overrides_block_both_producer_and_discovery(
     tmp_path, monkeypatch, setting
 ):
-    import os
-    import subprocess
 
     from github_repo_auditor.portfolio_truth_sources import (
         _bounded_remote_identities,
@@ -458,7 +459,6 @@ def test_rollback_cannot_overwrite_a_newer_approval(state):
 
 
 def test_failed_reservation_cleans_marker(state, monkeypatch):
-    import os
     import stat
 
     queue = state / "pending-proposals.json"
@@ -689,8 +689,6 @@ def _run_v7_fixture_cli():
 
 
 def test_bounded_display_requires_root_and_ssh_is_manual(tmp_path, monkeypatch):
-    import os
-    import subprocess
 
     from github_repo_auditor.portfolio_truth_sources import _bounded_remote_observation
 

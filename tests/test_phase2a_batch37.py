@@ -12,6 +12,11 @@ from github_repo_auditor import portfolio_truth_publish as publish
 from github_repo_auditor import refresh_directory as refresh
 from tests.phase2a_fixtures import identity
 
+from github_repo_auditor import git_transport_identity as transport
+from types import SimpleNamespace
+from github_repo_auditor import automation_workflow as workflow
+from github_repo_auditor import replacement_metadata as metadata
+
 
 class HandlerReached(BaseException):
     def __init__(self, name, args):
@@ -224,7 +229,6 @@ def test_archive_partial_failure_is_uncertain(tmp_path, monkeypatch, failure):
     ],
 )
 def test_bound_runner_uses_validated_environment_snapshot(tmp_path, monkeypatch, args):
-    from github_repo_auditor import git_transport_identity as transport
 
     checked = {"PATH": "/synthetic", "FIXTURE_SNAPSHOT": "checked"}
     calls = []
@@ -246,7 +250,6 @@ def test_bound_runner_uses_validated_environment_snapshot(tmp_path, monkeypatch,
 
 
 def test_unrelated_runner_keeps_ordinary_environment(tmp_path, monkeypatch):
-    from github_repo_auditor import git_transport_identity as transport
 
     monkeypatch.setenv("HTTPS_PROXY", "synthetic-proxy")
     monkeypatch.setattr(
@@ -268,14 +271,11 @@ def test_unrelated_runner_keeps_ordinary_environment(tmp_path, monkeypatch):
 def test_unverified_platform_preview_is_informational_without_receipts(
     tmp_path, monkeypatch
 ):
-    from types import SimpleNamespace
 
-    from github_repo_auditor import automation_workflow as workflow
-    from github_repo_auditor import replacement_metadata as metadata
     from github_repo_auditor.automation_proposals import (
         ACTION_CONTEXT_PR,
         AutomationProposal,
-        save_proposals,
+        prepare_proposals,
     )
 
     queue = tmp_path / "queue.json"
@@ -288,7 +288,7 @@ def test_unverified_platform_preview_is_informational_without_receipts(
         status="approved",
         github_repository_id="123",
     )
-    save_proposals(queue, [proposal])
+    queue.write_bytes(prepare_proposals([proposal]).payload)
     original = queue.read_bytes()
     monkeypatch.setattr(metadata, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(
@@ -319,15 +319,12 @@ def test_unverified_platform_preview_is_informational_without_receipts(
 def test_unverified_preview_retains_details_without_issuing_authority(
     tmp_path, monkeypatch
 ):
-    from types import SimpleNamespace
 
-    from github_repo_auditor import automation_workflow as workflow
-    from github_repo_auditor import replacement_metadata as metadata
     from github_repo_auditor.automation_executor import ExecutionResult
     from github_repo_auditor.automation_proposals import (
         ACTION_CONTEXT_PR,
         AutomationProposal,
-        save_proposals,
+        prepare_proposals,
     )
 
     queue = tmp_path / "queue.json"
@@ -340,7 +337,7 @@ def test_unverified_preview_retains_details_without_issuing_authority(
         status="approved",
         github_repository_id="123",
     )
-    save_proposals(queue, [proposal])
+    queue.write_bytes(prepare_proposals([proposal]).payload)
     monkeypatch.setattr(metadata, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(workflow, "_resolve_project", lambda *a: object())
     monkeypatch.setattr(workflow, "_verify_workspace_checkout_group", lambda *a: None)
@@ -385,8 +382,6 @@ def test_unverified_preview_retains_details_without_issuing_authority(
     "bound,refresh", [(False, False), (True, False), (False, True)]
 )
 def test_bound_cli_token_lookup_never_refreshes(monkeypatch, bound, refresh):
-    import subprocess
-    import sys
 
     from github_repo_auditor import bound_github, cli
 
@@ -408,8 +403,6 @@ def test_bound_cli_token_lookup_never_refreshes(monkeypatch, bound, refresh):
 
 
 def test_abbreviated_binding_never_triggers_token_lookup(monkeypatch):
-    import subprocess
-    import sys
 
     from github_repo_auditor import bound_github, cli
 
@@ -434,7 +427,6 @@ def test_abbreviated_binding_never_triggers_token_lookup(monkeypatch):
 def test_bound_report_selects_credential_once_without_refresh(
     monkeypatch, returncode, output, accepted
 ):
-    import subprocess
 
     from github_repo_auditor import bound_github, cli, refresh_directory
 

@@ -185,9 +185,15 @@ def run_security_burndown_mode(args: Any) -> None:
     if bound:
         from github_repo_auditor.refresh_directory import refresh_run_date
 
-        expected = (
-            output_dir / f"ghas-alerts-{username}-{refresh_run_date().isoformat()}.json"
-        )
+        today = refresh_run_date().isoformat()
+        out_path = output_dir / f"security-burndown-{username}-{today}.md"
+        json_path = output_dir / f"security-burndown-{username}-{today}.json"
+        from github_repo_auditor.refresh_directory import capture_publication_binding
+
+        destinations = {
+            path: capture_publication_binding(path) for path in (out_path, json_path)
+        }
+        expected = output_dir / f"ghas-alerts-{username}-{today}.json"
         ghas_files = [expected]
     else:
         ghas_files = sorted(
@@ -253,7 +259,7 @@ def run_security_burndown_mode(args: Any) -> None:
     report = build_security_burndown(ghas_data)
     markdown = render_burndown_markdown(report)
     print(markdown)
-    today = (refresh_run_date() if bound else datetime.date.today()).isoformat()
+    today = today if bound else datetime.date.today().isoformat()
     out_path = output_dir / f"security-burndown-{username}-{today}.md"
     json_path = output_dir / f"security-burndown-{username}-{today}.json"
     from github_repo_auditor.refresh_directory import (
@@ -270,6 +276,7 @@ def run_security_burndown_mode(args: Any) -> None:
                 (json_path, json_content.encode(), None),
             ],
             expected_inputs={ghas_path: ghas_bytes},
+            expected_destinations=destinations,
         )
     else:
         write_refresh_text(out_path, markdown)

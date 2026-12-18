@@ -518,40 +518,56 @@ def _run_automation_proposals_mode(args) -> None:
         except (OSError, ValueError, RuntimeError) as exc:
             print_warning(str(exc))
             raise SystemExit(2) from exc
-        available = 0
+        # An unsupported platform can inspect the proposed change without
+        # consulting private receipts. The workflow suppresses plan authority.
+        informational_only = False
         preflight_failed = False
-        for proposal in executable_proposals(preflight_proposals):
+        if not getattr(args, "apply", False):
+            from github_repo_auditor.replacement_metadata import (
+                require_verified_replacement_support,
+            )
+
             try:
-                require_recorded_approval(
-                    proposals_path, proposal, catalog_path=catalog_path
-                )
-                require_available_approval(proposals_path, proposal.proposal_id)
-                available += 1
-            except (OSError, ValueError, ProposalApprovalError) as exc:
-                from github_repo_auditor.cli_output import redact_sensitive_text
-
-                print_warning(redact_sensitive_text(f"{proposal.proposal_id}: {exc}"))
-                preflight_failed = True
-        if not available:
-            if not getattr(args, "apply", False):
-                from github_repo_auditor.cli_output import redact_sensitive_text
-
-                for proposal in executable_proposals(preflight_proposals):
-                    print(
-                        "GHRA_PREVIEW_V1 "
-                        + json.dumps(
-                            {
-                                "proposal_id": redact_sensitive_text(
-                                    proposal.proposal_id
-                                ),
-                                "outcome": "failed",
-                                "detail": "approval-unavailable",
-                            },
-                            ensure_ascii=True,
-                        ),
-                        file=sys.stderr,
+                require_verified_replacement_support()
+            except OSError:
+                informational_only = True
+        if not informational_only:
+            available = 0
+            preflight_failed = False
+            for proposal in executable_proposals(preflight_proposals):
+                try:
+                    require_recorded_approval(
+                        proposals_path, proposal, catalog_path=catalog_path
                     )
-            raise SystemExit(2)
+                    require_available_approval(proposals_path, proposal.proposal_id)
+                    available += 1
+                except (OSError, ValueError, ProposalApprovalError) as exc:
+                    from github_repo_auditor.cli_output import redact_sensitive_text
+
+                    print_warning(
+                        redact_sensitive_text(f"{proposal.proposal_id}: {exc}")
+                    )
+                    preflight_failed = True
+            if not available:
+                if not getattr(args, "apply", False):
+                    from github_repo_auditor.cli_output import redact_sensitive_text
+
+                    for proposal in executable_proposals(preflight_proposals):
+                        print(
+                            "GHRA_PREVIEW_V1 "
+                            + json.dumps(
+                                {
+                                    "proposal_id": redact_sensitive_text(
+                                        proposal.proposal_id
+                                    ),
+                                    "outcome": "failed",
+                                    "detail": "approval-unavailable",
+                                },
+                                ensure_ascii=True,
+                            ),
+                            file=sys.stderr,
+                        )
+                raise SystemExit(2)
         with bounded_proposal_discovery():
             build_result = build_portfolio_truth_snapshot(
                 workspace_root=workspace_root,

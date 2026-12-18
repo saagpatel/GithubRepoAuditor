@@ -27,6 +27,16 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+def _inspect_fixture(repo, **options):
+    return inspect_canonical_producer(
+        repo_root=repo,
+        expected_repository="saagpatel/GithubRepoAuditor",
+        expected_ref="refs/remotes/origin/main",
+        checkout_role="canonical-automation",
+        **options,
+    )
+
+
 def _repo(tmp_path: Path) -> tuple[Path, str]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -85,32 +95,17 @@ def test_verification_never_runs_checkout_fsmonitor_and_rejects_filters(
     monitor.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
     monitor.chmod(0o700)
     _git(repo, "config", "core.fsmonitor", str(monitor))
-    result = inspect_canonical_producer(
-        repo_root=repo,
-        expected_repository="saagpatel/GithubRepoAuditor",
-        expected_ref="refs/remotes/origin/main",
-        checkout_role="canonical-automation",
-    )
+    result = _inspect_fixture(repo)
     assert result.state == "pass"
     assert result.evidence is not None
     verify_evidence_still_current(repo, result.evidence)
     assert not marker.exists()
     _git(repo, "config", "filter.fixture.clean", str(monitor))
-    result = inspect_canonical_producer(
-        repo_root=repo,
-        expected_repository="saagpatel/GithubRepoAuditor",
-        expected_ref="refs/remotes/origin/main",
-        checkout_role="canonical-automation",
-    )
+    result = _inspect_fixture(repo)
     assert result.state == "pass"
     assert not marker.exists()
     (repo / ".gitattributes").write_text("README.md filter=fixture\n")
-    result = inspect_canonical_producer(
-        repo_root=repo,
-        expected_repository="saagpatel/GithubRepoAuditor",
-        expected_ref="refs/remotes/origin/main",
-        checkout_role="canonical-automation",
-    )
+    result = _inspect_fixture(repo)
     assert result.state != "pass"
     assert not marker.exists()
 
@@ -126,12 +121,7 @@ def test_verification_rejects_ambiguous_filter_driver(
     helper.chmod(0o700)
     _git(repo, "config", f"filter.{driver}.clean", str(helper))
     (repo / ".gitattributes").write_text(f"README.md filter={driver}\n")
-    result = inspect_canonical_producer(
-        repo_root=repo,
-        expected_repository="saagpatel/GithubRepoAuditor",
-        expected_ref="refs/remotes/origin/main",
-        checkout_role="canonical-automation",
-    )
+    result = _inspect_fixture(repo)
     assert result.state != "pass"
     assert not marker.exists()
 
@@ -149,12 +139,7 @@ def test_verification_preserves_carriage_return_in_indexed_path(tmp_path: Path) 
     helper.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n")
     helper.chmod(0o700)
     _git(repo, "config", "filter.fixture.clean", str(helper))
-    result = inspect_canonical_producer(
-        repo_root=repo,
-        expected_repository="saagpatel/GithubRepoAuditor",
-        expected_ref="refs/remotes/origin/main",
-        checkout_role="canonical-automation",
-    )
+    result = _inspect_fixture(repo)
     assert result.state != "pass"
     assert "filters" in result.detail
     assert not marker.exists()
@@ -545,12 +530,7 @@ def test_status_cannot_run_filter_added_after_attribute_check(tmp_path, monkeypa
         return run(args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", race)
-    result = inspect_canonical_producer(
-        repo_root=repo,
-        expected_repository="saagpatel/GithubRepoAuditor",
-        expected_ref="refs/remotes/origin/main",
-        checkout_role="canonical-automation",
-    )
+    result = _inspect_fixture(repo)
     assert changed
     assert result.state != "pass"
     assert not marker.exists()
@@ -561,12 +541,7 @@ def test_hidden_index_flags_cannot_hide_producer_changes(tmp_path, flag):
     repo, _ = _repo(tmp_path)
     _git(repo, "update-index", flag, "README.md")
     (repo / "README.md").write_text("changed\n")
-    result = inspect_canonical_producer(
-        repo_root=repo,
-        expected_repository="saagpatel/GithubRepoAuditor",
-        expected_ref="refs/remotes/origin/main",
-        checkout_role="canonical-automation",
-    )
+    result = _inspect_fixture(repo)
     assert result.state != "pass"
 
 

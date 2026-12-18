@@ -35,6 +35,14 @@ from github_repo_auditor.automation_proposals import (
     save_proposals,
 )
 
+import os
+import subprocess
+from dataclasses import replace
+import json
+from github_repo_auditor import automation_workflow
+from github_repo_auditor import portfolio_truth_sources as sources
+from github_repo_auditor import automation_proposals as proposals
+
 
 def fixture_local_identity(path):
     try:
@@ -98,6 +106,21 @@ def _expect_cli_exit(code, monkeypatch, tmp_path, *flags):
     with pytest.raises(SystemExit) as error:
         _run(monkeypatch, tmp_path, *flags)
     assert error.value.code == code
+
+
+def _local_catalog_fixture(tmp_path):
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("Local project\n")
+    return workspace, project, tmp_path / "catalog.yaml"
+
+
+def _approved_queue_fixture(tmp_path):
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    proposal = load_proposals(queue)[0]
+    record_approval(queue, proposal)
+    return queue, proposal
 
 
 def _approved_catalog_fixture(**fields):
@@ -352,9 +375,7 @@ def test_failed_withdrawal_save_is_nonzero_and_preserves_approval(
 def test_withdrawal_sync_failure_never_restores_removed_authority(
     monkeypatch, tmp_path, failure
 ) -> None:
-    queue = _seed(tmp_path, status=STATUS_APPROVED)
-    proposal = load_proposals(queue)[0]
-    record_approval(queue, proposal)
+    queue, proposal = _approved_queue_fixture(tmp_path)
     sync = _sync_directory
 
     def fail_sync(path):
@@ -367,7 +388,6 @@ def test_withdrawal_sync_failure_never_restores_removed_authority(
         "github_repo_auditor.automation_proposals._sync_directory", fail_sync
     )
     from github_repo_auditor.automation_proposals import _sync_directory_fd
-    import os
 
     failed_once = False
 
@@ -396,11 +416,8 @@ def test_withdrawal_sync_failure_never_restores_removed_authority(
 
 
 def test_withdrawal_cleanup_failure_never_restores_receipt(monkeypatch, tmp_path):
-    queue = _seed(tmp_path, status=STATUS_APPROVED)
-    proposal = load_proposals(queue)[0]
-    record_approval(queue, proposal)
+    queue, proposal = _approved_queue_fixture(tmp_path)
     original = queue.read_bytes()
-    import os
 
     rmdir = os.rmdir
 
@@ -424,9 +441,7 @@ def test_withdrawal_cleanup_failure_never_restores_receipt(monkeypatch, tmp_path
 def test_triage_dry_run_never_changes_queue_or_receipt(
     monkeypatch, tmp_path, operation
 ):
-    queue = _seed(tmp_path, status=STATUS_APPROVED)
-    proposal = load_proposals(queue)[0]
-    record_approval(queue, proposal)
+    queue, proposal = _approved_queue_fixture(tmp_path)
     before = queue.read_bytes()
     receipt = read_approval_receipt(queue, proposal.proposal_id)
     _expect_cli_exit(
@@ -618,8 +633,8 @@ def test_bound_execution_rejects_apply_and_dry_run(
 def test_digest_bound_fifo_is_rejected_without_blocking(
     tmp_path: Path, mode: list[str]
 ) -> None:
-    import os
-    import subprocess
+
+    from tests.phase2a_fixtures import cli_child_command
 
     os.mkfifo(tmp_path / "pending-proposals.json")
     truth = tmp_path / "portfolio-truth-latest.json"
@@ -628,9 +643,7 @@ def test_digest_bound_fifo_is_rejected_without_blocking(
     output_identity = ":".join(str(value[k]) for k in ("device", "inode", "birth_ns"))
     result = subprocess.run(
         [
-            sys.executable,
-            "-m",
-            "github_repo_auditor.cli",
+            *cli_child_command(),
             "--output-dir",
             str(tmp_path),
             "user",
@@ -726,9 +739,7 @@ def test_digest_execution_cannot_be_combined_with_approval(
     monkeypatch, tmp_path, capsys
 ) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "private-state"))
-    queue = _seed(tmp_path, status=STATUS_APPROVED)
-    proposal = load_proposals(queue)[0]
-    record_approval(queue, proposal)
+    queue, proposal = _approved_queue_fixture(tmp_path)
     receipt_before = read_approval_receipt(queue, proposal.proposal_id)
     queue.write_text(queue.read_text() + " ")
     queue_before = queue.read_bytes()
@@ -895,7 +906,6 @@ def test_approve_unknown_proposal_warns_and_leaves_queue(
 def test_execute_discovery_never_runs_checkout_helpers(
     monkeypatch, tmp_path, approved_receipt
 ):
-    import subprocess
     from github_repo_auditor.portfolio_truth_reconcile import (
         build_portfolio_truth_snapshot,
     )
@@ -937,7 +947,6 @@ def test_execute_discovery_never_runs_checkout_helpers(
     helper = tmp_path / "filter.sh"
     helper.write_text(f"touch '{sentinel}'\ncat\n")
     git("config", "filter.spy.clean", f"sh '{helper}'")
-    import os
     import time
 
     (repo / "AGENTS.md").write_text(
@@ -1034,7 +1043,6 @@ def test_execute_discovery_never_runs_checkout_helpers(
 
 
 def test_bounded_discovery_refuses_missing_tracked_context_blob(tmp_path, monkeypatch):
-    import subprocess
 
     from github_repo_auditor.portfolio_truth_sources import (
         bounded_proposal_discovery,
@@ -1077,7 +1085,6 @@ def test_bounded_discovery_refuses_missing_tracked_context_blob(tmp_path, monkey
 def test_execute_processes_valid_sibling_but_reports_unbound_approval(
     monkeypatch, tmp_path, apply
 ):
-    from dataclasses import replace
 
     from github_repo_auditor.automation_executor import ExecutionResult
     from github_repo_auditor.portfolio_truth_types import (
@@ -1168,7 +1175,6 @@ def test_execute_processes_valid_sibling_but_reports_unbound_approval(
     ],
 )
 def test_approve_invalid_row_preserves_existing_receipt(monkeypatch, tmp_path, change):
-    from dataclasses import replace
 
     queue = _seed(tmp_path, status=STATUS_APPROVED)
     original = load_proposals(queue)[0]
@@ -1256,9 +1262,7 @@ def test_context_checkout_name_mismatch_refuses_before_remote(monkeypatch, tmp_p
     git("add", "AGENTS.md")
     git("commit", "-m", "base")
     (repo / "CLAUDE.md").write_text("checkout only\n")
-    queue = _seed(tmp_path, status=STATUS_APPROVED)
-    proposal = load_proposals(queue)[0]
-    record_approval(queue, proposal)
+    queue, proposal = _approved_queue_fixture(tmp_path)
 
     def forbidden(*args, **kwargs):
         pytest.fail("Remote validation must not run for a mismatched context file")
@@ -1286,11 +1290,7 @@ def test_catalog_seed_rejects_change_after_discovery(monkeypatch, tmp_path):
         build_portfolio_truth_snapshot,
     )
 
-    workspace = tmp_path / "workspace"
-    project = workspace / "Local"
-    project.mkdir(parents=True)
-    (project / "README.md").write_text("Local project\n")
-    catalog = tmp_path / "catalog.yaml"
+    workspace, project, catalog = _local_catalog_fixture(tmp_path)
     catalog.write_text(
         "groups:\n  group:\n    path_prefixes: [Local]\n    owner: old-owner\n"
     )
@@ -1327,11 +1327,7 @@ def test_direct_catalog_apply_rejects_changed_inherited_owner(tmp_path):
         build_portfolio_truth_snapshot,
     )
 
-    workspace = tmp_path / "workspace"
-    project = workspace / "Local"
-    project.mkdir(parents=True)
-    (project / "README.md").write_text("Local project\n")
-    catalog = tmp_path / "catalog.yaml"
+    workspace, project, catalog = _local_catalog_fixture(tmp_path)
     catalog.write_text(
         "groups:\n  group:\n    path_prefixes: [Local]\n    owner: old-owner\n"
     )
@@ -1387,7 +1383,6 @@ def test_multi_target_apply_refused_before_discovery(
 
     queue = _seed(tmp_path, status=STATUS_APPROVED)
     first = load_proposals(queue)[0]
-    from dataclasses import replace
 
     second = replace(
         first,
@@ -1501,7 +1496,6 @@ def test_name_only_catalog_approval_binds_workspace_and_remote_observation(
 
 @pytest.mark.parametrize("next_action", ["--approve-proposal", "--reject-proposal"])
 def test_interrupted_receipt_write_can_be_retried(monkeypatch, tmp_path, next_action):
-    import json
 
     queue = _seed(tmp_path)
     proposal_id = load_proposals(queue)[0].proposal_id
@@ -1653,7 +1647,6 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(
 
 
 def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
-    from github_repo_auditor import automation_workflow
     from github_repo_auditor.automation_proposals import (
         require_available_approval,
     )
@@ -1713,8 +1706,6 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
 def test_new_independent_clone_blocks_both_actions_before_reservation(
     monkeypatch, tmp_path, same_origin, masked, hidden_url
 ):
-    import subprocess
-    from github_repo_auditor import automation_workflow
     from github_repo_auditor.automation_proposals import (
         ACTION_CATALOG_SEED,
         require_available_approval,
@@ -1907,7 +1898,6 @@ def test_propose_refreshes_moved_local_project_after_withdrawal(
 def test_catalog_aliases_require_manual_handling_before_reservation(
     tmp_path, catalog_text
 ):
-    from types import SimpleNamespace
     from github_repo_auditor.automation_proposals import ProposalApprovalError
     from github_repo_auditor.automation_workflow import _require_simple_catalog_target
 
@@ -1936,11 +1926,7 @@ def test_alias_preview_reports_manual_handling_without_mutation(
         require_available_approval,
     )
 
-    workspace = tmp_path / "workspace"
-    project = workspace / "Local"
-    project.mkdir(parents=True)
-    (project / "README.md").write_text("Local project\n")
-    catalog = tmp_path / "catalog.yaml"
+    workspace, project, catalog = _local_catalog_fixture(tmp_path)
     catalog.write_text(catalog_text)
     queue = tmp_path / "pending-proposals.json"
     proposal = _record_local_catalog(queue, project, catalog)
@@ -1969,8 +1955,6 @@ def test_alias_preview_reports_manual_handling_without_mutation(
 def test_legacy_apply_binds_preflight_queue_before_discovery(
     monkeypatch, tmp_path, add
 ):
-    from dataclasses import replace
-    from types import SimpleNamespace
 
     queue = _seed(tmp_path, status=STATUS_APPROVED)
     first = load_proposals(queue)[0]
@@ -2043,13 +2027,8 @@ def test_reapproval_cannot_change_known_repository_id(monkeypatch, tmp_path):
 def test_missing_catalog_project_does_not_abort_sibling_preview(
     monkeypatch, tmp_path, capsys
 ):
-    from dataclasses import replace
 
-    workspace = tmp_path / "workspace"
-    project = workspace / "Local"
-    project.mkdir(parents=True)
-    (project / "README.md").write_text("Local project\n")
-    catalog = tmp_path / "catalog.yaml"
+    workspace, project, catalog = _local_catalog_fixture(tmp_path)
     catalog.write_text("repos: {}\n")
     queue = tmp_path / "pending-proposals.json"
     valid = _approved_catalog_fixture(
@@ -2138,13 +2117,9 @@ def test_withdraw_unused_approval_then_freshly_approve_and_apply_next(
 
 
 def test_digest_preview_redacts_untrusted_fields(monkeypatch, tmp_path, capsys):
-    import json
-    from types import SimpleNamespace
     from github_repo_auditor.automation_executor import ExecutionResult
 
-    queue = _seed(tmp_path, status=STATUS_APPROVED)
-    proposal = load_proposals(queue)[0]
-    record_approval(queue, proposal)
+    queue, proposal = _approved_queue_fixture(tmp_path)
     token = "ghp_" + "A" * 36
     monkeypatch.setattr(
         "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
@@ -2179,9 +2154,7 @@ def test_digest_preview_redacts_untrusted_fields(monkeypatch, tmp_path, capsys):
 def test_unbound_preview_failure_exits_nonzero(monkeypatch, tmp_path):
     from github_repo_auditor.automation_executor import ExecutionResult
 
-    queue = _seed(tmp_path, status=STATUS_APPROVED)
-    proposal = load_proposals(queue)[0]
-    record_approval(queue, proposal)
+    queue, proposal = _approved_queue_fixture(tmp_path)
     monkeypatch.setattr(
         "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
         lambda **kwargs: SimpleNamespace(snapshot=None, catalog_data={}),
@@ -2234,7 +2207,6 @@ def test_bound_actions_refuse_queue_alias_without_effects(
 def test_preview_reports_unavailable_without_discovery(
     monkeypatch, tmp_path, capsys, bound
 ):
-    import json
 
     queue = _seed(tmp_path, status=STATUS_APPROVED)
     before = queue.read_bytes()
@@ -2281,12 +2253,9 @@ def test_preview_reports_unavailable_without_discovery(
 def test_bound_queue_rejects_ambiguous_json_without_effects(
     monkeypatch, tmp_path, action, corruption
 ):
-    import json
 
     monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
-    queue = _seed(tmp_path, status=STATUS_APPROVED)
-    proposal = load_proposals(queue)[0]
-    record_approval(queue, proposal)
+    queue, proposal = _approved_queue_fixture(tmp_path)
     original = json.loads(queue.read_bytes())
     entry = original["proposals"][0]
     if corruption == "duplicate":
@@ -2347,8 +2316,6 @@ def test_bound_queue_rejects_ambiguous_json_without_effects(
 def test_bounded_checkout_group_preserves_sibling_observations(
     monkeypatch, tmp_path, sibling
 ):
-    import subprocess
-    from github_repo_auditor import portfolio_truth_sources as sources
     from github_repo_auditor.automation_workflow import _verify_workspace_checkout_group
     from github_repo_auditor.portfolio_truth_reconcile import (
         build_portfolio_truth_snapshot,
@@ -2453,7 +2420,6 @@ def test_bounded_checkout_group_preserves_sibling_observations(
 
 def test_bounded_checkout_group_refuses_traversal_failure(monkeypatch, tmp_path):
     from github_repo_auditor.automation_workflow import _verify_workspace_checkout_group
-    from github_repo_auditor import portfolio_truth_sources as sources
 
     def failure(*args, **kwargs):
         raise PermissionError("fixture traversal denied")
@@ -2467,7 +2433,6 @@ def test_bounded_checkout_group_refuses_traversal_failure(monkeypatch, tmp_path)
 
 
 def test_bounded_discovery_refuses_linked_git_metadata(tmp_path):
-    from github_repo_auditor import portfolio_truth_sources as sources
 
     (tmp_path / ".git").symlink_to(tmp_path / "missing")
     with (
@@ -2480,7 +2445,6 @@ def test_bounded_discovery_refuses_linked_git_metadata(tmp_path):
 def test_bound_context_approval_emits_exact_committed_identity(
     monkeypatch, tmp_path, capsys
 ):
-    import json
 
     monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
     queue = _seed(tmp_path)
@@ -2570,9 +2534,6 @@ def test_bound_approval_output_failure_preserves_committed_state(monkeypatch, tm
 def test_bound_approval_over_limit_preserves_queue_and_receipt(
     monkeypatch, tmp_path, capsys
 ):
-    import json
-    from dataclasses import replace
-    from github_repo_auditor import automation_proposals as proposals
 
     monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
     queue = _seed(tmp_path, status=STATUS_APPROVED)
@@ -2605,7 +2566,6 @@ def test_bound_approval_over_limit_preserves_queue_and_receipt(
 
 
 def test_queue_writer_refuses_oversize_without_replacement(monkeypatch, tmp_path):
-    from github_repo_auditor import automation_proposals as proposals
 
     queue = _seed(tmp_path)
     original = queue.read_bytes()
@@ -2619,8 +2579,6 @@ def test_queue_writer_refuses_oversize_without_replacement(monkeypatch, tmp_path
 def test_first_approval_parent_sync_failure_never_reports_success(
     monkeypatch, tmp_path, capsys
 ):
-    import os
-    from github_repo_auditor import automation_proposals as proposals
 
     monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
     queue = _seed(tmp_path)
@@ -2665,9 +2623,6 @@ def test_first_approval_parent_sync_failure_never_reports_success(
 def test_remote_helper_override_blocks_catalog_before_reservation(
     monkeypatch, tmp_path, target_override
 ):
-    import os
-    import subprocess
-    from github_repo_auditor import automation_workflow
     from github_repo_auditor.automation_proposals import (
         ACTION_CATALOG_SEED,
         require_available_approval,
@@ -2753,8 +2708,6 @@ def test_remote_helper_override_blocks_catalog_before_reservation(
 def test_digest_preview_refuses_conflicting_checkout_and_keeps_sibling(
     monkeypatch, tmp_path, capsys
 ):
-    import json
-    import subprocess
     from github_repo_auditor.automation_proposals import (
         ACTION_CATALOG_SEED,
         require_available_approval,
@@ -2839,8 +2792,6 @@ def test_digest_preview_refuses_conflicting_checkout_and_keeps_sibling(
 def test_directory_sync_failure_is_retried_for_existing_entries(
     monkeypatch, tmp_path, level
 ):
-    import os
-    from github_repo_auditor import automation_proposals as proposals
 
     parts = ("first", "second", "third")
     target = tmp_path.joinpath(*parts)
@@ -2874,7 +2825,6 @@ def test_directory_sync_failure_is_retried_for_existing_entries(
 def test_existing_receipt_retry_syncs_directory_after_uncertain_publish(
     monkeypatch, tmp_path
 ):
-    from github_repo_auditor import automation_proposals as proposals
 
     queue = _seed(tmp_path, status=STATUS_APPROVED)
     approved = load_proposals(queue)[0]
@@ -2906,7 +2856,6 @@ def test_existing_receipt_retry_syncs_directory_after_uncertain_publish(
 def test_absent_receipt_or_reservation_retry_syncs_directory(
     monkeypatch, tmp_path, operation
 ):
-    from github_repo_auditor import automation_proposals as proposals
 
     queue = _seed(tmp_path, status=STATUS_APPROVED)
     approved = load_proposals(queue)[0]
@@ -2962,7 +2911,6 @@ def _run_v7_fixture_cli():
 
 
 def test_unverified_platform_catalog_preview_shows_real_change(tmp_path, monkeypatch):
-    from types import SimpleNamespace
 
     from github_repo_auditor import automation_workflow, replacement_metadata
     from github_repo_auditor.portfolio_truth_reconcile import (
@@ -2970,13 +2918,18 @@ def test_unverified_platform_catalog_preview_shows_real_change(tmp_path, monkeyp
     )
     from github_repo_auditor.portfolio_truth_sources import bounded_proposal_discovery
 
-    workspace = tmp_path / "workspace"
-    project = workspace / "Local"
-    project.mkdir(parents=True)
-    (project / "README.md").write_text("Local project\n")
-    catalog = tmp_path / "catalog.yaml"
+    workspace, project, catalog = _local_catalog_fixture(tmp_path)
     queue = tmp_path / "pending-proposals.json"
-    _record_local_catalog(queue, project, catalog)
+    from github_repo_auditor.automation_proposals import prepare_proposals
+
+    proposal = _approved_catalog_fixture(
+        proposal_id="catalog-seed:Local",
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(project.resolve()),
+        local_project_identity=fixture_local_identity(str(project.resolve())),
+    )
+    queue.write_bytes(prepare_proposals([proposal]).payload)
     original = queue.read_bytes()
     with bounded_proposal_discovery():
         snapshot = build_portfolio_truth_snapshot(

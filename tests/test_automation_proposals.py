@@ -44,9 +44,25 @@ from github_repo_auditor.automation_proposals import (
 )
 from github_repo_auditor.portfolio_automation import AutomationCandidate
 
+from github_repo_auditor import automation_proposals as module
+
 pytestmark = pytest.mark.usefixtures("offline_github_identity")
 
 NOW = "2026-04-14T12:00:00+00:00"
+
+
+def _approved_context():
+    return AutomationProposal(
+        proposal_id="context-pr:owner/Repo",
+        action_type=ACTION_CONTEXT_PR,
+        display_name="Repo",
+        repo_full_name="owner/Repo",
+        description="d",
+        status=STATUS_APPROVED,
+        approved_by="operator",
+        approved_at=NOW,
+        github_repository_id="123",
+    )
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin inherited ACL fixture")
@@ -89,17 +105,7 @@ def test_case_variant_queue_paths_share_approval_and_reservation(
 ) -> None:
     queue = tmp_path / "pending-proposals.json"
     alternate = tmp_path / "PENDING-PROPOSALS.JSON"
-    proposal = AutomationProposal(
-        proposal_id="context-pr:owner/Repo",
-        action_type=ACTION_CONTEXT_PR,
-        display_name="Repo",
-        repo_full_name="owner/Repo",
-        description="d",
-        status=STATUS_APPROVED,
-        approved_by="operator",
-        approved_at=NOW,
-        github_repository_id="123",
-    )
+    proposal = _approved_context()
     save_proposals(queue, [proposal])
     if not alternate.exists() or not queue.samefile(alternate):
         pytest.skip("filesystem is case sensitive")
@@ -141,17 +147,7 @@ def test_reconciliation_withdrawal_stays_blocked_at_every_step(
     tmp_path: Path, retry: bool
 ) -> None:
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="context-pr:owner/Repo",
-        action_type=ACTION_CONTEXT_PR,
-        display_name="Repo",
-        repo_full_name="owner/Repo",
-        description="d",
-        status=STATUS_APPROVED,
-        approved_by="operator",
-        approved_at=NOW,
-        github_repository_id="123",
-    )
+    proposal = _approved_context()
     save_proposals(queue, [proposal])
     record_approval(queue, proposal)
     reserve_approval(queue, proposal)
@@ -201,17 +197,7 @@ def test_invalid_xdg_state_home_uses_stable_home_fallback(
 
 def test_custom_approval_state_root_supports_idempotent_record(tmp_path: Path) -> None:
     queue = tmp_path / "queue.json"
-    proposal = AutomationProposal(
-        proposal_id="context-pr:owner/Repo",
-        action_type=ACTION_CONTEXT_PR,
-        display_name="Repo",
-        repo_full_name="owner/Repo",
-        description="d",
-        status=STATUS_APPROVED,
-        approved_by="operator",
-        approved_at=NOW,
-        github_repository_id="123",
-    )
+    proposal = _approved_context()
     state = tmp_path / "isolated-state"
     record_approval(queue, proposal, state_root=state)
     record_approval(queue, proposal, state_root=state)
@@ -239,7 +225,6 @@ def test_regeneration_preserves_decisions_and_known_identity(
     tmp_path, monkeypatch, status, observable
 ):
     from dataclasses import replace
-    from github_repo_auditor import automation_proposals as module
 
     old, new = tmp_path / "old", tmp_path / "new"
     old.mkdir()
@@ -603,20 +588,9 @@ def test_require_approved_blocks_non_approved(status: str) -> None:
 
 
 def test_interrupted_withdrawal_cannot_replay_restored_queue(tmp_path, monkeypatch):
-    from github_repo_auditor import automation_proposals as module
 
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        proposal_id="context-pr:owner/Repo",
-        action_type=ACTION_CONTEXT_PR,
-        display_name="Repo",
-        repo_full_name="owner/Repo",
-        description="d",
-        status=STATUS_APPROVED,
-        approved_by="operator",
-        approved_at=NOW,
-        github_repository_id="123",
-    )
+    proposal = _approved_context()
     save_proposals(queue, [proposal])
     original = queue.read_bytes()
     record_approval(queue, proposal)

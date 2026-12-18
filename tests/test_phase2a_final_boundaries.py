@@ -25,6 +25,8 @@ from github_repo_auditor.queue_directory import (
 )
 from tests.phase2a_fixtures import identity
 
+from github_repo_auditor import automation_proposals as ap
+
 
 def _approved_context_proposal():
     return AutomationProposal(
@@ -151,7 +153,6 @@ def test_queue_directory_swap_cannot_reuse_or_revoke_approval(tmp_path, monkeypa
 def test_withdraw_retry_syncs_absence_without_recreating_authority(
     tmp_path, monkeypatch
 ):
-    from github_repo_auditor import automation_proposals as ap
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     queue = tmp_path / "pending-proposals.json"
@@ -179,7 +180,6 @@ def test_withdraw_retry_syncs_absence_without_recreating_authority(
 
 
 def test_replacement_cannot_release_original_reservation(tmp_path, monkeypatch):
-    from github_repo_auditor import automation_proposals as ap
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     out = tmp_path / "out"

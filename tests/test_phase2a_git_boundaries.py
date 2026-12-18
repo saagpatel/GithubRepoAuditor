@@ -8,6 +8,10 @@ import pytest
 from github_repo_auditor.automation_proposals import require_bound_queue_path
 from github_repo_auditor.producer_preflight import _git, _origin_repository
 
+import os
+from github_repo_auditor import producer_preflight as module
+from github_repo_auditor import replacement_metadata as metadata
+
 
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(
@@ -120,7 +124,6 @@ def test_canonical_producer_rejects_sha256_storage(tmp_path):
 
 
 def test_captured_index_rejects_gitlink_swap(tmp_path, monkeypatch):
-    import os
 
     repo = fixture_repo(tmp_path)
     index = repo / ".git/index"
@@ -149,7 +152,6 @@ def test_captured_index_rejects_gitlink_swap(tmp_path, monkeypatch):
 def test_head_switch_during_status_cannot_certify_old_commit(
     tmp_path, monkeypatch, currentness
 ):
-    from github_repo_auditor import producer_preflight as module
 
     repo = fixture_repo(tmp_path)
     first = git(repo, "rev-parse", "HEAD")
@@ -216,7 +218,6 @@ def test_producer_rejects_origin_transport_overrides(tmp_path, setting):
 def test_live_index_change_during_private_status_is_rejected(
     tmp_path, monkeypatch, currentness, split
 ):
-    from github_repo_auditor import producer_preflight as module
 
     repo = fixture_repo(tmp_path)
     git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -271,8 +272,6 @@ def test_live_index_change_during_private_status_is_rejected(
 def test_linux_policy_flags_refuse_replacement(tmp_path, monkeypatch, flags):
     from types import SimpleNamespace
 
-    from github_repo_auditor import replacement_metadata as metadata
-
     path = tmp_path / "queue.json"
     path.write_bytes(b"original")
     monkeypatch.setattr(metadata, "sys", SimpleNamespace(platform="linux"))
@@ -288,10 +287,7 @@ def test_linux_policy_flags_refuse_replacement(tmp_path, monkeypatch, flags):
 def test_linux_nodump_file_is_preserved(tmp_path):
     import array
     import fcntl
-    import os
     import struct
-
-    from github_repo_auditor import replacement_metadata as metadata
 
     path = tmp_path / "queue.json"
     path.write_bytes(b"original")

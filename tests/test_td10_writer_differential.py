@@ -180,10 +180,20 @@ def _evaluate(workspace: Path, saved_snapshot: Path, use_saved: bool) -> dict:
 def _run(
     source: Path, workspace: Path, saved_snapshot: Path, use_saved: bool = False
 ) -> dict:
+    command = [sys.executable, __file__]
+    if source == ROOT:
+        # The candidate uses the synthetic Linux transaction backend. The
+        # archived implementation runs unchanged in its own interpreter.
+        bootstrap = (
+            "from tests.phase2a_fixtures import install_child_synthetic_backend; "
+            "install_child_synthetic_backend(); "
+            "import runpy, sys; sys.argv = sys.argv[1:]; "
+            "runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+        command = [sys.executable, "-c", bootstrap, __file__]
     result = subprocess.run(
         [
-            sys.executable,
-            __file__,
+            *command,
             str(workspace),
             str(saved_snapshot),
             str(int(use_saved)),

@@ -58,10 +58,13 @@ def test_bound_cli_refusal_emits_no_digest(tmp_path, failure):
     script = """
 import os, sys
 from pathlib import Path
+fd, checkout, identity, failure = sys.argv[1:]
+sys.path.insert(0, checkout)
+from tests.phase2a_fixtures import install_child_synthetic_backend
+install_child_synthetic_backend()
 import requests
 from github_repo_auditor import cli, github_client, portfolio_truth_publish as publish
 
-fd, checkout, identity, failure = sys.argv[1:]
 os.dup2(int(fd), 3)
 publish._CONFIG_DIR = Path(checkout) / 'config'
 def request(self, url, *args, **kwargs):

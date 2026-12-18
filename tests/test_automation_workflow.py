@@ -60,6 +60,17 @@ from github_repo_auditor.portfolio_truth_types import (
     PortfolioTruthSnapshot,
 )
 
+import hashlib
+import os
+from tests.git_runner_fixtures import (
+    fake_push_remote_output,
+    workflow_private_index_result as private_index_result,
+    _fake_revision,
+)
+import stat
+import json
+import subprocess
+
 
 def execute_approved_proposals(**kwargs):
     # Synthetic snapshots have no catalog provenance; bind their fixture input.
@@ -79,69 +90,6 @@ def execute_approved_proposals(**kwargs):
     return _execute_approved_proposals(**kwargs)
 
 
-def private_index_result(args, overrides=None):
-    if args[:4] == ["git", "config", "--get-urlmatch", "credential.helper"] or args[
-        :4
-    ] == ["git", "config", "--get-all", "credential.helper"]:
-        return CommandResult(0, "osxkeychain\n")
-    if args == ["git", "config", "--get-regexp", r"^credential\."]:
-        return CommandResult(0, "credential.helper osxkeychain\n")
-    if args[:3] == ["git", "config", "--get-regexp"]:
-        return CommandResult(1)
-    if args[:3] == ["git", "ls-tree", "-z"]:
-        return CommandResult(0, "")
-    if args[:2] == ["git", "ls-tree"]:
-        return CommandResult(0, "AGENTS.md\0")
-    if args[:2] == ["git", "--git-dir"]:
-        if "init" in args:
-            return CommandResult(0)
-        args = ["git", *args[3:]]
-    if args[:2] == ["git", "check-attr"]:
-        names = args[args.index("--") + 1 :]
-        return CommandResult(
-            0, "".join(name + "\0filter\0unspecified\0" for name in names)
-        )
-    if args[:2] == ["git", "-c"] and "ls-remote" in args:
-        ref = args[-1]
-        return CommandResult(
-            0,
-            f"ref: {ref}\tHEAD\n"
-            + "a" * 40
-            + "\tHEAD\n"
-            + "a" * 40
-            + "\t"
-            + ref
-            + "\n",
-        )
-    if args[:1] != ["env"] or "git" not in args:
-        return None
-    index = args.index("git") + 1
-    while args[index : index + 1] == ["-c"]:
-        index += 2
-    command = args[index:]
-    overrides = overrides or {}
-    if command[0] == "commit-tree" and ("git", "commit") in overrides:
-        return overrides[("git", "commit")]
-    if command[0] == "diff" and ("git", "diff") in overrides:
-        return overrides[("git", "diff")]
-    if command[0] == "check-attr":
-        names = command[command.index("--") + 1 :]
-        return CommandResult(
-            0, "".join(name + "\0filter\0unspecified\0" for name in names)
-        )
-    if command[0] == "hash-object":
-        return CommandResult(0, "c" * 40 + "\n")
-    if command[0] == "diff":
-        return CommandResult(0, "AGENTS.md\0")
-    if command[0] == "write-tree":
-        return CommandResult(0, "a" * 40 + "\n")
-    if command[0] == "commit-tree":
-        return CommandResult(0, "b" * 40 + "\n")
-    if command[0] == "rev-parse":
-        return CommandResult(0, "c" * 40 + "\n")
-    return CommandResult(0)
-
-
 def fixture_local_identity(path):
     try:
         return local_project_identity(str(path))
@@ -154,18 +102,6 @@ pytestmark = pytest.mark.usefixtures("offline_github_identity")
 NOW = "2026-04-14T12:00:00+00:00"
 BASE_OID = "a" * 40
 COMMIT_OID = "b" * 40
-
-
-def _fake_revision(args):
-    if "--show-object-format=storage" in args:
-        return CommandResult(0, "sha1\n")
-    if "--git-path" in args:
-        return CommandResult(0, "/tmp/fixture-objects\n")
-    if args[-1] == "HEAD^{commit}":
-        return CommandResult(0, COMMIT_OID + "\n")
-    if args[-1] == COMMIT_OID + "^":
-        return CommandResult(0, BASE_OID + "\n")
-    return CommandResult(0, (BASE_OID + "\n") * 2)
 
 
 @pytest.fixture(autouse=True)
@@ -222,7 +158,7 @@ class FakeRunner:
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
+                fake_push_remote_output(args),
             )
         if args[:2] == ["git", "-c"] and "push" in args:
             return self._results.get(
@@ -439,7 +375,6 @@ def test_catalog_seed_rejects_case_equivalent_project_names(tmp_path: Path) -> N
 def test_deleted_queue_after_snapshot_never_dispatches_or_recreates(
     tmp_path: Path, monkeypatch, bound: bool
 ) -> None:
-    import hashlib
 
     queue = tmp_path / "pending-proposals.json"
     proposal = _proposal()
@@ -511,8 +446,6 @@ def test_catalog_seed_rejects_alias_used_by_another_project(
 def test_catalog_directory_sync_failure_leaves_approval_reserved(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import os
-    import stat
 
     queue = tmp_path / "pending-proposals.json"
     catalog = tmp_path / "catalog.yaml"
@@ -838,7 +771,6 @@ def test_slugged_proposal_does_not_fall_back_to_same_name_project(
 def test_private_approval_record_rejects_queue_target_and_id_rewrite(
     tmp_path: Path,
 ) -> None:
-    import json
 
     proposals_path = tmp_path / "pending-proposals.json"
     _write(proposals_path, _proposal())
@@ -863,7 +795,6 @@ def test_private_approval_record_rejects_queue_target_and_id_rewrite(
 def test_catalog_receipt_rejects_slug_to_same_text_name_lookup(
     tmp_path: Path,
 ) -> None:
-    import json
 
     proposals_path = tmp_path / "pending-proposals.json"
     approved = _proposal(action_type=ACTION_CATALOG_SEED)
@@ -930,7 +861,6 @@ def test_catalog_apply_requires_unique_approved_catalog_key(
 def test_tampered_approval_isolated_from_valid_proposal_in_same_batch(
     tmp_path: Path,
 ) -> None:
-    import json
 
     proposals_path = tmp_path / "pending-proposals.json"
     _write(
@@ -962,7 +892,6 @@ def test_tampered_approval_isolated_from_valid_proposal_in_same_batch(
 def test_duplicate_queue_ids_rejected_before_any_effect_or_reservation(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import hashlib
     from github_repo_auditor.automation_executor import ExecutionResult
 
     queue = tmp_path / "pending-proposals.json"
@@ -1124,7 +1053,6 @@ def test_apply_refuses_to_replace_queue_entry_swapped_for_symlink(
 def test_apply_preserves_in_place_queue_edit_during_dispatch(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import json
     from github_repo_auditor.automation_executor import ExecutionResult
 
     queue = tmp_path / "pending-proposals.json"
@@ -1195,7 +1123,6 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
 
 
 def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> None:
-    import subprocess
 
     (tmp_path / "MyRepo").mkdir()
     queue = tmp_path / "pending-proposals.json"
@@ -1225,7 +1152,7 @@ def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> No
         if args[:2] == ["git", "-c"] and args[-2:] == ["remote", "-v"]:
             return CommandResult(
                 0,
-                f"ghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (fetch)\nghra-approved-push\t{next(arg.split('=', 1)[1] for arg in args if arg.startswith('remote.ghra-approved-push.url='))} (push)\n",
+                fake_push_remote_output(args),
             )
         if args[:3] == ["git", "remote", "get-url"]:
             return CommandResult(0, "https://github.com/owner/MyRepo.git\n")
@@ -1251,7 +1178,6 @@ def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> No
 
 
 def test_expected_queue_digest_is_validated_before_dispatch(tmp_path: Path) -> None:
-    import hashlib
 
     queue = tmp_path / "pending-proposals.json"
     (tmp_path / "MyRepo").mkdir()
@@ -1290,7 +1216,6 @@ def test_digest_bound_run_reports_existing_reservation_without_mutation(
     monkeypatch,
     dry_run: bool,
 ) -> None:
-    import hashlib
 
     queue = tmp_path / "pending-proposals.json"
     proposal = _proposal(action_type=ACTION_CATALOG_SEED)
@@ -1321,7 +1246,6 @@ def test_digest_bound_run_reports_existing_reservation_without_mutation(
 def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import os
 
     (tmp_path / "MyRepo").mkdir()
     queue = tmp_path / "pending-proposals.json"
@@ -1605,8 +1529,6 @@ def test_queue_symlink_cannot_bind_approval(tmp_path: Path) -> None:
 def test_fifo_catalog_rejected_without_consuming_approval(
     tmp_path: Path, dry_run: bool
 ) -> None:
-    import os
-    import subprocess
     import sys
 
     queue = tmp_path / "pending-proposals.json"
@@ -1621,6 +1543,8 @@ def test_fifo_catalog_rejected_without_consuming_approval(
     code = """
 import sys
 from pathlib import Path
+from tests.phase2a_fixtures import install_child_synthetic_backend
+install_child_synthetic_backend()
 sys.path.insert(0, sys.argv[1])
 from test_automation_workflow import _project, _snapshot, FakeRunner, execute_approved_proposals, NOW
 queue, catalog, root = map(Path, sys.argv[2:5])
@@ -1695,7 +1619,6 @@ def test_waiting_queue_lock_rejects_retargeted_entry(
     tmp_path: Path, monkeypatch
 ) -> None:
     import fcntl
-    import os
     from threading import Event
 
     queue = tmp_path / "queue.json"
@@ -1827,7 +1750,6 @@ def test_execute_skips_proposal_with_no_matching_project(tmp_path: Path) -> None
 
 
 def test_context_render_ignores_untracked_stack_signals(tmp_path):
-    import subprocess
     from dataclasses import replace
 
     from github_repo_auditor.automation_executor import (
@@ -1927,7 +1849,6 @@ def test_read_only_queue_refuses_apply_before_dispatch(tmp_path):
 
 
 def test_writable_linked_queue_refuses_apply_before_dispatch(tmp_path):
-    import os
 
     queue = tmp_path / "pending-proposals.json"
     _write(queue, _proposal())
@@ -1944,8 +1865,6 @@ def test_writable_linked_queue_refuses_apply_before_dispatch(tmp_path):
 def test_direct_context_writer_creates_private_file_and_preserves_existing_mode(
     tmp_path,
 ):
-    import os
-    import stat
 
     from github_repo_auditor.portfolio_context_recovery import (
         write_managed_context_block,

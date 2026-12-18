@@ -1044,7 +1044,6 @@ def test_discovery_observes_conflicting_full_clones_without_count_inflation(
 def test_remote_observation_keeps_identity_with_partial_clone_filter(
     tmp_path, filtered_origin
 ):
-    import subprocess
 
     from github_repo_auditor.portfolio_truth_sources import _git_remote_observation
 
@@ -1067,7 +1066,6 @@ def test_remote_observation_keeps_identity_with_partial_clone_filter(
 
 
 def test_remote_observation_handles_local_remote_with_spaces(tmp_path):
-    import subprocess
 
     from github_repo_auditor.portfolio_truth_sources import _git_remote_observation
 

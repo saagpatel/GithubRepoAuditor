@@ -1700,10 +1700,16 @@ def _recover_interrupted_publication_impl(
                 [entry[0] for entry in validated], output_dir, workspace, contract
             )
     mutated = False
+    final_bindings = []
     try:
         for target, staged, backup, row, action in validated:
             require_refresh_directory()
             if version3:
+                from github_repo_auditor.refresh_directory import (
+                    publication_file_identity,
+                )
+
+                previous_identity = publication_file_identity(target)
                 observed_action = _bound_recovery_action(
                     row, target, staged, backup, version4=version4
                 )
@@ -1714,12 +1720,13 @@ def _recover_interrupted_publication_impl(
                 if action == "remove":
                     publication_unlink(target)
                     mutated = True
+                    final_bindings.append((target, None, None, None))
                 elif action == "restore":
                     from github_repo_auditor.refresh_directory import (
                         restore_verified_backup,
                     )
 
-                    restore_verified_backup(
+                    identity, access = restore_verified_backup(
                         backup,
                         target,
                         fingerprint=row["backup_identity"],
@@ -1730,7 +1737,23 @@ def _recover_interrupted_publication_impl(
                         ),
                     )
                     mutated = True
+                    final_bindings.append(
+                        (target, identity, access, row["backup_sha256"])
+                    )
                     _fsync_directory(backup.parent)
+                else:
+                    final_bindings.append(
+                        (
+                            target,
+                            previous_identity,
+                            row.get("backup_access_sha256")
+                            if previous_identity is not None
+                            else None,
+                            row.get("backup_sha256")
+                            if previous_identity is not None
+                            else None,
+                        )
+                    )
                 if action != "none":
                     _fsync_directory(target.parent)
                 if backup is not None:
@@ -1755,6 +1778,25 @@ def _recover_interrupted_publication_impl(
             staged_paths.append(staged)
             _fsync_directory(target.parent)
 
+        # Verify the entire restored group before retiring its recovery authority.
+        # A later restore may have raced an edit to an earlier target.
+        if version3:
+            from github_repo_auditor.refresh_directory import (
+                publication_access_fingerprint,
+                publication_file_identity,
+            )
+
+            for target, identity, access, digest in final_bindings:
+                if publication_file_identity(target) != identity:
+                    raise PortfolioTruthPublishError(
+                        "Restored target identity changed."
+                    )
+                if identity is not None and (
+                    publication_access_fingerprint(target) != access
+                    or hashlib.sha256(publication_read(target)).hexdigest() != digest
+                    or publication_file_identity(target) != identity
+                ):
+                    raise PortfolioTruthPublishError("Restored target content changed.")
         _cleanup_publish_transaction(journal_path, staged_paths, backup_paths)
     except (OSError, ValueError, PortfolioTruthPublishError) as error:
         if mutated and refresh_directory() is not None:

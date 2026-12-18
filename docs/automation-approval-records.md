@@ -38,12 +38,17 @@ JSON on stderr containing `proposal_id`, `repo_full_name`,
 matching marker before recording the approval. Missing evidence after a save
 requires reconciliation.
 
-A successful single-target preview emits `GHRA_PLAN_V1 <sha256>` on stderr.
+A successful actionable bound single-target preview on a verified backend emits
+`GHRA_PLAN_V1 <sha256>` on stderr. Linux informational previews do not read
+receipts or emit a plan digest.
 The plan binds the destination, base, rendered bytes and publication metadata,
 or the catalog identity and proposed bytes. Bound apply requires
 `--expected-plan-sha256` and refuses a changed plan. Multiple-target previews
 are informational. Already-current content is skipped without reservation or a
-plan marker. Standalone CLI calls retain their local approval gates.
+plan marker. Standalone CLI calls retain their local approval gates. Direct execution pins
+the queue directory at entry. Unsupported queue contracts and unknown fields
+are refused before a write. Context previews validate the same pinned tree and
+local publication prerequisites as applies.
 
 Context publication renders from the pinned Git tree, checks the local tracking
 default and advertised remote base, and commits only the managed file in a
@@ -125,6 +130,10 @@ API origin and reject redirects. Bound report outputs are staged privately and
 published through pinned directories. SQLite publication requires a closed
 database without sidecar files.
 
+Bound live report and truth operations use a non-refreshing credential lookup
+when no token is supplied and refuse unavailable credentials or stale fallback
+data. Bound burndown reads the digest-verified local GHAS artifact.
+
 The directory identity includes its native creation time. The process pins the
 directory and checks its name and identity before output operations. Truth
 publication also pins the workspace directory, using descriptor-relative I/O
@@ -142,17 +151,6 @@ not use this exit.
 Bound history updates validate the existing index before replacing the archive
 and stage both files before publication. Burndown outputs are also staged
 together. A partial output sequence requires reconciliation.
-
-Legacy proposal rows may omit the local path, local identity and GitHub
-repository ID. Explicit approval requires fresh evidence where applicable.
-An existing receipt that cannot be verified against its subject requires
-operator reconciliation.
-
-Direct workflow execution pins the queue directory at entry. Bound callers
-provide the output identity, queue and truth digests, and the reviewed plan
-digest for apply. Standalone execution remains available without these bindings. Unsupported
-queue contracts and unknown fields are refused before a write. Context previews
-validate the same pinned tree and local publication prerequisites as applies.
 
 ### Private publication stages and recovery
 

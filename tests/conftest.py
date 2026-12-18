@@ -226,7 +226,6 @@ def synthetic_replacement_backend(request, monkeypatch):
     Production Linux writes remain disabled. Native refusal tests bypass this
     fixture, and Darwin tests use the real descriptor APIs.
     """
-    import os
     import sys
 
     if (
@@ -237,21 +236,12 @@ def synthetic_replacement_backend(request, monkeypatch):
                 "test_restricted_attribute_listing_grants_no_authority",
                 "test_mode_is_part_of_metadata_fingerprint",
                 "test_unverified_platform_",
+                "test_unverified_preview_",
                 "test_linux_",
             )
         )
     ):
         return
-    from github_repo_auditor import replacement_metadata as metadata
+    from tests.phase2a_fixtures import install_synthetic_replacement_backend
 
-    def attributes(_libc, fd):
-        return {os.fsencode(key): os.getxattr(fd, key) for key in os.listxattr(fd)}
-
-    def copy_attributes(source, destination):
-        for key, value in attributes(None, source).items():
-            os.setxattr(destination, key, value)
-
-    monkeypatch.setattr(metadata, "require_verified_replacement_support", lambda: None)
-    monkeypatch.setattr(metadata, "_darwin_acl_bytes", lambda *_: None)
-    monkeypatch.setattr(metadata, "_darwin_xattrs", attributes)
-    monkeypatch.setattr(metadata, "_copy_darwin_attributes", copy_attributes)
+    install_synthetic_replacement_backend(monkeypatch)

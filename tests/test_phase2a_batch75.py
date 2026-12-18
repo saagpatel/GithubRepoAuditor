@@ -11,6 +11,12 @@ from github_repo_auditor.ghas_alert_details import (
 from tests.phase2a_fixtures import clean_code_and_secret
 from tests.streaming_fixture import prepared_get, stream_response
 
+import subprocess
+from github_repo_auditor import portfolio_truth_publish as publish
+from github_repo_auditor import refresh_directory as refresh
+import json
+from pathlib import Path
+
 
 def test_all_alert_families_use_exact_immutable_id_even_when_empty():
     calls = []
@@ -105,11 +111,8 @@ def test_contradictory_alert_repository_and_duplicate_persisted_ids_refused():
 
 @pytest.mark.parametrize("edit_phase", ["staging", "discovery"])
 def test_markdown_edits_are_preserved(tmp_path, monkeypatch, edit_phase):
-    import subprocess
     from datetime import datetime, timezone
 
-    from github_repo_auditor import portfolio_truth_publish as publish
-    from github_repo_auditor import refresh_directory as refresh
     from github_repo_auditor.local_identity import local_project_identity
 
     workspace, output = tmp_path / "workspace", tmp_path / "output"
@@ -174,10 +177,7 @@ def test_markdown_edits_are_preserved(tmp_path, monkeypatch, edit_phase):
 @pytest.mark.parametrize("family", ["dependabot", "code_scanning", "secret_scanning"])
 def test_bound_burndown_refuses_each_unavailable_family(tmp_path, monkeypatch, family):
     import hashlib
-    import json
-    from pathlib import Path
 
-    from github_repo_auditor import refresh_directory as refresh
     from github_repo_auditor.app.security_modes import run_security_burndown_mode
     from github_repo_auditor.local_identity import local_project_identity
 
@@ -223,9 +223,7 @@ def test_bound_burndown_refuses_each_unavailable_family(tmp_path, monkeypatch, f
 
 def test_installed_report_cannot_adopt_editor_inode(tmp_path, monkeypatch):
     import os
-    from pathlib import Path
 
-    from github_repo_auditor import refresh_directory as refresh
     from github_repo_auditor.local_identity import local_project_identity
 
     monkeypatch.chdir(tmp_path)
@@ -257,10 +255,7 @@ def test_installed_report_cannot_adopt_editor_inode(tmp_path, monkeypatch):
 def test_journal_recovers_with_equivalent_output_paths(
     tmp_path, monkeypatch, writer_absolute, reader_absolute, layout
 ):
-    from pathlib import Path
 
-    from github_repo_auditor import portfolio_truth_publish as publish
-    from github_repo_auditor import refresh_directory as refresh
     from github_repo_auditor.local_identity import local_project_identity
 
     out = tmp_path / "out"
@@ -328,7 +323,6 @@ def test_journal_recovers_with_equivalent_output_paths(
 
 
 def test_isolated_git_publication_disables_redirects(tmp_path):
-    import subprocess
 
     from github_repo_auditor.automation_executor import _push_git_prefix
 
@@ -346,9 +340,7 @@ def test_isolated_git_publication_disables_redirects(tmp_path):
 def test_group_preserves_edited_first_output_and_reports_uncertainty(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path
 
-    from github_repo_auditor import refresh_directory as refresh
     from github_repo_auditor.local_identity import local_project_identity
 
     monkeypatch.chdir(tmp_path)
@@ -377,7 +369,6 @@ def test_group_preserves_edited_first_output_and_reports_uncertainty(
 
 @pytest.mark.parametrize("hide", ["true", "false", None])
 def test_secret_pagination_requires_hidden_secrets(hide):
-    import json
 
     calls = []
 
