@@ -26,17 +26,6 @@ from github_repo_auditor.queue_directory import (
 from tests.phase2a_fixtures import identity
 
 
-@pytest.mark.parametrize(
-    "key,value",
-    [
-        ("GIT_CONFIG_GLOBAL", os.devnull),
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_CONFIG_COUNT", "0"),
-        ("GIT_SSH_COMMAND", "false"),
-        ("GIT_SSH_VARIANT", "ssh"),
-        ("GIT_NO_REPLACE_OBJECTS", "1"),
-    ],
-)
 def _approved_context_proposal():
     return AutomationProposal(
         "p",
@@ -51,6 +40,17 @@ def _approved_context_proposal():
     )
 
 
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("GIT_CONFIG_GLOBAL", os.devnull),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_COUNT", "0"),
+        ("GIT_SSH_COMMAND", "false"),
+        ("GIT_SSH_VARIANT", "ssh"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ],
+)
 def test_source_overrides_are_rejected(monkeypatch, key, value):
     monkeypatch.setenv(key, value)
     with pytest.raises(ValueError, match="environment overrides"):
