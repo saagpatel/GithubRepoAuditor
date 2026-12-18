@@ -11,16 +11,11 @@ import pytest
 from github_repo_auditor import automation_proposals as proposals
 from github_repo_auditor import automation_workflow as workflow
 from github_repo_auditor import portfolio_truth_publish as publish
-from github_repo_auditor.local_identity import local_project_identity
 from github_repo_auditor.refresh_directory import (
     pin_refresh_directory,
     write_refresh_text,
 )
-
-
-def identity_arg(path):
-    identity = local_project_identity(str(path.resolve()))
-    return ":".join(str(identity[key]) for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import identity as identity_arg
 
 
 def approved():
@@ -278,6 +273,7 @@ def test_ssh_overrides_block_both_producer_and_discovery(
 ):
     import os
     import subprocess
+
     from github_repo_auditor.portfolio_truth_sources import (
         _bounded_remote_identities,
         bounded_proposal_discovery,
@@ -299,11 +295,12 @@ def test_ssh_overrides_block_both_producer_and_discovery(
 
     git("init")
     git("remote", "add", "origin", "git@github.com:owner/Repo.git")
-    assert _origin_repository(repo) == "owner/Repo"
+    with pytest.raises(ValueError, match="Unsupported"):
+        _origin_repository(repo)
     with bounded_proposal_discovery():
-        assert _bounded_remote_identities(repo) == ("owner/repo",)
+        assert _bounded_remote_identities(repo) is None
     git("config", "--local", setting, "fixture")
-    with pytest.raises(ValueError, match="SSH"):
+    with pytest.raises(ValueError):
         _origin_repository(repo)
     with bounded_proposal_discovery():
         assert _bounded_remote_identities(repo) is None
@@ -312,7 +309,9 @@ def test_ssh_overrides_block_both_producer_and_discovery(
 @pytest.mark.parametrize(
     "option", ["writeback_apply", "notion_sync", "token", "output_dir"]
 )
-def test_bound_config_cannot_add_authority(tmp_path, monkeypatch, option):
+def test_bound_config_cannot_add_authority(
+    tmp_path, monkeypatch, option, bind_fixture_snapshot
+):
 
     monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
     out = tmp_path / "output"
@@ -329,6 +328,7 @@ def test_bound_config_cannot_add_authority(tmp_path, monkeypatch, option):
         "github_repo_auditor.portfolio_truth_publish._CONFIG_DIR", config_dir
     )
     monkeypatch.setenv("GHRA_PRODUCER_REPO_ROOT", str(checkout))
+    bind_fixture_snapshot(checkout)
     monkeypatch.chdir(out)
     monkeypatch.setattr(
         sys,
@@ -599,8 +599,8 @@ def test_workspace_replacement_never_redirects_publication_or_recovery(
 ):
     from github_repo_auditor.refresh_directory import (
         pin_refresh_workspace,
-        publication_replace,
         publication_read,
+        publication_replace,
     )
 
     out = tmp_path / "output"
@@ -686,3 +686,38 @@ def _run_v7_fixture_cli():
             argv += ["--expected-plan-sha256", "0" * 64]
     sys.argv = argv
     main()
+
+
+def test_bounded_display_requires_root_and_ssh_is_manual(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    from github_repo_auditor.portfolio_truth_sources import _bounded_remote_observation
+
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:owner/Repo.git",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    remotes, observed, has_remotes, identities = _bounded_remote_observation(repo)
+    assert remotes == [("origin", "owner/Repo")]
+    assert not observed and has_remotes and not identities
+    nested = repo / "nested"
+    nested.mkdir()
+    assert _bounded_remote_observation(nested) == ([], False, False, ())

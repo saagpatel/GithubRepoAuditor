@@ -49,7 +49,7 @@ def bounded_proposal_discovery():
 
 def _discovery_run(args, **kwargs):
     if _BOUNDED_DISCOVERY.get():
-        require_unsuppressed_source_git()
+        source_env = require_unsuppressed_source_git()
         if args[0] != "git":
             raise ValueError("Unexpected discovery command.")
         args = [
@@ -62,7 +62,7 @@ def _discovery_run(args, **kwargs):
             "log.showSignature=false",
             *args[1:],
         ]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = {k: v for k, v in source_env.items() if not k.startswith("GIT_")}
         env.update(
             GIT_OPTIONAL_LOCKS="0",
             GIT_NO_LAZY_FETCH="1",
@@ -1360,16 +1360,13 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
 
     # Computed once; ``last_commit_at`` is the only field the git-log probe below
     # can refine, so every error path returns this base unchanged.
-    remotes, remote_observed, has_remotes = _git_remote_observation(project_path)
-    identities = tuple(sorted({slug.casefold() for _, slug in remotes}))
-    if _BOUNDED_DISCOVERY.get() and remote_observed:
-        complete_identities = _bounded_remote_identities(project_path)
-        if complete_identities is None:
-            remote_observed = False
-        else:
-            identities = complete_identities
-            if bool(identities) != has_remotes:
-                remote_observed = False
+    if _BOUNDED_DISCOVERY.get():
+        remotes, remote_observed, has_remotes, identities = _bounded_remote_observation(
+            project_path, bare=bare
+        )
+    else:
+        remotes, remote_observed, has_remotes = _git_remote_observation(project_path)
+        identities = tuple(sorted({slug.casefold() for _, slug in remotes}))
     base = {
         "has_git": True,
         "last_commit_at": None,
@@ -1645,40 +1642,100 @@ def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
     return _git_remote_observation(project_path)[0]
 
 
-def _bounded_remote_identities(project_path: Path) -> tuple[str, ...] | None:
+def _bounded_remote_observation(project_path: Path, *, bare: bool = False):
     from github_repo_auditor.git_transport_identity import (
+        _bounded_output,
         github_transport_slug,
         observe_remote_transports,
+        verified_git_root,
     )
 
-    def read(*args: str) -> tuple[int, bytes]:
-        result = _discovery_run(
-            ["git", "-C", str(project_path), *args],
-            capture_output=True,
-            text=False,
-            timeout=5,
-            check=False,
-        )
-        return result.returncode, result.stdout
-
     try:
-        remotes = observe_remote_transports(read)
-        return tuple(
+        transports = observe_remote_transports(project_path, timeout=5, bare=bare)
+        remotes = [
+            (name, github_transport_slug(url))
+            for name, remote in transports.items()
+            for url in remote.fetch
+        ]
+        identities = tuple(
             sorted(
                 {
                     github_transport_slug(url).casefold()
-                    for remote in remotes.values()
+                    for remote in transports.values()
                     for url in (*remote.fetch, *remote.push)
                 }
             )
         )
+        return remotes, True, bool(transports), identities
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
-        return None
+        pass
+
+    # SSH is display-only. The shared root proof must succeed before and
+    # after observing it; unsupported transports never establish authority.
+    try:
+        with verified_git_root(project_path, timeout=5, bare=bare):
+            env = {
+                k: v
+                for k, v in require_unsuppressed_source_git().items()
+                if not k.startswith("GIT_")
+            }
+            env.update(
+                GIT_CEILING_DIRECTORIES=str(project_path.parent),
+                GIT_NO_REPLACE_OBJECTS="1",
+                GIT_NO_LAZY_FETCH="1",
+                GIT_ALLOW_PROTOCOL="",
+                GIT_OPTIONAL_LOCKS="0",
+            )
+            prefix = [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "log.showSignature=false",
+                "-C",
+                str(project_path),
+            ]
+            code, data = _bounded_output(
+                [*prefix, "remote", "-v"], env, max_bytes=65536, timeout=5
+            )
+            if code:
+                raise ValueError("Git observation unavailable.")
+            output = data.decode("utf-8")
+            remotes, complete, has_remotes = _parse_remote_observation(output)
+            ssh_only = all(
+                re.fullmatch(
+                    r"[^\t]+\t(?:ssh://git@github\.com/|git@github\.com:)"
+                    r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+ \((?:fetch|push)\)",
+                    line,
+                    re.IGNORECASE,
+                )
+                for line in output.splitlines()
+            )
+            if not complete or not ssh_only:
+                remotes = []
+        return remotes, False, has_remotes, ()
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return [], False, False, ()
+
+
+def _bounded_remote_identities(project_path: Path, *, bare: bool = False):
+    _, observed, _, identities = _bounded_remote_observation(project_path, bare=bare)
+    return identities if observed else None
 
 
 def _git_remote_observation(
     project_path: Path,
 ) -> tuple[list[tuple[str, str]], bool, bool]:
+    if _BOUNDED_DISCOVERY.get():
+        remotes, observed, has_remotes, _ = _bounded_remote_observation(
+            project_path,
+            bare=_is_bare_repository_root(project_path)
+            if not os.path.lexists(project_path / ".git")
+            else False,
+        )
+        return remotes, observed, has_remotes
     try:
         result = _discovery_run(
             ["git", "-C", str(project_path), "remote", "-v"],
@@ -1692,15 +1749,18 @@ def _git_remote_observation(
 
     if result.returncode != 0:
         return [], False, False
+    return _parse_remote_observation(result.stdout)
 
+
+def _parse_remote_observation(output: str) -> tuple[list[tuple[str, str]], bool, bool]:
     seen: set[tuple[str, str]] = set()
     remotes: list[tuple[str, str]] = []
     complete = True
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
         remote_name, separator, remainder = line.partition("\t")
         match = re.fullmatch(r"(.+) \((fetch|push)\)(?: \[[^\]\r\n]+\])?", remainder)
         if not separator or not remote_name or match is None:
-            return [], False, bool(result.stdout.strip())
+            return [], False, bool(output.strip())
         if match.group(2) != "fetch":
             continue
         full_name = _extract_github_full_name(match.group(1))
@@ -1723,7 +1783,7 @@ def _git_remote_observation(
             continue
         seen.add(key)
         remotes.append((remote_name, full_name))
-    return remotes, complete, bool(result.stdout.strip())
+    return remotes, complete, bool(output.strip())
 
 
 def _select_portfolio_identity_remote(

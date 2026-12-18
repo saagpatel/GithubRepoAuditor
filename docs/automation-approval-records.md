@@ -1,139 +1,73 @@
 # Bounded automation approval records
 
-Approved proposals are bound to a separate local receipt under
+An approved proposal requires a private receipt under
 `$XDG_STATE_HOME/github-repo-auditor/approvals` (default
-`~/.local/state/github-repo-auditor/approvals`). The receipt stores
-`proposal_id`, physical output directory identity, and a `subject` digest binding the canonical queue path,
-proposal identifier, action, repository target, operator label and approval
-time. Verification requires the corresponding queue record. Catalog approvals
-also bind the canonical catalog destination selected by `--catalog` (or its
-default); supply the same destination when verifying or executing. Older
-name-only catalog proposals also bind the canonical local project path. Run
-`--reject-proposal ID` to withdraw an existing approval, then
-`--propose-automation` to regenerate a moved or legacy name-only entry as pending. Then
-review the displayed path and approve again. A different workspace or a newly
-discovered remote cannot reuse that approval. Local Git projects require a
-successful remote enumeration with no remotes and a single observed worktree.
-Older catalog receipts without matching subjects require fresh approval.
-The receipt is created exclusively
-with mode `0600` inside a
-mode `0700` directory. Approval state with ACLs or unsafe ownership or permissions
-is refused. Apply checks the receipt before dispatch and reserves it
-once. An existing reservation means reconcile the prior result before retrying.
+`~/.local/state/github-repo-auditor/approvals`). The receipt binds the queue
+path and physical directory, proposal, action, target, operator label and time.
+Catalog approvals also bind the canonical catalog path. Local catalog proposals
+bind the canonical project path and identity. Receipts use private directories
+and files. Unsafe ownership, permissions, ACLs or links are refused.
 
-Queue entries marked approved before this feature have no receipt. Run
-`--approve-proposal ID` again to create a fresh receipt. Rejecting a proposal
-removes its approval receipt. `--reject-proposal ID` can reject a pending item
-or withdraw an approved item whose reservation has not started. If apply has
-reserved the approval, rejection is refused until the uncertain outcome is
-reconciled. Reapproving an executed proposal is not allowed by the queue
-transition rules.
+The receipt protects against queue-only edits and accidental replay. It is local
+operator-owned state. The `approved_by` label is caller-provided and does not
+authenticate the operator. A hostile process running as the same user is outside
+this trust model.
 
-The `--expected-proposals-sha256 HEX` and `--expected-output-identity DEV:INO:BIRTH_NS` options together bind exactly one of
-`--execute-proposals`, `--approve-proposal ID`, or `--reject-proposal ID` to
-the exact lowercase SHA-256 of the raw `pending-proposals.json` bytes and its
-canonical physical directory. The identity uses canonical decimal device,
-inode and native creation-time nanoseconds. The directory descriptor is held
-through queue reads, locking, replacement and sync. A changed directory is
-refused. Existing conflicting receipts or reservations remain in place for
-operator reconciliation. Legacy unbound reservations require manual reconciliation. Triage
-checks and parses the bytes under the queue lock before changing any receipt
-or queue entry. The CLI checks and parses execution input before the no-approved early return or
-portfolio snapshot build. Apply then reads the queue under its canonical lock,
-checks the digest again, and parses and dispatches that same byte snapshot.
-Dry-run checks and parses the exact bytes before previewing. Missing,
-malformed, stale, or non-lowercase digest-bound input exits unsuccessfully
-before dispatch; any failed or uncertain proposal also returns a nonzero exit.
-Pre-dispatch queue input rejection returns exit 78 with the exact stderr line
-`GHRA_PROPOSAL_DIGEST_REJECTED_V1`. Clients must require both signals to identify
-that result; other failures may follow a mutation.
-Queue input is limited to 16 MiB. Duplicate JSON keys at any depth and malformed
-present repository IDs are refused before any queue or receipt changes. An
-absent or empty legacy ID remains readable and withdrawable.
-The exact serialized output is subject to the same limit before replacement.
-Approval and execution check projected queue capacity before consuming authority.
-Approval and rejection cannot be combined with `--dry-run`.
-Callers that omit the digest retain the local CLI's existing approval and
-reservation gates.
+Use `--reject-proposal ID` to withdraw an unused approval. A reserved approval
+cannot be withdrawn until its outcome is reconciled. Regenerate moved or legacy
+name-only catalog proposals with `--propose-automation`, review their paths and
+approve again. Legacy rows may omit the local path, local identity or GitHub ID.
+Fresh approval requires the applicable identity. Preserve conflicting receipts
+for operator reconciliation.
 
-Proposal discovery verifies receipts first and observes Git topology without
-running worktree status, hooks, filesystem monitors, or Git transports. Worktree
-dirtiness remains unknown. Only the proposal workflow may use this observation
-for a single checkout; other writers require their normal authority evidence.
-Multiple checkouts with unknown worktree state remain blocked. Context output
-is rendered from the pinned Git tree and publication verifies the repository and
-base before reserving the approval. Git environment overrides are refused.
+## Bound proposal actions
 
-Deploy the producer with digest-bound proposal actions v9 before a client that
-uses the flag. The CLI help advertises this marker for capability detection;
-older producers must not be used for bound actions. Context PRs bind the
-approved GitHub repository and explicitly select github.com for PR creation. The checkout must
-match the approved origin's local remote-tracking default branch. The executor
-renders from that base in a private directory and Git index, creates a commit
-with an explicit parent, and pushes the verified commit OID. The operator's
-checkout and branch are left untouched. Apply verifies the default branch OID
-and HEAD symbolic reference advertised by the approved remote before reserving
-the approval and pushing. Rendering reads verified Git blobs with replacement
-objects disabled; repositories using content filters on inputs are refused.
-After a successful durable digest-bound context approval, stderr contains one
-`GHRA_APPROVAL_V1 ` line followed by compact JSON with `proposal_id`,
-`repo_full_name`, `github_repository_id` and `source_sha256`. The hash is
-the verified input queue digest. The fields come from the exact saved approval.
-Consumers must require a successful exit and a matching marker before recording
-approval evidence. Missing output after a committed save requires reconciliation.
-Every bound proposal action requires `--expected-truth-sha256` alongside the
-queue digest and output identity. The producer verifies the exact displayed
-truth bytes through the pinned directory before effects. A successful single-target
-preview emits one `GHRA_PLAN_V1 <sha256>` line on stderr. The plan binds the
-resolved destination, base and rendered content, plus publication metadata or
-the catalog identity and proposed bytes. Bound apply requires
-`--expected-plan-sha256` from that preview and refuses a changed plan before
-writing. Multiple-target previews are informational and emit no plan marker.
-The push uses an empty expected OID lease so it cannot update an existing
-remote branch, and requires Git to report creation of the exact new ref before
-opening a PR. A failed preparation leaves the approval available for retry.
-An already-current context file is skipped without reserving approval or
-emitting a plan. Bound apply requires a fresh actionable preview.
-If a push or PR may have taken effect, the producer exits 80 with
-`GHRA_PROPOSAL_OUTCOME_UNCERTAIN_V1` on stderr and retains the reservation.
-Reconcile the remote state before any further attempt.
-Context inputs come from the tracked base. The checkout's top-level context
-filenames are checked without opening those files. Publication uses separate bare Git metadata with no checkout
-configuration. Automatic publication requires a canonical GitHub HTTPS origin
-for both fetch and push. SSH and noncanonical destinations require manual
-handling because SSH configuration can redirect a matching hostname. HTTPS requires one
-explicit supported credential helper (osxkeychain or gh auth git-credential).
-Other helper configurations, credential settings, custom SSH commands or variants,
-SSH environment overrides, Git protocol policies and environment overrides, and
-Git HTTP transport configuration are refused. Source inspection rejects
-inherited Git overrides, including configuration suppression and SSH overrides.
-SSH origin inspection also refuses effective core.sshCommand and ssh.variant
-settings. Preview checks the same local publication prerequisites without
-contacting a provider or invoking a credential helper.
-Preparation disables Git hooks and filesystem monitors. A checkout-only primary
-context filename that differs from the pinned tree is refused; refresh the proposal.
-Stack and context quality for rendering are derived from the pinned tree. The tracking ref may be
-stale, so refresh it through the normal repository workflow before applying.
-Context writes refuse linked files, update only the managed file in the private
-index, and check staged and committed
-paths before pushing. Catalog updates
-serialize on the canonical catalog path and replace the file atomically.
-Catalog edits preserve unrelated bytes and comments. Unsupported YAML layouts
-require manual handling. An already satisfied seed leaves the catalog unchanged
-and does not reserve approval.
-Writers outside that lock are checked by file identity and digest before
-reservation and replacement. An external writer can still race the final
-check and rename; coordinate edits with the operator during apply.
+`--expected-proposals-sha256 HEX` and `--expected-output-identity
+DEV:INO:BIRTH_NS` bind one execute, approve or reject action to the exact queue
+bytes and physical output directory. The descriptor stays pinned through reads,
+locks, replacement and sync. Bound actions also require
+`--expected-truth-sha256 HEX`. The queue is limited to 16 MiB. Duplicate JSON
+keys, unsupported contracts, malformed identities and oversized writes are
+refused. Queue and receipt changes occur only after validation under the lock.
+Pre-dispatch digest rejection exits 78 with
+`GHRA_PROPOSAL_DIGEST_REJECTED_V1` on stderr. Other failures may follow effects.
 
-Queue and catalog replacement require a writable regular file owned by the
-current user, with one link and no special file flags. Existing ownership, mode,
-ACLs, and extended attributes are preserved or the replacement is refused.
+A successful bound context approval emits `GHRA_APPROVAL_V1 ` followed by compact
+JSON on stderr containing `proposal_id`, `repo_full_name`,
+`github_repository_id` and `source_sha256`. Require a successful exit and a
+matching marker before recording the approval. Missing evidence after a save
+requires reconciliation.
 
-The receipt protects against accidental or queue-only edits and replay by
-separate processes. It is local operator-owned state, not a cryptographic
-signature or protection against a malicious process running as the same OS
-user. The `approved_by` CLI label is caller-provided and is not an authenticated
-identity claim.
+A successful single-target preview emits `GHRA_PLAN_V1 <sha256>` on stderr.
+The plan binds the destination, base, rendered bytes and publication metadata,
+or the catalog identity and proposed bytes. Bound apply requires
+`--expected-plan-sha256` and refuses a changed plan. Multiple-target previews
+are informational. Already-current content is skipped without reservation or a
+plan marker. Standalone CLI calls retain their local approval gates.
+
+Context publication renders from the pinned Git tree, checks the local tracking
+default and advertised remote base, and commits only the managed file in a
+private Git directory. Refresh stale tracking refs through the normal workflow
+before applying. Git overrides, content filters and unsafe transport settings
+are refused. Automatic publication requires canonical GitHub HTTPS fetch and
+push URLs and a supported explicit credential helper. SSH and noncanonical
+destinations require manual handling. The create-only push must report creation
+of the exact ref before a PR is opened. Possible push or PR effects exit 80 with
+`GHRA_PROPOSAL_OUTCOME_UNCERTAIN_V1` and retain the reservation. Reconcile the
+remote before retrying.
+
+Catalog writes serialize on the canonical destination and preserve unrelated
+YAML bytes and comments. Unsupported layouts require manual handling. An
+already-satisfied seed does not reserve approval. Identity and content are
+checked before replacement, but an uncooperative editor can race the final
+rename. Coordinate edits during apply.
+
+Automated replacements require verified local macOS volume ownership and
+regular, writable, single-link files without special flags. Ownership, mode,
+ACLs and extended attributes are preserved or the replacement is refused.
+Linux can preview and perform unrelated workflows. Automated writes requiring
+replacement fail closed there. Deploy capability v10 before using bound actions
+from a client that requires it. Older producers must not receive these actions.
 
 ## Reconciling a reserved approval
 
@@ -168,7 +102,7 @@ and inspect the queue, receipt, and target again.
 
 ## Bound portfolio refresh
 
-Capability v9 also supports `--expected-refresh-output-identity
+Capability v10 also supports `--expected-refresh-output-identity
 DEV:INO:BIRTH_NS`. The caller must start each phase with the reviewed output
 directory as its working directory and pass `--output-dir .`. The supported
 phases are `report USER --ghas-alerts`, `security-burndown USER`, and
@@ -230,7 +164,7 @@ Authentication, malformed pages, duplicate repositories, and incomplete
 pagination fail the bound refresh without a public-list fallback.
 
 Bound truth publication keeps each stage in a private, descriptor-pinned
-`.ghra-publish-<random>` directory. The V6 journal records directory and file
+`.ghra-publish-<random>` directory. The V7 journal records directory and file
 identities, content hashes, and access-control fingerprints. The publisher verifies these before replacement
 or recovery. Git ignores only the publisher's narrow directory namespace, and
 producer preflight separately rejects any inactive or unexpected entry in that
@@ -244,7 +178,7 @@ stage or use a replacement directory. A missing, damaged, or legacy V1 journal
 requires manual reconciliation from retained evidence. An unexplained stage
 without a journal also requires operator inspection.
 
-For a valid V6 journal, the bound publisher's recovery helper can be run
+For a valid V7 journal, the bound publisher's recovery helper can be run
 locally without producer preflight. Production recovery requires the complete
 declared target cohort. Older journals require manual reconciliation when
 the complete production cohort cannot be established. Use the matching checkout and its Python

@@ -406,8 +406,6 @@ def _verify_catalog_project(
     """Recheck the bounded identity immediately before a catalog effect."""
     from github_repo_auditor.portfolio_truth_sources import (
         _gather_git_facts,
-        _git_read,
-        _git_remote_observation,
         _git_worktree_paths,
         _observe_checkout,
         bounded_proposal_discovery,
@@ -448,32 +446,18 @@ def _verify_catalog_project(
             if not expected_slug and facts.get("has_remotes") is not False:
                 raise ValueError("local repository acquired a remote")
             if expected_slug:
-                from github_repo_auditor.automation_executor import _github_push_target
+                from github_repo_auditor.git_transport_identity import (
+                    github_transport_slug,
+                    observe_remote_transports,
+                )
 
-                remotes, observed_remote, _ = _git_remote_observation(path)
-                names = [
-                    name
-                    for name, slug in remotes
-                    if slug.casefold() == expected_slug.casefold()
-                ]
-                if not observed_remote or not names:
+                remotes = observe_remote_transports(path, timeout=5)
+                if not any(
+                    github_transport_slug(url).casefold() == expected_slug.casefold()
+                    for remote in remotes.values()
+                    for url in remote.fetch
+                ):
                     raise ValueError("approved remote is unavailable")
-                for name in names:
-                    urls = _git_read(
-                        path, "remote", "get-url", "--all", name
-                    ).splitlines()
-                    if len(urls) != 1 or not re.fullmatch(
-                        r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
-                        urls[0],
-                        re.IGNORECASE,
-                    ):
-                        raise ValueError("unsupported remote destination")
-                    target = _github_push_target(urls[0])
-                    if (
-                        target is None
-                        or target[0].casefold() != expected_slug.casefold()
-                    ):
-                        raise ValueError("remote destination changed")
             paths = _git_worktree_paths(path)
             if len(paths) != 1 or paths[0].resolve() != path:
                 raise ValueError("worktree topology changed")
@@ -530,6 +514,12 @@ def execute_approved_proposals(
     standalone_queue_snapshot_sha256: str | None = None,
 ) -> list[ExecutionResult]:
     """Pin the physical queue directory for every public execution entry point."""
+    if not dry_run:
+        from github_repo_auditor.replacement_metadata import (
+            require_verified_replacement_support,
+        )
+
+        require_verified_replacement_support()
     if expected_proposals_sha256 is not None:
         if (
             expected_output_identity is None
@@ -738,15 +728,32 @@ def _execute_approved_proposals_locked(
     EXECUTED and the queue is persisted; dry runs, skips, and failures leave the
     queue untouched so the operator can re-run.
     """
-    from github_repo_auditor.queue_directory import require_queue_pin
+    from github_repo_auditor.queue_directory import (
+        require_observation_pin,
+        require_queue_pin,
+    )
 
-    require_queue_pin(proposals_path)
+    if dry_run:
+        require_observation_pin(proposals_path)
+    else:
+        require_queue_pin(proposals_path)
     if proposals is None:
         proposals = (
             parse_proposals_bytes(proposal_bytes, path=proposals_path)
             if proposal_bytes is not None
             else load_proposals(proposals_path)
         )
+    manual_only = False
+    if dry_run:
+        from github_repo_auditor.replacement_metadata import (
+            require_verified_replacement_support,
+        )
+
+        try:
+            require_verified_replacement_support()
+        except OSError:
+            # Informational previews cannot issue or consult approval authority.
+            manual_only = True
     catalog_source = catalog_path
     catalog_error: Exception | None = None
     if any(
@@ -863,16 +870,24 @@ def _execute_approved_proposals_locked(
                 raise ProposalApprovalError(
                     "Could not resolve proposal project; refresh the proposal."
                 ) from error
-            require_recorded_approval(
-                proposals_path, proposal, queue_key=queue_key, catalog_path=catalog_path
-            )
-            require_available_approval(
-                proposals_path, proposal.proposal_id, queue_key=queue_key
-            )
+            if not manual_only:
+                require_recorded_approval(
+                    proposals_path,
+                    proposal,
+                    queue_key=queue_key,
+                    catalog_path=catalog_path,
+                )
+                require_available_approval(
+                    proposals_path, proposal.proposal_id, queue_key=queue_key
+                )
             if project is None:
                 results.append(
                     ExecutionResult(
-                        proposal.proposal_id, "skipped", "project-not-found"
+                        proposal.proposal_id,
+                        "skipped",
+                        "Manual handling required: project-not-found"
+                        if manual_only
+                        else "project-not-found",
                     )
                 )
                 continue
@@ -945,7 +960,7 @@ def _execute_approved_proposals_locked(
                         "resolve_plan": True,
                         "expected_plan_sha256": expected_plan_sha256,
                     }
-                    if expected_truth_sha256 is not None
+                    if expected_truth_sha256 is not None or manual_only
                     else {}
                 ),
             )
@@ -975,6 +990,13 @@ def _execute_approved_proposals_locked(
                 ) from error
             result = ExecutionResult(proposal.proposal_id, "failed", detail)
 
+        if manual_only:
+            result = ExecutionResult(
+                proposal.proposal_id,
+                "skipped",
+                f"Manual handling required: {proposal.action_type} for {proposal.display_name}; "
+                f"verified approval storage is unavailable. Preview: {result.detail}",
+            )
         results.append(result)
         if result.outcome == "applied" and result.catalog_sha256 is not None:
             expected_catalog_sha256 = result.catalog_sha256

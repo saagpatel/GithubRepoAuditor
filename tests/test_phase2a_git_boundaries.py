@@ -25,7 +25,7 @@ def fixture_repo(tmp_path: Path, fmt: str = "sha1") -> Path:
     git(repo, "init", "-b", "main", f"--object-format={fmt}")
     git(repo, "config", "user.name", "Fixture")
     git(repo, "config", "user.email", "fixture@example.invalid")
-    git(repo, "remote", "add", "origin", "git@github.com:owner/repo.git")
+    git(repo, "remote", "add", "origin", "https://github.com/owner/repo.git")
     (repo / "file").write_bytes(b"fixture\n")
     git(repo, "add", "file")
     git(repo, "commit", "-m", "fixture")
@@ -57,6 +57,8 @@ def test_info_attributes_are_not_discarded(tmp_path):
     [
         "https://other.example/owner/repo.git",
         "git@other.example:owner/repo.git",
+        "git@github.com:owner/repo.git",
+        "ssh://git@github.com/owner/repo.git",
         "ssh://git@other.example/owner/repo.git",
         "https://github.com.evil.example/owner/repo",
         "https://github.com/owner/repo?x=1",
@@ -76,8 +78,8 @@ def test_origin_rejects_multiple_and_rewritten_urls(tmp_path):
     with pytest.raises(ValueError):
         _origin_repository(repo)
     git(repo, "config", "--unset-all", "remote.origin.url")
-    git(repo, "config", "remote.origin.url", "git@github.com:owner/repo.git")
-    git(repo, "config", "url.https://other.example/.insteadOf", "git@github.com:")
+    git(repo, "config", "remote.origin.url", "https://github.com/owner/repo.git")
+    git(repo, "config", "url.https://other.example/.insteadOf", "https://github.com/")
     with pytest.raises(ValueError):
         _origin_repository(repo)
 
@@ -267,13 +269,15 @@ def test_live_index_change_during_private_status_is_rejected(
 
 @pytest.mark.parametrize("flags", [0x40, 0x800, 0x40000000])
 def test_linux_policy_flags_refuse_replacement(tmp_path, monkeypatch, flags):
+    from types import SimpleNamespace
+
     from github_repo_auditor import replacement_metadata as metadata
 
     path = tmp_path / "queue.json"
     path.write_bytes(b"original")
-    monkeypatch.setattr(metadata.sys, "platform", "linux")
-    monkeypatch.setattr(metadata, "_linux_inode_flags", lambda fd: flags | 0x80000)
-    with pytest.raises(OSError, match="inode flags"):
+    monkeypatch.setattr(metadata, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(metadata, "_linux_inode_flags", lambda fd: flags, raising=False)
+    with pytest.raises(OSError, match="Cannot verify replacement metadata"):
         metadata.require_writable_regular_file(path)
     assert path.read_bytes() == b"original"
 
@@ -282,25 +286,31 @@ def test_linux_policy_flags_refuse_replacement(tmp_path, monkeypatch, flags):
     not __import__("sys").platform.startswith("linux"), reason="Linux inode flags"
 )
 def test_linux_nodump_file_is_preserved(tmp_path):
+    import array
     import fcntl
     import os
     import struct
+
     from github_repo_auditor import replacement_metadata as metadata
 
     path = tmp_path / "queue.json"
     path.write_bytes(b"original")
     fd = os.open(path, os.O_RDWR)
-    request = 0x40000000 | (struct.calcsize("l") << 16) | (ord("f") << 8) | 2
+    get_flags = 0x80000000 | (struct.calcsize("l") << 16) | (ord("f") << 8) | 1
+    set_flags = 0x40000000 | (struct.calcsize("l") << 16) | (ord("f") << 8) | 2
     try:
+        flags = array.array("l", [0])
         try:
-            flags = metadata._linux_inode_flags(fd)
-            fcntl.ioctl(fd, request, struct.pack("l", flags | 0x40))
+            fcntl.ioctl(fd, get_flags, flags, True)
+            flags[0] |= 0x40
+            fcntl.ioctl(fd, set_flags, flags, True)
         except OSError as error:
             pytest.skip(f"Filesystem does not support setting nodump: {error}")
-        with pytest.raises(OSError, match="inode flags"):
+        with pytest.raises(OSError, match="Cannot verify replacement metadata"):
             metadata.require_writable_regular_file(path)
         assert path.read_bytes() == b"original"
-        assert metadata._linux_inode_flags(fd) & 0x40
+        fcntl.ioctl(fd, get_flags, flags, True)
+        assert flags[0] & 0x40
     finally:
         os.close(fd)
 

@@ -80,10 +80,23 @@ class CommandResult:
 CommandRunner = Callable[[list[str], Path], CommandResult]
 
 
-def default_command_runner(args: list[str], cwd: Path) -> CommandResult:
+def default_command_runner(
+    args: list[str], cwd: Path, *, bound_authority: bool = False
+) -> CommandResult:
     """Run a command via subprocess (the production ``CommandRunner``)."""
-    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
     isolated = args[:2] == ["git", "--git-dir"]
+    if bound_authority or isolated:
+        from github_repo_auditor.git_transport_identity import (
+            require_unsuppressed_source_git,
+        )
+
+        try:
+            source_env = require_unsuppressed_source_git()
+        except ValueError as error:
+            raise AutomationExecutionError(str(error)) from error
+    else:
+        source_env = os.environ
+    env = {**source_env, "GIT_NO_REPLACE_OBJECTS": "1"}
     if isolated:
         index = 3
         while index + 1 < len(args) and args[index] == "-c":
@@ -155,6 +168,11 @@ def default_command_runner(args: list[str], cwd: Path) -> CommandResult:
         proc.stdout.decode("utf-8"),
         proc.stderr.decode("utf-8", errors="replace"),
     )
+
+
+def bound_command_runner(args: list[str], cwd: Path) -> CommandResult:
+    """Run a proposal authority command with a verified environment snapshot."""
+    return default_command_runner(args, cwd, bound_authority=True)
 
 
 @dataclass(frozen=True)
@@ -848,6 +866,10 @@ def _execute_context_pr(
     verify_before_write: Callable[[], None] | None = None,
 ) -> ExecutionResult:
     """Open a context-improvement PR for an APPROVED proposal, behind every rail."""
+    if runner is default_command_runner:
+        # All real subprocesses in this authority flow use a freshly checked
+        # environment snapshot. Injected runners retain their existing API.
+        runner = bound_command_runner
     try:
         validate_checkout_git_environment()
     except AutomationExecutionError as error:

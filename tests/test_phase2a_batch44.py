@@ -11,13 +11,8 @@ import pytest
 from github_repo_auditor import automation_workflow as workflow
 from github_repo_auditor import refresh_directory as refresh
 from github_repo_auditor.app.security_modes import run_security_burndown_mode
-from github_repo_auditor.local_identity import local_project_identity
 from github_repo_auditor.queue_directory import pin_queue_directory
-
-
-def identity(path):
-    result = local_project_identity(str(path.resolve()))
-    return ":".join(result[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import identity
 
 
 def test_private_stage_rejects_changed_content_and_preserves_evidence(

@@ -20,15 +20,10 @@ from github_repo_auditor.portfolio_context_recovery import (
 )
 from github_repo_auditor.producer_preflight import _origin_repository
 from github_repo_auditor.queue_directory import (
-    pin_queue_directory,
     parse_output_identity,
+    pin_queue_directory,
 )
-from github_repo_auditor.local_identity import local_project_identity
-
-
-def identity(path):
-    value = local_project_identity(str(path.resolve()))
-    return ":".join(str(value[k]) for k in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import identity
 
 
 @pytest.mark.parametrize(
@@ -63,9 +58,10 @@ def test_ssh_command_in_effective_source_configuration_refused(tmp_path, monkeyp
 
     git("init")
     git("remote", "add", "origin", "git@github.com:owner/repo.git")
-    assert _origin_repository(repo) == "owner/repo"
+    with pytest.raises(ValueError, match="Unsupported GitHub transport"):
+        _origin_repository(repo)
     (home / ".gitconfig").write_text("[core]\n sshCommand = false\n")
-    with pytest.raises(ValueError, match="SSH transport"):
+    with pytest.raises(ValueError, match="Unsupported GitHub transport"):
         _origin_repository(repo)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     with pytest.raises(ValueError, match="environment overrides"):

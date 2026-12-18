@@ -59,7 +59,16 @@ def write_warehouse_snapshot(
     report_path: Path | None = None,
 ) -> Path:
     """Persist a warehouse-friendly snapshot for downstream analytics."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+    from github_repo_auditor.refresh_directory import refresh_directory
+
+    if refresh_directory() is not None:
+        from github_repo_auditor.replacement_metadata import (
+            require_verified_replacement_support,
+        )
+
+        require_verified_replacement_support()
+    if refresh_directory() is None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     db_path = output_dir / WAREHOUSE_FILENAME
     from github_repo_auditor.refresh_directory import (
         RefreshOutputUncertain,

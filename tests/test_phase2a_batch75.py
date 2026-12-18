@@ -8,6 +8,8 @@ from github_repo_auditor.ghas_alert_details import (
     fetch_bound_ghas_evidence,
     validate_bound_ghas_details,
 )
+from tests.phase2a_fixtures import clean_code_and_secret
+from tests.streaming_fixture import prepared_get, stream_response
 
 
 def test_all_alert_families_use_exact_immutable_id_even_when_empty():
@@ -15,7 +17,7 @@ def test_all_alert_families_use_exact_immutable_id_even_when_empty():
 
     def get(url, **kwargs):
         calls.append(url)
-        return SimpleNamespace(status_code=200, content=b"[]", headers={})
+        return stream_response(status_code=200, content=b"[]", headers={})
 
     result = fetch_bound_ghas_evidence(
         [
@@ -28,7 +30,7 @@ def test_all_alert_families_use_exact_immutable_id_even_when_empty():
             }
         ],
         token="synthetic",
-        session=SimpleNamespace(get=get),
+        session=SimpleNamespace(get=prepared_get(get)),
     )
     assert calls == [
         f"https://api.github.com/repositories/123/{family}/alerts"
@@ -55,13 +57,13 @@ def test_missing_or_invalid_repository_id_never_requests_alerts(repository_id):
                 }
             ],
             token="synthetic",
-            session=SimpleNamespace(get=unexpected),
+            session=SimpleNamespace(get=prepared_get(unexpected)),
         )
 
 
 def test_contradictory_alert_repository_and_duplicate_persisted_ids_refused():
     def get(*args, **kwargs):
-        return SimpleNamespace(
+        return stream_response(
             status_code=200,
             content=b'[{"number":1,"state":"open","repository":{"id":456}}]',
             headers={},
@@ -79,7 +81,7 @@ def test_contradictory_alert_repository_and_duplicate_persisted_ids_refused():
                 }
             ],
             token="synthetic",
-            session=SimpleNamespace(get=get),
+            session=SimpleNamespace(get=prepared_get(get)),
         )
     entry = {
         "repository_id": 123,
@@ -90,14 +92,7 @@ def test_contradictory_alert_repository_and_duplicate_persisted_ids_refused():
             "medium": 0,
             "low": 0,
         },
-        "code_scanning": {
-            "available": True,
-            "critical": 0,
-            "high": 0,
-            "warning": 0,
-            "note": 0,
-        },
-        "secret_scanning": {"available": True, "open": 0},
+        **clean_code_and_secret(),
     }
     with pytest.raises(ValueError, match="duplicated"):
         validate_bound_ghas_details(
@@ -108,7 +103,8 @@ def test_contradictory_alert_repository_and_duplicate_persisted_ids_refused():
         )
 
 
-def test_markdown_edit_before_staging_is_preserved(tmp_path, monkeypatch):
+@pytest.mark.parametrize("edit_phase", ["staging", "discovery"])
+def test_markdown_edits_are_preserved(tmp_path, monkeypatch, edit_phase):
     import subprocess
     from datetime import datetime, timezone
 
@@ -127,41 +123,52 @@ def test_markdown_edit_before_staging_is_preserved(tmp_path, monkeypatch):
         "load_source_paths",
         lambda _: dict(bridge_db=None, notion_snapshot=None, memory_dir=None),
     )
-    registry, report = (
-        workspace / "project-registry.md",
-        workspace / "PORTFOLIO-AUDIT-REPORT.md",
-    )
+    registry = workspace / "project-registry.md"
     options = dict(
         workspace_root=workspace,
         output_dir=output,
         registry_output=registry,
-        portfolio_report_output=report,
+        portfolio_report_output=workspace / "PORTFOLIO-AUDIT-REPORT.md",
+        legacy_registry_path=registry,
         catalog_path=tmp_path / "missing.yaml",
         include_notion=False,
         now=datetime(2026, 12, 16, tzinfo=timezone.utc),
     )
     publish.publish_portfolio_truth(**options)
-    ident = local_project_identity(str(output.resolve()))
-    token = ":".join(ident[k] for k in ("device", "inode", "birth_ns"))
-    stage = publish._stage_text
     edited = False
+    if edit_phase == "staging":
+        stage = publish._stage_text
 
-    def edit_before_stage(path, content):
-        nonlocal edited
-        if path == registry and not edited:
+        def edit_before_stage(path, content):
+            nonlocal edited
+            if path == registry and not edited:
+                registry.write_text("Operator edit")
+                edited = True
+            return stage(path, content)
+
+        monkeypatch.setattr(publish, "_stage_text", edit_before_stage)
+    else:
+        original = publish.build_portfolio_truth_snapshot
+
+        def edit_after_discovery(**kwargs):
+            nonlocal edited
+            result = original(**kwargs)
             registry.write_text("Operator edit")
             edited = True
-        return stage(path, content)
+            return result
 
-    monkeypatch.setattr(publish, "_stage_text", edit_before_stage)
+        monkeypatch.setattr(
+            publish, "build_portfolio_truth_snapshot", edit_after_discovery
+        )
+    ident = local_project_identity(str(output.resolve()))
+    token = ":".join(ident[k] for k in ("device", "inode", "birth_ns"))
     monkeypatch.chdir(output)
     with refresh.pin_refresh_directory(token), refresh.pin_refresh_workspace(workspace):
         with pytest.raises(
             publish.PortfolioTruthPublishError, match="Markdown target changed"
         ):
             publish.publish_portfolio_truth(**options)
-    assert edited
-    assert registry.read_text() == "Operator edit"
+    assert edited and registry.read_text() == "Operator edit"
 
 
 @pytest.mark.parametrize("family", ["dependabot", "code_scanning", "secret_scanning"])
@@ -187,14 +194,7 @@ def test_bound_burndown_refuses_each_unavailable_family(tmp_path, monkeypatch, f
             "low": 0,
         },
         "dependabot_details": [],
-        "code_scanning": {
-            "available": True,
-            "critical": 0,
-            "high": 0,
-            "warning": 0,
-            "note": 0,
-        },
-        "secret_scanning": {"available": True, "open": 0},
+        **clean_code_and_secret(),
     }
     entry[family]["available"] = False
     if family == "dependabot":
@@ -343,56 +343,6 @@ def test_isolated_git_publication_disables_redirects(tmp_path):
     assert result.stdout.strip() == "false"
 
 
-def test_registry_edit_after_discovery_is_preserved(tmp_path, monkeypatch):
-    import subprocess
-    from datetime import datetime, timezone
-
-    from github_repo_auditor import portfolio_truth_publish as publish
-    from github_repo_auditor import refresh_directory as refresh
-    from github_repo_auditor.local_identity import local_project_identity
-
-    workspace, output = tmp_path / "workspace", tmp_path / "output"
-    repo = workspace / "sample"
-    repo.mkdir(parents=True)
-    output.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    (repo / "README.md").write_text("Sample")
-    monkeypatch.setattr(
-        publish,
-        "load_source_paths",
-        lambda _: dict(bridge_db=None, notion_snapshot=None, memory_dir=None),
-    )
-    registry = workspace / "project-registry.md"
-    options = dict(
-        workspace_root=workspace,
-        output_dir=output,
-        registry_output=registry,
-        portfolio_report_output=workspace / "PORTFOLIO-AUDIT-REPORT.md",
-        legacy_registry_path=registry,
-        catalog_path=tmp_path / "missing.yaml",
-        include_notion=False,
-        now=datetime(2026, 12, 16, tzinfo=timezone.utc),
-    )
-    publish.publish_portfolio_truth(**options)
-    original = publish.build_portfolio_truth_snapshot
-
-    def edit_after_discovery(**kwargs):
-        result = original(**kwargs)
-        registry.write_bytes(b"operator edit")
-        return result
-
-    monkeypatch.setattr(publish, "build_portfolio_truth_snapshot", edit_after_discovery)
-    ident = local_project_identity(str(output.resolve()))
-    token = ":".join(ident[k] for k in ("device", "inode", "birth_ns"))
-    monkeypatch.chdir(output)
-    with refresh.pin_refresh_directory(token), refresh.pin_refresh_workspace(workspace):
-        with pytest.raises(
-            publish.PortfolioTruthPublishError, match="Markdown target changed"
-        ):
-            publish.publish_portfolio_truth(**options)
-    assert registry.read_bytes() == b"operator edit"
-
-
 def test_group_preserves_edited_first_output_and_reports_uncertainty(
     tmp_path, monkeypatch
 ):
@@ -434,17 +384,17 @@ def test_secret_pagination_requires_hidden_secrets(hide):
     def get(url, params, **kwargs):
         calls.append((url, params))
         if "secret-scanning" not in url:
-            return SimpleNamespace(status_code=200, content=b"[]", headers={})
+            return stream_response(status_code=200, content=b"[]", headers={})
         if len([u for u, _ in calls if "secret-scanning" in u]) == 1:
             query = "state=open&per_page=100&page=2"
             if hide is not None:
                 query += "&hide_secret=" + hide
-            return SimpleNamespace(
+            return stream_response(
                 status_code=200,
                 content=b"[]",
                 headers={"Link": f'<{url}?{query}>; rel="next"'},
             )
-        return SimpleNamespace(
+        return stream_response(
             status_code=200,
             content=json.dumps([{"state": "open", "number": 1}]).encode(),
             headers={},
@@ -455,13 +405,15 @@ def test_secret_pagination_requires_hidden_secrets(hide):
     ]
     if hide == "true":
         result = fetch_bound_ghas_evidence(
-            audits, token="synthetic", session=SimpleNamespace(get=get)
+            audits, token="synthetic", session=SimpleNamespace(get=prepared_get(get))
         )
         assert result["repo"]["secret_scanning"]["open"] == 1
     else:
         with pytest.raises(ValueError, match="scope"):
             fetch_bound_ghas_evidence(
-                audits, token="synthetic", session=SimpleNamespace(get=get)
+                audits,
+                token="synthetic",
+                session=SimpleNamespace(get=prepared_get(get)),
             )
     secret_calls = [(url, params) for url, params in calls if "secret-scanning" in url]
     assert secret_calls[0][1]["hide_secret"] == "true"

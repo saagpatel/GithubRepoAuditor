@@ -562,7 +562,7 @@ def test_queue_and_catalog_cannot_share_lock(
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow._dispatch_proposal", no_dispatch
     )
-    with pytest.raises(ValueError, match="distinct files"):
+    with pytest.raises(ValueError, match="distinct files|symlink"):
         execute_approved_proposals(
             proposals_path=queue,
             snapshot=_snapshot(_project()),
@@ -1047,58 +1047,35 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
     assert load_proposals(queue)[0].status == STATUS_EXECUTED
 
 
-def test_apply_keeps_original_queue_if_alias_retargets_during_dispatch(
-    tmp_path: Path, monkeypatch
-) -> None:
-    from github_repo_auditor.automation_executor import ExecutionResult
-
-    original_queue = tmp_path / "original.json"
-    replacement_queue = tmp_path / "replacement.json"
+def test_apply_refuses_queue_leaf_alias_before_dispatch(tmp_path, monkeypatch):
+    original = tmp_path / "original.json"
+    replacement = tmp_path / "replacement.json"
     alias = tmp_path / "queue.json"
-    alias.symlink_to(original_queue)
-    _write(alias, _proposal())
-    _write(
-        replacement_queue,
-        _proposal(
-            display_name="Pending",
-            repo_full_name="owner/Pending",
-            status=STATUS_PENDING,
-        ),
-    )
-    (tmp_path / "MyRepo").mkdir()
+    _write(original, _proposal())
+    _write(replacement, _proposal(status=STATUS_PENDING))
+    alias.symlink_to(original)
+    original_bytes, replacement_bytes = original.read_bytes(), replacement.read_bytes()
 
-    def retarget_then_apply(
-        proposal,
-        plan,
-        *,
-        dry_run,
-        runner,
-        before_mutation=None,
-        verify_before_write=None,
-    ):
-        before_mutation()
-        alias.unlink()
-        alias.symlink_to(replacement_queue)
-        return ExecutionResult(proposal.proposal_id, "applied", "ok")
+    def no_dispatch(*args, **kwargs):
+        pytest.fail("A linked queue must not dispatch.")
 
     monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow._execute_context_pr",
-        retarget_then_apply,
+        "github_repo_auditor.automation_workflow._execute_context_pr", no_dispatch
     )
-    results = execute_approved_proposals(
-        proposals_path=alias,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
-
-    assert [result.outcome for result in results] == ["applied"]
-    assert alias.resolve() == replacement_queue
-    assert load_proposals(original_queue)[0].status == STATUS_EXECUTED
-    assert load_proposals(replacement_queue)[0].status == STATUS_PENDING
+    with pytest.raises(ValueError, match="symlink"):
+        execute_approved_proposals(
+            proposals_path=alias,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
+    alias.unlink()
+    alias.symlink_to(replacement)
+    assert original.read_bytes() == original_bytes
+    assert replacement.read_bytes() == replacement_bytes
 
 
 def test_apply_refuses_to_replace_queue_entry_swapped_for_symlink(
@@ -1138,7 +1115,7 @@ def test_apply_refuses_to_replace_queue_entry_swapped_for_symlink(
 
     with pytest.raises(ProposalPublicationUncertain, match="queue persistence failed"):
         execute_approved_proposals(
-            proposals_path=alias,
+            proposals_path=queue,
             snapshot=_snapshot(_project()),
             workspace_root=tmp_path,
             catalog_path=tmp_path / "catalog.yaml",
@@ -1680,34 +1657,20 @@ def test_execute_catalog_seed_blocks_unknown_checkout_authority(tmp_path: Path) 
     assert [result.outcome for result in retried] == ["applied"]
 
 
-def test_queue_symlink_approval_binds_to_real_queue_and_preserves_link(
-    tmp_path: Path,
-) -> None:
+def test_queue_symlink_cannot_bind_approval(tmp_path: Path) -> None:
     real_queue = tmp_path / "real" / "pending-proposals.json"
     real_queue.parent.mkdir()
     alias_queue = tmp_path / "alias.json"
     alias_queue.symlink_to(real_queue)
     proposal = _proposal()
-    save_proposals(alias_queue, [proposal])
-
-    # Approval performed through the alias is durable on the target and does
-    # not replace the symlink during atomic queue persistence.
-    record_approval(alias_queue, proposal)
-    assert alias_queue.is_symlink()
-    assert real_queue.exists()
+    with pytest.raises(ValueError, match="symlink"):
+        save_proposals(alias_queue, [proposal])
+    with pytest.raises(ValueError, match="symlink"):
+        record_approval(alias_queue, proposal)
+    assert alias_queue.is_symlink() and not real_queue.exists()
+    save_proposals(real_queue, [proposal])
+    record_approval(real_queue, proposal)
     require_recorded_approval(real_queue, proposal)
-    (tmp_path / "MyRepo").mkdir()
-    applied = execute_approved_proposals(
-        proposals_path=real_queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
-    assert [result.outcome for result in applied] == ["applied"]
-    assert alias_queue.is_symlink()
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
@@ -1791,19 +1754,19 @@ def test_catalog_approval_cannot_move_to_retargeted_alias(tmp_path):
     alias.symlink_to(first)
     queue = tmp_path / "pending-proposals.json"
     proposal = _proposal(action_type=ACTION_CATALOG_SEED)
-    _write(queue, proposal)
+    _write(queue, proposal, catalog_path=first)
     alias.unlink()
     alias.symlink_to(second)
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=alias,
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
-    assert [r.outcome for r in results] == ["failed"]
+    with pytest.raises(ValueError, match="symlink"):
+        execute_approved_proposals(
+            proposals_path=queue,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=alias,
+            executed_at=NOW,
+            dry_run=False,
+            runner=FakeRunner(),
+        )
     assert first.read_text() == second.read_text() == "repos: {}\n"
     require_recorded_approval(queue, proposal, catalog_path=first)
 

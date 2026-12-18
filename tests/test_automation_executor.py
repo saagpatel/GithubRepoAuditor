@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tests.phase2a_fixtures import fixture_git, initialize_fixture_repo
+
 import pytest
 from github_repo_auditor.github_identity import (
     github_repository_id as read_real_repository_id,
@@ -1078,27 +1080,28 @@ def test_publication_checks_final_remote_and_created_pull(
                 oid = BASE_OID if ref == "main" else COMMIT_OID
                 if failure == "branch-advanced" and ref != "main":
                     oid = "c" * 40
-                data = {"ref": f"refs/heads/{ref}", "sha": oid}
+                data = {
+                    "ref": f"refs/heads/{ref}",
+                    "object": {"type": "commit", "sha": oid},
+                }
             else:
                 data = {
                     "number": 7,
                     "base": {
                         "ref": "main",
                         "sha": BASE_OID,
-                        "id": 123,
-                        "name": "owner/Repo",
+                        "repo": {"id": 123, "full_name": "owner/Repo"},
                     },
                     "head": {
                         "ref": "auto/context-repo",
                         "sha": COMMIT_OID,
-                        "id": 123,
-                        "name": "owner/Repo",
+                        "repo": {"id": 123, "full_name": "owner/Repo"},
                     },
                 }
                 if failure == "pr-head":
                     data["head"]["sha"] = "c" * 40
                 if failure == "pr-repo":
-                    data["head"]["id"] = 456
+                    data["head"]["repo"]["id"] = 456
                 if failure == "pr-base":
                     data["base"]["ref"] = "other"
                 if failure == "pr-type":
@@ -1319,16 +1322,9 @@ def test_context_pr_refuses_fetch_from_another_repository(tmp_path: Path) -> Non
 
 
 def test_context_pr_ignores_hidden_untracked_managed_file(tmp_path: Path) -> None:
-    import subprocess
+    git = fixture_git(tmp_path)
 
-    def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
-        ).stdout
-
-    git("init", "-b", "main")
-    git("config", "user.name", "Fixture")
-    git("config", "user.email", "fixture@example.invalid")
+    git = initialize_fixture_repo(tmp_path)
     git("config", "status.showUntrackedFiles", "no")
     git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / "README.md").write_text("public")
@@ -1355,16 +1351,9 @@ def test_context_pr_ignores_hidden_untracked_managed_file(tmp_path: Path) -> Non
 def test_context_pr_accepts_clean_crlf_but_rejects_modified_readme(
     tmp_path: Path,
 ) -> None:
-    import subprocess
+    git = fixture_git(tmp_path)
 
-    def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
-        ).stdout
-
-    git("init", "-b", "main")
-    git("config", "user.name", "Fixture")
-    git("config", "user.email", "fixture@example.invalid")
+    git = initialize_fixture_repo(tmp_path)
     git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / ".gitattributes").write_text("README.md text eol=crlf\n")
     readme = tmp_path / "README.md"
@@ -1412,16 +1401,9 @@ def test_context_pr_does_not_push_if_commit_contains_unrelated_paths(
 def test_context_pr_isolated_from_original_checkout_changes(
     tmp_path: Path, readme_bytes: bytes
 ) -> None:
-    import subprocess
+    git = fixture_git(tmp_path)
 
-    def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
-        ).stdout
-
-    git("init", "-b", "main")
-    git("config", "user.name", "Fixture")
-    git("config", "user.email", "fixture@example.invalid")
+    git = initialize_fixture_repo(tmp_path)
     git("config", "status.showUntrackedFiles", "no")
     git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / "AGENTS.md").write_text("base context")
@@ -1583,16 +1565,9 @@ def test_context_pr_creates_only_new_remote_branch(
 def test_context_pr_rejects_ambiguous_filter_driver(
     tmp_path: Path, driver: str
 ) -> None:
-    import subprocess
+    git = fixture_git(tmp_path)
 
-    def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
-        ).stdout
-
-    git("init", "-b", "main")
-    git("config", "user.name", "Fixture")
-    git("config", "user.email", "fixture@example.invalid")
+    git = initialize_fixture_repo(tmp_path)
     (tmp_path / "AGENTS.md").write_text("context\n")
     (tmp_path / ".gitattributes").write_text(f"AGENTS.md filter={driver}\n")
     git("add", "AGENTS.md", ".gitattributes")
@@ -1988,16 +1963,9 @@ def test_publication_refuses_ssh_environment_overrides(tmp_path, monkeypatch, va
 
 
 def test_context_pr_refuses_checkout_only_primary_context(tmp_path):
-    import subprocess
+    git = fixture_git(tmp_path)
 
-    def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
-        ).stdout
-
-    git("init", "-b", "main")
-    git("config", "user.name", "Fixture")
-    git("config", "user.email", "fixture@example.invalid")
+    git = initialize_fixture_repo(tmp_path)
     git("remote", "add", "origin", "https://github.com/owner/Repo.git")
     (tmp_path / "AGENTS.md").write_text("tracked")
     git("add", "AGENTS.md")

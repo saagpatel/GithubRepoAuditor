@@ -46,7 +46,10 @@ class GitHubClient:
     ) -> None:
         self.token = token
         self.cache = cache
-        from github_repo_auditor.bound_github import github_session
+        from github_repo_auditor.bound_github import (
+            BoundGitHubSession,
+            github_session,
+        )
 
         self.session = github_session()
         self.session.headers.update(
@@ -61,6 +64,8 @@ class GitHubClient:
         self._authenticated_user: str | None = None
         self._authenticated_user_loaded = False
         self.bound_repository_ids: dict[str, int] = {}
+        if isinstance(self.session, BoundGitHubSession):
+            return
         retry = Retry(
             total=3,
             connect=3,
@@ -98,9 +103,12 @@ class GitHubClient:
             )
             time.sleep(sleep_seconds)
 
-    def _request(self, url: str, params: dict | None = None) -> requests.Response:
+    def _request(
+        self, url: str, params: dict | None = None, *, stream: bool = False
+    ) -> requests.Response:
         """Make an authenticated request with rate-limit awareness."""
-        response = self.session.get(url, params=params, timeout=30)
+        options = {"stream": True} if stream else {}
+        response = self.session.get(url, params=params, timeout=30, **options)
         self._check_rate_limit(response)
         response.raise_for_status()
         return response
@@ -374,10 +382,14 @@ class GitHubClient:
         from github_repo_auditor.bound_github_pages import fetch_bound_pages
 
         return fetch_bound_pages(
-            self._request,
+            self._bound_page_request,
             f"{API_BASE}/user/repos",
             {"per_page": "100", "type": "owner"},
         )
+
+    def _bound_page_request(self, url, params, *, stream):
+        """Leave status and effective request validation to the bound collector."""
+        return self.session.get(url, params=params, stream=stream, timeout=30)
 
     def get_languages(self, owner: str, repo: str) -> dict[str, int]:
         """Fetch language byte counts for a repo."""

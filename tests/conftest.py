@@ -16,6 +16,14 @@ def offline_github_identity(monkeypatch):
 
     read_identity = github_identity.github_repository_id
 
+    def fixture_bytes(endpoint, cwd, runner):
+        result = runner(["gh", "api", "--hostname", "github.com", endpoint], cwd)
+        if result.returncode:
+            raise ValueError("Synthetic GitHub identity unavailable.")
+        return result.stdout.encode("utf-8")
+
+    monkeypatch.setattr(github_identity, "_identity_bytes", fixture_bytes)
+
     def fixture_identity(slug, cwd, runner):
         def metadata_transport(args, cwd):
             return automation_executor.CommandResult(
@@ -180,3 +188,70 @@ def xctest_repo(tmp_path: Path) -> Path:
         "import XCTest\nclass HelperTest: XCTestCase {}\n"
     )
     return repo
+
+
+@pytest.fixture(autouse=True)
+def default_verified_snapshot(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "src").stat()
+    monkeypatch.setenv("PCC_VERIFIED_CONFIG_ROOT", str(root))
+    monkeypatch.setenv(
+        "PCC_VERIFIED_SOURCE_IDENTITY", f"{source.st_dev}:{source.st_ino}"
+    )
+
+
+@pytest.fixture
+def bind_fixture_snapshot(monkeypatch):
+    from github_repo_auditor import refresh_directory
+
+    def bind(root):
+        source = root / "src"
+        module = source / "github_repo_auditor/refresh_directory.py"
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.write_text("# Synthetic snapshot identity fixture\n")
+        info = source.stat()
+        monkeypatch.setattr(refresh_directory, "__file__", str(module))
+        monkeypatch.setenv("PCC_VERIFIED_CONFIG_ROOT", str(root))
+        monkeypatch.setenv(
+            "PCC_VERIFIED_SOURCE_IDENTITY", f"{info.st_dev}:{info.st_ino}"
+        )
+
+    return bind
+
+
+@pytest.fixture(autouse=True)
+def synthetic_replacement_backend(request, monkeypatch):
+    """Exercise downstream transactions on Linux with a synthetic metadata backend.
+
+    Production Linux writes remain disabled. Native refusal tests bypass this
+    fixture, and Darwin tests use the real descriptor APIs.
+    """
+    import os
+    import sys
+
+    if (
+        sys.platform != "linux"
+        or request.node.path.name.startswith("test_validation_")
+        or request.node.name.startswith(
+            (
+                "test_restricted_attribute_listing_grants_no_authority",
+                "test_mode_is_part_of_metadata_fingerprint",
+                "test_unverified_platform_",
+                "test_linux_",
+            )
+        )
+    ):
+        return
+    from github_repo_auditor import replacement_metadata as metadata
+
+    def attributes(_libc, fd):
+        return {os.fsencode(key): os.getxattr(fd, key) for key in os.listxattr(fd)}
+
+    def copy_attributes(source, destination):
+        for key, value in attributes(None, source).items():
+            os.setxattr(destination, key, value)
+
+    monkeypatch.setattr(metadata, "require_verified_replacement_support", lambda: None)
+    monkeypatch.setattr(metadata, "_darwin_acl_bytes", lambda *_: None)
+    monkeypatch.setattr(metadata, "_darwin_xattrs", attributes)
+    monkeypatch.setattr(metadata, "_copy_darwin_attributes", copy_attributes)

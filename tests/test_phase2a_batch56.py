@@ -9,15 +9,11 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from github_repo_auditor import bound_github, cli, refresh_directory as refresh
+from github_repo_auditor import bound_github, cli
+from github_repo_auditor import refresh_directory as refresh
 from github_repo_auditor.app.security_modes import run_security_burndown_mode
-from github_repo_auditor.local_identity import local_project_identity
 from github_repo_auditor.reporter import write_json_report
-
-
-def identity(path):
-    result = local_project_identity(str(path.resolve()))
-    return ":".join(result[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import clean_code_and_secret, identity
 
 
 def test_report_refuses_link_replaced_after_initial_tree_check(tmp_path, monkeypatch):
@@ -143,14 +139,7 @@ def test_same_day_different_ghas_cannot_publish_burndown(tmp_path, monkeypatch):
             "repo": {
                 "repository_full_name": "owner/repo",
                 "repository_id": 101,
-                "code_scanning": {
-                    "available": True,
-                    "critical": 0,
-                    "high": 0,
-                    "warning": 0,
-                    "note": 0,
-                },
-                "secret_scanning": {"available": True, "open": 0},
+                **clean_code_and_secret(),
                 "dependabot": {
                     "available": True,
                     "critical": 0,
@@ -352,3 +341,59 @@ def test_baseline_reference_drops_unknown_credential_fields():
     assert (
         project_baseline_reference({"run_id": {"token": "synthetic-credential"}}) == {}
     )
+
+
+def test_bound_sessions_keep_no_retry_transport():
+    from github_repo_auditor import bound_github
+    from github_repo_auditor.ghas_alerts import _make_session
+    from github_repo_auditor.github_client import GitHubClient
+
+    with bound_github.pin_bound_github_origin():
+        sessions = [GitHubClient("fixture").session, _make_session("fixture", None)]
+        for session in sessions:
+            assert isinstance(session, bound_github.BoundGitHubSession)
+            assert session.get_adapter("https://api.github.com").max_retries.total == 0
+            session.close()
+    ordinary = [GitHubClient("fixture").session, _make_session("fixture", None)]
+    for session in ordinary:
+        assert session.get_adapter("https://api.github.com").max_retries.total == 3
+        session.close()
+
+
+@pytest.mark.parametrize("client", ["github", "ghas"])
+def test_bound_clients_do_not_retry_or_read_error_bodies(monkeypatch, client):
+    from urllib3.connectionpool import HTTPSConnectionPool
+    from urllib3.response import HTTPResponse
+
+    from github_repo_auditor.ghas_alerts import _make_session
+    from github_repo_auditor.github_client import GitHubClient
+
+    calls, closed = [], []
+
+    class Unread(HTTPResponse):
+        def read(self, *args, **kwargs):
+            pytest.fail("error body must remain unread")
+
+        def drain_conn(self):
+            pytest.fail("retry must not drain the body")
+
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    def offline(pool, connection, method, url, **kwargs):
+        calls.append((method, url))
+        assert not kwargs["preload_content"]
+        return Unread(status=503, headers={"Retry-After": "1"}, preload_content=False)
+
+    monkeypatch.setattr(HTTPSConnectionPool, "_make_request", offline)
+    url = "https://api.github.com/user"
+    with bound_github.pin_bound_github_origin():
+        if client == "github":
+            with pytest.raises(requests.HTTPError):
+                GitHubClient("fixture")._request(url)
+        else:
+            with _make_session("fixture", None) as session:
+                response = session.get(url)
+                assert response.status_code == 503 and response.content == b""
+    assert len(calls) == 1 and closed

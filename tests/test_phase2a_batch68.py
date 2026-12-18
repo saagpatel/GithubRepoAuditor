@@ -9,20 +9,16 @@ import pytest
 
 from github_repo_auditor import automation_executor as executor
 from github_repo_auditor import refresh_directory as refresh
-from github_repo_auditor.bound_github_pages import fetch_bound_pages
 from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
     STATUS_APPROVED,
     AutomationProposal,
 )
+from github_repo_auditor.bound_github_pages import fetch_bound_pages
 from github_repo_auditor.ghas_alert_details import fetch_bound_ghas_evidence
-from github_repo_auditor.local_identity import local_project_identity
 from github_repo_auditor.producer_preflight import _git
-
-
-def identity(path):
-    result = local_project_identity(str(path.resolve()))
-    return ":".join(result[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import identity
+from tests.streaming_fixture import prepared_get, stream_response
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -72,10 +68,10 @@ def test_bound_alert_pagination_is_single_pass_and_rejects_missing_next():
 
     def get(url, **kwargs):
         calls.append(url)
-        return SimpleNamespace(status_code=200, content=b"[]", headers={})
+        return stream_response(status_code=200, content=b"[]", headers={})
 
     result = fetch_bound_ghas_evidence(
-        audits, token="synthetic", session=SimpleNamespace(get=get)
+        audits, token="synthetic", session=SimpleNamespace(get=prepared_get(get))
     )
     assert result["repo"]["dependabot"]["available"] is True
     assert [url.rsplit("/", 2)[-2] for url in calls] == [
@@ -88,7 +84,7 @@ def test_bound_alert_pagination_is_single_pass_and_rejects_missing_next():
 
     def truncated(url, **kwargs):
         calls.append(url)
-        return SimpleNamespace(
+        return stream_response(
             status_code=200,
             content=json.dumps([]).encode(),
             headers={"Link": f'<{url}?state=open&per_page=100&after=last>; rel="last"'},
@@ -96,7 +92,9 @@ def test_bound_alert_pagination_is_single_pass_and_rejects_missing_next():
 
     with pytest.raises(ValueError, match="incomplete"):
         fetch_bound_ghas_evidence(
-            audits, token="synthetic", session=SimpleNamespace(get=truncated)
+            audits,
+            token="synthetic",
+            session=SimpleNamespace(get=prepared_get(truncated)),
         )
     assert len(calls) == 1
 
@@ -135,8 +133,10 @@ def test_history_stage_is_included_in_preflight(tmp_path, monkeypatch):
 def test_full_single_page_without_link_is_complete():
     data = list(range(100))
     result = fetch_bound_pages(
-        lambda *_: SimpleNamespace(
-            status_code=200, content=json.dumps(data).encode(), headers={}
+        prepared_get(
+            lambda *_, **kwargs: stream_response(
+                status_code=200, content=json.dumps(data).encode(), headers={}
+            )
         ),
         "https://api.github.com/user/repos",
         {"per_page": "100", "type": "owner"},
@@ -150,10 +150,10 @@ def test_dependabot_cursor_stays_on_exact_numeric_endpoint(repeat):
     url = "https://api.github.com/repositories/123/dependabot/alerts"
     next_url = url + "?state=open&per_page=100&after=opaque%3D"
 
-    def get(endpoint, params):
+    def get(endpoint, params, **kwargs):
         calls.append(endpoint)
         link = f'<{next_url}>; rel="next"' if len(calls) == 1 or repeat else ""
-        return SimpleNamespace(
+        return stream_response(
             status_code=200,
             content=json.dumps([len(calls)]).encode(),
             headers={"Link": link},
@@ -162,11 +162,17 @@ def test_dependabot_cursor_stays_on_exact_numeric_endpoint(repeat):
     if repeat:
         with pytest.raises(ValueError, match="repeated"):
             fetch_bound_pages(
-                get, url, {"state": "open", "per_page": "100"}, pagination="cursor"
+                prepared_get(get),
+                url,
+                {"state": "open", "per_page": "100"},
+                pagination="cursor",
             )
     else:
         assert fetch_bound_pages(
-            get, url, {"state": "open", "per_page": "100"}, pagination="cursor"
+            prepared_get(get),
+            url,
+            {"state": "open", "per_page": "100"},
+            pagination="cursor",
         ) == [1, 2]
     assert len(calls) == 2
     for other in (
@@ -174,8 +180,8 @@ def test_dependabot_cursor_stays_on_exact_numeric_endpoint(repeat):
         "https://api.github.com/repos/owner/repo/dependabot/alerts",
     ):
 
-        def changed(*_):
-            return SimpleNamespace(
+        def changed(*_, **kwargs):
+            return stream_response(
                 status_code=200,
                 content=b"[]",
                 headers={
@@ -185,7 +191,10 @@ def test_dependabot_cursor_stays_on_exact_numeric_endpoint(repeat):
 
         with pytest.raises(ValueError, match="scope"):
             fetch_bound_pages(
-                changed, url, {"state": "open", "per_page": "100"}, pagination="cursor"
+                prepared_get(changed),
+                url,
+                {"state": "open", "per_page": "100"},
+                pagination="cursor",
             )
 
 

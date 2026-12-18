@@ -9,13 +9,8 @@ import pytest
 from github_repo_auditor import automation_executor as executor
 from github_repo_auditor import automation_workflow as workflow
 from github_repo_auditor import refresh_directory as refresh
-from github_repo_auditor.local_identity import local_project_identity
 from github_repo_auditor.queue_directory import pin_queue_directory
-
-
-def identity(path):
-    value = local_project_identity(str(path.resolve()))
-    return ":".join(value[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import identity
 
 
 def test_truth_binding_uses_exact_strict_bytes(tmp_path):

@@ -13,12 +13,8 @@ from github_repo_auditor.ghas_alert_details import (
     fetch_bound_dependabot_evidence,
     validate_bound_ghas_details,
 )
-from github_repo_auditor.local_identity import local_project_identity
-
-
-def identity(path):
-    result = local_project_identity(str(path.resolve()))
-    return ":".join(result[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import clean_code_and_secret, identity
+from tests.streaming_fixture import prepared_get, stream_response
 
 
 def test_uninstalled_stage_cannot_authorize_deleting_identical_foreign_file(
@@ -71,14 +67,7 @@ def test_equal_length_wrong_severities_are_rejected(details):
         "repo": {
             "repository_full_name": "owner/repo",
             "repository_id": 101,
-            "code_scanning": {
-                "available": True,
-                "critical": 0,
-                "high": 0,
-                "warning": 0,
-                "note": 0,
-            },
-            "secret_scanning": {"available": True, "open": 0},
+            **clean_code_and_secret(),
             "dependabot": {
                 "available": True,
                 "critical": 1,
@@ -98,14 +87,7 @@ def test_zero_and_unavailable_are_distinct():
         "repo": {
             "repository_full_name": "owner/repo",
             "repository_id": 101,
-            "code_scanning": {
-                "available": True,
-                "critical": 0,
-                "high": 0,
-                "warning": 0,
-                "note": 0,
-            },
-            "secret_scanning": {"available": True, "open": 0},
+            **clean_code_and_secret(),
             "dependabot": {
                 "available": True,
                 "critical": 0,
@@ -120,14 +102,7 @@ def test_zero_and_unavailable_are_distinct():
     data["other"] = {
         "repository_full_name": "owner/other",
         "repository_id": 102,
-        "code_scanning": {
-            "available": True,
-            "critical": 0,
-            "high": 0,
-            "warning": 0,
-            "note": 0,
-        },
-        "secret_scanning": {"available": True, "open": 0},
+        **clean_code_and_secret(),
         "dependabot": {
             "available": False,
             "critical": 0,
@@ -143,10 +118,10 @@ def test_zero_and_unavailable_are_distinct():
 
 @pytest.mark.parametrize("page, valid", [({}, False), ([], True), ([{}], False)])
 def test_bound_dependabot_rejects_malformed_page(page, valid):
-    response = SimpleNamespace(
+    response = stream_response(
         status_code=200, content=json.dumps(page).encode(), headers={}
     )
-    session = SimpleNamespace(get=lambda *args, **kwargs: response)
+    session = SimpleNamespace(get=prepared_get(lambda *args, **kwargs: response))
     audits = [
         {"metadata": {"name": "repo", "full_name": "owner/repo", "repository_id": 101}}
     ]
@@ -184,14 +159,7 @@ def test_high_severity_requires_verifiable_remediation(scope, patch, package, va
         "repo": {
             "repository_full_name": "owner/repo",
             "repository_id": 101,
-            "code_scanning": {
-                "available": True,
-                "critical": 0,
-                "high": 0,
-                "warning": 0,
-                "note": 0,
-            },
-            "secret_scanning": {"available": True, "open": 0},
+            **clean_code_and_secret(),
             "dependabot": {
                 "available": True,
                 "critical": 1,
@@ -213,10 +181,10 @@ def test_critical_alert_without_vulnerability_is_not_a_clear_result():
     page = [
         {"number": 1, "state": "open", "security_advisory": {"severity": "critical"}}
     ]
-    response = SimpleNamespace(
+    response = stream_response(
         status_code=200, content=json.dumps(page).encode(), headers={}
     )
-    session = SimpleNamespace(get=lambda *args, **kwargs: response)
+    session = SimpleNamespace(get=prepared_get(lambda *args, **kwargs: response))
     with pytest.raises(ValueError, match="remediation"):
         fetch_bound_dependabot_evidence(
             [
@@ -225,14 +193,7 @@ def test_critical_alert_without_vulnerability_is_not_a_clear_result():
                         "name": "repo",
                         "full_name": "owner/repo",
                         "repository_id": 101,
-                        "code_scanning": {
-                            "available": True,
-                            "critical": 0,
-                            "high": 0,
-                            "warning": 0,
-                            "note": 0,
-                        },
-                        "secret_scanning": {"available": True, "open": 0},
+                        **clean_code_and_secret(),
                     }
                 }
             ],

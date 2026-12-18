@@ -12,21 +12,20 @@ import requests
 from github_repo_auditor import (
     bound_github,
     github_client,
+)
+from github_repo_auditor import (
     portfolio_truth_publish as publish,
 )
 from github_repo_auditor import refresh_directory as refresh
-from github_repo_auditor.local_identity import local_project_identity
-
-
-def identity(path):
-    result = local_project_identity(str(path.resolve()))
-    return ":".join(result[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import identity
+from tests.streaming_fixture import prepared_get
 
 
 def response(value, link=None, status=200):
     result = requests.Response()
     result.status_code = status
     result._content = json.dumps(value).encode()
+    result._content_consumed = True
     if link:
         result.headers["Link"] = link
     return result
@@ -37,7 +36,7 @@ def test_bound_owner_lookup_never_falls_back_to_public(monkeypatch, failure):
     client = github_client.GitHubClient(token="synthetic")
     calls = []
 
-    def request(url, *args):
+    def request(url, *args, **kwargs):
         calls.append(url)
         if failure == "http":
             raise requests.HTTPError("synthetic unauthorized")
@@ -65,7 +64,7 @@ from github_repo_auditor import cli, github_client, portfolio_truth_publish as p
 fd, checkout, identity, failure = sys.argv[1:]
 os.dup2(int(fd), 3)
 publish._CONFIG_DIR = Path(checkout) / 'config'
-def request(self, url, *args):
+def request(self, url, *args, **kwargs):
     if url.endswith('/user'):
         raise requests.HTTPError('synthetic unauthorized')
     raise AssertionError('Unexpected public fallback')
@@ -93,6 +92,8 @@ cli.main()
         "PYTHONPATH": str(checkout / "src"),
         "GITHUB_TOKEN": "synthetic",
         "GHRA_PRODUCER_REPO_ROOT": str(checkout),
+        "PCC_VERIFIED_CONFIG_ROOT": str(checkout),
+        "PCC_VERIFIED_SOURCE_IDENTITY": f"{(checkout / 'src').stat().st_dev}:{(checkout / 'src').stat().st_ino}",
     }
     try:
         result = subprocess.run(
@@ -152,7 +153,7 @@ def test_bound_owner_pages_are_complete_and_scoped(monkeypatch, case):
     }
     base = "https://api.github.com/user/repos?per_page=100&type=owner&page="
 
-    def request(url, *args):
+    def request(url, *args, **kwargs):
         calls.append(url)
         if url.endswith("/user"):
             return response({"login": "owner"})
@@ -176,6 +177,7 @@ def test_bound_owner_pages_are_complete_and_scoped(monkeypatch, case):
         return response([first if case == "duplicate" else second])
 
     monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(client, "_bound_page_request", prepared_get(request))
     with bound_github.pin_bound_github_origin():
         if case in {"empty", "valid"}:
             result = client.list_repos("owner")

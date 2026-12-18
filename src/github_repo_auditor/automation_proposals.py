@@ -94,11 +94,37 @@ def _sync_directory_fd(fd: int) -> None:
     os.fsync(fd)
 
 
-def ensure_durable_directory(path: Path) -> None:
-    """Create a nonlinked directory chain and persist each parent entry."""
+def require_existing_directory_mount(path: Path) -> None:
+    """Verify the nearest existing parent before creating any state."""
+    from github_repo_auditor.replacement_metadata import (
+        require_replacement_mount,
+        require_verified_replacement_support,
+    )
+
+    require_verified_replacement_support()
     absolute = path.absolute()
     if absolute != absolute.resolve():
         raise ValueError("State directory must use a canonical nonlinked path.")
+    existing = absolute
+    while not existing.exists() and existing != existing.parent:
+        existing = existing.parent
+    fd = os.open(existing, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        require_replacement_mount(fd)
+    finally:
+        os.close(fd)
+
+
+def ensure_durable_directory(path: Path) -> None:
+    """Create a nonlinked directory chain and persist each parent entry."""
+    from github_repo_auditor.replacement_metadata import (
+        require_replacement_mount,
+        require_verified_replacement_support,
+    )
+
+    require_verified_replacement_support()
+    require_existing_directory_mount(path)
+    absolute = path.absolute()
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(absolute.anchor, flags)
     try:
@@ -106,6 +132,7 @@ def ensure_durable_directory(path: Path) -> None:
             try:
                 child = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
+                require_replacement_mount(fd)
                 try:
                     os.mkdir(part, mode=0o700, dir_fd=fd)
                 except FileExistsError:
@@ -120,6 +147,7 @@ def ensure_durable_directory(path: Path) -> None:
                 raise
             os.close(fd)
             fd = child
+        require_replacement_mount(fd)
         if not os.path.samestat(os.fstat(fd), absolute.stat(follow_symlinks=False)):
             raise ValueError("State directory changed during creation.")
     finally:
@@ -156,8 +184,12 @@ def read_regular_queue_bytes(path: Path) -> bytes:
 
 
 def canonical_queue_path(path: Path) -> Path:
-    """Resolve symlinks and filesystem spelling, including on macOS."""
-    resolved = path.resolve()
+    """Canonicalize the parent without following a queue leaf."""
+    if path.is_symlink():
+        raise ValueError(
+            "Linked paths (symlinks) are unsupported; use a verified canonical path for preview."
+        )
+    resolved = path.parent.resolve()
     if hasattr(fcntl, "F_GETPATH"):
         existing = resolved
         suffix: list[str] = []
@@ -172,7 +204,24 @@ def canonical_queue_path(path: Path) -> Path:
             actual = Path(os.fsdecode(raw.split(b"\0", 1)[0]))
         finally:
             os.close(fd)
-        return actual.joinpath(*suffix)
+        parent = actual.joinpath(*suffix)
+        if not suffix and (parent / path.name).exists():
+            with os.scandir(parent) as entries:
+                names = [entry.name for entry in entries]
+            if path.name not in names:
+                normalized = unicodedata.normalize("NFD", path.name).casefold()
+                matches = [
+                    name
+                    for name in names
+                    if unicodedata.normalize("NFD", name).casefold() == normalized
+                    and (parent / name).samefile(parent / path.name)
+                ]
+                if len(matches) != 1:
+                    raise ValueError(
+                        "Ambiguous queue filename; use its canonical path."
+                    )
+                return parent / matches[0]
+        return parent / path.name
     current = Path(resolved.anchor)
     for part in resolved.parts[1:]:
         if not current.is_dir():
@@ -191,7 +240,7 @@ def canonical_queue_path(path: Path) -> Path:
             if len(matches) == 1:
                 part = matches[0]
         current /= part
-    return current
+    return current / path.name
 
 
 def approval_record_path(
@@ -340,21 +389,27 @@ def _read_approval(
 
 @contextmanager
 def _approval_lock(root: Path):
-    ensure_durable_directory(root.parent)
-    with _private_path(root.parent, directory=True, parent=True):
-        pass
-    _read_approval_records(root)
-    lock_path = root.parent / f".{root.name}.lock"
-    fd = os.open(
-        lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
+    from github_repo_auditor.replacement_metadata import (
+        require_verified_replacement_support,
     )
-    try:
-        require_private_access(fd, directory=False)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+
+    require_verified_replacement_support()
+    ensure_durable_directory(root.parent)
+    with _private_path(root.parent, directory=True, parent=True) as parent_fd:
+        _read_approval_records(root)
+        fd = os.open(
+            f".{root.name}.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        try:
+            require_private_access(fd, directory=False)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
 
 def require_bound_queue_path(path: Path) -> Path:
@@ -367,31 +422,48 @@ def require_bound_queue_path(path: Path) -> Path:
 
 @contextmanager
 def proposal_queue_lock(queue_path: Path, *, pinned: bool = False):
+    from github_repo_auditor.replacement_metadata import (
+        require_verified_replacement_support,
+    )
+
+    require_verified_replacement_support()
     # Resolve queue symlinks before selecting the shared lock. A mutation made
     # through an alias must serialize with one made through the real path.
     queue_path = queue_path if pinned else canonical_queue_path(queue_path)
     if not queue_path.is_absolute():
         raise ValueError("Pinned queue path must be absolute.")
     ensure_durable_directory(queue_path.parent)
-    lock_path = queue_path.with_name(f".{queue_path.name}.lock")
-    lock_name, directory_fd = queue_location(lock_path)
-    fd = os.open(
-        lock_name,
-        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-        dir_fd=directory_fd,
+    from github_repo_auditor.queue_directory import (
+        pin_queue_directory,
+        require_queue_pin,
     )
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        verify_queue_directory(queue_path)
-        if canonical_queue_path(queue_path) != queue_path:
-            raise ProposalApprovalError(
-                "Proposal queue target changed while acquiring its lock."
-            )
-        yield queue_path, str(queue_path)
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+
+    with pin_queue_directory(queue_path):
+        require_queue_pin(queue_path)
+        lock_path = queue_path.with_name(f".{queue_path.name}.lock")
+        lock_name, directory_fd = queue_location(lock_path)
+        fd = os.open(
+            lock_name,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory_fd,
+        )
+        try:
+            require_private_access(fd, directory=False)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            verify_queue_directory(queue_path)
+            try:
+                unchanged = canonical_queue_path(queue_path) == queue_path
+            except (OSError, ValueError):
+                unchanged = False
+            if not unchanged:
+                raise ProposalApprovalError(
+                    "Proposal queue target changed while acquiring its lock."
+                )
+            yield queue_path, str(queue_path)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
 
 def proposal_queue_identity(queue_path: Path) -> tuple[int, int, str] | None:
@@ -949,7 +1021,9 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
     """Load proposals from ``path``; missing file -> []. Malformed -> ValueError."""
     if not path.exists():
         return []
-    return parse_proposals_bytes(read_regular_queue_bytes(path.resolve()), path=path)
+    return parse_proposals_bytes(
+        read_regular_queue_bytes(canonical_queue_path(path)), path=path
+    )
 
 
 def parse_proposals_bytes(
@@ -1039,8 +1113,13 @@ def save_proposals(
     expected_identity: tuple[int, int, str] | None = None,
 ) -> None:
     """Persist proposals to ``path`` as JSON, creating parent dirs as needed."""
+    from github_repo_auditor.replacement_metadata import (
+        require_verified_replacement_support,
+    )
+
+    require_verified_replacement_support()
     if resolve_path:
-        path = path.resolve()
+        path = canonical_queue_path(path)
     elif proposal_queue_identity(path) != expected_identity:
         raise ProposalApprovalError(
             "Proposal queue identity changed during apply; refusing to replace it."

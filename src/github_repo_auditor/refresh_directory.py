@@ -237,6 +237,9 @@ def pin_refresh_directory(expected: str):
     dirs_token = None
     stage_dirs = {}
     try:
+        from github_repo_auditor.replacement_metadata import require_replacement_mount
+
+        require_replacement_mount(fd)
         if (
             _descriptor_identity(fd) != identity
             or local_project_identity(str(named)) != identity
@@ -264,31 +267,63 @@ def refresh_directory():
 
 
 def refresh_checkout_config() -> Path:
+    """Select only the source snapshot's verified configuration."""
     if _REFRESH.get() is None:
         return Path("config")
-    checkout = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
-    if (
-        not checkout
-        or not Path(checkout).is_absolute()
-        or str(Path(checkout).resolve()) != checkout
-    ):
+    import re
+    import stat
+
+    checkout = os.environ.get("GHRA_PRODUCER_REPO_ROOT", "")
+    root_value = os.environ.get("PCC_VERIFIED_CONFIG_ROOT", "")
+    source_identity = os.environ.get("PCC_VERIFIED_SOURCE_IDENTITY", "")
+    try:
+        root = Path(root_value)
+        checkout_path = Path(checkout)
+        if (
+            not root_value
+            or not root.is_absolute()
+            or str(root.resolve(strict=True)) != root_value
+            or not checkout
+            or not checkout_path.is_absolute()
+            or str(checkout_path.resolve(strict=True)) != checkout
+            or re.fullmatch(r"(0|[1-9][0-9]*):([1-9][0-9]*)", source_identity) is None
+        ):
+            raise ValueError
+        source = root / "src"
+        if (
+            Path(__file__).resolve(strict=True)
+            != source / "github_repo_auditor/refresh_directory.py"
+        ):
+            raise ValueError
+        fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if f"{info.st_dev}:{info.st_ino}" != source_identity:
+                raise ValueError
+        finally:
+            os.close(fd)
+        directory = root / "config"
+        if directory.resolve(strict=True) != directory or not directory.is_dir():
+            raise ValueError
+        for path, required in (
+            (directory / "portfolio-catalog.yaml", True),
+            (directory / "scorecards.yaml", True),
+            (directory / "project-registry-overrides.json", False),
+            (directory / "notion-config.json", False),
+            (root / "audit-config.yaml", False),
+        ):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if required:
+                    raise ValueError from None
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError
+    except (OSError, RuntimeError, ValueError):
         raise ValueError(
-            "Bound refresh checkout configuration does not match the producer."
-        )
-    directory = Path(checkout) / "config"
-    for path in (
-        directory,
-        directory / "portfolio-catalog.yaml",
-        directory / "scorecards.yaml",
-        directory.parent / "audit-config.yaml",
-    ):
-        if path.resolve() != path or path.is_symlink():
-            raise ValueError("Bound refresh requires canonical checkout configuration.")
-    if (
-        not (directory / "portfolio-catalog.yaml").is_file()
-        or not (directory / "scorecards.yaml").is_file()
-    ):
-        raise ValueError("Bound refresh requires the checkout catalog and scorecards.")
+            "Bound refresh requires the verified source snapshot configuration."
+        ) from None
     return directory
 
 
@@ -306,6 +341,13 @@ def pin_refresh_history():
             "history", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=output[1]
         )
     except FileNotFoundError:
+        from github_repo_auditor.replacement_metadata import (
+            require_private_access,
+            require_verified_replacement_support,
+        )
+
+        require_verified_replacement_support()
+        require_private_access(output[1], directory=True, parent=True)
         try:
             os.mkdir("history", 0o700, dir_fd=output[1])
             created = True
@@ -397,6 +439,10 @@ def _stage_directory(path: Path, *, create: bool = False) -> tuple[int, int, str
     if dirs is None:
         raise ValueError("A pinned refresh is required.")
     if create:
+        from github_repo_auditor.replacement_metadata import require_replacement_mount
+
+        require_replacement_mount(parent_fd)
+        require_private_access(parent_fd, directory=True, parent=True)
         os.mkdir(path.name, 0o700, dir_fd=parent_fd)
     fd = dirs.get(path)
     if fd is None:
@@ -475,12 +521,12 @@ def stage_original_identity(path: Path) -> list[int] | None:
     staged = _STAGED.get()
     if staged is None or path not in staged:
         raise ValueError("Publication stage has no original binding.")
+    from github_repo_auditor.replacement_metadata import verify_replacement_metadata
+
     target, metadata, *_ = staged[path]
-    if publication_file_identity(target) != (
-        list(metadata) if metadata is not None else None
-    ):
-        raise ValueError("Publication target identity changed before journaling.")
-    return list(metadata) if metadata is not None else None
+    name, parent_fd = publication_location(target)
+    verify_replacement_metadata(name, metadata, dir_fd=parent_fd)
+    return list(metadata.identity) if metadata is not None else None
 
 
 def verified_stage_binding(path: Path) -> tuple[list[int], str]:
@@ -502,10 +548,12 @@ def stage_refresh_bytes(
 ) -> Path:
     """Keep a private, descriptor-relative stage until durable retirement."""
     from github_repo_auditor.replacement_metadata import (
+        require_verified_replacement_support,
         copy_replacement_metadata,
         verify_replacement_metadata,
     )
 
+    require_verified_replacement_support()
     name, parent_fd = publication_location(target)
     if parent_fd is None or not isinstance(name, str):
         raise ValueError("A pinned publication directory is required.")
@@ -742,6 +790,9 @@ def pin_refresh_workspace(path: Path, *, registry=None, report=None, legacy=None
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     token = None
     try:
+        from github_repo_auditor.replacement_metadata import require_replacement_mount
+
+        require_replacement_mount(fd)
         identity = _descriptor_identity(fd)
         if local_project_identity(str(path)) != identity:
             raise ValueError("Refresh workspace directory identity changed.")

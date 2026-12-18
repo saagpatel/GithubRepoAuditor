@@ -11,18 +11,15 @@ import pytest
 from github_repo_auditor import (
     bound_github,
     cli,
-    refresh_directory as refresh,
     warehouse,
+)
+from github_repo_auditor import (
+    refresh_directory as refresh,
 )
 from github_repo_auditor.cloner import clone_repo
 from github_repo_auditor.history import archive_report
-from github_repo_auditor.local_identity import local_project_identity
 from github_repo_auditor.reporter import write_json_report
-
-
-def identity(path):
-    result = local_project_identity(str(path.resolve()))
-    return ":".join(result[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import identity
 
 
 def test_existing_history_is_pinned_before_second_report(tmp_path, monkeypatch):

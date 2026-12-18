@@ -57,10 +57,18 @@ def run_automation_proposals_mode(args) -> None:
     else:
         if not path.parent.exists():
             return _run_automation_proposals_mode(args)
-        path = path.resolve()
+        path = path.parent.resolve(strict=True) / path.name
         args._pinned_proposals_path = path
-        context = pin_queue_directory(path)
-        context.__enter__()
+        try:
+            from github_repo_auditor.automation_proposals import canonical_queue_path
+
+            path = canonical_queue_path(path)
+            args._pinned_proposals_path = path
+            context = pin_queue_directory(path)
+            context.__enter__()
+        except (OSError, ValueError) as exc:
+            print_warning(str(exc))
+            raise SystemExit(2) from exc
     try:
         if digest is not None:
             from github_repo_auditor.automation_workflow import verify_expected_truth
@@ -209,7 +217,7 @@ def _run_automation_proposals_mode(args) -> None:
                     repository_id = ""
                     if current is not None and current.action_type == ACTION_CONTEXT_PR:
                         from github_repo_auditor.automation_executor import (
-                            default_command_runner,
+                            bound_command_runner,
                         )
                         from github_repo_auditor.github_identity import (
                             github_repository_id,
@@ -218,7 +226,7 @@ def _run_automation_proposals_mode(args) -> None:
                         repository_id = github_repository_id(
                             current.repo_full_name,
                             locked_queue_path.parent,
-                            default_command_runner,
+                            bound_command_runner,
                         )
                     updated = approve_proposal(
                         proposals,
@@ -445,9 +453,10 @@ def _run_automation_proposals_mode(args) -> None:
                 import hashlib
 
                 try:
-                    # Legacy callers may name a queue alias. Pin its target once
-                    # for the initial read, receipt checks and digest-bound apply.
-                    proposals_path = proposals_path.resolve()
+                    # Canonicalize the directory without following the queue leaf.
+                    proposals_path = (
+                        proposals_path.parent.resolve(strict=True) / proposals_path.name
+                    )
                     payload, _ = read_regular_queue_snapshot(proposals_path)
                 except FileNotFoundError:
                     payload = None

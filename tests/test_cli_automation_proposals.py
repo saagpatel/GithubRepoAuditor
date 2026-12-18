@@ -94,21 +94,73 @@ def _run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *flags: str) -> None:
     _run_v7_fixture_cli()
 
 
-def _record_local_catalog(queue, project, catalog):
-    """Record the same local-only approval for isolated catalog scenarios."""
+def _expect_cli_exit(code, monkeypatch, tmp_path, *flags):
+    with pytest.raises(SystemExit) as error:
+        _run(monkeypatch, tmp_path, *flags)
+    assert error.value.code == code
+
+
+def _approved_catalog_fixture(**fields):
     from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
 
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
+    return AutomationProposal(
         action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        local_project_path=str(project.resolve()),
         description="fixture",
         status=STATUS_APPROVED,
         approved_by="local-operator",
         approved_at=NOW,
         github_repository_id="123",
+        **fields,
+    )
+
+
+def _apply_catalog_cli(monkeypatch, tmp_path, catalog, workspace):
+    _run(
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--apply",
+        "--catalog",
+        str(catalog),
+        "--workspace-root",
+        str(workspace),
+    )
+
+
+def _fixture_git(repo):
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+    return git
+
+
+def _commit_fixture_readme(repo, text="Local project\n"):
+    git = _fixture_git(repo)
+    git("init", "-b", "main")
+    (repo / "README.md").write_text(text)
+    git("add", "README.md")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-m",
+        "base",
+    )
+    return git
+
+
+def _record_local_catalog(queue, project, catalog):
+    """Record the same local-only approval for isolated catalog scenarios."""
+
+    proposal = _approved_catalog_fixture(
+        proposal_id="catalog-seed:Local",
+        display_name="Local",
+        repo_full_name="",
+        local_project_path=str(project.resolve()),
         local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     save_proposals(queue, [proposal])
@@ -208,10 +260,9 @@ def test_reject_approved_refuses_reserved_receipt(
     record_approval(proposals_path, approved[0])
     reserve_approval(proposals_path, approved[0])
 
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, "--reject-proposal", "context-pr:owner/MyRepo")
-
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2, monkeypatch, tmp_path, "--reject-proposal", "context-pr:owner/MyRepo"
+    )
     assert "reserved or consumed" in capsys.readouterr().err
     assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
 
@@ -229,9 +280,9 @@ def test_failed_initial_approval_save_rolls_back_receipt(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals.save_proposals", fail_save
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2, monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo"
+    )
     assert "simulated queue save failure" in capsys.readouterr().err
     assert load_proposals(proposals_path)[0].status == STATUS_PENDING
     with pytest.raises(ProposalApprovalError):
@@ -261,9 +312,9 @@ def test_failed_reapproval_save_preserves_previous_valid_receipt(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals.save_proposals", fail_save
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo")
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2, monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/MyRepo"
+    )
     assert "simulated queue save failure" in capsys.readouterr().err
     assert load_proposals(proposals_path)[0] == previous
     assert read_approval_receipt(proposals_path, previous.proposal_id) == receipt_before
@@ -288,9 +339,9 @@ def test_failed_withdrawal_save_is_nonzero_and_preserves_approval(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals.save_proposals", fail_save
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2, monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id
+    )
     assert "simulated withdrawal save failure" in capsys.readouterr().err
     assert load_proposals(queue)[0] == proposal
     assert read_approval_receipt(queue, proposal.proposal_id) == receipt
@@ -335,9 +386,9 @@ def test_withdrawal_sync_failure_never_restores_removed_authority(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals._sync_directory_fd", fail_sync_fd
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2, monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id
+    )
     assert read_approval_receipt(queue, proposal.proposal_id) is None
     assert load_proposals(queue)[0].status == (
         STATUS_PENDING if failure == "queue" else STATUS_APPROVED
@@ -359,9 +410,9 @@ def test_withdrawal_cleanup_failure_never_restores_receipt(monkeypatch, tmp_path
         return rmdir(path, **kwargs)
 
     monkeypatch.setattr(os, "rmdir", fail_cleanup)
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id)
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2, monkeypatch, tmp_path, "--reject-proposal", proposal.proposal_id
+    )
     assert load_proposals(queue)[0].status == STATUS_PENDING
     assert read_approval_receipt(queue, proposal.proposal_id) is None
     queue.write_bytes(original)
@@ -378,9 +429,9 @@ def test_triage_dry_run_never_changes_queue_or_receipt(
     record_approval(queue, proposal)
     before = queue.read_bytes()
     receipt = read_approval_receipt(queue, proposal.proposal_id)
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, operation, proposal.proposal_id, "--dry-run")
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2, monkeypatch, tmp_path, operation, proposal.proposal_id, "--dry-run"
+    )
     assert queue.read_bytes() == before
     assert read_approval_receipt(queue, proposal.proposal_id) == receipt
 
@@ -419,16 +470,15 @@ def test_digest_bound_triage_checks_exact_queue_before_mutation(
     original = queue.read_bytes()
     expected = hashlib.sha256(original).hexdigest()
     queue.write_bytes(original + b" ")
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            action,
-            "context-pr:owner/MyRepo",
-            "--expected-proposals-sha256",
-            expected,
-        )
-    assert exc.value.code == 78
+    _expect_cli_exit(
+        78,
+        monkeypatch,
+        tmp_path,
+        action,
+        "context-pr:owner/MyRepo",
+        "--expected-proposals-sha256",
+        expected,
+    )
     stderr = capsys.readouterr().err
     assert "does not match" in stderr
     assert "GHRA_PROPOSAL_DIGEST_REJECTED_V1" in stderr.splitlines()
@@ -462,16 +512,15 @@ def test_bound_triage_input_rejection_is_78_without_effects(
     else:
         digest = "0" * 64
     before = queue.read_bytes() if queue.exists() else None
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            action,
-            "context-pr:owner/MyRepo",
-            "--expected-proposals-sha256",
-            digest,
-        )
-    assert exc.value.code == 78
+    _expect_cli_exit(
+        78,
+        monkeypatch,
+        tmp_path,
+        action,
+        "context-pr:owner/MyRepo",
+        "--expected-proposals-sha256",
+        digest,
+    )
     assert "GHRA_PROPOSAL_DIGEST_REJECTED_V1" in capsys.readouterr().err.splitlines()
     assert (queue.read_bytes() if queue.exists() else None) == before
     assert not list((tmp_path / "private-state").rglob("*.json"))
@@ -489,16 +538,15 @@ def test_bound_triage_save_failure_is_not_digest_rejection(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals.save_proposals", fail_save
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--approve-proposal",
-            "context-pr:owner/MyRepo",
-            "--expected-proposals-sha256",
-            digest,
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--approve-proposal",
+        "context-pr:owner/MyRepo",
+        "--expected-proposals-sha256",
+        digest,
+    )
     assert (
         "GHRA_PROPOSAL_DIGEST_REJECTED_V1" not in capsys.readouterr().err.splitlines()
     )
@@ -519,16 +567,15 @@ def test_bound_triage_deleted_queue_is_not_recreated(monkeypatch, tmp_path) -> N
         return result
 
     monkeypatch.setattr(workflow, "read_regular_queue_snapshot", delete_after_read)
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--approve-proposal",
-            "context-pr:owner/MyRepo",
-            "--expected-proposals-sha256",
-            digest,
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--approve-proposal",
+        "context-pr:owner/MyRepo",
+        "--expected-proposals-sha256",
+        digest,
+    )
     assert not queue.exists()
     assert not list((tmp_path / "private-state").rglob("*.json"))
 
@@ -545,17 +592,16 @@ def test_bound_execution_rejects_apply_and_dry_run(
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow.execute_approved_proposals", no_execute
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--apply",
-            "--dry-run",
-            "--expected-proposals-sha256",
-            hashlib.sha256(before).hexdigest(),
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--apply",
+        "--dry-run",
+        "--expected-proposals-sha256",
+        hashlib.sha256(before).hexdigest(),
+    )
     assert "cannot combine" in capsys.readouterr().err
     assert queue.read_bytes() == before
     assert not list((tmp_path / "private-state").rglob("*.use"))
@@ -613,16 +659,15 @@ def test_bound_execution_rejects_conflicting_modes(
 ) -> None:
     queue = _seed(tmp_path)
     before = queue.read_bytes()
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--expected-proposals-sha256",
-            hashlib.sha256(before).hexdigest(),
-            *mode,
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--expected-proposals-sha256",
+        hashlib.sha256(before).hexdigest(),
+        *mode,
+    )
     assert "sole selected operation" in capsys.readouterr().err
     assert queue.read_bytes() == before
 
@@ -634,16 +679,14 @@ def test_expected_digest_is_checked_before_empty_queue_early_return(
     expected = hashlib.sha256(proposals_path.read_bytes()).hexdigest()
     proposals_path.write_text(proposals_path.read_text() + " ")
 
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--expected-proposals-sha256",
-            expected,
-        )
-
-    assert exc.value.code == 78
+    _expect_cli_exit(
+        78,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--expected-proposals-sha256",
+        expected,
+    )
     assert "does not match" in capsys.readouterr().err
 
 
@@ -659,16 +702,14 @@ def test_expected_digest_rejects_missing_or_malformed_queue(
     else:
         expected = "0" * 64
 
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--expected-proposals-sha256",
-            expected,
-        )
-
-    assert exc.value.code == 78
+    _expect_cli_exit(
+        78,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--expected-proposals-sha256",
+        expected,
+    )
     assert capsys.readouterr().err
 
 
@@ -677,9 +718,7 @@ def test_malformed_queue_without_digest_exits_nonzero(
 ) -> None:
     queue = tmp_path / "pending-proposals.json"
     queue.write_text("not json")
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, "--execute-proposals")
-    assert exc.value.code == 2
+    _expect_cli_exit(2, monkeypatch, tmp_path, "--execute-proposals")
     assert "malformed proposals file" in capsys.readouterr().err.lower()
 
 
@@ -695,18 +734,16 @@ def test_digest_execution_cannot_be_combined_with_approval(
     queue_before = queue.read_bytes()
     stale_digest = hashlib.sha256(queue_before[:-1]).hexdigest()
 
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--approve-proposal",
-            proposal.proposal_id,
-            "--expected-proposals-sha256",
-            stale_digest,
-        )
-
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--approve-proposal",
+        proposal.proposal_id,
+        "--expected-proposals-sha256",
+        stale_digest,
+    )
     assert "sole selected operation" in capsys.readouterr().err
     assert queue.read_bytes() == queue_before
     assert read_approval_receipt(queue, proposal.proposal_id) == receipt_before
@@ -845,9 +882,9 @@ def test_approve_unknown_proposal_warns_and_leaves_queue(
     monkeypatch, tmp_path, capsys
 ) -> None:
     proposals_path = _seed(tmp_path)
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/Ghost")
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2, monkeypatch, tmp_path, "--approve-proposal", "context-pr:owner/Ghost"
+    )
 
     # Unknown id is surfaced, not a crash; the queue is untouched.
     capsys.readouterr()
@@ -883,28 +920,7 @@ def test_execute_discovery_never_runs_checkout_helpers(
     git("commit", "-m", "base")
     other = workspace / "OtherRepo"
     other.mkdir()
-    subprocess.run(
-        ["git", "init", "-b", "main"], cwd=other, check=True, capture_output=True
-    )
-    (other / "README.md").write_text("Unrelated local repository\n")
-    subprocess.run(
-        ["git", "add", "README.md"], cwd=other, check=True, capture_output=True
-    )
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-m",
-            "base",
-        ],
-        cwd=other,
-        check=True,
-        capture_output=True,
-    )
+    _commit_fixture_readme(other, "Unrelated local repository\n")
     external_readme = tmp_path / "external-readme"
     external_readme.write_text("private fixture")
     (other / "README.md").unlink()
@@ -1160,9 +1176,9 @@ def test_approve_invalid_row_preserves_existing_receipt(monkeypatch, tmp_path, c
     receipt = read_approval_receipt(queue, original.proposal_id)
     save_proposals(queue, [replace(original, **change)])
     before = queue.read_bytes()
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, "--approve-proposal", original.proposal_id)
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2, monkeypatch, tmp_path, "--approve-proposal", original.proposal_id
+    )
     assert queue.read_bytes() == before
     assert read_approval_receipt(queue, original.proposal_id) == receipt
 
@@ -1181,29 +1197,7 @@ def test_catalog_seed_local_project_uses_only_selected_catalog(
     project.mkdir(parents=True)
     (project / "README.md").write_text("Local project\n")
     if local_git:
-        import subprocess
-
-        subprocess.run(
-            ["git", "init", "-b", "main"], cwd=project, check=True, capture_output=True
-        )
-        subprocess.run(
-            ["git", "add", "README.md"], cwd=project, check=True, capture_output=True
-        )
-        subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "-m",
-                "base",
-            ],
-            cwd=project,
-            check=True,
-            capture_output=True,
-        )
+        _commit_fixture_readme(project)
     catalog = tmp_path / "custom.yaml"
     queue = tmp_path / "pending-proposals.json"
     _record_local_catalog(queue, project, catalog)
@@ -1247,14 +1241,12 @@ def test_catalog_seed_local_project_uses_only_selected_catalog(
 
 
 def test_context_checkout_name_mismatch_refuses_before_remote(monkeypatch, tmp_path):
-    import subprocess
 
     workspace = tmp_path / "workspace"
     repo = workspace / "MyRepo"
     repo.mkdir(parents=True)
 
-    def git(*args):
-        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    git = _fixture_git(repo)
 
     git("init", "-b", "main")
     git("config", "user.name", "Fixture")
@@ -1274,16 +1266,15 @@ def test_context_checkout_name_mismatch_refuses_before_remote(monkeypatch, tmp_p
     monkeypatch.setattr(
         "github_repo_auditor.automation_executor._push_destination_matches", forbidden
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--apply",
-            "--workspace-root",
-            str(workspace),
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--apply",
+        "--workspace-root",
+        str(workspace),
+    )
     from github_repo_auditor.automation_proposals import require_available_approval
 
     require_available_approval(queue, proposal.proposal_id)
@@ -1318,16 +1309,7 @@ def test_catalog_seed_rejects_change_after_discovery(monkeypatch, tmp_path):
         change_after_discovery,
     )
     with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--apply",
-            "--catalog",
-            str(catalog),
-            "--workspace-root",
-            str(workspace),
-        )
+        _apply_catalog_cli(monkeypatch, tmp_path, catalog, workspace)
     assert exc.value.code == 2
     assert "old-owner" not in catalog.read_text()
     assert "new-owner" in catalog.read_text()
@@ -1375,7 +1357,6 @@ def test_direct_catalog_apply_rejects_changed_inherited_owner(tmp_path):
 
 
 def test_catalog_seed_refuses_local_git_with_linked_worktree(monkeypatch, tmp_path):
-    import subprocess
 
     from github_repo_auditor.automation_proposals import (
         require_available_approval,
@@ -1385,36 +1366,13 @@ def test_catalog_seed_refuses_local_git_with_linked_worktree(monkeypatch, tmp_pa
     project = workspace / "Local"
     project.mkdir(parents=True)
 
-    def git(*args):
-        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
-
-    git("init", "-b", "main")
-    (project / "README.md").write_text("Local project\n")
-    git("add", "README.md")
-    git(
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-m",
-        "base",
-    )
+    git = _commit_fixture_readme(project)
     git("worktree", "add", "-b", "other", str(tmp_path / "linked"))
     catalog = tmp_path / "catalog.yaml"
     queue = tmp_path / "pending-proposals.json"
     proposal = _record_local_catalog(queue, project, catalog)
     with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--apply",
-            "--catalog",
-            str(catalog),
-            "--workspace-root",
-            str(workspace),
-        )
+        _apply_catalog_cli(monkeypatch, tmp_path, catalog, workspace)
     assert exc.value.code == 2
     assert not catalog.exists()
     require_available_approval(queue, proposal.proposal_id)
@@ -1456,9 +1414,7 @@ def test_multi_target_apply_refused_before_discovery(
     flags = ["--execute-proposals", "--apply", "--workspace-root", str(tmp_path)]
     if bound:
         flags += ["--expected-proposals-sha256", digest]
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, *flags)
-    assert exc.value.code == 79
+    _expect_cli_exit(79, monkeypatch, tmp_path, *flags)
     assert "GHRA_MULTI_TARGET_APPLY_REFUSED_V1" in capsys.readouterr().err
     assert queue.read_bytes() == original
     with pytest.raises(MultipleProposalTargetsRefused):
@@ -1491,7 +1447,6 @@ def test_multi_target_apply_refused_before_discovery(
 
 
 def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_path):
-    import subprocess
 
     from github_repo_auditor.automation_proposals import (
         require_available_approval,
@@ -1501,36 +1456,13 @@ def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_
     project = workspace / "Local"
     project.mkdir(parents=True)
 
-    def git(*args):
-        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
-
-    git("init", "-b", "main")
-    (project / "README.md").write_text("Replacement\n")
-    git("add", "README.md")
-    git(
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-m",
-        "base",
-    )
+    git = _commit_fixture_readme(project, "Replacement\n")
     git("remote", "add", "origin", "https://github.com/owner/Local.git")
     catalog = tmp_path / "catalog.yaml"
     queue = tmp_path / "pending-proposals.json"
     proposal = _record_local_catalog(queue, project, catalog)
     with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--apply",
-            "--catalog",
-            str(catalog),
-            "--workspace-root",
-            str(workspace),
-        )
+        _apply_catalog_cli(monkeypatch, tmp_path, catalog, workspace)
     assert exc.value.code == 2
     assert not catalog.exists()
     require_available_approval(queue, proposal.proposal_id)
@@ -1540,8 +1472,6 @@ def test_name_only_catalog_approval_refuses_remote_replacement(monkeypatch, tmp_
 def test_name_only_catalog_approval_binds_workspace_and_remote_observation(
     monkeypatch, tmp_path, remote_lookup_failed
 ):
-    import subprocess
-
     from github_repo_auditor.automation_proposals import (
         require_available_approval,
     )
@@ -1552,33 +1482,8 @@ def test_name_only_catalog_approval_binds_workspace_and_remote_observation(
         project.mkdir(parents=True)
         (project / "README.md").write_text("Local project\n")
     if remote_lookup_failed:
-        subprocess.run(
-            ["git", "init", "-b", "main"], cwd=original, check=True, capture_output=True
-        )
-        subprocess.run(
-            ["git", "add", "README.md"], cwd=original, check=True, capture_output=True
-        )
-        subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "-m",
-                "base",
-            ],
-            cwd=original,
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            ["git", "remote", "add", "origin", "https://github.com/owner/Local.git"],
-            cwd=original,
-            check=True,
-            capture_output=True,
-        )
+        git = _commit_fixture_readme(original)
+        git("remote", "add", "origin", "https://github.com/owner/Local.git")
         monkeypatch.setattr(
             "github_repo_auditor.portfolio_truth_sources._git_remote_observation",
             lambda path: ([], False, False),
@@ -1588,16 +1493,7 @@ def test_name_only_catalog_approval_binds_workspace_and_remote_observation(
     proposal = _record_local_catalog(queue, original, catalog)
     workspace = original.parent if remote_lookup_failed else replacement.parent
     with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--apply",
-            "--catalog",
-            str(catalog),
-            "--workspace-root",
-            str(workspace),
-        )
+        _apply_catalog_cli(monkeypatch, tmp_path, catalog, workspace)
     assert exc.value.code == 2
     assert not catalog.exists()
     require_available_approval(queue, proposal.proposal_id)
@@ -1629,7 +1525,6 @@ def test_interrupted_receipt_write_can_be_retried(monkeypatch, tmp_path, next_ac
 
 @pytest.mark.parametrize("direct", [False, True])
 def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, direct):
-    import subprocess
 
     from github_repo_auditor.automation_proposals import (
         require_available_approval,
@@ -1644,21 +1539,7 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
     project = workspace / "Local"
     project.mkdir(parents=True)
 
-    def git(*args):
-        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
-
-    git("init", "-b", "main")
-    (project / "README.md").write_text("Local project\n")
-    git("add", "README.md")
-    git(
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-m",
-        "base",
-    )
+    git = _commit_fixture_readme(project)
     catalog = tmp_path / "catalog.yaml"
     queue = tmp_path / "pending-proposals.json"
     proposal = _record_local_catalog(queue, project, catalog)
@@ -1693,16 +1574,7 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
         add_remote,
     )
     with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--apply",
-            "--catalog",
-            str(catalog),
-            "--workspace-root",
-            str(workspace),
-        )
+        _apply_catalog_cli(monkeypatch, tmp_path, catalog, workspace)
     assert exc.value.code == 2
     assert not catalog.exists()
     assert load_proposals(queue)[0].status == STATUS_APPROVED
@@ -1715,9 +1587,7 @@ def test_catalog_seed_rechecks_remote_before_reservation(monkeypatch, tmp_path, 
 def test_catalog_seed_accepts_normal_observed_checkout_snapshot(
     tmp_path, local_only, changed_remote
 ):
-    import subprocess
 
-    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
     from github_repo_auditor.automation_workflow import execute_approved_proposals
     from github_repo_auditor.portfolio_truth_reconcile import (
         build_portfolio_truth_snapshot,
@@ -1727,8 +1597,7 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(
     repo = workspace / "Local"
     repo.mkdir(parents=True)
 
-    def git(*args):
-        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    git = _fixture_git(repo)
 
     git("init", "-b", "main")
     if not local_only:
@@ -1749,17 +1618,11 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(
     snapshot = build_portfolio_truth_snapshot(
         workspace_root=workspace, catalog_path=catalog, include_notion=False
     ).snapshot
-    proposal = AutomationProposal(
+    proposal = _approved_catalog_fixture(
         proposal_id="catalog-seed:Local" if local_only else "catalog-seed:owner/Local",
-        action_type=ACTION_CATALOG_SEED,
         display_name="Local",
         repo_full_name="" if local_only else "owner/Local",
         local_project_path=str(repo.resolve()) if local_only else "",
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
         local_project_identity=fixture_local_identity(
             str(repo.resolve()) if local_only else ""
         ),
@@ -1792,7 +1655,6 @@ def test_catalog_seed_accepts_normal_observed_checkout_snapshot(
 def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
     from github_repo_auditor import automation_workflow
     from github_repo_auditor.automation_proposals import (
-        ACTION_CATALOG_SEED,
         require_available_approval,
     )
     from github_repo_auditor.portfolio_truth_sources import bounded_proposal_discovery
@@ -1811,17 +1673,11 @@ def test_catalog_seed_refuses_retargeted_workspace_alias(monkeypatch, tmp_path):
         snapshot = build_portfolio_truth_snapshot(
             workspace_root=alias, catalog_path=catalog, include_notion=False
         ).snapshot
-    proposal = AutomationProposal(
+    proposal = _approved_catalog_fixture(
         proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
         display_name="Local",
         repo_full_name="",
         local_project_path=str(first / "Local"),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
         local_project_identity=fixture_local_identity(str(first / "Local")),
     )
     save_proposals(queue, [proposal])
@@ -1981,7 +1837,6 @@ def test_propose_refreshes_moved_local_project_after_withdrawal(
     monkeypatch, tmp_path, explicit_catalog
 ):
     from github_repo_auditor.portfolio_automation import AutomationCandidate
-    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
 
     old = tmp_path / "old" / "Local"
     new = tmp_path / "new" / "Local"
@@ -1993,17 +1848,11 @@ def test_propose_refreshes_moved_local_project_after_withdrawal(
         "catalog.yaml" if explicit_catalog else "config/portfolio-catalog.yaml"
     )
     catalog_flags = ["--catalog", str(catalog)] if explicit_catalog else []
-    proposal = AutomationProposal(
+    proposal = _approved_catalog_fixture(
         proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
         display_name="Local",
         repo_full_name="",
         local_project_path=str(old.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
         local_project_identity=fixture_local_identity(str(old.resolve())),
     )
     save_proposals(queue, [proposal])
@@ -2096,19 +1945,18 @@ def test_alias_preview_reports_manual_handling_without_mutation(
     queue = tmp_path / "pending-proposals.json"
     proposal = _record_local_catalog(queue, project, catalog)
     original = queue.read_bytes()
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--catalog",
-            str(catalog),
-            "--workspace-root",
-            str(workspace),
-            "--expected-proposals-sha256",
-            hashlib.sha256(original).hexdigest(),
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--catalog",
+        str(catalog),
+        "--workspace-root",
+        str(workspace),
+        "--expected-proposals-sha256",
+        hashlib.sha256(original).hexdigest(),
+    )
     output = capsys.readouterr().err
     assert "GHRA_PREVIEW_V1 " in output
     assert "Manual handling required" in output
@@ -2147,7 +1995,28 @@ def test_legacy_apply_binds_preflight_queue_before_discovery(
         "github_repo_auditor.automation_workflow._dispatch_proposal",
         lambda *a, **kw: pytest.fail("No effects after queue change"),
     )
-    with pytest.raises(SystemExit) as exc:
+    _expect_cli_exit(
+        78,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--apply",
+        "--workspace-root",
+        str(tmp_path),
+    )
+    from github_repo_auditor.automation_proposals import require_available_approval
+
+    for proposal in (first, second):
+        require_available_approval(queue, proposal.proposal_id)
+
+
+def test_legacy_apply_refuses_queue_leaf_alias(monkeypatch, tmp_path):
+    queue = _seed(tmp_path, status=STATUS_APPROVED)
+    target = tmp_path / "real-queue.json"
+    queue.rename(target)
+    queue.symlink_to(target)
+    original = target.read_bytes()
+    with pytest.raises(SystemExit) as error:
         _run(
             monkeypatch,
             tmp_path,
@@ -2156,55 +2025,8 @@ def test_legacy_apply_binds_preflight_queue_before_discovery(
             "--workspace-root",
             str(tmp_path),
         )
-    assert exc.value.code == 78
-    from github_repo_auditor.automation_proposals import require_available_approval
-
-    for proposal in (first, second):
-        require_available_approval(queue, proposal.proposal_id)
-
-
-def test_legacy_apply_pins_queue_alias_once(monkeypatch, tmp_path):
-    from dataclasses import replace
-    from github_repo_auditor.automation_executor import ExecutionResult
-    from github_repo_auditor.automation_proposals import STATUS_EXECUTED
-
-    alias = _seed(tmp_path, status=STATUS_APPROVED)
-    proposal = load_proposals(alias)[0]
-    target = tmp_path / "real-queue.json"
-    alias.rename(target)
-    alias.symlink_to(target)
-    record_approval(target, proposal)
-    original = target.read_bytes()
-    monkeypatch.setattr(
-        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
-        lambda **kw: SimpleNamespace(snapshot=None, catalog_data={}),
-    )
-
-    def execute(**kw):
-        assert kw["proposals_path"] == target
-        assert (
-            kw["standalone_queue_snapshot_sha256"]
-            == hashlib.sha256(original).hexdigest()
-        )
-        save_proposals(target, [replace(proposal, status=STATUS_EXECUTED)])
-        return [ExecutionResult(proposal.proposal_id, "applied", "fixture")]
-
-    monkeypatch.setattr(
-        "github_repo_auditor.automation_workflow.execute_approved_proposals", execute
-    )
-    _run(
-        monkeypatch,
-        tmp_path,
-        "--execute-proposals",
-        "--apply",
-        "--workspace-root",
-        str(tmp_path),
-    )
-    assert alias.is_symlink() and alias.resolve() == target
-    assert (
-        target.read_bytes() != original
-        and load_proposals(target)[0].status == STATUS_EXECUTED
-    )
+    assert error.value.code != 0
+    assert queue.is_symlink() and target.read_bytes() == original
 
 
 def test_reapproval_cannot_change_known_repository_id(monkeypatch, tmp_path):
@@ -2222,7 +2044,6 @@ def test_missing_catalog_project_does_not_abort_sibling_preview(
     monkeypatch, tmp_path, capsys
 ):
     from dataclasses import replace
-    from github_repo_auditor.automation_proposals import ACTION_CATALOG_SEED
 
     workspace = tmp_path / "workspace"
     project = workspace / "Local"
@@ -2231,17 +2052,11 @@ def test_missing_catalog_project_does_not_abort_sibling_preview(
     catalog = tmp_path / "catalog.yaml"
     catalog.write_text("repos: {}\n")
     queue = tmp_path / "pending-proposals.json"
-    valid = AutomationProposal(
+    valid = _approved_catalog_fixture(
         proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
         display_name="Local",
         repo_full_name="",
         local_project_path=str(project.resolve()),
-        description="fixture",
-        status=STATUS_APPROVED,
-        approved_by="local-operator",
-        approved_at=NOW,
-        github_repository_id="123",
         local_project_identity=fixture_local_identity(str(project.resolve())),
     )
     missing = replace(
@@ -2261,19 +2076,18 @@ def test_missing_catalog_project_does_not_abort_sibling_preview(
         record_approval(queue, proposal, catalog_path=catalog)
     (workspace / "Missing").rmdir()
     original = queue.read_bytes()
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            "--catalog",
-            str(catalog),
-            "--workspace-root",
-            str(workspace),
-            "--expected-proposals-sha256",
-            hashlib.sha256(original).hexdigest(),
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        "--catalog",
+        str(catalog),
+        "--workspace-root",
+        str(workspace),
+        "--expected-proposals-sha256",
+        hashlib.sha256(original).hexdigest(),
+    )
     output = capsys.readouterr().err
     assert '"proposal_id": "catalog-seed:Missing", "outcome": "skipped"' in output
     assert '"proposal_id": "catalog-seed:Local", "outcome": "dry-run"' in output
@@ -2284,7 +2098,6 @@ def test_withdraw_unused_approval_then_freshly_approve_and_apply_next(
     monkeypatch, tmp_path
 ):
     from github_repo_auditor.automation_proposals import (
-        ACTION_CATALOG_SEED,
         STATUS_PENDING,
         require_recorded_approval,
     )
@@ -2299,17 +2112,11 @@ def test_withdraw_unused_approval_then_freshly_approve_and_apply_next(
         project.mkdir(parents=True)
         (project / "README.md").write_text("Local project\n")
         proposals.append(
-            AutomationProposal(
+            _approved_catalog_fixture(
                 proposal_id=f"catalog-seed:{name}",
-                action_type=ACTION_CATALOG_SEED,
                 display_name=name,
                 repo_full_name="",
                 local_project_path=str(project.resolve()),
-                description="fixture",
-                status=STATUS_APPROVED,
-                approved_by="local-operator",
-                approved_at=NOW,
-                github_repository_id="123",
                 local_project_identity=fixture_local_identity(str(project.resolve())),
             )
         )
@@ -2414,9 +2221,9 @@ def test_bound_actions_refuse_queue_alias_without_effects(
     real = tmp_path / "real-queue"
     queue.rename(real)
     queue.symlink_to(real)
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, *action, "--expected-proposals-sha256", digest)
-    assert exc.value.code == 78
+    _expect_cli_exit(
+        78, monkeypatch, tmp_path, *action, "--expected-proposals-sha256", digest
+    )
     assert "GHRA_PROPOSAL_DIGEST_REJECTED_V1" in capsys.readouterr().err.splitlines()
     assert queue.is_symlink() and real.read_bytes() == original
     assert not list((tmp_path / "private-state").rglob("*.json"))
@@ -2439,18 +2246,17 @@ def test_preview_reports_unavailable_without_discovery(
         "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
         no_discovery,
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--execute-proposals",
-            *(
-                ("--expected-proposals-sha256", hashlib.sha256(before).hexdigest())
-                if bound
-                else ()
-            ),
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--execute-proposals",
+        *(
+            ("--expected-proposals-sha256", hashlib.sha256(before).hexdigest())
+            if bound
+            else ()
+        ),
+    )
     lines = capsys.readouterr().err.splitlines()
     records = [
         json.loads(line.removeprefix("GHRA_PREVIEW_V1 "))
@@ -2513,15 +2319,14 @@ def test_bound_queue_rejects_ambiguous_json_without_effects(
         "reject": ("--reject-proposal", proposal.proposal_id),
         "execute": ("--execute-proposals", "--apply"),
     }[action]
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            *flags,
-            "--expected-proposals-sha256",
-            hashlib.sha256(before).hexdigest(),
-        )
-    assert exc.value.code == 78
+    _expect_cli_exit(
+        78,
+        monkeypatch,
+        tmp_path,
+        *flags,
+        "--expected-proposals-sha256",
+        hashlib.sha256(before).hexdigest(),
+    )
     assert queue.read_bytes() == before
     assert {p: p.read_bytes() for p in state.rglob("*") if p.is_file()} == receipts
 
@@ -2721,16 +2526,15 @@ def test_bound_context_approval_does_not_emit_marker_when_save_fails(
     monkeypatch.setattr(
         "github_repo_auditor.automation_proposals.save_proposals", fail_save
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--approve-proposal",
-            "context-pr:owner/MyRepo",
-            "--expected-proposals-sha256",
-            hashlib.sha256(original).hexdigest(),
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--approve-proposal",
+        "context-pr:owner/MyRepo",
+        "--expected-proposals-sha256",
+        hashlib.sha256(original).hexdigest(),
+    )
     assert "GHRA_APPROVAL_V1 " not in capsys.readouterr().err
     assert queue.read_bytes() == original
 
@@ -2786,16 +2590,15 @@ def test_bound_approval_over_limit_preserves_queue_and_receipt(
     ).encode()
     queue.write_bytes(compact)
     monkeypatch.setattr(proposals, "MAX_PROPOSAL_QUEUE_BYTES", len(compact) + 1)
-    with pytest.raises(SystemExit) as exc:
-        _run(
-            monkeypatch,
-            tmp_path,
-            "--approve-proposal",
-            pending.proposal_id,
-            "--expected-proposals-sha256",
-            hashlib.sha256(compact).hexdigest(),
-        )
-    assert exc.value.code == 2
+    _expect_cli_exit(
+        2,
+        monkeypatch,
+        tmp_path,
+        "--approve-proposal",
+        pending.proposal_id,
+        "--expected-proposals-sha256",
+        hashlib.sha256(compact).hexdigest(),
+    )
     assert "GHRA_APPROVAL_V1 " not in capsys.readouterr().err
     assert queue.read_bytes() == compact
     assert read_approval_receipt(queue, approved.proposal_id) == receipt
@@ -2845,9 +2648,7 @@ def test_first_approval_parent_sync_failure_never_reports_success(
         "--expected-proposals-sha256",
         hashlib.sha256(original).hexdigest(),
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, *flags)
-    assert exc.value.code == 2
+    _expect_cli_exit(2, monkeypatch, tmp_path, *flags)
     assert "GHRA_APPROVAL_V1 " not in capsys.readouterr().err
     assert queue.read_bytes() == original
     assert state.exists()
@@ -3018,9 +2819,7 @@ def test_digest_preview_refuses_conflicting_checkout_and_keeps_sibling(
         "--expected-proposals-sha256",
         hashlib.sha256(original).hexdigest(),
     )
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, tmp_path, *flags)
-    assert exc.value.code == 2
+    _expect_cli_exit(2, monkeypatch, tmp_path, *flags)
     lines = capsys.readouterr().err.splitlines()
     results = [
         json.loads(line.removeprefix("GHRA_PREVIEW_V1 "))
@@ -3160,3 +2959,44 @@ def _run_v7_fixture_cli():
             argv += ["--expected-plan-sha256", "0" * 64]
     sys.argv = argv
     main()
+
+
+def test_unverified_platform_catalog_preview_shows_real_change(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from github_repo_auditor import automation_workflow, replacement_metadata
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+    from github_repo_auditor.portfolio_truth_sources import bounded_proposal_discovery
+
+    workspace = tmp_path / "workspace"
+    project = workspace / "Local"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("Local project\n")
+    catalog = tmp_path / "catalog.yaml"
+    queue = tmp_path / "pending-proposals.json"
+    _record_local_catalog(queue, project, catalog)
+    original = queue.read_bytes()
+    with bounded_proposal_discovery():
+        snapshot = build_portfolio_truth_snapshot(
+            workspace_root=workspace, catalog_path=catalog, include_notion=False
+        ).snapshot
+    monkeypatch.setattr(replacement_metadata, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        automation_workflow,
+        "require_recorded_approval",
+        lambda *a, **kw: pytest.fail("Preview must not read approval authority"),
+    )
+    result = automation_workflow.execute_approved_proposals(
+        proposals_path=queue,
+        catalog_path=catalog,
+        workspace_root=workspace,
+        snapshot=snapshot,
+        executed_at=NOW,
+        dry_run=True,
+        expected_catalog_sha256="missing",
+    )[0]
+    assert result.outcome == "skipped" and not result.plan_sha256
+    assert "Would fill missing catalog fields for: Local" in result.detail
+    assert queue.read_bytes() == original and not catalog.exists()

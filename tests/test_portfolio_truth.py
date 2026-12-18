@@ -70,6 +70,23 @@ from github_repo_auditor.project_registry import build_project_registry
 from github_repo_auditor.registry_parser import parse_registry
 
 
+@pytest.fixture(autouse=True)
+def isolate_portfolio_cli_providers(monkeypatch, request):
+    """Keep synthetic CLI tests independent of installed provider credentials."""
+    monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
+    if not request.node.name.startswith(("test_cli_", "test_sync_registry_flag")):
+        return
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr(
+        "github_repo_auditor.github_client.GitHubClient.list_repos", lambda *a, **k: []
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_sources.load_notion_project_context",
+        lambda *a, **k: None,
+    )
+
+
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)

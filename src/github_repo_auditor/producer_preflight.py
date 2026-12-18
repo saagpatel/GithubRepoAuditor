@@ -402,9 +402,7 @@ def _origin_repository(repo_root: Path) -> str:
         observe_remote_transports,
     )
 
-    remotes = observe_remote_transports(
-        lambda *args: _git(repo_root, *args, _raw_result=True)
-    )
+    remotes = observe_remote_transports(repo_root, timeout=30)
     origin = remotes.get("origin")
     if not origin or len(origin.fetch) != 1 or len(origin.push) != 1:
         raise ValueError("Producer origin must have one unrewritten GitHub URL.")
@@ -418,12 +416,11 @@ def _git(
     repo_root: Path,
     *args: str,
     certified_commit: str | None = None,
-    _raw_result: bool = False,
 ) -> Any:
     repo_root = repo_root.resolve()
-    require_unsuppressed_source_git()
+    source_env = require_unsuppressed_source_git()
     env = {
-        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+        key: value for key, value in source_env.items() if not key.startswith("GIT_")
     }
     env.update(
         GIT_NO_REPLACE_OBJECTS="1",
@@ -452,10 +449,6 @@ def _git(
             env=env,
             timeout=30,
         )
-
-    if _raw_result:
-        result = run(*args, check=False, binary=True)
-        return result.returncode, result.stdout
 
     if args[0] == "status":
         # Git ignores only the publisher's narrow private namespace. Never

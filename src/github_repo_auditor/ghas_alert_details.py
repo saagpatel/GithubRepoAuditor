@@ -272,8 +272,8 @@ def fetch_bound_ghas_evidence(audits: list[dict], *, token: str | None, session=
             ("secret_scanning", "secret-scanning"),
         ):
             alerts = fetch_bound_pages(
-                lambda url, params: client.get(
-                    url, params=params, timeout=30, allow_redirects=False
+                lambda url, params, *, stream: client.get(
+                    url, params=params, timeout=30, allow_redirects=False, stream=stream
                 ),
                 f"{GITHUB_API_BASE_URL}/repositories/{metadata['repository_id']}/{endpoint}/alerts",
                 {
@@ -346,8 +346,12 @@ def fetch_bound_dependabot_evidence(
 
         url = f"{GITHUB_API_BASE_URL}/repositories/{repository_id}/dependabot/alerts"
         alerts = fetch_bound_pages(
-            lambda endpoint, params: client.get(
-                endpoint, params=params, timeout=30, allow_redirects=False
+            lambda endpoint, params, *, stream: client.get(
+                endpoint,
+                params=params,
+                timeout=30,
+                allow_redirects=False,
+                stream=stream,
             ),
             url,
             {"state": "open", "per_page": "100"},

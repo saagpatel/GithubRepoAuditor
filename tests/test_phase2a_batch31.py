@@ -10,12 +10,7 @@ import pytest
 
 from github_repo_auditor import portfolio_truth_publish as publish
 from github_repo_auditor import refresh_directory as refresh
-from github_repo_auditor.local_identity import local_project_identity
-
-
-def identity(path):
-    value = local_project_identity(str(path.resolve()))
-    return ":".join(value[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import identity
 
 
 def test_abbreviated_identity_never_dispatches(tmp_path, monkeypatch):
@@ -47,7 +42,9 @@ def test_abbreviated_identity_never_dispatches(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["report", "truth"])
-def test_checkout_inputs_never_come_from_output(tmp_path, monkeypatch, mode):
+def test_checkout_inputs_never_come_from_output(
+    tmp_path, monkeypatch, mode, bind_fixture_snapshot
+):
     from github_repo_auditor.cli import main
 
     checkout = tmp_path / "checkout"
@@ -64,6 +61,7 @@ def test_checkout_inputs_never_come_from_output(tmp_path, monkeypatch, mode):
     workspace.mkdir()
     monkeypatch.setattr(publish, "_CONFIG_DIR", config)
     monkeypatch.setenv("GHRA_PRODUCER_REPO_ROOT", str(checkout))
+    bind_fixture_snapshot(checkout)
     monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
     monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
     seen = []
@@ -231,6 +229,7 @@ def test_workspace_sync_failure_prevents_journal_and_replacement(tmp_path, monke
 def test_refresh_replacement_preserves_acl_in_private_stage(tmp_path, monkeypatch):
     import ctypes
     import fcntl
+
     from github_repo_auditor import replacement_metadata as metadata
 
     out = tmp_path / "output"
@@ -241,7 +240,7 @@ def test_refresh_replacement_preserves_acl_in_private_stage(tmp_path, monkeypatc
     libc = ctypes.CDLL(None, use_errno=True)
     fd = os.open(target, os.O_RDONLY)
     try:
-        acl = metadata._darwin_acl_text(libc, fd)
+        acl = metadata._darwin_acl_bytes(libc, fd)
     finally:
         os.close(fd)
     assert acl is not None
@@ -261,7 +260,7 @@ def test_refresh_replacement_preserves_acl_in_private_stage(tmp_path, monkeypatc
         refresh.write_refresh_text(Path(target.name), "new")
     fd = os.open(target, os.O_RDONLY)
     try:
-        assert metadata._darwin_acl_text(libc, fd) == acl
+        assert metadata._darwin_acl_bytes(libc, fd) == acl
     finally:
         os.close(fd)
     assert observed and target.read_text() == "new"

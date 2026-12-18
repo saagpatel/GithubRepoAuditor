@@ -1,7 +1,7 @@
 """Regression tests for complete cohorts and publication authority."""
 
-import json
 import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,13 +14,9 @@ from github_repo_auditor.ghas_alert_details import (
     fetch_bound_dependabot_evidence,
     validate_bound_ghas_details,
 )
-from github_repo_auditor.local_identity import local_project_identity
 from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
-
-
-def identity(path):
-    result = local_project_identity(str(path.resolve()))
-    return ":".join(result[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import clean_code_and_secret, identity
+from tests.streaming_fixture import prepared_get, stream_response
 
 
 def test_production_recovery_refuses_missing_installed_row(tmp_path, monkeypatch):
@@ -94,14 +90,7 @@ def test_unavailable_report_is_recorded_but_burndown_refuses(tmp_path, monkeypat
         "repo": {
             "repository_full_name": "owner/repo",
             "repository_id": 101,
-            "code_scanning": {
-                "available": True,
-                "critical": 0,
-                "high": 0,
-                "warning": 0,
-                "note": 0,
-            },
-            "secret_scanning": {"available": True, "open": 0},
+            **clean_code_and_secret(),
             "dependabot": {
                 "available": False,
                 "critical": 0,
@@ -198,17 +187,17 @@ def test_duplicate_alert_number_across_pages_is_refused():
     url = "https://api.github.com/repositories/101/dependabot/alerts?state=open&per_page=100&after=next"
     responses = iter(
         [
-            SimpleNamespace(
+            stream_response(
                 status_code=200,
                 content=json.dumps([alert]).encode(),
                 headers={"Link": f'<{url}>; rel="next"'},
             ),
-            SimpleNamespace(
+            stream_response(
                 status_code=200, content=json.dumps([alert]).encode(), headers={}
             ),
         ]
     )
-    session = SimpleNamespace(get=lambda *args, **kwargs: next(responses))
+    session = SimpleNamespace(get=prepared_get(lambda *args, **kwargs: next(responses)))
     with pytest.raises(ValueError, match="identity"):
         fetch_bound_dependabot_evidence(
             [
@@ -217,14 +206,7 @@ def test_duplicate_alert_number_across_pages_is_refused():
                         "name": "repo",
                         "full_name": "owner/repo",
                         "repository_id": 101,
-                        "code_scanning": {
-                            "available": True,
-                            "critical": 0,
-                            "high": 0,
-                            "warning": 0,
-                            "note": 0,
-                        },
-                        "secret_scanning": {"available": True, "open": 0},
+                        **clean_code_and_secret(),
                     }
                 }
             ],

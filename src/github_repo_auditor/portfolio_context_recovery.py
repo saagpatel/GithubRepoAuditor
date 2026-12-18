@@ -241,6 +241,13 @@ def write_managed_context_block(
     )
     directory = os.open(project_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        from github_repo_auditor.replacement_metadata import (
+            require_replacement_mount,
+            require_verified_replacement_support,
+        )
+
+        require_verified_replacement_support()
+        require_replacement_mount(directory)
         fd = os.open(
             name,
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -294,6 +301,13 @@ def apply_context_recovery_plan(
             candidates.append((target, project))
         except Exception:
             failed.append(target.project_key)
+
+    if candidates:
+        from github_repo_auditor.replacement_metadata import (
+            require_verified_replacement_support,
+        )
+
+        require_verified_replacement_support()
 
     catalog_parent_identity = None
     catalog_identity = _UNBOUND_CATALOG
@@ -505,6 +519,11 @@ def _merge_catalog_seeds(
     expected_parent_identity: dict | None = None,
     expected_catalog_identity=_UNBOUND_CATALOG,
 ) -> str | None:
+    from github_repo_auditor.replacement_metadata import (
+        require_verified_replacement_support,
+    )
+
+    require_verified_replacement_support()
     if yaml is None:
         raise ValueError("YAML support is required to update the portfolio catalog")
     from github_repo_auditor.automation_proposals import canonical_queue_path
@@ -517,20 +536,50 @@ def _merge_catalog_seeds(
     if not catalog_path.parent.is_dir():
         raise FileNotFoundError(f"Catalog parent does not exist: {catalog_path.parent}")
     with pin_catalog_parent(catalog_path, expected_parent_identity) as (parent_fd, _):
-        lock_fd = os.open(
-            f".{catalog_path.name}.lock",
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=parent_fd,
+        from github_repo_auditor.replacement_metadata import (
+            require_replacement_mount,
+            require_private_access,
         )
+
+        require_replacement_mount(parent_fd)
+        require_private_access(parent_fd, directory=True, parent=True)
+
+        lock_name = f".{catalog_path.name}.lock"
         try:
+            lock_fd = os.open(
+                lock_name,
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=parent_fd,
+            )
+        except FileNotFoundError:
+            # Concurrent creation on macOS can return ENOENT even though the
+            # other creator installed the lock. Never retry through a pathname.
+            lock_fd = os.open(lock_name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent_fd)
+
+        def verify_lock() -> None:
+            if not os.path.samestat(
+                os.fstat(lock_fd),
+                os.stat(lock_name, dir_fd=parent_fd, follow_symlinks=False),
+            ):
+                raise ValueError("Portfolio catalog lock changed.")
+            require_private_access(lock_fd, directory=False)
+
+        def verify_write() -> None:
+            if verify_before_write is not None:
+                verify_before_write()
+            verify_lock()
+
+        try:
+            verify_lock()
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            verify_lock()
             return _merge_catalog_seeds_locked(
                 catalog_path,
                 seeds,
                 parent_fd=parent_fd,
                 before_write=before_write,
-                verify_before_write=verify_before_write,
+                verify_before_write=verify_write,
                 catalog_projects=catalog_projects,
                 expected_catalog_identity=expected_catalog_identity,
             )

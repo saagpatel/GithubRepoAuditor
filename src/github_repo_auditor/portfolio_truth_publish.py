@@ -567,6 +567,11 @@ def publish_portfolio_truth(
     require_producer_evidence: bool = False,
     now: datetime | None = None,
 ) -> PortfolioTruthPublishResult:
+    from github_repo_auditor.replacement_metadata import (
+        require_verified_replacement_support,
+    )
+
+    require_verified_replacement_support()
     if now is not None:
         now = normalize_report_clock(now)
     if (
@@ -1245,7 +1250,7 @@ def _write_publish_journal(
                 )
         journal_targets.append(row)
     payload = {
-        "schema": "PortfolioTruthPublishJournalV6"
+        "schema": "PortfolioTruthPublishJournalV7"
         if pin is not None
         else "PortfolioTruthPublishJournalV1",
         "targets": journal_targets,
@@ -1386,7 +1391,7 @@ def _recover_interrupted_publication_impl(
         "PortfolioTruthPublishJournalV3",
         "PortfolioTruthPublishJournalV4",
         "PortfolioTruthPublishJournalV5",
-        "PortfolioTruthPublishJournalV6",
+        "PortfolioTruthPublishJournalV7",
     }:
         raise PortfolioTruthPublishError(
             f"Cannot recover interrupted publication: unsupported journal {journal_path}"
@@ -1397,7 +1402,7 @@ def _recover_interrupted_publication_impl(
         "PortfolioTruthPublishJournalV3",
         "PortfolioTruthPublishJournalV4",
         "PortfolioTruthPublishJournalV5",
-        "PortfolioTruthPublishJournalV6",
+        "PortfolioTruthPublishJournalV7",
     } and (
         pin is None
         or payload.get("output_identity") != pin[2]
@@ -1411,34 +1416,34 @@ def _recover_interrupted_publication_impl(
             "Legacy publication journal lacks physical identity and content evidence; "
             "operator reconciliation is required."
         )
-    if pin is not None and payload["schema"] != "PortfolioTruthPublishJournalV6":
+    if pin is not None and payload["schema"] != "PortfolioTruthPublishJournalV7":
         raise PortfolioTruthPublishError(
             "Legacy publication journal lacks access-control evidence; "
             "operator reconciliation is required."
         )
     rows = payload.get("targets")
-    version6 = payload["schema"] == "PortfolioTruthPublishJournalV6"
+    version7 = payload["schema"] == "PortfolioTruthPublishJournalV7"
     version5 = payload["schema"] in {
         "PortfolioTruthPublishJournalV5",
-        "PortfolioTruthPublishJournalV6",
+        "PortfolioTruthPublishJournalV7",
     }
     version4 = payload["schema"] in {
         "PortfolioTruthPublishJournalV4",
         "PortfolioTruthPublishJournalV5",
-        "PortfolioTruthPublishJournalV6",
+        "PortfolioTruthPublishJournalV7",
     }
     version3 = payload["schema"] in {
         "PortfolioTruthPublishJournalV3",
         "PortfolioTruthPublishJournalV4",
         "PortfolioTruthPublishJournalV5",
-        "PortfolioTruthPublishJournalV6",
+        "PortfolioTruthPublishJournalV7",
     }
     version2 = payload["schema"] in {
         "PortfolioTruthPublishJournalV2",
         "PortfolioTruthPublishJournalV3",
         "PortfolioTruthPublishJournalV4",
         "PortfolioTruthPublishJournalV5",
-        "PortfolioTruthPublishJournalV6",
+        "PortfolioTruthPublishJournalV7",
     }
     if require_production and (not version5 or payload.get("target_contract") is None):
         raise PortfolioTruthPublishError(
@@ -1473,10 +1478,10 @@ def _recover_interrupted_publication_impl(
             raise PortfolioTruthPublishError("Invalid publication journal path.")
         path = Path(value)
         if pin is not None:
-            # V6 journals may contain absolute output paths. Normalize every
+            # V7 journals may contain absolute output paths. Normalize every
             # role, including private stages and backups, into the same
             # pinned namespace before checking their relationships.
-            # Older V6 writers could serialize a nested workspace relative
+            # Older writers could serialize a nested workspace relative
             # to the output. Re-anchor only paths belonging to the pinned
             # workspace, including its private stage directories.
             if (
@@ -1529,7 +1534,7 @@ def _recover_interrupted_publication_impl(
             fields |= {"staged_identity", "backup_identity"}
         if version4:
             fields.add("target_identity")
-        if version6:
+        if version7:
             fields |= {"staged_access_sha256", "backup_access_sha256"}
         if (
             not isinstance(row, dict)
@@ -1604,7 +1609,7 @@ def _recover_interrupted_publication_impl(
             )
         if version2:
             for role, path in (("staged", staged), ("backup", backup)):
-                if version6:
+                if version7:
                     access_digest = row[role + "_access_sha256"]
                     if (path is None and access_digest is not None) or (
                         path is not None

@@ -96,12 +96,22 @@ def _make_session(
 ) -> requests.Session:
     """Return a configured requests.Session with GitHub auth and retry."""
     if session is not None:
+        from github_repo_auditor.bound_github import (
+            BoundGitHubSession,
+            BoundOriginViolation,
+            bound_github_active,
+        )
+
+        if bound_github_active() and not isinstance(session, BoundGitHubSession):
+            raise BoundOriginViolation(
+                "Bound refresh requires a guarded GitHub session."
+            )
         return session
 
     from requests.adapters import HTTPAdapter
     from urllib3.util import Retry
 
-    from github_repo_auditor.bound_github import github_session
+    from github_repo_auditor.bound_github import BoundGitHubSession, github_session
 
     s = github_session()
     s.headers.update(
@@ -113,6 +123,8 @@ def _make_session(
     )
     if token:
         s.headers["Authorization"] = f"token {token}"
+    if isinstance(s, BoundGitHubSession):
+        return s
 
     retry = Retry(
         total=3,

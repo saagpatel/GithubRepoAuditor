@@ -10,12 +10,7 @@ import pytest
 from github_repo_auditor import portfolio_truth_publish as publish
 from github_repo_auditor import refresh_directory as refresh
 from github_repo_auditor import warehouse
-from github_repo_auditor.local_identity import local_project_identity
-
-
-def identity(path):
-    value = local_project_identity(str(path.resolve()))
-    return ":".join(value[key] for key in ("device", "inode", "birth_ns"))
+from tests.phase2a_fixtures import identity
 
 
 @pytest.mark.parametrize("exists", [False, True])

@@ -41,7 +41,7 @@ def _repo(tmp_path: Path) -> tuple[Path, str]:
         "remote",
         "add",
         "origin",
-        "git@github.com:saagpatel/GithubRepoAuditor.git",
+        "https://github.com/saagpatel/GithubRepoAuditor.git",
     )
     commit = _git(repo, "rev-parse", "HEAD")
     _git(repo, "update-ref", "refs/remotes/origin/main", commit)
@@ -510,7 +510,7 @@ def test_currentness_rechecks_origin_and_reports_missing_ref(
     assert result.evidence is not None
     evidence = result.evidence
 
-    _git(repo, "remote", "set-url", "origin", "git@github.com:attacker/other.git")
+    _git(repo, "remote", "set-url", "origin", "https://github.com/attacker/other.git")
     with pytest.raises(ValueError, match="origin repository changed"):
         verify_evidence_still_current(repo, evidence)
 
@@ -519,7 +519,7 @@ def test_currentness_rechecks_origin_and_reports_missing_ref(
         "remote",
         "set-url",
         "origin",
-        "git@github.com:saagpatel/GithubRepoAuditor.git",
+        "https://github.com/saagpatel/GithubRepoAuditor.git",
     )
     _git(repo, "update-ref", "-d", evidence.ref)
     with pytest.raises(ValueError, match="Unable to verify producer ref"):

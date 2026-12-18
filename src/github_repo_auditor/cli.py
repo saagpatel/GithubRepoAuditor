@@ -147,11 +147,18 @@ def _gh_auth_token() -> str | None:
     try:
         from github_repo_auditor.bound_github import bound_github_active
 
-        command = ["gh", "auth", "token"]
-        if bound_github_active():
-            command.extend(["--hostname", "github.com"])
+        options = sys.argv[1:]
+        if "--" in options:
+            options = options[: options.index("--")]
+        if bound_github_active() or any(
+            arg.startswith("--")
+            and len(arg.split("=", 1)[0]) > 2
+            and "--expected-proposals-sha256".startswith(arg.split("=", 1)[0])
+            for arg in options
+        ):
+            return None
         result = subprocess.run(
-            command,
+            ["gh", "auth", "token"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -160,6 +167,24 @@ def _gh_auth_token() -> str | None:
             return result.stdout.strip()
     except (FileNotFoundError, subprocess.TimeoutExpired):
         # Missing or slow gh CLI auth falls back to unauthenticated/public mode.
+        pass
+    return None
+
+
+def _bound_gh_auth_token() -> str | None:
+    """Read the selected GitHub credential once without refreshing it."""
+    try:
+        result = subprocess.run(
+            ["gh", "auth", "token", "--hostname", "github.com", "--no-refresh"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+        )
+        token = result.stdout.rstrip("\r\n")
+        if result.returncode == 0 and re.fullmatch(r"[!-~]{1,4096}", token):
+            return token
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         pass
     return None
 
@@ -2336,6 +2361,11 @@ def main() -> None:
         )
 
         try:
+            from github_repo_auditor.replacement_metadata import (
+                require_verified_replacement_support,
+            )
+
+            require_verified_replacement_support()
             if argv.count(flag) != 1 or argv.count("--output-dir") != 1:
                 raise ValueError(
                     "Bound refresh requires explicit output directory and identity."
@@ -2555,12 +2585,15 @@ def _main(bound_argv: list[str] | None = None) -> None:
         and bound_argv is None
     ):
         parser.error("GHAS digest handoff requires a bound refresh.")
-    if (
-        getattr(args, "expected_refresh_output_identity", None)
-        and getattr(args, "ghas_alerts", False)
-        and (not isinstance(args.token, str) or not args.token.strip())
+    if getattr(args, "expected_refresh_output_identity", None) and getattr(
+        args, "ghas_alerts", False
     ):
-        raise ValueError("Bound report requires GitHub authentication.")
+        if not isinstance(args.token, str) or not args.token.strip():
+            args.token = _bound_gh_auth_token()
+        if not isinstance(args.token, str) or not re.fullmatch(
+            r"[!-~]{1,4096}", args.token
+        ):
+            raise ValueError("Bound report requires GitHub authentication.")
     if getattr(args, "expected_refresh_output_identity", None):
         from github_repo_auditor.refresh_directory import refresh_checkout_config
         from github_repo_auditor import portfolio_truth_publish as publish
