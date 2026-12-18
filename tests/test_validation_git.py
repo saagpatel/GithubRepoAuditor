@@ -748,3 +748,74 @@ def test_identity_never_retries_credential_acquisition(code, status):
         github_repository_id("fixture/example", Path("."), observe)
     assert len(attempts) == 1
     assert len(calls) == (0 if code else 1)
+
+
+@pytest.mark.parametrize("layout", ["standard", "linked", "bare"])
+@pytest.mark.parametrize("legacy", ["remotes", "branches"])
+@pytest.mark.parametrize("configured", [False, True])
+def test_remote_map_refuses_legacy_definitions(
+    tmp_path, monkeypatch, layout, legacy, configured
+):
+    root = tmp_path.resolve()
+    git = isolated_git(root, monkeypatch)
+    bare = layout == "bare"
+    assert git("init", "-q", *(["--bare"] if bare else []))[0] == 0
+    if configured:
+        assert (
+            git("remote", "add", "origin", "https://github.com/fixture/example.git")[0]
+            == 0
+        )
+    checkout = root
+    if layout == "linked":
+        assert (
+            git(
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            )[0]
+            == 0
+        )
+        assert git("worktree", "add", "--detach", "-q", "checkout")[0] == 0
+        checkout = root / "checkout"
+    directory = (root if bare else root / ".git") / legacy
+    directory.mkdir(exist_ok=True)
+    assert set(observe_remote_transports(checkout, bare=bare)) == (
+        {"origin"} if configured else set()
+    )
+    target = "https://github.com/fixture/other.git"
+    (directory / "other").write_text(
+        ("URL: " if legacy == "remotes" else "") + target + "\n"
+    )
+    with pytest.raises(ValueError, match="Legacy Git remote"):
+        observe_remote_transports(checkout, bare=bare)
+
+
+@pytest.mark.parametrize("change", ["symlink", "file", "new"])
+def test_legacy_directory_identity(tmp_path, monkeypatch, change):
+    from github_repo_auditor import git_transport_identity as transport
+
+    root = tmp_path.resolve()
+    assert isolated_git(root, monkeypatch)("init", "-q")[0] == 0
+    directory = root / ".git" / "remotes"
+    if directory.exists():
+        directory.rename(root / "initial-empty-remotes")
+    if change == "symlink":
+        directory.symlink_to(root / "absent", target_is_directory=True)
+    elif change == "file":
+        directory.touch()
+    else:
+        inspect = transport._inspect_transports
+
+        def create(read):
+            output = inspect(read)
+            directory.mkdir()
+            return output
+
+        monkeypatch.setattr(transport, "_inspect_transports", create)
+    with pytest.raises(ValueError, match="legacy|Legacy"):
+        observe_remote_transports(root)

@@ -198,7 +198,7 @@ def _root_reader(repo_root: Path, *, timeout: int, bare: bool):
         root = pin(repo_root)
         marker, paths = layout()
         pinned = [root, *(pin(path) for path in paths)]
-        yield read
+        yield read, pinned[-1]
         if (
             (marker, paths) != layout()
             or any(
@@ -218,12 +218,58 @@ def verified_git_root(repo_root: Path, *, timeout: int = 5, bare: bool = False):
         yield
 
 
+def _legacy_directory_stamp(parent_fd: int, name: str):
+    # git init may leave an empty branches directory. Never follow a link
+    # or read remote definition files. The first entry is enough to refuse.
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Unsupported legacy Git remote directory.")
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        with os.scandir(fd) as entries:
+            if next(entries, None) is not None:
+                raise ValueError(
+                    "Legacy Git remote definitions require manual handling."
+                )
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if not os.path.samestat(info, os.fstat(fd)) or not os.path.samestat(
+            info, current
+        ):
+            raise ValueError("Legacy Git remote directory changed.")
+        return current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mtime_ns
+    finally:
+        os.close(fd)
+
+
+def _legacy_layout(read: _Reader, common):
+    parent, fd = common
+    names = ("remotes", "branches")
+    code, result = read(
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "remotes",
+        "--git-path",
+        "branches",
+        max_bytes=65536,
+    )
+    if code or result != b"".join(os.fsencode(parent / name) + b"\n" for name in names):
+        raise ValueError("Git legacy remote paths changed or are unsupported.")
+    try:
+        return tuple(_legacy_directory_stamp(fd, name) for name in names)
+    except OSError as error:
+        raise ValueError("Cannot verify legacy Git remote directories.") from error
+
+
 def observe_remote_transports(
     repo_root: Path, *, timeout: int = 5, bare: bool = False
 ) -> dict[str, RemoteTransport]:
     """Use one bounded, network-disabled reader for all transport evidence."""
 
-    def snapshot_transports(read: _Reader):
+    def snapshot_transports(read: _Reader, common):
         # Compare the effective records themselves. An unchanged set of slugs
         # would miss a new HTTP policy or different remote configuration.
         records = []
@@ -233,11 +279,17 @@ def observe_remote_transports(
             records.append((args, result))
             return result
 
-        return _inspect_transports(record), records
+        before = _legacy_layout(read, common)
+        observed = _inspect_transports(record)
+        if before != _legacy_layout(read, common):
+            raise ValueError(
+                "Legacy Git remote directories changed during observation."
+            )
+        return observed, records, before
 
-    with _root_reader(repo_root, timeout=timeout, bare=bare) as read:
-        first = snapshot_transports(read)
-        second = snapshot_transports(read)
+    with _root_reader(repo_root, timeout=timeout, bare=bare) as (read, common):
+        first = snapshot_transports(read, common)
+        second = snapshot_transports(read, common)
         if first != second:
             raise ValueError("Git transport configuration changed during observation.")
         return second[0]
