@@ -112,6 +112,8 @@ def test_checkout_inputs_never_come_from_output(
 def test_checkout_handoff_rejects_mismatched_root(tmp_path, monkeypatch):
     from github_repo_auditor.cli import main
 
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-fixture")
+
     out = tmp_path / "output"
     out.mkdir()
     wrong = tmp_path / "wrong"
