@@ -15,7 +15,10 @@ from github_repo_auditor.local_identity import (
     local_project_identity,
     valid_local_identity,
 )
-from github_repo_auditor.replacement_metadata import require_ownership_mount
+from github_repo_auditor.replacement_metadata import (
+    require_ownership_mount,
+    require_replacement_mount,
+)
 
 
 def _task():
@@ -156,12 +159,11 @@ def require_observation_pin(path: Path) -> None:
 
 def require_queue_pin(path: Path) -> None:
     """Require verified write support as well as a current physical pin."""
-    from github_repo_auditor.replacement_metadata import (
-        require_verified_replacement_support,
-    )
-
     require_observation_pin(path)
-    require_verified_replacement_support()
+    pin = _current_pin()
+    if pin is None:
+        raise ValueError("Proposal execution requires a pinned queue directory.")
+    require_replacement_mount(pin.fd)
 
 
 def queue_location(path: Path) -> tuple[str | Path, int | None]:

@@ -593,3 +593,54 @@ def test_linux_private_files_fail_before_staging(tmp_path, monkeypatch, attrs):
         with pytest.raises(OSError, match="Cannot verify replacement"):
             metadata.require_private_access(private.fileno(), directory=False)
     assert not list(tmp_path.glob(".replacement-*"))
+
+
+def test_read_only_mount_allows_observation_without_queue_creation(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor import replacement_metadata as metadata
+    from github_repo_auditor.queue_directory import verify_pinned_queue_directory
+
+    path = tmp_path.resolve() / "pending-proposals.json"
+    flags = 0x1001  # MNT_LOCAL | MNT_RDONLY
+    seen = []
+
+    def observe(fd):
+        assert os.path.samestat(os.fstat(fd), tmp_path.stat())
+        seen.append(fd)
+        return flags
+
+    monkeypatch.setattr(metadata, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(metadata, "_darwin_mount_flags", observe)
+    with pin_queue_directory(path):
+        require_observation_pin(path)
+        pinned = queue_location(path)[1]
+        with pytest.raises(OSError, match="Read-only"):
+            require_queue_pin(path)
+        with pytest.raises(OSError, match="Read-only"):
+            verify_pinned_queue_directory()
+        flags = 0x1000
+        require_queue_pin(path)
+        flags = 0x1001
+        with pytest.raises(OSError, match="Read-only"):
+            require_queue_pin(path)
+        require_observation_pin(path)
+        assert pinned is not None and set(seen) == {pinned}
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native private staging")
+def test_read_only_rejects_staging_before_mkdir(tmp_path, monkeypatch):
+    from github_repo_auditor import replacement_metadata as metadata
+
+    monkeypatch.setattr(metadata, "_darwin_mount_flags", lambda fd: 0x1001)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "mkdir", lambda *a, **k: pytest.fail("unexpected mkdir"))
+        with (
+            pytest.raises(OSError, match="Read-only"),
+            private_replacement_file(tmp_path),
+        ):
+            pytest.fail("unexpected staging")
+    assert not list(tmp_path.iterdir())

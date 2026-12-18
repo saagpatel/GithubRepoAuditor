@@ -38,12 +38,24 @@ def _darwin_mount_flags(fd: int) -> int:
     return struct.unpack_from("=I", data, 64)[0]
 
 
-def require_ownership_mount(fd: int) -> None:
+def require_ownership_mount(fd: int, *, writable: bool = False) -> None:
     if sys.platform == "darwin":
         flags = _darwin_mount_flags(fd)
         # Require MNT_LOCAL and refuse MNT_IGNORE_OWNERSHIP.
         if not flags & 0x1000 or flags & 0x00200000:
             raise OSError("Unverified volume ownership.")
+        if writable and flags & 0x00000001:  # MNT_RDONLY
+            raise OSError("Read-only replacement volume.")
+
+
+def require_replacement_mount(fd: int) -> None:
+    """Check current write eligibility on the open object, without probing by creation."""
+    require_verified_replacement_support()
+    require_ownership_mount(fd, writable=True)
+    if stat.S_ISDIR(os.fstat(fd).st_mode) and not os.access(
+        ".", os.W_OK | os.X_OK, dir_fd=fd
+    ):
+        raise OSError("Replacement directory is not writable.")
 
 
 @contextmanager
@@ -227,6 +239,7 @@ def require_writable_regular_file(
     )
     try:
         info = os.fstat(fd)
+        require_replacement_mount(fd)
         _require_replaceable(info, fd)
     finally:
         os.close(fd)
@@ -236,6 +249,7 @@ def copy_replacement_metadata(
     path: Path | str, destination: int, *, dir_fd: int | None = None
 ) -> ReplacementMetadata | None:
     """Copy access controls from a pinned source descriptor or refuse."""
+    require_replacement_mount(destination)
     try:
         source = os.open(
             path,
@@ -304,6 +318,7 @@ def verify_replacement_metadata(
 def private_replacement_file_at(parent_fd: int):
     """Stage inside a private directory relative to the pinned parent."""
     require_private_access(parent_fd, directory=True, parent=True)
+    require_replacement_mount(parent_fd)
     name = ".replacement-" + secrets.token_hex(16)
     os.mkdir(name, mode=0o700, dir_fd=parent_fd)
     created = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
