@@ -21,13 +21,8 @@ from github_repo_auditor.local_identity import (
 )
 
 
-def test_directory_replacement_cannot_reuse_approval_but_can_withdraw(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    project = tmp_path / "Local"
-    project.mkdir()
-    proposal = AutomationProposal(
+def _local_proposal(project, identity):
+    return AutomationProposal(
         proposal_id="catalog-seed:Local",
         action_type=ACTION_CATALOG_SEED,
         display_name="Local",
@@ -35,8 +30,17 @@ def test_directory_replacement_cannot_reuse_approval_but_can_withdraw(
         description="fixture",
         status=STATUS_APPROVED,
         local_project_path=str(project),
-        local_project_identity=local_project_identity(str(project)),
+        local_project_identity=identity,
     )
+
+
+def test_directory_replacement_cannot_reuse_approval_but_can_withdraw(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    project = tmp_path / "Local"
+    project.mkdir()
+    proposal = _local_proposal(project, local_project_identity(str(project)))
     queue, catalog = tmp_path / "queue.json", tmp_path / "catalog.yaml"
     record_approval(queue, proposal, catalog_path=catalog)
     project.rename(tmp_path / "original")
@@ -71,16 +75,7 @@ def test_directory_replacement_cannot_reuse_approval_but_can_withdraw(
 def test_invalid_or_legacy_local_identity_cannot_be_approved(tmp_path, identity):
     project = tmp_path / "Local"
     project.mkdir()
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        description="fixture",
-        status=STATUS_APPROVED,
-        local_project_path=str(project),
-        local_project_identity=identity,
-    )
+    proposal = _local_proposal(project, identity)
     assert not valid_local_identity(identity)
     with pytest.raises(ProposalApprovalError):
         require_approved(proposal)
@@ -95,16 +90,7 @@ def test_identity_is_bound_to_private_receipt(tmp_path, monkeypatch):
     project = tmp_path / "Local"
     project.mkdir()
     identity = local_project_identity(str(project))
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        description="fixture",
-        status=STATUS_APPROVED,
-        local_project_path=str(project),
-        local_project_identity=identity,
-    )
+    proposal = _local_proposal(project, identity)
     queue, catalog = tmp_path / "queue.json", tmp_path / "catalog.yaml"
     record_approval(queue, proposal, catalog_path=catalog)
     changed = replace(
@@ -121,16 +107,7 @@ def test_recycled_inode_with_different_birth_cannot_authorize(tmp_path, monkeypa
     project = tmp_path / "Local"
     project.mkdir()
     identity = local_project_identity(str(project))
-    proposal = AutomationProposal(
-        proposal_id="catalog-seed:Local",
-        action_type=ACTION_CATALOG_SEED,
-        display_name="Local",
-        repo_full_name="",
-        description="fixture",
-        status=STATUS_APPROVED,
-        local_project_path=str(project),
-        local_project_identity=identity,
-    )
+    proposal = _local_proposal(project, identity)
     monkeypatch.setattr(
         local_identity, "_directory_birth_ns", lambda fd: int(identity["birth_ns"]) + 1
     )

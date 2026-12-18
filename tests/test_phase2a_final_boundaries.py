@@ -37,6 +37,20 @@ from tests.phase2a_fixtures import identity
         ("GIT_NO_REPLACE_OBJECTS", "1"),
     ],
 )
+def _approved_context_proposal():
+    return AutomationProposal(
+        "p",
+        ACTION_CONTEXT_PR,
+        "Repo",
+        "owner/Repo",
+        "test",
+        status="approved",
+        approved_by="operator",
+        approved_at="now",
+        github_repository_id="123",
+    )
+
+
 def test_source_overrides_are_rejected(monkeypatch, key, value):
     monkeypatch.setenv(key, value)
     with pytest.raises(ValueError, match="environment overrides"):
@@ -113,17 +127,7 @@ def test_queue_directory_swap_cannot_reuse_or_revoke_approval(tmp_path, monkeypa
     out = tmp_path / "out"
     out.mkdir()
     queue = out / "pending-proposals.json"
-    proposal = AutomationProposal(
-        "p",
-        ACTION_CONTEXT_PR,
-        "Repo",
-        "owner/Repo",
-        "test",
-        status="approved",
-        approved_by="operator",
-        approved_at="now",
-        github_repository_id="123",
-    )
+    proposal = _approved_context_proposal()
     save_proposals(queue, [proposal])
     record_approval(queue, proposal)
     old_identity = identity(out)
@@ -151,17 +155,7 @@ def test_withdraw_retry_syncs_absence_without_recreating_authority(
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     queue = tmp_path / "pending-proposals.json"
-    proposal = AutomationProposal(
-        "p",
-        ACTION_CONTEXT_PR,
-        "Repo",
-        "owner/Repo",
-        "test",
-        status="approved",
-        approved_by="operator",
-        approved_at="now",
-        github_repository_id="123",
-    )
+    proposal = _approved_context_proposal()
     save_proposals(queue, [proposal])
     ap.record_approval(queue, proposal)
     ap.reserve_approval(queue, proposal)
@@ -191,17 +185,7 @@ def test_replacement_cannot_release_original_reservation(tmp_path, monkeypatch):
     out = tmp_path / "out"
     out.mkdir()
     queue = out / "pending-proposals.json"
-    proposal = AutomationProposal(
-        "p",
-        ACTION_CONTEXT_PR,
-        "Repo",
-        "owner/Repo",
-        "test",
-        status="approved",
-        approved_by="operator",
-        approved_at="now",
-        github_repository_id="123",
-    )
+    proposal = _approved_context_proposal()
     save_proposals(queue, [proposal])
     ap.record_approval(queue, proposal)
     ap.reserve_approval(queue, proposal)

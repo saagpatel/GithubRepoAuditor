@@ -393,6 +393,17 @@ def _write(
             )
 
 
+def _execute_fixture(queue, tmp_path, **options):
+    return execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        **options,
+    )
+
+
 def test_catalog_seed_rejects_case_equivalent_project_names(tmp_path: Path) -> None:
     queue = tmp_path / "pending-proposals.json"
     catalog = tmp_path / "catalog.yaml"
@@ -447,12 +458,9 @@ def test_deleted_queue_after_snapshot_never_dispatches_or_recreates(
     )
     runner = FakeRunner()
     with pytest.raises(ProposalApprovalError, match="changed after reading"):
-        execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
+        _execute_fixture(
+            queue,
+            tmp_path,
             dry_run=False,
             runner=runner,
             expected_proposals_sha256=expected,
@@ -1028,15 +1036,7 @@ def test_concurrent_apply_serializes_queue_and_dispatches_once(
     )
 
     def apply_once():
-        return execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
-            dry_run=False,
-            runner=FakeRunner(),
-        )
+        return _execute_fixture(queue, tmp_path, dry_run=False, runner=FakeRunner())
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         outcomes = list(pool.map(lambda _: apply_once(), range(2)))
@@ -1114,15 +1114,7 @@ def test_apply_refuses_to_replace_queue_entry_swapped_for_symlink(
     from github_repo_auditor.automation_executor import ProposalPublicationUncertain
 
     with pytest.raises(ProposalPublicationUncertain, match="queue persistence failed"):
-        execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
-            dry_run=False,
-            runner=FakeRunner(),
-        )
+        _execute_fixture(queue, tmp_path, dry_run=False, runner=FakeRunner())
 
     assert queue.is_symlink()
     assert load_proposals(moved_original)[0].status == STATUS_APPROVED
@@ -1156,15 +1148,7 @@ def test_apply_preserves_in_place_queue_edit_during_dispatch(
     from github_repo_auditor.automation_executor import ProposalPublicationUncertain
 
     with pytest.raises(ProposalPublicationUncertain, match="queue persistence failed"):
-        execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
-            dry_run=False,
-            runner=FakeRunner(),
-        )
+        _execute_fixture(queue, tmp_path, dry_run=False, runner=FakeRunner())
 
     persisted = {item.proposal_id: item for item in load_proposals(queue)}
     assert persisted[approved.proposal_id].status == STATUS_APPROVED
@@ -1197,15 +1181,7 @@ def test_post_dispatch_exception_holds_approval_and_warns_unknown(
     )
 
     def apply_once():
-        return execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
-            dry_run=False,
-            runner=FakeRunner(),
-        )
+        return _execute_fixture(queue, tmp_path, dry_run=False, runner=FakeRunner())
 
     from github_repo_auditor.automation_executor import ProposalPublicationUncertain
 
@@ -1265,24 +1241,8 @@ def test_git_base_lookup_timeout_does_not_consume_approval(tmp_path: Path) -> No
             return CommandResult(0, "https://github.com/owner/MyRepo/pull/7")
         return CommandResult(0)
 
-    first = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=runner,
-    )[0]
-    second = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=runner,
-    )[0]
+    first = _execute_fixture(queue, tmp_path, dry_run=False, runner=runner)[0]
+    second = _execute_fixture(queue, tmp_path, dry_run=False, runner=runner)[0]
 
     assert first.outcome == "failed"
     assert "outcome may be uncertain" not in first.detail.lower()
@@ -1298,38 +1258,25 @@ def test_expected_queue_digest_is_validated_before_dispatch(tmp_path: Path) -> N
     _write(queue, _proposal())
     expected = hashlib.sha256(queue.read_bytes()).hexdigest()
     runner = FakeRunner()
-    valid = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=True,
-        runner=runner,
-        expected_proposals_sha256=expected,
+    valid = _execute_fixture(
+        queue, tmp_path, dry_run=True, runner=runner, expected_proposals_sha256=expected
     )
     assert [result.outcome for result in valid] == ["dry-run"]
     calls_after_valid_preview = len(runner.calls)
 
     queue.write_text(queue.read_text() + " ")
     with pytest.raises(ValueError, match="does not match"):
-        execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
+        _execute_fixture(
+            queue,
+            tmp_path,
             dry_run=False,
             runner=runner,
             expected_proposals_sha256=expected,
         )
     with pytest.raises(ValueError, match="64 lowercase"):
-        execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
+        _execute_fixture(
+            queue,
+            tmp_path,
             dry_run=False,
             runner=runner,
             expected_proposals_sha256="A" * 64,
@@ -1358,12 +1305,9 @@ def test_digest_bound_run_reports_existing_reservation_without_mutation(
         lambda *args, **kwargs: executor_calls.append((args, kwargs)),
     )
 
-    results = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
+    results = _execute_fixture(
+        queue,
+        tmp_path,
         dry_run=dry_run,
         expected_proposals_sha256=hashlib.sha256(queue_bytes).hexdigest(),
     )
@@ -1399,15 +1343,7 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
         lambda *args, before_mutation, **kwargs: before_mutation() or effects.append(1),
     )
 
-    result = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )[0]
+    result = _execute_fixture(queue, tmp_path, dry_run=False, runner=FakeRunner())[0]
 
     assert result.outcome == "failed"
     assert "outcome may be uncertain" not in result.detail.lower()
@@ -1426,15 +1362,7 @@ def test_reservation_sync_error_prevents_dispatch_and_is_not_unknown(
             or ExecutionResult(proposal.proposal_id, "applied", "ok")
         ),
     )
-    retried = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=False,
-        runner=FakeRunner(),
-    )
+    retried = _execute_fixture(queue, tmp_path, dry_run=False, runner=FakeRunner())
     assert [item.outcome for item in retried] == ["applied"]
     assert effects == ["context-pr:owner/MyRepo"]
 
@@ -1730,15 +1658,7 @@ def test_context_symlink_in_checkout_is_never_followed(tmp_path, dry_run, filena
     queue = tmp_path / "pending-proposals.json"
     proposal = _proposal()
     _write(queue, proposal)
-    result = execute_approved_proposals(
-        proposals_path=queue,
-        snapshot=_snapshot(_project()),
-        workspace_root=tmp_path,
-        catalog_path=tmp_path / "catalog.yaml",
-        executed_at=NOW,
-        dry_run=dry_run,
-        runner=FakeRunner(),
-    )
+    result = _execute_fixture(queue, tmp_path, dry_run=dry_run, runner=FakeRunner())
     assert [r.outcome for r in result] == ["dry-run" if dry_run else "applied"]
     assert external.read_text() == "keep"
     assert (repo / filename).is_symlink()
@@ -2000,15 +1920,7 @@ def test_read_only_queue_refuses_apply_before_dispatch(tmp_path):
     queue.chmod(0o444)
     runner = FakeRunner()
     with pytest.raises(PermissionError):
-        execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
-            dry_run=False,
-            runner=runner,
-        )
+        _execute_fixture(queue, tmp_path, dry_run=False, runner=runner)
     assert queue.read_bytes() == original
     assert not runner.calls
     assert not list((tmp_path / "private-state").rglob("*.use"))
@@ -2023,15 +1935,7 @@ def test_writable_linked_queue_refuses_apply_before_dispatch(tmp_path):
     original = queue.read_bytes()
     runner = FakeRunner()
     with pytest.raises(OSError, match="ownership, links, or flags"):
-        execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
-            dry_run=False,
-            runner=runner,
-        )
+        _execute_fixture(queue, tmp_path, dry_run=False, runner=runner)
     assert queue.read_bytes() == original
     assert not runner.calls
     assert not list((tmp_path / "private-state").rglob("*.use"))
@@ -2087,14 +1991,6 @@ def test_verified_context_pr_with_failed_queue_save_is_uncertain(tmp_path, monke
         lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
     )
     with pytest.raises(ProposalPublicationUncertain, match="queue persistence failed"):
-        execute_approved_proposals(
-            proposals_path=queue,
-            snapshot=_snapshot(_project()),
-            workspace_root=tmp_path,
-            catalog_path=tmp_path / "catalog.yaml",
-            executed_at=NOW,
-            dry_run=False,
-            runner=FakeRunner(),
-        )
+        _execute_fixture(queue, tmp_path, dry_run=False, runner=FakeRunner())
     assert queue.read_bytes() == before
     assert list((tmp_path / "private-state").rglob("*.use"))
