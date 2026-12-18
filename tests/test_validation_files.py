@@ -614,6 +614,10 @@ def test_read_only_mount_allows_observation_without_queue_creation(
 
     monkeypatch.setattr(metadata, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(metadata, "_darwin_mount_flags", observe)
+    monkeypatch.setattr(metadata, "_darwin_acl_bytes", lambda libc, fd: None)
+    monkeypatch.setattr(
+        metadata, "_darwin_volume_interfaces", lambda fd: (0x4400, 0x4400)
+    )
     with pin_queue_directory(path):
         require_observation_pin(path)
         pinned = queue_location(path)[1]
@@ -644,3 +648,110 @@ def test_read_only_rejects_staging_before_mkdir(tmp_path, monkeypatch):
         ):
             pytest.fail("unexpected staging")
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "supported,known",
+    [(0x400, 0x4400), (0x4000, 0x4400), (0x4400, 0x400), (0x4400, 0x4000), (0, 0)],
+)
+def test_unknown_or_unsupported_volume_denies_first_creation(
+    tmp_path, monkeypatch, supported, known
+):
+    from types import SimpleNamespace
+    from github_repo_auditor import replacement_metadata as metadata
+
+    parent = tmp_path.resolve()
+    path = parent / "pending-proposals.json"
+    seen = []
+
+    def interfaces(fd):
+        seen.append(fd)
+        return supported, known
+
+    monkeypatch.setattr(metadata, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(metadata, "_darwin_mount_flags", lambda fd: 0x1000)
+    monkeypatch.setattr(metadata, "_darwin_volume_interfaces", interfaces)
+    with pin_queue_directory(path):
+        require_observation_pin(path)
+        fd = queue_location(path)[1]
+        assert not seen and os.access(".", os.W_OK | os.X_OK, dir_fd=fd)
+        with pytest.raises(OSError, match="volume capabilities"):
+            require_queue_pin(path)
+        assert seen == [fd]
+        with (
+            pytest.raises(OSError, match="volume capabilities"),
+            private_replacement_file(parent),
+        ):
+            pytest.fail("unexpected staging")
+        require_observation_pin(path)
+    assert not list(parent.iterdir())
+    with (parent / "empty").open("xb") as dest:
+        with pytest.raises(OSError, match="volume capabilities"):
+            copy_replacement_metadata(path, dest.fileno())
+        assert dest.tell() == 0
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("case", ["good", "short", "omitted", "failed"])
+def test_descriptor_volume_record(monkeypatch, case):
+    import ctypes
+    import struct
+    from types import SimpleNamespace
+    from github_repo_auditor import replacement_metadata as metadata
+
+    def call(fd, attrs, result, size, flags):
+        assert (fd, size, flags) == (42, 56, 0)
+        assert struct.unpack("=HH5I", attrs.raw) == (
+            5,
+            0,
+            0x80000000,
+            0x80020000,
+            0,
+            0,
+            0,
+        )
+        result[:] = [
+            size,
+            0x80000000,
+            0x20000,
+            0,
+            0,
+            0,
+            0,
+            0x4401,
+            0,
+            0,
+            0,
+            0x4402,
+            0,
+            0,
+        ]
+        if case == "short":
+            result[0] -= 4
+        if case == "omitted":
+            result[2] = 0
+        return -1 if case == "failed" else 0
+
+    monkeypatch.setattr(
+        ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(fgetattrlist=call)
+    )
+    if case == "good":
+        assert metadata._darwin_volume_interfaces(42) == (0x4401, 0x4402)
+    else:
+        with pytest.raises(OSError, match="volume capabilities"):
+            metadata._darwin_volume_interfaces(42)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native volume capabilities")
+def test_first_queue_checks_staging_parent_before_execution(tmp_path):
+    path = tmp_path.resolve() / "first.json"
+    with pin_queue_directory(path):
+        require_queue_pin(path)
+        path.parent.chmod(0o770)
+        try:
+            require_observation_pin(path)
+            with pytest.raises(OSError, match="unsafe ownership"):
+                require_queue_pin(path)
+        finally:
+            path.parent.chmod(0o700)
+    assert not list(path.parent.iterdir())

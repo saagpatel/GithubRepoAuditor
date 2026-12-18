@@ -17,6 +17,7 @@ from github_repo_auditor.local_identity import (
 )
 from github_repo_auditor.replacement_metadata import (
     require_ownership_mount,
+    require_private_access,
     require_replacement_mount,
 )
 
@@ -164,6 +165,7 @@ def require_queue_pin(path: Path) -> None:
     if pin is None:
         raise ValueError("Proposal execution requires a pinned queue directory.")
     require_replacement_mount(pin.fd)
+    require_private_access(pin.fd, directory=True, parent=True)
 
 
 def queue_location(path: Path) -> tuple[str | Path, int | None]:

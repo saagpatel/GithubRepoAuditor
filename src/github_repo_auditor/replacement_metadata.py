@@ -48,10 +48,47 @@ def require_ownership_mount(fd: int, *, writable: bool = False) -> None:
             raise OSError("Read-only replacement volume.")
 
 
+def _darwin_volume_interfaces(fd: int) -> tuple[int, int]:
+    """Read the volume of the held object. Never resolve a mount by name."""
+    # Darwin sys/attr.h: ATTR_CMN_RETURNED_ATTRS, ATTR_VOL_INFO and
+    # ATTR_VOL_CAPABILITIES. The response starts with its byte length,
+    # five returned attribute masks, then capabilities[4] and valid[4].
+    attrs = struct.pack("=HH5I", 5, 0, 0x80000000, 0x80020000, 0, 0, 0)
+    request = ctypes.create_string_buffer(attrs, len(attrs))
+    result = (ctypes.c_uint32 * 14)()
+    try:
+        query = ctypes.CDLL(None, use_errno=True).fgetattrlist
+    except AttributeError as error:
+        raise OSError("Cannot verify volume capabilities.") from error
+    query.argtypes = (
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_ulong,
+    )
+    query.restype = ctypes.c_int
+    size = ctypes.sizeof(result)
+    if query(fd, request, result, size, 0) != 0:
+        raise OSError(ctypes.get_errno(), "Cannot inspect volume capabilities.")
+    if result[0] != size or result[1:6] != [0x80000000, 0x20000, 0, 0, 0]:
+        raise OSError("Incomplete volume capabilities.")
+    return result[7], result[11]  # VOL_CAPABILITIES_INTERFACES
+
+
+def _require_metadata_volume(fd: int, *, writable: bool = False) -> None:
+    require_verified_replacement_support()
+    require_ownership_mount(fd, writable=writable)
+    if sys.platform == "darwin":
+        supported, known = _darwin_volume_interfaces(fd)
+        required = 0x400 | 0x4000  # EXTENDED_SECURITY (ACLs) and EXTENDED_ATTR
+        if supported & known & required != required:
+            raise OSError("Unverified volume capabilities for replacement.")
+
+
 def require_replacement_mount(fd: int) -> None:
     """Check current write eligibility on the open object, without probing by creation."""
-    require_verified_replacement_support()
-    require_ownership_mount(fd, writable=True)
+    _require_metadata_volume(fd, writable=True)
     if stat.S_ISDIR(os.fstat(fd).st_mode) and not os.access(
         ".", os.W_OK | os.X_OK, dir_fd=fd
     ):
@@ -178,8 +215,7 @@ def require_verified_replacement_support() -> None:
 
 
 def _require_replaceable(info: os.stat_result, fd: int) -> None:
-    require_verified_replacement_support()
-    require_ownership_mount(fd)
+    _require_metadata_volume(fd)
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_nlink != 1
@@ -214,9 +250,8 @@ def access_metadata_fingerprint(fd: int) -> str:
 
 def require_private_access(fd: int, *, directory: bool, parent: bool = False) -> None:
     """Reject access controls that could expose or modify private approval state."""
-    require_verified_replacement_support()
+    _require_metadata_volume(fd)
     info = os.fstat(fd)
-    require_ownership_mount(fd)
     kind_ok = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
     forbidden_mode = 0o022 if parent else 0o077
     if (
