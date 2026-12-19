@@ -6,6 +6,8 @@ import os
 import re
 import stat
 import hashlib
+import ctypes
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -19,6 +21,7 @@ from github_repo_auditor.queue_directory import parse_output_identity
 
 _REFRESH = ContextVar("refresh_output_directory", default=None)
 _STAGED = ContextVar("refresh_staged_metadata", default=None)
+_STAGE_EVIDENCE = ContextVar("refresh_stage_evidence", default=None)
 _STAGE_DIRS = ContextVar("refresh_stage_directories", default=None)
 _CREATED_STAGE_DIRS = ContextVar("refresh_created_stage_directories", default=None)
 _HISTORY = ContextVar("refresh_history_directory", default=None)
@@ -235,6 +238,7 @@ def pin_refresh_directory(expected: str):
     fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     token = None
     staged_token = None
+    evidence_token = None
     dirs_token = None
     created_token = None
     stage_dirs = {}
@@ -249,6 +253,7 @@ def pin_refresh_directory(expected: str):
             raise ValueError("Refresh output directory identity changed.")
         token = _REFRESH.set((named, fd, identity))
         staged_token = _STAGED.set({})
+        evidence_token = _STAGE_EVIDENCE.set({})
         dirs_token = _STAGE_DIRS.set(stage_dirs)
         created_token = _CREATED_STAGE_DIRS.set(set())
         require_refresh_directory()
@@ -262,6 +267,8 @@ def pin_refresh_directory(expected: str):
             _CREATED_STAGE_DIRS.reset(created_token)
         if staged_token is not None:
             _STAGED.reset(staged_token)
+        if evidence_token is not None:
+            _STAGE_EVIDENCE.reset(evidence_token)
         if token is not None:
             _REFRESH.reset(token)
         os.close(fd)
@@ -562,6 +569,105 @@ def publication_access_fingerprint(path: Path) -> str:
         os.close(fd)
 
 
+def _bound_file_evidence(path: Path):
+    """Read identity, access controls and bytes from one held file."""
+    from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
+
+    name, parent_fd = publication_location(path)
+    if parent_fd is None:
+        raise ValueError("A pinned publication directory is required.")
+    try:
+        fd = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd
+        )
+    except FileNotFoundError:
+        return None
+    try:
+
+        def identity(info):
+            return [
+                info.st_dev,
+                info.st_ino,
+                info.st_uid,
+                info.st_gid,
+                info.st_mode,
+                info.st_nlink,
+                info.st_ctime_ns,
+            ]
+
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError("Publication file is not a regular single-link file.")
+        access = access_metadata_fingerprint(fd)
+        digest = hashlib.sha256()
+        offset = 0
+        while chunk := os.pread(fd, 1024 * 1024, offset):
+            digest.update(chunk)
+            offset += len(chunk)
+        observed = identity(before)
+        if (
+            identity(os.fstat(fd)) != observed
+            or identity(os.stat(name, dir_fd=parent_fd, follow_symlinks=False))
+            != observed
+        ):
+            raise ValueError("Publication file changed during verification.")
+        return observed, access, digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _same_renamed_evidence(actual, expected) -> bool:
+    return (
+        actual is not None
+        and expected is not None
+        and actual[0][:6] == expected[0][:6]
+        and actual[1:] == expected[1:]
+    )
+
+
+def _rename_bound_stage(
+    source_name, source_fd, target_name, target_fd, *, exchange: bool
+):
+    """Atomically install without clobbering, or exchange while retaining the old file."""
+    from github_repo_auditor.replacement_metadata import (
+        _darwin_volume_interfaces,
+        require_replacement_mount,
+        require_verified_replacement_support,
+    )
+
+    require_verified_replacement_support()
+    if sys.platform != "darwin":
+        raise OSError("Atomic publication is unsupported on this platform.")
+    require_replacement_mount(source_fd)
+    require_replacement_mount(target_fd)
+    if os.fstat(source_fd).st_dev != os.fstat(target_fd).st_dev:
+        raise OSError("Atomic publication requires one verified volume.")
+    flag = 0x00000002 if exchange else 0x00000004
+    capability = 0x00040000 if exchange else 0x00080000
+    for fd in (source_fd, target_fd):
+        supported, known = _darwin_volume_interfaces(fd)
+        if supported & known & capability != capability:
+            raise OSError("Atomic publication capability is unverified.")
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameatx_np
+    except AttributeError as error:
+        raise OSError("Atomic publication is unavailable.") from error
+    rename.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    rename.restype = ctypes.c_int
+    if rename(
+        source_fd, os.fsencode(source_name), target_fd, os.fsencode(target_name), flag
+    ):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def stage_original_identity(path: Path) -> list[int] | None:
     staged = _STAGED.get()
     if staged is None or path not in staged:
@@ -632,6 +738,15 @@ def stage_refresh_bytes(
         os.fsync(private_fd)
         verify_replacement_metadata(name, target_metadata, dir_fd=parent_fd)
         fingerprint = stage_fingerprint(staged)
+        source_evidence = _bound_file_evidence(staged)
+        target_evidence = _bound_file_evidence(target)
+        if (
+            source_evidence is None
+            or source_evidence[2] != hashlib.sha256(content).hexdigest()
+            or (list(target_metadata.identity) if target_metadata else None)
+            != (target_evidence[0] if target_evidence else None)
+        ):
+            raise ValueError("Publication stage or destination changed.")
         _STAGED.get()[staged] = (
             target,
             target_metadata,
@@ -640,6 +755,7 @@ def stage_refresh_bytes(
             fingerprint,
             hashlib.sha256(content).hexdigest(),
         )
+        _STAGE_EVIDENCE.get()[staged] = (source_evidence, target_evidence)
         return staged
     except BaseException as error:
         try:
@@ -678,6 +794,15 @@ def write_pinned_refresh_text(path: Path, content: str) -> None:
 
 def replace_refresh_and_sync(staged: Path, path: Path) -> tuple[list[int], str]:
     """Publish a staged output, classifying failures after replacement."""
+    bindings = _STAGED.get()
+    if (
+        _REFRESH.get() is None
+        or bindings is None
+        or staged not in bindings
+        or publication_key(bindings[staged][0]) != publication_key(path)
+    ):
+        raise ValueError("Publication stage has no matching active binding.")
+    verified_stage_binding(staged)
     replaced = False
     try:
         binding = publication_replace(staged, path)
@@ -686,7 +811,6 @@ def replace_refresh_and_sync(staged: Path, path: Path) -> tuple[list[int], str]:
             raise ValueError("Bound publication did not return a verified binding.")
         publication_sync(path.parent)
         verify_bound_report_input()
-        publication_unlink(staged)
         return binding
     except BaseException as error:
         if (
@@ -737,50 +861,66 @@ def publish_refresh_outputs(
     expected_inputs: dict[Path, bytes | None] | None = None,
     expected_destinations: dict[Path, object] | None = None,
 ) -> None:
-    """Stage a bound output group before publishing, tracking partial effects.
+    """Stage a bound group. Callers must bound output count and payload sizes."""
+    if _REFRESH.get() is None:
+        raise ValueError("A pinned refresh is required.")
+    keyed_outputs = {}
+    for target, content, metadata_source in outputs:
+        key = publication_key(target)
+        if key in keyed_outputs:
+            raise ValueError("Duplicate publication output.")
+        keyed_outputs[key] = (target, content, metadata_source)
 
-    Callers must bound output count and payload sizes before invoking this primitive.
-    """
+    def keyed_bindings(bindings):
+        result = {}
+        for path, binding in (bindings or {}).items():
+            key = publication_key(path)
+            if key in result and result[key][1] != binding:
+                raise ValueError("Conflicting publication aliases.")
+            result[key] = (path, binding)
+        return result
+
+    inputs = keyed_bindings(expected_inputs)
+    destinations = keyed_bindings(expected_destinations)
+
+    def verify_inputs():
+        for path, expected in inputs.values():
+            current = publication_read(path) if publication_exists(path) else None
+            if current != expected:
+                raise ValueError("Refresh input changed before publication.")
+
+    def verify_destinations():
+        for path, binding in destinations.values():
+            verify_publication_binding(path, binding)
+
     staged = []
     published = False
+    installed = []
     try:
-        destinations = dict(expected_destinations or {})
-
-        def verify_destinations():
-            for path, binding in destinations.items():
-                verify_publication_binding(path, binding)
-
+        verify_inputs()
         verify_destinations()
-        for target, content, metadata_source in outputs:
+        for key, (target, content, metadata_source) in keyed_outputs.items():
             staged.append(
                 (
+                    key,
                     stage_refresh_bytes(
                         target, content, metadata_source=metadata_source
                     ),
-                    target,
                 )
             )
-        inputs = dict(expected_inputs or {})
-        installed = {}
-
-        def verify_inputs():
-            for path, expected in inputs.items():
-                current = publication_read(path) if publication_exists(path) else None
-                if current != expected:
-                    raise ValueError("Refresh input changed before publication.")
-
-        for (source, target), (_, content, _) in zip(staged, outputs):
+        for key, source in staged:
             verify_inputs()
             verify_destinations()
+            target, content, _ = keyed_outputs[key]
             identity, access = replace_refresh_and_sync(source, target)
             published = True
-            installed[target] = (identity, access, content)
-            destinations.pop(target, None)
-            if target in inputs:
-                inputs[target] = content
+            installed.append((target, (identity, access, content)))
+            destinations.pop(key, None)
+            if key in inputs:
+                inputs[key] = (inputs[key][0], content)
         verify_inputs()
         verify_destinations()
-        for target, binding in installed.items():
+        for target, binding in installed:
             verify_publication_binding(target, binding)
     except (OSError, ValueError, RuntimeError) as error:
         if published and not isinstance(error, RefreshOutputUncertain):
@@ -788,7 +928,9 @@ def publish_refresh_outputs(
                 "A refresh output was published but the group is incomplete."
             ) from error
         if not isinstance(error, RefreshOutputUncertain):
-            for source, _ in staged:
+            for _, source in staged:
+                if source not in (_STAGED.get() or {}):
+                    continue
                 try:
                     publication_unlink(source)
                 except (OSError, ValueError) as cleanup_error:
@@ -803,24 +945,51 @@ def validate_refresh_output_tree() -> None:
     if _REFRESH.get() is None:
         return
     require_refresh_directory()
-    pending = [(Path("."), 0)]
     count = 0
-    while pending:
-        directory, depth = pending.pop()
+
+    def directory_identity(info):
+        return info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns
+
+    def walk(fd, depth):
+        nonlocal count
         if depth > 8:
             raise ValueError("Bound refresh output exceeds the directory depth limit.")
-        with os.scandir(directory) as entries:
+        initial = directory_identity(os.fstat(fd))
+        with os.scandir(fd) as entries:
             for entry in entries:
                 count += 1
                 if count > 20000:
                     raise ValueError("Bound refresh output exceeds the entry limit.")
-                info = entry.stat(follow_symlinks=False)
+                info = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
-                    pending.append((Path(entry.path), depth + 1))
+                    child = os.open(
+                        entry.name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=fd,
+                    )
+                    try:
+                        expected = directory_identity(info)
+                        if directory_identity(os.fstat(child)) != expected:
+                            raise ValueError("Bound refresh directory changed.")
+                        walk(child, depth + 1)
+                        if (
+                            directory_identity(
+                                os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+                            )
+                            != expected
+                        ):
+                            raise ValueError("Bound refresh directory changed.")
+                    finally:
+                        os.close(child)
                 elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError(
                         "Bound refresh refuses linked or nonregular output."
                     )
+        if directory_identity(os.fstat(fd)) != initial:
+            raise ValueError("Bound refresh directory changed.")
+
+    walk(_REFRESH.get()[1], 0)
+    require_refresh_directory()
 
 
 def require_refresh_destination(path: Path) -> None:
@@ -937,7 +1106,16 @@ def publication_location(path: Path) -> tuple[str | Path, int | None]:
 
 
 def publication_exists(path: Path) -> bool:
-    name, fd = publication_location(path)
+    if _REFRESH.get() is not None:
+        require_refresh_directory()
+        require_refresh_workspace()
+        require_refresh_history()
+    try:
+        name, fd = publication_location(path)
+    except FileNotFoundError:
+        if _STAGE_NAME.fullmatch(path.parent.name):
+            return False
+        raise
     if fd is None:
         return path.exists()
     try:
@@ -950,9 +1128,17 @@ def publication_exists(path: Path) -> bool:
 
 
 def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
+    if max_bytes is not None and max_bytes < 0:
+        raise ValueError("Publication size limit must be nonnegative.")
     name, fd = publication_location(path)
     if fd is None:
-        return path.read_bytes()
+        if max_bytes is None:
+            return path.read_bytes()
+        with path.open("rb") as stream:
+            content = stream.read(max_bytes + 1)
+        if len(content) > max_bytes:
+            raise ValueError("Bound refresh input exceeds its size limit.")
+        return content
     opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
         info = os.fstat(opened)
@@ -975,100 +1161,108 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
         os.close(opened)
 
 
+def _retire_private_file(path: Path, expected, *, renamed: bool = False) -> None:
+    """Remove a verified file in a private stage, preserving any unexpected entry."""
+    if not _STAGE_NAME.fullmatch(path.parent.name):
+        raise ValueError("A private publication stage is required.")
+    fd, _, _ = _stage_directory(path.parent)
+    actual = _bound_file_evidence(path)
+    if not (
+        _same_renamed_evidence(actual, expected) if renamed else actual == expected
+    ):
+        raise ValueError("Changed publication stage must be preserved.")
+    _stage_directory(path.parent)
+    # The private directory is the ownership boundary for this unlink.
+    os.unlink(path.name, dir_fd=fd)
+    os.fsync(fd)
+
+
 def _verified_file_replace(
     source: Path,
     target: Path,
     *,
-    fingerprint: list[int],
-    digest: str,
-    access: str,
+    fingerprint,
+    digest,
+    access,
+    destination_evidence,
     verify_destination=None,
 ) -> tuple[list[int], str]:
-    """Rename a verified open file and prove the installed inode was that file."""
-    from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
-
+    """Install a verified stage without discarding an unverified destination."""
+    if _REFRESH.get() is None or not _STAGE_NAME.fullmatch(source.parent.name):
+        raise ValueError("A pinned private publication stage is required.")
     source_name, source_fd = publication_location(source)
     target_name, target_fd = publication_location(target)
     if source_fd is None or target_fd is None or fingerprint is None:
         raise ValueError("Publication requires a pinned stage.")
-    fd = os.open(
-        source_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_fd
-    )
+    if stage_fingerprint(source) != fingerprint:
+        raise ValueError("Publication stage parent or file identity changed.")
+    incoming = _bound_file_evidence(source)
+    if (
+        incoming is None
+        or incoming[0] != fingerprint[2:]
+        or incoming[1:] != (access, digest)
+    ):
+        raise ValueError("Publication stage content or access changed.")
+    if _bound_file_evidence(target) != destination_evidence:
+        raise ValueError("Publication destination changed before replacement.")
+    if verify_destination is not None:
+        verify_destination()
+    _stage_directory(source.parent)
     replaced = False
-
-    def identity(info):
-        return [
-            info.st_dev,
-            info.st_ino,
-            info.st_uid,
-            info.st_gid,
-            info.st_mode,
-            info.st_nlink,
-            info.st_ctime_ns,
-        ]
-
-    def verify_file(*, installed):
-        before = os.fstat(fd)
-        observed = identity(before)
-        if (
-            observed[:6] != fingerprint[2:8]
-            or (not installed and observed[6] != fingerprint[8])
-            or not stat.S_ISREG(before.st_mode)
-            or before.st_nlink != 1
-        ):
-            raise ValueError("Publication file identity changed.")
-        if access is not None and access_metadata_fingerprint(fd) != access:
-            raise ValueError("Publication file access controls changed.")
-        hashed = hashlib.sha256()
-        offset = 0
-        while chunk := os.pread(fd, 1024 * 1024, offset):
-            hashed.update(chunk)
-            offset += len(chunk)
-        if hashed.hexdigest() != digest or identity(os.fstat(fd)) != observed:
-            raise ValueError("Publication file content changed.")
-        named = os.stat(
-            target_name if installed else source_name,
-            dir_fd=target_fd if installed else source_fd,
-            follow_symlinks=False,
-        )
-        if identity(named) != observed:
-            raise ValueError("Publication filename no longer names its verified file.")
-        return observed
-
     try:
-        verify_file(installed=False)
-        if verify_destination is not None:
-            verify_destination()
-        os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+        _rename_bound_stage(
+            source_name,
+            source_fd,
+            target_name,
+            target_fd,
+            exchange=destination_evidence is not None,
+        )
         replaced = True
         mark_refresh_report_outputs_started()
-        installed_identity = verify_file(installed=True)
+        # Keep a displaced file in the private stage until both directories and
+        # both file bindings have been verified. Never reverse an uncertain swap.
+        os.fsync(source_fd)
+        os.fsync(target_fd)
+        installed = _bound_file_evidence(target)
+        if not _same_renamed_evidence(installed, incoming):
+            raise ValueError("Installed publication changed.")
+        displaced = _bound_file_evidence(source)
+        if destination_evidence is None:
+            if displaced is not None:
+                raise ValueError("Unexpected entry in retired publication stage.")
+        else:
+            if not _same_renamed_evidence(displaced, destination_evidence):
+                raise ValueError("Displaced publication changed; preserve both files.")
+            _retire_private_file(source, destination_evidence, renamed=True)
+        _remove_empty_stage_directory(source.parent)
         state = _REPORT_EFFECTS.get()
         if state is not None:
-            state[2][_report_destination_key(target)] = installed_identity
-        return installed_identity, access
-    except (OSError, ValueError) as error:
+            state[2][_report_destination_key(target)] = installed[0]
+        return installed[0], installed[1]
+    except (OSError, ValueError, RuntimeError) as error:
         if replaced:
             raise RefreshOutputUncertain(
-                "Installed publication identity is uncertain; preserve evidence."
+                "Publication outcome is uncertain; preserve the target and stage."
             ) from error
         raise
-    finally:
-        os.close(fd)
 
 
-def publication_replace(source: Path, target: Path) -> tuple[list[int], str] | None:
-    source_name, source_fd = publication_location(source)
-    _, target_fd = publication_location(target)
-    if source_fd is None and target_fd is None:
+def publication_replace(
+    source: Path, target: Path, *, verify_authority=None
+) -> tuple[list[int], str] | None:
+    if _REFRESH.get() is None:
+        if _STAGE_NAME.fullmatch(source.parent.name):
+            raise ValueError("A pinned refresh is required for a private stage.")
         source.replace(target)
         return None
-    from github_repo_auditor.replacement_metadata import verify_replacement_metadata
-
-    publication_exists(source)
-    publication_exists(target)
     staged = _STAGED.get()
-    if staged is None or source not in staged:
+    evidence = _STAGE_EVIDENCE.get()
+    if (
+        staged is None
+        or evidence is None
+        or source not in staged
+        or source not in evidence
+    ):
         raise ValueError("Publication stage has no original binding.")
     (
         expected_target,
@@ -1078,10 +1272,12 @@ def publication_replace(source: Path, target: Path) -> tuple[list[int], str] | N
         fingerprint,
         digest,
     ) = staged[source]
-    if expected_target != target:
+    if publication_key(expected_target) != publication_key(target):
         raise ValueError("Publication stage belongs to another target.")
+    from github_repo_auditor.replacement_metadata import verify_replacement_metadata
+
+    source_evidence, target_evidence = evidence[source]
     target_name, target_fd = publication_location(target)
-    access = publication_access_fingerprint(source)
 
     def verify_destination():
         verify_bound_report_input()
@@ -1090,65 +1286,131 @@ def publication_replace(source: Path, target: Path) -> tuple[list[int], str] | N
             verify_replacement_metadata(name, source_metadata, dir_fd=fd)
         verify_replacement_metadata(target_name, target_metadata, dir_fd=target_fd)
         verify_report_destination(target)
+        if verify_authority is not None:
+            verify_authority()
 
     binding = _verified_file_replace(
         source,
         target,
         fingerprint=fingerprint,
         digest=digest,
-        access=access,
+        access=source_evidence[1],
+        destination_evidence=target_evidence,
         verify_destination=verify_destination,
     )
     staged.pop(source, None)
+    evidence.pop(source, None)
     return binding
 
 
 def restore_verified_backup(
     source: Path, target: Path, *, fingerprint, digest, access, verify_recovery=None
 ):
-    """Move a journal-verified backup without adopting a replacement file."""
-    original = publication_file_identity(target)
-
-    def verify_destination():
-        if verify_recovery is not None:
-            verify_recovery()
-        if publication_file_identity(target) != original:
-            raise ValueError("Recovery destination changed before replacement.")
-
-    binding = _verified_file_replace(
+    """Move a journal-verified backup without discarding an unverified target."""
+    if _REFRESH.get() is None:
+        raise ValueError("A pinned refresh is required for recovery.")
+    original = _bound_file_evidence(target)
+    return _verified_file_replace(
         source,
         target,
         fingerprint=fingerprint,
         digest=digest,
         access=access,
-        verify_destination=verify_destination,
+        destination_evidence=original,
+        verify_destination=verify_recovery,
     )
-    staged = _STAGED.get()
-    if staged is not None:
-        staged.pop(source, None)
-    return binding
+
+
+def _require_stage_fingerprint(path: Path, expected) -> None:
+    if stage_fingerprint(path) != expected:
+        raise ValueError("Publication stage parent or file identity changed.")
+
+
+def retire_verified_publication(
+    path: Path,
+    *,
+    identity,
+    digest,
+    access,
+    stage_fingerprint=None,
+    verify_authority=None,
+):
+    """Retire an authenticated file through a private, no-clobber quarantine.
+
+    A racing replacement is retained in quarantine for reconciliation. It is
+    never deleted or blindly moved back over a newly created destination.
+    """
+    if _REFRESH.get() is None or identity is None or digest is None or access is None:
+        raise ValueError("A pinned, complete retirement binding is required.")
+    is_stage = _STAGE_NAME.fullmatch(path.parent.name) is not None
+    if stage_fingerprint is not None:
+        if not is_stage:
+            raise ValueError("Publication stage parent or file identity changed.")
+        _require_stage_fingerprint(path, stage_fingerprint)
+    elif is_stage:
+        raise ValueError("A journal binding is required to retire a recovered stage.")
+    expected = (identity, access, digest)
+    if _bound_file_evidence(path) != expected:
+        raise ValueError("Publication retirement binding changed.")
+    source_name, source_fd = publication_location(path)
+    parent = path.parent.parent if is_stage else path.parent
+    directory = parent / (".ghra-publish-" + uuid4().hex)
+    private_fd, _, _ = _stage_directory(directory, create=True)
+    parked = directory / "retired"
+    moved = False
+    try:
+        if _bound_file_evidence(path) != expected:
+            raise ValueError("Publication retirement binding changed.")
+        if verify_authority is not None:
+            verify_authority()
+        _rename_bound_stage(
+            source_name, source_fd, "retired", private_fd, exchange=False
+        )
+        moved = True
+        mark_refresh_report_outputs_started()
+        os.fsync(source_fd)
+        os.fsync(private_fd)
+        if not _same_renamed_evidence(_bound_file_evidence(parked), expected):
+            raise ValueError("Quarantined publication changed.")
+        _retire_private_file(parked, expected, renamed=True)
+        _remove_empty_stage_directory(directory)
+        if is_stage:
+            _remove_empty_stage_directory(path.parent)
+    except (OSError, ValueError, RuntimeError) as error:
+        if moved:
+            raise RefreshOutputUncertain(
+                f"Publication retirement is uncertain; preserve quarantine {directory}."
+            ) from error
+        try:
+            _remove_empty_stage_directory(directory)
+        except (OSError, ValueError) as cleanup_error:
+            error.add_note(f"Reconcile publication stage {directory}: {cleanup_error}")
+        raise
 
 
 def publication_unlink(path: Path) -> None:
-    name, fd = publication_location(path)
-    if fd is None:
+    if _REFRESH.get() is None:
+        if _STAGE_NAME.fullmatch(path.parent.name):
+            raise ValueError("A pinned refresh is required for a private stage.")
         path.unlink(missing_ok=True)
         return
-    if publication_exists(path):
-        staged = _STAGED.get()
-        if staged is not None and path in staged:
-            _, _, _, _, fingerprint, digest = staged[path]
-            if (
-                stage_fingerprint(path) != fingerprint
-                or hashlib.sha256(publication_read(path)).hexdigest() != digest
-            ):
-                raise ValueError("Changed publication stage must be preserved.")
-        os.unlink(name, dir_fd=fd)
-    if _STAGE_NAME.fullmatch(path.parent.name):
-        directory = path.parent
-        _remove_empty_stage_directory(directory)
-        if _STAGED.get() is not None:
-            _STAGED.get().pop(path, None)
+    staged = _STAGED.get()
+    evidence = _STAGE_EVIDENCE.get()
+    if (
+        not _STAGE_NAME.fullmatch(path.parent.name)
+        or staged is None
+        or path not in staged
+        or evidence is None
+        or path not in evidence
+    ):
+        raise ValueError("Only a bound active stage may be unlinked.")
+    _, _, _, _, fingerprint, _ = staged[path]
+    if stage_fingerprint(path) != fingerprint:
+        raise ValueError("Changed publication stage must be preserved.")
+    _retire_private_file(path, evidence[path][0])
+    _remove_empty_stage_directory(path.parent)
+    staged.pop(path, None)
+    evidence.pop(path, None)
 
 
 def publication_sync(directory: Path) -> None:

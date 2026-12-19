@@ -1,6 +1,7 @@
 """Direct tests of the dormant, pinned refresh filesystem primitives."""
 
 import hashlib
+import ctypes
 import os
 import sys
 from pathlib import Path
@@ -34,6 +35,30 @@ def replacement_backend(monkeypatch):
     monkeypatch.setattr(metadata, "_darwin_acl_bytes", lambda *_: None)
     monkeypatch.setattr(metadata, "_darwin_xattrs", attributes)
     monkeypatch.setattr(metadata, "_copy_darwin_attributes", copy_attributes)
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = libc.renameat2
+    rename.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    rename.restype = ctypes.c_int
+
+    def synthetic_rename(source_name, source_fd, target_name, target_fd, *, exchange):
+        flag = 2 if exchange else 1
+        if rename(
+            source_fd,
+            os.fsencode(source_name),
+            target_fd,
+            os.fsencode(target_name),
+            flag,
+        ):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(refresh, "_rename_bound_stage", synthetic_rename)
 
 
 def test_pin_rejects_wrong_or_replaced_directory(
@@ -282,3 +307,226 @@ def test_post_replace_uncertainty_survives_cleanup_failure(
                 refresh.write_pinned_refresh_text(Path("first"), "first")
     assert Path("first").read_bytes() == b"first"
     assert not cleanup_calls
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_destination_change_at_atomic_boundary_preserves_operator_file(
+    tmp_path, monkeypatch, replacement_backend, exists
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("result")
+    if exists:
+        target.write_bytes(b"original")
+    rename = refresh._rename_bound_stage
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(target, b"candidate")
+
+        def edit_then_rename(*args, **kwargs):
+            Path("operator").write_bytes(b"operator")
+            Path("operator").replace(target)
+            return rename(*args, **kwargs)
+
+        monkeypatch.setattr(refresh, "_rename_bound_stage", edit_then_rename)
+        if exists:
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                refresh.replace_refresh_and_sync(stage, target)
+            assert stage.read_bytes() == b"operator"
+            assert target.read_bytes() == b"candidate"
+        else:
+            with pytest.raises(FileExistsError):
+                refresh.replace_refresh_and_sync(stage, target)
+            assert target.read_bytes() == b"operator"
+
+
+def test_rejected_stage_cannot_delete_an_output(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    source = Path("ordinary")
+    source.write_bytes(b"preserve")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError):
+            refresh.replace_refresh_and_sync(source, Path("target"))
+        with pytest.raises(ValueError):
+            refresh.publication_unlink(source)
+    assert source.read_bytes() == b"preserve"
+    assert not Path("target").exists()
+
+
+def test_closed_pin_cannot_publish_stale_stage(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+    with pytest.raises(ValueError):
+        refresh.replace_refresh_and_sync(stage, Path("target"))
+    assert stage.read_bytes() == b"candidate"
+    assert not Path("target").exists()
+
+
+def test_late_stage_entry_is_preserved(tmp_path, monkeypatch, replacement_backend):
+    monkeypatch.chdir(tmp_path)
+    rename = refresh._rename_bound_stage
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+
+        def insert_after(*args, **kwargs):
+            result = rename(*args, **kwargs)
+            stage.write_bytes(b"operator")
+            return result
+
+        monkeypatch.setattr(refresh, "_rename_bound_stage", insert_after)
+        with pytest.raises(refresh.RefreshOutputUncertain):
+            refresh.replace_refresh_and_sync(stage, Path("target"))
+    assert stage.read_bytes() == b"operator"
+    assert Path("target").read_bytes() == b"candidate"
+
+
+def test_recovery_requires_original_stage_parent(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"backup")
+        fingerprint, digest = refresh.verified_stage_binding(stage)
+        access = refresh.publication_access_fingerprint(stage)
+        moved = Path(".ghra-publish-" + "b" * 32)
+        moved.mkdir(mode=0o700)
+        stage.rename(moved / stage.name)
+        # Account for rename ctime while retaining the original parent binding.
+        fingerprint = (
+            fingerprint[:2] + refresh.stage_fingerprint(moved / stage.name)[2:]
+        )
+        with pytest.raises(ValueError, match="parent or file identity"):
+            refresh.restore_verified_backup(
+                moved / stage.name,
+                Path("target"),
+                fingerprint=fingerprint,
+                digest=digest,
+                access=access,
+            )
+    assert (moved / stage.name).read_bytes() == b"backup"
+    assert not Path("target").exists()
+
+
+def test_group_aliases_rejected_before_writes(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"original")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError, match="Duplicate"):
+            refresh.publish_refresh_outputs(
+                [(target, b"one", None), (tmp_path / target, b"two", None)]
+            )
+        binding = refresh.capture_publication_binding(tmp_path / target)
+        refresh.publish_refresh_outputs(
+            [(target, b"new", None)],
+            expected_inputs={tmp_path / target: b"original"},
+            expected_destinations={tmp_path / target: binding},
+        )
+    assert target.read_bytes() == b"new"
+
+
+def test_retirement_preserves_racing_replacement(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"original")
+    rename = refresh._rename_bound_stage
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        original, access, digest = refresh._bound_file_evidence(target)
+
+        def edit_then_rename(*args, **kwargs):
+            Path("operator").write_bytes(b"operator")
+            Path("operator").replace(target)
+            return rename(*args, **kwargs)
+
+        monkeypatch.setattr(refresh, "_rename_bound_stage", edit_then_rename)
+        with pytest.raises(refresh.RefreshOutputUncertain):
+            refresh.retire_verified_publication(
+                target, identity=original, access=access, digest=digest
+            )
+    parked = list(tmp_path.glob(".ghra-publish-*/retired"))
+    assert len(parked) == 1 and parked[0].read_bytes() == b"operator"
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_read_limit_applies_in_both_modes(
+    tmp_path, monkeypatch, replacement_backend, bound
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"12345")
+    if bound:
+        with refresh.pin_refresh_directory(identity(tmp_path)):
+            with pytest.raises(ValueError, match="size limit"):
+                refresh.publication_read(target, max_bytes=4)
+    else:
+        with pytest.raises(ValueError, match="size limit"):
+            refresh.publication_read(target, max_bytes=4)
+
+
+def test_missing_retired_stage_is_absent_but_invalid_pin_is_not(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        refresh.replace_refresh_and_sync(stage, Path("target"))
+        assert not refresh.publication_exists(stage)
+        assert refresh.publication_exists(Path("target"))
+
+
+@pytest.mark.parametrize("retire", [False, True])
+def test_authority_is_checked_before_atomic_effect(
+    tmp_path, monkeypatch, replacement_backend, retire
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"original")
+
+    def refuse():
+        raise ValueError("authority changed")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if retire:
+            original, access, digest = refresh._bound_file_evidence(target)
+            with pytest.raises(ValueError, match="authority changed"):
+                refresh.retire_verified_publication(
+                    target,
+                    identity=original,
+                    access=access,
+                    digest=digest,
+                    verify_authority=refuse,
+                )
+        else:
+            stage = refresh.stage_refresh_bytes(target, b"candidate")
+            with pytest.raises(ValueError, match="authority changed"):
+                refresh.publication_replace(stage, target, verify_authority=refuse)
+    assert target.read_bytes() == b"original"
+
+
+def test_tree_scan_refuses_directory_substituted_with_symlink(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    child = Path("child")
+    child.mkdir()
+    outside = tmp_path.parent / (tmp_path.name + "-outside")
+    outside.mkdir()
+    open_file = os.open
+
+    def swap_then_open(path, *args, **kwargs):
+        if path == "child" and kwargs.get("dir_fd") is not None:
+            child.rename("original-child")
+            child.symlink_to(outside, target_is_directory=True)
+        return open_file(path, *args, **kwargs)
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        monkeypatch.setattr(os, "open", swap_then_open)
+        with pytest.raises((OSError, ValueError)):
+            refresh.validate_refresh_output_tree()
