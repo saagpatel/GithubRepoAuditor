@@ -275,9 +275,6 @@ def refresh_checkout_config() -> Path:
     """Select only the source snapshot's verified configuration."""
     if _REFRESH.get() is None:
         return Path("config")
-    import re
-    import stat
-
     checkout = os.environ.get("GHRA_PRODUCER_REPO_ROOT", "")
     root_value = os.environ.get("PCC_VERIFIED_CONFIG_ROOT", "")
     source_identity = os.environ.get("PCC_VERIFIED_SOURCE_IDENTITY", "")
