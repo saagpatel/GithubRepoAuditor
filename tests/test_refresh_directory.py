@@ -2874,3 +2874,179 @@ def test_fresh_unbound_text_in_home_with_existing_vault(
     home = refresh._retention_home()
     refresh.write_refresh_text(home / "report", "new")
     assert (home / "report").read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("operation", ["text", "move"])
+@pytest.mark.parametrize("change", ["replace", "in_place"])
+def test_unbound_target_first_observation_is_not_rebased(
+    tmp_path, monkeypatch, replacement_backend, operation, change
+):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"candidate")
+    target.write_bytes(b"original")
+    vault = refresh._retention_vault
+    changed = []
+
+    def change_during_setup(*args, **kwargs):
+        if not changed:
+            changed.append(True)
+            if change == "replace":
+                other = tmp_path / "operator"
+                other.write_bytes(b"operator")
+                other.replace(target)
+            else:
+                target.write_bytes(b"operator")
+        return vault(*args, **kwargs)
+
+    monkeypatch.setattr(refresh, "_retention_vault", change_during_setup)
+    with pytest.raises((ValueError, OSError)):
+        if operation == "text":
+            refresh.write_refresh_text(target, "candidate")
+        else:
+            refresh.publication_replace(source, target)
+    assert changed
+    assert source.read_bytes() == b"candidate"
+    assert target.read_bytes() == b"operator"
+
+
+@pytest.mark.parametrize("failure", ["sync", "content"])
+def test_unbound_move_verifies_file_and_post_install(
+    tmp_path, monkeypatch, replacement_backend, failure
+):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"candidate")
+    if failure == "sync":
+        sync = os.fsync
+        source_info = source.stat()
+
+        def fail_source_sync(fd):
+            if os.path.samestat(os.fstat(fd), source_info):
+                raise OSError("source sync failed")
+            return sync(fd)
+
+        monkeypatch.setattr(os, "fsync", fail_source_sync)
+    else:
+        move = refresh._move_unbound_no_clobber
+
+        def change_after_move(*args):
+            result = move(*args)
+            target.write_bytes(b"malicious")
+            return result
+
+        monkeypatch.setattr(refresh, "_move_unbound_no_clobber", change_after_move)
+    error = OSError if failure == "sync" else refresh.RefreshOutputUncertain
+    with pytest.raises(error):
+        refresh.publication_replace(source, target)
+    if failure == "sync":
+        assert source.read_bytes() == b"candidate"
+        assert not target.exists()
+    else:
+        assert not source.exists()
+        assert target.read_bytes() == b"malicious"
+
+
+@pytest.mark.parametrize("operation", ["text", "move"])
+@pytest.mark.parametrize("spelling", ["canonical", "alias"])
+def test_unbound_reserved_vault_name_is_never_created(
+    tmp_path, replacement_backend, operation, spelling
+):
+    home = refresh._retention_home()
+    alias = tmp_path / "home-alias"
+    alias.symlink_to(home, target_is_directory=True)
+    name = (
+        ".ghra-private-retention"
+        if spelling == "canonical"
+        else ".GHRA-PRIVATE-RETENTION"
+    )
+    target = alias / name
+    source = tmp_path / "source"
+    source.write_bytes(b"source")
+    with pytest.raises(ValueError, match="Private retention"):
+        if operation == "text":
+            refresh.write_refresh_text(target, "candidate")
+        else:
+            refresh.publication_replace(source, target)
+    assert source.read_bytes() == b"source"
+    assert not (home / ".ghra-private-retention").exists()
+
+
+@pytest.mark.parametrize(
+    "scope", ["refresh", "history", "workspace", "detached", "home"]
+)
+def test_copied_scopes_refuse_foreign_and_expired_access(
+    tmp_path, monkeypatch, replacement_backend, scope
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from contextvars import copy_context
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "history").mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with ExitStack() as stack:
+        if scope in {"refresh", "history", "workspace"}:
+            stack.enter_context(refresh.pin_refresh_directory(identity(tmp_path)))
+        if scope == "history":
+            stack.enter_context(refresh.pin_refresh_history())
+        elif scope == "workspace":
+            stack.enter_context(refresh.pin_refresh_workspace(workspace))
+        elif scope == "detached":
+            fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, fd)
+            stack.enter_context(refresh._pin_detached_text_output(tmp_path, fd))
+        elif scope == "home":
+            stack.enter_context(refresh._lock_unbound_text_home())
+        copied = copy_context()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(ValueError, match="foreign refresh scope"):
+                pool.submit(copied.run, refresh.refresh_directory).result(timeout=10)
+        refresh.refresh_directory()
+    with pytest.raises(ValueError, match="Expired or foreign"):
+        copied.run(refresh.refresh_directory)
+    with pytest.raises(ValueError, match="Expired or foreign"):
+        copied.run(refresh.write_refresh_text, tmp_path / "unexpected", "no")
+    assert not (tmp_path / "unexpected").exists()
+
+
+def test_async_task_cannot_borrow_refresh_scope(
+    tmp_path, monkeypatch, replacement_backend
+):
+    import asyncio
+
+    monkeypatch.chdir(tmp_path)
+
+    async def exercise():
+        with refresh.pin_refresh_directory(identity(tmp_path)):
+
+            async def foreign():
+                with pytest.raises(ValueError, match="Expired or foreign"):
+                    refresh.refresh_directory()
+
+            await asyncio.create_task(foreign())
+            assert refresh.refresh_directory() is not None
+
+    asyncio.run(exercise())
+
+
+def test_copied_context_cannot_close_owner_scope(
+    tmp_path, monkeypatch, replacement_backend
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    monkeypatch.chdir(tmp_path)
+    scope = refresh.pin_refresh_directory(identity(tmp_path))
+    with scope:
+        same_thread = copy_context()
+        with pytest.raises(ValueError):
+            same_thread.run(scope.__exit__, None, None, None)
+        foreign = copy_context()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(ValueError, match="foreign refresh scope"):
+                pool.submit(foreign.run, scope.__exit__, None, None, None).result(
+                    timeout=10
+                )
+        assert refresh.refresh_directory() is not None
+    with pytest.raises(ValueError, match="Expired or foreign"):
+        same_thread.run(refresh.refresh_directory)

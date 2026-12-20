@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import asyncio
+import threading
+from dataclasses import dataclass
 import errno
 import re
 import stat
@@ -38,6 +41,84 @@ _RUN_DATE = ContextVar("refresh_run_date", default=None)
 _REPORT_EFFECTS = ContextVar("refresh_report_effects", default=None)
 
 
+@dataclass
+class _ScopeLease:
+    pid: int
+    thread: threading.Thread
+    task: object
+    ancestor: _ScopeLease | None
+    active: bool = True
+
+
+_LEASE: ContextVar[_ScopeLease | None] = ContextVar("refresh_scope_lease", default=None)
+
+
+def _task():
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def _current_lease():
+    lease = _LEASE.get()
+    current = lease
+    while current is not None:
+        if (
+            not current.active
+            or current.pid != os.getpid()
+            or current.thread is not threading.current_thread()
+            or current.task is not _task()
+        ):
+            raise ValueError("Expired or foreign refresh scope.")
+        current = current.ancestor
+    return lease
+
+
+def _scope_get(variable):
+    _current_lease()
+    return variable.get()
+
+
+class _OwnedScope:
+    """Keep descriptor cleanup in the context that acquired the lease."""
+
+    def __init__(self, manager):
+        self.manager = manager
+        self.lease = None
+        self.token = None
+
+    def __enter__(self):
+        ancestor = _current_lease()
+        self.lease = _ScopeLease(
+            os.getpid(), threading.current_thread(), _task(), ancestor
+        )
+        self.token = _LEASE.set(self.lease)
+        try:
+            return self.manager.__enter__()
+        except BaseException:
+            _LEASE.reset(self.token)
+            self.lease.active = False
+            raise
+
+    def __exit__(self, exc_type, exc, traceback):
+        if _current_lease() is not self.lease:
+            raise ValueError("Expired or foreign refresh scope.")
+        # Reset first so a copied context cannot close the owner's manager.
+        # The owner resumes its ancestor for cleanup, while copies retain
+        # the invalidated lease.
+        _LEASE.reset(self.token)
+        self.lease.active = False
+        return self.manager.__exit__(exc_type, exc, traceback)
+
+
+def _leased_scope(manager):
+    def scoped(*args, **kwargs):
+        return _OwnedScope(manager(*args, **kwargs))
+
+    return scoped
+
+
 class RefreshOutputUncertain(RuntimeError):
     """A replacement occurred but durability could not be confirmed."""
 
@@ -49,9 +130,10 @@ def _utc_today():
 
 
 def refresh_run_date():
-    return _RUN_DATE.get() or _utc_today()
+    return _scope_get(_RUN_DATE) or _utc_today()
 
 
+@_leased_scope
 @contextmanager
 def pin_refresh_run_date():
     from datetime import date, timedelta
@@ -79,10 +161,11 @@ def pin_refresh_run_date():
         _RUN_DATE.reset(token)
 
 
+@_leased_scope
 @contextmanager
 def guard_refresh_report_outputs(username: str | None = None):
     """Track the legacy report writer's potentially partial output sequence."""
-    if _REFRESH.get() is None:
+    if _scope_get(_REFRESH) is None:
         yield
         return
     from github_repo_auditor.bound_github import BoundOriginViolation
@@ -151,10 +234,10 @@ def _history_children(fd):
 
 def capture_report_destinations(*, history: bool = False) -> None:
     """Bind existing report destinations before discovery and analysis."""
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     if state is None:
         return
-    directory = _HISTORY.get() if history else _REFRESH.get()
+    directory = _scope_get(_HISTORY) if history else _scope_get(_REFRESH)
     if directory is None:
         return
     parent = Path("history") if history else Path(".")
@@ -186,7 +269,7 @@ def capture_report_destinations(*, history: bool = False) -> None:
                 info.st_nlink,
                 info.st_ctime_ns,
             ]
-    workspace = _WORKSPACE.get()
+    workspace = _scope_get(_WORKSPACE)
     if not history and workspace is not None:
         for name in ("project-registry.md", "PORTFOLIO-AUDIT-REPORT.md"):
             path = workspace[0] / name
@@ -196,14 +279,14 @@ def capture_report_destinations(*, history: bool = False) -> None:
 
 
 def _report_destination_key(path: Path) -> Path:
-    output = _REFRESH.get()
+    output = _scope_get(_REFRESH)
     if output is not None and path.is_absolute() and path.parent == output[0]:
         return Path(path.name)
     return path
 
 
 def verify_report_destination(path: Path) -> None:
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     if state is not None and publication_file_identity(path) != state[2].get(
         _report_destination_key(path)
     ):
@@ -212,13 +295,13 @@ def verify_report_destination(path: Path) -> None:
 
 def record_refresh_destination(path: Path) -> None:
     """Record the new identity after a verified in-place publication."""
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     if state is not None:
         state[2][_report_destination_key(path)] = publication_file_identity(path)
 
 
 def bind_refresh_report(path: Path, content: bytes) -> None:
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     if state is None:
         raise ValueError("Bound report requires an active output guard.")
     state[4] = (path, content)
@@ -226,7 +309,7 @@ def bind_refresh_report(path: Path, content: bytes) -> None:
 
 
 def verify_bound_report_input() -> None:
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     if state is None or state[4] is None:
         return
     path, content = state[4]
@@ -237,26 +320,26 @@ def verify_bound_report_input() -> None:
 
 def mark_refresh_ghas_written(path: Path, content: bytes) -> None:
     """Record the GHAS artifact actually installed by this report invocation."""
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     if state is not None:
         state[1] = (path, hashlib.sha256(content).hexdigest(), len(content))
 
 
 def mark_refresh_report_outputs_started() -> None:
     """Mark the boundary before invoking legacy output writers."""
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     if state is not None:
         state[0] = True
 
 
 def report_effect_checkpoint():
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     return (state[0], state[2].copy()) if state is not None else None
 
 
 def record_verified_report_rollback(checkpoint, restored_paths) -> None:
     """Forget only effects of a transaction whose rollback was fully verified."""
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     if state is None or checkpoint is None:
         return
     prior_effect, prior_destinations = checkpoint
@@ -267,6 +350,7 @@ def record_verified_report_rollback(checkpoint, restored_paths) -> None:
     state[0], state[2] = prior_effect, prior_destinations
 
 
+@_leased_scope
 @contextmanager
 def pin_refresh_directory(expected: str):
     """Pin the CLI's working directory; callers must use relative output names."""
@@ -320,12 +404,12 @@ def pin_refresh_directory(expected: str):
 
 
 def refresh_directory():
-    return _REFRESH.get()
+    return _scope_get(_REFRESH)
 
 
 def refresh_checkout_config() -> Path:
     """Select only the source snapshot's verified configuration."""
-    if _REFRESH.get() is None:
+    if _scope_get(_REFRESH) is None:
         return Path("config")
     checkout = os.environ.get("GHRA_PRODUCER_REPO_ROOT", "")
     root_value = os.environ.get("PCC_VERIFIED_CONFIG_ROOT", "")
@@ -381,15 +465,16 @@ def refresh_checkout_config() -> Path:
     return directory
 
 
+@_leased_scope
 @contextmanager
 def pin_refresh_history():
     """Pin the selected output's history directory for the report phase."""
-    output = _REFRESH.get()
+    output = _scope_get(_REFRESH)
     if output is None:
         yield
         return
     require_refresh_directory()
-    state = _REPORT_EFFECTS.get()
+    state = _scope_get(_REPORT_EFFECTS)
     created = False
     try:
         fd = os.open(
@@ -418,7 +503,7 @@ def pin_refresh_history():
         )
     token = None
     try:
-        state = _REPORT_EFFECTS.get()
+        state = _scope_get(_REPORT_EFFECTS)
         if state is not None and (
             (created and state[3] is not None)
             or (not created and _descriptor_identity(fd) != state[3])
@@ -436,15 +521,15 @@ def pin_refresh_history():
 
 
 def refresh_history():
-    return _HISTORY.get()
+    return _scope_get(_HISTORY)
 
 
 def require_refresh_history() -> None:
-    history = _HISTORY.get()
+    history = _scope_get(_HISTORY)
     if history is None:
         return
     require_refresh_directory()
-    output = _REFRESH.get()
+    output = _scope_get(_REFRESH)
     fd, identity = history
     observed = os.stat("history", dir_fd=output[1], follow_symlinks=False)
     if (
@@ -455,7 +540,7 @@ def require_refresh_history() -> None:
 
 
 def require_refresh_directory() -> None:
-    pin = _REFRESH.get()
+    pin = _scope_get(_REFRESH)
     if pin is None:
         return
     named, fd, identity = pin
@@ -463,17 +548,18 @@ def require_refresh_directory() -> None:
         _descriptor_identity(fd) != identity
         or local_project_identity(str(named)) != identity
         or (
-            not _DETACHED_OUTPUT.get()
+            not _scope_get(_DETACHED_OUTPUT)
             and not os.path.samestat(os.stat("."), os.fstat(fd))
         )
     ):
         raise ValueError("Refresh output directory identity changed.")
 
 
+@_leased_scope
 @contextmanager
 def _pin_detached_text_output(parent: Path, fd: int, *, inspection=False):
     """Borrow a checked parent for a single unbound text publication without chdir."""
-    if _REFRESH.get() is not None:
+    if _scope_get(_REFRESH) is not None:
         raise ValueError("A detached text output cannot replace an active refresh.")
     identity = _descriptor_identity(fd)
     stages = {}
@@ -554,9 +640,19 @@ def _require_clean_retention_directory(fd: int) -> None:
 
 def _guard_unbound_retention_target(parent_fd: int, name: str, *, leaf_fd=None) -> None:
     """Check the actual parent and, for writes, the opened leaf before mutation."""
-    root = _retention_home() / ".ghra-private-retention"
+    home_fd = _scope_get(_HOME_LOCK)
+    if home_fd is None:
+        raise ValueError("The retention home lock is required.")
+    reserved = ".ghra-private-retention"
+    if os.path.samestat(os.fstat(parent_fd), os.fstat(home_fd)) and (
+        unicodedata.normalize("NFD", name).casefold()
+        == unicodedata.normalize("NFD", reserved).casefold()
+    ):
+        raise ValueError("Private retention cannot be an unbound write target.")
     try:
-        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        root_fd = os.open(
+            reserved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd
+        )
     except FileNotFoundError:
         return
     try:
@@ -621,13 +717,14 @@ def _pin_unbound_parent(path: Path):
         os.close(fd)
 
 
+@_leased_scope
 @contextmanager
 def _lock_unbound_text_home():
     """Serialize unbound mutations with retention, even before vault creation."""
     home = _retention_home()
     if not home.is_absolute() or home.resolve(strict=True) != home:
         raise ValueError("Private retention requires a canonical home.")
-    held = _HOME_LOCK.get()
+    held = _scope_get(_HOME_LOCK)
     if held is not None:
         if not os.path.samestat(os.fstat(held), os.stat(home, follow_symlinks=False)):
             raise ValueError("Private retention home changed.")
@@ -649,7 +746,7 @@ def _lock_unbound_text_home():
 
 def _guard_unbound_pending_target(path: Path, parent_fd: int) -> None:
     """Check a pinned unbound name without creating a vault."""
-    home_fd = _HOME_LOCK.get()
+    home_fd = _scope_get(_HOME_LOCK)
     if home_fd is None:
         raise ValueError("The retention home lock is required.")
     try:
@@ -669,8 +766,8 @@ def _retention_vault(*, require_existing=False):
         require_replacement_mount,
     )
 
-    state = _VAULT.get()
-    output = _REFRESH.get()
+    state = _scope_get(_VAULT)
+    output = _scope_get(_REFRESH)
     if state is None or output is None:
         raise ValueError("A pinned refresh is required for private retention.")
     home = _retention_home()
@@ -678,7 +775,7 @@ def _retention_vault(*, require_existing=False):
         raise ValueError("Private retention requires a canonical home.")
     root = home / ".ghra-private-retention"
     excluded = [output[0], Path(__file__).resolve().parents[2]]
-    workspace = _WORKSPACE.get()
+    workspace = _scope_get(_WORKSPACE)
     if workspace is not None:
         excluded.append(workspace[0])
     checkout = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
@@ -697,7 +794,7 @@ def _retention_vault(*, require_existing=False):
     try:
         if "fd" not in state:
             # The home inode is the common lock anchor before the vault exists.
-            held = _HOME_LOCK.get()
+            held = _scope_get(_HOME_LOCK)
             if held is None:
                 fcntl.flock(home_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             elif not os.path.samestat(os.fstat(held), os.fstat(home_fd)):
@@ -823,7 +920,7 @@ def retained_vault_identity() -> list[int]:
 def _absolute_publication_path(path: Path) -> Path:
     if path.is_absolute():
         return path
-    output = _REFRESH.get()
+    output = _scope_get(_REFRESH)
     if output is None:
         raise ValueError("A pinned refresh is required.")
     return output[0] / path
@@ -1221,9 +1318,9 @@ def _prepared_retirement(target: Path, expected) -> Path | None:
 def _record_target_path(record: dict) -> Path:
     """Use the matching pinned parent, including a workspace nested under output."""
     path = Path(record["target"])
-    output = _REFRESH.get()
-    workspace = _WORKSPACE.get()
-    history = _HISTORY.get()
+    output = _scope_get(_REFRESH)
+    workspace = _scope_get(_WORKSPACE)
+    history = _scope_get(_HISTORY)
     identity = record["target_parent_identity"]
     candidates = []
     if output is not None:
@@ -1273,7 +1370,7 @@ def _require_target_unencumbered(target: Path, *, own_slot=None) -> None:
             if _retention_record_target_key(record) != target_key:
                 continue
             slot_path = root / name
-            dirs = _STAGE_DIRS.get()
+            dirs = _scope_get(_STAGE_DIRS)
             already_open = slot_path in dirs
             try:
                 _, state = _classify_retained_slot(record["slot"], sync_complete=True)
@@ -1292,9 +1389,9 @@ def _require_target_unencumbered(target: Path, *, own_slot=None) -> None:
 def _record_target_evidence(record: dict):
     """Read a target only when its original parent is pinned in this refresh."""
     path = _record_target_path(record)
-    output = _REFRESH.get()
-    workspace = _WORKSPACE.get()
-    history = _HISTORY.get()
+    output = _scope_get(_REFRESH)
+    workspace = _scope_get(_WORKSPACE)
+    history = _scope_get(_HISTORY)
     in_scope = output is not None and (
         (not path.is_absolute() and path.parent == Path("."))
         or (history is not None and path.parent == Path("history"))
@@ -1391,7 +1488,7 @@ def _retention_usage(root_fd: int) -> tuple[int, int]:
                 excess = True
             else:
                 slot_path = _retention_vault()[0] / name
-                dirs = _STAGE_DIRS.get()
+                dirs = _scope_get(_STAGE_DIRS)
                 already_open = slot_path in dirs
                 try:
                     _classify_retained_slot(record["slot"])
@@ -1421,7 +1518,7 @@ def _new_retention_slot(
     destination_metadata: int = 0,
 ) -> Path:
     """Reserve capacity before creating any publication payload."""
-    if (_VAULT.get() or {}).get("inspection"):
+    if (_scope_get(_VAULT) or {}).get("inspection"):
         raise ValueError("Read-only retention inspection cannot reserve a slot.")
     sizes = (incoming_size, incoming_metadata, destination_size, destination_metadata)
     reserve = _RETENTION_OVERHEAD + sum(sizes)
@@ -1495,7 +1592,7 @@ def _stage_directory(path: Path, *, create: bool = False) -> tuple[int, int, str
     root, root_fd = _retention_vault()
     if path.parent != root:
         raise ValueError("Publication stage is outside private retention.")
-    dirs = _STAGE_DIRS.get()
+    dirs = _scope_get(_STAGE_DIRS)
     if dirs is None:
         raise ValueError("A pinned refresh is required.")
     fd = dirs.get(path)
@@ -1836,6 +1933,43 @@ def publication_access_fingerprint(path: Path) -> str:
         os.close(fd)
 
 
+def _file_identity(info):
+    return [
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        info.st_gid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_ctime_ns,
+    ]
+
+
+def _held_regular_digest(fd: int):
+    """Hash bounded bytes from a stable, held regular file."""
+    before = os.fstat(fd)
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or before.st_nlink != 1
+        or before.st_size > RETENTION_MAX_BYTES
+    ):
+        raise ValueError("Publication requires a bounded single-link regular file.")
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < before.st_size:
+        chunk = os.pread(fd, min(1024 * 1024, before.st_size - offset), offset)
+        if not chunk:
+            raise ValueError("Publication file changed during verification.")
+        digest.update(chunk)
+        offset += len(chunk)
+    if (
+        _file_identity(os.fstat(fd)) != _file_identity(before)
+        or os.fstat(fd).st_size != before.st_size
+    ):
+        raise ValueError("Publication file changed during verification.")
+    return _file_identity(before), before.st_size, digest.hexdigest()
+
+
 def _bound_file_evidence(path: Path):
     """Read identity, access controls and bytes from one held file."""
     from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
@@ -1850,18 +1984,6 @@ def _bound_file_evidence(path: Path):
     except FileNotFoundError:
         return None
     try:
-
-        def identity(info):
-            return [
-                info.st_dev,
-                info.st_ino,
-                info.st_uid,
-                info.st_gid,
-                info.st_mode,
-                info.st_nlink,
-                info.st_ctime_ns,
-            ]
-
         before = os.fstat(fd)
         if (
             not stat.S_ISREG(before.st_mode)
@@ -1882,10 +2004,10 @@ def _bound_file_evidence(path: Path):
                 raise ValueError("Publication file changed during verification.")
             digest.update(chunk)
             offset += len(chunk)
-        observed = identity(before)
+        observed = _file_identity(before)
         if (
-            identity(os.fstat(fd)) != observed
-            or identity(os.stat(name, dir_fd=parent_fd, follow_symlinks=False))
+            _file_identity(os.fstat(fd)) != observed
+            or _file_identity(os.stat(name, dir_fd=parent_fd, follow_symlinks=False))
             != observed
         ):
             raise ValueError("Publication file changed during verification.")
@@ -1947,7 +2069,7 @@ def _rename_bound_stage(
 
 
 def stage_original_identity(path: Path) -> list[int] | None:
-    staged = _STAGED.get()
+    staged = _scope_get(_STAGED)
     if staged is None or path not in staged:
         raise ValueError("Publication stage has no original binding.")
     from github_repo_auditor.replacement_metadata import verify_replacement_metadata
@@ -1960,11 +2082,11 @@ def stage_original_identity(path: Path) -> list[int] | None:
 
 def verified_stage_binding(path: Path) -> tuple[list[int], str]:
     """Return the original stage binding only after checking its current bytes."""
-    staged = _STAGED.get()
+    staged = _scope_get(_STAGED)
     if staged is None or path not in staged:
         raise ValueError("Publication stage has no original binding.")
     _, _, _, _, fingerprint, digest = staged[path]
-    evidence = _STAGE_EVIDENCE.get()
+    evidence = _scope_get(_STAGE_EVIDENCE)
     if (
         evidence is None
         or path not in evidence
@@ -2151,7 +2273,7 @@ def stage_refresh_bytes(
         incoming_metadata=incoming_metadata_size,
     )
     private_fd, _, _ = _stage_directory(staged.parent)
-    _CREATED_STAGE_DIRS.get().add(staged.parent)
+    _scope_get(_CREATED_STAGE_DIRS).add(staged.parent)
     fd = None
     try:
         fd = os.open(
@@ -2207,7 +2329,7 @@ def stage_refresh_bytes(
         _write_retention_record(
             private_fd, "binding.json", {"evidence": source_evidence}
         )
-        _STAGED.get()[staged] = (
+        _scope_get(_STAGED)[staged] = (
             target,
             target_metadata,
             metadata_source,
@@ -2215,7 +2337,7 @@ def stage_refresh_bytes(
             fingerprint,
             digest,
         )
-        _STAGE_EVIDENCE.get()[staged] = (source_evidence, target_evidence)
+        _scope_get(_STAGE_EVIDENCE)[staged] = (source_evidence, target_evidence)
         return staged
     except BaseException as error:
         error.add_note("Preserved private publication slot for manual reconciliation.")
@@ -2384,7 +2506,7 @@ def _verify_requested_parent(requested: Path, resolved: Path, parent_fd: int) ->
 
 def write_refresh_text(path: Path, content: str) -> None:
     """Publish text atomically, retaining existing files before replacement."""
-    if _REFRESH.get() is not None:
+    if _scope_get(_REFRESH) is not None:
         write_pinned_refresh_text(path, content)
         return
     encoded = content.encode("utf-8")
@@ -2408,7 +2530,9 @@ def write_refresh_text(path: Path, content: str) -> None:
         )
         try:
             opened = os.fstat(fd)
-            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(named, opened):
+            if not stat.S_ISREG(opened.st_mode) or _file_identity(
+                named
+            ) != _file_identity(opened):
                 raise ValueError("Text publication file changed.")
             _guard_unbound_retention_target(parent_fd, resolved.name, leaf_fd=fd)
             with _pin_detached_text_output(resolved.parent, parent_fd):
@@ -2419,11 +2543,16 @@ def write_refresh_text(path: Path, content: str) -> None:
                     current = os.stat(
                         resolved.name, dir_fd=parent_fd, follow_symlinks=False
                     )
-                    if not os.path.samestat(os.fstat(fd), current):
+                    if _file_identity(os.fstat(fd)) != _file_identity(
+                        named
+                    ) or _file_identity(current) != _file_identity(named):
                         raise ValueError("Text publication file changed.")
 
                 verify_original()
                 target = Path(resolved.name)
+                observed = _bound_file_evidence(target)
+                if observed is None or observed[0] != _file_identity(named):
+                    raise ValueError("Text publication file changed.")
                 staged = stage_refresh_bytes(target, encoded)
                 binding = publication_replace(
                     staged, target, verify_authority=verify_original
@@ -2465,16 +2594,16 @@ def _verify_published_slot(source: Path, displaced) -> None:
 
 def replace_refresh_and_sync(staged: Path, path: Path) -> tuple[list[int], str]:
     """Publish a staged output, classifying failures after replacement."""
-    bindings = _STAGED.get()
+    bindings = _scope_get(_STAGED)
     if (
-        _REFRESH.get() is None
+        _scope_get(_REFRESH) is None
         or bindings is None
         or staged not in bindings
         or publication_key(bindings[staged][0]) != publication_key(path)
     ):
         raise ValueError("Publication stage has no matching active binding.")
     verified_stage_binding(staged)
-    displaced = _STAGE_EVIDENCE.get()[staged][1]
+    displaced = _scope_get(_STAGE_EVIDENCE)[staged][1]
     digest = bindings[staged][-1]
     replaced = False
     try:
@@ -2548,7 +2677,7 @@ def publish_refresh_outputs(
     expected_destinations: dict[Path, object] | None = None,
 ) -> None:
     """Stage a bound group. Callers must bound output count and payload sizes."""
-    if _REFRESH.get() is None:
+    if _scope_get(_REFRESH) is None:
         raise ValueError("A pinned refresh is required.")
     keyed_outputs = {}
     spellings = {}
@@ -2624,7 +2753,7 @@ def publish_refresh_outputs(
             verify_inputs()
             verify_destinations()
             target, content, _ = keyed_outputs[key]
-            displaced = _STAGE_EVIDENCE.get()[source][1]
+            displaced = _scope_get(_STAGE_EVIDENCE)[source][1]
             identity, access = replace_refresh_and_sync(source, target)
             published_slots.append((source, displaced))
             published = True
@@ -2645,7 +2774,7 @@ def publish_refresh_outputs(
             ) from error
         if not isinstance(error, RefreshOutputUncertain):
             for _, source in staged:
-                if source not in (_STAGED.get() or {}):
+                if source not in (_scope_get(_STAGED) or {}):
                     continue
                 try:
                     publication_unlink(source)
@@ -2658,7 +2787,7 @@ def publish_refresh_outputs(
 
 def validate_refresh_output_tree() -> None:
     """Refuse linked output entries before legacy report writers run."""
-    if _REFRESH.get() is None:
+    if _scope_get(_REFRESH) is None:
         return
     require_refresh_directory()
     count = 0
@@ -2704,13 +2833,13 @@ def validate_refresh_output_tree() -> None:
         if directory_identity(os.fstat(fd)) != initial:
             raise ValueError("Bound refresh directory changed.")
 
-    walk(_REFRESH.get()[1], 0)
+    walk(_scope_get(_REFRESH)[1], 0)
     require_refresh_directory()
 
 
 def require_refresh_destination(path: Path) -> None:
     """Refuse linked workspace destinations in a bound publication."""
-    if _REFRESH.get() is None or not path.is_absolute():
+    if _scope_get(_REFRESH) is None or not path.is_absolute():
         return
     require_refresh_directory()
     if path.resolve() != path:
@@ -2726,10 +2855,11 @@ def require_refresh_destination(path: Path) -> None:
 _WORKSPACE = ContextVar("refresh_workspace_directory", default=None)
 
 
+@_leased_scope
 @contextmanager
 def pin_refresh_workspace(path: Path, *, registry=None, report=None, legacy=None):
     """Pin the two compatibility outputs alongside the reviewed output directory."""
-    if _REFRESH.get() is None:
+    if _scope_get(_REFRESH) is None:
         yield
         return
     if not path.is_absolute() or str(path.resolve(strict=True)) != str(path):
@@ -2767,11 +2897,11 @@ def pin_refresh_workspace(path: Path, *, registry=None, report=None, legacy=None
 
 
 def refresh_workspace():
-    return _WORKSPACE.get()
+    return _scope_get(_WORKSPACE)
 
 
 def require_refresh_workspace() -> None:
-    pin = _WORKSPACE.get()
+    pin = _scope_get(_WORKSPACE)
     if pin is not None:
         path, fd, identity = pin
         if (
@@ -2782,7 +2912,7 @@ def require_refresh_workspace() -> None:
 
 
 def publication_location(path: Path) -> tuple[str | Path, int | None]:
-    output = _REFRESH.get()
+    output = _scope_get(_REFRESH)
     if output is None:
         return path, None
     require_refresh_directory()
@@ -2795,7 +2925,7 @@ def publication_location(path: Path) -> tuple[str | Path, int | None]:
             )
         fd, _, _ = _stage_directory(path.parent)
         return path.name, fd
-    history = _HISTORY.get()
+    history = _scope_get(_HISTORY)
     if (
         history is not None
         and path.parent == Path("history")
@@ -2806,7 +2936,7 @@ def publication_location(path: Path) -> tuple[str | Path, int | None]:
         return path.name, output[1]
     if path.is_absolute() and path.parent == output[0]:
         return path.name, output[1]
-    workspace = _WORKSPACE.get()
+    workspace = _scope_get(_WORKSPACE)
     if (
         workspace is not None
         and path.is_absolute()
@@ -2824,7 +2954,7 @@ def publication_location(path: Path) -> tuple[str | Path, int | None]:
 
 
 def publication_exists(path: Path) -> bool:
-    if _REFRESH.get() is not None:
+    if _scope_get(_REFRESH) is not None:
         require_refresh_directory()
         require_refresh_workspace()
         require_refresh_history()
@@ -2921,7 +3051,7 @@ def _verified_file_replace(
     verify_destination=None,
 ) -> tuple[list[int], str]:
     """Install a verified stage without discarding an unverified destination."""
-    if _REFRESH.get() is None or not _STAGE_NAME.fullmatch(source.parent.name):
+    if _scope_get(_REFRESH) is None or not _STAGE_NAME.fullmatch(source.parent.name):
         raise ValueError("A pinned private publication stage is required.")
     _require_output_destination(target)
     resolve_retained_slot(retained_slot_id(source), target=target, role="stage")
@@ -3001,7 +3131,7 @@ def _verified_file_replace(
         _verify_published_slot(source, destination_evidence)
         if not _same_renamed_evidence(_bound_file_evidence(target), incoming):
             raise ValueError("Installed publication changed during synchronization.")
-        state = _REPORT_EFFECTS.get()
+        state = _scope_get(_REPORT_EFFECTS)
         if state is not None:
             state[2][_report_destination_key(target)] = installed[0]
         return installed[0], installed[1]
@@ -3047,9 +3177,8 @@ def _replace_unbound_publication(source: Path, target: Path) -> None:
                 named = os.stat(source.name, dir_fd=source_fd, follow_symlinks=False)
                 current = os.fstat(fd)
                 if (
-                    not os.path.samestat(original, current)
-                    or not os.path.samestat(named, current)
-                    or current.st_ctime_ns != original.st_ctime_ns
+                    _file_identity(current) != _file_identity(original)
+                    or _file_identity(named) != _file_identity(original)
                     or current.st_size != original.st_size
                 ):
                     raise ValueError("Publication source changed.")
@@ -3061,28 +3190,27 @@ def _replace_unbound_publication(source: Path, target: Path) -> None:
             except FileNotFoundError:
                 target_info = None
             if target_info is None:
+                source_binding = _held_regular_digest(fd)
+                if source_binding[0] != _file_identity(original):
+                    raise ValueError("Publication source changed.")
+                os.fsync(fd)
+                verify_source()
+                if _held_regular_digest(fd) != source_binding:
+                    raise ValueError("Publication source changed.")
                 verify_source()
                 _move_unbound_no_clobber(source_fd, source.name, target_fd, target.name)
                 try:
-                    if not os.path.samestat(
-                        os.fstat(fd),
-                        os.stat(target.name, dir_fd=target_fd, follow_symlinks=False),
-                    ):
-                        raise ValueError("Installed publication changed.")
                     os.fsync(source_fd)
                     os.fsync(target_fd)
+                    _verify_requested_parent(target, target_path, target_fd)
+                    installed = _held_regular_digest(fd)
+                    named = os.stat(
+                        target.name, dir_fd=target_fd, follow_symlinks=False
+                    )
                     if (
-                        target.resolve(strict=False) != target_path
-                        or not os.path.samestat(
-                            os.fstat(target_fd),
-                            os.stat(target_parent, follow_symlinks=False),
-                        )
-                        or not os.path.samestat(
-                            os.fstat(fd),
-                            os.stat(
-                                target.name, dir_fd=target_fd, follow_symlinks=False
-                            ),
-                        )
+                        installed[0][:6] != source_binding[0][:6]
+                        or installed[1:] != source_binding[1:]
+                        or _file_identity(named) != installed[0]
                     ):
                         raise ValueError("Installed publication changed.")
                 except (OSError, ValueError, RuntimeError) as error:
@@ -3103,7 +3231,12 @@ def _replace_unbound_publication(source: Path, target: Path) -> None:
                 source_name, target_name = Path(source.name), Path(target.name)
                 source_evidence = _bound_file_evidence(source_name)
                 target_evidence = _bound_file_evidence(target_name)
-                if source_evidence is None or target_evidence is None:
+                if (
+                    source_evidence is None
+                    or target_evidence is None
+                    or source_evidence[0] != _file_identity(original)
+                    or target_evidence[0] != _file_identity(target_info)
+                ):
                     raise ValueError("Publication source or destination changed.")
                 target_snapshot = _freeze_replacement_metadata(target_name)
                 if target_snapshot is None:
@@ -3174,15 +3307,15 @@ def _replace_unbound_publication(source: Path, target: Path) -> None:
 def publication_replace(
     source: Path, target: Path, *, verify_authority=None
 ) -> tuple[list[int], str] | None:
-    if _REFRESH.get() is None:
+    if _scope_get(_REFRESH) is None:
         if _STAGE_NAME.fullmatch(source.parent.name):
             raise ValueError("A pinned refresh is required for a private stage.")
         if verify_authority is not None:
             raise ValueError("A pinned refresh is required for publication authority.")
         _replace_unbound_publication(source, target)
         return None
-    staged = _STAGED.get()
-    evidence = _STAGE_EVIDENCE.get()
+    staged = _scope_get(_STAGED)
+    evidence = _scope_get(_STAGE_EVIDENCE)
     if (
         staged is None
         or evidence is None
@@ -3240,7 +3373,7 @@ def restore_verified_backup(
     verify_recovery=None,
 ):
     """Move a journal-verified backup without discarding an unverified target."""
-    if _REFRESH.get() is None:
+    if _scope_get(_REFRESH) is None:
         raise ValueError("A pinned refresh is required for recovery.")
     return _verified_file_replace(
         source,
@@ -3272,7 +3405,12 @@ def retire_verified_publication(
     A racing replacement is retained in quarantine for reconciliation. It is
     never deleted or blindly moved back over a newly created destination.
     """
-    if _REFRESH.get() is None or identity is None or digest is None or access is None:
+    if (
+        _scope_get(_REFRESH) is None
+        or identity is None
+        or digest is None
+        or access is None
+    ):
         raise ValueError("A pinned, complete retirement binding is required.")
     is_stage = _STAGE_NAME.fullmatch(path.parent.name) is not None
     if stage_fingerprint is not None:
@@ -3325,7 +3463,7 @@ def retire_verified_publication(
         _write_retention_record(private_fd, "binding.json", {"evidence": expected})
     else:
         private_fd, _, _ = _stage_directory(parked.parent)
-    _CREATED_STAGE_DIRS.get().add(parked.parent)
+    _scope_get(_CREATED_STAGE_DIRS).add(parked.parent)
     _record_retention_intent(
         parked, path, mode="retirement", evidence=expected, sizes=(size, metadata_size)
     )
@@ -3370,7 +3508,7 @@ def retire_verified_publication(
 
 
 def publication_unlink(path: Path) -> None:
-    if _REFRESH.get() is None:
+    if _scope_get(_REFRESH) is None:
         if _STAGE_NAME.fullmatch(path.parent.name):
             raise ValueError("A pinned refresh is required for a private stage.")
         with _lock_unbound_text_home():
@@ -3389,8 +3527,8 @@ def publication_unlink(path: Path) -> None:
             finally:
                 os.close(parent_fd)
         return
-    staged = _STAGED.get()
-    evidence = _STAGE_EVIDENCE.get()
+    staged = _scope_get(_STAGED)
+    evidence = _scope_get(_STAGE_EVIDENCE)
     if (
         not _STAGE_NAME.fullmatch(path.parent.name)
         or staged is None
@@ -3409,8 +3547,8 @@ def publication_unlink(path: Path) -> None:
 
 
 def publication_sync(directory: Path) -> None:
-    output = _REFRESH.get()
-    workspace = _WORKSPACE.get()
+    output = _scope_get(_REFRESH)
+    workspace = _scope_get(_WORKSPACE)
     if output is not None:
         require_refresh_directory()
         require_refresh_workspace()
@@ -3420,7 +3558,7 @@ def publication_sync(directory: Path) -> None:
             os.fsync(fd)
             os.fsync(parent_fd)
             return
-        history = _HISTORY.get()
+        history = _scope_get(_HISTORY)
         if history is not None and directory == Path("history"):
             os.fsync(history[0])
             return
@@ -3440,7 +3578,7 @@ def publication_sync(directory: Path) -> None:
 
 def active_stage_directories() -> set[Path]:
     """Return only private directories created by this refresh."""
-    return set(_CREATED_STAGE_DIRS.get() or ())
+    return set(_scope_get(_CREATED_STAGE_DIRS) or ())
 
 
 def verify_owned_stage_directory(path: Path) -> bool:
