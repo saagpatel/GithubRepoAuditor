@@ -41,6 +41,18 @@ _ACTION_DESCRIPTIONS = {
 }
 
 
+class ProposalQueueVersionError(ValueError):
+    """The queue declares an unsupported or ambiguous contract version."""
+
+
+class _QueueObject(dict):
+    """Retain duplicate version declarations until the root object is checked."""
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self.duplicate_version = sum(key == "contract_version" for key, _ in pairs) > 1
+
+
 class ProposalNotFoundError(KeyError):
     """Raised when an operation references a proposal id that does not exist."""
 
@@ -167,9 +179,18 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
     if not path.exists():
         return []
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(), object_pairs_hook=_QueueObject)
     except json.JSONDecodeError as error:
         raise ValueError(f"Malformed proposals file at {path}: {error}") from error
+    if isinstance(data, _QueueObject):
+        if data.duplicate_version:
+            raise ProposalQueueVersionError(
+                "Ambiguous proposal queue contract version."
+            )
+        if "contract_version" in data and data["contract_version"] != CONTRACT_VERSION:
+            raise ProposalQueueVersionError(
+                f"Unsupported proposal queue contract version; expected {CONTRACT_VERSION}."
+            )
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list):
         raise ValueError(f"Proposals file at {path} is missing a 'proposals' list.")
     return [AutomationProposal.from_dict(entry) for entry in data["proposals"]]
