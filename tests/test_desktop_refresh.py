@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import os
 import json
 import sys
 from pathlib import Path
@@ -30,7 +32,21 @@ def refresh(tmp_path, monkeypatch):
     published = []
     fake = ModuleType("github_repo_auditor.desktop_output")
     fake.preflight_desktop_files = lambda *args: None
-    fake.read_desktop_files = lambda *args: ({}, {})
+    evidence = {
+        desktop_refresh._SECURITY: b'{"synthetic":true}',
+        desktop_refresh._SECURITY_LOCK: b"",
+    }
+    for name, data in evidence.items():
+        (output / name).write_bytes(data)
+    owned = {name: (output / name).open("rb") for name in evidence}
+
+    def read_inputs(fd, identity, handles):
+        data = {name: os.pread(handle, 1024, 0) for name, handle in handles.items()}
+        return data, {
+            name: hashlib.sha256(value).hexdigest() for name, value in data.items()
+        }
+
+    fake.read_desktop_files = read_inputs
     fake.publish_desktop_files = lambda *args: published.append(args)
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
 
@@ -43,11 +59,15 @@ def refresh(tmp_path, monkeypatch):
         elif sys.argv[1] == "security-burndown":
             (stage / "security-burndown-example-2026-01-01.json").write_text("{}")
         else:
+            assert (stage / desktop_refresh._SECURITY).read_bytes() == evidence[
+                desktop_refresh._SECURITY
+            ]
+            (stage / desktop_refresh._TRUTH_LOCK).touch()
             (stage / "portfolio-truth-latest.json").write_text("{}")
 
     monkeypatch.setattr(cli, "main", run_cli)
 
-    def args(mode):
+    def args(mode, extra=None):
         return [
             "--desktop-refresh-mode",
             mode,
@@ -56,9 +76,20 @@ def refresh(tmp_path, monkeypatch):
             "--output-dir",
             ".",
             "example",
+            "--desktop-output-handles",
+            json.dumps(
+                {
+                    **{name: stream.fileno() for name, stream in owned.items()},
+                    **(extra or {}),
+                }
+            ),
         ]
 
-    return output, workspace, fake, args, calls, published
+    try:
+        yield output, workspace, fake, args, calls, published
+    finally:
+        for stream in owned.values():
+            stream.close()
 
 
 def test_full_stages_all_commands_before_publishing(refresh):
@@ -79,7 +110,7 @@ def test_full_stages_all_commands_before_publishing(refresh):
         )
     assert len(published) == 1
     _, _, files, expected, handles, inputs = published[0]
-    assert inputs == {}
+    assert set(inputs) == desktop_refresh._SECURITY_INPUTS
     assert set(files) == {
         "ghas-alerts-example-2026-01-01.json",
         "security-burndown-example-2026-01-01.json",
@@ -87,7 +118,7 @@ def test_full_stages_all_commands_before_publishing(refresh):
     }
     assert all(value is None for value in expected.values())
     assert expected == handles
-    assert list(output.iterdir()) == []
+    assert {p.name for p in output.iterdir()} == desktop_refresh._SECURITY_INPUTS
     assert list(workspace.iterdir()) == []
     assert not desktop_refresh.desktop_staging_active()
 
@@ -137,16 +168,7 @@ def test_verified_read_only_input_is_preserved(refresh):
     with path.open("rb") as stream:
         fd = stream.fileno()
 
-        def read_inputs(output_fd, identity, handles):
-            assert handles == {name: fd}
-            stream.seek(0)
-            assert stream.read() == content
-            return {name: content}, {name: hashlib.sha256(content).hexdigest()}
-
-        fake.read_desktop_files = read_inputs
-        desktop_refresh.run_desktop_refresh(
-            [*args("fast"), "--desktop-output-handles", json.dumps({name: fd})]
-        )
+        desktop_refresh.run_desktop_refresh(args("fast", {name: fd}))
     assert len(calls) == 1
     assert len(published) == 1
     assert set(published[0][2]) == {"portfolio-truth-latest.json"}
@@ -159,15 +181,8 @@ def test_staged_replacement_refused(refresh):
     path = output / name
     path.write_text("old")
     with path.open("rb") as stream:
-        fake.read_desktop_files = lambda *unused: ({name: b"old"}, {name: "a" * 64})
         with pytest.raises(ValueError, match="Replacing existing"):
-            desktop_refresh.run_desktop_refresh(
-                [
-                    *args("full"),
-                    "--desktop-output-handles",
-                    json.dumps({name: stream.fileno()}),
-                ]
-            )
+            desktop_refresh.run_desktop_refresh(args("full", {name: stream.fileno()}))
     assert not published
     assert path.read_text() == "old"
 
@@ -176,3 +191,14 @@ def test_protocol_probe_does_not_start_a_stage(refresh, capsys):
     desktop_refresh.run_desktop_refresh(["--desktop-output-protocol"])
     assert json.loads(capsys.readouterr().out) == {"version": 1}
     assert not refresh[4] and not refresh[5]
+
+
+def test_collector_in_progress_and_missing_handles_block_staging(refresh):
+    output, _, _, args, calls, published = refresh
+    with (output / desktop_refresh._SECURITY_LOCK).open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            desktop_refresh.run_desktop_refresh(args("fast"))
+    with pytest.raises(ValueError, match="verified file handles"):
+        desktop_refresh.run_desktop_refresh(args("fast")[:-2])
+    assert not calls and not published

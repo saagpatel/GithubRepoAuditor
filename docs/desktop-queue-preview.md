@@ -34,3 +34,14 @@ exist before staging and still do not exist at publication. The producer
 never overwrites an existing destination through this protocol. An incomplete
 publication may leave new files and a private journal. Stop and reconcile
 them manually before another refresh. Preserve the journal and evidence.
+
+Canonical refresh needs the security collector's current receipt and lock.
+Supply `--desktop-output-handles` as a mapping from
+`github-security-coverage-latest.json` and
+`.github-security-coverage-latest.json.lock` to independent inherited
+read-only file descriptors. The caller must provide dedicated handles
+without existing locks. The producer takes a nonblocking shared collector
+lock through publication, verifies the pinned entries and checks their bytes
+again. Staging keeps the normal evidence, freshness and cohort checks.
+Neither the receipt nor either staging lock is a publication destination.
+A path-only selection cannot authorize a refresh.

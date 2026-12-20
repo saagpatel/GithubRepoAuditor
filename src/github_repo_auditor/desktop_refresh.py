@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+import fcntl
 import hashlib
 import json
 import os
@@ -32,6 +33,10 @@ def desktop_staging_active() -> bool:
     return _STAGING.get()
 
 
+_SECURITY = "github-security-coverage-latest.json"
+_SECURITY_LOCK = f".{_SECURITY}.lock"
+_SECURITY_INPUTS = frozenset((_SECURITY, _SECURITY_LOCK))
+_TRUTH_LOCK = ".portfolio-truth-latest.json.lock"
 _JOURNAL = ".portfolio-truth-publish-journal.json"
 
 
@@ -67,7 +72,7 @@ def _supported(argv: list[str]) -> tuple[str, str, str, dict[str, int]]:
         not isinstance(handles, dict)
         or any(
             not isinstance(name, str)
-            or not _OUTPUT.fullmatch(name)
+            or not (_OUTPUT.fullmatch(name) or name in _SECURITY_INPUTS)
             or type(fd) is not int
             or fd < 3
             for name, fd in handles.items()
@@ -81,8 +86,6 @@ def _supported(argv: list[str]) -> tuple[str, str, str, dict[str, int]]:
 def run_desktop_refresh(argv: list[str]) -> None:
     from github_repo_auditor.desktop_output import (
         preflight_desktop_files,
-        publish_desktop_files,
-        read_desktop_files,
     )
 
     if argv == ["--desktop-output-protocol"]:
@@ -99,7 +102,11 @@ def run_desktop_refresh(argv: list[str]) -> None:
         entries = os.listdir(fd)
         if _JOURNAL in entries:
             raise ValueError("An unfinished truth publication requires reconciliation.")
-        names = sorted(name for name in entries if _OUTPUT.fullmatch(name))
+        names = sorted(
+            name
+            for name in entries
+            if _OUTPUT.fullmatch(name) or name in _SECURITY_INPUTS
+        )
         if len(names) > 4096:
             raise ValueError("Desktop output contains too many supported files.")
         # Existing files must have a verified inherited handle. Directory
@@ -117,94 +124,115 @@ def run_desktop_refresh(argv: list[str]) -> None:
         if required_new.intersection(names):
             raise ValueError("Existing desktop destinations require manual handling.")
         preflight_desktop_files(fd, identity, handles)
-        initial, expected = read_desktop_files(fd, identity, handles)
-        # The truth publisher requires compatibility targets inside its
-        # workspace. Keep all staging files in a private directory there.
-        workspace = Path.home() / "Projects"
-        with tempfile.TemporaryDirectory(
-            prefix=".desktop-refresh-", dir=workspace
-        ) as tmp:
-            stage = Path(tmp)
-            for name, data in initial.items():
-                (stage / name).write_bytes(data)
-            # The process cwd remains the selected output, never the checkout.
-            checkout = Path(__file__).resolve().parents[2]
-            profile = [
-                "--catalog",
-                str(checkout / "config" / "portfolio-catalog.yaml"),
-                "--config",
-                str(checkout / "audit-config.yaml"),
-            ]
-            commands = []
-            if mode == "full":
-                commands.extend(
-                    [
-                        ["report", username, "--ghas-alerts", "--no-cache", *profile],
-                        ["security-burndown", username],
-                    ]
-                )
-            commands.append(
-                [
-                    "--portfolio-truth",
-                    "--portfolio-truth-include-security",
-                    username,
-                    *profile,
-                    "--registry-output",
-                    str(stage / "project-registry.md"),
-                    "--portfolio-report-output",
-                    str(stage / "PORTFOLIO-AUDIT-REPORT.md"),
-                    "--registry",
-                    str(workspace / "project-registry.md"),
-                ]
+        if not _SECURITY_INPUTS.issubset(handles):
+            raise ValueError(
+                "Verified security receipt and collector lock handles are required."
             )
-            from github_repo_auditor import cli
-
-            original_argv = sys.argv
-            token = _STAGING.set(True)
-            try:
-                for command in commands:
-                    sys.argv = [original_argv[0], *command, "--output-dir", str(stage)]
-                    cli.main()
-            finally:
-                sys.argv = original_argv
-                _STAGING.reset(token)
-            files: dict[str, bytes] = {}
-            for path in stage.iterdir():
-                if path.is_symlink() or not path.is_file():
-                    raise ValueError("Unsupported desktop staging output.")
-                if not _OUTPUT.fullmatch(path.name):
-                    raise ValueError("Unexpected desktop staging output.")
-                data = path.read_bytes()
-                digest = hashlib.sha256(data).hexdigest()
-                if expected.get(path.name) != digest:
-                    files[path.name] = data
-            if "portfolio-truth-latest.json" not in files:
-                raise ValueError(
-                    "Desktop refresh did not produce a new truth snapshot."
-                )
-            if any(name in initial for name in files):
-                raise ValueError(
-                    "Replacing existing desktop files requires manual handling."
-                )
-            if files:
-                # Newly created names must have been absent at the original
-                # observation. Publication rechecks them under its own lock.
-                prior = {name: expected.get(name) for name in files}
-                # Recheck the complete input snapshot before submitting new
-                # outputs. Publication independently checks destination absence.
-                _, current = read_desktop_files(fd, identity, handles)
-                if current != expected:
-                    raise ValueError("Desktop inputs changed during refresh.")
-                publish_desktop_files(
-                    fd,
-                    identity,
-                    files,
-                    prior,
-                    {name: handles.get(name) for name in files},
-                    {
-                        name: (handle, expected[name])
-                        for name, handle in handles.items()
-                    },
-                )
+        # Keep the collector's own lock through the final publication check.
+        # The normal truth validator still verifies the private copy against
+        # producer, cohort, freshness and receipt identity requirements.
+        lock = handles[_SECURITY_LOCK]
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        try:
+            _run_locked(fd, identity, handles, username, mode)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _run_locked(fd, identity, handles, username, mode):
+    from github_repo_auditor.desktop_output import (
+        publish_desktop_files,
+        read_desktop_files,
+    )
+
+    initial, expected = read_desktop_files(fd, identity, handles)
+    # The truth publisher requires compatibility targets inside its
+    # workspace. Keep all staging files in a private directory there.
+    workspace = Path.home() / "Projects"
+    with tempfile.TemporaryDirectory(prefix=".desktop-refresh-", dir=workspace) as tmp:
+        stage = Path(tmp)
+        for name, data in initial.items():
+            (stage / name).write_bytes(data)
+        # The process cwd remains the selected output, never the checkout.
+        checkout = Path(__file__).resolve().parents[2]
+        profile = [
+            "--catalog",
+            str(checkout / "config" / "portfolio-catalog.yaml"),
+            "--config",
+            str(checkout / "audit-config.yaml"),
+        ]
+        commands = []
+        if mode == "full":
+            commands.extend(
+                [
+                    ["report", username, "--ghas-alerts", "--no-cache", *profile],
+                    ["security-burndown", username],
+                ]
+            )
+        commands.append(
+            [
+                "--portfolio-truth",
+                "--portfolio-truth-include-security",
+                username,
+                *profile,
+                "--registry-output",
+                str(stage / "project-registry.md"),
+                "--portfolio-report-output",
+                str(stage / "PORTFOLIO-AUDIT-REPORT.md"),
+                "--registry",
+                str(workspace / "project-registry.md"),
+            ]
+        )
+        from github_repo_auditor import cli
+
+        original_argv = sys.argv
+        token = _STAGING.set(True)
+        try:
+            for command in commands:
+                sys.argv = [original_argv[0], *command, "--output-dir", str(stage)]
+                cli.main()
+        finally:
+            sys.argv = original_argv
+            _STAGING.reset(token)
+        files: dict[str, bytes] = {}
+        for path in stage.iterdir():
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Unsupported desktop staging output.")
+            if path.name == _TRUTH_LOCK and path.stat().st_size == 0:
+                # The truth publisher leaves this empty staging-only mutex.
+                continue
+            if path.name in _SECURITY_INPUTS:
+                if hashlib.sha256(path.read_bytes()).hexdigest() != expected[path.name]:
+                    raise ValueError("Staged security evidence changed.")
+                continue
+            if not _OUTPUT.fullmatch(path.name):
+                raise ValueError("Unexpected desktop staging output.")
+            data = path.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            if expected.get(path.name) != digest:
+                files[path.name] = data
+        if "portfolio-truth-latest.json" not in files:
+            raise ValueError("Desktop refresh did not produce a new truth snapshot.")
+        if any(name in initial for name in files):
+            raise ValueError(
+                "Replacing existing desktop files requires manual handling."
+            )
+        if files:
+            # Newly created names must have been absent at the original
+            # observation. Publication rechecks them under its own lock.
+            prior = {name: expected.get(name) for name in files}
+            # Recheck the complete input snapshot before submitting new
+            # outputs. Publication independently checks destination absence.
+            _, current = read_desktop_files(fd, identity, handles)
+            if current != expected:
+                raise ValueError("Desktop inputs changed during refresh.")
+            publish_desktop_files(
+                fd,
+                identity,
+                files,
+                prior,
+                {name: handles.get(name) for name in files},
+                {name: (handle, expected[name]) for name, handle in handles.items()},
+            )

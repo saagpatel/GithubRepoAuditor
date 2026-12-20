@@ -26,6 +26,7 @@ from github_repo_auditor.replacement_metadata import (
     require_replacement_mount,
 )
 
+_SECURITY_LOCK = ".github-security-coverage-latest.json.lock"
 _LIMIT = 512 * 1024 * 1024
 _PENDING = ".desktop-refresh-pending-"
 _RETAINED = ".desktop-refresh-retained-"
@@ -86,13 +87,19 @@ def _verify_handle(parent: int, name: str, fd: int | None) -> None:
         or not stat.S_ISREG(os.fstat(fd).st_mode)
     ):
         raise ValueError("A verified regular-file handle is required.")
+    if (
+        fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+    ) != os.O_RDONLY or named.st_nlink != 1:
+        raise ValueError("A read-only single-link input handle is required.")
     if _identity(named) != _identity(os.fstat(fd)):
         raise ValueError("Desktop output changed.")
 
 
-def _validate_names(names) -> None:
+def _validate_names(names, *, inputs: bool = False) -> None:
     if len(set(names)) != len(names) or any(
-        not isinstance(n, str) or not _NAME.fullmatch(n) for n in names
+        not isinstance(n, str)
+        or not (_NAME.fullmatch(n) or (inputs and n == _SECURITY_LOCK))
+        for n in names
     ):
         raise ValueError("Invalid desktop artifact names.")
 
@@ -149,7 +156,7 @@ def read_desktop_files(
     output_fd: int, identity: object, handles: dict[str, int | None]
 ) -> tuple[dict[str, bytes], dict[str, str | None]]:
     """Read only already verified, caller-owned regular-file handles."""
-    _validate_names(handles)
+    _validate_names(handles, inputs=True)
     with pinned_output(output_fd, identity) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
         try:
@@ -197,7 +204,7 @@ def preflight_desktop_files(
     output_fd: int, identity: object, handles: dict[str, int | None]
 ) -> None:
     """Check supported storage and all borrowed handles before staging."""
-    _validate_names(handles)
+    _validate_names(handles, inputs=True)
     if sys.platform != "darwin" or not hasattr(ctypes.CDLL(None), "renameatx_np"):
         raise OSError("Verified desktop publication requires macOS rename support.")
     with pinned_output(output_fd, identity) as parent:
@@ -213,7 +220,7 @@ def preflight_desktop_files(
 
 def _verify_inputs(parent: int, inputs: dict[str, tuple[int, str]]) -> None:
     """Recheck borrowed inputs while holding the same lock as publication."""
-    _validate_names(inputs)
+    _validate_names(inputs, inputs=True)
     for name, (handle, digest) in inputs.items():
         _verify_handle(parent, name, handle)
         before = _identity(os.fstat(handle))
