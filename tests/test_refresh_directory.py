@@ -742,7 +742,8 @@ def test_retention_preserves_exact_displaced_recovery_payload(
             refresh.resolve_retained_slot(slot, target=target, role="stage") == backup
         )
         assert backup.read_bytes() == b"new published candidate"
-        assert (backup.parent / "exchange.json").is_file()
+        assert (backup.parent / "intent.json").is_file()
+        assert (backup.parent / "complete.json").is_file()
         backup.write_bytes(b"tampered")
         with pytest.raises(ValueError, match="payload"):
             refresh.resolve_retained_slot(slot)
@@ -890,3 +891,222 @@ def test_retirement_rechecks_payload_after_sync(
     assert not target.exists()
     assert len(altered) == 1
     assert altered[0].read_bytes() == b"operator"
+
+
+def test_recovery_rejects_backup_for_another_absent_target(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    original = Path("original")
+    original.write_bytes(b"original")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        backup = refresh.stage_refresh_bytes(original, b"backup")
+        fingerprint, digest = refresh.verified_stage_binding(backup)
+        access = refresh.publication_access_fingerprint(backup)
+        with pytest.raises(ValueError, match="target or role"):
+            refresh.restore_verified_backup(
+                backup,
+                Path("other"),
+                fingerprint=fingerprint,
+                digest=digest,
+                access=access,
+                destination_evidence=None,
+            )
+    assert original.read_bytes() == b"original"
+    assert not Path("other").exists()
+    assert backup.read_bytes() == b"backup"
+
+
+def test_single_write_rechecks_target_after_final_sync(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    sync = refresh.publication_sync
+
+    def change_after_sync(directory):
+        sync(directory)
+        target.write_bytes(b"operator")
+
+    monkeypatch.setattr(refresh, "publication_sync", change_after_sync)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(refresh.RefreshOutputUncertain):
+            refresh.write_pinned_refresh_text(target, "candidate")
+    assert target.read_bytes() == b"operator"
+
+
+@pytest.mark.parametrize("retire", [False, True])
+def test_missing_required_retained_payload_blocks_next_reservation(
+    tmp_path, monkeypatch, replacement_backend, retire
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if retire:
+            identity_, access, digest = refresh._bound_file_evidence(target)
+            refresh.retire_verified_publication(
+                target, identity=identity_, access=access, digest=digest
+            )
+            payload = next(vault().glob("*/payload"))
+        else:
+            payload = refresh.stage_refresh_bytes(target, b"new")
+            refresh.replace_refresh_and_sync(payload, target)
+        payload.unlink()
+        with pytest.raises(ValueError, match="payload"):
+            refresh.stage_refresh_bytes(Path("other"), b"next")
+    assert not Path("other").exists()
+
+
+def test_completed_exclusive_install_has_valid_empty_slot(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"new")
+        refresh.replace_refresh_and_sync(stage, Path("target"))
+        assert not refresh.publication_exists(stage)
+        assert refresh.resolve_retained_slot(refresh.retained_slot_id(stage)) == stage
+        refresh.stage_refresh_bytes(Path("other"), b"next")
+
+
+def test_missing_slot_record_is_not_reported_as_absent(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        (stage.parent / "record.json").unlink()
+        with pytest.raises(FileNotFoundError):
+            refresh.publication_exists(stage)
+    assert stage.read_bytes() == b"candidate"
+
+
+def _set_test_attribute(path, name, value):
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        setter = libc.setxattr
+        setter.argtypes = (
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        )
+        setter.restype = ctypes.c_int
+        if setter(os.fsencode(path), name, value, len(value), 0, 0):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+    else:
+        os.setxattr(path, name, value)
+
+
+@pytest.mark.parametrize("exchange", [False, True])
+def test_retention_budget_includes_extended_attributes(
+    tmp_path, monkeypatch, replacement_backend, exchange
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    monkeypatch.setattr(
+        refresh, "RETENTION_MAX_BYTES", refresh._RETENTION_OVERHEAD + 100
+    )
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if exchange:
+            stage = refresh.stage_refresh_bytes(target, b"old")
+        _set_test_attribute(target, b"user.ghra-test", b"x" * 4096)
+        if exchange:
+            fingerprint, digest = refresh.verified_stage_binding(stage)
+            access = refresh.publication_access_fingerprint(stage)
+            with pytest.raises(ValueError, match="capacity"):
+                refresh.restore_verified_backup(
+                    stage,
+                    target,
+                    fingerprint=fingerprint,
+                    digest=digest,
+                    access=access,
+                    destination_evidence=refresh._bound_file_evidence(target),
+                )
+            assert not (stage.parent / "intent.json").exists()
+        else:
+            with pytest.raises(ValueError, match="capacity"):
+                refresh.stage_refresh_bytes(target, b"new")
+            assert not vault().exists()
+    assert target.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("record", ["record.json", "binding.json", "intent.json"])
+def test_control_records_cannot_be_publication_targets(
+    tmp_path, monkeypatch, replacement_backend, record
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        refresh.replace_refresh_and_sync(stage, Path("target"))
+        control = stage.parent / record
+        before = control.read_bytes()
+        slots = list(vault().iterdir())
+        with pytest.raises(ValueError, match="control records"):
+            refresh.stage_refresh_bytes(control, b"overwrite")
+        assert control.read_bytes() == before
+        assert list(vault().iterdir()) == slots
+
+
+@pytest.mark.parametrize("binding_kind", ["input", "destination"])
+@pytest.mark.parametrize(
+    "names", [("Result.json", "result.json"), ("café", "cafe\u0301")]
+)
+def test_group_rejects_binding_aliases_before_any_output(
+    tmp_path, monkeypatch, replacement_backend, binding_kind, names
+):
+    monkeypatch.chdir(tmp_path)
+    alias, output = map(Path, names)
+    kwargs = (
+        {"expected_inputs": {alias: None}}
+        if binding_kind == "input"
+        else {"expected_destinations": {alias: (None, None, None)}}
+    )
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError, match="aliases"):
+            refresh.publish_refresh_outputs(
+                [(output, b"first", None), (Path("second"), b"second", None)], **kwargs
+            )
+    assert not output.exists() and not Path("second").exists()
+    assert not vault().exists()
+
+
+@pytest.mark.parametrize("retire", [False, True])
+def test_pre_effect_intent_can_be_retried_without_losing_evidence(
+    tmp_path, monkeypatch, replacement_backend, retire
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    rename = refresh._rename_bound_stage
+
+    def fail_before_rename(*args, **kwargs):
+        raise OSError("before rename")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if retire:
+            identity_, access, digest = refresh._bound_file_evidence(target)
+            monkeypatch.setattr(refresh, "_rename_bound_stage", fail_before_rename)
+            with pytest.raises(OSError, match="before rename"):
+                refresh.retire_verified_publication(
+                    target, identity=identity_, access=access, digest=digest
+                )
+            monkeypatch.setattr(refresh, "_rename_bound_stage", rename)
+            refresh.retire_verified_publication(
+                target, identity=identity_, access=access, digest=digest
+            )
+            assert not target.exists()
+        else:
+            stage = refresh.stage_refresh_bytes(target, b"new")
+            monkeypatch.setattr(refresh, "_rename_bound_stage", fail_before_rename)
+            with pytest.raises(OSError, match="before rename"):
+                refresh.publication_replace(stage, target)
+            monkeypatch.setattr(refresh, "_rename_bound_stage", rename)
+            refresh.replace_refresh_and_sync(stage, target)
+            assert target.read_bytes() == b"new"
+        refresh.stage_refresh_bytes(Path("other"), b"next")
