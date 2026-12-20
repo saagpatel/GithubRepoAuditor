@@ -2617,3 +2617,131 @@ def test_bound_read_rechecks_named_parent_and_leaf(
             monkeypatch.setattr(os, "fdopen", change_after_read)
             with pytest.raises((ValueError, OSError)):
                 refresh.publication_read(target, max_bytes=100)
+
+
+@pytest.mark.parametrize("operation", ["rename_source", "rename_target", "unlink"])
+def test_unbound_mutations_preserve_pending_install(
+    tmp_path, monkeypatch, replacement_backend, operation
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    other = Path("other")
+    other.write_bytes(b"other")
+
+    def interrupt(_source):
+        raise OSError("completion interrupted")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(target, b"installed")
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_complete_retention", interrupt)
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                refresh.publication_replace(stage, target)
+    with pytest.raises(ValueError, match="earlier publication"):
+        if operation == "rename_source":
+            refresh.publication_replace(target, other)
+        elif operation == "rename_target":
+            refresh.publication_replace(other, target)
+        else:
+            refresh.publication_unlink(target)
+    assert target.read_bytes() == b"installed"
+    assert other.read_bytes() == b"other"
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        refresh.finalize_retained_slot(
+            refresh.retained_slot_id(stage),
+            target=target,
+            role="stage",
+            verify_authority=lambda: None,
+        )
+    assert (stage.parent / "complete.json").exists()
+
+
+def test_unbound_replace_rejects_unbound_authority(tmp_path, replacement_backend):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"source")
+    target.write_bytes(b"target")
+
+    def deny():
+        raise ValueError("authority denied")
+
+    with pytest.raises(ValueError, match="pinned refresh"):
+        refresh.publication_replace(source, target, verify_authority=deny)
+    assert source.read_bytes() == b"source"
+    assert target.read_bytes() == b"target"
+
+
+@pytest.mark.parametrize("after_install", [False, True])
+def test_new_text_rejects_replaced_requested_parent(
+    tmp_path, monkeypatch, replacement_backend, after_install
+):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    moved = tmp_path / "moved"
+    parent_identity = parent.stat()
+    sync = os.fsync
+    swapped = []
+
+    def swap_during_sync(fd):
+        result = sync(fd)
+        is_parent = os.path.samestat(os.fstat(fd), parent_identity)
+        if is_parent == after_install and not swapped:
+            parent.rename(moved)
+            parent.mkdir()
+            swapped.append(True)
+        return result
+
+    monkeypatch.setattr(os, "fsync", swap_during_sync)
+    error = refresh.RefreshOutputUncertain if after_install else ValueError
+    with pytest.raises(error):
+        refresh.write_refresh_text(parent / "report", "candidate")
+    assert swapped and not (parent / "report").exists()
+    if after_install:
+        assert (moved / "report").read_bytes() == b"candidate"
+    else:
+        assert not (moved / "report").exists()
+
+
+@pytest.mark.parametrize("operation", ["exchange", "retirement"])
+def test_racing_oversized_payload_is_preserved_and_blocks_future_writes(
+    tmp_path, monkeypatch, replacement_backend, operation
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    budget = refresh._RETENTION_OVERHEAD + 1024
+    monkeypatch.setattr(refresh, "RETENTION_MAX_BYTES", budget)
+    large = b"x" * (budget + 1)
+    rename = refresh._rename_bound_stage
+
+    def replace_before_rename(*args, **kwargs):
+        Path("operator").write_bytes(large)
+        Path("operator").replace(target)
+        return rename(*args, **kwargs)
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(target)
+        if operation == "exchange":
+            stage = refresh.stage_refresh_bytes(target, b"new")
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_rename_bound_stage", replace_before_rename)
+            with pytest.raises(refresh.RefreshOutputUncertain) as error:
+                if operation == "exchange":
+                    refresh.publication_replace(stage, target)
+                else:
+                    refresh.retire_verified_publication(
+                        target,
+                        identity=evidence[0],
+                        access=evidence[1],
+                        digest=evidence[2],
+                    )
+        assert "manual reconciliation" in str(error.value.__cause__)
+    slots = list(vault().iterdir())
+    assert len(slots) == 1
+    assert (slots[0] / "payload").read_bytes() == large
+    assert not (slots[0] / "complete.json").exists()
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError, match="accounted bytes.*manual reconciliation"):
+            refresh.stage_refresh_bytes(Path("unrelated"), b"next")
+    assert list(vault().iterdir()) == slots
+    assert (slots[0] / "payload").read_bytes() == large
+    assert not Path("unrelated").exists()

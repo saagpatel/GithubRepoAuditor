@@ -501,6 +501,9 @@ def _pin_detached_text_output(parent: Path, fd: int):
 
 _STAGE_NAME = re.compile(r"\.ghra-publish-[0-9a-f]{32}")
 RETENTION_MAX_SLOTS = 256
+# Admission enforces this budget before each operation. An external replacement
+# racing the atomic move may exceed it. Such a payload is preserved, the result
+# is uncertain, and subsequent writes require manual reconciliation.
 RETENTION_MAX_BYTES = 512 * 1024 * 1024
 _RETENTION_RECORD_LIMIT = 32 * 1024
 _RETENTION_OVERHEAD = 4 * _RETENTION_RECORD_LIMIT
@@ -619,7 +622,7 @@ def _pin_unbound_parent(path: Path):
 
 @contextmanager
 def _lock_unbound_text_home():
-    """Serialize in-place writes with bound retention, even before vault creation."""
+    """Serialize unbound mutations with retention, even before vault creation."""
     home = _retention_home()
     if not home.is_absolute() or home.resolve(strict=True) != home:
         raise ValueError("Private retention requires a canonical home.")
@@ -643,7 +646,22 @@ def _lock_unbound_text_home():
         os.close(fd)
 
 
-def _retention_vault():
+def _guard_unbound_pending_target(path: Path, parent_fd: int) -> None:
+    """Check a pinned unbound name without creating a vault."""
+    home_fd = _HOME_LOCK.get()
+    if home_fd is None:
+        raise ValueError("The retention home lock is required.")
+    try:
+        os.stat(".ghra-private-retention", dir_fd=home_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    parent = path.parent.resolve(strict=True)
+    with _pin_detached_text_output(parent, parent_fd):
+        _retention_vault(require_existing=True)
+        _require_target_unencumbered(Path(path.name))
+
+
+def _retention_vault(*, require_existing=False):
     """Pin the fixed private vault. Never follow links or adopt a changed root."""
     from github_repo_auditor.replacement_metadata import (
         require_private_access,
@@ -705,6 +723,8 @@ def _retention_vault():
             )
         except FileNotFoundError:
             existing_root = None
+        if require_existing and existing_root is None:
+            raise ValueError("Private retention root changed.")
         if existing_root is not None:
             try:
                 info = os.fstat(existing_root)
@@ -725,12 +745,13 @@ def _retention_vault():
         ):
             raise ValueError("Private retention must share the workspace volume.")
         if "fd" not in state:
-            try:
-                os.mkdir(root.name, 0o700, dir_fd=home_fd)
-            except FileExistsError:
-                existing = os.stat(root.name, dir_fd=home_fd, follow_symlinks=False)
-                if not stat.S_ISDIR(existing.st_mode):
-                    raise ValueError("Private retention root is not a directory.")
+            if not require_existing:
+                try:
+                    os.mkdir(root.name, 0o700, dir_fd=home_fd)
+                except FileExistsError:
+                    existing = os.stat(root.name, dir_fd=home_fd, follow_symlinks=False)
+                    if not stat.S_ISDIR(existing.st_mode):
+                        raise ValueError("Private retention root is not a directory.")
             fd = os.open(
                 root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd
             )
@@ -1282,12 +1303,40 @@ def _record_target_evidence(record: dict):
     return _bound_file_evidence(path)
 
 
+def _retention_payload_allowance(record: dict, intent) -> int:
+    incoming = record["incoming_size"] + record["incoming_metadata"]
+    if intent is not None and intent["mode"] == "exchange":
+        return max(incoming, intent["size"] + intent["metadata"])
+    return incoming
+
+
+def _require_moved_payload_budget(path: Path) -> None:
+    """Refuse completion of an oversized racing file without removing it."""
+    fd, _, _ = _stage_directory(path.parent)
+    record = _slot_record(fd, path.parent.name)
+    intent = _slot_intent(fd, record)
+    if intent is None or intent["mode"] not in {"exchange", "retirement"}:
+        raise ValueError("Private retention move has no bound allowance.")
+    size, metadata = _retained_path_sizes(path)
+    if size + metadata > intent["size"] + intent["metadata"]:
+        raise ValueError(
+            f"Racing private payload exceeds its allowance ({size + metadata} bytes); "
+            "manual reconciliation is required."
+        )
+
+
 def _retention_usage(root_fd: int) -> tuple[int, int]:
-    """Validate all slots and actual data and metadata sizes before reserving."""
+    """Account for physical data before admitting any further retention write.
+
+    A racing file can exceed the durable intent's allowance after an atomic
+    move. Count the actual bytes even in that case and refuse further writes.
+    The intent and payload remain on disk as evidence across process restarts.
+    """
     from github_repo_auditor.replacement_metadata import require_private_access
 
     names = _retention_names(root_fd, RETENTION_MAX_SLOTS)
     total = 0
+    excess = False
     for name in names:
         if not _STAGE_NAME.fullmatch(name):
             raise ValueError("Private retention contains an unrecognized entry.")
@@ -1300,19 +1349,12 @@ def _retention_usage(root_fd: int) -> tuple[int, int]:
             ):
                 raise ValueError("Private retention slot changed.")
             record = _slot_record(fd, name)
-            slot_path = _retention_vault()[0] / name
-            dirs = _STAGE_DIRS.get()
-            already_open = slot_path in dirs
-            try:
-                _classify_retained_slot(record["slot"])
-            finally:
-                if not already_open and slot_path in dirs:
-                    os.close(dirs.pop(slot_path))
             intent = _slot_intent(fd, record)
             reserved = record["reserved_bytes"] + (
                 intent["extra_bytes"] if intent else 0
             )
             actual = 0
+            payload_bytes = 0
             for child in _retention_names(fd, 5):
                 child_fd = os.open(
                     child, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
@@ -1332,15 +1374,30 @@ def _retention_usage(root_fd: int) -> tuple[int, int]:
                     if child != "payload" and size + metadata > _RETENTION_RECORD_LIMIT:
                         raise ValueError("Private retention record exceeds its limit.")
                     actual += size + metadata
+                    if child == "payload":
+                        payload_bytes = size + metadata
                 finally:
                     os.close(child_fd)
-            if actual > reserved:
-                raise ValueError("Private retention exceeds its reservation.")
-            total += reserved
-            if total > RETENTION_MAX_BYTES:
-                raise ValueError("Private retention capacity exceeded.")
+            allowance = _retention_payload_allowance(record, intent)
+            if actual > reserved or payload_bytes > allowance:
+                excess = True
+            else:
+                slot_path = _retention_vault()[0] / name
+                dirs = _STAGE_DIRS.get()
+                already_open = slot_path in dirs
+                try:
+                    _classify_retained_slot(record["slot"])
+                finally:
+                    if not already_open and slot_path in dirs:
+                        os.close(dirs.pop(slot_path))
+            total += max(reserved, actual)
         finally:
             os.close(fd)
+    if excess or total > RETENTION_MAX_BYTES:
+        raise ValueError(
+            f"Private retention exceeds its reservation or capacity "
+            f"({total} accounted bytes); manual reconciliation is required."
+        )
     return len(names), total
 
 
@@ -2070,7 +2127,9 @@ def _move_new_text_stage(parent_fd: int, stage: str, name: str) -> None:
         raise OSError(code, os.strerror(code))
 
 
-def _create_unbound_text(parent_fd: int, name: str, content: bytes) -> None:
+def _create_unbound_text(
+    parent_fd: int, name: str, content: bytes, verify_parent
+) -> None:
     """Install a new private file without replacing an existing entry."""
     if len(content) > RETENTION_MAX_BYTES:
         raise ValueError("Private text stage exceeds its size limit.")
@@ -2099,6 +2158,7 @@ def _create_unbound_text(parent_fd: int, name: str, content: bytes) -> None:
         ):
             raise ValueError("Private text stage changed.")
         _require_private_new_text(fd)
+        verify_parent()
         _move_new_text_stage(parent_fd, temporary, name)
         installed = True
         if not os.path.samestat(
@@ -2118,6 +2178,7 @@ def _create_unbound_text(parent_fd: int, name: str, content: bytes) -> None:
             raise ValueError("New text publication changed during verification.")
         _require_private_new_text(fd)
         os.fsync(parent_fd)
+        verify_parent()
         if (
             not os.path.samestat(
                 os.fstat(fd), os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -2195,20 +2256,15 @@ def write_refresh_text(path: Path, content: str) -> None:
             named = os.stat(resolved.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             _guard_unbound_retention_target(parent_fd, resolved.name)
-            home_fd = _HOME_LOCK.get()
-            try:
-                os.stat(
-                    ".ghra-private-retention", dir_fd=home_fd, follow_symlinks=False
-                )
-            except FileNotFoundError:
-                vault_present = False
-            else:
-                vault_present = True
-            if vault_present:
-                with _pin_detached_text_output(resolved.parent, parent_fd):
-                    _retention_vault()
-                    _require_target_unencumbered(Path(resolved.name))
-            _create_unbound_text(parent_fd, resolved.name, encoded)
+            _guard_unbound_pending_target(resolved, parent_fd)
+
+            def verify_parent():
+                if path.resolve(strict=False) != resolved or not os.path.samestat(
+                    os.fstat(parent_fd), os.stat(resolved.parent, follow_symlinks=False)
+                ):
+                    raise ValueError("Text publication parent changed.")
+
+            _create_unbound_text(parent_fd, resolved.name, encoded, verify_parent)
             return
         if not stat.S_ISREG(named.st_mode):
             raise ValueError("Text publication requires a regular file.")
@@ -2773,6 +2829,8 @@ def _verified_file_replace(
         )
         replaced = True
         mark_refresh_report_outputs_started()
+        if destination_evidence is not None:
+            _require_moved_payload_budget(source)
         # Keep a displaced file in the private stage until both directories and
         # both file bindings have been verified. Never reverse an uncertain swap.
         os.fsync(source_fd)
@@ -2811,10 +2869,17 @@ def publication_replace(
     if _REFRESH.get() is None:
         if _STAGE_NAME.fullmatch(source.parent.name):
             raise ValueError("A pinned refresh is required for a private stage.")
+        if verify_authority is not None:
+            raise ValueError("A pinned refresh is required for publication authority.")
+        source_parent = source.parent.resolve(strict=True)
+        target_parent = target.parent.resolve(strict=True)
         with (
+            _lock_unbound_text_home(),
             _pin_unbound_parent(source) as source_fd,
             _pin_unbound_parent(target) as target_fd,
         ):
+            _guard_unbound_pending_target(source_parent / source.name, source_fd)
+            _guard_unbound_pending_target(target_parent / target.name, target_fd)
             os.replace(
                 source.name, target.name, src_dir_fd=source_fd, dst_dir_fd=target_fd
             )
@@ -2983,6 +3048,7 @@ def retire_verified_publication(
         )
         moved = True
         mark_refresh_report_outputs_started()
+        _require_moved_payload_budget(parked)
         os.fsync(source_fd)
         os.fsync(private_fd)
         if not _same_renamed_evidence(_bound_file_evidence(parked), expected):
@@ -3010,18 +3076,21 @@ def publication_unlink(path: Path) -> None:
     if _REFRESH.get() is None:
         if _STAGE_NAME.fullmatch(path.parent.name):
             raise ValueError("A pinned refresh is required for a private stage.")
-        try:
-            parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        except FileNotFoundError:
-            return
-        try:
-            _guard_unbound_retention_target(parent_fd, path.name)
+        with _lock_unbound_text_home():
             try:
-                os.unlink(path.name, dir_fd=parent_fd)
+                parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             except FileNotFoundError:
                 return
-        finally:
-            os.close(parent_fd)
+            try:
+                parent = path.parent.resolve(strict=True)
+                _guard_unbound_retention_target(parent_fd, path.name)
+                _guard_unbound_pending_target(parent / path.name, parent_fd)
+                try:
+                    os.unlink(path.name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    return
+            finally:
+                os.close(parent_fd)
         return
     staged = _STAGED.get()
     evidence = _STAGE_EVIDENCE.get()
