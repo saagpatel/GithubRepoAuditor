@@ -7,7 +7,7 @@ import os
 import stat
 import tempfile
 import threading
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -300,19 +300,32 @@ def _publication_directories(
     from github_repo_auditor.desktop_output import PENDING_DESKTOP_PREFIX
 
     directories = sorted({path.resolve(strict=True) for path in paths}, key=os.fspath)
-    with ExitStack() as resources:
-        identities = set()
-        locked = []
-        for path in directories:
-            descriptor = resources.enter_context(_open_publication_directory(path))
+    identities = set()
+    locked = []
+
+    @contextmanager
+    def lock_next_directory(index: int) -> Iterator[None]:
+        if index == len(directories):
+            yield
+            return
+        path = directories[index]
+        with _open_publication_directory(path) as descriptor:
             info = os.fstat(descriptor)
             identity = (info.st_dev, info.st_ino)
             if identity in identities:
-                continue
+                with lock_next_directory(index + 1):
+                    yield
+                return
             identities.add(identity)
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            resources.callback(fcntl.flock, descriptor, fcntl.LOCK_UN)
-            locked.append((path, descriptor, identity))
+            try:
+                locked.append((path, descriptor, identity))
+                with lock_next_directory(index + 1):
+                    yield
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+    with lock_next_directory(0):
         # Scan only after acquiring all locks, in the same order used by
         # desktop publication. Recovery is a write and needs the same guard.
         recovery_directory = recovery_directory.resolve(strict=True)
