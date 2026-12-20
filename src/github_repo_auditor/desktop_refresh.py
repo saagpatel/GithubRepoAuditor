@@ -26,11 +26,24 @@ _OUTPUT = re.compile(
     r"|(?:ghas-alerts|audit-report|audit-dashboard|audit|security-burndown|pcc-import|pcc-export|raw-metadata)"
     r"-[A-Za-z0-9_-]+\.(?:json|md|xlsx|sqlite|db))\Z"
 )
-_STAGING = ContextVar("desktop_refresh_staging", default=False)
+_STAGING: ContextVar[tuple[Path, Path, str] | None] = ContextVar(
+    "desktop_refresh_staging", default=None
+)
 
 
 def desktop_staging_active() -> bool:
-    return _STAGING.get()
+    return _STAGING.get() is not None
+
+
+def durable_security_metadata(metadata: dict[str, object]) -> dict[str, object]:
+    """Project a validated staged receipt onto its verified original location."""
+    context = _STAGING.get()
+    if context is None:
+        return metadata
+    staged, original, digest = context
+    if metadata.get("path") != str(staged) or metadata.get("content_sha256") != digest:
+        raise ValueError("Desktop security evidence does not match the pinned receipt.")
+    return {**metadata, "path": str(original)}
 
 
 _SECURITY = "github-security-coverage-latest.json"
@@ -188,7 +201,10 @@ def _run_locked(fd, identity, handles, username, mode):
         from github_repo_auditor import cli
 
         original_argv = sys.argv
-        token = _STAGING.set(True)
+        selected = Path.cwd()
+        token = _STAGING.set(
+            (stage / _SECURITY, selected / _SECURITY, expected[_SECURITY])
+        )
         try:
             for command in commands:
                 sys.argv = [original_argv[0], *command, "--output-dir", str(stage)]
@@ -226,7 +242,7 @@ def _run_locked(fd, identity, handles, username, mode):
             # Recheck the complete input snapshot before submitting new
             # outputs. Publication independently checks destination absence.
             _, current = read_desktop_files(fd, identity, handles)
-            if current != expected:
+            if current != expected or Path.cwd() != selected:
                 raise ValueError("Desktop inputs changed during refresh.")
             publish_desktop_files(
                 fd,

@@ -62,6 +62,19 @@ def refresh(tmp_path, monkeypatch):
             assert (stage / desktop_refresh._SECURITY).read_bytes() == evidence[
                 desktop_refresh._SECURITY
             ]
+            staged = {
+                "path": str(stage / desktop_refresh._SECURITY),
+                "content_sha256": hashlib.sha256(
+                    evidence[desktop_refresh._SECURITY]
+                ).hexdigest(),
+            }
+            durable = desktop_refresh.durable_security_metadata(staged)
+            assert durable["path"] == str(output.resolve() / desktop_refresh._SECURITY)
+            assert staged["path"] == str(stage / desktop_refresh._SECURITY)
+            with pytest.raises(ValueError, match="pinned receipt"):
+                desktop_refresh.durable_security_metadata(
+                    {**staged, "content_sha256": "changed"}
+                )
             (stage / desktop_refresh._TRUTH_LOCK).touch()
             (stage / "portfolio-truth-latest.json").write_text("{}")
 

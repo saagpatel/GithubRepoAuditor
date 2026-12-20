@@ -20,6 +20,7 @@ def directory(tmp_path, monkeypatch):
             identity = _descriptor_identity(fd)
         except ValueError:
             pytest.skip("Directory birth identity unavailable")
+            return
         yield tmp_path, fd, identity
     finally:
         os.close(fd)

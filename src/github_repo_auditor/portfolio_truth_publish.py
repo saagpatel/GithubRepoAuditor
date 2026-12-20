@@ -578,6 +578,14 @@ def publish_portfolio_truth(
             or security_coverage_metadata is not None
         ),
     )
+    # Keep the immutable binding on the staged bytes for final revalidation.
+    # Only the public input envelope should name the durable source.
+    if security_coverage_metadata is not None:
+        from github_repo_auditor.desktop_refresh import durable_security_metadata
+
+        security_coverage_metadata = durable_security_metadata(
+            security_coverage_metadata
+        )
     validate_publish_targets(
         workspace_root=workspace_root,
         output_dir=output_dir,
