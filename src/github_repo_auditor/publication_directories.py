@@ -81,7 +81,7 @@ def locked_publication_directories(
                     identity = (info.st_dev, info.st_ino)
                     named = resolved.stat(follow_symlinks=False)
                     if (named.st_dev, named.st_ino) != identity:
-                        raise ValueError("Publication directory changed while binding.")
+                        raise OSError("Publication directory changed while binding.")
                     bound = by_identity.get(identity)
                     if bound is None:
                         bound = BoundDirectory(fd, identity, resolved)

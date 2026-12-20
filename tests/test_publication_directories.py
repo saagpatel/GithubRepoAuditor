@@ -2,12 +2,11 @@
 
 import fcntl
 import os
-import stat
+from types import SimpleNamespace
 
 import pytest
 
 from github_repo_auditor import publication_directories as locking
-from github_repo_auditor import portfolio_truth_publish as publisher
 
 
 def test_aliases_share_identity_order_and_recovery_binding(tmp_path, monkeypatch):
@@ -75,70 +74,56 @@ def test_symlink_then_parent_binds_actual_directory(tmp_path, monkeypatch, relat
     (work / "link").symlink_to(data / "child", target_is_directory=True)
     monkeypatch.chdir(tmp_path)
     alias = (type(work)("work") if relative else work) / "link" / ".."
-    with publisher._portfolio_truth_publication_lock(
-        alias / "portfolio-truth-latest.json", target_directories=(data,)
+    with locking.locked_publication_directories(
+        [data], recovery_directory=alias
     ) as directories:
         assert directories.recovery is directories.directory(data)
         assert directories.directory(alias).identity == (
             data.stat().st_dev,
             data.stat().st_ino,
         )
-        assert (data / ".portfolio-truth-latest.json.lock").exists()
-        assert not (work / ".portfolio-truth-latest.json.lock").exists()
+        assert directories.recovery.path == data.resolve()
 
 
 def test_directory_open_error_names_path_and_body_errors_are_unchanged(tmp_path):
     missing = tmp_path / "missing"
-    with pytest.raises(publisher.PortfolioTruthPublishError, match="missing"):
-        with publisher._portfolio_truth_publication_lock(
-            tmp_path / "portfolio-truth-latest.json", target_directories=(missing,)
+    with pytest.raises(locking.PublicationDirectoryError, match="missing") as error:
+        with locking.locked_publication_directories(
+            [missing], recovery_directory=tmp_path
         ):
             pytest.fail("missing directory must not be acquired")
+    assert error.value.path == missing
     with pytest.raises(OSError, match="body failure"):
-        with publisher._portfolio_truth_publication_lock(
-            tmp_path / "portfolio-truth-latest.json"
-        ):
+        with locking.locked_publication_directories([], recovery_directory=tmp_path):
             raise OSError("body failure")
 
 
-@pytest.mark.parametrize("kind", ["directory", "truth"])
-def test_lock_acquisition_errors_name_path(tmp_path, monkeypatch, kind):
+def test_lock_acquisition_error_names_path(tmp_path, monkeypatch):
     original_flock = fcntl.flock
 
     def fail_lock(fd, operation):
-        is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
-        if operation == fcntl.LOCK_EX and is_directory == (kind == "directory"):
+        if operation == fcntl.LOCK_EX:
             raise OSError("simulated lock failure")
         return original_flock(fd, operation)
 
     monkeypatch.setattr(locking.fcntl, "flock", fail_lock)
-    with pytest.raises(publisher.PortfolioTruthPublishError, match=str(tmp_path)):
-        with publisher._portfolio_truth_publication_lock(
-            tmp_path / "portfolio-truth-latest.json"
-        ):
+    with pytest.raises(locking.PublicationDirectoryError) as error:
+        with locking.locked_publication_directories([], recovery_directory=tmp_path):
             pytest.fail("lock acquisition must fail")
+    assert error.value.path == tmp_path.resolve()
 
 
-def test_ordinary_publication_creates_target_directories(tmp_path, monkeypatch):
-    primary = tmp_path / "new" / "truth"
-    registry = tmp_path / "new" / "registry" / "project-registry.md"
-    report = tmp_path / "new" / "reports" / "report.md"
-    observed = []
+def test_identity_mismatch_names_directory(tmp_path, monkeypatch):
+    original_fstat = os.fstat
 
-    def publish(**kwargs):
-        observed.append(kwargs)
-        return "synthetic result"
+    def changed_identity(fd):
+        info = original_fstat(fd)
+        return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1)
 
-    monkeypatch.setattr(publisher, "_publish_portfolio_truth_locked", publish)
-    assert (
-        publisher.publish_portfolio_truth(
-            workspace_root=tmp_path,
-            output_dir=primary,
-            registry_output=registry,
-            portfolio_report_output=report,
-        )
-        == "synthetic result"
-    )
-    assert len(observed) == 1
-    assert all(path.is_dir() for path in (primary, registry.parent, report.parent))
-    assert (primary / ".portfolio-truth-latest.json.lock").exists()
+    monkeypatch.setattr(locking.os, "fstat", changed_identity)
+    with pytest.raises(
+        locking.PublicationDirectoryError, match="changed while binding"
+    ) as error:
+        with locking.locked_publication_directories([], recovery_directory=tmp_path):
+            pytest.fail("changed directory must not be acquired")
+    assert error.value.path == tmp_path

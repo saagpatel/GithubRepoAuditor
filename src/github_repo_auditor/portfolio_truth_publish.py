@@ -7,7 +7,7 @@ import os
 import stat
 import tempfile
 import threading
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -47,11 +47,6 @@ from github_repo_auditor.portfolio_truth_validate import (
     validate_publish_targets,
     validate_registry_markdown,
     validate_truth_snapshot,
-)
-from github_repo_auditor.publication_directories import (
-    PublicationDirectoryError,
-    PublicationDirectories,
-    locked_publication_directories,
 )
 from github_repo_auditor.producer_preflight import (
     ProducerEvidence,
@@ -289,45 +284,21 @@ def _verify_prior_security_evidence_current(
 
 
 @contextmanager
-def _portfolio_truth_publication_lock(
-    latest_path: Path, *, target_directories: Iterable[Path] = ()
-) -> Iterator[PublicationDirectories]:
+def _portfolio_truth_publication_lock(latest_path: Path) -> Iterator[None]:
     """Serialize complete truth builds and replacement across local publishers."""
     lock_path = latest_path.with_name(f".{latest_path.name}.lock")
-    with _PORTFOLIO_TRUTH_IN_PROCESS_LOCK, ExitStack() as resources:
+    with _PORTFOLIO_TRUTH_IN_PROCESS_LOCK:
         try:
-            directories = resources.enter_context(
-                locked_publication_directories(
-                    target_directories, recovery_directory=latest_path.parent
-                )
-            )
-        except PublicationDirectoryError as exc:
-            raise PortfolioTruthPublishError(
-                f"PortfolioTruth publication directory lock is unavailable: {exc.path}: {exc}"
-            ) from exc
-        try:
-            descriptor = os.open(
-                lock_path.name,
-                os.O_RDWR | os.O_CREAT,
-                0o600,
-                dir_fd=directories.recovery.fd,
-            )
+            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as exc:
             raise PortfolioTruthPublishError(
                 f"PortfolioTruth publication lock is unavailable: {lock_path}: {exc}"
             ) from exc
         try:
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
-            except OSError as exc:
-                raise PortfolioTruthPublishError(
-                    f"PortfolioTruth publication lock is unavailable: {lock_path}: {exc}"
-                ) from exc
-            try:
-                yield directories
-            finally:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
         finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
 
 
@@ -614,10 +585,7 @@ def publish_portfolio_truth(
         portfolio_report_output=portfolio_report_output,
     )
     latest_path = truth_latest_path(output_dir)
-    with _portfolio_truth_publication_lock(
-        latest_path,
-        target_directories=(registry_output.parent, portfolio_report_output.parent),
-    ):
+    with _portfolio_truth_publication_lock(latest_path):
         return _publish_portfolio_truth_locked(
             workspace_root=workspace_root,
             output_dir=output_dir,

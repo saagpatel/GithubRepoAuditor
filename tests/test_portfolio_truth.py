@@ -4375,15 +4375,15 @@ repos:
     verification_count = 0
 
     @contextmanager
-    def observed_publication_lock(latest_path: Path, **kwargs):
+    def observed_publication_lock(latest_path: Path):
         nonlocal lock_attempts
         with counter_lock:
             lock_attempts += 1
             attempt = lock_attempts
         if attempt == 2:
             second_lock_attempt.set()
-        with original_lock(latest_path, **kwargs) as directories:
-            yield directories
+        with original_lock(latest_path):
+            yield
 
     def gate_first_after_prior_recheck(evidence) -> None:
         nonlocal verification_count
