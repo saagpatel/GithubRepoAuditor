@@ -1,0 +1,92 @@
+"""Scoped directory bindings for ordinary publication locks.
+
+Paths may have different spellings or resolve through symlinks. Lock ownership
+and ordering use the opened directory's identity, never its spelling.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import fcntl
+import os
+from pathlib import Path
+
+
+def _path_key(path: Path) -> Path:
+    return Path(os.path.abspath(path))
+
+
+@dataclass(frozen=True)
+class BoundDirectory:
+    """An open directory, usable only inside its owning lock scope."""
+
+    fd: int
+    identity: tuple[int, int]
+    path: Path
+
+
+class PublicationDirectories:
+    """Resolve previously bound path spellings without reopening them."""
+
+    def __init__(self, bindings: dict[Path, BoundDirectory], recovery: Path):
+        self._bindings = bindings
+        self._recovery = recovery
+        self._active = True
+
+    def directory(self, path: Path) -> BoundDirectory:
+        if not self._active:
+            raise ValueError("Publication directory scope has ended.")
+        try:
+            return self._bindings[_path_key(path)]
+        except KeyError:
+            raise ValueError("Publication directory was not bound.") from None
+
+    @property
+    def recovery(self) -> BoundDirectory:
+        return self.directory(self._recovery)
+
+
+@contextmanager
+def locked_publication_directories(
+    paths: Iterable[Path], *, recovery_directory: Path
+) -> Iterator[PublicationDirectories]:
+    """Open all directories, then lock unique identities in stable order.
+
+    Existing directory symlinks remain supported. Bindings retain the opened
+    directory even if a path is subsequently redirected. The caller owns no
+    descriptors and must not use them after leaving this scope.
+    """
+    keys = {_path_key(path) for path in (*paths, recovery_directory)}
+    with ExitStack() as resources:
+        by_identity: dict[tuple[int, int], BoundDirectory] = {}
+        bindings = {}
+        for path in sorted(keys):
+            resolved = path.resolve(strict=True)
+            fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                identity = (info.st_dev, info.st_ino)
+                named = resolved.stat(follow_symlinks=False)
+                if (named.st_dev, named.st_ino) != identity:
+                    raise ValueError("Publication directory changed while binding.")
+                bound = by_identity.get(identity)
+                if bound is None:
+                    bound = BoundDirectory(fd, identity, resolved)
+                    by_identity[identity] = bound
+                    resources.callback(os.close, fd)
+                    fd = -1
+                bindings[path] = bound
+            finally:
+                if fd != -1:
+                    os.close(fd)
+        for identity in sorted(by_identity):
+            fd = by_identity[identity].fd
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            resources.callback(fcntl.flock, fd, fcntl.LOCK_UN)
+        directories = PublicationDirectories(bindings, _path_key(recovery_directory))
+        try:
+            yield directories
+        finally:
+            directories._active = False

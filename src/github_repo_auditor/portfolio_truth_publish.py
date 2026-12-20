@@ -48,6 +48,10 @@ from github_repo_auditor.portfolio_truth_validate import (
     validate_registry_markdown,
     validate_truth_snapshot,
 )
+from github_repo_auditor.publication_directories import (
+    PublicationDirectories,
+    locked_publication_directories,
+)
 from github_repo_auditor.producer_preflight import (
     ProducerEvidence,
     verify_evidence_still_current,
@@ -284,19 +288,31 @@ def _verify_prior_security_evidence_current(
 
 
 @contextmanager
-def _portfolio_truth_publication_lock(latest_path: Path) -> Iterator[None]:
+def _portfolio_truth_publication_lock(
+    latest_path: Path, *, target_directories: Iterable[Path] = ()
+) -> Iterator[PublicationDirectories]:
     """Serialize complete truth builds and replacement across local publishers."""
     lock_path = latest_path.with_name(f".{latest_path.name}.lock")
-    with _PORTFOLIO_TRUTH_IN_PROCESS_LOCK:
+    with (
+        _PORTFOLIO_TRUTH_IN_PROCESS_LOCK,
+        locked_publication_directories(
+            target_directories, recovery_directory=latest_path.parent
+        ) as directories,
+    ):
         try:
-            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            descriptor = os.open(
+                lock_path.name,
+                os.O_RDWR | os.O_CREAT,
+                0o600,
+                dir_fd=directories.recovery.fd,
+            )
         except OSError as exc:
             raise PortfolioTruthPublishError(
                 f"PortfolioTruth publication lock is unavailable: {lock_path}: {exc}"
             ) from exc
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
+            yield directories
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
@@ -585,7 +601,10 @@ def publish_portfolio_truth(
         portfolio_report_output=portfolio_report_output,
     )
     latest_path = truth_latest_path(output_dir)
-    with _portfolio_truth_publication_lock(latest_path):
+    with _portfolio_truth_publication_lock(
+        latest_path,
+        target_directories=(registry_output.parent, portfolio_report_output.parent),
+    ):
         return _publish_portfolio_truth_locked(
             workspace_root=workspace_root,
             output_dir=output_dir,
