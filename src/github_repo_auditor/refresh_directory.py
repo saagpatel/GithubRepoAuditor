@@ -739,9 +739,11 @@ def _slot_record(fd: int, name: str) -> dict:
         or record.get("vault_identity") != retained_vault_identity()
         or record.get("directory_identity") != _directory_identity(fd)
         or record.get("role") not in {"stage", "retirement"}
-        or not _RETENTION_OVERHEAD <= record["reserved_bytes"] <= RETENTION_MAX_BYTES
+        or record["reserved_bytes"] < _RETENTION_OVERHEAD
     ):
         raise ValueError("Private retention record identity changed.")
+    if record["reserved_bytes"] > RETENTION_MAX_BYTES:
+        raise ValueError("Private retention capacity exceeded.")
     return record
 
 
@@ -829,15 +831,15 @@ def _record_retention_intent(
     }
     # Normalize tuples to the persisted representation before comparing.
     intent = json.loads(json.dumps(intent))
+    # Revalidate the entire vault even when retrying an existing intent.
+    _, total = _retention_usage(root_fd)
     existing = _slot_intent(fd, record)
     if existing is not None:
         if existing != intent or "complete.json" in _retention_names(fd, 5):
             raise ValueError("Private retention intent changed.")
         return
-    if extra:
-        _, total = _retention_usage(root_fd)
-        if total + extra > RETENTION_MAX_BYTES:
-            raise ValueError("Private retention capacity exceeded.")
+    if total + extra > RETENTION_MAX_BYTES:
+        raise ValueError("Private retention capacity exceeded.")
     _write_retention_record(fd, "intent.json", intent)
 
 
@@ -950,6 +952,8 @@ def _retention_usage(root_fd: int) -> tuple[int, int]:
             if actual > reserved:
                 raise ValueError("Private retention exceeds its reservation.")
             total += reserved
+            if total > RETENTION_MAX_BYTES:
+                raise ValueError("Private retention capacity exceeded.")
         finally:
             os.close(fd)
     return len(names), total

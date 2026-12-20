@@ -1110,3 +1110,85 @@ def test_pre_effect_intent_can_be_retried_without_losing_evidence(
             refresh.replace_refresh_and_sync(stage, target)
             assert target.read_bytes() == b"new"
         refresh.stage_refresh_bytes(Path("other"), b"next")
+
+
+@pytest.mark.parametrize("mode", ["exclusive", "exchange", "retirement"])
+def test_prepared_retry_refuses_unrelated_damaged_slot(
+    tmp_path, monkeypatch, replacement_backend, mode
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    if mode != "exclusive":
+        target.write_bytes(b"old")
+    rename = refresh._rename_bound_stage
+
+    def fail_before_rename(*args, **kwargs):
+        raise OSError("before rename")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if mode == "retirement":
+            identity_, access, digest = refresh._bound_file_evidence(target)
+
+            def attempt():
+                refresh.retire_verified_publication(
+                    target, identity=identity_, access=access, digest=digest
+                )
+        else:
+            stage = refresh.stage_refresh_bytes(target, b"new")
+
+            def attempt():
+                refresh.publication_replace(stage, target)
+
+        monkeypatch.setattr(refresh, "_rename_bound_stage", fail_before_rename)
+        with pytest.raises(OSError, match="before rename"):
+            attempt()
+        monkeypatch.setattr(refresh, "_rename_bound_stage", rename)
+        unrelated = refresh.stage_refresh_bytes(Path("unrelated"), b"preserve")
+        (unrelated.parent / "binding.json").unlink()
+        with pytest.raises((ValueError, FileNotFoundError)):
+            attempt()
+        assert unrelated.read_bytes() == b"preserve"
+        if mode == "exclusive":
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("mode", ["exclusive", "exchange", "retirement"])
+def test_prepared_retry_respects_reduced_total_budget(
+    tmp_path, monkeypatch, replacement_backend, mode
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    if mode != "exclusive":
+        target.write_bytes(b"old")
+    rename = refresh._rename_bound_stage
+
+    def fail_before_rename(*args, **kwargs):
+        raise OSError("before rename")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if mode == "retirement":
+            identity_, access, digest = refresh._bound_file_evidence(target)
+
+            def attempt():
+                refresh.retire_verified_publication(
+                    target, identity=identity_, access=access, digest=digest
+                )
+        else:
+            stage = refresh.stage_refresh_bytes(target, b"new")
+
+            def attempt():
+                refresh.publication_replace(stage, target)
+
+        monkeypatch.setattr(refresh, "_rename_bound_stage", fail_before_rename)
+        with pytest.raises(OSError, match="before rename"):
+            attempt()
+        monkeypatch.setattr(refresh, "_rename_bound_stage", rename)
+        monkeypatch.setattr(refresh, "RETENTION_MAX_BYTES", refresh._RETENTION_OVERHEAD)
+        with pytest.raises(ValueError, match="capacity"):
+            attempt()
+        if mode == "exclusive":
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == b"old"
