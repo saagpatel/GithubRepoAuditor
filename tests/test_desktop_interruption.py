@@ -61,6 +61,7 @@ def test_interrupted_second_rename_holds_ordinary_publish(tmp_path, monkeypatch)
                 dict.fromkeys(files),
                 dict.fromkeys(files),
                 verify_current=lambda: None,
+                verify_final=lambda: None,
             )
     finally:
         os.close(parent)

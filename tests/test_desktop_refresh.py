@@ -30,7 +30,15 @@ def refresh(tmp_path, monkeypatch):
         desktop_refresh, "valid_local_identity", lambda value: value == identity
     )
     producer = SimpleNamespace(commit="a" * 40)
-    binding = SimpleNamespace(expected_producer_commit="a" * 40, receipt_state="fresh")
+    receipt = json.dumps(
+        {"synthetic": True, "produced_at": desktop_refresh._desktop_now().isoformat()}
+    ).encode()
+    binding = SimpleNamespace(
+        expected_producer_commit="a" * 40,
+        receipt_state="fresh",
+        content_sha256=hashlib.sha256(receipt).hexdigest(),
+        max_age_hours=24,
+    )
     monkeypatch.setattr(
         desktop_refresh,
         "_load_desktop_preflight",
@@ -41,7 +49,7 @@ def refresh(tmp_path, monkeypatch):
     fake = ModuleType("github_repo_auditor.desktop_output")
     fake.preflight_desktop_files = lambda *args: None
     evidence = {
-        desktop_refresh._SECURITY: b'{"synthetic":true}',
+        desktop_refresh._SECURITY: receipt,
         desktop_refresh._SECURITY_LOCK: b"",
     }
     for name, data in evidence.items():
