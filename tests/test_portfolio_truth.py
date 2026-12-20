@@ -72,9 +72,10 @@ from github_repo_auditor.registry_parser import parse_registry
 
 
 @pytest.fixture
-def isolated_cli_providers(monkeypatch):
+def isolated_cli_providers(monkeypatch, tmp_path):
     """Run synthetic CLI tests without consulting installed provider credentials."""
     attempts = []
+    monkeypatch.chdir(tmp_path)
 
     def forbidden(operation):
         def reject(*args, **kwargs):
