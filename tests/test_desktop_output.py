@@ -164,3 +164,16 @@ def test_changed_input_between_preflight_and_commit_is_refused(directory, monkey
             )
     assert not (path / "new.json").exists()
     assert not list(path.glob(".desktop-refresh-*"))
+
+
+def test_unsupported_platform_refuses_even_a_valid_new_file(directory, monkeypatch):
+    path, fd, identity = directory
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(output, "sys", SimpleNamespace(platform="linux"))
+    with pytest.raises(OSError, match="requires macOS"):
+        output.publish_desktop_files(
+            fd, identity, {"new.json": b"{}"}, {"new.json": None}, {"new.json": None}
+        )
+    assert not (path / "new.json").exists()
+    assert not list(path.glob(".desktop-refresh-*"))

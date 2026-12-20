@@ -200,13 +200,16 @@ def _record(journal: int, data: dict) -> None:
     os.fsync(journal)
 
 
+def _require_publication_platform() -> None:
+    if sys.platform != "darwin" or not hasattr(ctypes.CDLL(None), "renameatx_np"):
+        raise OSError("Verified desktop publication requires macOS rename support.")
+
+
 def preflight_desktop_files(
     output_fd: int, identity: object, handles: dict[str, int | None]
 ) -> None:
     """Check supported storage and all borrowed handles before staging."""
     _validate_names(handles, inputs=True)
-    if sys.platform != "darwin" or not hasattr(ctypes.CDLL(None), "renameatx_np"):
-        raise OSError("Verified desktop publication requires macOS rename support.")
     with pinned_output(output_fd, identity) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
         try:
@@ -214,6 +217,7 @@ def preflight_desktop_files(
                 raise ValueError("Desktop retention limit requires manual cleanup.")
             for name, fd in handles.items():
                 _verify_handle(parent, name, fd)
+            _require_publication_platform()
         finally:
             fcntl.flock(parent, fcntl.LOCK_UN)
 
@@ -252,6 +256,8 @@ def publish_desktop_files(
         raise ValueError("Invalid desktop refresh artifacts.")
     if any(expected[name] is not None or handles[name] is not None for name in files):
         raise ValueError("Existing desktop outputs require manual handling.")
+    if sum(map(len, files.values())) > _LIMIT:
+        raise ValueError("Desktop retention limit requires manual cleanup.")
     preflight_desktop_files(output_fd, identity, handles)
     with pinned_output(output_fd, identity) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
@@ -260,8 +266,11 @@ def publish_desktop_files(
             retained = _retained_size(parent)
             if retained + sum(map(len, files.values())) > _LIMIT:
                 raise ValueError("Desktop retention limit requires manual cleanup.")
-            for name in files:
-                _verify_handle(parent, name, None)
+            for name, handle in handles.items():
+                _verify_handle(parent, name, handle)
+            # Keep the same read-only validation on each platform. Publication
+            # still requires exclusive rename support before the first write.
+            _require_publication_platform()
             token = secrets.token_hex(16)
             pending = _PENDING + token
             os.mkdir(pending, mode=0o700, dir_fd=parent)
