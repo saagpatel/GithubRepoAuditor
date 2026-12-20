@@ -18,6 +18,13 @@ import sys
 from contextlib import contextmanager
 from collections.abc import Callable
 
+from github_repo_auditor.desktop_inventory import (
+    SECURITY_LOCK as _SECURITY_LOCK,
+    TRUTH_JOURNAL as _TRUTH_JOURNAL,
+    TRUTH_LOCK as _TRUTH_LOCK,
+    is_supported_input,
+    supported_input_names,
+)
 from github_repo_auditor.local_identity import (
     _descriptor_identity,
     valid_local_identity,
@@ -27,9 +34,6 @@ from github_repo_auditor.replacement_metadata import (
     require_replacement_mount,
 )
 
-_TRUTH_LOCK = ".portfolio-truth-latest.json.lock"
-_TRUTH_JOURNAL = ".portfolio-truth-publish-journal.json"
-_SECURITY_LOCK = ".github-security-coverage-latest.json.lock"
 _LIMIT = 512 * 1024 * 1024
 PENDING_DESKTOP_PREFIX = ".desktop-refresh-pending-"
 _PENDING = PENDING_DESKTOP_PREFIX
@@ -274,17 +278,11 @@ def _verify_inputs(
     source_mtimes: dict[str, int] | None = None,
 ) -> None:
     """Recheck borrowed inputs while holding the same lock as publication."""
-    from github_repo_auditor.desktop_refresh import (
-        _TRUTH_LOCK as truth_lock_name,
-        is_supported_input,
-        supported_input_names,
-    )
-
     _validate_names(inputs, inputs=True)
     # The ordinary publisher may create its lock after the initial snapshot.
     # It is separately verified and held through publication.
-    observed = supported_input_names(parent) - {truth_lock_name}
-    recorded = {name for name in inputs if is_supported_input(name)} - {truth_lock_name}
+    observed = supported_input_names(parent) - {_TRUTH_LOCK}
+    recorded = {name for name in inputs if is_supported_input(name)} - {_TRUTH_LOCK}
     if observed != recorded:
         raise ValueError("Desktop inputs changed during refresh.")
     if source_mtimes is not None and set(source_mtimes) != set(inputs):

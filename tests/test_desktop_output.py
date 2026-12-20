@@ -315,7 +315,7 @@ def test_final_verification_runs_under_ordinary_lock_before_rename(directory):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
 def test_new_supported_report_after_staging_blocks_publication(directory):
-    from github_repo_auditor.desktop_refresh import supported_input_names
+    from github_repo_auditor.desktop_inventory import supported_input_names
 
     path, parent, identity = directory
     source_name = "audit-report-example-2026-01-01.json"

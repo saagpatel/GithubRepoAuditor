@@ -20,20 +20,20 @@ if TYPE_CHECKING:
     )
     from github_repo_auditor.producer_preflight import ProducerEvidence
 
+from github_repo_auditor.desktop_inventory import (
+    OUTPUT_PATTERN as _OUTPUT,
+    SECURITY as _SECURITY,
+    SECURITY_INPUTS as _SECURITY_INPUTS,
+    SECURITY_LOCK as _SECURITY_LOCK,
+    TRUTH_JOURNAL as _JOURNAL,
+    TRUTH_LOCK as _TRUTH_LOCK,
+    supported_input_names,
+)
 from github_repo_auditor.local_identity import (
     _descriptor_identity,
     valid_local_identity,
 )
 
-# Flat outputs of the supported report, burndown and truth commands. The
-# compatibility documents are published inside the selected output directory.
-_OUTPUT = re.compile(
-    r"(?:portfolio-truth-(?:latest|\d{4}-\d\d-\d\dT\d{6}Z)\.json"
-    r"|portfolio-cohort-transition-latest\.json|project-registry\.(?:json|md)"
-    r"|PORTFOLIO-AUDIT-REPORT\.md|raw_metadata\.json|portfolio-warehouse\.db"
-    r"|(?:ghas-alerts|audit-report|audit-dashboard|audit|security-burndown|pcc-import|pcc-export|raw-metadata)"
-    r"-[A-Za-z0-9_-]+\.(?:json|md|xlsx|sqlite|db))\Z"
-)
 _STAGING: ContextVar[tuple[Path, Path, str] | None] = ContextVar(
     "desktop_refresh_staging", default=None
 )
@@ -109,24 +109,6 @@ def durable_security_metadata(metadata: dict[str, object]) -> dict[str, object]:
     if metadata.get("path") != str(staged) or metadata.get("content_sha256") != digest:
         raise ValueError("Desktop security evidence does not match the pinned receipt.")
     return {**metadata, "path": str(original)}
-
-
-_SECURITY = "github-security-coverage-latest.json"
-_SECURITY_LOCK = f".{_SECURITY}.lock"
-_SECURITY_INPUTS = frozenset((_SECURITY, _SECURITY_LOCK))
-_TRUTH_LOCK = ".portfolio-truth-latest.json.lock"
-_JOURNAL = ".portfolio-truth-publish-journal.json"
-
-
-def is_supported_input(name: str) -> bool:
-    """Use the same flat input inventory for staging and final publication."""
-    return bool(
-        _OUTPUT.fullmatch(name) or name in _SECURITY_INPUTS or name == _TRUTH_LOCK
-    )
-
-
-def supported_input_names(parent: int) -> set[str]:
-    return {name for name in os.listdir(parent) if is_supported_input(name)}
 
 
 def _supported(argv: list[str]) -> tuple[str, str, str, dict[str, int]]:
