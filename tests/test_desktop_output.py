@@ -121,6 +121,7 @@ def test_native_publish_new_and_replace_retains_original(directory):
         {"sample.json": None},
         {"sample.json": None},
         verify_current=lambda: None,
+        verify_final=lambda: None,
     )
     original = os.open(path / "sample.json", os.O_RDONLY)
     try:
@@ -164,6 +165,7 @@ def test_changed_input_between_preflight_and_commit_is_refused(directory, monkey
                     )
                 },
                 verify_current=lambda: None,
+                verify_final=lambda: None,
             )
     assert not (path / "new.json").exists()
     assert not list(path.glob(".desktop-refresh-*"))
@@ -206,6 +208,7 @@ def test_input_mtime_change_blocks_publication(directory):
                 inputs,
                 {file.name: stamp},
                 verify_current=lambda: None,
+                verify_final=lambda: None,
             )
         assert not (path / "new.json").exists()
     finally:
@@ -305,6 +308,7 @@ def test_final_verification_runs_under_ordinary_lock_before_rename(directory):
                 {"new.json": None},
                 {output._TRUTH_LOCK: inherited, "new.json": None},
                 verify_current=expired,
+                verify_final=lambda: None,
             )
         assert not (path / "new.json").exists()
         assert list(path.glob(".desktop-refresh-pending-*"))
@@ -342,6 +346,7 @@ def test_new_supported_report_after_staging_blocks_publication(directory):
                 {source_name: (source, hashes[source_name])},
                 mtimes,
                 verify_current=after_staging,
+                verify_final=lambda: None,
             )
         assert called == [True]
         assert not (path / "portfolio-truth-latest.json").exists()
@@ -351,3 +356,135 @@ def test_new_supported_report_after_staging_blocks_publication(directory):
         assert output._TRUTH_LOCK in supported_input_names(parent)
     finally:
         os.close(source)
+
+
+def _final_receipt_fixture(path, parent, identity, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    import json
+    from github_repo_auditor import desktop_refresh
+
+    produced = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    data = json.dumps({"produced_at": produced.isoformat()}).encode()
+    receipt = path / desktop_refresh._SECURITY
+    receipt.write_bytes(data)
+    handle = os.open(receipt, os.O_RDONLY)
+    binding = SimpleNamespace(
+        receipt_state="fresh",
+        content_sha256=hashlib.sha256(data).hexdigest(),
+        max_age_hours=24,
+    )
+    clock = [produced + timedelta(hours=24, seconds=-1)]
+    monkeypatch.setattr(desktop_refresh, "_desktop_now", lambda: clock[0])
+    check = desktop_refresh.desktop_final_verifier(
+        [(None, None, binding, {})], parent, identity, handle, path.resolve(), data
+    )
+    return handle, clock, check
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
+def test_expiry_during_last_hash_scan_blocks_first_rename(directory, monkeypatch):
+    from datetime import timedelta
+
+    path, parent, identity = directory
+    handle, clock, check = _final_receipt_fixture(path, parent, identity, monkeypatch)
+    name = "github-security-coverage-latest.json"
+    digest = hashlib.sha256(os.pread(handle, 1024, 0)).hexdigest()
+    real_digest = output._digest
+    scanning = []
+
+    def slow_hash(fd, *args):
+        result = real_digest(fd, *args)
+        if scanning:
+            clock[0] += timedelta(seconds=2)
+        return result
+
+    monkeypatch.setattr(output, "_digest", slow_hash)
+    try:
+        with pytest.raises(ValueError, match="no longer fresh"):
+            output.publish_desktop_files(
+                parent,
+                identity,
+                {"new.json": b"new"},
+                {"new.json": None},
+                {"new.json": None},
+                {name: (handle, digest)},
+                verify_current=lambda: scanning.append(True),
+                verify_final=check,
+            )
+        assert scanning
+        assert not (path / "new.json").exists()
+    finally:
+        os.close(handle)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
+def test_moved_output_while_waiting_for_truth_lock_blocks_rename(tmp_path, monkeypatch):
+    import fcntl
+    import threading
+    from contextlib import contextmanager
+
+    path = tmp_path / "output"
+    path.mkdir()
+    parent = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    identity = _descriptor_identity(parent)
+    monkeypatch.setattr(output, "require_private_access", lambda *a, **k: None)
+    monkeypatch.setattr(output, "require_replacement_mount", lambda *a, **k: None)
+    handle, _, check = _final_receipt_fixture(path, parent, identity, monkeypatch)
+    lock_path = path / output._TRUTH_LOCK
+    lock_path.touch(mode=0o600)
+    borrowed_lock = os.open(lock_path, os.O_RDONLY)
+    writer = os.open(lock_path, os.O_RDWR)
+    moved = tmp_path / "moved"
+    locked = threading.Event()
+    waiting = threading.Event()
+    original_lock = output._truth_publication_lock
+
+    @contextmanager
+    def observed_lock(*args):
+        waiting.set()
+        with original_lock(*args) as lock:
+            yield lock
+
+    def ordinary():
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        locked.set()
+        assert waiting.wait(5)
+        path.rename(moved)
+        path.mkdir()
+        fcntl.flock(writer, fcntl.LOCK_UN)
+
+    monkeypatch.setattr(output, "_truth_publication_lock", observed_lock)
+    thread = threading.Thread(target=ordinary)
+    thread.start()
+    try:
+        assert locked.wait(5)
+        receipt = "github-security-coverage-latest.json"
+        digest = hashlib.sha256(os.pread(handle, 1024, 0)).hexdigest()
+        with pytest.raises(ValueError, match="location changed"):
+            output.publish_desktop_files(
+                parent,
+                identity,
+                {"new.json": b"new"},
+                {"new.json": None},
+                {"new.json": None},
+                {
+                    receipt: (handle, digest),
+                    output._TRUTH_LOCK: (
+                        borrowed_lock,
+                        hashlib.sha256(b"").hexdigest(),
+                    ),
+                },
+                verify_current=lambda: None,
+                verify_final=check,
+            )
+        assert not (moved / "new.json").exists()
+        assert not (path / "new.json").exists()
+    finally:
+        waiting.set()
+        thread.join(timeout=5)
+        os.close(writer)
+        os.close(borrowed_lock)
+        os.close(handle)
+        os.close(parent)
+    assert not thread.is_alive()

@@ -309,6 +309,7 @@ def publish_desktop_files(
     inputs: dict[str, tuple[int, str]] | None = None,
     source_mtimes: dict[str, int] | None = None,
     verify_current: Callable[[], None] | None = None,
+    verify_final: Callable[[], None] | None = None,
 ) -> None:
     """Publish only new files. Existing outputs require manual handling.
 
@@ -330,7 +331,7 @@ def publish_desktop_files(
     if inputs and _TRUTH_LOCK in inputs:
         handles = {**handles, _TRUTH_LOCK: inputs[_TRUTH_LOCK][0]}
     preflight_desktop_files(output_fd, identity, handles)
-    if verify_current is None:
+    if verify_current is None or verify_final is None:
         raise ValueError("Current producer and receipt verification is required.")
     with pinned_output(output_fd, identity) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
@@ -345,6 +346,7 @@ def publish_desktop_files(
                     inputs,
                     source_mtimes,
                     verify_current,
+                    verify_final,
                     truth_lock,
                 )
         finally:
@@ -360,6 +362,7 @@ def _publish_locked(
     inputs,
     source_mtimes,
     verify_current,
+    verify_final,
     truth_lock,
 ):
     _verify_inputs(parent, inputs or {}, source_mtimes)
@@ -429,6 +432,9 @@ def _publish_locked(
                     journal,
                     {"state": "publishing", "name": leaf, "stage": stage},
                 )
+                # Hashing and journal sync can take time. Check freshness and
+                # the durable path immediately before each visible rename.
+                verify_final()
                 _rename(transaction, stage, parent, leaf, 4)  # RENAME_EXCL
                 os.fsync(parent)
                 os.fsync(transaction)

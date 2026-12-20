@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from contextvars import ContextVar
+from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 import fcntl
 import hashlib
@@ -98,6 +100,65 @@ def verify_desktop_publication_evidence(
             or loaded.entries_by_full_name != entries
         ):
             raise ValueError("Desktop security receipt evidence changed.")
+
+
+def _desktop_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def desktop_final_verifier(
+    records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
+    output_fd: int,
+    identity: object,
+    receipt_fd: int,
+    selected: Path,
+    receipt_bytes: bytes,
+) -> Callable[[], None]:
+    """Prepare a cheap final check using the already verified receipt bytes."""
+    from github_repo_auditor.github_security_coverage import _parse_datetime
+
+    if len(records) != 1:
+        raise ValueError("Desktop publication requires one verified receipt.")
+    binding = records[0][2]
+    if (
+        binding.receipt_state != "fresh"
+        or hashlib.sha256(receipt_bytes).hexdigest() != binding.content_sha256
+        or binding.max_age_hours <= 0
+    ):
+        raise ValueError("Desktop publication requires a fresh bound receipt.")
+    produced = _parse_datetime(
+        json.loads(receipt_bytes).get("produced_at"), field_name="produced_at"
+    )
+    if not selected.is_absolute():
+        raise ValueError("Desktop output path must be absolute.")
+
+    def check() -> None:
+        # The truth embeds this absolute path. A retained directory descriptor
+        # alone cannot establish that the path still names that directory.
+        if selected.resolve(strict=True) != selected:
+            raise ValueError("Desktop output location changed.")
+        current = os.open(selected, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if (
+                _descriptor_identity(current) != identity
+                or _descriptor_identity(output_fd) != identity
+            ):
+                raise ValueError("Desktop output location changed.")
+            named = os.stat(_SECURITY, dir_fd=current, follow_symlinks=False)
+            borrowed = os.fstat(receipt_fd)
+            if (
+                not os.path.samestat(named, borrowed)
+                or named.st_mtime_ns != borrowed.st_mtime_ns
+                or named.st_ctime_ns != borrowed.st_ctime_ns
+            ):
+                raise ValueError("Desktop receipt location changed.")
+        finally:
+            os.close(current)
+        age = (_desktop_now() - produced).total_seconds() / 3600
+        if age < -0.05 or age > binding.max_age_hours:
+            raise ValueError("Desktop security receipt is no longer fresh.")
+
+    return check
 
 
 def durable_security_metadata(metadata: dict[str, object]) -> dict[str, object]:
@@ -513,4 +574,12 @@ def _run_locked(fd, identity, handles, username, mode):
                 {name: (handle, expected[name]) for name, handle in handles.items()},
                 source_mtimes,
                 verify_current=lambda: verify_desktop_publication_evidence(records),
+                verify_final=desktop_final_verifier(
+                    records,
+                    fd,
+                    identity,
+                    handles[_SECURITY],
+                    selected,
+                    initial[_SECURITY],
+                ),
             )
