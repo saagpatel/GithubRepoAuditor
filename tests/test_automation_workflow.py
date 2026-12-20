@@ -832,3 +832,126 @@ def test_catalog_reservation_uses_exact_serialized_path_at_boundary(
         workflow._require_batch_fits(
             [proposal], path=path, catalog_path=catalog, executed_at=NOW
         )
+
+
+def test_compact_legacy_queue_can_shrink_on_success(tmp_path, monkeypatch):
+    import json
+    from dataclasses import replace
+
+    from github_repo_auditor import automation_proposals as store
+    from github_repo_auditor import automation_workflow as workflow
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    path = tmp_path / "queue.json"
+    proposal = replace(_proposal(), execution_ref="x")
+    payload = {
+        "contract_version": store.CONTRACT_VERSION,
+        "proposals": [proposal.to_dict()],
+    }
+    compact = json.dumps(payload, separators=(",", ":"))
+    payload["proposals"][0]["execution_ref"] += "x" * (
+        store.MAX_PROPOSAL_QUEUE_BYTES - len(compact.encode())
+    )
+    encoded = json.dumps(payload, separators=(",", ":")).encode()
+    assert len(encoded) == store.MAX_PROPOSAL_QUEUE_BYTES
+    path.write_bytes(encoded)
+    loaded = store.load_proposals(path)
+    assert (
+        len(store._serialize_proposals(loaded).encode())
+        > store.MAX_PROPOSAL_QUEUE_BYTES
+    )
+    calls = []
+
+    def dispatch(*args, **kwargs):
+        calls.append(1)
+        return ExecutionResult(
+            proposal.proposal_id, "applied", "Opened.", reference="url"
+        )
+
+    monkeypatch.setattr(workflow, "_dispatch_proposal", dispatch)
+    results = workflow.execute_approved_proposals(
+        proposals_path=path,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+    )
+    persisted = store.load_proposals(path)[0]
+    assert calls == [1] and results[0].outcome == "applied"
+    assert persisted.status == STATUS_EXECUTED and persisted.execution_ref == "url"
+
+
+@pytest.mark.parametrize("old_references", [("x" * 5000, "x" * 6000), ("", "x" * 6000)])
+def test_preflight_measures_largest_nonempty_success_subset(
+    tmp_path, monkeypatch, old_references
+):
+    import itertools
+    from dataclasses import replace
+
+    from github_repo_auditor import automation_proposals as store
+    from github_repo_auditor import automation_workflow as workflow
+
+    path = tmp_path / "queue.json"
+    catalog = tmp_path / "catalog.yaml"
+    rows = [
+        replace(
+            _proposal(action_type=ACTION_CATALOG_SEED),
+            proposal_id=f"id{i}",
+            execution_ref=ref,
+        )
+        for i, ref in enumerate(old_references)
+    ]
+    sizes = []
+    for subset in itertools.product((False, True), repeat=len(rows)):
+        if not any(subset):
+            continue
+        result = rows
+        for selected, row in zip(subset, rows, strict=True):
+            if selected:
+                result = store.mark_executed(
+                    result, row.proposal_id, executed_at=NOW, execution_ref=str(catalog)
+                )
+        sizes.append(len(store._serialize_proposals(result).encode()))
+    maximum = max(sizes)
+    monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", maximum)
+    workflow._require_batch_fits(rows, path=path, catalog_path=catalog, executed_at=NOW)
+    monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", maximum - 1)
+    with pytest.raises(store.ProposalQueueValidationError, match="size limit"):
+        workflow._require_batch_fits(
+            rows, path=path, catalog_path=catalog, executed_at=NOW
+        )
+
+
+def test_applied_then_save_failure_is_specific_persistence_error(tmp_path, monkeypatch):
+    from github_repo_auditor import automation_workflow as workflow
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    path = tmp_path / "queue.json"
+    proposal = _proposal()
+    _write(path, proposal)
+    original = path.read_bytes()
+    calls = []
+
+    def dispatch(*args, **kwargs):
+        calls.append("applied")
+        return ExecutionResult(
+            proposal.proposal_id, "applied", "Opened.", reference="url"
+        )
+
+    def denied(*args, **kwargs):
+        raise PermissionError("private-path-marker")
+
+    monkeypatch.setattr(workflow, "_dispatch_proposal", dispatch)
+    monkeypatch.setattr(workflow, "save_proposals", denied)
+    with pytest.raises(workflow.ProposalQueuePersistenceError) as failure:
+        workflow.execute_approved_proposals(
+            proposals_path=path,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+        )
+    assert isinstance(failure.value.__cause__, PermissionError)
+    assert calls == ["applied"] and path.read_bytes() == original

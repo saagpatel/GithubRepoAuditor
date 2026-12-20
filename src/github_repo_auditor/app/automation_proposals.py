@@ -92,6 +92,7 @@ def run_automation_proposals_mode(args) -> None:
         return
 
     if getattr(args, "propose_automation", False):
+        existing = load_queue()
         from github_repo_auditor.weekly_command_center import (
             load_latest_portfolio_truth,
         )
@@ -114,7 +115,6 @@ def run_automation_proposals_mode(args) -> None:
         candidates = select_automation_candidates(
             truth, decision_quality_status=decision_quality_status
         )
-        existing = load_queue()
         merged = build_automation_proposals(
             candidates, action_type=ACTION_CONTEXT_PR, created_at=now, existing=existing
         )
@@ -130,7 +130,10 @@ def run_automation_proposals_mode(args) -> None:
 
     if getattr(args, "execute_proposals", False):
         from github_repo_auditor.automation_proposals import executable_proposals
-        from github_repo_auditor.automation_workflow import execute_approved_proposals
+        from github_repo_auditor.automation_workflow import (
+            ProposalQueuePersistenceError,
+            execute_approved_proposals,
+        )
         from github_repo_auditor.portfolio_truth_reconcile import (
             build_portfolio_truth_snapshot,
         )
@@ -171,7 +174,7 @@ def run_automation_proposals_mode(args) -> None:
                 executed_at=now,
                 dry_run=not apply,
             )
-        except ProposalQueueValidationError:
+        except (ProposalQueueValidationError, ProposalQueuePersistenceError):
             print_warning(
                 "Execution could not be confirmed. Check local results and the queue before retrying."
             )

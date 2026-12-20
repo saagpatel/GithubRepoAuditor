@@ -48,7 +48,6 @@ from github_repo_auditor.automation_proposals import (
     load_proposals,
     mark_executed,
     save_proposals,
-    serialize_proposals,
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
@@ -189,6 +188,10 @@ def _queue_reference(result: ExecutionResult) -> str:
     return _REFERENCE_DIGEST_PREFIX + hashlib.sha256(encoded).hexdigest()
 
 
+class ProposalQueuePersistenceError(RuntimeError):
+    """An applied batch could not be recorded in the proposal queue."""
+
+
 def _require_batch_fits(
     proposals: list[AutomationProposal],
     *,
@@ -197,7 +200,10 @@ def _require_batch_fits(
     executed_at: str,
 ) -> None:
     """Bound every subset of successful results before any action is dispatched."""
-    size = len(serialize_proposals(proposals, path=path).encode("utf-8"))
+    # The normalized baseline can exceed the limit even when the original
+    # compact input and every possible successful write fit.
+    baseline = len(proposal_store._serialize_proposals(proposals).encode("utf-8"))
+    deltas: list[int] = []
     for proposal in executable_proposals(proposals):
         if proposal.action_type == ACTION_CONTEXT_PR:
             reference_size = MAX_EXECUTION_REFERENCE_JSON_BYTES
@@ -217,8 +223,14 @@ def _require_batch_fits(
         # field values change. A failed or skipped action keeps its old size.
         old_size = _json_size(proposal.to_dict())
         new_size = _json_size(projected.to_dict()) + reference_size - _json_size("")
-        size += max(0, new_size - old_size)
-    if size > proposal_store.MAX_PROPOSAL_QUEUE_BYTES:
+        deltas.append(new_size - old_size)
+    if not deltas:
+        return
+    # No queue is saved for an empty success subset. If all transitions
+    # shrink the queue, the largest write is the single least-shrinking one.
+    positive = sum(delta for delta in deltas if delta > 0)
+    largest_write = baseline + (positive if positive else max(deltas))
+    if largest_write > proposal_store.MAX_PROPOSAL_QUEUE_BYTES:
         raise ProposalQueueValidationError(
             "Executed proposal queue exceeds the size limit."
         )
@@ -288,7 +300,12 @@ def execute_approved_proposals(
         results.append(result)
 
     if any(result.outcome == "applied" for result in results):
-        save_proposals(proposals_path, working)
+        try:
+            save_proposals(proposals_path, working)
+        except OSError as error:
+            raise ProposalQueuePersistenceError(
+                "Applied proposals could not be saved to the queue."
+            ) from error
 
     return results
 

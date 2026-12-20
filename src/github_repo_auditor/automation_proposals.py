@@ -280,14 +280,19 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
         raise ProposalQueueValidationError(str(error)) from error
 
 
-def serialize_proposals(proposals: Iterable[AutomationProposal], *, path: Path) -> str:
-    """Serialize and validate queue content without touching the filesystem."""
+def _serialize_proposals(proposals: Iterable[AutomationProposal]) -> str:
+    """Format the queue without imposing a size limit on this intermediate value."""
     payload = {
         "contract_version": CONTRACT_VERSION,
         "proposals": [proposal.to_dict() for proposal in proposals],
     }
+    return json.dumps(payload, indent=2, allow_nan=False) + "\n"
+
+
+def serialize_proposals(proposals: Iterable[AutomationProposal], *, path: Path) -> str:
+    """Serialize and validate queue content without touching the filesystem."""
     try:
-        text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+        text = _serialize_proposals(proposals)
         parse_proposals_bytes(text.encode("utf-8"), path=path)
     except ValueError as error:
         raise ProposalQueueValidationError(str(error)) from error

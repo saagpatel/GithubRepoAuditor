@@ -507,3 +507,87 @@ def test_cli_approval_and_rejection_io_failure_exits_nonzero(
         "Proposal queue is invalid or unreadable. Check it before retrying."
     ]
     assert not messages and not list(tmp_path.iterdir())
+
+
+def test_propose_checks_invalid_queue_before_missing_truth(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+    from github_repo_auditor import weekly_command_center
+
+    path = tmp_path / "pending-proposals.json"
+    path.write_bytes(b"{broken")
+    calls = []
+    monkeypatch.setattr(
+        weekly_command_center, "load_latest_portfolio_truth", lambda _: calls.append(1)
+    )
+    warnings, messages = [], []
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    with pytest.raises(SystemExit) as result:
+        app.run_automation_proposals_mode(
+            SimpleNamespace(output_dir=str(tmp_path), propose_automation=True)
+        )
+    assert result.value.code == 1 and not calls and not messages
+    assert warnings == [
+        "Proposal queue is invalid or unreadable. Check it before retrying."
+    ]
+    assert path.read_bytes() == b"{broken"
+
+
+def test_cli_warns_after_applied_queue_save_failure(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+    from github_repo_auditor import (
+        automation_workflow as workflow,
+        portfolio_truth_reconcile,
+    )
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    path = tmp_path / "pending-proposals.json"
+    proposal = proposals.AutomationProposal(
+        "context-pr:o/r",
+        "context-pr",
+        "R",
+        "o/r",
+        "text",
+        status=proposals.STATUS_APPROVED,
+    )
+    proposals.save_proposals(path, [proposal])
+    original = path.read_bytes()
+    calls = []
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "build_portfolio_truth_snapshot",
+        lambda **_: SimpleNamespace(snapshot=SimpleNamespace(projects=[])),
+    )
+
+    def dispatch(*args, **kwargs):
+        calls.append("applied")
+        return ExecutionResult(
+            proposal.proposal_id, "applied", "Opened.", reference="url"
+        )
+
+    def denied(*args, **kwargs):
+        raise PermissionError("private-path-marker")
+
+    monkeypatch.setattr(workflow, "_dispatch_proposal", dispatch)
+    monkeypatch.setattr(workflow, "save_proposals", denied)
+    warnings, messages = [], []
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    with pytest.raises(SystemExit) as result:
+        app.run_automation_proposals_mode(
+            SimpleNamespace(
+                output_dir=str(tmp_path),
+                workspace_root=str(tmp_path),
+                execute_proposals=True,
+                apply=True,
+            )
+        )
+    assert result.value.code == 1 and calls == ["applied"] and not messages
+    assert warnings == [
+        "Execution could not be confirmed. Check local results and the queue before retrying."
+    ]
+    assert path.read_bytes() == original
