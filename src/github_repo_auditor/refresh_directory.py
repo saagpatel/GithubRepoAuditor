@@ -1950,7 +1950,7 @@ def write_refresh_text(path: Path, content: str) -> None:
             fd = os.open(
                 resolved.name,
                 os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
-                0o666,
+                0o600,  # New unbound files are private to the owner.
                 dir_fd=parent_fd,
             )
             try:
@@ -2706,10 +2706,17 @@ def publication_unlink(path: Path) -> None:
         if _STAGE_NAME.fullmatch(path.parent.name):
             raise ValueError("A pinned refresh is required for a private stage.")
         try:
-            with _pin_unbound_parent(path) as parent_fd:
-                os.unlink(path.name, dir_fd=parent_fd)
+            parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         except FileNotFoundError:
-            pass
+            return
+        try:
+            _guard_unbound_retention_target(parent_fd, path.name)
+            try:
+                os.unlink(path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+        finally:
+            os.close(parent_fd)
         return
     staged = _STAGED.get()
     evidence = _STAGE_EVIDENCE.get()

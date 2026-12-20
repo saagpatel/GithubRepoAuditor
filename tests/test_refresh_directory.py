@@ -2132,3 +2132,63 @@ def test_unbound_text_checks_opened_file_before_truncating(
         assert stage.read_bytes() == b"candidate"
     finally:
         destination.unlink(missing_ok=True)
+
+
+def test_unbound_text_creation_is_private_and_existing_mode_is_preserved(
+    tmp_path, replacement_backend
+):
+    fresh = tmp_path / "fresh"
+    existing = tmp_path / "existing"
+    existing.write_bytes(b"old")
+    existing.chmod(0o640)
+    mask = os.umask(0o022)
+    try:
+        refresh.write_refresh_text(fresh, "new")
+        refresh.write_refresh_text(existing, "updated")
+    finally:
+        os.umask(mask)
+    assert fresh.read_bytes() == b"new"
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
+    assert existing.read_bytes() == b"updated"
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o640
+
+
+def test_unbound_unlink_missing_and_success(tmp_path, replacement_backend):
+    refresh.publication_unlink(tmp_path / "missing" / "leaf")
+    refresh.publication_unlink(tmp_path / "missing")
+    existing = tmp_path / "existing"
+    existing.write_bytes(b"contents")
+    refresh.publication_unlink(existing)
+    assert not existing.exists()
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError, ValueError])
+def test_unbound_unlink_propagates_guard_errors(
+    tmp_path, monkeypatch, replacement_backend, error
+):
+    existing = tmp_path / "existing"
+    existing.write_bytes(b"contents")
+
+    def fail_guard(*_args, **_kwargs):
+        raise error("guard failed")
+
+    monkeypatch.setattr(refresh, "_guard_unbound_retention_target", fail_guard)
+    with pytest.raises(error, match="guard failed"):
+        refresh.publication_unlink(existing)
+    assert existing.read_bytes() == b"contents"
+
+
+@pytest.mark.parametrize("operation", ["open", "unlink"])
+def test_unbound_unlink_propagates_nonmissing_os_errors(
+    tmp_path, monkeypatch, replacement_backend, operation
+):
+    existing = tmp_path / "existing"
+    existing.write_bytes(b"contents")
+
+    def fail_operation(*_args, **_kwargs):
+        raise PermissionError("operation failed")
+
+    monkeypatch.setattr(os, operation, fail_operation)
+    with pytest.raises(PermissionError, match="operation failed"):
+        refresh.publication_unlink(existing)
+    assert existing.read_bytes() == b"contents"
