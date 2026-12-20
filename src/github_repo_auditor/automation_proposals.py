@@ -14,14 +14,21 @@ status, so operator approvals and rejections are sticky.
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
+import os
+import stat
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
 from github_repo_auditor.portfolio_automation import AutomationCandidate
+from github_repo_auditor.queue_directory import queue_location, verify_queue_directory
+from github_repo_auditor.strict_json import load_unique_json
 
 CONTRACT_VERSION = "automation_proposals_v1"
+MAX_PROPOSAL_QUEUE_BYTES = 16 * 1024 * 1024
 
 ACTION_CONTEXT_PR = "context-pr"
 ACTION_CATALOG_SEED = "catalog-seed"
@@ -162,27 +169,108 @@ def build_automation_proposals(
 # --- persistence -----------------------------------------------------------
 
 
-def load_proposals(path: Path) -> list[AutomationProposal]:
-    """Load proposals from ``path``; missing file -> []. Malformed -> ValueError."""
-    if not path.exists():
-        return []
+class _ProposalQueueMissing(FileNotFoundError):
+    """The queue was absent at open, while its pinned directory was valid."""
+
+
+def _verify_read_directory(path: Path) -> None:
     try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError as error:
+        verify_queue_directory(path)
+    except FileNotFoundError as error:
+        raise ValueError("Proposal output directory identity changed.") from error
+
+
+def read_regular_queue_snapshot(path: Path) -> tuple[bytes, tuple[int, int, str]]:
+    """Read one bounded regular file and verify it still names the same bytes."""
+    name, directory_fd = queue_location(path)
+    try:
+        fd = os.open(
+            name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd
+        )
+    except FileNotFoundError as error:
+        _verify_read_directory(path)
+        raise _ProposalQueueMissing(str(path)) from error
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError("Proposal queue must not be a symbolic link.") from error
+        raise
+
+    def identity(info):
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_nlink,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Proposal queue must be a regular file.")
+        if before.st_size > MAX_PROPOSAL_QUEUE_BYTES:
+            raise ValueError("Proposal queue exceeds the size limit.")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            content = stream.read(MAX_PROPOSAL_QUEUE_BYTES + 1)
+        if len(content) > MAX_PROPOSAL_QUEUE_BYTES:
+            raise ValueError("Proposal queue exceeds the size limit.")
+        after = os.fstat(fd)
+        try:
+            named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError as error:
+            raise ValueError("Proposal queue changed during reading.") from error
+        if identity(before) != identity(after) or identity(after) != identity(named):
+            raise ValueError("Proposal queue changed during reading.")
+        _verify_read_directory(path)
+        return content, (
+            after.st_dev,
+            after.st_ino,
+            hashlib.sha256(content).hexdigest(),
+        )
+    finally:
+        os.close(fd)
+
+
+def parse_proposals_bytes(
+    payload: bytes, *, path: Path | str = "<proposal bytes>"
+) -> list[AutomationProposal]:
+    """Decode legacy-compatible proposals from one unambiguous byte snapshot."""
+    if len(payload) > MAX_PROPOSAL_QUEUE_BYTES:
+        raise ValueError("Proposal queue exceeds the size limit.")
+    try:
+        data = load_unique_json(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError) as error:
         raise ValueError(f"Malformed proposals file at {path}: {error}") from error
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list):
         raise ValueError(f"Proposals file at {path} is missing a 'proposals' list.")
-    return [AutomationProposal.from_dict(entry) for entry in data["proposals"]]
+    proposals = [AutomationProposal.from_dict(entry) for entry in data["proposals"]]
+    ids = [proposal.proposal_id for proposal in proposals]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Proposal queue contains duplicate proposal identifiers.")
+    return proposals
+
+
+def load_proposals(path: Path) -> list[AutomationProposal]:
+    """Load proposals from a bounded snapshot; a missing file returns []."""
+    try:
+        payload, _ = read_regular_queue_snapshot(path)
+    except _ProposalQueueMissing:
+        return []
+    return parse_proposals_bytes(payload, path=path)
 
 
 def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
-    """Persist proposals to ``path`` as JSON, creating parent dirs as needed."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Persist a queue only if its serialized form can be read back."""
     payload = {
         "contract_version": CONTRACT_VERSION,
         "proposals": [proposal.to_dict() for proposal in proposals],
     }
-    path.write_text(json.dumps(payload, indent=2) + "\n")
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    parse_proposals_bytes(text.encode("utf-8"), path=path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
 
 
 # --- status transitions ----------------------------------------------------

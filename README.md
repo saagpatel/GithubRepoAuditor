@@ -535,6 +535,14 @@ Common fixes:
 
 There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
 
+## Proposal queue files
+
+The local proposal queue is limited to 16 MiB of UTF-8 JSON. Reads reject
+nonregular files, symbolic links, duplicate JSON keys or proposal IDs, and
+non-finite numbers. A missing queue is treated as empty. Saving validates the
+serialized queue against the same limits before creating or writing files.
+Reading an approval in a queue does not establish execution authority.
+
 ## Proof Packages
 
 Cross-repo done-state proof now uses `proof-package.v1`; see
