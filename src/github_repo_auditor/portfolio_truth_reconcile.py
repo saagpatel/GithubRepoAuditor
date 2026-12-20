@@ -913,7 +913,17 @@ def build_materialization_context(
     now = normalize_report_clock(now or datetime.now(timezone.utc))
     catalog_data = load_portfolio_catalog(catalog_path)
     legacy_rows = load_legacy_registry_rows(legacy_registry_path)
-    notion_context = load_safe_notion_project_context(now=now) if include_notion else {}
+    from github_repo_auditor.desktop_refresh import desktop_config_dir
+
+    desktop_config = desktop_config_dir()
+    if not include_notion:
+        notion_context = {}
+    elif desktop_config is not None:
+        notion_context = load_safe_notion_project_context(
+            config_dir=desktop_config, now=now
+        )
+    else:
+        notion_context = load_safe_notion_project_context(now=now)
     notion_source_mode = str(getattr(notion_context, "source_mode", "live") or "live")
     notion_observed_at = getattr(notion_context, "observed_at", None)
     notion_context_carried_forward = False

@@ -52,6 +52,10 @@ def refresh(tmp_path, monkeypatch):
 
     def run_cli():
         assert desktop_refresh.desktop_staging_active()
+        assert (
+            desktop_refresh.desktop_config_dir()
+            == Path(desktop_refresh.__file__).resolve().parents[2] / "config"
+        )
         calls.append(sys.argv[1:])
         stage = Path(sys.argv[sys.argv.index("--output-dir") + 1])
         if sys.argv[1] == "report":
@@ -141,6 +145,7 @@ def test_full_stages_all_commands_before_publishing(refresh):
     assert {p.name for p in output.iterdir()} == desktop_refresh._SECURITY_INPUTS
     assert list(workspace.iterdir()) == []
     assert not desktop_refresh.desktop_staging_active()
+    assert desktop_refresh.desktop_config_dir() is None
 
 
 def test_existing_destination_stops_before_any_stage(refresh):
@@ -169,6 +174,7 @@ def test_unknown_handle_and_failure_do_not_publish(refresh, monkeypatch):
     assert not published
     assert list(workspace.iterdir()) == []
     assert not desktop_refresh.desktop_staging_active()
+    assert desktop_refresh.desktop_config_dir() is None
 
 
 @pytest.mark.parametrize("mode", ["other", "", "FULL"])

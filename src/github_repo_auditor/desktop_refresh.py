@@ -41,6 +41,16 @@ _PUBLICATION_EVIDENCE: ContextVar[
 ] = ContextVar("desktop_publication_evidence", default=None)
 
 
+_DESKTOP_CONFIG: ContextVar[Path | None] = ContextVar(
+    "desktop_checkout_config", default=None
+)
+
+
+def desktop_config_dir() -> Path | None:
+    """Return the checkout configuration only during a desktop refresh."""
+    return _DESKTOP_CONFIG.get()
+
+
 def desktop_staging_active() -> bool:
     return _STAGING.get() is not None
 
@@ -292,12 +302,14 @@ def _run_locked(fd, identity, handles, username, mode):
             tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]
         ] = []
         evidence_token = _PUBLICATION_EVIDENCE.set(records)
+        config_token = _DESKTOP_CONFIG.set(checkout / "config")
         try:
             for command in commands:
                 sys.argv = [original_argv[0], *command, "--output-dir", str(stage)]
                 cli.main()
         finally:
             sys.argv = original_argv
+            _DESKTOP_CONFIG.reset(config_token)
             _PUBLICATION_EVIDENCE.reset(evidence_token)
             _STAGING.reset(token)
         files: dict[str, bytes] = {}

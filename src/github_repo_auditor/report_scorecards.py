@@ -23,7 +23,14 @@ from github_repo_auditor.scorecards import (
 
 
 def apply_scorecards(report: AuditReport, args: Any) -> AuditReport:
-    scorecards_path = getattr(args, "scorecards", None) or DEFAULT_SCORECARDS_PATH
+    from github_repo_auditor.desktop_refresh import desktop_config_dir
+
+    desktop_config = desktop_config_dir()
+    scorecards_path = (
+        desktop_config / "scorecards.yaml"
+        if desktop_config is not None
+        else getattr(args, "scorecards", None) or DEFAULT_SCORECARDS_PATH
+    )
     scorecards_data = load_scorecards(Path(scorecards_path))
     repo_results, summary, programs = evaluate_scorecards_for_report(
         report, scorecards_data
