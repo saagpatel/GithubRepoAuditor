@@ -175,11 +175,20 @@ def build_input_envelope(
     notion_observed_at: str | None,
     security_coverage_metadata: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
+    from github_repo_auditor.desktop_config import (
+        desktop_config_bytes,
+        desktop_config_dir,
+    )
+
     resolved_catalog = Path(str(catalog_path or ""))
+    if desktop_config_dir() is not None:
+        catalog_bytes = desktop_config_bytes(resolved_catalog)
+    else:
+        catalog_bytes = (
+            resolved_catalog.read_bytes() if resolved_catalog.is_file() else None
+        )
     catalog_hash = (
-        hashlib.sha256(resolved_catalog.read_bytes()).hexdigest()
-        if resolved_catalog.is_file()
-        else None
+        hashlib.sha256(catalog_bytes).hexdigest() if catalog_bytes is not None else None
     )
     if not include_notion or notion_context_rows == 0:
         notion_mode = "unavailable"

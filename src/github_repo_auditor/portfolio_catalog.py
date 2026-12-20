@@ -57,6 +57,17 @@ def _declared_operating_path(entry: dict[str, Any]) -> str:
 
 
 def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
+    from github_repo_auditor.desktop_config import desktop_config_dir
+
+    result = _load_portfolio_catalog(path)
+    if desktop_config_dir() is not None and (
+        not result.get("exists") or result.get("errors")
+    ):
+        raise ValueError("Invalid desktop portfolio catalog.")
+    return result
+
+
+def _load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
     from github_repo_auditor.desktop_config import (
         desktop_config_bytes,
         desktop_config_dir,
@@ -79,6 +90,8 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
     try:
         import yaml
     except ImportError:
+        if desktop:
+            raise ValueError("Desktop configuration requires PyYAML.") from None
         return {
             "path": str(catalog_path),
             "exists": True,
@@ -120,7 +133,17 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
             if desktop
             else catalog_path.read_text(encoding="utf-8")
         )
-        loaded = yaml.load(raw, Loader=UniqueKeyLoader) or {}
+        loaded = yaml.load(raw, Loader=UniqueKeyLoader)
+        if desktop and (
+            not isinstance(loaded, dict)
+            or not {"defaults", "groups", "repos"} <= set(loaded)
+            or any(
+                not isinstance(loaded[key], dict)
+                for key in ("defaults", "groups", "repos")
+            )
+        ):
+            raise ValueError("Invalid desktop portfolio catalog schema.")
+        loaded = loaded or {}
     except UnicodeDecodeError as exc:
         return {
             "path": str(catalog_path),

@@ -100,7 +100,14 @@ class ExecutionResult:
 def _dirty_worktree(repo_path: Path, runner: CommandRunner) -> bool:
     from github_repo_auditor.desktop_queue_contract import active_contract
 
-    command = ["git", "--no-optional-locks", "status", "--porcelain"]
+    command = [
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+    ]
     if active_contract() is None:
         command = ["git", "status", "--porcelain"]
     result = runner(command, repo_path)

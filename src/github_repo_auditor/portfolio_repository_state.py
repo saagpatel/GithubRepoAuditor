@@ -501,8 +501,10 @@ def _unknown_result(
 
 
 def _git(path: Path, *args: str) -> str:
+    from github_repo_auditor.desktop_config import desktop_git_read_options
+
     return subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(path), *args],
+        ["git", *desktop_git_read_options(), "-C", str(path), *args],
         check=True,
         capture_output=True,
         text=True,

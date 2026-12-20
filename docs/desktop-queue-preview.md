@@ -21,6 +21,11 @@ inherited readable descriptors. On macOS provide handles for `audit-config.yaml`
 each handle against its named checkout file and parses the verified bytes. On
 Linux, omitting the map is supported only when a same-file reopen through
 `O_PATH` and `/proc/self/fd` is available. Other systems require handles.
+The required `audit-config.yaml` must contain a YAML mapping. The catalog must
+contain mapping-valued `defaults`, `groups`, and `repos` sections and pass the
+catalog validator. Its input digest is computed from the same verified bytes
+used by the parser. Desktop Git status reads disable optional locks and
+filesystem monitoring.
 
 Use the pinned output working directory with `--output-dir .`, the verified
 catalog and configuration paths, and `--execute-proposals`. A missing handle or

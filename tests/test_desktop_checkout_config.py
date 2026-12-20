@@ -1,6 +1,8 @@
 """Desktop configuration must come from its checkout, even with a conflicting cwd."""
 
+import hashlib
 import json
+import builtins
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -88,10 +90,18 @@ def test_macos_requires_matching_inherited_file_handles(tmp_path, monkeypatch):
         desktop_config.read_checkout_file(directory, catalog.name, required=True)
     with other.open("rb") as other_file, catalog.open("rb") as catalog_file:
         wrong, right = other_file.fileno(), catalog_file.fileno()
-        with pytest.raises(ValueError, match="Unverified"):
-            desktop_config.read_checkout_file(
-                directory, catalog.name, required=True, handles={catalog.name: wrong}
+        with monkeypatch.context() as guard:
+            guard.setattr(
+                "github_repo_auditor.file_observation.observe_regular_file",
+                lambda *args, **kwargs: pytest.fail("Unrelated descriptor was read"),
             )
+            with pytest.raises(ValueError, match="Unverified"):
+                desktop_config.read_checkout_file(
+                    directory,
+                    catalog.name,
+                    required=True,
+                    handles={catalog.name: wrong},
+                )
         assert (
             desktop_config.read_checkout_file(
                 directory, catalog.name, required=True, handles={catalog.name: right}
@@ -104,3 +114,64 @@ def test_macos_requires_matching_inherited_file_handles(tmp_path, monkeypatch):
             desktop_config.read_checkout_file(
                 directory, catalog.name, required=True, handles={catalog.name: right}
             )
+
+
+def test_snapshot_hashes_the_same_catalog_bytes_it_parsed(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    config.mkdir()
+    catalog = config / "portfolio-catalog.yaml"
+    original = b"defaults: {}\ngroups: {}\nrepos: {}\n"
+    catalog.write_bytes(original)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    def replace_after_parse(*args, **kwargs):
+        replacement = config / "replacement"
+        replacement.write_text("not: [valid YAML")
+        replacement.replace(catalog)
+        return []
+
+    monkeypatch.setattr(
+        portfolio_truth_reconcile, "discover_workspace_projects", replace_after_parse
+    )
+    monkeypatch.setattr(
+        portfolio_truth_reconcile, "_cataloged_supplementary_projects", lambda **k: []
+    )
+    with catalog.open("rb") as handle:
+        with desktop_config.desktop_checkout_config(
+            config, handles={catalog.name: handle.fileno()}
+        ):
+            result = portfolio_truth_reconcile.build_portfolio_truth_snapshot(
+                workspace_root=workspace,
+                catalog_path=catalog,
+                legacy_registry_path=workspace / "registry.md",
+                include_notion=False,
+            )
+    assert (
+        result.snapshot.inputs["catalog"]["sha256"]
+        == hashlib.sha256(original).hexdigest()
+    )
+    assert catalog.read_bytes() != original
+
+
+def test_desktop_catalog_requires_yaml_parser(tmp_path, monkeypatch):
+    from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
+
+    config = tmp_path / "config"
+    config.mkdir()
+    catalog = config / "portfolio-catalog.yaml"
+    catalog.write_text("defaults: {}\ngroups: {}\nrepos: {}\n")
+    real_import = builtins.__import__
+
+    def without_yaml(name, *args, **kwargs):
+        if name == "yaml":
+            raise ImportError("Synthetic missing parser")
+        return real_import(name, *args, **kwargs)
+
+    with catalog.open("rb") as handle:
+        with desktop_config.desktop_checkout_config(
+            config, handles={catalog.name: handle.fileno()}
+        ):
+            monkeypatch.setattr(builtins, "__import__", without_yaml)
+            with pytest.raises(ValueError, match="PyYAML"):
+                load_portfolio_catalog(catalog)

@@ -1262,8 +1262,10 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
 
 
 def _git_read(project_path: Path, *args: str) -> str:
+    from github_repo_auditor.desktop_config import desktop_git_read_options
+
     result = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(project_path), *args],
+        ["git", *desktop_git_read_options(), "-C", str(project_path), *args],
         capture_output=True,
         text=True,
         timeout=5,

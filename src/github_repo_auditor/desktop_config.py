@@ -66,9 +66,6 @@ def read_checkout_file(
         else:
             raise ValueError("A verified desktop configuration handle is required.")
         try:
-            from github_repo_auditor.file_observation import observe_regular_file
-
-            observation = observe_regular_file(fd, max_bytes=_MAX_CONFIG_BYTES)
             before = os.fstat(fd)
             if (
                 not stat.S_ISREG(before.st_mode)
@@ -77,6 +74,9 @@ def read_checkout_file(
                 or before.st_size > _MAX_CONFIG_BYTES
             ):
                 raise ValueError("Unverified desktop configuration file.")
+            from github_repo_auditor.file_observation import observe_regular_file
+
+            observation = observe_regular_file(fd, max_bytes=_MAX_CONFIG_BYTES)
             chunks = []
             remaining = _MAX_CONFIG_BYTES + 1
             while remaining:
@@ -107,6 +107,20 @@ def read_checkout_file(
         os.close(dir_fd)
 
 
+def validate_desktop_audit_config(raw: bytes | None) -> None:
+    """Validate the required audit configuration's YAML mapping."""
+    try:
+        import yaml
+    except ImportError as error:
+        raise ValueError("Desktop configuration requires PyYAML.") from error
+    try:
+        value = yaml.safe_load(raw) if raw is not None else None
+    except (yaml.YAMLError, UnicodeError) as error:
+        raise ValueError("Invalid desktop audit configuration.") from error
+    if not isinstance(value, dict):
+        raise ValueError("Invalid desktop audit configuration.")
+
+
 def desktop_config_bytes(path: Path) -> bytes | None:
     """Return the verified snapshot, never reopening a named config file."""
     files = _DESKTOP_FILES.get()
@@ -117,6 +131,14 @@ def desktop_config_bytes(path: Path) -> bytes | None:
 
 def desktop_config_dir() -> Path | None:
     return _DESKTOP_CONFIG.get()
+
+
+def desktop_git_read_options() -> list[str]:
+    """Avoid Git's optional writes and monitor activation during desktop reads."""
+    options = ["--no-optional-locks"]
+    if desktop_config_dir() is not None:
+        options.extend(["-c", "core.fsmonitor=false"])
+    return options
 
 
 @contextmanager

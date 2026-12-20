@@ -398,6 +398,23 @@ def test_desktop_cli_preview_uses_checkout_config_not_output_config(
         assert "checkoutalias" in contexts[0].notion_context
         assert "foreignalias" not in contexts[0].notion_context
         assert desktop_config.desktop_config_dir() is None
+        monkeypatch.setattr(
+            "github_repo_auditor.automation_workflow.execute_approved_proposals",
+            lambda **kwargs: pytest.fail("Invalid configuration reached the executor"),
+        )
+        for invalid in ("repos: [", "defaults: {}\ngroups: []\nrepos: {}\n"):
+            catalog.write_text(invalid)
+            monkeypatch.setattr(sys, "argv", argv)
+            with pytest.raises(SystemExit, match="Desktop preview refused"):
+                cli.main()
+            assert len(contexts) == 1
+        catalog.write_text("defaults: {}\ngroups: {}\nrepos: {}\n")
+        (checkout / "audit-config.yaml").write_text("invalid: [")
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit, match="Desktop preview refused"):
+            cli.main()
+        assert len(contexts) == 1
+        (checkout / "audit-config.yaml").write_text("{}")
         alias = config / "project-registry-overrides.json"
         alias.unlink()
         alias.symlink_to(output / "config" / alias.name)
@@ -441,6 +458,13 @@ def test_desktop_cli_does_not_refresh_any_git_index(
         )
 
     indexes = {}
+    git_entries = {}
+    monitor_invoked = tmp_path / "monitor-invoked"
+    monitor = tmp_path / "monitor-hook"
+    monitor.write_text(
+        f"#!/bin/sh\n/usr/bin/touch '{monitor_invoked}'\nprintf 'token\\0/\\0'\n"
+    )
+    monitor.chmod(0o700)
     for name in ("repo", "unrelated"):
         repo = workspace / name
         repo.mkdir()
@@ -464,6 +488,8 @@ def test_desktop_cli_does_not_refresh_any_git_index(
         os.utime(tracked, ns=(stamp, stamp))
         index = repo / ".git" / "index"
         indexes[index] = (index.read_bytes(), index.stat().st_mtime_ns)
+        git(repo, "config", "core.fsmonitor", str(monitor))
+        git_entries[repo] = set((repo / ".git").rglob("*"))
 
     checkout = tmp_path / "checkout"
     (checkout / "config").mkdir(parents=True)
@@ -518,5 +544,11 @@ def test_desktop_cli_does_not_refresh_any_git_index(
         for index, (content, mtime) in indexes.items():
             assert index.read_bytes() == content
             assert index.stat().st_mtime_ns == mtime
+        assert not monitor_invoked.exists()
+        for repo, entries in git_entries.items():
+            assert set((repo / ".git").rglob("*")) == entries
+        # Positive control proves the configured monitor is actually callable.
+        git(workspace / "repo", "status", "--porcelain")
+        assert monitor_invoked.exists()
     finally:
         os.close(fd)

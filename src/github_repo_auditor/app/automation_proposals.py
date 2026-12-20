@@ -21,7 +21,10 @@ def _desktop_checkout_root() -> Path:
 
 def _desktop_preview_catalog(args) -> tuple[Path, Path]:
     """Require the catalog and configuration locations owned by this checkout."""
-    from github_repo_auditor.desktop_config import read_checkout_file
+    from github_repo_auditor.desktop_config import (
+        read_checkout_file,
+        validate_desktop_audit_config,
+    )
     from github_repo_auditor.desktop_queue_contract import active_contract
 
     checkout = _desktop_checkout_root()
@@ -38,11 +41,13 @@ def _desktop_preview_catalog(args) -> tuple[Path, Path]:
     ):
         raise ValueError("Verified checkout catalog and configuration are required.")
     contract = active_contract()
-    read_checkout_file(
-        checkout,
-        "audit-config.yaml",
-        required=True,
-        handles=contract.config_fds if contract is not None else None,
+    validate_desktop_audit_config(
+        read_checkout_file(
+            checkout,
+            "audit-config.yaml",
+            required=True,
+            handles=contract.config_fds if contract is not None else None,
+        )
     )
     return catalog, config_dir
 
