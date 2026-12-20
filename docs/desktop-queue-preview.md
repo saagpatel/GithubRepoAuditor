@@ -57,3 +57,14 @@ lock in place. Unresolved journals block publication. The producer rechecks
 the input identities, timestamps, receipt freshness and checkout before
 the first visible rename. Linux can report preflight diagnostics but cannot
 publish desktop files.
+
+Give the child sole ownership of its open file descriptions after spawn.
+Keeping duplicates in the caller could leave the collector locked on
+cancellation. Use fresh dedicated handles for each launch. Both publishers
+refuse to proceed while a desktop transaction is pending.
+
+A desktop refresh requires a fresh security receipt at entry and publication.
+Scorecards and project aliases come from the verified checkout. A full
+refresh must produce new report and security burndown outputs before truth
+publication. A skipped stage or counts-only security input cannot establish
+success. Changes to the supported input set require a new refresh.
