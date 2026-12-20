@@ -82,6 +82,7 @@ def validate_truth_snapshot(
     *,
     security_max_age_hours: int = 24,
     allow_synthetic_security_matrix: bool = False,
+    recorded_paths_only: bool = False,
 ) -> None:
     if security_max_age_hours <= 0:
         raise ValueError("Security max age hours must be positive.")
@@ -261,6 +262,7 @@ def validate_truth_snapshot(
             key,
             snapshot.generated_at,
             security_max_age_hours,
+            recorded_paths_only=recorded_paths_only,
         )
         security_admission = derive_security_admission(project.security.to_dict())
         expected_risk, expected_attention = build_project_decision(
@@ -1226,6 +1228,8 @@ def _validate_repository_state(
     project_key: str,
     generated_at: datetime,
     security_max_age_hours: int,
+    *,
+    recorded_paths_only: bool = False,
 ) -> None:
     if not isinstance(repository_state, Mapping):
         raise ValueError(f"Repository state for {project_key} must be an object.")
@@ -1270,6 +1274,7 @@ def _validate_repository_state(
         expected_remote=expected_remote,
         project_key=project_key,
         generated_at=generated_at,
+        recorded_paths_only=recorded_paths_only,
     )
 
 
@@ -1279,6 +1284,7 @@ def _validate_repository_state_shape(
     expected_remote: dict[str, Any],
     project_key: str,
     generated_at: datetime,
+    recorded_paths_only: bool = False,
 ) -> None:
     checkout_authority_key = (
         {"checkout_authority"} if "checkout_authority" in repository_state else set()
@@ -1356,7 +1362,9 @@ def _validate_repository_state_shape(
     for index, worktree in enumerate(worktrees):
         _validate_worktree(worktree, project_key=project_key, index=index)
     paths = [worktree["path"] for worktree in worktrees]
-    if len({_path_identity(path) for path in paths}) != len(paths):
+    if len(
+        {_path_identity(path, recorded_only=recorded_paths_only) for path in paths}
+    ) != len(paths):
         raise ValueError(f"Repository worktree paths for {project_key} are duplicated.")
 
     topology = repository_state.get("topology")
@@ -1376,7 +1384,10 @@ def _validate_repository_state_shape(
         raise ValueError(f"Repository topology kind for {project_key} is invalid.")
     _require_repository_keys(topology, topology_keys, project_key, "topology")
     configured_path = topology.get("configured_path")
-    if not any(_same_repository_path(configured_path, path) for path in paths):
+    if not any(
+        _same_repository_path(configured_path, path, recorded_only=recorded_paths_only)
+        for path in paths
+    ):
         raise ValueError(
             f"Repository configured path for {project_key} is not a worktree."
         )
@@ -1410,6 +1421,7 @@ def _validate_repository_state_shape(
             worktrees,
             configured_path=str(configured_path),
             project_key=project_key,
+            recorded_paths_only=recorded_paths_only,
         )
 
     selection = topology.get("selection")
@@ -1445,7 +1457,9 @@ def _validate_repository_state_shape(
     configured = next(
         item
         for item in worktrees
-        if _same_repository_path(item["path"], configured_path)
+        if _same_repository_path(
+            item["path"], configured_path, recorded_only=recorded_paths_only
+        )
     )
     if configured.get("state") != "observed":
         raise ValueError(
@@ -1709,6 +1723,7 @@ def _validate_coordinator(
     *,
     configured_path: str,
     project_key: str,
+    recorded_paths_only: bool = False,
 ) -> None:
     if not isinstance(value, Mapping):
         raise ValueError(f"Repository coordinator for {project_key} is invalid.")
@@ -1722,7 +1737,9 @@ def _validate_coordinator(
         item
         for item in worktrees
         if item.get("state") == "coordinator"
-        and _same_repository_path(item.get("path"), configured_path)
+        and _same_repository_path(
+            item.get("path"), configured_path, recorded_only=recorded_paths_only
+        )
     ]
     if len(matching) != 1:
         raise ValueError(f"Repository coordinator for {project_key} is inconsistent.")
@@ -1790,7 +1807,7 @@ def _optional_git_branch(value: Any) -> bool:
     return value is None or _valid_git_branch(value)
 
 
-def _path_identity(value: str) -> str:
+def _path_identity(value: str, *, recorded_only: bool = False) -> str:
     """Identity for comparing a recorded worktree path.
 
     A worktree outside the observed workspace is recorded as an opaque label such as
@@ -1806,14 +1823,30 @@ def _path_identity(value: str) -> str:
     bare traceback with no indication that a placeholder had been mistaken for a path.
     """
     candidate = Path(value)
+    if recorded_only:
+        # The recorded form cannot prove filesystem aliases. Refuse ambiguous
+        # spellings instead of resolving them against the reader's machine.
+        if candidate.is_absolute():
+            if (
+                value.startswith("//")
+                or str(candidate) != value
+                or ".." in candidate.parts
+            ):
+                raise ValueError("Recorded worktree path is not canonical.")
+        elif re.fullmatch(r"external-worktree(?:-[1-9][0-9]*)?", value) is None:
+            raise ValueError("Recorded worktree path is unsupported.")
+        return value
     return str(candidate.resolve()) if candidate.is_absolute() else value
 
 
-def _same_repository_path(left: Any, right: Any) -> bool:
+def _same_repository_path(
+    left: Any, right: Any, *, recorded_only: bool = False
+) -> bool:
     return (
         isinstance(left, str)
         and isinstance(right, str)
-        and _path_identity(left) == _path_identity(right)
+        and _path_identity(left, recorded_only=recorded_only)
+        == _path_identity(right, recorded_only=recorded_only)
     )
 
 

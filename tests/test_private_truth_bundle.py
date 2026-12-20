@@ -1,12 +1,19 @@
 """Focused synthetic tests for the in-memory private truth bundle reader."""
 
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
 import socket
 import subprocess
 
 import pytest
 
+from github_repo_auditor.github_security_coverage import (
+    GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+    _provider_result,
+    _remote_repository_result,
+)
 from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
 from github_repo_auditor.portfolio_truth_render import (
     render_portfolio_report_markdown,
@@ -75,7 +82,29 @@ def test_rejects_registry_repository_misattribution(bundle):
         entry for entry in registry["entries"] if entry["source"] == "auditor"
     )
     auditor["repo_full_name"] = "example/beta"
-    with pytest.raises(ValueError, match="project identity"):
+    with pytest.raises(ValueError, match="identity"):
+        read_private_truth_bundle(payload, registry, registry_md, report_md)
+
+
+@pytest.mark.parametrize("field", ["supp_key", "repo_full_name"])
+def test_registry_requires_exact_identity_fields(bundle, field):
+    payload, registry, registry_md, report_md = deepcopy(bundle)
+    auditor = next(
+        entry for entry in registry["entries"] if entry["source"] == "auditor"
+    )
+    if field == "supp_key":
+        auditor[field] = "supp:Beta"
+    else:
+        del auditor[field]
+    with pytest.raises(ValueError, match="registry"):
+        read_private_truth_bundle(payload, registry, registry_md, report_md)
+
+
+def test_boolean_is_not_a_numeric_rollup(bundle):
+    payload, registry, registry_md, report_md = deepcopy(bundle)
+    assert payload["rollups"]["security"]["total_open_secrets"] == 0
+    payload["rollups"]["security"]["total_open_secrets"] = False
+    with pytest.raises(ValueError, match="canonical reconstruction"):
         read_private_truth_bundle(payload, registry, registry_md, report_md)
 
 
@@ -117,3 +146,148 @@ def test_rejects_markdown_from_another_snapshot(bundle, artifact):
         )
     with pytest.raises(ValueError, match="Markdown"):
         read_private_truth_bundle(payload, registry, registry_md, report_md)
+
+
+@pytest.fixture
+def observed_bundle(tmp_path, monkeypatch):
+    """Build a private snapshot using only a disposable local Git repository."""
+
+    def no_external(*args, **kwargs):
+        raise AssertionError("External access is disabled in this fixture.")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_external)
+    monkeypatch.setattr(socket.socket, "connect", no_external)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    workspace = tmp_path / "workspace"
+    project = workspace / "Alpha"
+    project.mkdir(parents=True)
+    (project / "README.md").write_text("# Alpha\n")
+    (project / "CLAUDE.md").write_text(
+        "# Alpha Context\n\n## What This Project Is\n"
+        "A synthetic product repository.\n\n## Current State\n"
+        "Active development.\n\n## Stack\nTypeScript.\n\n"
+        "## How To Run\nRun the local test suite.\n\n"
+        "## Known Risks\nSynthetic fixture.\n\n## Next Recommended Move\nReview tests.\n"
+    )
+    for args in (
+        ["init", "-b", "main"],
+        ["add", "README.md"],
+        [
+            "-c",
+            "user.name=Tests",
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+        ["remote", "add", "origin", "https://github.com/example/Alpha.git"],
+    ):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "repos:\n  Alpha:\n    lifecycle_state: active\n"
+        "    intended_disposition: maintain\n    category: commercial\n"
+        "    owner: test\n    tool_provenance: claude-code\n"
+    )
+    legacy = tmp_path / "registry.md"
+    legacy.write_text("# Project Registry\n")
+    now = datetime(2026, 1, 2, 12, tzinfo=timezone.utc)
+    observed = now - timedelta(hours=30)
+    security = {
+        "example/Alpha": {
+            "receipt_schema_version": GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+            "receipt_state": "fresh",
+            "source_produced_at": observed.isoformat(),
+            "cohort_member": True,
+            "cohort_policy": "portfolio-default-attention-v1",
+            "providers": {
+                name: _provider_result(
+                    name, state="not_requested", reason="fixture_not_requested"
+                )
+                for name in ("dependabot", "code_scanning", "secret_scanning")
+            },
+            "repository": _remote_repository_result(
+                state="observed",
+                observed_at=observed.isoformat(),
+                default_branch="main",
+                head_sha=head,
+                archived=False,
+            ),
+        }
+    }
+    metadata = {
+        "source_id": "github-security-coverage-receipt",
+        "schema_version": GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+        "produced_at": observed.isoformat(),
+        "state": "fresh",
+        "age_hours": 30.0,
+        "producer_commit": "a" * 40,
+        "cohort_policy": "portfolio-default-attention-v1",
+        "cohort_repository_count": 1,
+        "path": str(tmp_path / "security.json"),
+        "receipt_id": "sha256:" + "c" * 64,
+        "content_sha256": "d" * 64,
+    }
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        legacy_registry_path=legacy,
+        include_notion=False,
+        now=now,
+        security_alerts_by_name=security,
+        security_coverage_metadata=metadata,
+    ).snapshot
+    payload = snapshot.to_dict()
+    registry = build_project_registry(payload, generated_at=snapshot.generated_at)
+    return (
+        payload,
+        registry,
+        render_registry_markdown(snapshot),
+        render_portfolio_report_markdown(snapshot, "portfolio-truth-latest.json"),
+    )
+
+
+def test_observed_worktree_uses_only_recorded_paths_and_matching_freshness(
+    observed_bundle, monkeypatch
+):
+    payload, registry, registry_md, report_md = observed_bundle
+    assert payload["projects"][0]["repository_state"]["state"] == "observed"
+
+    def no_resolve(*args, **kwargs):
+        raise AssertionError(
+            "Filesystem resolution is forbidden during bundle reading."
+        )
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(Path, "resolve", no_resolve)
+        snapshot = read_private_truth_bundle(
+            payload, registry, registry_md, report_md, security_max_age_hours=48
+        )
+        assert snapshot.projects
+        with pytest.raises(ValueError, match="freshness window"):
+            read_private_truth_bundle(
+                payload, registry, registry_md, report_md, security_max_age_hours=24
+            )
+
+
+def test_ambiguous_recorded_worktree_path_is_refused(observed_bundle):
+    payload, registry, registry_md, report_md = deepcopy(observed_bundle)
+    worktree = payload["projects"][0]["repository_state"]["worktrees"][0]
+    worktree["path"] += "/../Alpha"
+    with pytest.raises(ValueError, match="Recorded worktree path"):
+        read_private_truth_bundle(
+            payload, registry, registry_md, report_md, security_max_age_hours=48
+        )
