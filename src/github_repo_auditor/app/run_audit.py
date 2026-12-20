@@ -1147,15 +1147,20 @@ def _write_report_outputs(
     md_path = write_markdown_report(report, output_dir, diff_data=diff_dict)
     pcc_path = write_pcc_export(report, output_dir)
     raw_path = write_raw_metadata(report, output_dir)
-    warehouse_path = write_warehouse_snapshot(report, output_dir, json_path)
+    from github_repo_auditor.desktop_refresh import desktop_staging_active
+
+    warehouse_report = (
+        Path.cwd() / json_path.name if desktop_staging_active() else json_path
+    )
+    warehouse_path = write_warehouse_snapshot(report, output_dir, warehouse_report)
 
     # ── Semantic reindex (Arc F S3.1) ──────────────────────────────────
     if getattr(args, "reindex", False) or getattr(args, "reindex_force", False):
         _maybe_run_reindex(report, warehouse_path, args)
 
-    if archive and write_json:
+    if archive and write_json and not desktop_staging_active():
         archive_report(json_path)
-    if save_fingerprint_data:
+    if save_fingerprint_data and not desktop_staging_active():
         save_fingerprints(
             report_data["audits"], output_dir / ".audit-fingerprints.json"
         )
