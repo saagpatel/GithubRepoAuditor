@@ -3,6 +3,7 @@
 import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 from pathlib import Path
 
@@ -28,11 +29,12 @@ def output(tmp_path, monkeypatch):
     return directory
 
 
-def test_read_limits_and_no_mutation(output):
+@pytest.mark.parametrize("pinned", [False, True])
+def test_read_limits_and_no_mutation(output, pinned):
     report = output / "report.json"
     report.write_bytes(b"abc")
     before = sorted(output.iterdir())
-    with refresh.pin_refresh_directory(identity(output)):
+    with refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext():
         assert refresh.publication_exists(Path("report.json"))
         assert not refresh.publication_exists(Path("missing"))
         assert refresh.publication_read(Path("report.json"), max_bytes=3) == b"abc"
@@ -47,8 +49,9 @@ def test_read_limits_and_no_mutation(output):
     assert not (output.parent / "home" / ".ghra-private-retention").exists()
 
 
-@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory"])
-def test_rejects_linked_and_nonregular_files(output, kind):
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory", "fifo"])
+def test_rejects_linked_and_nonregular_files(output, kind, pinned):
     original = output / "original"
     original.write_bytes(b"safe")
     target = output / "target"
@@ -56,14 +59,62 @@ def test_rejects_linked_and_nonregular_files(output, kind):
         target.symlink_to(original)
     elif kind == "hardlink":
         target.hardlink_to(original)
-    else:
+    elif kind == "directory":
         target.mkdir()
-    with refresh.pin_refresh_directory(identity(output)):
-        with pytest.raises((ValueError, OSError)):
-            refresh.publication_exists(Path("target"))
+    else:
+        os.mkfifo(target)
+    with refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext():
+        if pinned:
+            with pytest.raises((ValueError, OSError)):
+                refresh.publication_exists(Path("target"))
         with pytest.raises((ValueError, OSError)):
             refresh.publication_read(Path("target"))
     assert original.read_bytes() == b"safe"
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_fifo_is_rejected_before_open(output, monkeypatch, pinned):
+    os.mkfifo(output / "fifo")
+    original_open = os.open
+
+    def forbid_fifo_open(name, *args, **kwargs):
+        if Path(name).name == "fifo":
+            pytest.fail("opened a FIFO before rejecting it")
+        return original_open(name, *args, **kwargs)
+
+    with refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext():
+        monkeypatch.setattr(os, "open", forbid_fifo_open)
+        with pytest.raises(ValueError, match="nonregular"):
+            refresh.publication_read(Path("fifo"))
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("change", ["replace", "remove"])
+def test_open_rechecks_observed_leaf(output, monkeypatch, pinned, change):
+    target = output / "report"
+    target.write_bytes(b"original")
+    replacement = output / "replacement"
+    replacement.write_bytes(b"original")
+    original_open = os.open
+    seen_flags = []
+
+    def change_before_open(name, flags, *args, **kwargs):
+        if Path(name).name == "report":
+            seen_flags.append(flags)
+            if change == "replace":
+                replacement.replace(target)
+            else:
+                target.unlink()
+        return original_open(name, flags, *args, **kwargs)
+
+    with refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext():
+        monkeypatch.setattr(os, "open", change_before_open)
+        with pytest.raises(ValueError, match="changed before opening"):
+            refresh.publication_read(Path("report"))
+    assert len(seen_flags) == 1
+    assert seen_flags[0] & os.O_NOCTTY
+    assert seen_flags[0] & os.O_NONBLOCK
+    assert seen_flags[0] & os.O_NOFOLLOW
 
 
 def test_output_identity_and_substitution(output):

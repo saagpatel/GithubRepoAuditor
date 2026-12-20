@@ -297,16 +297,29 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
         raise ValueError("Publication size limit must be nonnegative.")
     limit = _MAX_READ_BYTES if max_bytes is None else min(max_bytes, _MAX_READ_BYTES)
     name, fd = publication_location(path)
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        opened = os.open(name, flags, **({"dir_fd": fd} if fd is not None else {}))
+        observed = os.stat(name, dir_fd=fd, follow_symlinks=False)
     except FileNotFoundError:
         if fd is not None:
             _verify_read_parent(path, name, fd)
         raise
+    _require_regular(observed)
+    if observed.st_size > limit:
+        raise ValueError("Bound refresh input exceeds its size limit.")
+    # Reject special files before opening, and verify again after open in case
+    # the named entry changed between stat and open.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        opened = os.open(name, flags, dir_fd=fd)
+    except FileNotFoundError as error:
+        if fd is not None:
+            _verify_read_parent(path, name, fd)
+        raise ValueError("Bound refresh input changed before opening.") from error
     try:
         info = os.fstat(opened)
         _require_regular(info)
+        if _read_identity(info) != _read_identity(observed):
+            raise ValueError("Bound refresh input changed before opening.")
         if info.st_size > limit:
             raise ValueError("Bound refresh input exceeds its size limit.")
         content = bytearray()
