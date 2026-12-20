@@ -126,6 +126,21 @@ def consume_desktop_arguments(argv: list[str]) -> list[str]:
         raise SystemExit("Invalid or unsupported desktop queue operation.") from error
 
 
+def parse_desktop_preview_arguments(argv: list[str]):
+    """Parse the already validated request without invoking general CLI dispatch."""
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("username")
+    parser.add_argument("--output-dir", required=True, choices=["."])
+    parser.add_argument("--catalog", required=True)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--execute-proposals", required=True, action="store_true")
+    args = parser.parse_args(argv)
+    args.apply = False
+    return args
+
+
 def active_contract() -> DesktopQueue | None:
     return _active.get()
 

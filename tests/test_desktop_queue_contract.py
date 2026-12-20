@@ -247,3 +247,40 @@ def test_desktop_cli_preview_uses_pinned_working_directory(tmp_path, monkeypatch
         assert desktop.active_contract() is None
     finally:
         os.close(fd)
+
+
+def test_cli_main_desktop_username_never_dispatches_server(tmp_path, monkeypatch):
+    from github_repo_auditor import cli
+
+    path, row, contract, fd = fixture_queue(tmp_path)
+    monkeypatch.chdir(path.parent)
+    bad = dict(contract, sha256="0" * 64)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "serve",
+            "--output-dir",
+            ".",
+            "--catalog",
+            "synthetic.yaml",
+            "--config",
+            "synthetic-config.yaml",
+            "--execute-proposals",
+            "--desktop-queue-contract",
+            json.dumps(bad),
+        ],
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Desktop preview entered general CLI dispatch")
+
+    monkeypatch.setattr(cli, "_run_serve_mode", forbidden)
+    monkeypatch.setattr(cli, "build_subcommand_parser", forbidden)
+    try:
+        with pytest.raises(SystemExit, match="Desktop preview refused"):
+            cli.main()
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == contract["sha256"]
+    finally:
+        os.close(fd)
