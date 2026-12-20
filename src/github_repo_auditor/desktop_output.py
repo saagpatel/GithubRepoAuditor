@@ -1,0 +1,305 @@
+"""Publish staged refresh artifacts using borrowed verified file handles.
+
+Displaced files and transaction journals are retained for manual cleanup.
+An unfinished transaction prevents further publication.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+from contextlib import contextmanager
+
+from github_repo_auditor.local_identity import (
+    _descriptor_identity,
+    valid_local_identity,
+)
+from github_repo_auditor.replacement_metadata import (
+    require_private_access,
+    require_replacement_mount,
+)
+
+_LIMIT = 512 * 1024 * 1024
+_PENDING = ".desktop-refresh-pending-"
+_RETAINED = ".desktop-refresh-retained-"
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,239}\Z")
+
+
+@contextmanager
+def pinned_output(fd: int, expected: object):
+    if not valid_local_identity(expected):
+        raise ValueError("Invalid desktop output identity.")
+    owned = os.dup(fd)
+    try:
+        if (
+            not stat.S_ISDIR(os.fstat(owned).st_mode)
+            or _descriptor_identity(owned) != expected
+        ):
+            raise ValueError("Desktop output identity changed.")
+        require_private_access(owned, directory=True, parent=True)
+        require_replacement_mount(owned)
+        yield owned
+    finally:
+        os.close(owned)
+
+
+def _digest(fd: int, limit: int = _LIMIT) -> str:
+    digest = hashlib.sha256()
+    offset = 0
+    while chunk := os.pread(fd, min(1024 * 1024, limit - offset + 1), offset):
+        offset += len(chunk)
+        if offset > limit:
+            raise ValueError("Desktop input exceeds the size limit.")
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        info.st_gid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_ctime_ns,
+    )
+
+
+def _verify_handle(parent: int, name: str, fd: int | None) -> None:
+    try:
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        if fd is None:
+            return
+        raise ValueError("Desktop output changed.") from None
+    if (
+        fd is None
+        or not stat.S_ISREG(named.st_mode)
+        or not stat.S_ISREG(os.fstat(fd).st_mode)
+    ):
+        raise ValueError("A verified regular-file handle is required.")
+    if _identity(named) != _identity(os.fstat(fd)):
+        raise ValueError("Desktop output changed.")
+
+
+def _validate_names(names) -> None:
+    if len(set(names)) != len(names) or any(
+        not isinstance(n, str) or not _NAME.fullmatch(n) for n in names
+    ):
+        raise ValueError("Invalid desktop artifact names.")
+
+
+def _retained_size(parent: int) -> int:
+    size = 0
+    for name in os.listdir(parent):
+        if name.startswith(_PENDING):
+            raise ValueError(
+                "Unresolved desktop refresh requires manual reconciliation."
+            )
+        if not name.startswith(_RETAINED):
+            continue
+        directory = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+        )
+        try:
+            require_private_access(directory, directory=True)
+            for leaf in os.listdir(directory):
+                info = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Invalid retained desktop artifact.")
+                size += info.st_size
+        finally:
+            os.close(directory)
+    return size
+
+
+def _rename(
+    source_dir: int, source: str, destination_dir: int, destination: str, flag: int
+) -> None:
+    if sys.platform != "darwin":
+        raise OSError("Verified desktop publication requires macOS.")
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = getattr(libc, "renameatx_np", None)
+    if call is None:
+        raise OSError("Verified desktop publication is unavailable.")
+    call.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    call.restype = ctypes.c_int
+    if call(
+        source_dir, os.fsencode(source), destination_dir, os.fsencode(destination), flag
+    ):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def read_desktop_files(
+    output_fd: int, identity: object, handles: dict[str, int | None]
+) -> tuple[dict[str, bytes], dict[str, str | None]]:
+    """Read only already verified, caller-owned regular-file handles."""
+    _validate_names(handles)
+    with pinned_output(output_fd, identity) as parent:
+        fcntl.flock(parent, fcntl.LOCK_EX)
+        try:
+            _retained_size(parent)
+            data: dict[str, bytes] = {}
+            expected: dict[str, str | None] = {}
+            total = 0
+            for name, fd in handles.items():
+                _verify_handle(parent, name, fd)
+                if fd is None:
+                    expected[name] = None
+                    continue
+                before = os.fstat(fd)
+                if before.st_size > _LIMIT - total:
+                    raise ValueError("Desktop input exceeds the size limit.")
+                chunks = []
+                offset = 0
+                while chunk := os.pread(
+                    fd, min(1024 * 1024, _LIMIT - total - offset + 1), offset
+                ):
+                    offset += len(chunk)
+                    if total + offset > _LIMIT:
+                        raise ValueError("Desktop input exceeds the size limit.")
+                    chunks.append(chunk)
+                _verify_handle(parent, name, fd)
+                if _identity(before) != _identity(os.fstat(fd)):
+                    raise ValueError("Desktop input changed while reading.")
+                content = b"".join(chunks)
+                total += len(content)
+                data[name] = content
+                expected[name] = hashlib.sha256(content).hexdigest()
+            return data, expected
+        finally:
+            fcntl.flock(parent, fcntl.LOCK_UN)
+
+
+def _record(journal: int, data: dict) -> None:
+    payload = (json.dumps(data, sort_keys=True) + "\n").encode()
+    with os.fdopen(os.dup(journal), "ab", buffering=0) as stream:
+        stream.write(payload)
+    os.fsync(journal)
+
+
+def preflight_desktop_files(
+    output_fd: int, identity: object, handles: dict[str, int | None]
+) -> None:
+    """Check supported storage and all borrowed handles before staging."""
+    _validate_names(handles)
+    if sys.platform != "darwin" or not hasattr(ctypes.CDLL(None), "renameatx_np"):
+        raise OSError("Verified desktop publication requires macOS rename support.")
+    with pinned_output(output_fd, identity) as parent:
+        fcntl.flock(parent, fcntl.LOCK_EX)
+        try:
+            if _retained_size(parent) >= _LIMIT:
+                raise ValueError("Desktop retention limit requires manual cleanup.")
+            for name, fd in handles.items():
+                _verify_handle(parent, name, fd)
+        finally:
+            fcntl.flock(parent, fcntl.LOCK_UN)
+
+
+def publish_desktop_files(
+    output_fd: int,
+    identity: object,
+    files: dict[str, bytes],
+    expected: dict[str, str | None],
+    handles: dict[str, int | None],
+) -> None:
+    """Publish only new files. Existing outputs require manual handling.
+
+    An incomplete transaction blocks subsequent writes. Each rename is
+    exclusive, and a partial publication retains its journal and staged files.
+    """
+    _validate_names(files)
+    if (
+        not files
+        or set(files) != set(expected)
+        or not set(files).issubset(handles)
+        or any(not isinstance(b, bytes) for b in files.values())
+    ):
+        raise ValueError("Invalid desktop refresh artifacts.")
+    if any(expected[name] is not None or handles[name] is not None for name in files):
+        raise ValueError("Existing desktop outputs require manual handling.")
+    preflight_desktop_files(output_fd, identity, handles)
+    with pinned_output(output_fd, identity) as parent:
+        fcntl.flock(parent, fcntl.LOCK_EX)
+        try:
+            retained = _retained_size(parent)
+            if retained + sum(map(len, files.values())) > _LIMIT:
+                raise ValueError("Desktop retention limit requires manual cleanup.")
+            for name in files:
+                _verify_handle(parent, name, None)
+            token = secrets.token_hex(16)
+            pending = _PENDING + token
+            os.mkdir(pending, mode=0o700, dir_fd=parent)
+            os.fsync(parent)
+            transaction = os.open(
+                pending, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+            )
+            try:
+                require_private_access(transaction, directory=True)
+                journal = os.open(
+                    "journal.jsonl",
+                    os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=transaction,
+                )
+                try:
+                    _record(
+                        journal,
+                        {
+                            "state": "pending",
+                            "identity": identity,
+                            "expected": expected,
+                        },
+                    )
+                    os.fsync(transaction)
+                    staged = {}
+                    for index, (leaf, content) in enumerate(files.items()):
+                        stage = f"file-{index}"
+                        fd = os.open(
+                            stage,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600,
+                            dir_fd=transaction,
+                        )
+                        try:
+                            with os.fdopen(os.dup(fd), "wb") as stream:
+                                stream.write(content)
+                                stream.flush()
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        staged[leaf] = stage
+                    os.fsync(transaction)
+                    for leaf, stage in staged.items():
+                        _verify_handle(parent, leaf, None)
+                        _record(
+                            journal,
+                            {"state": "publishing", "name": leaf, "stage": stage},
+                        )
+                        _rename(transaction, stage, parent, leaf, 4)  # RENAME_EXCL
+                        os.fsync(parent)
+                        os.fsync(transaction)
+                    _record(journal, {"state": "complete"})
+                finally:
+                    os.close(journal)
+                _rename(parent, pending, parent, _RETAINED + token, 4)
+                os.fsync(parent)
+            finally:
+                os.close(transaction)
+        finally:
+            fcntl.flock(parent, fcntl.LOCK_UN)

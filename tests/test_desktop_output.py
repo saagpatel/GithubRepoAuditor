@@ -1,0 +1,135 @@
+"""Synthetic tests for pinned desktop output publication."""
+
+import hashlib
+import os
+import sys
+
+import pytest
+
+from github_repo_auditor import desktop_output as output
+from github_repo_auditor.local_identity import _descriptor_identity
+
+
+@pytest.fixture
+def directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(output, "require_private_access", lambda *a, **k: None)
+    monkeypatch.setattr(output, "require_replacement_mount", lambda *a, **k: None)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            identity = _descriptor_identity(fd)
+        except ValueError:
+            pytest.skip("Directory birth identity unavailable")
+        yield tmp_path, fd, identity
+    finally:
+        os.close(fd)
+
+
+def test_snapshot_is_pinned_after_directory_rename(directory):
+    path, fd, identity = directory
+    (path / "sample.json").write_bytes(b"original")
+    original = os.open(path / "sample.json", os.O_RDONLY)
+    moved = path.with_name(path.name + "-moved")
+    path.rename(moved)
+    path.mkdir()
+    (path / "sample.json").write_bytes(b"replacement")
+    try:
+        data, hashes = output.read_desktop_files(
+            fd, identity, {"sample.json": original, "missing.json": None}
+        )
+        assert data == {"sample.json": b"original"}
+        assert hashes == {
+            "sample.json": hashlib.sha256(b"original").hexdigest(),
+            "missing.json": None,
+        }
+    finally:
+        os.close(original)
+        (path / "sample.json").unlink()
+        path.rmdir()
+        moved.rename(path)
+
+
+def test_rejects_changed_identity_and_unsafe_names(directory):
+    _, fd, identity = directory
+    with pytest.raises(ValueError, match="identity"):
+        output.read_desktop_files(fd, dict(identity, inode="1"), {"sample.json": None})
+    with pytest.raises(ValueError, match="names"):
+        output.read_desktop_files(fd, identity, {"../sample.json": None})
+
+
+def test_requires_verified_handle_before_publication(directory):
+    path, fd, identity = directory
+    (path / "sample.json").write_bytes(b"new")
+    with pytest.raises(ValueError, match="verified regular"):
+        output.publish_desktop_files(
+            fd,
+            identity,
+            {"sample.json": b"x"},
+            {"sample.json": None},
+            {"sample.json": None},
+        )
+    assert not list(path.glob(".desktop-refresh-*"))
+    (path / "alias.json").symlink_to(path / "sample.json")
+    with pytest.raises(ValueError):
+        output.read_desktop_files(fd, identity, {"alias.json": None})
+
+
+def test_unresolved_journal_blocks_reads_and_writes(directory):
+    path, fd, identity = directory
+    (path / ".desktop-refresh-pending-fixture").mkdir(mode=0o700)
+    with pytest.raises(ValueError, match="reconciliation"):
+        output.read_desktop_files(fd, identity, {"sample.json": None})
+    with pytest.raises(ValueError, match="reconciliation"):
+        output.publish_desktop_files(
+            fd,
+            identity,
+            {"sample.json": b"x"},
+            {"sample.json": None},
+            {"sample.json": None},
+        )
+    assert not (path / "sample.json").exists()
+
+
+def test_retention_limit_preflight(directory, monkeypatch):
+    path, fd, identity = directory
+    monkeypatch.setattr(output, "_LIMIT", 4)
+    with pytest.raises(ValueError, match="limit"):
+        output.publish_desktop_files(
+            fd,
+            identity,
+            {"sample.json": b"12345"},
+            {"sample.json": None},
+            {"sample.json": None},
+        )
+    assert not list(path.glob(".desktop-refresh-*"))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
+def test_native_publish_new_and_replace_retains_original(directory):
+    path, fd, identity = directory
+    try:
+        from github_repo_auditor.replacement_metadata import require_replacement_mount
+
+        require_replacement_mount(fd)
+    except OSError as error:
+        pytest.skip(str(error))
+    output.publish_desktop_files(
+        fd,
+        identity,
+        {"sample.json": b"one"},
+        {"sample.json": None},
+        {"sample.json": None},
+    )
+    original = os.open(path / "sample.json", os.O_RDONLY)
+    try:
+        with pytest.raises(ValueError, match="manual handling"):
+            output.publish_desktop_files(
+                fd,
+                identity,
+                {"sample.json": b"two"},
+                {"sample.json": hashlib.sha256(b"one").hexdigest()},
+                {"sample.json": original},
+            )
+    finally:
+        os.close(original)
+    assert (path / "sample.json").read_bytes() == b"one"

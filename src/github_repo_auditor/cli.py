@@ -2137,6 +2137,22 @@ def _run_pr_head_evidence_mode(args) -> None:
 # ── Main entry point ──────────────────────────────────────────────────
 def main() -> None:
     raw_argv = sys.argv[1:]
+    if raw_argv and raw_argv[0] in {
+        "--desktop-output-identity",
+        "--desktop-output-protocol",
+        "--desktop-refresh-mode",
+    }:
+        from github_repo_auditor.desktop_refresh import run_desktop_refresh
+
+        run_desktop_refresh(raw_argv)
+        return
+
+    if "--desktop-queue-contract" in raw_argv or raw_argv == [
+        "--desktop-queue-protocol"
+    ]:
+        from github_repo_auditor.desktop_queue_contract import consume_desktop_arguments
+
+        raw_argv = consume_desktop_arguments(raw_argv)
 
     # This local-only command must not construct the legacy parser because its
     # global token default may consult `gh auth token`.
@@ -2184,7 +2200,11 @@ def main() -> None:
         # Legacy flat form (--serve, --help, or no args) — use legacy parser.
         # Call with no argument so it reads sys.argv itself; this keeps
         # monkeypatched FakeParser objects in tests working unchanged.
-        args = legacy_parser.parse_args()
+        args = (
+            legacy_parser.parse_args(raw_argv)
+            if raw_argv != sys.argv[1:]
+            else legacy_parser.parse_args()
+        )
         parser = legacy_parser
         is_legacy = False  # --serve / --help / empty: not a deprecated invocation
 
