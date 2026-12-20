@@ -1759,3 +1759,165 @@ def test_parent_sync_failure_withholds_completion_and_can_retry(
         assert (stage.parent / "complete.json").exists()
     assert target.read_bytes() == b"new"
     assert stage.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("operation", ["exclusive", "exchange", "retirement"])
+def test_pending_effect_protects_target_across_pins(
+    tmp_path, monkeypatch, replacement_backend, operation
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("Target")
+    if operation != "exclusive":
+        target.write_bytes(b"old")
+    complete = refresh._complete_retention
+
+    def interrupt(_source):
+        raise OSError("completion interrupted")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if operation == "retirement":
+            evidence = refresh._bound_file_evidence(target)
+            with monkeypatch.context() as patch:
+                patch.setattr(refresh, "_complete_retention", interrupt)
+                with pytest.raises(refresh.RefreshOutputUncertain):
+                    refresh.retire_verified_publication(
+                        target,
+                        identity=evidence[0],
+                        access=evidence[1],
+                        digest=evidence[2],
+                    )
+            pending = next(vault().glob("*/payload"))
+        else:
+            pending = refresh.stage_refresh_bytes(target, b"first")
+            with monkeypatch.context() as patch:
+                patch.setattr(refresh, "_complete_retention", interrupt)
+                with pytest.raises(refresh.RefreshOutputUncertain):
+                    refresh.publication_replace(pending, target)
+    assert refresh._complete_retention is complete
+    assert not (pending.parent / "complete.json").exists()
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        # Independent targets remain usable while the interrupted one is held.
+        other = refresh.stage_refresh_bytes(Path("other"), b"other")
+        refresh.publication_replace(other, Path("other"))
+        for spelling in (target, Path("tARGET")):
+            second = refresh.stage_refresh_bytes(spelling, b"second")
+            with pytest.raises((ValueError, OSError)):
+                refresh.publication_replace(second, spelling)
+        refresh.finalize_retained_slot(
+            refresh.retained_slot_id(pending),
+            target=target,
+            role="retirement" if operation == "retirement" else "stage",
+            verify_authority=lambda: None,
+        )
+        assert (pending.parent / "complete.json").exists()
+        second = refresh.stage_refresh_bytes(target, b"second")
+        refresh.publication_replace(second, target)
+    assert target.read_bytes() == b"second"
+    assert Path("other").read_bytes() == b"other"
+
+
+def test_nested_workspace_target_can_complete_and_finalize(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "project-registry.md"
+    target.write_bytes(b"old")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.pin_refresh_workspace(workspace):
+            stage = refresh.stage_refresh_bytes(target, b"new")
+
+            def interrupt(_source):
+                raise OSError("completion interrupted")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(refresh, "_complete_retention", interrupt)
+                with pytest.raises(refresh.RefreshOutputUncertain):
+                    refresh.publication_replace(stage, target)
+            refresh.finalize_retained_slot(
+                refresh.retained_slot_id(stage),
+                target=target,
+                role="stage",
+                verify_authority=lambda: None,
+            )
+            assert (stage.parent / "complete.json").exists()
+    assert target.read_bytes() == b"new"
+
+
+def test_vault_home_cannot_be_inside_protected_directory_via_alias(
+    tmp_path, monkeypatch, replacement_backend
+):
+    output = tmp_path / "Checkout"
+    output.mkdir()
+    home = output / "home"
+    home.mkdir(mode=0o700)
+    alias = tmp_path / "cHECKOUT"
+    if not alias.exists() or not os.path.samefile(alias, output):
+        pytest.skip("Requires a case-insensitive filesystem")
+    monkeypatch.setattr(refresh, "_retention_home", lambda: alias / "home")
+    monkeypatch.chdir(output)
+    with refresh.pin_refresh_directory(identity(output)):
+        with pytest.raises(ValueError, match="outside protected"):
+            refresh.stage_refresh_bytes(Path("target"), b"candidate")
+    assert not (home / ".ghra-private-retention").exists()
+
+
+def test_vault_home_cannot_be_inside_protected_directory(
+    tmp_path, monkeypatch, replacement_backend
+):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(refresh, "_retention_home", lambda: home)
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError, match="outside protected"):
+            refresh.stage_refresh_bytes(Path("target"), b"candidate")
+    assert not (home / ".ghra-private-retention").exists()
+
+
+def test_unbound_writes_cannot_modify_vault_or_aliases(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+    source = tmp_path / "source"
+    source.write_bytes(b"replacement")
+    for protected in (stage, stage.parent / "record.json"):
+        original = protected.read_bytes()
+        alias = tmp_path / "alias"
+        alias.symlink_to(protected)
+        for destination in (protected, alias):
+            with pytest.raises(ValueError, match="Private retention"):
+                refresh.write_refresh_text(destination, "replacement")
+            with pytest.raises(ValueError, match="Private retention"):
+                refresh.publication_replace(source, destination)
+        alias.unlink()
+        os.link(protected, alias)
+        with pytest.raises(ValueError, match="Private retention"):
+            refresh.write_refresh_text(alias, "replacement")
+        with pytest.raises(ValueError, match="Private retention"):
+            refresh.publication_replace(source, alias)
+        alias.unlink()
+        assert protected.read_bytes() == original
+        assert source.read_bytes() == b"replacement"
+    ordinary = tmp_path / "ordinary"
+    refresh.write_refresh_text(ordinary, "ordinary")
+    refresh.publication_replace(source, ordinary)
+    assert ordinary.read_bytes() == b"replacement"
+
+
+@pytest.mark.parametrize("directory", ["vault", "slot"])
+def test_directory_attributes_block_further_reservations(
+    tmp_path, monkeypatch, replacement_backend, directory
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        protected = vault() if directory == "vault" else stage.parent
+        _set_test_attribute(protected, b"user.ghra-test", b"x" * 512)
+        with pytest.raises(ValueError, match="extended attributes"):
+            refresh.stage_refresh_bytes(Path("other"), b"other")
+        assert stage.read_bytes() == b"candidate"
+        assert len(list(vault().iterdir())) == 1

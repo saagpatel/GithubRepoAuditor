@@ -479,6 +479,104 @@ def _directory_identity(fd: int) -> list[int]:
     return [info.st_dev, info.st_ino, info.st_uid, info.st_mode]
 
 
+def _physical_directory_ancestors(fd: int) -> set[tuple[int, int]]:
+    """Walk physical parents from a borrowed directory descriptor."""
+    seen = set()
+
+    def visit(current):
+        info = os.fstat(current)
+        identity = (info.st_dev, info.st_ino)
+        if identity in seen or len(seen) >= 256:
+            raise ValueError("Directory ancestry is ambiguous or exceeds its limit.")
+        seen.add(identity)
+        parent = os.open(
+            "..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current
+        )
+        try:
+            if not os.path.samestat(info, os.fstat(parent)):
+                visit(parent)
+        finally:
+            os.close(parent)
+
+    visit(fd)
+    return seen
+
+
+def _require_clean_retention_directory(fd: int) -> None:
+    """Directory attributes cannot be charged to an individual retained file."""
+    from github_repo_auditor.replacement_metadata import _darwin_xattrs
+
+    if _darwin_xattrs(ctypes.CDLL(None, use_errno=True), fd):
+        raise ValueError(
+            "Private retention directories cannot contain extended attributes."
+        )
+
+
+def _guard_unbound_retention_target(path: Path) -> None:
+    """Keep unbound writes and moves outside the fixed private vault, including aliases."""
+    root = _retention_home() / ".ghra-private-retention"
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return
+    try:
+        info = os.fstat(root_fd)
+        root_identity = (info.st_dev, info.st_ino)
+        try:
+            leaf = path.stat()
+        except FileNotFoundError:
+            pass
+        else:
+            if (leaf.st_dev, leaf.st_ino) == root_identity:
+                raise ValueError("Private retention cannot be an unbound write target.")
+            # An unbound text write follows hard links as well as symlinks.
+            if leaf.st_nlink > 1 and stat.S_ISREG(leaf.st_mode):
+                for name in _retention_names(root_fd, RETENTION_MAX_SLOTS):
+                    if not _STAGE_NAME.fullmatch(name):
+                        continue
+                    slot_fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=root_fd,
+                    )
+                    try:
+                        for child in (
+                            "payload",
+                            "record.json",
+                            "binding.json",
+                            "intent.json",
+                            "complete.json",
+                        ):
+                            try:
+                                info = os.stat(
+                                    child, dir_fd=slot_fd, follow_symlinks=False
+                                )
+                            except FileNotFoundError:
+                                continue
+                            if os.path.samestat(leaf, info):
+                                raise ValueError(
+                                    "Private retention cannot be an unbound write target."
+                                )
+                    finally:
+                        os.close(slot_fd)
+        # A replace acts on the named leaf, while write_text can follow its symlink.
+        parents = {path.parent.resolve(strict=False), path.resolve(strict=False).parent}
+        for parent in parents:
+            try:
+                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            except FileNotFoundError:
+                continue
+            try:
+                if root_identity in _physical_directory_ancestors(fd):
+                    raise ValueError(
+                        "Private retention cannot be an unbound write target."
+                    )
+            finally:
+                os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
 def _retention_vault():
     """Pin the fixed private vault. Never follow links or adopt a changed root."""
     from github_repo_auditor.replacement_metadata import (
@@ -506,12 +604,42 @@ def _retention_vault():
             raise ValueError(
                 "Private retention requires canonical excluded directories."
             )
-        if root == path or root in path.parents or path in root.parents:
-            raise ValueError("Private retention must be outside protected directories.")
+
     home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         require_replacement_mount(home_fd)
         require_private_access(home_fd, directory=True, parent=True)
+        home_ancestors = _physical_directory_ancestors(home_fd)
+        excluded_ancestors = []
+        for path in excluded:
+            excluded_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(excluded_fd)
+                if (info.st_dev, info.st_ino) in home_ancestors:
+                    raise ValueError(
+                        "Private retention must be outside protected directories."
+                    )
+                excluded_ancestors.append(_physical_directory_ancestors(excluded_fd))
+            finally:
+                os.close(excluded_fd)
+        try:
+            existing_root = os.open(
+                root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd
+            )
+        except FileNotFoundError:
+            existing_root = None
+        if existing_root is not None:
+            try:
+                info = os.fstat(existing_root)
+                if any(
+                    (info.st_dev, info.st_ino) in ancestors
+                    for ancestors in excluded_ancestors
+                ):
+                    raise ValueError(
+                        "Private retention must be outside protected directories."
+                    )
+            finally:
+                os.close(existing_root)
         if os.fstat(home_fd).st_dev != os.fstat(output[1]).st_dev:
             raise ValueError("Private retention must share the output volume.")
         if (
@@ -532,6 +660,7 @@ def _retention_vault():
             try:
                 require_replacement_mount(fd)
                 require_private_access(fd, directory=True)
+                _require_clean_retention_directory(fd)
                 if os.fstat(fd).st_dev != os.fstat(
                     home_fd
                 ).st_dev or not os.path.samestat(
@@ -572,6 +701,7 @@ def _retention_vault():
         ):
             raise ValueError("Private retention root changed.")
         require_private_access(fd, directory=True)
+        _require_clean_retention_directory(fd)
         return root, fd
     finally:
         if home_fd is not None:
@@ -983,11 +1113,68 @@ def _prepared_retirement(target: Path, expected) -> Path | None:
 
 
 def _record_target_path(record: dict) -> Path:
+    """Use the matching pinned parent, including a workspace nested under output."""
     path = Path(record["target"])
     output = _REFRESH.get()
-    if output is not None and path.is_relative_to(output[0]):
-        return path.relative_to(output[0])
+    workspace = _WORKSPACE.get()
+    history = _HISTORY.get()
+    identity = record["target_parent_identity"]
+    if workspace is not None and _descriptor_identity(workspace[1]) == identity:
+        return workspace[0] / path.name
+    if output is not None and _descriptor_identity(output[1]) == identity:
+        return Path(path.name)
+    if history is not None and _descriptor_identity(history[0]) == identity:
+        return Path("history") / path.name
     return path
+
+
+def _require_target_unencumbered(target: Path) -> None:
+    """Refuse a second effect while an earlier transition needs reconciliation."""
+    from unicodedata import normalize
+
+    _, target_fd = publication_location(target)
+    if target_fd is None:
+        raise ValueError("A pinned publication target is required.")
+    identity = _descriptor_identity(target_fd)
+    name_key = normalize("NFD", Path(target).name).casefold()
+    root, root_fd = _retention_vault()
+    for name in _retention_names(root_fd, RETENTION_MAX_SLOTS):
+        if not _STAGE_NAME.fullmatch(name):
+            raise ValueError("Private retention contains an unrecognized entry.")
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        try:
+            record = _slot_record(fd, name)
+            if (
+                record["target_parent_identity"] != identity
+                or normalize("NFD", Path(record["target"]).name).casefold() != name_key
+            ):
+                continue
+            children = set(_retention_names(fd, 5))
+            slot_path = root / name
+            dirs = _STAGE_DIRS.get()
+            already_open = slot_path in dirs
+            try:
+                _validate_retained_slot(
+                    record["slot"], allow_prepared_retirement=True, inventory=True
+                )
+                if "complete.json" in children:
+                    continue
+                incoming = _read_retention_record(fd, "binding.json")["evidence"]
+                if record["role"] == "stage":
+                    prepared = _bound_file_evidence(slot_path / "payload") == tuple(
+                        incoming
+                    )
+                else:
+                    prepared = "payload" not in children and _record_target_evidence(
+                        record
+                    ) == tuple(incoming)
+                if not prepared:
+                    raise ValueError("An earlier publication requires reconciliation.")
+            finally:
+                if not already_open and slot_path in dirs:
+                    os.close(dirs.pop(slot_path))
+        finally:
+            os.close(fd)
 
 
 _UNAVAILABLE_TARGET = object()
@@ -1031,6 +1218,7 @@ def _retention_usage(root_fd: int) -> tuple[int, int]:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
         try:
             require_private_access(fd, directory=True)
+            _require_clean_retention_directory(fd)
             if not os.path.samestat(
                 os.stat(name, dir_fd=root_fd, follow_symlinks=False), os.fstat(fd)
             ):
@@ -1040,7 +1228,9 @@ def _retention_usage(root_fd: int) -> tuple[int, int]:
             dirs = _STAGE_DIRS.get()
             already_open = slot_path in dirs
             try:
-                _validate_retained_slot(record["slot"], allow_prepared_retirement=True)
+                _validate_retained_slot(
+                    record["slot"], allow_prepared_retirement=True, inventory=True
+                )
             finally:
                 if not already_open and slot_path in dirs:
                     os.close(dirs.pop(slot_path))
@@ -1123,6 +1313,7 @@ def _new_retention_slot(
         raise
     try:
         require_private_access(fd, directory=True)
+        _require_clean_retention_directory(fd)
         if not os.path.samestat(
             os.stat(name, dir_fd=root_fd, follow_symlinks=False), os.fstat(fd)
         ):
@@ -1174,6 +1365,7 @@ def _stage_directory(path: Path, *, create: bool = False) -> tuple[int, int, str
         )
     try:
         require_private_access(fd, directory=True)
+        _require_clean_retention_directory(fd)
         if not os.path.samestat(
             os.stat(path.name, dir_fd=root_fd, follow_symlinks=False), os.fstat(fd)
         ):
@@ -1771,6 +1963,7 @@ def stage_refresh_bytes(
 def write_refresh_text(path: Path, content: str) -> None:
     """Atomically replace a direct output child without following links."""
     if _REFRESH.get() is None:
+        _guard_unbound_retention_target(path)
         path.write_text(content, encoding="utf-8")
         return
     write_pinned_refresh_text(path, content)
@@ -2272,6 +2465,7 @@ def _verified_file_replace(
         verify_destination()
     record = _slot_record(_stage_directory(source.parent)[0], source.parent.name)
     _require_retention_target(record, target, private=True)
+    _require_target_unencumbered(target)
     replaced = False
     try:
         _rename_bound_stage(
@@ -2321,6 +2515,8 @@ def publication_replace(
     if _REFRESH.get() is None:
         if _STAGE_NAME.fullmatch(source.parent.name):
             raise ValueError("A pinned refresh is required for a private stage.")
+        _guard_unbound_retention_target(target)
+        _guard_unbound_retention_target(source)
         source.replace(target)
         return None
     staged = _STAGED.get()
@@ -2476,6 +2672,7 @@ def retire_verified_publication(
             verify_authority()
         record = _slot_record(private_fd, parked.parent.name)
         _require_retention_target(record, path, private=True)
+        _require_target_unencumbered(path)
         _rename_bound_stage(
             source_name, source_fd, parked.name, private_fd, exchange=False
         )
