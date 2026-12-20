@@ -1,0 +1,213 @@
+"""Verified producer, receipt and prior-truth evidence for desktop publication."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from github_repo_auditor.github_security_coverage import (
+    GITHUB_SECURITY_RECEIPT_FILENAME,
+)
+from github_repo_auditor.local_identity import _descriptor_identity
+
+if TYPE_CHECKING:
+    from github_repo_auditor.github_security_coverage import (
+        SecurityCoverageReceiptBinding,
+    )
+    from github_repo_auditor.producer_preflight import ProducerEvidence
+
+_SECURITY = GITHUB_SECURITY_RECEIPT_FILENAME
+
+
+def _load_desktop_preflight(
+    checkout: Path, receipt: Path, prior_truth: bytes
+) -> tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding]:
+    """Validate the single-use producer input and staged receipt before any command."""
+    from datetime import datetime, timezone
+
+    from github_repo_auditor.github_security_coverage import (
+        DEFAULT_MAX_COHORT_SIZE,
+        load_security_coverage_receipt,
+    )
+    from github_repo_auditor.producer_preflight import (
+        load_producer_evidence,
+        verify_evidence_still_current,
+    )
+
+    evidence_path = os.environ.get("GHRA_PRODUCER_EVIDENCE")
+    root_value = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
+    if not evidence_path or not root_value:
+        raise ValueError("Desktop refresh requires canonical producer evidence.")
+    root = Path(root_value).resolve()
+    producer = load_producer_evidence(Path(evidence_path))
+    if (
+        root != checkout
+        or producer.checkout_role != "portfolio-command-center"
+        or producer.repository.casefold() != "saagpatel/githubrepoauditor"
+        or producer.ref != "refs/remotes/origin/main"
+    ):
+        raise ValueError("Desktop refresh requires canonical producer evidence.")
+    verify_evidence_still_current(root, producer)
+    loaded = load_security_coverage_receipt(
+        receipt,
+        expected_cohort_count=None,
+        expected_producer_commit=producer.commit,
+        max_cohort_size=DEFAULT_MAX_COHORT_SIZE,
+        require_cohort_transition=True,
+        now=datetime.now(timezone.utc),
+    )
+    binding = loaded.binding()
+    if binding.receipt_state != "fresh":
+        raise ValueError("Desktop refresh requires a fresh security receipt.")
+    if not isinstance(loaded.transition, dict) or hashlib.sha256(
+        prior_truth
+    ).hexdigest() != loaded.transition.get("prior_truth_sha256"):
+        raise ValueError("Desktop prior truth does not match the security receipt.")
+    return root, producer, binding
+
+
+def verify_desktop_publication_evidence(
+    records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
+) -> None:
+    """Revalidate current producer and receipt at the final publication boundary."""
+    from github_repo_auditor.github_security_coverage import (
+        verified_security_coverage_receipt_binding,
+    )
+    from github_repo_auditor.producer_preflight import verify_evidence_still_current
+
+    if len(records) != 1:
+        raise ValueError(
+            "Desktop publication requires verified producer and receipt evidence."
+        )
+    root, producer, binding, entries = records[0]
+    if binding.receipt_state != "fresh":
+        raise ValueError("Desktop publication requires a fresh security receipt.")
+    verify_evidence_still_current(root, producer)
+    with verified_security_coverage_receipt_binding(binding) as loaded:
+        if (
+            loaded.receipt_state != "fresh"
+            or loaded.producer_commit != producer.commit
+            or loaded.entries_by_full_name != entries
+        ):
+            raise ValueError("Desktop security receipt evidence changed.")
+
+
+def _desktop_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _receipt_fingerprint(info: os.stat_result) -> tuple[int, ...]:
+    """Include change time to bind the original read even after mtime restoration."""
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def desktop_final_verifier(
+    records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
+    output_fd: int,
+    identity: object,
+    receipt_fd: int,
+    selected: Path,
+    receipt_bytes: bytes,
+    receipt_fingerprint: tuple[int, ...],
+) -> Callable[[], None]:
+    """Prepare the mandatory per-rename producer, receipt and location check."""
+    from github_repo_auditor.github_security_coverage import (
+        _parse_datetime,
+        validate_security_coverage_receipt,
+    )
+
+    if len(records) != 1:
+        raise ValueError("Desktop publication requires one verified receipt.")
+    root, producer, binding, entries = records[0]
+    if (
+        binding.receipt_state != "fresh"
+        or hashlib.sha256(receipt_bytes).hexdigest() != binding.content_sha256
+        or binding.max_age_hours <= 0
+    ):
+        raise ValueError("Desktop publication requires a fresh bound receipt.")
+    payload = json.loads(receipt_bytes)
+    produced = _parse_datetime(payload.get("produced_at"), field_name="produced_at")
+    # The canonical validator ages observed providers and repository metadata
+    # independently of the receipt. Bound the final clock read by those same
+    # deadlines, including time spent validating the receipt itself.
+    observations = [produced]
+    for entry in entries.values():
+        repository = entry["repository"]
+        if repository["state"] in {"observed", "partial"}:
+            observations.append(
+                _parse_datetime(
+                    repository["observed_at"], field_name="repository.observed_at"
+                )
+            )
+        for provider in entry["providers"].values():
+            if provider["state"] == "observed":
+                observations.append(
+                    _parse_datetime(
+                        provider["observed_at"], field_name="provider.observed_at"
+                    )
+                )
+    deadline = min(observations) + timedelta(hours=binding.max_age_hours)
+    if not selected.is_absolute():
+        raise ValueError("Desktop output path must be absolute.")
+
+    def check() -> None:
+        from github_repo_auditor.producer_preflight import verify_evidence_still_current
+
+        # Called after the final input scan and journal sync, for every rename.
+        verify_evidence_still_current(root, producer)
+        validated_at = _desktop_now()
+        loaded = validate_security_coverage_receipt(
+            payload,
+            max_age_hours=binding.max_age_hours,
+            expected_cohort_count=binding.expected_cohort_count,
+            expected_producer_commit=producer.commit,
+            max_cohort_size=binding.max_cohort_size,
+            require_cohort_transition=binding.require_cohort_transition,
+            now=validated_at,
+            source_path=binding.source_path,
+            content_sha256=binding.content_sha256,
+        )
+        if loaded.receipt_state != "fresh" or loaded.entries_by_full_name != entries:
+            raise ValueError(
+                "Desktop security receipt is no longer fresh or unchanged."
+            )
+        # The truth embeds this absolute path. A retained directory descriptor
+        # alone cannot establish that the path still names that directory.
+        if selected.resolve(strict=True) != selected:
+            raise ValueError("Desktop output location changed.")
+        current = os.open(selected, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if (
+                _descriptor_identity(current) != identity
+                or _descriptor_identity(output_fd) != identity
+            ):
+                raise ValueError("Desktop output location changed.")
+            named = os.stat(_SECURITY, dir_fd=current, follow_symlinks=False)
+            borrowed = os.fstat(receipt_fd)
+            if (
+                _receipt_fingerprint(named) != receipt_fingerprint
+                or _receipt_fingerprint(borrowed) != receipt_fingerprint
+            ):
+                raise ValueError("Desktop receipt location changed.")
+        finally:
+            os.close(current)
+        current = _desktop_now()
+        if current < validated_at or current > deadline:
+            raise ValueError("Desktop security receipt is no longer fresh.")
+
+    return check
