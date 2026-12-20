@@ -237,15 +237,21 @@ def _journal(transaction: int):
 def _staged_file(
     resources: ExitStack, transaction: int, stage: str, content: bytes
 ) -> int:
-    """Let the transaction own the stream before the first fallible write."""
+    """Close the writer locally and retain a duplicate for transaction verification."""
 
     def create(name, flags):
         return os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=transaction)
 
-    stream = resources.enter_context(open(stage, "x+b", buffering=0, opener=create))
-    fd = stream.fileno()
-    _write_all(fd, content)
-    return fd
+    with open(stage, "x+b", buffering=0, opener=create) as stream:
+        _write_all(stream.fileno(), content)
+        # Retain the same opened file through rename, without a second path lookup.
+        pinned = os.dup(stream.fileno())
+        try:
+            resources.callback(os.close, pinned)
+        except BaseException:
+            os.close(pinned)
+            raise
+        return pinned
 
 
 @contextmanager
