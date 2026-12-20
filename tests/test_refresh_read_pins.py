@@ -120,6 +120,27 @@ def test_read_rechecks_named_file(output, monkeypatch):
             refresh.publication_read(Path("report"))
 
 
+@pytest.mark.parametrize("present", [False, True])
+def test_exists_rechecks_parent_even_when_missing(output, monkeypatch, present):
+    if present:
+        (output / "report").write_bytes(b"first")
+    location = refresh.publication_location
+    calls = 0
+
+    def change_before_readback(path):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            output.rename(output.with_name("moved"))
+            output.mkdir()
+        return location(path)
+
+    with refresh.pin_refresh_directory(identity(output)):
+        monkeypatch.setattr(refresh, "publication_location", change_before_readback)
+        with pytest.raises(ValueError, match="identity changed"):
+            refresh.publication_exists(Path("report"))
+
+
 def test_scope_is_single_use_and_copy_cannot_access(output):
     scope = refresh.pin_refresh_directory(identity(output))
     with scope:

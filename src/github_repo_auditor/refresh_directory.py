@@ -239,9 +239,21 @@ def publication_exists(path: Path) -> bool:
     try:
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
     except FileNotFoundError:
+        _verify_read_parent(path, name, fd)
         return False
     _require_regular(info)
+    _verify_read_parent(path, name, fd)
     return True
+
+
+def _verify_read_parent(path: Path, name, fd: int) -> None:
+    current_name, current_fd = publication_location(path)
+    if (
+        current_name != name
+        or current_fd is None
+        or not os.path.samestat(os.fstat(fd), os.fstat(current_fd))
+    ):
+        raise ValueError("Bound refresh input parent changed.")
 
 
 def _read_identity(info):
@@ -249,7 +261,11 @@ def _read_identity(info):
 
 
 def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
-    """Read a bounded regular file and verify its named identity after reading."""
+    """Read a no-follow regular file, up to 512 MiB or the smaller requested limit.
+
+    This bound also applies without an active pin. Bound reads revalidate the
+    named entry and directory pins before returning.
+    """
     if max_bytes is not None and max_bytes < 0:
         raise ValueError("Publication size limit must be nonnegative.")
     limit = _MAX_READ_BYTES if max_bytes is None else min(max_bytes, _MAX_READ_BYTES)
