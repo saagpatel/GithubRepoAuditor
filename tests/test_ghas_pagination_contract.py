@@ -1,6 +1,8 @@
 """Synthetic checks for complete, repository-bound GHAS pagination."""
 
 from unittest.mock import Mock
+from types import SimpleNamespace
+import json
 
 import pytest
 import requests
@@ -112,3 +114,111 @@ def test_numbered_pages_cannot_switch_to_a_cursor():
     with pytest.raises(ValueError, match="inconsistent"):
         alerts._paginate(session, ENDPOINT, FILTERS)
     assert session.get.call_count == 2
+
+
+def test_repository_id_is_pinned_even_when_name_is_reassigned():
+    session = Mock(spec=requests.Session)
+    other = BASE + "/repositories/456/dependabot/alerts"
+    session.get.side_effect = [
+        response([{"number": 1}], link(ALIAS + "?page=2")),
+        response({"id": 123, "full_name": "example/project"}),
+        response([{"number": 2}], link(other + "?page=3")),
+    ]
+    with pytest.raises(ValueError, match="Mismatched alert repository"):
+        alerts._paginate(session, ENDPOINT, FILTERS)
+    assert session.get.call_count == 3
+
+
+def test_name_continuation_uses_pinned_repository_id():
+    session = Mock(spec=requests.Session)
+    session.get.side_effect = [
+        response([{"number": 1}], link(ALIAS + "?page=2")),
+        response({"id": 123, "full_name": "example/project"}),
+        response([{"number": 2}], link(ENDPOINT + "?page=3")),
+        response([{"number": 3}]),
+    ]
+    assert len(alerts._paginate(session, ENDPOINT, FILTERS)) == 3
+    assert session.get.call_args.args == (ALIAS,)
+
+
+def test_count_rejects_overlapping_alert_numbers(monkeypatch):
+    monkeypatch.setattr(alerts, "GITHUB_API_BASE_URL", BASE)
+    session = Mock(spec=requests.Session)
+    session.get.side_effect = [
+        response(
+            [{"number": 1, "security_advisory": {"severity": "high"}}],
+            link(ENDPOINT + "?page=2"),
+        ),
+        response([{"number": 1, "security_advisory": {"severity": "high"}}]),
+    ]
+    counts = alerts._fetch_dependabot_counts(session, "example", "project")
+    assert counts["available"] is False
+    assert session.get.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    ["; rel=next", '; type="application/json"; rel="next"', '; rel=next; title="a, b"'],
+)
+def test_valid_link_parameters(parameters):
+    session = Mock(spec=requests.Session)
+    session.get.side_effect = [
+        response([{"number": 1}], f"<{ENDPOINT}?page=2>{parameters}"),
+        response([{"number": 2}]),
+    ]
+    assert len(alerts._paginate(session, ENDPOINT, FILTERS)) == 2
+
+
+def test_detail_failure_propagates_to_burndown_and_cli(tmp_path, monkeypatch):
+    from github_repo_auditor.app.security_modes import run_security_burndown_mode
+    from github_repo_auditor.security_burndown import (
+        build_security_burndown,
+        render_burndown_markdown,
+    )
+
+    monkeypatch.setattr(alerts, "GITHUB_API_BASE_URL", BASE)
+    monkeypatch.setattr(details, "GITHUB_API_BASE_URL", BASE)
+    session = Mock(spec=requests.Session)
+    alert = {"number": 1, "security_advisory": {"severity": "high"}}
+    session.get.side_effect = [
+        response([alert]),
+        response([alert], link("https://other.example.test/alerts?page=2")),
+    ]
+    counts = alerts._fetch_dependabot_counts(session, "example", "project")
+    assert counts["available"] and counts["high"] == 1
+    complete = {}
+    rows = details.fetch_dependabot_details(
+        [{"metadata": {"name": "project", "full_name": "example/project"}}],
+        token="synthetic",
+        session=session,
+        completeness=complete,
+    )
+    data = {"project": {"dependabot": counts}}
+    details.attach_dependabot_details(data, rows, complete)
+    assert data["project"]["dependabot_details_complete"] is False
+    rendered = render_burndown_markdown(build_security_burndown(data))
+    assert "incomplete" in rendered and "— clear" not in rendered
+    (tmp_path / "ghas-alerts-example-2026-01-01.json").write_text(json.dumps(data))
+    with pytest.raises(SystemExit) as error:
+        run_security_burndown_mode(
+            SimpleNamespace(output_dir=str(tmp_path), username="example")
+        )
+    assert error.value.code == 1
+    output = next(tmp_path.glob("security-burndown-*.json"))
+    assert json.loads(output.read_text())["coverage_complete"] is False
+    assert "— clear" not in next(tmp_path.glob("security-burndown-*.md")).read_text()
+    assert session.get.call_count == 2
+
+
+def test_successful_ordinary_report_shape_is_unchanged():
+    data = {"project": {"dependabot": {"available": True}}}
+    rows = {
+        "project": [{"severity": "high", "first_patched_version_status": "available"}]
+    }
+    details.attach_dependabot_details(data, rows, {"project": True})
+    assert data == {
+        "project": {
+            "dependabot": {"available": True},
+            "dependabot_details": [{"severity": "high"}],
+        }
+    }

@@ -87,22 +87,37 @@ def _next_alert_link(response) -> str | None:
     if header:
         if not isinstance(header, str) or len(header) > 65536:
             raise ValueError("Invalid alert pagination header.")
-        entry = re.compile(r'[ \t]*<([^<>]*)>;[ \t]*rel="([^"]+)"[ \t]*')
+        token = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+        entry = re.compile(r"[ \t]*<([^<>\r\n]+)>[ \t]*")
+        parameter = re.compile(
+            rf';[ \t]*({token})[ \t]*=[ \t]*({token}|"(?:[^"\\\r\n]|\\.)*")[ \t]*'
+        )
         position = 0
         next_url = None
         while position < len(header):
             match = entry.match(header, position)
-            if (
-                not match
-                or not match[1]
-                or match[2] not in {"next", "prev", "first", "last"}
-            ):
+            if not match:
                 raise ValueError("Invalid alert pagination header.")
-            if match[2] == "next":
+            position = match.end()
+            relations = None
+            while position < len(header) and header[position] == ";":
+                param = parameter.match(header, position)
+                if not param:
+                    raise ValueError("Invalid alert pagination header.")
+                if param[1].casefold() == "rel":
+                    if relations is not None:
+                        raise ValueError("Duplicate alert relation.")
+                    value = param[2]
+                    if value.startswith('"'):
+                        value = re.sub(r"\\(.)", r"\1", value[1:-1])
+                    relations = value.casefold().split()
+                position = param.end()
+            if not relations:
+                raise ValueError("Missing alert relation.")
+            if relations and "next" in relations:
                 if next_url is not None:
                     raise ValueError("Duplicate alert continuation.")
                 next_url = match[1]
-            position = match.end()
             if position == len(header):
                 break
             if header[position] != "," or position + 1 == len(header):
@@ -209,6 +224,7 @@ def _paginate(
     pagination = None
     endpoint = _alert_endpoint(url)
     seen: set[tuple] = set()
+    alert_numbers: set[int] = set()
     alias_path = None
 
     while next_url:
@@ -238,12 +254,16 @@ def _paginate(
         if page_key in seen or len(seen) >= 1000:
             raise ValueError("Repeated or excessive alert pages.")
         if candidate[3] != endpoint[3] and candidate[3] != alias_path:
-            if not _verified_alert_alias(session, url, next_url):
+            if alias_path is not None or not _verified_alert_alias(
+                session, url, next_url
+            ):
                 raise ValueError("Mismatched alert repository.")
             alias_path = candidate[3]
         seen.add(page_key)
-        parsed = urlsplit(next_url)
-        request_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+        parsed = urlsplit(url)
+        request_url = urlunsplit(
+            (parsed.scheme, parsed.netloc, alias_path or endpoint[3], "", "")
+        )
         resp = session.get(
             request_url, params=current_params, timeout=30, allow_redirects=False
         )
@@ -253,6 +273,12 @@ def _paginate(
         page = resp.json()
         if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
             raise ValueError("Invalid alert page.")
+        for row in page:
+            if "number" in row:
+                number = row["number"]
+                if type(number) is not int or number <= 0 or number in alert_numbers:
+                    raise ValueError("Repeated or invalid alert number.")
+                alert_numbers.add(number)
         results.extend(page)
 
         next_url = _next_alert_link(resp)

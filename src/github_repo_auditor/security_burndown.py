@@ -36,14 +36,18 @@ class BurndownReport:
     distinct_advisories: int
     total_repo_instances: int  # sum of affected_repo_count across entries
     repos_touched: int  # distinct repos that appear in at least one entry
+    coverage_complete: bool = True
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "distinct_advisories": self.distinct_advisories,
             "total_repo_instances": self.total_repo_instances,
             "repos_touched": self.repos_touched,
             "entries": [e.to_dict() for e in self.entries],
         }
+        if not self.coverage_complete:
+            result["coverage_complete"] = False
+        return result
 
 
 # ── Severity ordering for ranking ──────────────────────────────────────────
@@ -76,9 +80,18 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
     """
     # advisory_key → {severity_set, repos_set, representative_detail}
     groups: dict[str | tuple, dict] = {}
+    coverage_complete = True
 
     for repo_name, repo_data in ghas_data.items():
+        if not isinstance(repo_data, dict):
+            coverage_complete = False
+            continue
         details = repo_data.get("dependabot_details")
+        if (
+            not isinstance(details, list)
+            or repo_data.get("dependabot_details_complete") is False
+        ):
+            coverage_complete = False
         if not isinstance(details, list):
             continue
 
@@ -146,6 +159,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
         distinct_advisories=len(entries),
         total_repo_instances=total_instances,
         repos_touched=len(all_repos_touched),
+        coverage_complete=coverage_complete,
     )
 
 
@@ -156,6 +170,12 @@ def render_burndown_markdown(report: BurndownReport) -> str:
     table of advisories.  When the report is empty, emits a clean-bill line.
     """
     lines: list[str] = ["# Security Burndown", ""]
+
+    if not report.coverage_complete:
+        lines.append("Coverage is incomplete. Some advisories could not be checked.")
+        if not report.entries:
+            return "\n".join(lines)
+        lines.append("")
 
     if not report.entries:
         lines.append("No fixable prod-reachable high/critical advisories — clear.")

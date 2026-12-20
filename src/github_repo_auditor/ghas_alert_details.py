@@ -28,6 +28,31 @@ from github_repo_auditor.ghas_alerts import (
 logger = logging.getLogger(__name__)
 
 
+def attach_dependabot_details(
+    ghas_data: dict[str, dict],
+    details: dict[str, list[dict]],
+    completeness: dict[str, bool],
+    *,
+    include_evidence: bool = False,
+) -> None:
+    """Preserve ordinary output on success and explicitly mark failed collections."""
+    for name, entry in ghas_data.items():
+        rows = details.get(name, [])
+        entry["dependabot_details"] = [
+            row
+            if include_evidence
+            else {
+                key: value
+                for key, value in row.items()
+                if key != "first_patched_version_status"
+            }
+            for row in rows
+        ]
+        complete = completeness.get(name) is True
+        if include_evidence or not complete:
+            entry["dependabot_details_complete"] = complete
+
+
 def _extract_detail(alert: dict) -> dict:
     """Extract the flat detail dict from one GitHub Dependabot alert API object."""
     advisory = alert.get("security_advisory") or {}
