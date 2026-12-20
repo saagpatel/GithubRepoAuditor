@@ -19,6 +19,12 @@ from github_repo_auditor.github_security_coverage import (
 )
 
 
+def _owned_collector_fd(path):
+    """Transfer the sole remaining description to the collector lease."""
+    with path.open("rb") as stream:
+        return os.dup(stream.fileno())
+
+
 def _synthetic_transition_receipt(
     path,
     *,
@@ -172,7 +178,7 @@ def final_evidence(tmp_path, monkeypatch):
     lock_path = output / desktop_evidence.SECURITY_LOCK
     lease = collector_scope.enter_context(
         desktop_evidence.desktop_collector_lease(
-            parent, identity, os.open(lock_path, os.O_RDONLY)
+            parent, identity, _owned_collector_fd(lock_path)
         )
     )
     monkeypatch.setattr(desktop_evidence, "_desktop_now", lambda: clock[0])
@@ -370,7 +376,7 @@ def test_collector_writer_intent_refuses_publication(final_evidence):
             with desktop_evidence.desktop_collector_lease(
                 final_evidence.parent,
                 final_evidence.identity,
-                os.open(final_evidence.lock_path, os.O_RDONLY),
+                _owned_collector_fd(final_evidence.lock_path),
             ):
                 pytest.fail("An active collector must block publication.")
         with pytest.raises(ValueError, match="lease has ended"):
@@ -412,7 +418,7 @@ def test_staged_receipt_cannot_be_the_original_file(final_evidence):
     try:
         identity = desktop_evidence._descriptor_identity(parent)
         with desktop_evidence.desktop_collector_lease(
-            parent, identity, os.open(lock, os.O_RDONLY)
+            parent, identity, _owned_collector_fd(lock)
         ) as lease:
             with pytest.raises(ValueError, match="must be distinct files"):
                 desktop_evidence.desktop_final_verifier(
