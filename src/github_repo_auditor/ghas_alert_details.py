@@ -62,9 +62,7 @@ def attach_dependabot_details(
         # A legacy reader cannot distinguish an explicit null patch from
         # missing data. Preserve that distinction with a completeness marker.
         needs_null_evidence = any(
-            row.get("first_patched_version_status") == "unavailable"
-            and row.get("severity") in ("critical", "high")
-            for row in rows
+            row.get("first_patched_version_status") == "unavailable" for row in rows
         )
         if include_evidence or not complete or needs_null_evidence:
             entry["dependabot_details_complete"] = complete

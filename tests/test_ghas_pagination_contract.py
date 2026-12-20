@@ -421,3 +421,68 @@ def test_legacy_saved_report_must_match_counts(tmp_path, high):
         run_security_burndown_mode(args)
     markdown = next(tmp_path.glob("security-burndown-*.md")).read_text()
     assert ("— clear" in markdown) is (high == 0)
+
+
+@pytest.mark.parametrize("severity", ["low", "medium"])
+@pytest.mark.parametrize(
+    "patch_value, expected_status, complete",
+    [
+        ({"identifier": "2.0"}, "available", True),
+        (None, "unavailable", True),
+        ({"identifier": ""}, "unknown", False),
+        ("2.0", "unknown", False),
+    ],
+)
+def test_lower_severity_patch_evidence_matches_desktop_contract(
+    monkeypatch, severity, patch_value, expected_status, complete
+):
+    monkeypatch.setattr(details, "GITHUB_API_BASE_URL", BASE)
+    session = Mock(spec=requests.Session)
+    session.get.return_value = response(
+        [
+            {
+                "number": 1,
+                "security_advisory": {"severity": severity},
+                "security_vulnerability": {"first_patched_version": patch_value},
+            }
+        ]
+    )
+    coverage = {}
+    rows = details.fetch_dependabot_details(
+        [{"metadata": {"name": "project", "full_name": "example/project"}}],
+        token="synthetic",
+        session=session,
+        completeness=coverage,
+    )
+    assert rows["project"][0]["first_patched_version_status"] == expected_status
+    assert coverage == {"project": complete}
+    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "available": True}
+    counts[severity] = 1
+    report = {"project": {"dependabot": counts}}
+    details.attach_dependabot_details(report, rows, coverage, include_evidence=True)
+    assert report["project"]["dependabot_details_complete"] is complete
+
+
+@pytest.mark.parametrize("severity", ["low", "medium"])
+@pytest.mark.parametrize(
+    "status, patch", [("available", None), ("unavailable", "2.0"), ("unknown", None)]
+)
+def test_contradictory_stored_lower_severity_pairs_are_incomplete(
+    severity, status, patch
+):
+    from github_repo_auditor.ghas_contract import dependabot_coverage_complete
+
+    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "available": True}
+    counts[severity] = 1
+    entry = {
+        "dependabot": counts,
+        "dependabot_details_complete": True,
+        "dependabot_details": [
+            {
+                "severity": severity,
+                "first_patched_version_status": status,
+                "first_patched_version": patch,
+            }
+        ],
+    }
+    assert not dependabot_coverage_complete(entry)

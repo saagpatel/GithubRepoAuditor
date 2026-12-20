@@ -18,13 +18,6 @@ def valid_dependabot_details(rows: object, *, legacy_complete: bool = False) -> 
             not isinstance(advisory, str) or advisory != advisory.strip()
         ):
             return False
-        if severity.lower() not in ("critical", "high"):
-            continue
-        if row.get("scope") not in ("runtime", "development") or any(
-            not isinstance(row.get(key), str) or not row[key].strip()
-            for key in ("package", "ecosystem")
-        ):
-            return False
         patch = row.get("first_patched_version")
         status = row.get("first_patched_version_status")
         if isinstance(patch, str) and patch.strip() and patch == patch.strip():
@@ -36,6 +29,14 @@ def valid_dependabot_details(rows: object, *, legacy_complete: bool = False) -> 
             and (
                 status == "unavailable"
                 or ("first_patched_version_status" not in row and legacy_complete)
+            )
+        ):
+            return False
+        if severity.lower() in ("critical", "high") and (
+            row.get("scope") not in ("runtime", "development")
+            or any(
+                not isinstance(row.get(key), str) or not row[key].strip()
+                for key in ("package", "ecosystem")
             )
         ):
             return False

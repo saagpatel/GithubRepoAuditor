@@ -69,10 +69,24 @@ def test_same_endpoint_pagination_on_configured_prefix(endpoint):
         response([{"number": 99}], link=next_url),
         response({"id": 123, "full_name": "example/project"}),
         response(
-            [{"number": 1, "security_advisory": {"severity": "low"}}],
+            [
+                {
+                    "number": 1,
+                    "security_advisory": {"severity": "low"},
+                    "security_vulnerability": {"first_patched_version": None},
+                }
+            ],
             link=alias + "?page=2",
         ),
-        response([{"number": 2, "security_advisory": {"severity": "low"}}]),
+        response(
+            [
+                {
+                    "number": 2,
+                    "security_advisory": {"severity": "low"},
+                    "security_vulnerability": {"first_patched_version": None},
+                }
+            ]
+        ),
     ]
     result, complete = fetch(session)
     assert complete == {"project": True}
