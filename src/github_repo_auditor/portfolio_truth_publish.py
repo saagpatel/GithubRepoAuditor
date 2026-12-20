@@ -296,6 +296,23 @@ def _portfolio_truth_publication_lock(latest_path: Path) -> Iterator[None]:
             ) from exc
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
+            # Both publishers share this mutex. Partial desktop publication
+            # requires reconciliation before ordinary recovery or writes.
+            from github_repo_auditor.desktop_output import PENDING_DESKTOP_PREFIX
+
+            try:
+                with os.scandir(latest_path.parent) as entries:
+                    if any(
+                        entry.name.startswith(PENDING_DESKTOP_PREFIX)
+                        for entry in entries
+                    ):
+                        raise PortfolioTruthPublishError(
+                            "An unresolved desktop publication requires manual reconciliation."
+                        )
+            except OSError as exc:
+                raise PortfolioTruthPublishError(
+                    "Cannot verify desktop publication state."
+                ) from exc
             yield
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
