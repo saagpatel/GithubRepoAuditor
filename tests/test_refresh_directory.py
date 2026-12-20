@@ -3323,3 +3323,126 @@ def test_history_post_mkdir_setup_failure_is_uncertain(
             with refresh.pin_refresh_history():
                 pytest.fail("History setup unexpectedly succeeded")
     assert Path("history").is_dir()
+
+
+def test_group_rejects_pending_later_target_before_allocating(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    first, second = Path("first"), Path("second")
+    first.write_bytes(b"first original")
+    second.write_bytes(b"second original")
+
+    def interrupt(_source):
+        raise OSError("completion interrupted")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(second)
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_complete_retention", interrupt)
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                refresh.retire_verified_publication(
+                    second, identity=evidence[0], access=evidence[1], digest=evidence[2]
+                )
+        slots = set(vault().iterdir())
+        with pytest.raises(ValueError, match="earlier publication"):
+            refresh.publish_refresh_outputs(
+                [(first, b"new first", None), (second, b"new second", None)]
+            )
+        assert set(vault().iterdir()) == slots
+    assert first.read_bytes() == b"first original"
+    assert not second.exists()
+
+
+@pytest.mark.parametrize("already_complete", [False, True])
+def test_finalization_requires_marker_after_last_callback(
+    tmp_path, monkeypatch, replacement_backend, already_complete
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(target, b"candidate")
+        slot = refresh.retained_slot_id(stage)
+        if already_complete:
+            refresh.publication_replace(stage, target)
+        else:
+
+            def interrupt(_source):
+                raise OSError("completion interrupted")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(refresh, "_complete_retention", interrupt)
+                with pytest.raises(refresh.RefreshOutputUncertain):
+                    refresh.publication_replace(stage, target)
+        marker = stage.parent / "complete.json"
+        calls = []
+
+        def authority():
+            calls.append(True)
+            if already_complete and len(calls) == 2:
+                marker.unlink()
+
+        complete = refresh._complete_retention
+
+        def remove_new_marker(source):
+            complete(source)
+            marker.unlink()
+
+        with monkeypatch.context() as patch:
+            if not already_complete:
+                patch.setattr(refresh, "_complete_retention", remove_new_marker)
+            with pytest.raises(ValueError, match="completion"):
+                refresh.finalize_retained_slot(
+                    slot, target=target, role="stage", verify_authority=authority
+                )
+        assert target.read_bytes() == b"candidate"
+        assert not marker.exists()
+        refresh.finalize_retained_slot(
+            slot, target=target, role="stage", verify_authority=lambda: None
+        )
+        assert marker.exists()
+
+
+def test_history_remembers_only_its_verified_creation(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.guard_refresh_report_outputs() as state:
+            with refresh.pin_refresh_history():
+                assert state[3] is not None
+            with refresh.pin_refresh_history():
+                assert refresh.refresh_history() is not None
+            Path("history").rename("old-history")
+            Path("history").mkdir()
+            with pytest.raises(ValueError, match="history directory changed"):
+                with refresh.pin_refresh_history():
+                    pytest.fail("Substituted history was accepted")
+
+
+def test_history_failed_sync_does_not_record_identity(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    parent = tmp_path.stat()
+    sync = os.fsync
+
+    def fail_parent(fd):
+        if os.path.samestat(os.fstat(fd), parent):
+            raise OSError("sync failed")
+        return sync(fd)
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.guard_refresh_report_outputs() as state:
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "fsync", fail_parent)
+                with pytest.raises(refresh.RefreshOutputUncertain):
+                    with refresh.pin_refresh_history():
+                        pytest.fail("Unsynchronized history was accepted")
+            assert state[3] is None
+            with pytest.raises(ValueError, match="history directory changed"):
+                with refresh.pin_refresh_history():
+                    pytest.fail("Unproven history was adopted")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.guard_refresh_report_outputs(), refresh.pin_refresh_history():
+            assert Path("history").is_dir()

@@ -546,8 +546,12 @@ def pin_refresh_history():
                 raise ValueError("Bound report history directory changed.")
             if state is not None and _history_children(fd) != state[5]:
                 raise ValueError("Bound report history children changed.")
-            token = _HISTORY.set((fd, _descriptor_identity(fd)))
+            identity = _descriptor_identity(fd)
+            token = _HISTORY.set((fd, identity))
             require_refresh_history()
+            if created and state is not None:
+                # Remember only the directory this scope created and verified.
+                state[3] = identity
     except BaseException as error:
         if token is not None:
             _HISTORY.reset(token)
@@ -1836,6 +1840,16 @@ def _validate_retained_slot(
     return path
 
 
+def _require_completed_retained_slot(slot_id: str, *, target: Path, role: str) -> Path:
+    """Require a durable completion marker, including after the final callback."""
+    path, state = _classify_retained_slot(
+        slot_id, target=target, role=role, sync_complete=True
+    )
+    if state != "complete":
+        raise ValueError("Private retention completion is missing or changed.")
+    return path
+
+
 def resolve_retained_slot(slot_id: str, *, target=None, role=None) -> Path:
     """Resolve a journal's logical slot only within the pinned, verified vault."""
     return _validate_retained_slot(slot_id, target=target, role=role)
@@ -1920,6 +1934,7 @@ def _complete_verified_retention(
     _complete_retention(source)
     if verify_effect() != (actual, installed):
         raise ValueError("Private retention transition changed during completion.")
+    _require_completed_retained_slot(slot, target=target, role=record["role"])
 
 
 def finalize_retained_slot(
@@ -1946,9 +1961,9 @@ def finalize_retained_slot(
             fd, root_fd, ("record.json", "binding.json", "intent.json", "complete.json")
         )
         verify_authority()
-        return _validate_retained_slot(slot_id, target=target, role=role)
+        return _require_completed_retained_slot(slot_id, target=target, role=role)
     _complete_verified_retention(path, target, verify_authority=verify_authority)
-    return _validate_retained_slot(slot_id, target=target, role=role)
+    return _require_completed_retained_slot(slot_id, target=target, role=role)
 
 
 def _remove_empty_stage_directory(directory: Path) -> None:
@@ -2883,6 +2898,8 @@ def publish_refresh_outputs(
         count, used = _retention_usage(root_fd)
         if count + len(keyed_outputs) > RETENTION_MAX_SLOTS:
             raise ValueError("Private retention capacity exceeded.")
+        for target, _, _ in keyed_outputs.values():
+            _require_target_unencumbered(target)
         for key, (target, _, _) in keyed_outputs.items():
             if key not in destinations:
                 destinations[key] = (target, _bound_file_evidence(target))
