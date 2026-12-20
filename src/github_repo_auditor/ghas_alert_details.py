@@ -21,8 +21,8 @@ import requests
 from github_repo_auditor.ghas_alerts import (
     _EXPECTED_UNAVAILABLE_STATUSES,
     GITHUB_API_BASE_URL,
-    _make_session,
     _paginate,
+    _make_session,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,9 +40,16 @@ def _extract_detail(alert: dict) -> dict:
     ).lower()
 
     first_patched: str | None = None
-    first_patched_obj = vulnerability.get("first_patched_version")
-    if isinstance(first_patched_obj, dict):
-        first_patched = first_patched_obj.get("identifier")
+    patch_status = "unknown"
+    if "first_patched_version" in vulnerability:
+        first_patched_obj = vulnerability["first_patched_version"]
+        if first_patched_obj is None:
+            patch_status = "unavailable"
+        elif isinstance(first_patched_obj, dict):
+            identifier = first_patched_obj.get("identifier")
+            if isinstance(identifier, str) and identifier.strip():
+                first_patched = identifier
+                patch_status = "available"
 
     return {
         "package": package.get("name"),
@@ -51,6 +58,7 @@ def _extract_detail(alert: dict) -> dict:
         "severity": severity_raw or None,
         "ghsa_id": advisory.get("ghsa_id"),
         "first_patched_version": first_patched,
+        "first_patched_version_status": patch_status,
         "manifest_path": dependency.get("manifest_path"),
     }
 
@@ -61,6 +69,7 @@ def fetch_dependabot_details(
     token: str | None = None,
     cache: object = None,
     session: requests.Session | None = None,
+    completeness: dict[str, bool] | None = None,
 ) -> dict[str, list[dict]]:
     """Fetch per-alert Dependabot detail for each repo, keyed by repo name.
 
@@ -92,7 +101,14 @@ def fetch_dependabot_details(
 
         try:
             alerts = _paginate(s, url, {"state": "open", "per_page": "100"})
-            results[repo_name] = [_extract_detail(a) for a in alerts]
+            rows = [_extract_detail(a) for a in alerts]
+            if completeness is None:
+                # Preserve the existing ordinary report schema.
+                for row in rows:
+                    row.pop("first_patched_version_status")
+            results[repo_name] = rows
+            if completeness is not None:
+                completeness[repo_name] = True
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
             if status not in _EXPECTED_UNAVAILABLE_STATUSES:
@@ -101,9 +117,13 @@ def fetch_dependabot_details(
                     "Dependabot detail fetch unavailable for a repo (best-effort)"
                 )
             results[repo_name] = []
+            if completeness is not None:
+                completeness[repo_name] = False
         except Exception:
             # Static message only — no interpolated values (CodeQL contract)
             logger.debug("Dependabot detail fetch failed for a repo (best-effort)")
             results[repo_name] = []
+            if completeness is not None:
+                completeness[repo_name] = False
 
     return results

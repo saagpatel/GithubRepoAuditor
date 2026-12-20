@@ -29,7 +29,7 @@ def _mock_session_get(responses: dict[str, object]) -> MagicMock:
     """Return a mock session whose .get() dispatches by URL prefix."""
     session = MagicMock(spec=requests.Session)
 
-    def _get(url: str, params=None, timeout=None):
+    def _get(url: str, params=None, timeout=None, allow_redirects=None):
         for key, body in responses.items():
             if key in url:
                 resp = MagicMock(spec=requests.Response)
@@ -182,7 +182,7 @@ class TestPagination:
         # accidentally match "dependabot" again on the second call.
         page2_url = "https://api.github.com/repos/octocat/paged-repo/dependabot/alerts?cursor=page2token"
 
-        def _get(url: str, params=None, timeout=None):
+        def _get(url: str, params=None, timeout=None, allow_redirects=None):
             resp = MagicMock(spec=requests.Response)
             resp.status_code = 200
             resp.raise_for_status = MagicMock()

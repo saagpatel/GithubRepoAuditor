@@ -25,6 +25,7 @@ import logging
 import os
 import sys
 from collections import defaultdict
+from urllib.parse import urlsplit
 
 import requests
 
@@ -57,6 +58,29 @@ _CODE_SCANNING_BUCKET: dict[str, str] = {
 }
 
 
+def _alert_endpoint(url: str) -> tuple[str, str, int, str]:
+    """Return the origin and exact alert path for a safe pagination URL."""
+    if (
+        not isinstance(url, str)
+        or any(c.isspace() or ord(c) < 32 for c in url)
+        or "\\" in url
+    ):
+        raise ValueError("Invalid alert page URL.")
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        raise ValueError("Invalid alert page URL.")
+    port = parsed.port
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return parsed.scheme, parsed.hostname, port, parsed.path
+
+
 def _paginate(
     session: requests.Session,
     url: str,
@@ -70,13 +94,23 @@ def _paginate(
     results: list[dict] = []
     next_url: str | None = url
     current_params = dict(params or {})
+    endpoint = _alert_endpoint(url)
+    seen: set[str] = set()
 
     while next_url:
-        resp = session.get(next_url, params=current_params, timeout=30)
+        if _alert_endpoint(next_url) != endpoint or next_url in seen:
+            raise ValueError("Mismatched or repeated alert page.")
+        seen.add(next_url)
+        resp = session.get(
+            next_url, params=current_params, timeout=30, allow_redirects=False
+        )
+        if isinstance(resp.status_code, int) and 300 <= resp.status_code < 400:
+            raise ValueError("Redirected alert page.")
         resp.raise_for_status()
         page = resp.json()
-        if isinstance(page, list):
-            results.extend(page)
+        if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
+            raise ValueError("Invalid alert page.")
+        results.extend(page)
 
         # After first page, params are baked into the next URL from Link header
         current_params = {}
