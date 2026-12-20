@@ -116,6 +116,14 @@ def _leased_scope(manager):
 def pin_refresh_directory(expected: str):
     """Pin the current directory without changing its contents."""
     identity = parse_output_identity(expected)
+    existing = _scope_get(_REFRESH)
+    if existing is not None:
+        require_refresh_directory()
+        require_refresh_workspace()
+        if identity != existing[2]:
+            raise ValueError("Refresh output directory identity changed.")
+        yield
+        return
     named = Path.cwd()
     fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     token = None
@@ -144,11 +152,15 @@ def require_refresh_directory() -> None:
     if pin is None:
         return
     named, fd, identity = pin
-    if (
-        _descriptor_identity(fd) != identity
-        or local_project_identity(str(named)) != identity
-        or not os.path.samestat(os.stat("."), os.fstat(fd))
-    ):
+    try:
+        valid = (
+            _descriptor_identity(fd) == identity
+            and local_project_identity(str(named)) == identity
+            and os.path.samestat(os.stat("."), os.fstat(fd))
+        )
+    except (OSError, ValueError) as error:
+        raise ValueError("Refresh output directory identity changed.") from error
+    if not valid:
         raise ValueError("Refresh output directory identity changed.")
 
 
@@ -160,6 +172,9 @@ def pin_refresh_workspace(path: Path, *, registry=None, report=None, legacy=None
         yield
         return
     require_refresh_directory()
+    existing = _scope_get(_WORKSPACE)
+    if existing is not None:
+        require_refresh_workspace()
     if not path.is_absolute() or str(path.resolve(strict=True)) != str(path):
         raise ValueError("Bound refresh requires a canonical workspace directory.")
     expected_registry = path / "project-registry.md"
@@ -170,6 +185,13 @@ def pin_refresh_workspace(path: Path, *, registry=None, report=None, legacy=None
         or (legacy is not None and legacy != expected_registry)
     ):
         raise ValueError("Bound refresh requires the standard workspace output paths.")
+    if existing is not None:
+        if path != existing[0]:
+            raise ValueError("A different refresh workspace is already pinned.")
+        publication_exists(expected_registry)
+        publication_exists(expected_report)
+        yield
+        return
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     token = None
     try:
@@ -195,11 +217,16 @@ def refresh_workspace():
 def require_refresh_workspace() -> None:
     pin = _scope_get(_WORKSPACE)
     if pin is not None:
+        require_refresh_directory()
         path, fd, identity = pin
-        if (
-            _descriptor_identity(fd) != identity
-            or local_project_identity(str(path)) != identity
-        ):
+        try:
+            valid = (
+                _descriptor_identity(fd) == identity
+                and local_project_identity(str(path)) == identity
+            )
+        except (OSError, ValueError) as error:
+            raise ValueError("Refresh workspace directory identity changed.") from error
+        if not valid:
             raise ValueError("Refresh workspace directory identity changed.")
 
 
@@ -271,7 +298,12 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
     limit = _MAX_READ_BYTES if max_bytes is None else min(max_bytes, _MAX_READ_BYTES)
     name, fd = publication_location(path)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    opened = os.open(name, flags, **({"dir_fd": fd} if fd is not None else {}))
+    try:
+        opened = os.open(name, flags, **({"dir_fd": fd} if fd is not None else {}))
+    except FileNotFoundError:
+        if fd is not None:
+            _verify_read_parent(path, name, fd)
+        raise
     try:
         info = os.fstat(opened)
         _require_regular(info)
@@ -292,14 +324,19 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
             raise ValueError("Bound refresh input parent changed.")
         if fd is not None and not os.path.samestat(os.fstat(fd), os.fstat(current_fd)):
             raise ValueError("Bound refresh input parent changed.")
-        named = os.stat(
-            current_name,
-            **(
-                {"dir_fd": current_fd, "follow_symlinks": False}
-                if current_fd is not None
-                else {"follow_symlinks": False}
-            ),
-        )
+        try:
+            named = os.stat(
+                current_name,
+                **(
+                    {"dir_fd": current_fd, "follow_symlinks": False}
+                    if current_fd is not None
+                    else {"follow_symlinks": False}
+                ),
+            )
+        except FileNotFoundError as error:
+            if fd is not None:
+                _verify_read_parent(path, name, fd)
+            raise ValueError("Bound refresh input changed during read.") from error
         _require_regular(named)
         if _read_identity(named) != _read_identity(after):
             raise ValueError("Bound refresh input changed or exceeded its size limit.")
