@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -361,6 +362,94 @@ def test_read_rechecks_named_file(output, monkeypatch):
         monkeypatch.setattr(refresh, "publication_location", change_before_readback)
         with pytest.raises(ValueError, match="input changed"):
             read_fixture(Path("report"))
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("result", ["short", "long", "empty-long"])
+def test_read_requires_exact_verified_size(output, monkeypatch, pinned, result):
+    target = output / "report"
+    target.write_bytes(b"" if result == "empty-long" else b"abc")
+    requests = []
+
+    def inconsistent_read(fd, count, offset):
+        requests.append((count, offset))
+        if result == "short":
+            return b"a" if offset == 0 else b""
+        return (b"x" * count) if offset == 0 else b""
+
+    with refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext():
+        with target.open("rb") as stream:
+            monkeypatch.setattr(os, "pread", inconsistent_read)
+            with pytest.raises(ValueError, match="input changed"):
+                refresh.publication_read(Path("report"), readable_fd=stream.fileno())
+    size = target.stat().st_size
+    assert requests
+    assert all(0 < count <= size + 1 - offset for count, offset in requests)
+
+
+def test_workspace_change_stops_before_next_read(output, monkeypatch):
+    workspace = output.parent / "workspace"
+    workspace.mkdir()
+    target = workspace / "project-registry.md"
+    target.write_bytes(b"x" * (1024 * 1024 + 1))
+    original_pread = os.pread
+    requests = []
+
+    def move_after_first_read(fd, count, offset):
+        requests.append((count, offset))
+        chunk = original_pread(fd, count, offset)
+        if len(requests) == 1:
+            workspace.rename(workspace.with_name("moved-workspace"))
+            workspace.mkdir()
+        return chunk
+
+    with refresh.pin_refresh_directory(identity(output)):
+        with refresh.pin_refresh_workspace(workspace):
+            with target.open("rb") as stream:
+                monkeypatch.setattr(os, "pread", move_after_first_read)
+                with pytest.raises(
+                    ValueError, match="workspace directory identity changed"
+                ):
+                    refresh.publication_read(target, readable_fd=stream.fileno())
+    assert len(requests) == 1
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux native procfs")
+def test_linux_read_uses_calling_thread_descriptor_table(output):
+    target = output / "report"
+    target.write_bytes(b"verified")
+    program = """
+import ctypes, errno, sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from github_repo_auditor.refresh_directory import publication_read
+
+def worker():
+    libc = ctypes.CDLL(None, use_errno=True)
+    unshare = libc.unshare
+    unshare.argtypes = (ctypes.c_int,)
+    unshare.restype = ctypes.c_int
+    if unshare(0x400) != 0:  # CLONE_FILES
+        error = ctypes.get_errno()
+        if error in (errno.EPERM, errno.EACCES, errno.ENOSYS, errno.EINVAL):
+            return 77
+        raise OSError(error, 'unshare failed')
+    assert publication_read(Path(sys.argv[1])) == b'verified'
+    return 0
+
+with ThreadPoolExecutor(max_workers=1) as executor:
+    sys.exit(executor.submit(worker).result(timeout=10))
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", program, str(target)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if result.returncode == 77:
+        pytest.skip("Kernel or container disallows unshare(CLONE_FILES)")
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("present", [False, True])

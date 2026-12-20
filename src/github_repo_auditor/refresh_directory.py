@@ -347,16 +347,20 @@ def _require_linux_procfs(fd: int) -> None:
 
 
 def _open_proc_readable(path_fd: int) -> int:
-    """Reopen a held Linux O_PATH object through the kernel's procfs."""
+    """Reopen a held Linux O_PATH object through the calling thread's procfs."""
     proc_fd = os.open(
         "/proc", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     )
     try:
         _require_linux_procfs(proc_fd)
-        if os.readlink("self", dir_fd=proc_fd) != str(os.getpid()):
-            raise OSError("Verified procfs process directory is unavailable.")
+        native_id = getattr(threading, "get_native_id", None)
+        if native_id is None:
+            raise OSError("Verified procfs thread directory is unavailable.")
+        thread_path = f"{os.getpid()}/task/{native_id()}"
+        if os.readlink("thread-self", dir_fd=proc_fd) != thread_path:
+            raise OSError("Verified procfs thread directory is unavailable.")
         descriptors = os.open(
-            f"{os.getpid()}/fd",
+            f"{thread_path}/fd",
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             dir_fd=proc_fd,
         )
@@ -443,15 +447,23 @@ def publication_read(
             raise ValueError("Bound refresh input exceeds its size limit.")
         _verify_named_read(path, name, fd, info)
         content = bytearray()
-        while len(content) <= limit:
+        while len(content) <= info.st_size:
             chunk = os.pread(
-                opened, min(1024 * 1024, limit + 1 - len(content)), len(content)
+                opened, min(1024 * 1024, info.st_size + 1 - len(content)), len(content)
             )
+            if _read_identity(os.fstat(opened)) != _read_identity(info):
+                raise ValueError("Bound refresh input changed during read.")
+            _verify_named_read(path, name, fd, info)
             if not chunk:
                 break
+            if len(chunk) > info.st_size + 1 - len(content):
+                raise ValueError("Bound refresh input size changed during read.")
             content.extend(chunk)
         after = os.fstat(opened)
-        if _read_identity(info) != _read_identity(after) or len(content) > limit:
+        if (
+            _read_identity(info) != _read_identity(after)
+            or len(content) != info.st_size
+        ):
             raise ValueError("Bound refresh input changed or exceeded its size limit.")
         _verify_named_read(path, name, fd, after)
         return bytes(content)
