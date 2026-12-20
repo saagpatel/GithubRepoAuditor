@@ -2387,6 +2387,7 @@ def test_authority_rechecked_after_prior_completion_sync(
     with refresh.pin_refresh_directory(identity(tmp_path)):
         first = refresh.stage_refresh_bytes(target, b"first")
         refresh.publication_replace(first, target)
+        second = None
         if operation == "publish":
             second = refresh.stage_refresh_bytes(target, b"second")
         evidence = refresh._bound_file_evidence(target)
@@ -2394,6 +2395,7 @@ def test_authority_rechecked_after_prior_completion_sync(
         monkeypatch.setattr(refresh, "_rename_bound_stage", track_rename)
         with pytest.raises(ValueError, match="authority revoked"):
             if operation == "publish":
+                assert second is not None
                 refresh.publication_replace(second, target, verify_authority=authority)
             else:
                 refresh.retire_verified_publication(
