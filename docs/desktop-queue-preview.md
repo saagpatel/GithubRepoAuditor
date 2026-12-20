@@ -20,3 +20,17 @@ unsupported action fails closed. No path-based fallback is available. Preview
 results confer no permission to apply. Full Apply requires independently
 verified repository, checkout and catalog identities, durable authorization
 and replay protection, and the publication safeguards for the intended target.
+
+## Refreshing new outputs
+
+Check support with `--desktop-output-protocol`. Version 1 accepts a fixed
+fast or full refresh from a pinned output directory. The caller supplies its
+identity and any verified read-only input handles. Report and truth commands
+select the catalog and configuration under the producer checkout. Desktop
+commands do not merge optional CLI profile actions.
+
+Publication requires supported macOS storage and destinations that did not
+exist before staging and still do not exist at publication. The producer
+never overwrites an existing destination through this protocol. An incomplete
+publication may leave new files and a private journal. Stop and reconcile
+them manually before another refresh. Preserve the journal and evidence.

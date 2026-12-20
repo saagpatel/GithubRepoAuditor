@@ -127,11 +127,19 @@ def run_desktop_refresh(argv: list[str]) -> None:
             stage = Path(tmp)
             for name, data in initial.items():
                 (stage / name).write_bytes(data)
+            # The process cwd remains the selected output, never the checkout.
+            checkout = Path(__file__).resolve().parents[2]
+            profile = [
+                "--catalog",
+                str(checkout / "config" / "portfolio-catalog.yaml"),
+                "--config",
+                str(checkout / "audit-config.yaml"),
+            ]
             commands = []
             if mode == "full":
                 commands.extend(
                     [
-                        ["report", username, "--ghas-alerts", "--no-cache"],
+                        ["report", username, "--ghas-alerts", "--no-cache", *profile],
                         ["security-burndown", username],
                     ]
                 )
@@ -140,6 +148,7 @@ def run_desktop_refresh(argv: list[str]) -> None:
                     "--portfolio-truth",
                     "--portfolio-truth-include-security",
                     username,
+                    *profile,
                     "--registry-output",
                     str(stage / "project-registry.md"),
                     "--portfolio-report-output",

@@ -2221,7 +2221,13 @@ def main() -> None:
 
     config_inspection = inspect_config(Path(args.config) if args.config else None)
     if config_inspection.data:
-        merge_config_with_args(args, config_inspection.data)
+        from github_repo_auditor.desktop_queue_contract import desktop_pending
+        from github_repo_auditor.desktop_refresh import desktop_staging_active
+
+        # A local CLI profile can switch on unrelated actions. Desktop
+        # invocations have a fixed action set and use explicit arguments.
+        if not desktop_staging_active() and not desktop_pending():
+            merge_config_with_args(args, config_inspection.data)
     setattr(args, "_preflight_summary", {})
     if not getattr(args, "approval_reviewer", None):
         args.approval_reviewer = default_approval_reviewer()

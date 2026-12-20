@@ -69,6 +69,14 @@ def test_full_stages_all_commands_before_publishing(refresh):
         "security-burndown",
         "--portfolio-truth",
     ]
+    checkout = Path(desktop_refresh.__file__).resolve().parents[2]
+    for command in (calls[0], calls[-1]):
+        assert command[command.index("--catalog") + 1] == str(
+            checkout / "config" / "portfolio-catalog.yaml"
+        )
+        assert command[command.index("--config") + 1] == str(
+            checkout / "audit-config.yaml"
+        )
     assert len(published) == 1
     _, _, files, expected, handles, inputs = published[0]
     assert inputs == {}
