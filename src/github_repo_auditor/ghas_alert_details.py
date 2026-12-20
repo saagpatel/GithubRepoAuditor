@@ -15,6 +15,7 @@ CodeQL-avoidance contract (enforced in every except handler):
 from __future__ import annotations
 
 import logging
+from urllib.parse import urlsplit
 
 import requests
 
@@ -23,7 +24,6 @@ from github_repo_auditor.ghas_alerts import (
     _EXPECTED_UNAVAILABLE_STATUSES,
     GITHUB_API_BASE_URL,
     _make_session,
-    _paginate,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,16 +56,44 @@ def _extract_detail(alert: dict) -> dict:
     }
 
 
+def _detail_endpoint(url: str) -> tuple[str, str, int, str]:
+    """Identify the origin and exact path without accepting ambiguous URLs."""
+    if (
+        not isinstance(url, str)
+        or any(c.isspace() or ord(c) < 32 for c in url)
+        or "\\" in url
+    ):
+        raise ValueError("Invalid detail page URL.")
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        raise ValueError("Invalid detail page URL.")
+    port = parsed.port
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return parsed.scheme, parsed.hostname, port, parsed.path
+
+
 def _paginate_complete_details(session, url: str) -> list[dict]:
     """Require a valid response on every page before declaring collection complete."""
     results = []
     seen = set()
+    endpoint = _detail_endpoint(url)
     params = {"state": "open", "per_page": "100"}
     while url:
+        if _detail_endpoint(url) != endpoint:
+            raise ValueError("Mismatched detail page endpoint.")
         if url in seen:
             raise ValueError("Repeated detail page.")
         seen.add(url)
-        response = session.get(url, params=params, timeout=30)
+        response = session.get(url, params=params, timeout=30, allow_redirects=False)
+        if isinstance(response.status_code, int) and 300 <= response.status_code < 400:
+            raise ValueError("Redirected detail page.")
         response.raise_for_status()
         page = response.json()
         if not isinstance(page, list) or any(
@@ -117,11 +145,7 @@ def fetch_dependabot_details(
         url = f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts"
 
         try:
-            alerts = (
-                _paginate_complete_details(s, url)
-                if completeness is not None
-                else _paginate(s, url, {"state": "open", "per_page": "100"})
-            )
+            alerts = _paginate_complete_details(s, url)
             results[repo_name] = [_extract_detail(a) for a in alerts]
             if completeness is not None:
                 completeness[repo_name] = True
