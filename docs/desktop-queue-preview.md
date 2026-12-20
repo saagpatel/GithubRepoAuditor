@@ -68,3 +68,14 @@ Scorecards and project aliases come from the verified checkout. A full
 refresh must produce new report and security burndown outputs before truth
 publication. A skipped stage or counts-only security input cannot establish
 success. Changes to the supported input set require a new refresh.
+
+The full refresh requires an audit and complete alert detail for every
+selected repository. A failed clone or an incomplete page is distinct from
+a successful zero-alert result. Required output names must be new, even if
+a staged report happens to match an existing file byte for byte.
+
+Publication checks the producer, normalized observation freshness and the
+durable receipt against the original verified input at each rename. An
+interruption can leave a partial set of new files and a pending journal.
+Keep these together for reconciliation. A failed run does not authorize
+removing a destination or retrying over the partial set.
