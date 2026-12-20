@@ -655,3 +655,27 @@ def test_removed_history_is_not_recreated(tmp_path, monkeypatch, replacement_bac
                 with refresh.pin_refresh_history():
                     pytest.fail("Removed history accepted")
     assert not Path("history").exists()
+
+
+def test_ghas_guard_uses_known_size(tmp_path, monkeypatch, replacement_backend):
+    monkeypatch.chdir(tmp_path)
+    target = Path(f"ghas-alerts-user-{refresh.refresh_run_date().isoformat()}.json")
+    target.write_bytes(b"oversized")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError, match="size limit"):
+            with refresh.guard_refresh_report_outputs("user"):
+                refresh.mark_refresh_ghas_written(target, b"x")
+
+
+def test_stage_verification_uses_descriptor_evidence(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+
+        def no_read(*args, **kwargs):
+            pytest.fail("Stage verification must use bounded descriptor evidence")
+
+        monkeypatch.setattr(refresh, "publication_read", no_read)
+        refresh.verified_stage_binding(stage)

@@ -92,7 +92,12 @@ def guard_refresh_report_outputs(username: str | None = None):
             or not publication_exists(expected)
         ):
             raise ValueError("Bound report did not publish its expected GHAS output.")
-        if hashlib.sha256(publication_read(expected)).hexdigest() != state[1][1]:
+        if (
+            hashlib.sha256(
+                publication_read(expected, max_bytes=state[1][2])
+            ).hexdigest()
+            != state[1][1]
+        ):
             raise ValueError("Bound report GHAS output changed after publication.")
 
     try:
@@ -226,7 +231,7 @@ def mark_refresh_ghas_written(path: Path, content: bytes) -> None:
     """Record the GHAS artifact actually installed by this report invocation."""
     state = _REPORT_EFFECTS.get()
     if state is not None:
-        state[1] = (path, hashlib.sha256(content).hexdigest())
+        state[1] = (path, hashlib.sha256(content).hexdigest(), len(content))
 
 
 def mark_refresh_report_outputs_started() -> None:
@@ -629,7 +634,10 @@ def _bound_file_evidence(path: Path):
         access = access_metadata_fingerprint(fd)
         digest = hashlib.sha256()
         offset = 0
-        while chunk := os.pread(fd, 1024 * 1024, offset):
+        while offset < before.st_size:
+            chunk = os.pread(fd, min(1024 * 1024, before.st_size - offset), offset)
+            if not chunk:
+                raise ValueError("Publication file changed during verification.")
             digest.update(chunk)
             offset += len(chunk)
         observed = identity(before)
@@ -714,9 +722,13 @@ def verified_stage_binding(path: Path) -> tuple[list[int], str]:
     if staged is None or path not in staged:
         raise ValueError("Publication stage has no original binding.")
     _, _, _, _, fingerprint, digest = staged[path]
+    evidence = _STAGE_EVIDENCE.get()
     if (
-        stage_fingerprint(path) != fingerprint
-        or hashlib.sha256(publication_read(path)).hexdigest() != digest
+        evidence is None
+        or path not in evidence
+        or stage_fingerprint(path) != fingerprint
+        or _bound_file_evidence(path) != evidence[path][0]
+        or evidence[path][0][2] != digest
     ):
         raise ValueError("Publication stage content or identity changed.")
     return fingerprint, digest
