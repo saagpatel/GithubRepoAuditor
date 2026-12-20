@@ -8,7 +8,7 @@ import os
 import json
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -47,7 +47,7 @@ def refresh(tmp_path, monkeypatch):
         }
 
     fake.read_desktop_files = read_inputs
-    fake.publish_desktop_files = lambda *args: published.append(args)
+    fake.publish_desktop_files = lambda *args, **kwargs: published.append(args)
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
 
     def run_cli():
@@ -75,6 +75,12 @@ def refresh(tmp_path, monkeypatch):
                 desktop_refresh.durable_security_metadata(
                     {**staged, "content_sha256": "changed"}
                 )
+            desktop_refresh.record_desktop_publication_evidence(
+                workspace,
+                SimpleNamespace(commit="a" * 40),
+                SimpleNamespace(expected_producer_commit="a" * 40),
+                {},
+            )
             (stage / desktop_refresh._TRUTH_LOCK).touch()
             (stage / "portfolio-truth-latest.json").write_text("{}")
 

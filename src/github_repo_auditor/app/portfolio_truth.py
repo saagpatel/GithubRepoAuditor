@@ -6,6 +6,10 @@ from pathlib import Path
 from typing import Any
 
 from github_repo_auditor.cli_output import print_info
+from github_repo_auditor.desktop_refresh import (
+    desktop_staging_active,
+    record_desktop_publication_evidence,
+)
 from github_repo_auditor.github_security_coverage import (
     DEFAULT_EXPECTED_GITHUB_COHORT_COUNT,
     DEFAULT_MAX_COHORT_SIZE,
@@ -57,9 +61,24 @@ def run_portfolio_truth_mode(args: Any) -> None:
     producer_repo_root = (
         Path(producer_repo_root_value) if producer_repo_root_value else None
     )
-    require_producer_evidence = bool(
+    desktop = desktop_staging_active()
+    require_producer_evidence = desktop or bool(
         os.environ.get("GHRA_REQUIRE_PRODUCER_EVIDENCE", "1") == "1"
     )
+    if desktop:
+        checkout = Path(__file__).resolve().parents[3]
+        if (
+            producer_evidence is None
+            or producer_repo_root is None
+            or producer_repo_root.resolve() != checkout
+            or producer_evidence.checkout_role != "canonical-automation"
+            or producer_evidence.repository.casefold() != "saagpatel/githubrepoauditor"
+            or producer_evidence.ref != "refs/remotes/origin/main"
+            or not getattr(args, "portfolio_truth_include_security", False)
+        ):
+            raise SystemExit(
+                "Desktop refresh requires canonical producer and security evidence."
+            )
     release_count_by_name: dict[str, int] | None = None
     if getattr(args, "portfolio_truth_include_release_count", False):
         release_count_by_name = load_release_count_by_name(
@@ -157,6 +176,10 @@ def run_portfolio_truth_mode(args: Any) -> None:
                 "Canonical PortfolioTruth security publication requires a valid "
                 "identity-bound GitHub security receipt."
             )
+        if desktop and security_receipt_binding is None:
+            raise SystemExit(
+                "Desktop refresh requires a verified security receipt binding."
+            )
         if (
             require_cohort_transition
             and loaded_security is not None
@@ -208,6 +231,20 @@ def run_portfolio_truth_mode(args: Any) -> None:
         )
     except (PortfolioTruthPublishError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
+    if desktop:
+        if (
+            producer_repo_root is None
+            or producer_evidence is None
+            or security_receipt_binding is None
+            or security_alerts_by_name is None
+        ):
+            raise SystemExit("Desktop publication evidence is incomplete.")
+        record_desktop_publication_evidence(
+            producer_repo_root,
+            producer_evidence,
+            security_receipt_binding,
+            security_alerts_by_name,
+        )
     print_info(f"Portfolio truth snapshot: {result.latest_path}")
     print_info(f"Portfolio truth history snapshot: {result.snapshot_path}")
     print_info(f"Project registry compatibility output: {result.registry_output}")

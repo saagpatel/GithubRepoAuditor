@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
 import fcntl
 import hashlib
 import json
@@ -11,6 +12,12 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+
+if TYPE_CHECKING:
+    from github_repo_auditor.github_security_coverage import (
+        SecurityCoverageReceiptBinding,
+    )
+    from github_repo_auditor.producer_preflight import ProducerEvidence
 
 from github_repo_auditor.local_identity import (
     _descriptor_identity,
@@ -29,10 +36,53 @@ _OUTPUT = re.compile(
 _STAGING: ContextVar[tuple[Path, Path, str] | None] = ContextVar(
     "desktop_refresh_staging", default=None
 )
+_PUBLICATION_EVIDENCE: ContextVar[
+    list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]] | None
+] = ContextVar("desktop_publication_evidence", default=None)
 
 
 def desktop_staging_active() -> bool:
     return _STAGING.get() is not None
+
+
+def record_desktop_publication_evidence(
+    root: Path,
+    producer: ProducerEvidence,
+    binding: SecurityCoverageReceiptBinding,
+    entries: dict,
+) -> None:
+    """Record evidence only after the staged truth publisher has validated it."""
+    records = _PUBLICATION_EVIDENCE.get()
+    if (
+        records is None
+        or records
+        or binding.expected_producer_commit != producer.commit
+    ):
+        raise ValueError("Desktop publication evidence is missing or ambiguous.")
+    records.append((root, producer, binding, entries))
+
+
+def verify_desktop_publication_evidence(
+    records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
+) -> None:
+    """Revalidate current producer and receipt at the final publication boundary."""
+    from github_repo_auditor.github_security_coverage import (
+        verified_security_coverage_receipt_binding,
+    )
+    from github_repo_auditor.producer_preflight import verify_evidence_still_current
+
+    if len(records) != 1:
+        raise ValueError(
+            "Desktop publication requires verified producer and receipt evidence."
+        )
+    root, producer, binding, entries = records[0]
+    verify_evidence_still_current(root, producer)
+    with verified_security_coverage_receipt_binding(binding) as loaded:
+        if (
+            loaded.producer_commit != producer.commit
+            or loaded.entries_by_full_name != entries
+        ):
+            raise ValueError("Desktop security receipt evidence changed.")
 
 
 def durable_security_metadata(metadata: dict[str, object]) -> dict[str, object]:
@@ -85,7 +135,11 @@ def _supported(argv: list[str]) -> tuple[str, str, str, dict[str, int]]:
         not isinstance(handles, dict)
         or any(
             not isinstance(name, str)
-            or not (_OUTPUT.fullmatch(name) or name in _SECURITY_INPUTS)
+            or not (
+                _OUTPUT.fullmatch(name)
+                or name in _SECURITY_INPUTS
+                or name == _TRUTH_LOCK
+            )
             or type(fd) is not int
             or fd < 3
             for name, fd in handles.items()
@@ -118,7 +172,9 @@ def run_desktop_refresh(argv: list[str]) -> None:
         names = sorted(
             name
             for name in entries
-            if _OUTPUT.fullmatch(name) or name in _SECURITY_INPUTS
+            if _OUTPUT.fullmatch(name)
+            or name in _SECURITY_INPUTS
+            or name == _TRUTH_LOCK
         )
         if len(names) > 4096:
             raise ValueError("Desktop output contains too many supported files.")
@@ -171,12 +227,16 @@ def _run_locked(fd, identity, handles, username, mode):
         for name, stamp in source_mtimes.items()
     ):
         raise ValueError("Desktop input timestamps changed during refresh.")
+    if initial.get(_TRUTH_LOCK, b""):
+        raise ValueError("Desktop truth lock contains unexpected data.")
     # The truth publisher requires compatibility targets inside its
     # workspace. Keep all staging files in a private directory there.
     workspace = Path.home() / "Projects"
     with tempfile.TemporaryDirectory(prefix=".desktop-refresh-", dir=workspace) as tmp:
         stage = Path(tmp)
         for name, data in initial.items():
+            if name == _TRUTH_LOCK:
+                continue
             (stage / name).write_bytes(data)
             # Audit report selection uses nanosecond mtime and filename.
             # Writing the staged copy must retain the source ordering.
@@ -219,12 +279,17 @@ def _run_locked(fd, identity, handles, username, mode):
         token = _STAGING.set(
             (stage / _SECURITY, selected / _SECURITY, expected[_SECURITY])
         )
+        records: list[
+            tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]
+        ] = []
+        evidence_token = _PUBLICATION_EVIDENCE.set(records)
         try:
             for command in commands:
                 sys.argv = [original_argv[0], *command, "--output-dir", str(stage)]
                 cli.main()
         finally:
             sys.argv = original_argv
+            _PUBLICATION_EVIDENCE.reset(evidence_token)
             _STAGING.reset(token)
         files: dict[str, bytes] = {}
         for path in stage.iterdir():
@@ -250,6 +315,10 @@ def _run_locked(fd, identity, handles, username, mode):
                 "Replacing existing desktop files requires manual handling."
             )
         if files:
+            if len(records) != 1:
+                raise ValueError(
+                    "Desktop refresh requires verified publication evidence."
+                )
             # Newly created names must have been absent at the original
             # observation. Publication rechecks them under its own lock.
             prior = {name: expected.get(name) for name in files}
@@ -266,4 +335,5 @@ def _run_locked(fd, identity, handles, username, mode):
                 {name: handles.get(name) for name in files},
                 {name: (handle, expected[name]) for name, handle in handles.items()},
                 source_mtimes,
+                verify_current=lambda: verify_desktop_publication_evidence(records),
             )
