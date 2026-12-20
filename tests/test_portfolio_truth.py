@@ -84,6 +84,21 @@ def isolated_cli_providers(monkeypatch, tmp_path):
 
         return reject
 
+    home = tmp_path / "home"
+    home.mkdir()
+    config = tmp_path / "config"
+    config.mkdir()
+    source_paths = {
+        "bridge_db": tmp_path / "sources" / "bridge.sqlite3",
+        "notion_snapshot": tmp_path / "sources" / "notion.json",
+        "memory_dir": tmp_path / "sources" / "memory",
+        "scoring_data_source_id": None,
+    }
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.delenv("GHRA_NOTION_SNAPSHOT_PATH", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
@@ -100,6 +115,13 @@ def isolated_cli_providers(monkeypatch, tmp_path):
         lambda *_: None,
     )
     monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish._CONFIG_DIR", config
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish.load_source_paths",
+        lambda _: source_paths.copy(),
+    )
+    monkeypatch.setattr(
         "github_repo_auditor.notion_client.get_notion_token", lambda: None
     )
     monkeypatch.setattr(
@@ -112,6 +134,52 @@ def isolated_cli_providers(monkeypatch, tmp_path):
     yield
     # Some provider adapters catch exceptions. Record attempts so those still fail.
     assert not attempts, f"Unexpected external operations: {attempts}"
+
+
+def test_isolated_cli_providers_ignore_inherited_sources(
+    monkeypatch,
+    tmp_path,
+    request,
+    portfolio_workspace,
+    portfolio_catalog,
+    legacy_registry,
+):
+    from github_repo_auditor import portfolio_truth_publish, portfolio_truth_sources
+
+    inherited = tmp_path / "inherited"
+    inherited.mkdir()
+    snapshot = inherited / "notion.json"
+    snapshot.write_text('{"projects": [{"title": "Synthetic inherited project"}]}')
+    monkeypatch.setenv("HOME", str(inherited))
+    monkeypatch.setenv("GHRA_NOTION_SNAPSHOT_PATH", str(snapshot))
+
+    request.getfixturevalue("isolated_cli_providers")
+
+    assert Path.home() == tmp_path / "home"
+    assert portfolio_truth_sources._notion_snapshot_path_from_environment() is None
+    assert portfolio_truth_publish._CONFIG_DIR == tmp_path / "config"
+    sources = portfolio_truth_publish.load_source_paths(inherited / "overrides.json")
+    assert sources["scoring_data_source_id"] is None
+    assert all(
+        sources[key].is_relative_to(tmp_path / "sources")
+        for key in ("bridge_db", "notion_snapshot", "memory_dir")
+    )
+    assert not portfolio_truth_sources.load_safe_notion_project_context()
+    snapshot_result = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+    )
+    registry = portfolio_truth_publish._build_project_registry_json(
+        snapshot_result.snapshot, include_notion=True
+    )
+    assert "Alpha" in registry
+    assert "Synthetic inherited project" not in registry
+    assert (
+        snapshot.read_text()
+        == '{"projects": [{"title": "Synthetic inherited project"}]}'
+    )
 
 
 def _write(path: Path, content: str) -> None:
