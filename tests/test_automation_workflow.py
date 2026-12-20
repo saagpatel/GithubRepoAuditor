@@ -639,3 +639,170 @@ def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
         by_id["catalog-seed:owner/cat"].status == STATUS_APPROVED
     )  # failed -> retryable
     assert by_id["context-pr:owner/MyRepo"].status == STATUS_EXECUTED
+
+
+def test_batch_capacity_rejects_real_limit_before_dispatch(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from github_repo_auditor import automation_proposals as store
+    from github_repo_auditor import automation_workflow as workflow
+
+    path = tmp_path / "queue.json"
+    proposal = _proposal()
+    baseline = len(store.serialize_proposals([proposal], path=path).encode())
+    proposal = replace(
+        proposal,
+        description=proposal.description
+        + "x" * (store.MAX_PROPOSAL_QUEUE_BYTES - baseline),
+    )
+    store.save_proposals(path, [proposal])
+    original = path.read_bytes()
+    assert len(original) == store.MAX_PROPOSAL_QUEUE_BYTES
+    calls = []
+    monkeypatch.setattr(
+        workflow, "_dispatch_proposal", lambda *a, **kw: calls.append(1)
+    )
+    with pytest.raises(store.ProposalQueueValidationError, match="size limit"):
+        workflow.execute_approved_proposals(
+            proposals_path=path,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / "catalog.yaml",
+            executed_at=NOW,
+            dry_run=False,
+        )
+    assert not calls and path.read_bytes() == original
+
+
+def test_batch_capacity_exact_boundary_and_partial_success(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from github_repo_auditor import automation_proposals as store
+    from github_repo_auditor import automation_workflow as workflow
+
+    path = tmp_path / "queue.json"
+    first = _proposal()
+    second = replace(_proposal(action_type=ACTION_CATALOG_SEED), executed_at="x" * 5000)
+    catalog = tmp_path / 'café-quoted-".yaml'
+    proposals = [first, second]
+    # The unchanged second row is larger than its executed form.
+    projected = replace(
+        first,
+        status=STATUS_EXECUTED,
+        executed_at=NOW,
+        execution_ref="x" * (workflow.MAX_EXECUTION_REFERENCE_JSON_BYTES - 2),
+    )
+    expected = len(store.serialize_proposals([projected, second], path=path).encode())
+    monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", expected)
+    workflow._require_batch_fits(
+        proposals, path=path, catalog_path=catalog, executed_at=NOW
+    )
+    monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", expected - 1)
+    with pytest.raises(store.ProposalQueueValidationError, match="size limit"):
+        workflow._require_batch_fits(
+            proposals, path=path, catalog_path=catalog, executed_at=NOW
+        )
+
+
+@pytest.mark.parametrize("reference", ["x" * 2046, "é" * 400, "x" * 2047])
+def test_applied_reference_is_preserved_or_digested_without_retry(
+    tmp_path, monkeypatch, reference
+):
+    import hashlib
+    import json
+    from dataclasses import asdict
+
+    from github_repo_auditor import automation_workflow as workflow
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    path = tmp_path / "queue.json"
+    proposal = _proposal()
+    _write(path, proposal)
+    result = ExecutionResult(
+        proposal.proposal_id, "applied", "Opened.", reference=reference
+    )
+    calls = []
+
+    def dispatch(*args, **kwargs):
+        calls.append(1)
+        return result
+
+    monkeypatch.setattr(workflow, "_dispatch_proposal", dispatch)
+    results = workflow.execute_approved_proposals(
+        proposals_path=path,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+    )
+    persisted = load_proposals(path)[0]
+    assert calls == [1] and persisted.status == STATUS_EXECUTED
+    assert results[0].reference == reference
+    if (
+        len(json.dumps(reference, ensure_ascii=True).encode())
+        <= workflow.MAX_EXECUTION_REFERENCE_JSON_BYTES
+    ):
+        assert persisted.execution_ref == reference and results[0].detail == "Opened."
+    else:
+        encoded = json.dumps(
+            asdict(result), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode()
+        assert (
+            persisted.execution_ref
+            == "oversized-result-json-sha256:" + hashlib.sha256(encoded).hexdigest()
+        )
+        assert "oversized-result digest" in results[0].detail
+
+
+def test_catalog_reference_is_preflighted_before_any_dispatch(tmp_path, monkeypatch):
+    from github_repo_auditor import automation_proposals as store
+    from github_repo_auditor import automation_workflow as workflow
+
+    path = tmp_path / "queue.json"
+    _write(path, _proposal(), _proposal(action_type=ACTION_CATALOG_SEED))
+    original = path.read_bytes()
+    calls = []
+    monkeypatch.setattr(
+        workflow, "_dispatch_proposal", lambda *a, **kw: calls.append(1)
+    )
+    with pytest.raises(store.ProposalQueueValidationError, match="Catalog reference"):
+        workflow.execute_approved_proposals(
+            proposals_path=path,
+            snapshot=_snapshot(_project()),
+            workspace_root=tmp_path,
+            catalog_path=tmp_path / ("é" * 400),
+            executed_at=NOW,
+            dry_run=False,
+        )
+    assert not calls and path.read_bytes() == original
+
+
+def test_preview_does_not_require_space_for_execution_results(tmp_path, monkeypatch):
+    from github_repo_auditor import automation_workflow as workflow
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    path = tmp_path / "queue.json"
+    proposal = _proposal()
+    _write(path, proposal)
+    original = path.read_bytes()
+    monkeypatch.setattr(
+        workflow,
+        "_require_batch_fits",
+        lambda *a, **kw: pytest.fail("Preview must not reserve execution space."),
+    )
+    monkeypatch.setattr(
+        workflow,
+        "_dispatch_proposal",
+        lambda *a, **kw: ExecutionResult(proposal.proposal_id, "dry-run", "Preview."),
+    )
+    results = workflow.execute_approved_proposals(
+        proposals_path=path,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=True,
+    )
+    assert [result.outcome for result in results] == ["dry-run"]
+    assert path.read_bytes() == original

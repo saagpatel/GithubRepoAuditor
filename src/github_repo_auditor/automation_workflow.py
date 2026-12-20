@@ -21,10 +21,14 @@ Design rules carried from the earlier phases:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 
+from github_repo_auditor import automation_proposals as proposal_store
 from github_repo_auditor.automation_executor import (
     AutomationExecutionError,
     CommandRunner,
@@ -38,10 +42,13 @@ from github_repo_auditor.automation_proposals import (
     ACTION_CATALOG_SEED,
     ACTION_CONTEXT_PR,
     AutomationProposal,
+    ProposalQueueValidationError,
+    STATUS_EXECUTED,
     executable_proposals,
     load_proposals,
     mark_executed,
     save_proposals,
+    serialize_proposals,
 )
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
@@ -152,6 +159,72 @@ def _resolve_project(
     return by_name.get(proposal.display_name)
 
 
+# Limit includes JSON quotes and escaping, as written by serialize_proposals.
+MAX_EXECUTION_REFERENCE_JSON_BYTES = 2048
+_REFERENCE_DIGEST_PREFIX = "oversized-result-json-sha256:"
+_DIGEST_REFERENCE_LENGTH = len(json.dumps(_REFERENCE_DIGEST_PREFIX + "0" * 64))
+
+
+def _json_size(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=True, allow_nan=False).encode("utf-8"))
+
+
+def _persistable_result(result: ExecutionResult) -> ExecutionResult:
+    """Keep normal references verbatim and identify oversized results by digest."""
+    if _json_size(result.reference) <= MAX_EXECUTION_REFERENCE_JSON_BYTES:
+        return result
+    # The caller retains the original reference, while the queue stores a digest.
+    return replace(
+        result,
+        detail=result.detail
+        + " Queue reference recorded as an oversized-result digest.",
+    )
+
+
+def _queue_reference(result: ExecutionResult) -> str:
+    if _json_size(result.reference) <= MAX_EXECUTION_REFERENCE_JSON_BYTES:
+        return result.reference
+    encoded = json.dumps(
+        asdict(result), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return _REFERENCE_DIGEST_PREFIX + hashlib.sha256(encoded).hexdigest()
+
+
+def _require_batch_fits(
+    proposals: list[AutomationProposal],
+    *,
+    path: Path,
+    catalog_path: Path,
+    executed_at: str,
+) -> None:
+    """Bound every subset of successful results before any action is dispatched."""
+    size = len(serialize_proposals(proposals, path=path).encode("utf-8"))
+    for proposal in executable_proposals(proposals):
+        if proposal.action_type == ACTION_CONTEXT_PR:
+            reference_size = MAX_EXECUTION_REFERENCE_JSON_BYTES
+        elif proposal.action_type == ACTION_CATALOG_SEED:
+            reference_size = _json_size(str(catalog_path))
+            if reference_size > MAX_EXECUTION_REFERENCE_JSON_BYTES:
+                raise ProposalQueueValidationError(
+                    "Catalog reference exceeds the writer limit."
+                )
+            reference_size = max(reference_size, _DIGEST_REFERENCE_LENGTH)
+        else:
+            continue
+        projected = replace(
+            proposal, status=STATUS_EXECUTED, executed_at=executed_at, execution_ref=""
+        )
+        # Each object has the same fields and indentation. Only the serialized
+        # field values change. A failed or skipped action keeps its old size.
+        old_size = _json_size(proposal.to_dict())
+        new_size = _json_size(projected.to_dict()) + reference_size - _json_size("")
+        size += max(0, new_size - old_size)
+    if size > proposal_store.MAX_PROPOSAL_QUEUE_BYTES:
+        raise ProposalQueueValidationError(
+            "Executed proposal queue exceeds the size limit."
+        )
+
+
 def execute_approved_proposals(
     *,
     proposals_path: Path,
@@ -174,6 +247,13 @@ def execute_approved_proposals(
     """
     proposals = load_proposals(proposals_path)
     by_slug, by_name = _index_projects(snapshot)
+    if not dry_run and executable_proposals(proposals):
+        _require_batch_fits(
+            proposals,
+            path=proposals_path,
+            catalog_path=catalog_path,
+            executed_at=executed_at,
+        )
 
     working = list(proposals)
     results: list[ExecutionResult] = []
@@ -197,14 +277,16 @@ def execute_approved_proposals(
         except (AutomationExecutionError, OSError) as error:
             result = ExecutionResult(proposal.proposal_id, "failed", str(error).strip())
 
-        results.append(result)
         if result.outcome == "applied":
+            reference = _queue_reference(result)
+            result = _persistable_result(result)
             working = mark_executed(
                 working,
                 proposal.proposal_id,
                 executed_at=executed_at,
-                execution_ref=result.reference,
+                execution_ref=reference,
             )
+        results.append(result)
 
     if any(result.outcome == "applied" for result in results):
         save_proposals(proposals_path, working)

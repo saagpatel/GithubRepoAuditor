@@ -165,9 +165,11 @@ def test_approval_cli_warns_without_writing_invalid_queue(
     path.write_bytes(payload)
     warnings = []
     monkeypatch.setattr(app, "print_warning", warnings.append)
-    app.run_automation_proposals_mode(
-        SimpleNamespace(output_dir=str(tmp_path), approve_proposal="context-pr:o/r")
-    )
+    with pytest.raises(SystemExit) as result:
+        app.run_automation_proposals_mode(
+            SimpleNamespace(output_dir=str(tmp_path), approve_proposal="context-pr:o/r")
+        )
+    assert result.value.code == 1
     assert warnings and path.read_bytes() == payload
 
 
@@ -227,8 +229,8 @@ def _prepare_propose_without_external_state(monkeypatch):
 @pytest.mark.parametrize(
     ("mode", "exit_status"),
     [
-        ({"approve_proposal": "context-pr:o/r"}, None),
-        ({"reject_proposal": "context-pr:o/r"}, None),
+        ({"approve_proposal": "context-pr:o/r"}, 1),
+        ({"reject_proposal": "context-pr:o/r"}, 1),
         ({"list_proposals": True}, 1),
         ({"propose_automation": True}, 1),
         ({"execute_proposals": True}, 1),
@@ -479,3 +481,29 @@ def test_legacy_hard_linked_regular_queue_remains_readable(tmp_path, pinned):
         assert proposals._read_legacy_queue_snapshot(path) == content
     assert os.path.samefile(path, other)
     assert other.read_bytes() == content
+
+
+@pytest.mark.parametrize("mode", ["approve_proposal", "reject_proposal"])
+def test_cli_approval_and_rejection_io_failure_exits_nonzero(
+    tmp_path, monkeypatch, mode
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+
+    def denied(_):
+        raise PermissionError("private-queue-marker")
+
+    monkeypatch.setattr(proposals, "load_proposals", denied)
+    warnings, messages = [], []
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    with pytest.raises(SystemExit) as result:
+        app.run_automation_proposals_mode(
+            SimpleNamespace(output_dir=str(tmp_path), **{mode: "context-pr:o/r"})
+        )
+    assert result.value.code == 1
+    assert warnings == [
+        "Proposal queue is invalid or unreadable. Check it before retrying."
+    ]
+    assert not messages and not list(tmp_path.iterdir())

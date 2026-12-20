@@ -36,15 +36,13 @@ def run_automation_proposals_mode(args) -> None:
     proposals_path = output_dir / "pending-proposals.json"
     now = datetime.now(timezone.utc).isoformat()
 
-    def load_queue(*, warn_only=False):
+    def load_queue():
         try:
             return load_proposals(proposals_path)
         except (OSError, ValueError):
             print_warning(
                 "Proposal queue is invalid or unreadable. Check it before retrying."
             )
-            if warn_only:
-                return None
             raise SystemExit(1) from None
 
     def save_queue(proposals):
@@ -59,9 +57,7 @@ def run_automation_proposals_mode(args) -> None:
     if getattr(args, "approve_proposal", None) or getattr(
         args, "reject_proposal", None
     ):
-        proposals = load_queue(warn_only=True)
-        if proposals is None:
-            return
+        proposals = load_queue()
         try:
             if getattr(args, "approve_proposal", None):
                 updated = approve_proposal(

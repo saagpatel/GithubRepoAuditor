@@ -547,6 +547,14 @@ content only. Reading an approval in a queue does not establish execution
 authority. Legacy queue reads use ordinary path-based I/O with consistency
 checks and cannot establish safe acquisition or serve as protected reads.
 
+Before an apply, the workflow checks that every possible successful transition
+fits the queue limit, including escaped references and timestamps. References
+are limited to 2,048 serialized JSON bytes. An oversized result is recorded
+as `oversized-result-json-sha256:<digest>`, hashing the complete original
+execution result as compact, key-sorted, ASCII-escaped JSON. The returned
+result retains its original reference and includes a warning. A catalog path
+that exceeds the reference limit blocks the batch before dispatch.
+
 ## Proof Packages
 
 Cross-repo done-state proof now uses `proof-package.v1`; see

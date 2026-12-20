@@ -280,8 +280,8 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
         raise ProposalQueueValidationError(str(error)) from error
 
 
-def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
-    """Persist a queue only if its serialized form can be read back."""
+def serialize_proposals(proposals: Iterable[AutomationProposal], *, path: Path) -> str:
+    """Serialize and validate queue content without touching the filesystem."""
     payload = {
         "contract_version": CONTRACT_VERSION,
         "proposals": [proposal.to_dict() for proposal in proposals],
@@ -291,6 +291,12 @@ def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
         parse_proposals_bytes(text.encode("utf-8"), path=path)
     except ValueError as error:
         raise ProposalQueueValidationError(str(error)) from error
+    return text
+
+
+def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
+    """Persist a queue only if its serialized form can be read back."""
+    text = serialize_proposals(proposals, path=path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
