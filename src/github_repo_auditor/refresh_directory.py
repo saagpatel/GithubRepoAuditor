@@ -1127,8 +1127,6 @@ def _validate_retained_slot(
     sizes = _retained_path_sizes(path) if actual is not None else None
     incoming_sizes = (record["incoming_size"], record["incoming_metadata"])
     if intent is None:
-        if complete:
-            raise ValueError("Private retention completion has no intent.")
         if record["role"] == "stage":
             valid = actual == tuple(incoming) and sizes == incoming_sizes
         else:

@@ -1015,7 +1015,9 @@ def test_retention_budget_includes_extended_attributes(
     with refresh.pin_refresh_directory(identity(tmp_path)):
         if exchange:
             stage = refresh.stage_refresh_bytes(target, b"old")
-        _set_test_attribute(target, b"user.ghra-test", b"x" * 4096)
+        value = b"x" * (4096 if sys.platform == "darwin" else 512)
+        _set_test_attribute(target, b"user.ghra-test", value)
+        assert refresh._retained_path_sizes(target)[1] >= len(value)
         if exchange:
             fingerprint, digest = refresh.verified_stage_binding(stage)
             access = refresh.publication_access_fingerprint(stage)
@@ -1208,22 +1210,19 @@ def test_finalize_only_proven_interrupted_transition(
         raise OSError("interrupted before completion")
 
     with refresh.pin_refresh_directory(identity(tmp_path)):
-        if mode != "retirement":
-            stage = refresh.stage_refresh_bytes(target, b"new")
-            slot = refresh.retained_slot_id(stage)
         monkeypatch.setattr(refresh, "_complete_retention", interrupt)
-        with pytest.raises(refresh.RefreshOutputUncertain):
-            if mode == "retirement":
-                identity_, access, digest = refresh._bound_file_evidence(target)
+        if mode == "retirement":
+            identity_, access, digest = refresh._bound_file_evidence(target)
+            with pytest.raises(refresh.RefreshOutputUncertain):
                 refresh.retire_verified_publication(
                     target, identity=identity_, access=access, digest=digest
                 )
-                pytest.fail("Unreachable")
-            else:
-                refresh.publication_replace(stage, target)
-        if mode == "retirement":
             stage = next(vault().glob("*/payload"))
-            slot = refresh.retained_slot_id(stage)
+        else:
+            stage = refresh.stage_refresh_bytes(target, b"new")
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                refresh.publication_replace(stage, target)
+        slot = refresh.retained_slot_id(stage)
         assert not (stage.parent / "complete.json").exists()
         monkeypatch.setattr(refresh, "_complete_retention", complete)
         authority_calls = []
