@@ -221,18 +221,31 @@ def _record(journal: int, data: dict) -> None:
 
 
 @contextmanager
-def _staged_file(transaction: int, stage: str, content: bytes):
+def _journal(transaction: int):
     fd = os.open(
-        stage,
-        os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        "journal.jsonl",
+        os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
         0o600,
         dir_fd=transaction,
     )
     try:
-        _write_all(fd, content)
         yield fd
     finally:
         os.close(fd)
+
+
+def _staged_file(
+    resources: ExitStack, transaction: int, stage: str, content: bytes
+) -> int:
+    """Let the transaction own the stream before the first fallible write."""
+
+    def create(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=transaction)
+
+    stream = resources.enter_context(open(stage, "x+b", buffering=0, opener=create))
+    fd = stream.fileno()
+    _write_all(fd, content)
+    return fd
 
 
 @contextmanager
@@ -449,16 +462,9 @@ def _publish_locked(
     )
     try:
         require_private_access(transaction, directory=True)
-        journal = os.open(
-            "journal.jsonl",
-            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=transaction,
-        )
         staged_handles = {}
         published = {}
-        with ExitStack() as resources:
-            resources.callback(os.close, journal)
+        with _journal(transaction) as journal, ExitStack() as resources:
             _record(
                 journal,
                 {
@@ -471,8 +477,8 @@ def _publish_locked(
             staged = {}
             for index, (leaf, content) in enumerate(files.items()):
                 stage = f"file-{index}"
-                staged_handles[leaf] = resources.enter_context(
-                    _staged_file(transaction, stage, content)
+                staged_handles[leaf] = _staged_file(
+                    resources, transaction, stage, content
                 )
                 staged[leaf] = stage
             os.fsync(transaction)

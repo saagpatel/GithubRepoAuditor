@@ -3,6 +3,7 @@
 import hashlib
 import os
 import sys
+from contextlib import ExitStack
 
 import pytest
 
@@ -416,8 +417,8 @@ def test_staged_descriptor_closes_on_write_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(output, "_write_all", fail)
     try:
         with pytest.raises(OSError, match="synthetic staging failure"):
-            with output._staged_file(directory_fd, "file-0", b"partial"):
-                pytest.fail("failed stage must not enter publication")
+            with ExitStack() as resources:
+                output._staged_file(resources, directory_fd, "file-0", b"partial")
         assert len(captured) == 1
         with pytest.raises(OSError):
             os.fstat(captured[0])
