@@ -176,9 +176,12 @@ def run_portfolio_truth_mode(args: Any) -> None:
                 "Canonical PortfolioTruth security publication requires a valid "
                 "identity-bound GitHub security receipt."
             )
-        if desktop and security_receipt_binding is None:
+        if desktop and (
+            security_receipt_binding is None
+            or security_receipt_binding.receipt_state != "fresh"
+        ):
             raise SystemExit(
-                "Desktop refresh requires a verified security receipt binding."
+                "Desktop refresh requires a fresh verified security receipt binding."
             )
         if (
             require_cohort_transition

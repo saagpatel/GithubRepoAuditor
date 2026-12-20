@@ -78,7 +78,7 @@ def refresh(tmp_path, monkeypatch):
             desktop_refresh.record_desktop_publication_evidence(
                 workspace,
                 SimpleNamespace(commit="a" * 40),
-                SimpleNamespace(expected_producer_commit="a" * 40),
+                SimpleNamespace(expected_producer_commit="a" * 40, receipt_state="fresh"),
                 {},
             )
             (stage / desktop_refresh._TRUTH_LOCK).touch()

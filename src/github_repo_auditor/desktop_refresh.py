@@ -57,6 +57,7 @@ def record_desktop_publication_evidence(
         records is None
         or records
         or binding.expected_producer_commit != producer.commit
+        or binding.receipt_state != "fresh"
     ):
         raise ValueError("Desktop publication evidence is missing or ambiguous.")
     records.append((root, producer, binding, entries))
@@ -76,10 +77,13 @@ def verify_desktop_publication_evidence(
             "Desktop publication requires verified producer and receipt evidence."
         )
     root, producer, binding, entries = records[0]
+    if binding.receipt_state != "fresh":
+        raise ValueError("Desktop publication requires a fresh security receipt.")
     verify_evidence_still_current(root, producer)
     with verified_security_coverage_receipt_binding(binding) as loaded:
         if (
-            loaded.producer_commit != producer.commit
+            loaded.receipt_state != "fresh"
+            or loaded.producer_commit != producer.commit
             or loaded.entries_by_full_name != entries
         ):
             raise ValueError("Desktop security receipt evidence changed.")
