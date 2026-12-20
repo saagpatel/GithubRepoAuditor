@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from contextvars import ContextVar
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 import fcntl
 import hashlib
@@ -218,6 +218,21 @@ def _desktop_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _receipt_fingerprint(info: os.stat_result) -> tuple[int, ...]:
+    """Include change time to bind the original read even after mtime restoration."""
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
 def desktop_final_verifier(
     records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
     output_fd: int,
@@ -225,26 +240,69 @@ def desktop_final_verifier(
     receipt_fd: int,
     selected: Path,
     receipt_bytes: bytes,
+    receipt_fingerprint: tuple[int, ...],
 ) -> Callable[[], None]:
-    """Prepare a cheap final check using the already verified receipt bytes."""
-    from github_repo_auditor.github_security_coverage import _parse_datetime
+    """Prepare the mandatory per-rename producer, receipt and location check."""
+    from github_repo_auditor.github_security_coverage import (
+        _parse_datetime,
+        validate_security_coverage_receipt,
+    )
 
     if len(records) != 1:
         raise ValueError("Desktop publication requires one verified receipt.")
-    binding = records[0][2]
+    root, producer, binding, entries = records[0]
     if (
         binding.receipt_state != "fresh"
         or hashlib.sha256(receipt_bytes).hexdigest() != binding.content_sha256
         or binding.max_age_hours <= 0
     ):
         raise ValueError("Desktop publication requires a fresh bound receipt.")
-    produced = _parse_datetime(
-        json.loads(receipt_bytes).get("produced_at"), field_name="produced_at"
-    )
+    payload = json.loads(receipt_bytes)
+    produced = _parse_datetime(payload.get("produced_at"), field_name="produced_at")
+    # The canonical validator ages observed providers and repository metadata
+    # independently of the receipt. Bound the final clock read by those same
+    # deadlines, including time spent validating the receipt itself.
+    observations = [produced]
+    for entry in entries.values():
+        repository = entry["repository"]
+        if repository["state"] in {"observed", "partial"}:
+            observations.append(
+                _parse_datetime(
+                    repository["observed_at"], field_name="repository.observed_at"
+                )
+            )
+        for provider in entry["providers"].values():
+            if provider["state"] == "observed":
+                observations.append(
+                    _parse_datetime(
+                        provider["observed_at"], field_name="provider.observed_at"
+                    )
+                )
+    deadline = min(observations) + timedelta(hours=binding.max_age_hours)
     if not selected.is_absolute():
         raise ValueError("Desktop output path must be absolute.")
 
     def check() -> None:
+        from github_repo_auditor.producer_preflight import verify_evidence_still_current
+
+        # Called after the final input scan and journal sync, for every rename.
+        verify_evidence_still_current(root, producer)
+        validated_at = _desktop_now()
+        loaded = validate_security_coverage_receipt(
+            payload,
+            max_age_hours=binding.max_age_hours,
+            expected_cohort_count=binding.expected_cohort_count,
+            expected_producer_commit=producer.commit,
+            max_cohort_size=binding.max_cohort_size,
+            require_cohort_transition=binding.require_cohort_transition,
+            now=validated_at,
+            source_path=binding.source_path,
+            content_sha256=binding.content_sha256,
+        )
+        if loaded.receipt_state != "fresh" or loaded.entries_by_full_name != entries:
+            raise ValueError(
+                "Desktop security receipt is no longer fresh or unchanged."
+            )
         # The truth embeds this absolute path. A retained directory descriptor
         # alone cannot establish that the path still names that directory.
         if selected.resolve(strict=True) != selected:
@@ -259,15 +317,14 @@ def desktop_final_verifier(
             named = os.stat(_SECURITY, dir_fd=current, follow_symlinks=False)
             borrowed = os.fstat(receipt_fd)
             if (
-                not os.path.samestat(named, borrowed)
-                or named.st_mtime_ns != borrowed.st_mtime_ns
-                or named.st_ctime_ns != borrowed.st_ctime_ns
+                _receipt_fingerprint(named) != receipt_fingerprint
+                or _receipt_fingerprint(borrowed) != receipt_fingerprint
             ):
                 raise ValueError("Desktop receipt location changed.")
         finally:
             os.close(current)
-        age = (_desktop_now() - produced).total_seconds() / 3600
-        if age < -0.05 or age > binding.max_age_hours:
+        current = _desktop_now()
+        if current < validated_at or current > deadline:
             raise ValueError("Desktop security receipt is no longer fresh.")
 
     return check
@@ -564,7 +621,10 @@ def _run_locked(fd, identity, handles, username, mode):
     source_mtimes = {
         name: os.fstat(handle).st_mtime_ns for name, handle in handles.items()
     }
+    receipt_fingerprint = _receipt_fingerprint(os.fstat(handles[_SECURITY]))
     initial, expected = read_desktop_files(fd, identity, handles)
+    if _receipt_fingerprint(os.fstat(handles[_SECURITY])) != receipt_fingerprint:
+        raise ValueError("Desktop receipt changed during its original read.")
     if any(
         os.fstat(handles[name]).st_mtime_ns != stamp
         for name, stamp in source_mtimes.items()
@@ -707,5 +767,6 @@ def _run_locked(fd, identity, handles, username, mode):
                     handles[_SECURITY],
                     selected,
                     initial[_SECURITY],
+                    receipt_fingerprint,
                 ),
             )

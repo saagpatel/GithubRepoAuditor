@@ -358,26 +358,82 @@ def test_new_supported_report_after_staging_blocks_publication(directory):
         os.close(source)
 
 
-def _final_receipt_fixture(path, parent, identity, monkeypatch):
+def _final_receipt_fixture(
+    path, parent, identity, monkeypatch, *, older_observation=False
+):
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
     import json
-    from github_repo_auditor import desktop_refresh
+    from github_repo_auditor import desktop_refresh, producer_preflight
+    from github_repo_auditor.github_security_coverage import (
+        _provider_result,
+        _with_receipt_id,
+        collect_security_coverage,
+        validate_security_coverage_receipt,
+    )
 
     produced = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    data = json.dumps({"produced_at": produced.isoformat()}).encode()
+    payload = collect_security_coverage(
+        {
+            "projects": [
+                {
+                    "identity": {"repo_full_name": "synthetic/Alpha"},
+                    "derived": {"attention_state": "active-product"},
+                }
+            ]
+        },
+        token=None,
+        expected_cohort_count=1,
+        now=produced,
+        producer_commit="a" * 40,
+    )
+    if older_observation:
+        payload["repositories"]["synthetic/Alpha"]["providers"]["dependabot"] = (
+            _provider_result(
+                "dependabot",
+                state="observed",
+                observed_at=(produced - timedelta(hours=23)).isoformat(),
+                http_status=200,
+                pagination_complete=True,
+                counts={"critical": 0, "high": 0, "medium": 0, "low": 0},
+            )
+        )
+    data = json.dumps(_with_receipt_id(payload)).encode()
     receipt = path / desktop_refresh._SECURITY
     receipt.write_bytes(data)
     handle = os.open(receipt, os.O_RDONLY)
-    binding = SimpleNamespace(
-        receipt_state="fresh",
+    loaded = validate_security_coverage_receipt(
+        json.loads(data),
+        expected_cohort_count=1,
+        expected_producer_commit="a" * 40,
+        now=produced,
+        source_path=str(receipt),
         content_sha256=hashlib.sha256(data).hexdigest(),
-        max_age_hours=24,
     )
-    clock = [produced + timedelta(hours=24, seconds=-1)]
+    clock = [
+        produced + timedelta(hours=1, seconds=-1)
+        if older_observation
+        else produced + timedelta(hours=24, seconds=-1)
+    ]
     monkeypatch.setattr(desktop_refresh, "_desktop_now", lambda: clock[0])
+    monkeypatch.setattr(
+        producer_preflight, "verify_evidence_still_current", lambda *_: None
+    )
     check = desktop_refresh.desktop_final_verifier(
-        [(None, None, binding, {})], parent, identity, handle, path.resolve(), data
+        [
+            (
+                path,
+                SimpleNamespace(commit="a" * 40),
+                loaded.binding(),
+                loaded.entries_by_full_name,
+            )
+        ],
+        parent,
+        identity,
+        handle,
+        path.resolve(),
+        data,
+        desktop_refresh._receipt_fingerprint(os.fstat(handle)),
     )
     return handle, clock, check
 
@@ -389,7 +445,7 @@ def test_expiry_during_last_hash_scan_blocks_first_rename(directory, monkeypatch
     path, parent, identity = directory
     handle, clock, check = _final_receipt_fixture(path, parent, identity, monkeypatch)
     name = "github-security-coverage-latest.json"
-    digest = hashlib.sha256(os.pread(handle, 1024, 0)).hexdigest()
+    digest = output._digest(handle)
     real_digest = output._digest
     scanning = []
 
@@ -413,6 +469,77 @@ def test_expiry_during_last_hash_scan_blocks_first_rename(directory, monkeypatch
                 verify_final=check,
             )
         assert scanning
+        assert not (path / "new.json").exists()
+    finally:
+        os.close(handle)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
+@pytest.mark.parametrize("change", ["provider_expiry", "producer", "receipt"])
+def test_final_publication_rechecks_after_scan_and_journal(
+    directory, monkeypatch, change
+):
+    from datetime import timedelta
+    from github_repo_auditor import producer_preflight
+
+    path, parent, identity = directory
+    handle, clock, check = _final_receipt_fixture(
+        path,
+        parent,
+        identity,
+        monkeypatch,
+        older_observation=change == "provider_expiry",
+    )
+    digest = output._digest(handle)
+    scanning = []
+    changed = []
+    real_digest, real_record = output._digest, output._record
+
+    def scan(fd, *args):
+        result = real_digest(fd, *args)
+        if scanning and not changed and change != "receipt":
+            changed.append(True)
+            if change == "provider_expiry":
+                clock[0] += timedelta(seconds=2)
+        return result
+
+    def record(fd, value):
+        real_record(fd, value)
+        if value.get("state") == "publishing" and change == "receipt":
+            before = (path / "github-security-coverage-latest.json").stat()
+            receipt = path / "github-security-coverage-latest.json"
+            with receipt.open("r+b") as stream:
+                stream.write(b"!")
+            os.utime(receipt, ns=(before.st_atime_ns, before.st_mtime_ns))
+            changed.append(True)
+
+    def producer(*_):
+        if change == "producer" and changed:
+            raise ValueError("Producer HEAD changed")
+
+    monkeypatch.setattr(output, "_digest", scan)
+    monkeypatch.setattr(output, "_record", record)
+    monkeypatch.setattr(producer_preflight, "verify_evidence_still_current", producer)
+    try:
+        with pytest.raises(
+            ValueError,
+            match={
+                "provider_expiry": "no longer fresh",
+                "producer": "Producer HEAD changed",
+                "receipt": "receipt location changed",
+            }[change],
+        ):
+            output.publish_desktop_files(
+                parent,
+                identity,
+                {"new.json": b"new"},
+                {"new.json": None},
+                {"new.json": None},
+                {"github-security-coverage-latest.json": (handle, digest)},
+                verify_current=lambda: scanning.append(True),
+                verify_final=check,
+            )
+        assert changed
         assert not (path / "new.json").exists()
     finally:
         os.close(handle)
@@ -460,7 +587,7 @@ def test_moved_output_while_waiting_for_truth_lock_blocks_rename(tmp_path, monke
     try:
         assert locked.wait(5)
         receipt = "github-security-coverage-latest.json"
-        digest = hashlib.sha256(os.pread(handle, 1024, 0)).hexdigest()
+        digest = output._digest(handle)
         with pytest.raises(ValueError, match="location changed"):
             output.publish_desktop_files(
                 parent,
