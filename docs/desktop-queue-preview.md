@@ -45,3 +45,15 @@ lock through publication, verifies the pinned entries and checks their bytes
 again. Staging keeps the normal evidence, freshness and cohort checks.
 Neither the receipt nor either staging lock is a publication destination.
 A path-only selection cannot authorize a refresh.
+
+Desktop staging verifies the producer checkout for the
+`portfolio-command-center` role, regardless of the ordinary CLI evidence
+setting. It preserves input timestamps and ignores implicit report history.
+Publication takes the output directory lock and then the ordinary truth
+publisher lock while the shared collector lock is held. For an existing
+`.portfolio-truth-latest.json.lock`, supply its own verified read-only
+handle. Otherwise the publisher creates an empty lock exclusively. Leave the
+lock in place. Unresolved journals block publication. The producer rechecks
+the input identities, timestamps, receipt freshness and checkout before
+the first visible rename. Linux can report preflight diagnostics but cannot
+publish desktop files.
