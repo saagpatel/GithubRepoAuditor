@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -172,6 +173,30 @@ def _read_bound_input(parent: int, name: str, fd: int, *, collect: bool = False)
     return fingerprint, digest.hexdigest(), bytes(data) if data is not None else None
 
 
+@contextmanager
+def _open_directory(path: Path):
+    """Reopen a canonical directory without following its final component."""
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError("Desktop evidence directory changed.")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if path.resolve(strict=True) != path:
+            raise ValueError("Desktop evidence directory changed.")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _check_named_input(parent: int, name: str, fd: int, fingerprint: tuple[int, ...]):
+    """Check the named location and borrowed handle without another bulk read."""
+    if (
+        _receipt_fingerprint(os.stat(name, dir_fd=parent, follow_symlinks=False))
+        != fingerprint
+        or _receipt_fingerprint(os.fstat(fd)) != fingerprint
+    ):
+        raise ValueError("Desktop evidence location changed.")
+
+
 def desktop_final_verifier(
     records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
     preflight: tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding],
@@ -180,6 +205,8 @@ def desktop_final_verifier(
     receipt_fd: int,
     prior_fd: int,
     selected: Path,
+    *,
+    staged_receipt_fd: int,
 ) -> Callable[[], None]:
     """Prepare the mandatory per-rename producer, receipt and location check."""
     from github_repo_auditor.github_security_coverage import (
@@ -188,6 +215,19 @@ def desktop_final_verifier(
     )
 
     root, producer, binding, entries = _require_preflight(records, preflight)
+    staged_path = Path(binding.source_path)
+    if staged_path.name != _SECURITY or not staged_path.is_absolute():
+        raise ValueError("Desktop receipt source path is unsupported.")
+    # The producer consumes a private staged copy. Publication separately
+    # asserts the original output receipt is still current. Bind each handle
+    # to its own named location, even when their bytes happen to be identical.
+    with _open_directory(staged_path.parent) as staged_dir:
+        staged_identity = _descriptor_identity(staged_dir)
+        staged_fingerprint, staged_digest, _ = _read_bound_input(
+            staged_dir, staged_path.name, staged_receipt_fd
+        )
+    if staged_digest != binding.content_sha256:
+        raise ValueError("Desktop staged receipt does not match preflight.")
     receipt_fingerprint, receipt_digest, receipt_bytes = _read_bound_input(
         output_fd, _SECURITY, receipt_fd, collect=True
     )
@@ -256,31 +296,29 @@ def desktop_final_verifier(
             raise ValueError(
                 "Desktop security receipt is no longer fresh or unchanged."
             )
-        # The truth embeds this absolute path. A retained directory descriptor
-        # alone cannot establish that the path still names that directory.
-        if selected.resolve(strict=True) != selected:
-            raise ValueError("Desktop output location changed.")
-        current = os.open(selected, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
+        # Read the potentially large prior truth first. Only then establish
+        # that both named directories and all three inputs remain current.
+        current_prior, digest, _ = _read_bound_input(
+            output_fd, "desktop-prior-truth.json", prior_fd
+        )
+        if current_prior != prior_fingerprint or digest != prior_digest:
+            raise ValueError("Desktop prior truth changed.")
+        with _open_directory(staged_path.parent) as staged_dir:
+            if _descriptor_identity(staged_dir) != staged_identity:
+                raise ValueError("Desktop staged directory changed.")
+            _check_named_input(
+                staged_dir, staged_path.name, staged_receipt_fd, staged_fingerprint
+            )
+        with _open_directory(selected) as current:
             if (
                 _descriptor_identity(current) != identity
                 or _descriptor_identity(output_fd) != identity
             ):
                 raise ValueError("Desktop output location changed.")
-            named = os.stat(_SECURITY, dir_fd=current, follow_symlinks=False)
-            borrowed = os.fstat(receipt_fd)
-            if (
-                _receipt_fingerprint(named) != receipt_fingerprint
-                or _receipt_fingerprint(borrowed) != receipt_fingerprint
-            ):
-                raise ValueError("Desktop receipt location changed.")
-            current_prior, digest, _ = _read_bound_input(
-                current, "desktop-prior-truth.json", prior_fd
+            _check_named_input(current, _SECURITY, receipt_fd, receipt_fingerprint)
+            _check_named_input(
+                current, "desktop-prior-truth.json", prior_fd, prior_fingerprint
             )
-            if current_prior != prior_fingerprint or digest != prior_digest:
-                raise ValueError("Desktop prior truth changed.")
-        finally:
-            os.close(current)
         current = _desktop_now()
         if current < validated_at or current > deadline:
             raise ValueError("Desktop security receipt is no longer fresh.")

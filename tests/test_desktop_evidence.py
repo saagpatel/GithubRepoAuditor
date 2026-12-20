@@ -102,10 +102,14 @@ def final_evidence(tmp_path, monkeypatch):
     produced = datetime.now(timezone.utc)
     commit = "a" * 40
     prior_bytes = b"synthetic prior truth"
-    prior = tmp_path / "desktop-prior-truth.json"
+    output = tmp_path / "output"
+    output.mkdir()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    prior = output / "desktop-prior-truth.json"
     prior.write_bytes(prior_bytes)
     receipt = _synthetic_transition_receipt(
-        tmp_path / GITHUB_SECURITY_RECEIPT_FILENAME, now=produced
+        output / GITHUB_SECURITY_RECEIPT_FILENAME, now=produced
     )
     payload = json.loads(receipt.read_bytes())
     repository = next(iter(payload["repositories"].values()))
@@ -134,7 +138,12 @@ def final_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(
         producer_preflight, "verify_evidence_still_current", lambda *_: None
     )
-    preflight = desktop_evidence._load_desktop_preflight(tmp_path, receipt, prior_bytes)
+    staged_receipt = stage / GITHUB_SECURITY_RECEIPT_FILENAME
+    staged_receipt.write_bytes(data)
+    staged_receipt.with_name(f".{staged_receipt.name}.lock").touch()
+    preflight = desktop_evidence._load_desktop_preflight(
+        tmp_path, staged_receipt, prior_bytes
+    )
     binding = preflight[2]
     clock = [produced + timedelta(hours=1, seconds=-1)]
     loaded = validate_security_coverage_receipt(
@@ -144,19 +153,19 @@ def final_evidence(tmp_path, monkeypatch):
         max_cohort_size=binding.max_cohort_size,
         require_cohort_transition=True,
         now=clock[0],
-        source_path=str(receipt),
+        source_path=str(staged_receipt),
         content_sha256=hashlib.sha256(data).hexdigest(),
     )
     assert loaded.binding() == binding
     records = [(tmp_path, producer, binding, loaded.entries_by_full_name)]
     handle = os.open(receipt, os.O_RDONLY)
+    staged_handle = os.open(staged_receipt, os.O_RDONLY)
     prior_handle = os.open(prior, os.O_RDONLY)
-    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-    identity = {"synthetic": True}
-    monkeypatch.setattr(desktop_evidence, "_descriptor_identity", lambda _: identity)
+    parent = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+    identity = desktop_evidence._descriptor_identity(parent)
     monkeypatch.setattr(desktop_evidence, "_desktop_now", lambda: clock[0])
 
-    def make_check(receipt_fd=handle):
+    def make_check(receipt_fd=handle, staged_receipt_fd=staged_handle):
         return desktop_evidence.desktop_final_verifier(
             records,
             preflight,
@@ -164,7 +173,8 @@ def final_evidence(tmp_path, monkeypatch):
             identity,
             receipt_fd,
             prior_handle,
-            tmp_path.resolve(),
+            output.resolve(),
+            staged_receipt_fd=staged_receipt_fd,
         )
 
     try:
@@ -173,12 +183,16 @@ def final_evidence(tmp_path, monkeypatch):
             make_check=make_check,
             clock=clock,
             receipt=receipt,
+            staged_receipt=staged_receipt,
+            output=output,
+            prior_handle=prior_handle,
             prior=prior,
             records=records,
             preflight=preflight,
         )
     finally:
         os.close(handle)
+        os.close(staged_handle)
         os.close(prior_handle)
         os.close(parent)
 
@@ -204,7 +218,7 @@ def test_final_checks_producer_and_receipt_fingerprint(final_evidence, monkeypat
     with receipt.open("r+b") as stream:
         stream.write(b"!")
     os.utime(receipt, ns=(before.st_atime_ns, before.st_mtime_ns))
-    with pytest.raises(ValueError, match="receipt location changed"):
+    with pytest.raises(ValueError, match="evidence location changed"):
         check()
 
 
@@ -245,6 +259,65 @@ def test_validated_receipt_cannot_be_paired_with_another_descriptor(final_eviden
         os.close(handle)
 
 
+def test_receipt_replaced_during_prior_read_is_rejected(final_evidence, monkeypatch):
+    receipt = final_evidence.receipt
+    replacement = receipt.with_suffix(".replacement")
+    replacement.write_bytes(receipt.read_bytes())
+    pread = os.pread
+    replaced = False
+
+    def replace_during_read(fd, size, offset):
+        nonlocal replaced
+        if fd == final_evidence.prior_handle and not replaced:
+            replaced = True
+            os.replace(replacement, receipt)
+        return pread(fd, size, offset)
+
+    monkeypatch.setattr(os, "pread", replace_during_read)
+    with pytest.raises(ValueError, match="evidence location changed"):
+        final_evidence.check()
+    assert replaced
+
+
+def test_staged_and_publication_locations_are_independently_bound(final_evidence):
+    staged = final_evidence.staged_receipt
+    receipt = final_evidence.receipt
+    assert staged.read_bytes() == receipt.read_bytes()
+    # Identical content in the wrong directory cannot stand in for the source.
+    wrong_handle = os.open(receipt, os.O_RDONLY)
+    try:
+        with pytest.raises(ValueError, match="evidence location changed"):
+            final_evidence.make_check(staged_receipt_fd=wrong_handle)
+    finally:
+        os.close(wrong_handle)
+    replacement = staged.with_suffix(".replacement")
+    replacement.write_bytes(staged.read_bytes())
+    os.replace(replacement, staged)
+    with pytest.raises(ValueError, match="evidence location changed"):
+        final_evidence.check()
+
+
+def test_output_directory_moved_during_prior_read_is_rejected(
+    final_evidence, monkeypatch
+):
+    output = final_evidence.output
+    pread = os.pread
+    moved = False
+
+    def move_during_read(fd, size, offset):
+        nonlocal moved
+        if fd == final_evidence.prior_handle and not moved:
+            moved = True
+            output.rename(output.with_name("moved"))
+            output.mkdir()
+        return pread(fd, size, offset)
+
+    monkeypatch.setattr(os, "pread", move_during_read)
+    with pytest.raises(ValueError, match="output location changed"):
+        final_evidence.check()
+    assert moved
+
+
 def test_final_apis_reject_legacy_and_mismatched_preflight(final_evidence):
     from dataclasses import replace
 
@@ -257,7 +330,14 @@ def test_final_apis_reject_legacy_and_mismatched_preflight(final_evidence):
         )
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.desktop_final_verifier(
-            records, (root, producer, legacy), -1, None, -1, -1, root
+            records,
+            (root, producer, legacy),
+            -1,
+            None,
+            -1,
+            -1,
+            root,
+            staged_receipt_fd=-1,
         )
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.verify_desktop_publication_evidence(
@@ -303,5 +383,12 @@ def test_actual_legacy_receipt_cannot_authorize_desktop_publication(final_eviden
         )
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.desktop_final_verifier(
-            records, (root, producer, binding), -1, None, -1, -1, root
+            records,
+            (root, producer, binding),
+            -1,
+            None,
+            -1,
+            -1,
+            root,
+            staged_receipt_fd=-1,
         )
