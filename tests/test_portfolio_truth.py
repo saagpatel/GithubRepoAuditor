@@ -88,19 +88,30 @@ def isolated_cli_providers(monkeypatch, tmp_path):
     home.mkdir()
     config = tmp_path / "config"
     config.mkdir()
+    temporary = tmp_path / "tmp"
+    temporary.mkdir()
     source_paths = {
         "bridge_db": tmp_path / "sources" / "bridge.sqlite3",
         "notion_snapshot": tmp_path / "sources" / "notion.json",
         "memory_dir": tmp_path / "sources" / "memory",
         "scoring_data_source_id": None,
     }
+    # Keep only the executable search path and Windows process bootstrap.
+    # In particular, no inherited GHRA, provider, Git, or config settings survive.
+    for key in tuple(os.environ):
+        if key not in {"PATH", "SYSTEMROOT"}:
+            monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TMPDIR", str(temporary))
+    monkeypatch.setenv("LANG", "C")
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
-    monkeypatch.delenv("GHRA_NOTION_SNAPSHOT_PATH", raising=False)
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
     monkeypatch.setattr(
         "github_repo_auditor.app.portfolio_truth.load_live_repo_status_by_name",
@@ -152,10 +163,17 @@ def test_isolated_cli_providers_ignore_inherited_sources(
     snapshot.write_text('{"projects": [{"title": "Synthetic inherited project"}]}')
     monkeypatch.setenv("HOME", str(inherited))
     monkeypatch.setenv("GHRA_NOTION_SNAPSHOT_PATH", str(snapshot))
+    monkeypatch.setenv("GHRA_PRODUCER_EVIDENCE", str(inherited / "missing.json"))
+    monkeypatch.setenv("GHRA_PRODUCER_REPO_ROOT", str(inherited / "repo"))
+    monkeypatch.setenv("GHRA_REQUIRE_PRODUCER_EVIDENCE", "1")
+    monkeypatch.setenv("GHRA_FUTURE_SETTING", "synthetic")
+    monkeypatch.setenv("NOTION_TOKEN", "synthetic")
 
     request.getfixturevalue("isolated_cli_providers")
 
     assert Path.home() == tmp_path / "home"
+    assert not any(key.startswith("GHRA_") for key in os.environ)
+    assert "NOTION_TOKEN" not in os.environ
     assert portfolio_truth_sources._notion_snapshot_path_from_environment() is None
     assert portfolio_truth_publish._CONFIG_DIR == tmp_path / "config"
     sources = portfolio_truth_publish.load_source_paths(inherited / "overrides.json")
@@ -176,6 +194,31 @@ def test_isolated_cli_providers_ignore_inherited_sources(
     )
     assert "Alpha" in registry
     assert "Synthetic inherited project" not in registry
+    output = tmp_path / "published"
+    monkeypatch.setenv("GHRA_REQUIRE_PRODUCER_EVIDENCE", "0")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "audit",
+            "testuser",
+            "--portfolio-truth",
+            "--workspace-root",
+            str(portfolio_workspace),
+            "--output-dir",
+            str(output),
+            "--catalog",
+            str(portfolio_catalog),
+            "--registry",
+            str(legacy_registry),
+            "--registry-output",
+            str(portfolio_workspace / "registry.md"),
+            "--portfolio-report-output",
+            str(portfolio_workspace / "report.md"),
+        ],
+    )
+    main()
+    published = json.loads((output / "portfolio-truth-latest.json").read_text())
+    assert any(p["identity"]["project_key"] == "Alpha" for p in published["projects"])
     assert (
         snapshot.read_text()
         == '{"projects": [{"title": "Synthetic inherited project"}]}'
