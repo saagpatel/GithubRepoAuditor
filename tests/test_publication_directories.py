@@ -1,8 +1,10 @@
 """Offline tests for ordinary publication directory bindings."""
 
 import fcntl
+import errno
 import os
 from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 
@@ -127,3 +129,38 @@ def test_identity_mismatch_names_directory(tmp_path, monkeypatch):
         with locking.locked_publication_directories([], recovery_directory=tmp_path):
             pytest.fail("changed directory must not be acquired")
     assert error.value.path == tmp_path
+
+
+def test_non_directory_component_is_not_erased(tmp_path):
+    file = tmp_path / "file"
+    file.write_text("not a directory", encoding="utf-8")
+    invalid = file / ".."
+    with pytest.raises(locking.PublicationDirectoryError) as error:
+        with locking.locked_publication_directories([], recovery_directory=invalid):
+            pytest.fail("invalid path must not be bound")
+    assert error.value.path == invalid
+    assert error.value.errno == errno.ENOTDIR
+
+
+def test_relative_lookups_keep_entry_working_directory(tmp_path, monkeypatch):
+    child = tmp_path / "child"
+    child.mkdir()
+    monkeypatch.chdir(tmp_path)
+    with locking.locked_publication_directories(
+        [child], recovery_directory=Path(".")
+    ) as directories:
+        original = directories.recovery
+        monkeypatch.chdir(child)
+        assert directories.directory(Path(".")) is original
+        assert directories.recovery is original
+        assert original is not directories.directory(child)
+
+
+def test_symlink_cycle_preserves_kernel_error_and_path(tmp_path):
+    cycle = tmp_path / "cycle"
+    cycle.symlink_to(cycle, target_is_directory=True)
+    with pytest.raises(locking.PublicationDirectoryError) as error:
+        with locking.locked_publication_directories([], recovery_directory=cycle):
+            pytest.fail("symlink cycle must not be bound")
+    assert error.value.path == cycle
+    assert error.value.errno == errno.ELOOP
