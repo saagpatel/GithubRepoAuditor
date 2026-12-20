@@ -6,6 +6,7 @@ loading and its approval/execution safety boundaries.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 from github_repo_auditor.cli_output import print_info, print_warning
@@ -14,7 +15,49 @@ from github_repo_auditor.control_center_report_state import refresh_latest_repor
 DEFAULT_PORTFOLIO_WORKSPACE = Path.home() / "Projects"
 
 
+def _desktop_checkout_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _desktop_preview_catalog(args) -> tuple[Path, Path]:
+    """Require the catalog and configuration locations owned by this checkout."""
+    checkout = _desktop_checkout_root()
+    config_dir = checkout / "config"
+    catalog = config_dir / "portfolio-catalog.yaml"
+    if (
+        not getattr(args, "catalog", None)
+        or not getattr(args, "config", None)
+        or Path(args.catalog) != catalog
+        or Path(args.config) != checkout / "audit-config.yaml"
+        or not catalog.is_file()
+        or catalog.resolve(strict=True) != catalog
+        or config_dir.resolve(strict=True) != config_dir
+    ):
+        raise ValueError("Verified checkout catalog and configuration are required.")
+    return catalog, config_dir
+
+
 def run_automation_proposals_mode(args) -> None:
+    from github_repo_auditor.desktop_queue_contract import (
+        desktop_pending,
+        queue_operation,
+    )
+
+    if desktop_pending():
+        if not getattr(args, "execute_proposals", False) or getattr(
+            args, "apply", False
+        ):
+            raise SystemExit("Desktop mutation is unavailable.")
+        try:
+            with queue_operation(Path(args.output_dir) / "pending-proposals.json"):
+                _run_automation_proposals_mode(args)
+        except (ValueError, OSError) as error:
+            raise SystemExit("Desktop preview refused.") from error
+    else:
+        _run_automation_proposals_mode(args)
+
+
+def _run_automation_proposals_mode(args) -> None:
     """Triage the durable bounded-automation proposal queue (Arc D phase 3b)."""
     from datetime import datetime, timezone
 
@@ -31,8 +74,13 @@ def run_automation_proposals_mode(args) -> None:
         save_proposals,
     )
     from github_repo_auditor.portfolio_automation import select_automation_candidates
+    from github_repo_auditor.desktop_queue_contract import active_contract, check_target
 
     output_dir = Path(args.output_dir)
+    # Use the same spelling as queue_operation for the pinned desktop cwd.
+    # Do not resolve a queue filename or reopen the inherited handle.
+    if active_contract() is not None:
+        output_dir = output_dir.absolute()
     proposals_path = output_dir / "pending-proposals.json"
     now = datetime.now(timezone.utc).isoformat()
 
@@ -48,6 +96,8 @@ def run_automation_proposals_mode(args) -> None:
     ):
         try:
             proposals = load_queue()
+            if active_contract() is not None:
+                raise ValueError("Desktop decisions are unavailable.")
             if getattr(args, "approve_proposal", None):
                 updated = approve_proposal(
                     proposals,
@@ -62,6 +112,8 @@ def run_automation_proposals_mode(args) -> None:
                 )
                 label = f"Rejected proposal {args.reject_proposal!r}."
         except (ProposalNotFoundError, ProposalApprovalError, ValueError) as exc:
+            if active_contract() is not None:
+                raise SystemExit("Desktop proposal decision refused.") from exc
             print_warning(str(exc))
             return
         save_proposals(proposals_path, updated)
@@ -125,7 +177,9 @@ def run_automation_proposals_mode(args) -> None:
             build_portfolio_truth_snapshot,
         )
 
-        if not executable_proposals(load_queue()):
+        proposals = load_queue()
+        check_target(proposals)
+        if not executable_proposals(proposals):
             print_info("No approved bounded-automation proposals to execute.")
             return
 
@@ -145,12 +199,24 @@ def run_automation_proposals_mode(args) -> None:
         legacy_registry_path = (
             Path(args.registry) if getattr(args, "registry", None) else registry_output
         )
-        build_result = build_portfolio_truth_snapshot(
-            workspace_root=workspace_root,
-            catalog_path=catalog_path if catalog_path.exists() else None,
-            legacy_registry_path=legacy_registry_path,
-            include_notion=True,
-        )
+        if active_contract() is not None:
+            from github_repo_auditor.desktop_config import desktop_checkout_config
+
+            catalog_path, config_dir = _desktop_preview_catalog(args)
+            config_scope = desktop_checkout_config(config_dir)
+        else:
+            config_scope = nullcontext()
+        with config_scope:
+            build_result = build_portfolio_truth_snapshot(
+                workspace_root=workspace_root,
+                catalog_path=(
+                    catalog_path
+                    if active_contract() is not None or catalog_path.exists()
+                    else None
+                ),
+                legacy_registry_path=legacy_registry_path,
+                include_notion=True,
+            )
         apply = bool(getattr(args, "apply", False))
         try:
             results = execute_approved_proposals(

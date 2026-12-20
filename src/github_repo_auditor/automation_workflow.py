@@ -172,7 +172,12 @@ def execute_approved_proposals(
     EXECUTED and the queue is persisted; dry runs, skips, and failures leave the
     queue untouched so the operator can re-run.
     """
+    from github_repo_auditor.desktop_queue_contract import active_contract, check_target
+
+    if active_contract() is not None and not dry_run:
+        raise ValueError("Desktop Apply requires verified publication support.")
     proposals = load_proposals(proposals_path)
+    check_target(proposals)
     by_slug, by_name = _index_projects(snapshot)
 
     working = list(proposals)
@@ -180,6 +185,19 @@ def execute_approved_proposals(
 
     for proposal in executable_proposals(proposals):
         project = _resolve_project(proposal, by_slug, by_name)
+        if active_contract() is not None:
+            if (
+                project is None
+                or project.identity.repo_full_name != active_contract().repository
+                or sum(
+                    p.identity.repo_full_name == active_contract().repository
+                    for p in snapshot.projects
+                )
+                != 1
+            ):
+                raise ValueError(
+                    "Desktop proposal repository does not resolve uniquely."
+                )
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.

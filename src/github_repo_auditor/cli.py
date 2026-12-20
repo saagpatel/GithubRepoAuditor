@@ -2137,6 +2137,18 @@ def _run_pr_head_evidence_mode(args) -> None:
 # ── Main entry point ──────────────────────────────────────────────────
 def main() -> None:
     raw_argv = sys.argv[1:]
+    if "--desktop-queue-contract" in raw_argv or raw_argv == [
+        "--desktop-queue-protocol"
+    ]:
+        from github_repo_auditor.desktop_queue_contract import (
+            consume_desktop_arguments,
+            parse_desktop_preview_arguments,
+        )
+
+        raw_argv = consume_desktop_arguments(raw_argv)
+        preview_args = parse_desktop_preview_arguments(raw_argv)
+        run_automation_proposals_mode(preview_args)
+        return
 
     # This local-only command must not construct the legacy parser because its
     # global token default may consult `gh auth token`.

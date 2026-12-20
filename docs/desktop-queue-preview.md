@@ -1,0 +1,25 @@
+# Desktop proposal preview protocol
+
+The opt-in protocol supports a single approved proposal for a read-only preview.
+The capability probe `--desktop-queue-protocol` returns version 1 and advertises
+verified-handle preview support. Approval and Apply are unavailable through this
+protocol. Standalone CLI behavior remains separate.
+
+A desktop invocation supplies `--desktop-queue-contract` with a JSON object
+containing `version`, `sha256`, `output_identity`, `proposal_id`,
+`action_type`, `repository`, and `queue_fd`. The descriptor must be inherited
+from an independently verified regular-file handle. The caller owns its
+provenance and lifetime. The producer verifies that the descriptor matches the
+queue entry in the pinned output directory and reads the exact bytes through
+that descriptor. It rejects a changed digest, an unsupported contract,
+duplicate identifiers, and an ambiguous approved target.
+
+Use the pinned output working directory with `--output-dir .`, the verified
+catalog and configuration paths, and `--execute-proposals`. A missing handle or
+unsupported action fails closed. No path-based fallback is available. Preview
+uses the checkout's catalog, scorecard configuration, and Notion aliases even
+when the output directory contains a different `config` directory. Desktop
+arguments dispatch directly to the preview handler without general CLI modes.
+Preview results confer no permission to apply. Full Apply requires independently
+verified repository, checkout and catalog identities, durable authorization
+and replay protection, and the publication safeguards for the intended target.
