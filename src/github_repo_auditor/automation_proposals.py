@@ -45,14 +45,6 @@ class ProposalQueueVersionError(ValueError):
     """The queue declares an unsupported or ambiguous contract version."""
 
 
-class _QueueObject(dict):
-    """Retain duplicate version declarations until the root object is checked."""
-
-    def __init__(self, pairs):
-        super().__init__(pairs)
-        self.duplicate_version = sum(key == "contract_version" for key, _ in pairs) > 1
-
-
 class ProposalNotFoundError(KeyError):
     """Raised when an operation references a proposal id that does not exist."""
 
@@ -178,12 +170,22 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
     """Load proposals from ``path``; missing file -> []. Malformed -> ValueError."""
     if not path.exists():
         return []
+    last_object: dict[str, Any] | None = None
+    duplicate_version = False
+
+    def queue_object(pairs):
+        nonlocal last_object, duplicate_version
+        # JSON decodes nested objects first, so the root object is last.
+        last_object = dict(pairs)
+        duplicate_version = sum(key == "contract_version" for key, _ in pairs) > 1
+        return last_object
+
     try:
-        data = json.loads(path.read_text(), object_pairs_hook=_QueueObject)
+        data = json.loads(path.read_text(), object_pairs_hook=queue_object)
     except json.JSONDecodeError as error:
         raise ValueError(f"Malformed proposals file at {path}: {error}") from error
-    if isinstance(data, _QueueObject):
-        if data.duplicate_version:
+    if isinstance(data, dict):
+        if last_object is data and duplicate_version:
             raise ProposalQueueVersionError(
                 "Ambiguous proposal queue contract version."
             )

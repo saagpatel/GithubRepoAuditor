@@ -188,3 +188,34 @@ def test_generation_rechecks_version_before_rewrite(tmp_path, monkeypatch):
         "Unsupported proposal queue contract version; expected automation_proposals_v1."
     ]
     assert path.read_bytes() == newer
+
+
+def test_nested_objects_are_plain_dicts_and_do_not_declare_the_root_version(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "pending-proposals.json"
+    row = (
+        json.dumps(_row())[:-1]
+        + ',"extra":{"contract_version":"a","contract_version":"b"}}'
+    )
+    path.write_text(
+        '{"contract_version":"automation_proposals_v1","proposals":[' + row + "]}"
+    )
+    original = proposals.AutomationProposal.from_dict.__func__
+
+    def checked(cls, data):
+        assert type(data) is dict
+        assert type(data["extra"]) is dict
+        assert data["extra"]["contract_version"] == "b"
+        return original(cls, data)
+
+    monkeypatch.setattr(proposals.AutomationProposal, "from_dict", classmethod(checked))
+    assert proposals.load_proposals(path)[0].status == proposals.STATUS_APPROVED
+
+
+def test_non_object_root_remains_a_malformed_queue(tmp_path):
+    path = tmp_path / "pending-proposals.json"
+    path.write_text('[{"contract_version":"a","contract_version":"b"}]')
+    with pytest.raises(ValueError, match="missing a 'proposals' list") as result:
+        proposals.load_proposals(path)
+    assert not isinstance(result.value, proposals.ProposalQueueVersionError)
