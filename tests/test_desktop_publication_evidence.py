@@ -25,7 +25,7 @@ def test_desktop_cannot_opt_out_of_producer_or_invalid_receipt(
     receipt.write_text("invalid receipt")
     (tmp_path / desktop_refresh._SECURITY_LOCK).touch()
     producer = SimpleNamespace(
-        checkout_role="canonical-automation",
+        checkout_role="portfolio-command-center",
         repository="saagpatel/GithubRepoAuditor",
         ref="refs/remotes/origin/main",
         commit="a" * 40,

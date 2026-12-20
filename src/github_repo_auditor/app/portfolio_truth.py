@@ -71,7 +71,7 @@ def run_portfolio_truth_mode(args: Any) -> None:
             producer_evidence is None
             or producer_repo_root is None
             or producer_repo_root.resolve() != checkout
-            or producer_evidence.checkout_role != "canonical-automation"
+            or producer_evidence.checkout_role != "portfolio-command-center"
             or producer_evidence.repository.casefold() != "saagpatel/githubrepoauditor"
             or producer_evidence.ref != "refs/remotes/origin/main"
             or not getattr(args, "portfolio_truth_include_security", False)
