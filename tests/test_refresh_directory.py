@@ -1457,7 +1457,7 @@ def test_group_rejects_metadata_dependencies_before_staging(
     ["success", "slot-sync", "root-sync"]
     + [
         f"{phase}-{index}"
-        for phase in ("validate", "sync", "revalidate")
+        for phase in ("open", "validate", "sync", "revalidate")
         for index in range(4)
     ],
 )
@@ -1481,10 +1481,13 @@ def test_sync_retention_records_closes_owned_descriptors(
         reads = {}
 
         def track_open(name, *args, **kwargs):
-            fd = original_open(name, *args, **kwargs)
             if name in names and kwargs.get("dir_fd") == slot_fd:
+                if failure == f"open-{names.index(name)}":
+                    raise OSError("injected open")
+                fd = original_open(name, *args, **kwargs)
                 opened.append(fd)
-            return fd
+                return fd
+            return original_open(name, *args, **kwargs)
 
         def fail_sync(fd):
             info = os.fstat(fd)
@@ -1519,7 +1522,8 @@ def test_sync_retention_records_closes_owned_descriptors(
             )
             with expected:
                 refresh._sync_retention_records(slot_fd, root_fd, names)
-        assert opened
+        if failure != "open-0":
+            assert opened
         for fd in set(opened):
             with pytest.raises(OSError) as error:
                 os.fstat(fd)

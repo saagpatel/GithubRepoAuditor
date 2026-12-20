@@ -11,7 +11,7 @@ import fcntl
 import ctypes
 import sys
 import unicodedata
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
@@ -680,27 +680,43 @@ def _read_retention_record(fd: int, name: str) -> dict:
         os.close(record)
 
 
-@contextmanager
-def _open_retention_record(fd: int, name: str):
-    """Own one pinned record descriptor until the surrounding scope exits."""
-    record_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    try:
-        yield record_fd
-    finally:
-        os.close(record_fd)
-
-
 def _sync_retention_records(fd: int, root_fd: int, names: tuple[str, ...]) -> None:
     """Establish durability of the exact verified records before reusing them."""
     from github_repo_auditor.replacement_metadata import require_private_access
 
     allowed = {"record.json", "binding.json", "intent.json", "complete.json"}
-    if not names or not set(names) <= allowed or len(set(names)) != len(names):
+    if (
+        not names
+        or len(names) > 4
+        or not set(names) <= allowed
+        or len(set(names)) != len(names)
+    ):
         raise ValueError("Invalid private retention record set.")
     held = []
-    with ExitStack() as records:
-        for name in names:
-            record_fd = records.enter_context(_open_retention_record(fd, name))
+
+    def visit(index):
+        if index == len(names):
+            os.fsync(fd)
+            os.fsync(root_fd)
+            for name, record_fd, info, value in held:
+                after = os.fstat(record_fd)
+                named = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (
+                    not os.path.samestat(info, named)
+                    or not os.path.samestat(info, after)
+                    or (info.st_size, info.st_ctime_ns)
+                    != (after.st_size, after.st_ctime_ns)
+                    or _read_retention_record(fd, name) != value
+                ):
+                    raise ValueError(
+                        "Private retention record changed during synchronization."
+                    )
+            return
+        name = names[index]
+        record_fd = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
+        )
+        try:
             require_private_access(record_fd, directory=False)
             info = os.fstat(record_fd)
             value = _read_retention_record(fd, name)
@@ -710,21 +726,11 @@ def _sync_retention_records(fd: int, root_fd: int, names: tuple[str, ...]) -> No
                 raise ValueError("Private retention record changed.")
             os.fsync(record_fd)
             held.append((name, record_fd, info, value))
-        os.fsync(fd)
-        os.fsync(root_fd)
-        for name, record_fd, info, value in held:
-            after = os.fstat(record_fd)
-            named = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (
-                not os.path.samestat(info, named)
-                or not os.path.samestat(info, after)
-                or (info.st_size, info.st_ctime_ns)
-                != (after.st_size, after.st_ctime_ns)
-                or _read_retention_record(fd, name) != value
-            ):
-                raise ValueError(
-                    "Private retention record changed during synchronization."
-                )
+            visit(index + 1)
+        finally:
+            os.close(record_fd)
+
+    visit(0)
 
 
 def _valid_retention_evidence(value) -> bool:
