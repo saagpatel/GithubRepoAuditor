@@ -2323,3 +2323,158 @@ def test_history_spelling_wins_when_workspace_is_history(
             )
     assert target.read_bytes() == b"new"
     assert stage.read_bytes() == b"old"
+
+
+def test_retirement_alias_does_not_strand_original_retry(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    original, alias = Path("Target"), Path("target")
+    original.write_bytes(b"original")
+
+    def interrupt(*_args, **_kwargs):
+        raise OSError("before rename")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(original)
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_rename_bound_stage", interrupt)
+            with pytest.raises(OSError, match="before rename"):
+                refresh.retire_verified_publication(
+                    original,
+                    identity=evidence[0],
+                    access=evidence[1],
+                    digest=evidence[2],
+                )
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError):
+            refresh.retire_verified_publication(
+                alias, identity=evidence[0], access=evidence[1], digest=evidence[2]
+            )
+        assert len(list(vault().iterdir())) == 1
+        refresh.retire_verified_publication(
+            original, identity=evidence[0], access=evidence[1], digest=evidence[2]
+        )
+    assert len(list(vault().iterdir())) == 1
+    assert next(vault().glob("*/payload")).read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("operation", ["publish", "retire"])
+def test_authority_rechecked_after_prior_completion_sync(
+    tmp_path, monkeypatch, replacement_backend, operation
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    sync = refresh._sync_retention_records
+    rename = refresh._rename_bound_stage
+    revoked = []
+    renames = []
+
+    def revoke_after_sync(fd, root_fd, names):
+        result = sync(fd, root_fd, names)
+        if "complete.json" in names:
+            revoked.append(True)
+        return result
+
+    def authority():
+        if revoked:
+            raise ValueError("authority revoked")
+
+    def track_rename(*args, **kwargs):
+        renames.append(True)
+        return rename(*args, **kwargs)
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        first = refresh.stage_refresh_bytes(target, b"first")
+        refresh.publication_replace(first, target)
+        if operation == "publish":
+            second = refresh.stage_refresh_bytes(target, b"second")
+        evidence = refresh._bound_file_evidence(target)
+        monkeypatch.setattr(refresh, "_sync_retention_records", revoke_after_sync)
+        monkeypatch.setattr(refresh, "_rename_bound_stage", track_rename)
+        with pytest.raises(ValueError, match="authority revoked"):
+            if operation == "publish":
+                refresh.publication_replace(second, target, verify_authority=authority)
+            else:
+                refresh.retire_verified_publication(
+                    target,
+                    identity=evidence[0],
+                    access=evidence[1],
+                    digest=evidence[2],
+                    verify_authority=authority,
+                )
+    assert revoked and not renames
+    assert target.read_bytes() == b"first"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_unbound_encoding_and_write_failure_preserve_output(
+    tmp_path, monkeypatch, replacement_backend, existing
+):
+    target = tmp_path / "target"
+    if existing:
+        target.write_bytes(b"original")
+        target.chmod(0o640)
+    with pytest.raises(UnicodeEncodeError):
+        refresh.write_refresh_text(target, "\ud800")
+    fdopen = os.fdopen
+
+    class FailedWrite:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.stream.close()
+
+        def write(self, _content):
+            raise OSError("write failed")
+
+    def fail_write(fd, mode="r", *args, **kwargs):
+        stream = fdopen(fd, mode, *args, **kwargs)
+        return FailedWrite(stream) if mode == "wb" else stream
+
+    monkeypatch.setattr(os, "fdopen", fail_write)
+    with pytest.raises(OSError, match="write failed"):
+        refresh.write_refresh_text(target, "replacement")
+    if existing:
+        assert target.read_bytes() == b"original"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    else:
+        assert not target.exists()
+        stages = list(tmp_path.glob(".ghra-text-*"))
+        assert len(stages) == 1
+        assert stat.S_IMODE(stages[0].stat().st_mode) == 0o600
+        with pytest.raises(FileExistsError):
+            refresh.write_refresh_text(target, "retry")
+        assert list(tmp_path.glob(".ghra-text-*")) == stages
+
+
+def test_unbound_fifo_refused_without_holding_home_lock(tmp_path, replacement_backend):
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        refresh.write_refresh_text(fifo, "replacement")
+    with refresh._lock_unbound_text_home():
+        pass
+
+
+def test_new_unbound_text_does_not_clobber_a_racing_destination(
+    tmp_path, monkeypatch, replacement_backend
+):
+    target = tmp_path / "target"
+    move = refresh._move_new_text_stage
+
+    def create_destination_then_move(parent_fd, stage, name):
+        target.write_bytes(b"operator")
+        return move(parent_fd, stage, name)
+
+    monkeypatch.setattr(refresh, "_move_new_text_stage", create_destination_then_move)
+    with pytest.raises(FileExistsError):
+        refresh.write_refresh_text(target, "candidate")
+    assert target.read_bytes() == b"operator"
+    assert len(list(tmp_path.glob(".ghra-text-*"))) == 1
+    with refresh._lock_unbound_text_home():
+        pass

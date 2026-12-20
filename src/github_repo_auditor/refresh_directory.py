@@ -24,11 +24,13 @@ from github_repo_auditor.local_identity import (
 from github_repo_auditor.queue_directory import parse_output_identity
 
 _REFRESH = ContextVar("refresh_output_directory", default=None)
+_DETACHED_OUTPUT = ContextVar("refresh_detached_output", default=False)
 _STAGED = ContextVar("refresh_staged_metadata", default=None)
 _STAGE_EVIDENCE = ContextVar("refresh_stage_evidence", default=None)
 _STAGE_DIRS = ContextVar("refresh_stage_directories", default=None)
 _CREATED_STAGE_DIRS = ContextVar("refresh_created_stage_directories", default=None)
 _VAULT = ContextVar("refresh_retention_vault", default=None)
+_HOME_LOCK = ContextVar("refresh_unbound_home_lock", default=None)
 _HISTORY = ContextVar("refresh_history_directory", default=None)
 _RUN_DATE = ContextVar("refresh_run_date", default=None)
 _REPORT_EFFECTS = ContextVar("refresh_report_effects", default=None)
@@ -458,9 +460,42 @@ def require_refresh_directory() -> None:
     if (
         _descriptor_identity(fd) != identity
         or local_project_identity(str(named)) != identity
-        or not os.path.samestat(os.stat("."), os.fstat(fd))
+        or (
+            not _DETACHED_OUTPUT.get()
+            and not os.path.samestat(os.stat("."), os.fstat(fd))
+        )
     ):
         raise ValueError("Refresh output directory identity changed.")
+
+
+@contextmanager
+def _pin_detached_text_output(parent: Path, fd: int):
+    """Borrow a checked parent for a single unbound text publication without chdir."""
+    if _REFRESH.get() is not None:
+        raise ValueError("A detached text output cannot replace an active refresh.")
+    identity = _descriptor_identity(fd)
+    stages = {}
+    vault = {}
+    tokens = (
+        (_DETACHED_OUTPUT, _DETACHED_OUTPUT.set(True)),
+        (_REFRESH, _REFRESH.set((parent, fd, identity))),
+        (_STAGED, _STAGED.set({})),
+        (_STAGE_EVIDENCE, _STAGE_EVIDENCE.set({})),
+        (_STAGE_DIRS, _STAGE_DIRS.set(stages)),
+        (_CREATED_STAGE_DIRS, _CREATED_STAGE_DIRS.set(set())),
+        (_VAULT, _VAULT.set(vault)),
+    )
+    try:
+        require_refresh_directory()
+        yield
+    finally:
+        for stage_fd in stages.values():
+            os.close(stage_fd)
+        if "fd" in vault:
+            os.close(vault["fd"])
+            os.close(vault["home_fd"])
+        for variable, token in reversed(tokens):
+            variable.reset(token)
 
 
 _STAGE_NAME = re.compile(r"\.ghra-publish-[0-9a-f]{32}")
@@ -587,12 +622,22 @@ def _lock_unbound_text_home():
     home = _retention_home()
     if not home.is_absolute() or home.resolve(strict=True) != home:
         raise ValueError("Private retention requires a canonical home.")
+    held = _HOME_LOCK.get()
+    if held is not None:
+        if not os.path.samestat(os.fstat(held), os.stat(home, follow_symlinks=False)):
+            raise ValueError("Private retention home changed.")
+        yield
+        return
     fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not os.path.samestat(os.fstat(fd), os.stat(home, follow_symlinks=False)):
             raise ValueError("Private retention home changed.")
-        yield
+        token = _HOME_LOCK.set(fd)
+        try:
+            yield
+        finally:
+            _HOME_LOCK.reset(token)
     finally:
         os.close(fd)
 
@@ -629,7 +674,11 @@ def _retention_vault():
     try:
         if "fd" not in state:
             # The home inode is the common lock anchor before the vault exists.
-            fcntl.flock(home_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = _HOME_LOCK.get()
+            if held is None:
+                fcntl.flock(home_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif not os.path.samestat(os.fstat(held), os.fstat(home_fd)):
+                raise ValueError("Private retention home changed.")
         if not os.path.samestat(
             os.fstat(home_fd), os.stat(home, follow_symlinks=False)
         ):
@@ -1105,6 +1154,7 @@ def _complete_retention(source: Path) -> None:
 def _prepared_retirement(target: Path, expected) -> Path | None:
     """Reuse a proven pre-effect retirement instead of stranding its reservation."""
     root, root_fd = _retention_vault()
+    target_key = _retention_target_key(target)
     match = None
     for name in _retention_names(root_fd, RETENTION_MAX_SLOTS):
         if not _STAGE_NAME.fullmatch(name):
@@ -1112,17 +1162,18 @@ def _prepared_retirement(target: Path, expected) -> Path | None:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
         try:
             record = _slot_record(fd, name)
-            _, target_fd = publication_location(target)
             if (
                 record["role"] != "retirement"
-                or record["target"] != str(_absolute_publication_path(target))
-                or target_fd is None
-                or record["target_parent_identity"] != _descriptor_identity(target_fd)
+                or _retention_record_target_key(record) != target_key
             ):
                 continue
             children = set(_retention_names(fd, 5))
             if "complete.json" in children or "payload" in children:
                 continue
+            if record["target"] != str(_absolute_publication_path(target)):
+                raise ValueError(
+                    "An alternate spelling of this retirement is already reserved."
+                )
             binding = _read_retention_record(fd, "binding.json")
             if binding != {"evidence": list(expected)}:
                 continue
@@ -1164,15 +1215,24 @@ def _record_target_path(record: dict) -> Path:
     return path
 
 
-def _require_target_unencumbered(target: Path, *, own_slot=None) -> None:
-    """Release a target only after all matching transitions are durably complete."""
-    from unicodedata import normalize
-
+def _retention_target_key(target: Path):
     _, target_fd = publication_location(target)
     if target_fd is None:
         raise ValueError("A pinned publication target is required.")
-    identity = _descriptor_identity(target_fd)
-    name_key = normalize("NFD", Path(target).name).casefold()
+    return _retention_record_target_key(
+        {"target_parent_identity": _descriptor_identity(target_fd), "target": target}
+    )
+
+
+def _retention_record_target_key(record):
+    return tuple(
+        sorted(record["target_parent_identity"].items())
+    ), unicodedata.normalize("NFD", Path(record["target"]).name).casefold()
+
+
+def _require_target_unencumbered(target: Path, *, own_slot=None) -> None:
+    """Release a target only after all matching transitions are durably complete."""
+    target_key = _retention_target_key(target)
     root, root_fd = _retention_vault()
     for name in _retention_names(root_fd, RETENTION_MAX_SLOTS):
         if not _STAGE_NAME.fullmatch(name):
@@ -1180,10 +1240,7 @@ def _require_target_unencumbered(target: Path, *, own_slot=None) -> None:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
         try:
             record = _slot_record(fd, name)
-            if (
-                record["target_parent_identity"] != identity
-                or normalize("NFD", Path(record["target"]).name).casefold() != name_key
-            ):
+            if _retention_record_target_key(record) != target_key:
                 continue
             slot_path = root / name
             dirs = _STAGE_DIRS.get()
@@ -1986,28 +2043,113 @@ def stage_refresh_bytes(
             os.close(fd)
 
 
+def _move_new_text_stage(parent_fd: int, stage: str, name: str) -> None:
+    """Move a new file atomically without replacing an existing destination."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        operation, flag = "renameatx_np", 0x00000004
+    elif sys.platform == "linux":
+        operation, flag = "renameat2", 1
+    else:
+        raise OSError("Atomic no-clobber text publication is unavailable.")
+    try:
+        rename = getattr(libc, operation)
+    except AttributeError as error:
+        raise OSError("Atomic no-clobber text publication is unavailable.") from error
+    rename.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    rename.restype = ctypes.c_int
+    if rename(parent_fd, os.fsencode(stage), parent_fd, os.fsencode(name), flag):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _create_unbound_text(parent_fd: int, name: str, content: bytes) -> None:
+    """Install a new private file without replacing an existing entry."""
+    if len(content) > RETENTION_MAX_BYTES:
+        raise ValueError("Private text stage exceeds its size limit.")
+    # A failed attempt leaves at most one private stage for this destination.
+    key = unicodedata.normalize("NFD", name).casefold()
+    temporary = ".ghra-text-" + hashlib.sha256(os.fsencode(key)).hexdigest()
+    try:
+        fd = os.open(
+            temporary,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
+        )
+    except FileExistsError as error:
+        error.add_note(f"Private text stage {temporary} requires manual handling.")
+        raise
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(content)
+            stream.flush()
+        os.fsync(fd)
+        if not os.path.samestat(
+            os.fstat(fd), os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+        ):
+            raise ValueError("Private text stage changed.")
+        _move_new_text_stage(parent_fd, temporary, name)
+        if not os.path.samestat(
+            os.fstat(fd), os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        ):
+            raise RefreshOutputUncertain("New text publication identity changed.")
+        os.fsync(parent_fd)
+    except BaseException as error:
+        error.add_note(
+            f"Preserve any remaining private text stage {temporary} for manual handling."
+        )
+        raise
+    finally:
+        os.close(fd)
+
+
 def write_refresh_text(path: Path, content: str) -> None:
-    """Atomically replace a direct output child without following links."""
-    if _REFRESH.get() is None:
-        # Resolve a normal text destination's symlink before pinning its parent.
-        resolved = path.resolve(strict=False)
-        with _lock_unbound_text_home(), _pin_unbound_parent(resolved) as parent_fd:
-            fd = os.open(
-                resolved.name,
-                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
-                0o600,  # New unbound files are private to the owner.
-                dir_fd=parent_fd,
-            )
-            try:
-                _guard_unbound_retention_target(parent_fd, resolved.name, leaf_fd=fd)
-                if stat.S_ISREG(os.fstat(fd).st_mode):
-                    os.ftruncate(fd, 0)
-                with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
-                    stream.write(content)
-            finally:
-                os.close(fd)
+    """Publish text atomically, retaining existing files before replacement."""
+    if _REFRESH.get() is not None:
+        write_pinned_refresh_text(path, content)
         return
-    write_pinned_refresh_text(path, content)
+    encoded = content.encode("utf-8")
+    resolved = path.resolve(strict=False)
+    with _lock_unbound_text_home(), _pin_unbound_parent(resolved) as parent_fd:
+        try:
+            named = os.stat(resolved.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            _guard_unbound_retention_target(parent_fd, resolved.name)
+            _create_unbound_text(parent_fd, resolved.name, encoded)
+            return
+        if not stat.S_ISREG(named.st_mode):
+            raise ValueError("Text publication requires a regular file.")
+        fd = os.open(
+            resolved.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(named, opened):
+                raise ValueError("Text publication file changed.")
+            _guard_unbound_retention_target(parent_fd, resolved.name, leaf_fd=fd)
+            with _pin_detached_text_output(resolved.parent, parent_fd):
+                _retention_vault()  # Reuse the held home lock and pin the vault.
+
+                def verify_original():
+                    current = os.stat(
+                        resolved.name, dir_fd=parent_fd, follow_symlinks=False
+                    )
+                    if not os.path.samestat(os.fstat(fd), current):
+                        raise ValueError("Text publication file changed.")
+
+                verify_original()
+                target = Path(resolved.name)
+                staged = stage_refresh_bytes(target, encoded)
+                publication_replace(staged, target, verify_authority=verify_original)
+        finally:
+            os.close(fd)
 
 
 def write_pinned_refresh_text(path: Path, content: str) -> None:
@@ -2497,6 +2639,7 @@ def _verified_file_replace(
             evidence=destination_evidence,
             sizes=_retained_path_sizes(target),
         )
+    _require_target_unencumbered(target)
     if (
         _bound_file_evidence(source) != incoming
         or _bound_file_evidence(target) != destination_evidence
@@ -2505,8 +2648,12 @@ def _verified_file_replace(
     if verify_destination is not None:
         verify_destination()
     record = _slot_record(_stage_directory(source.parent)[0], source.parent.name)
+    if (
+        _bound_file_evidence(source) != incoming
+        or _bound_file_evidence(target) != destination_evidence
+    ):
+        raise ValueError("Publication changed before replacement.")
     _require_retention_target(record, target, private=True)
-    _require_target_unencumbered(target)
     replaced = False
     try:
         _rename_bound_stage(
@@ -2693,6 +2840,9 @@ def retire_verified_publication(
         return
     size, metadata_size = _retained_path_sizes(path)
     parked = _prepared_retirement(path, expected)
+    _require_target_unencumbered(
+        path, own_slot=retained_slot_id(parked) if parked is not None else None
+    )
     if parked is None:
         parked = _new_retention_slot(
             path,
@@ -2711,13 +2861,15 @@ def retire_verified_publication(
     )
     moved = False
     try:
+        _require_target_unencumbered(path, own_slot=retained_slot_id(parked))
         if _bound_file_evidence(path) != expected:
             raise ValueError("Publication retirement binding changed.")
         if verify_authority is not None:
             verify_authority()
         record = _slot_record(private_fd, parked.parent.name)
+        if _bound_file_evidence(path) != expected:
+            raise ValueError("Publication retirement binding changed.")
         _require_retention_target(record, path, private=True)
-        _require_target_unencumbered(path, own_slot=retained_slot_id(parked))
         _rename_bound_stage(
             source_name, source_fd, parked.name, private_fd, exchange=False
         )
