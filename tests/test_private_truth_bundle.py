@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import socket
@@ -392,7 +393,126 @@ def test_observed_worktree_cannot_use_opaque_label(observed_bundle):
         return "external-worktree" if value == original else value
 
     payload["projects"][0]["repository_state"] = relabel(state)
-    with pytest.raises(ValueError, match="path does not match state"):
+    with pytest.raises(ValueError, match="configured path differs"):
         read_private_truth_bundle(
             payload, registry, registry_md, report_md, security_max_age_hours=48
         )
+
+
+def test_checkout_paths_are_bound_to_project_identity(observed_bundle):
+    payload, registry, registry_md, report_md = deepcopy(observed_bundle)
+    state = payload["projects"][0]["repository_state"]
+    original = state["topology"]["configured_path"]
+    other = str(Path(original).parent / "Beta")
+
+    def replace(value):
+        if isinstance(value, dict):
+            return {key: replace(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [replace(item) for item in value]
+        return other if value == original else value
+
+    payload["projects"][0]["repository_state"] = replace(state)
+    with pytest.raises(ValueError, match="configured path differs"):
+        read_private_truth_bundle(
+            payload, registry, registry_md, report_md, security_max_age_hours=48
+        )
+
+
+@pytest.fixture
+def collision_bundle(tmp_path, monkeypatch):
+    def no_external(*args, **kwargs):
+        raise AssertionError("External access is disabled in this fixture.")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_external)
+    monkeypatch.setattr(socket.socket, "connect", no_external)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    workspace = tmp_path / "workspace"
+    seed = workspace / "_backups" / "seed"
+    seed.mkdir(parents=True)
+    (seed / "README.md").write_text("# Repo\n")
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["add", "README.md"],
+        [
+            "-c",
+            "user.name=Tests",
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "commit",
+            "-q",
+            "-m",
+            "fixture",
+        ],
+    ):
+        subprocess.run(["git", *args], cwd=seed, check=True, capture_output=True)
+    coordinator = workspace / "Repo"
+    subprocess.run(
+        ["git", "clone", "-q", "--bare", str(seed), str(coordinator)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", "https://github.com/example/Repo.git"],
+        cwd=coordinator,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "worktree", "add", "-q", str(workspace / "Repo-main"), "main"],
+        cwd=coordinator,
+        check=True,
+        capture_output=True,
+    )
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("repos:\n  Repo:\n    lifecycle_state: maintenance\n")
+    legacy = tmp_path / "registry.md"
+    legacy.write_text("# Project Registry\n")
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        legacy_registry_path=legacy,
+        include_notion=False,
+        now=datetime(2026, 1, 1, 12, tzinfo=timezone.utc),
+    ).snapshot
+    payload = snapshot.to_dict()
+    registry = build_project_registry(payload, generated_at=snapshot.generated_at)
+    return (
+        payload,
+        registry,
+        render_registry_markdown(snapshot),
+        render_portfolio_report_markdown(snapshot, "portfolio-truth-latest.json"),
+    )
+
+
+def test_collision_binds_representative_not_identity_path(collision_bundle):
+    payload, registry, registry_md, report_md = collision_bundle
+    project = next(
+        p for p in payload["projects"] if p["identity"]["project_key"] == "Repo"
+    )
+    authority = project["repository_state"]["checkout_authority"]
+    assert authority["canonical_project_path"] == "Repo"
+    assert authority["selection"]["representative_path"] == "Repo-main"
+    assert read_private_truth_bundle(payload, registry, registry_md, report_md).projects
+
+
+def test_project_authority_copy_requires_exact_types(collision_bundle):
+    payload, registry, registry_md, report_md = deepcopy(collision_bundle)
+    # JSON parsing separates the summary and project copies of the authority.
+    payload = json.loads(json.dumps(payload))
+    project = next(
+        p for p in payload["projects"] if p["identity"]["project_key"] == "Repo"
+    )
+    authority = project["repository_state"]["checkout_authority"]
+    representative = next(
+        c for c in authority["checkouts"] if c["relation"] == "representative"
+    )
+    assert representative["dirty_path_count"] == 0
+    representative["dirty_path_count"] = False
+    with pytest.raises(ValueError, match="authority differs"):
+        read_private_truth_bundle(payload, registry, registry_md, report_md)

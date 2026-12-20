@@ -141,6 +141,8 @@ def validate_truth_snapshot(
                 "PortfolioTruth supplementary project identity cannot declare "
                 f"a repository: {key}."
             )
+        if recorded_paths_only:
+            _validate_recorded_configured_path(snapshot, project)
         required_identity = (
             project.identity.project_key,
             project.identity.display_name,
@@ -323,6 +325,38 @@ def validate_truth_snapshot(
         raise ValueError("PortfolioTruth coverage differs from the producer envelope.")
 
 
+def _validate_recorded_configured_path(
+    snapshot: PortfolioTruthSnapshot, project: PortfolioTruthProject
+) -> None:
+    """Bind the recorded checkout to its identity or validated representative."""
+    topology = project.repository_state.get("topology")
+    if topology is None:
+        return
+    if not isinstance(topology, Mapping):
+        raise ValueError("Recorded repository topology must be an object.")
+    root = Path(snapshot.workspace_root)
+    if not root.is_absolute():
+        raise ValueError("Recorded workspace root must be absolute.")
+    _path_identity(snapshot.workspace_root, recorded_only=True)
+    relative = project.identity.path
+    authority = project.repository_state.get("checkout_authority")
+    if authority is not None:
+        relative = validate_checkout_authority_envelope(
+            authority,
+            identity_path=project.identity.path,
+            repo_full_name=project.identity.repo_full_name,
+        ).representative_path
+    relative_path = Path(relative)
+    if (
+        relative_path.is_absolute()
+        or str(relative_path) != relative
+        or relative == "."
+        or ".." in relative_path.parts
+        or topology.get("configured_path") != str(root / relative_path)
+    ):
+        raise ValueError("Recorded configured path differs from project identity.")
+
+
 def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
     summary = snapshot.source_summary.get("checkout_collisions")
     if not isinstance(summary, dict):
@@ -387,7 +421,9 @@ def _validate_checkout_collisions(snapshot: PortfolioTruthSnapshot) -> None:
         full_clone_groups += int(validated.full_clone_count > 1)
         ambiguous += int(validated.state == "unknown")
         discarded_count += validated.discarded_count
-        if project.repository_state.get("checkout_authority") != group:
+        if not _same_json_value(
+            project.repository_state.get("checkout_authority"), group
+        ):
             raise ValueError(
                 "Project checkout authority differs from collision summary."
             )
