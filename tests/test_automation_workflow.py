@@ -695,12 +695,20 @@ def test_batch_capacity_exact_boundary_and_partial_success(tmp_path, monkeypatch
     expected = len(store.serialize_proposals([projected, second], path=path).encode())
     monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", expected)
     workflow._require_batch_fits(
-        proposals, path=path, catalog_path=catalog, executed_at=NOW
+        proposals,
+        resolved_proposals=[(p, _project()) for p in proposals],
+        path=path,
+        catalog_path=catalog,
+        executed_at=NOW,
     )
     monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", expected - 1)
     with pytest.raises(store.ProposalQueueValidationError, match="size limit"):
         workflow._require_batch_fits(
-            proposals, path=path, catalog_path=catalog, executed_at=NOW
+            proposals,
+            resolved_proposals=[(p, _project()) for p in proposals],
+            path=path,
+            catalog_path=catalog,
+            executed_at=NOW,
         )
 
 
@@ -825,12 +833,20 @@ def test_catalog_reservation_uses_exact_serialized_path_at_boundary(
     exact = len(store.serialize_proposals([projected], path=path).encode())
     monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", exact)
     workflow._require_batch_fits(
-        [proposal], path=path, catalog_path=catalog, executed_at=NOW
+        [proposal],
+        resolved_proposals=[(proposal, _project())],
+        path=path,
+        catalog_path=catalog,
+        executed_at=NOW,
     )
     monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", exact - 1)
     with pytest.raises(store.ProposalQueueValidationError, match="size limit"):
         workflow._require_batch_fits(
-            [proposal], path=path, catalog_path=catalog, executed_at=NOW
+            [proposal],
+            resolved_proposals=[(proposal, _project())],
+            path=path,
+            catalog_path=catalog,
+            executed_at=NOW,
         )
 
 
@@ -915,11 +931,21 @@ def test_preflight_measures_largest_nonempty_success_subset(
         sizes.append(len(store._serialize_proposals(result).encode()))
     maximum = max(sizes)
     monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", maximum)
-    workflow._require_batch_fits(rows, path=path, catalog_path=catalog, executed_at=NOW)
+    workflow._require_batch_fits(
+        rows,
+        resolved_proposals=[(p, _project()) for p in rows],
+        path=path,
+        catalog_path=catalog,
+        executed_at=NOW,
+    )
     monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", maximum - 1)
     with pytest.raises(store.ProposalQueueValidationError, match="size limit"):
         workflow._require_batch_fits(
-            rows, path=path, catalog_path=catalog, executed_at=NOW
+            rows,
+            resolved_proposals=[(p, _project()) for p in rows],
+            path=path,
+            catalog_path=catalog,
+            executed_at=NOW,
         )
 
 
@@ -955,3 +981,61 @@ def test_applied_then_save_failure_is_specific_persistence_error(tmp_path, monke
         )
     assert isinstance(failure.value.__cause__, PermissionError)
     assert calls == ["applied"] and path.read_bytes() == original
+
+
+def test_missing_project_does_not_reserve_space_for_skipped_action(tmp_path):
+    from dataclasses import replace
+
+    from github_repo_auditor import automation_proposals as store
+
+    path = tmp_path / "queue.json"
+    missing = _proposal(display_name="Missing", repo_full_name="owner/Missing")
+    catalog_proposal = _proposal(action_type=ACTION_CATALOG_SEED)
+    baseline = len(store._serialize_proposals([missing, catalog_proposal]).encode())
+    missing = replace(
+        missing,
+        description=missing.description
+        + "x" * (store.MAX_PROPOSAL_QUEUE_BYTES - 1024 - baseline),
+    )
+    store.save_proposals(path, [missing, catalog_proposal])
+    assert path.stat().st_size == store.MAX_PROPOSAL_QUEUE_BYTES - 1024
+    catalog = tmp_path / "catalog.yaml"
+    results = execute_approved_proposals(
+        proposals_path=path,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=catalog,
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert [result.outcome for result in results] == ["skipped", "applied"]
+    persisted = store.load_proposals(path)
+    assert persisted[0].status == STATUS_APPROVED
+    assert persisted[1].status == STATUS_EXECUTED
+    assert persisted[1].execution_ref == str(catalog)
+    assert path.stat().st_size <= store.MAX_PROPOSAL_QUEUE_BYTES
+
+
+def test_all_guaranteed_skips_do_not_require_write_capacity(tmp_path, monkeypatch):
+    import json
+    from dataclasses import replace
+
+    from github_repo_auditor import automation_proposals as store
+
+    path = tmp_path / "queue.json"
+    missing = _proposal(display_name="Missing", repo_full_name="owner/Missing")
+    no_slug = replace(_proposal(), proposal_id="no-slug", repo_full_name="")
+    payload = {"proposals": [missing.to_dict(), no_slug.to_dict()]}
+    compact = json.dumps(payload, separators=(",", ":")).encode()
+    monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", len(compact))
+    path.write_bytes(compact)
+    results = execute_approved_proposals(
+        proposals_path=path,
+        snapshot=_snapshot(_project()),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+    )
+    assert [result.outcome for result in results] == ["skipped", "skipped"]
+    assert path.read_bytes() == compact

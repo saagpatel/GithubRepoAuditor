@@ -132,6 +132,7 @@ def run_automation_proposals_mode(args) -> None:
         from github_repo_auditor.automation_proposals import executable_proposals
         from github_repo_auditor.automation_workflow import (
             ProposalQueuePersistenceError,
+            ProposalQueueReadError,
             execute_approved_proposals,
         )
         from github_repo_auditor.portfolio_truth_reconcile import (
@@ -174,6 +175,11 @@ def run_automation_proposals_mode(args) -> None:
                 executed_at=now,
                 dry_run=not apply,
             )
+        except ProposalQueueReadError:
+            print_warning(
+                "Proposal queue is invalid or unreadable. Check it before retrying."
+            )
+            raise SystemExit(1) from None
         except (ProposalQueueValidationError, ProposalQueuePersistenceError):
             print_warning(
                 "Execution could not be confirmed. Check local results and the queue before retrying."

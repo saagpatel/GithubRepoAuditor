@@ -188,6 +188,10 @@ def _queue_reference(result: ExecutionResult) -> str:
     return _REFERENCE_DIGEST_PREFIX + hashlib.sha256(encoded).hexdigest()
 
 
+class ProposalQueueReadError(RuntimeError):
+    """The execution workflow could not read the proposal queue."""
+
+
 class ProposalQueuePersistenceError(RuntimeError):
     """An applied batch could not be recorded in the proposal queue."""
 
@@ -195,6 +199,7 @@ class ProposalQueuePersistenceError(RuntimeError):
 def _require_batch_fits(
     proposals: list[AutomationProposal],
     *,
+    resolved_proposals: list[tuple[AutomationProposal, PortfolioTruthProject | None]],
     path: Path,
     catalog_path: Path,
     executed_at: str,
@@ -204,7 +209,13 @@ def _require_batch_fits(
     # compact input and every possible successful write fit.
     baseline = len(proposal_store._serialize_proposals(proposals).encode("utf-8"))
     deltas: list[int] = []
-    for proposal in executable_proposals(proposals):
+    for proposal, project in resolved_proposals:
+        # These dispatch outcomes cannot apply, so their unchanged rows remain
+        # in the baseline without contributing a possible transition.
+        if project is None or (
+            proposal.action_type == ACTION_CONTEXT_PR and not proposal.repo_full_name
+        ):
+            continue
         if proposal.action_type == ACTION_CONTEXT_PR:
             reference_size = MAX_EXECUTION_REFERENCE_JSON_BYTES
         elif proposal.action_type == ACTION_CATALOG_SEED:
@@ -256,11 +267,19 @@ def execute_approved_proposals(
     EXECUTED and the queue is persisted; dry runs, skips, and failures leave the
     queue untouched so the operator can re-run.
     """
-    proposals = load_proposals(proposals_path)
+    try:
+        proposals = load_proposals(proposals_path)
+    except OSError as error:
+        raise ProposalQueueReadError("Proposal queue could not be read.") from error
     by_slug, by_name = _index_projects(snapshot)
-    if not dry_run and executable_proposals(proposals):
+    resolved_proposals = [
+        (proposal, _resolve_project(proposal, by_slug, by_name))
+        for proposal in executable_proposals(proposals)
+    ]
+    if not dry_run and resolved_proposals:
         _require_batch_fits(
             proposals,
+            resolved_proposals=resolved_proposals,
             path=proposals_path,
             catalog_path=catalog_path,
             executed_at=executed_at,
@@ -269,8 +288,7 @@ def execute_approved_proposals(
     working = list(proposals)
     results: list[ExecutionResult] = []
 
-    for proposal in executable_proposals(proposals):
-        project = _resolve_project(proposal, by_slug, by_name)
+    for proposal, project in resolved_proposals:
         # One proposal's failure must never abandon the rest of the batch: a
         # safety-rail violation or a catalog I/O error becomes a `failed` result
         # for that proposal, and the loop continues.

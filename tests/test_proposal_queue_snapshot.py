@@ -591,3 +591,63 @@ def test_cli_warns_after_applied_queue_save_failure(tmp_path, monkeypatch):
         "Execution could not be confirmed. Check local results and the queue before retrying."
     ]
     assert path.read_bytes() == original
+
+
+def test_cli_second_queue_read_failure_is_sanitized_before_dispatch(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+    from github_repo_auditor import (
+        automation_workflow as workflow,
+        portfolio_truth_reconcile,
+    )
+
+    path = tmp_path / "pending-proposals.json"
+    proposals.save_proposals(
+        path,
+        [
+            proposals.AutomationProposal(
+                "context-pr:o/r",
+                "context-pr",
+                "R",
+                "o/r",
+                "text",
+                status=proposals.STATUS_APPROVED,
+            )
+        ],
+    )
+    original = path.read_bytes()
+    calls = []
+
+    def denied(_):
+        calls.append("second-read")
+        raise PermissionError("private-path-marker")
+
+    monkeypatch.setattr(workflow, "load_proposals", denied)
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "build_portfolio_truth_snapshot",
+        lambda **_: SimpleNamespace(snapshot=SimpleNamespace(projects=[])),
+    )
+    monkeypatch.setattr(
+        workflow, "_dispatch_proposal", lambda *a, **kw: calls.append("dispatch")
+    )
+    warnings, messages = [], []
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    with pytest.raises(SystemExit) as result:
+        app.run_automation_proposals_mode(
+            SimpleNamespace(
+                output_dir=str(tmp_path),
+                workspace_root=str(tmp_path),
+                execute_proposals=True,
+                apply=True,
+            )
+        )
+    assert result.value.code == 1 and calls == ["second-read"] and not messages
+    assert warnings == [
+        "Proposal queue is invalid or unreadable. Check it before retrying."
+    ]
+    assert path.read_bytes() == original
