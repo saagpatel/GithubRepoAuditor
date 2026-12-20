@@ -11,6 +11,8 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
+from github_repo_auditor.ghas_contract import dependabot_coverage_complete
+
 
 @dataclass(frozen=True)
 class BurndownEntry:
@@ -36,14 +38,18 @@ class BurndownReport:
     distinct_advisories: int
     total_repo_instances: int  # sum of affected_repo_count across entries
     repos_touched: int  # distinct repos that appear in at least one entry
+    coverage_complete: bool = True
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "distinct_advisories": self.distinct_advisories,
             "total_repo_instances": self.total_repo_instances,
             "repos_touched": self.repos_touched,
             "entries": [e.to_dict() for e in self.entries],
         }
+        if not self.coverage_complete:
+            result["coverage_complete"] = False
+        return result
 
 
 # ── Severity ordering for ranking ──────────────────────────────────────────
@@ -76,25 +82,39 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
     """
     # advisory_key → {severity_set, repos_set, representative_detail}
     groups: dict[str | tuple, dict] = {}
+    coverage_complete = bool(ghas_data)
 
     for repo_name, repo_data in ghas_data.items():
+        if not isinstance(repo_data, dict):
+            coverage_complete = False
+            continue
         details = repo_data.get("dependabot_details")
+        if not dependabot_coverage_complete(repo_data):
+            coverage_complete = False
         if not isinstance(details, list):
             continue
 
         for detail in details:
+            if not isinstance(detail, dict):
+                continue
             scope = detail.get("scope")
-            severity = (detail.get("severity") or "").lower()
+            raw_severity = detail.get("severity")
+            severity = raw_severity.lower() if isinstance(raw_severity, str) else ""
             first_patched = detail.get("first_patched_version")
 
             # Filter: runtime scope only (exclude "development" and None)
             if scope != "runtime":
                 continue
             # Filter: fixable only
-            if not first_patched:
+            if not isinstance(first_patched, str) or not first_patched.strip():
                 continue
             # Filter: critical or high severity only
             if severity not in _SEVERITY_RANK:
+                continue
+            if any(
+                detail.get(key) is not None and not isinstance(detail.get(key), str)
+                for key in ("ghsa_id", "package", "ecosystem")
+            ):
                 continue
 
             key = _advisory_key(detail)
@@ -146,6 +166,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
         distinct_advisories=len(entries),
         total_repo_instances=total_instances,
         repos_touched=len(all_repos_touched),
+        coverage_complete=coverage_complete,
     )
 
 
@@ -156,6 +177,12 @@ def render_burndown_markdown(report: BurndownReport) -> str:
     table of advisories.  When the report is empty, emits a clean-bill line.
     """
     lines: list[str] = ["# Security Burndown", ""]
+
+    if not report.coverage_complete:
+        lines.append("Coverage is incomplete. Some advisories could not be checked.")
+        if not report.entries:
+            return "\n".join(lines)
+        lines.append("")
 
     if not report.entries:
         lines.append("No fixable prod-reachable high/critical advisories — clear.")

@@ -29,12 +29,14 @@ def _mock_session_get(responses: dict[str, object]) -> MagicMock:
     """Return a mock session whose .get() dispatches by URL prefix."""
     session = MagicMock(spec=requests.Session)
 
-    def _get(url: str, params=None, timeout=None):
+    def _get(url: str, params=None, timeout=None, allow_redirects=None):
         for key, body in responses.items():
             if key in url:
                 resp = MagicMock(spec=requests.Response)
                 resp.status_code = 200
-                resp.json.return_value = body
+                resp.json.return_value = [
+                    {**row, "number": index} for index, row in enumerate(body, 1)
+                ]
                 resp.links = {}
                 resp.headers = {}
                 resp.raise_for_status = MagicMock()
@@ -173,8 +175,14 @@ class TestUnavailableEndpoints:
 class TestPagination:
     def test_multi_page_dependabot_aggregated(self) -> None:
         """Two pages of Dependabot alerts should both be counted."""
-        page1_alerts = [{"security_advisory": {"severity": "critical"}}] * 3
-        page2_alerts = [{"security_advisory": {"severity": "high"}}] * 2
+        page1_alerts = [
+            {"number": n, "security_advisory": {"severity": "critical"}}
+            for n in range(1, 4)
+        ]
+        page2_alerts = [
+            {"number": n, "security_advisory": {"severity": "high"}}
+            for n in range(4, 6)
+        ]
 
         call_count = {"n": 0}
 
@@ -182,16 +190,24 @@ class TestPagination:
         # accidentally match "dependabot" again on the second call.
         page2_url = "https://api.github.com/repos/octocat/paged-repo/dependabot/alerts?cursor=page2token"
 
-        def _get(url: str, params=None, timeout=None):
+        def _get(url: str, params=None, timeout=None, allow_redirects=None):
             resp = MagicMock(spec=requests.Response)
             resp.status_code = 200
             resp.raise_for_status = MagicMock()
             call_count["n"] += 1
 
-            if "page2token" in url:
+            if url.endswith("/repos/octocat/paged-repo"):
+                resp.json.return_value = {"id": 123, "full_name": "octocat/paged-repo"}
+                resp.links = {}
+                resp.headers = {}
+            elif "page2token" in url or (params or {}).get("cursor") == "page2token":
                 # Second page of dependabot alerts (followed from Link header)
                 resp.json.return_value = page2_alerts
                 resp.links = {}
+                resp.headers = {}
+            elif "/repositories/123/dependabot/alerts" in url:
+                resp.json.return_value = page1_alerts
+                resp.links = {"next": {"url": page2_url}}
                 resp.headers = {}
             elif "dependabot" in url:
                 # First page of dependabot alerts
@@ -225,6 +241,7 @@ class TestPagination:
 class TestCacheIntegration:
     def test_cache_hit_skips_api_calls(self, tmp_path: Path) -> None:
         from github_repo_auditor.cache import ResponseCache
+        from github_repo_auditor.ghas_alerts import _GHAS_CACHE_PARAMS
 
         cache = ResponseCache(cache_dir=tmp_path / ".cache", ttl=21600)
         audit = _make_audit("cached-repo")
@@ -248,7 +265,7 @@ class TestCacheIntegration:
         # Prime the cache manually
         cache.put(
             "ghas-alerts-octocat/cached-repo",
-            {"__source": "ghas-alerts"},
+            _GHAS_CACHE_PARAMS,
             json.dumps(expected),
         )
 
@@ -258,6 +275,24 @@ class TestCacheIntegration:
         # Session should never have been called
         session.get.assert_not_called()
         assert result["cached-repo"]["dependabot"]["critical"] == 5
+
+    def test_legacy_cache_is_not_reused(self, tmp_path: Path) -> None:
+        from github_repo_auditor.cache import ResponseCache
+
+        cache = ResponseCache(cache_dir=tmp_path / ".cache")
+        cache.put(
+            "ghas-alerts-octocat/cached-repo",
+            {"__source": "ghas-alerts"},
+            json.dumps({"dependabot": {"critical": 99, "available": True}}),
+        )
+        session = _mock_session_get(
+            {"dependabot": [], "code-scanning": [], "secret-scanning": []}
+        )
+        result = fetch_ghas_alerts(
+            [_make_audit("cached-repo")], token="tok", cache=cache, session=session
+        )
+        assert result["cached-repo"]["dependabot"]["critical"] == 0
+        assert session.get.call_count == 3
 
 
 # ---------------------------------------------------------------------------

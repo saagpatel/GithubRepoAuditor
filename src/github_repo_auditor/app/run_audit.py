@@ -1317,7 +1317,10 @@ def _write_report_outputs(
             print_info(f"Vulnerability report: {vuln_path}")
 
     if getattr(args, "ghas_alerts", False) or getattr(args, "vuln_check", False):
-        from github_repo_auditor.ghas_alert_details import fetch_dependabot_details
+        from github_repo_auditor.ghas_alert_details import (
+            attach_dependabot_details,
+            fetch_dependabot_details,
+        )
         from github_repo_auditor.ghas_alerts import (
             fetch_ghas_alerts,
             format_ghas_summary,
@@ -1330,16 +1333,19 @@ def _write_report_outputs(
             cache=cache,
         )
         # Enrich each repo entry with per-alert detail for security-burndown.
-        # fetch_dependabot_details paginates the same endpoint as fetch_ghas_alerts
-        # but lives in a separate module to keep ghas_alerts.py byte-identical to
-        # main (editing it triggers ruff-format reflows that CodeQL flags).
+        completeness: dict[str, bool] = {}
         dep_details = fetch_dependabot_details(
             report_data.get("audits", []),
             token=ghas_token,
             cache=cache,
+            completeness=completeness,
         )
-        for repo_name in ghas_data:
-            ghas_data[repo_name]["dependabot_details"] = dep_details.get(repo_name, [])
+        attach_dependabot_details(
+            ghas_data,
+            dep_details,
+            completeness,
+            include_evidence=bool(getattr(args, "desktop_ghas_evidence", False)),
+        )
         print_info(format_ghas_summary(ghas_data))
         if ghas_data:
             ghas_path = (

@@ -40,6 +40,7 @@ def _make_dep_alert(
 ) -> dict:
     """Build a minimal GitHub Dependabot alert API dict (raw API shape)."""
     return {
+        "number": 1,
         "security_advisory": {
             "ghsa_id": ghsa_id,
             "severity": severity,
@@ -60,14 +61,16 @@ def _mock_session_dep(alerts: list) -> MagicMock:
     """Return a mock session that serves alerts from the dependabot endpoint."""
     session = MagicMock(spec=requests.Session)
 
-    def _get(url: str, params=None, timeout=None):
+    def _get(url: str, params=None, timeout=None, allow_redirects=None):
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 200
         resp.raise_for_status = MagicMock()
         resp.links = {}
         resp.headers = {}
         if "dependabot" in url:
-            resp.json.return_value = alerts
+            resp.json.return_value = [
+                {**alert, "number": index} for index, alert in enumerate(alerts, 1)
+            ]
         else:
             resp.json.return_value = []
         return resp
@@ -195,7 +198,7 @@ class TestFetchDependabotDetails:
         """A failure on one repo does not prevent other repos from being fetched."""
         call_count = {"n": 0}
 
-        def _get(url: str, params=None, timeout=None):
+        def _get(url: str, params=None, timeout=None, allow_redirects=None):
             call_count["n"] += 1
             if "bad-repo" in url:
                 raise RuntimeError("forced failure")
@@ -854,6 +857,13 @@ class TestRunSecurityBurndownMode:
         today = datetime.date.today().isoformat()
         ghas = {
             "RepoA": {
+                "dependabot": {
+                    "critical": 1,
+                    "high": 0,
+                    "medium": 0,
+                    "low": 0,
+                    "available": True,
+                },
                 "dependabot_details": [
                     {
                         "package": "lodash",
@@ -863,9 +873,16 @@ class TestRunSecurityBurndownMode:
                         "ghsa_id": "GHSA-aaaa-0001",
                         "first_patched_version": "4.17.21",
                     }
-                ]
+                ],
             },
             "RepoB": {
+                "dependabot": {
+                    "critical": 1,
+                    "high": 0,
+                    "medium": 0,
+                    "low": 0,
+                    "available": True,
+                },
                 "dependabot_details": [
                     {
                         "package": "lodash",
@@ -875,7 +892,7 @@ class TestRunSecurityBurndownMode:
                         "ghsa_id": "GHSA-aaaa-0001",
                         "first_patched_version": "4.17.21",
                     }
-                ]
+                ],
             },
         }
         (output_dir / f"ghas-alerts-{username}-{today}.json").write_text(
@@ -912,7 +929,7 @@ class TestRunSecurityBurndownMode:
         assert exc.value.code == 1
 
     def test_counts_only_ghas_exits_without_writing(self, tmp_path) -> None:
-        """A counts-only ghas file (no dependabot_details) exits 0, writes nothing."""
+        """A counts-only report cannot authorize a clear burndown."""
         today = datetime.date.today().isoformat()
         ghas = {"RepoA": {"dependabot": {"critical": 1, "available": True}}}
         (tmp_path / f"ghas-alerts-octocat-{today}.json").write_text(
@@ -921,5 +938,5 @@ class TestRunSecurityBurndownMode:
         args = SimpleNamespace(output_dir=str(tmp_path), username="octocat")
         with pytest.raises(SystemExit) as exc:
             _run_security_burndown_mode(args)
-        assert exc.value.code == 0
+        assert exc.value.code == 1
         assert not list(tmp_path.glob("security-burndown-*"))

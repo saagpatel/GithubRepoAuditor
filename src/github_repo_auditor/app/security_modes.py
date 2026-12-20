@@ -201,13 +201,17 @@ def run_security_burndown_mode(args: Any) -> None:
         for entry in ghas_data.values()
         if isinstance(entry, dict)
     )
-    if not has_details:
+    incomplete = any(
+        isinstance(entry, dict) and entry.get("dependabot_details_complete") is False
+        for entry in ghas_data.values()
+    )
+    if not has_details and not incomplete:
         print_info(
             f"Warning: {ghas_path.name} contains counts only — no per-alert detail.\n"
             "Re-run `audit report <username> --ghas-alerts` to capture detail, "
             "then retry security-burndown."
         )
-        raise SystemExit(0)
+        raise SystemExit(1)
     report = build_security_burndown(ghas_data)
     markdown = render_burndown_markdown(report)
     print(markdown)
@@ -218,6 +222,8 @@ def run_security_burndown_mode(args: Any) -> None:
     json_path = output_dir / f"security-burndown-{username}-{today}.json"
     json_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
     print_info(f"Burndown JSON written to {json_path}")
+    if not report.coverage_complete:
+        raise SystemExit(1)
 
 
 def run_security_gate_mode(args: Any) -> None:
