@@ -1,6 +1,7 @@
 """Offline checks for the standalone desktop evidence contract."""
 
 from datetime import datetime, timedelta, timezone
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -86,15 +87,20 @@ def test_preflight_requires_exact_prior_and_canonical_producer(tmp_path, monkeyp
     monkeypatch.setattr(
         producer_preflight, "verify_evidence_still_current", lambda *_: None
     )
-    root, observed, binding = desktop_evidence._load_desktop_preflight(
-        tmp_path, receipt, prior
-    )
-    assert root == tmp_path and observed == producer
-    assert binding.require_cohort_transition and binding.receipt_state == "fresh"
-    with pytest.raises(ValueError, match="prior truth does not match"):
-        desktop_evidence._load_desktop_preflight(tmp_path, receipt, b"changed")
-    with pytest.raises(ValueError, match="canonical producer"):
-        desktop_evidence._load_desktop_preflight(tmp_path / "other", receipt, prior)
+    stage = tmp_path / "stage"
+    stage.mkdir(mode=0o700)
+    with desktop_evidence.desktop_staged_receipt(
+        stage / receipt.name, receipt.read_bytes()
+    ) as staged:
+        root, observed, binding = desktop_evidence._load_desktop_preflight(
+            tmp_path, staged, prior
+        )
+        assert root == tmp_path and observed == producer
+        assert binding.require_cohort_transition and binding.receipt_state == "fresh"
+        with pytest.raises(ValueError, match="prior truth does not match"):
+            desktop_evidence._load_desktop_preflight(tmp_path, staged, b"changed")
+        with pytest.raises(ValueError, match="canonical producer"):
+            desktop_evidence._load_desktop_preflight(tmp_path / "other", staged, prior)
 
 
 @pytest.fixture
@@ -105,7 +111,7 @@ def final_evidence(tmp_path, monkeypatch):
     output = tmp_path / "output"
     output.mkdir()
     stage = tmp_path / "stage"
-    stage.mkdir()
+    stage.mkdir(mode=0o700)
     prior = output / "desktop-prior-truth.json"
     prior.write_bytes(prior_bytes)
     receipt = _synthetic_transition_receipt(
@@ -139,11 +145,11 @@ def final_evidence(tmp_path, monkeypatch):
         producer_preflight, "verify_evidence_still_current", lambda *_: None
     )
     staged_receipt = stage / GITHUB_SECURITY_RECEIPT_FILENAME
-    staged_receipt.write_bytes(data)
-    staged_receipt.with_name(f".{staged_receipt.name}.lock").touch()
-    preflight = desktop_evidence._load_desktop_preflight(
-        tmp_path, staged_receipt, prior_bytes
+    scope = ExitStack()
+    staged = scope.enter_context(
+        desktop_evidence.desktop_staged_receipt(staged_receipt, data)
     )
+    preflight = desktop_evidence._load_desktop_preflight(tmp_path, staged, prior_bytes)
     binding = preflight[2]
     clock = [produced + timedelta(hours=1, seconds=-1)]
     loaded = validate_security_coverage_receipt(
@@ -159,13 +165,12 @@ def final_evidence(tmp_path, monkeypatch):
     assert loaded.binding() == binding
     records = [(tmp_path, producer, binding, loaded.entries_by_full_name)]
     handle = os.open(receipt, os.O_RDONLY)
-    staged_handle = os.open(staged_receipt, os.O_RDONLY)
     prior_handle = os.open(prior, os.O_RDONLY)
     parent = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
     identity = desktop_evidence._descriptor_identity(parent)
     monkeypatch.setattr(desktop_evidence, "_desktop_now", lambda: clock[0])
 
-    def make_check(receipt_fd=handle, staged_receipt_fd=staged_handle):
+    def make_check(receipt_fd=handle, staged_receipt=staged):
         return desktop_evidence.desktop_final_verifier(
             records,
             preflight,
@@ -174,7 +179,7 @@ def final_evidence(tmp_path, monkeypatch):
             receipt_fd,
             prior_handle,
             output.resolve(),
-            staged_receipt_fd=staged_receipt_fd,
+            staged_receipt=staged_receipt,
         )
 
     try:
@@ -184,6 +189,7 @@ def final_evidence(tmp_path, monkeypatch):
             clock=clock,
             receipt=receipt,
             staged_receipt=staged_receipt,
+            staged=staged,
             output=output,
             prior_handle=prior_handle,
             prior=prior,
@@ -192,7 +198,7 @@ def final_evidence(tmp_path, monkeypatch):
         )
     finally:
         os.close(handle)
-        os.close(staged_handle)
+        scope.close()
         os.close(prior_handle)
         os.close(parent)
 
@@ -200,7 +206,9 @@ def final_evidence(tmp_path, monkeypatch):
 def test_final_checks_producer_and_receipt_fingerprint(final_evidence, monkeypatch):
     check = final_evidence.check
     desktop_evidence.verify_desktop_publication_evidence(
-        final_evidence.records, final_evidence.preflight
+        final_evidence.records,
+        final_evidence.preflight,
+        staged_receipt=final_evidence.staged,
     )
     check()
 
@@ -286,8 +294,8 @@ def test_staged_and_publication_locations_are_independently_bound(final_evidence
     # Identical content in the wrong directory cannot stand in for the source.
     wrong_handle = os.open(receipt, os.O_RDONLY)
     try:
-        with pytest.raises(ValueError, match="evidence location changed"):
-            final_evidence.make_check(staged_receipt_fd=wrong_handle)
+        with pytest.raises(ValueError, match="does not match preflight"):
+            final_evidence.make_check(staged_receipt=wrong_handle)
     finally:
         os.close(wrong_handle)
     replacement = staged.with_suffix(".replacement")
@@ -295,6 +303,49 @@ def test_staged_and_publication_locations_are_independently_bound(final_evidence
     os.replace(replacement, staged)
     with pytest.raises(ValueError, match="evidence location changed"):
         final_evidence.check()
+
+
+def test_staging_requires_exclusive_private_creation_and_live_scope(tmp_path):
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    path = private / GITHUB_SECURITY_RECEIPT_FILENAME
+    with desktop_evidence.desktop_staged_receipt(path, b"synthetic") as staged:
+        assert staged._read(collect=True) == b"synthetic"
+        with pytest.raises(FileExistsError):
+            with desktop_evidence.desktop_staged_receipt(path, b"replacement"):
+                pass
+    with pytest.raises(ValueError, match="scope has ended"):
+        staged._read()
+    public = tmp_path / "public"
+    public.mkdir(mode=0o755)
+    with pytest.raises(ValueError, match="must be private"):
+        with desktop_evidence.desktop_staged_receipt(
+            public / GITHUB_SECURITY_RECEIPT_FILENAME, b"synthetic"
+        ):
+            pass
+
+
+def test_existing_publication_inputs_must_remain_read_only(final_evidence):
+    writable = os.open(final_evidence.receipt, os.O_RDWR)
+    try:
+        with pytest.raises(ValueError, match="verified file"):
+            final_evidence.make_check(receipt_fd=writable)
+    finally:
+        os.close(writable)
+
+
+def test_scoped_load_does_not_open_the_staged_filename(final_evidence, monkeypatch):
+    original_open = os.open
+    staged_path = final_evidence.staged_receipt
+
+    def reject_named_file(path, *args, **kwargs):
+        if path == staged_path or path == staged_path.name:
+            raise AssertionError("staged file was reopened")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", reject_named_file)
+    with final_evidence.staged.verified_binding(final_evidence.preflight[2]) as loaded:
+        assert loaded.binding() == final_evidence.preflight[2]
 
 
 def test_output_directory_moved_during_prior_read_is_rejected(
@@ -326,7 +377,7 @@ def test_final_apis_reject_legacy_and_mismatched_preflight(final_evidence):
     records = [(root, producer, legacy, final_evidence.records[0][3])]
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.verify_desktop_publication_evidence(
-            records, (root, producer, legacy)
+            records, (root, producer, legacy), staged_receipt=None
         )
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.desktop_final_verifier(
@@ -337,11 +388,13 @@ def test_final_apis_reject_legacy_and_mismatched_preflight(final_evidence):
             -1,
             -1,
             root,
-            staged_receipt_fd=-1,
+            staged_receipt=None,
         )
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.verify_desktop_publication_evidence(
-            final_evidence.records, (root / "other", producer, binding)
+            final_evidence.records,
+            (root / "other", producer, binding),
+            staged_receipt=None,
         )
 
 
@@ -371,15 +424,20 @@ def test_actual_legacy_receipt_cannot_authorize_desktop_publication(final_eviden
     legacy = load_security_coverage_receipt(
         receipt, expected_cohort_count=1, expected_producer_commit=producer.commit
     )
-    with pytest.raises(ValueError, match="transition"):
-        desktop_evidence._load_desktop_preflight(
-            root, receipt, b"synthetic prior truth"
-        )
+    stage = root / "legacy-stage"
+    stage.mkdir(mode=0o700)
+    with desktop_evidence.desktop_staged_receipt(
+        stage / GITHUB_SECURITY_RECEIPT_FILENAME, receipt.read_bytes()
+    ) as staged:
+        with pytest.raises(ValueError, match="transition"):
+            desktop_evidence._load_desktop_preflight(
+                root, staged, b"synthetic prior truth"
+            )
     binding = legacy.binding()
     records = [(root, producer, binding, legacy.entries_by_full_name)]
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.verify_desktop_publication_evidence(
-            records, (root, producer, binding)
+            records, (root, producer, binding), staged_receipt=None
         )
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.desktop_final_verifier(
@@ -390,5 +448,5 @@ def test_actual_legacy_receipt_cannot_authorize_desktop_publication(final_eviden
             -1,
             -1,
             root,
-            staged_receipt_fd=-1,
+            staged_receipt=None,
         )

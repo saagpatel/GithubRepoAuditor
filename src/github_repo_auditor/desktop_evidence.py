@@ -28,14 +28,13 @@ _SECURITY = GITHUB_SECURITY_RECEIPT_FILENAME
 
 
 def _load_desktop_preflight(
-    checkout: Path, receipt: Path, prior_truth: bytes
+    checkout: Path, receipt: _StagedReceipt, prior_truth: bytes
 ) -> tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding]:
     """Validate the single-use producer input and staged receipt before any command."""
     from datetime import datetime, timezone
 
     from github_repo_auditor.github_security_coverage import (
         DEFAULT_MAX_COHORT_SIZE,
-        load_security_coverage_receipt,
     )
     from github_repo_auditor.producer_preflight import (
         load_producer_evidence,
@@ -56,8 +55,9 @@ def _load_desktop_preflight(
     ):
         raise ValueError("Desktop refresh requires canonical producer evidence.")
     verify_evidence_still_current(root, producer)
-    loaded = load_security_coverage_receipt(
-        receipt,
+    if not isinstance(receipt, _StagedReceipt):
+        raise ValueError("Desktop refresh requires a scoped staged receipt.")
+    loaded = receipt.load(
         expected_cohort_count=None,
         expected_producer_commit=producer.commit,
         max_cohort_size=DEFAULT_MAX_COHORT_SIZE,
@@ -77,16 +77,17 @@ def _load_desktop_preflight(
 def verify_desktop_publication_evidence(
     records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
     preflight: tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding],
+    *,
+    staged_receipt: _StagedReceipt,
 ) -> None:
     """Revalidate current producer and receipt at the final publication boundary."""
-    from github_repo_auditor.github_security_coverage import (
-        verified_security_coverage_receipt_binding,
-    )
     from github_repo_auditor.producer_preflight import verify_evidence_still_current
 
     root, producer, binding, entries = _require_preflight(records, preflight)
     verify_evidence_still_current(root, producer)
-    with verified_security_coverage_receipt_binding(binding) as loaded:
+    if not isinstance(staged_receipt, _StagedReceipt):
+        raise ValueError("Desktop publication requires a scoped staged receipt.")
+    with staged_receipt.verified_binding(binding) as loaded:
         if (
             loaded.binding() != binding
             or loaded.receipt_state != "fresh"
@@ -138,15 +139,19 @@ def _receipt_fingerprint(info: os.stat_result) -> tuple[int, ...]:
 
 def _read_bound_input(parent: int, name: str, fd: int, *, collect: bool = False):
     """Hash only a borrowed, read-only regular file that still has its named identity."""
+    return _read_input(parent, name, fd, collect=collect, access=os.O_RDONLY)
+
+
+def _read_input(parent: int, name: str, fd: int, *, collect: bool, access: int):
     before = os.fstat(fd)
     if before.st_nlink != 1:
         raise ValueError("Desktop evidence location changed.")
     if (
         not stat.S_ISREG(before.st_mode)
-        or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+        or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != access
         or before.st_size > 512 * 1024 * 1024
     ):
-        raise ValueError("Desktop evidence requires a verified read-only file.")
+        raise ValueError("Desktop evidence requires a verified file.")
     fingerprint = _receipt_fingerprint(before)
 
     def check_identity():
@@ -197,6 +202,117 @@ def _check_named_input(parent: int, name: str, fd: int, fingerprint: tuple[int, 
         raise ValueError("Desktop evidence location changed.")
 
 
+_CREATED_STAGE = object()
+
+
+class _StagedReceipt:
+    """A scoped file exclusively created by desktop_staged_receipt."""
+
+    def __init__(self, key, path, fd, directory_identity, fingerprint, digest):
+        if key is not _CREATED_STAGE:
+            raise ValueError("Desktop staged receipt must be created exclusively.")
+        self.path = path
+        self._fd = fd
+        self._directory_identity = directory_identity
+        self._fingerprint = fingerprint
+        self._digest = digest
+        self._active = True
+
+    def _read(self, *, collect=False):
+        if not self._active:
+            raise ValueError("Desktop staged receipt scope has ended.")
+        with _open_directory(self.path.parent) as directory:
+            if _descriptor_identity(directory) != self._directory_identity:
+                raise ValueError("Desktop staged directory changed.")
+            fingerprint, digest, data = _read_input(
+                directory, self.path.name, self._fd, collect=collect, access=os.O_RDWR
+            )
+        if fingerprint != self._fingerprint or digest != self._digest:
+            raise ValueError("Desktop staged receipt changed.")
+        return data
+
+    def load(self, **options):
+        from github_repo_auditor.github_security_coverage import (
+            validate_security_coverage_receipt,
+        )
+
+        data = self._read(collect=True)
+        return validate_security_coverage_receipt(
+            json.loads(data),
+            source_path=str(self.path),
+            content_sha256=self._digest,
+            **options,
+        )
+
+    @contextmanager
+    def verified_binding(self, binding):
+        loaded = self.load(
+            max_age_hours=binding.max_age_hours,
+            expected_cohort_count=(
+                None
+                if binding.max_cohort_size is not None
+                else binding.expected_cohort_count
+            ),
+            expected_producer_commit=binding.expected_producer_commit,
+            max_cohort_size=binding.max_cohort_size,
+            require_cohort_transition=binding.require_cohort_transition,
+        )
+        if loaded.binding() != binding:
+            raise ValueError("Desktop staged receipt binding changed.")
+        yield loaded
+
+    def check_named(self):
+        if not self._active:
+            raise ValueError("Desktop staged receipt scope has ended.")
+        with _open_directory(self.path.parent) as directory:
+            if _descriptor_identity(directory) != self._directory_identity:
+                raise ValueError("Desktop staged directory changed.")
+            _check_named_input(directory, self.path.name, self._fd, self._fingerprint)
+
+
+@contextmanager
+def desktop_staged_receipt(path: Path, content: bytes):
+    """Create a private staged receipt once, retaining its own descriptor.
+
+    Existing evidence never enters this writable-handle scope.
+    """
+    if path.name != _SECURITY or len(content) > 512 * 1024 * 1024:
+        raise ValueError("Desktop staged receipt is unsupported.")
+    with _open_directory(path.parent) as directory:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError("Desktop staged directory must be private.")
+        identity = _descriptor_identity(directory)
+        fd = os.open(
+            path.name,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+        staged = None
+        try:
+            remaining = memoryview(content)
+            while remaining:
+                written = os.write(fd, remaining)
+                if written <= 0:
+                    raise ValueError("Desktop staged receipt write failed.")
+                remaining = remaining[written:]
+            os.fsync(fd)
+            fingerprint, digest, _ = _read_input(
+                directory, path.name, fd, collect=False, access=os.O_RDWR
+            )
+            if digest != hashlib.sha256(content).hexdigest():
+                raise ValueError("Desktop staged receipt content changed.")
+            staged = _StagedReceipt(
+                _CREATED_STAGE, path, fd, identity, fingerprint, digest
+            )
+            yield staged
+        finally:
+            if staged is not None:
+                staged._active = False
+            os.close(fd)
+
+
 def desktop_final_verifier(
     records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
     preflight: tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding],
@@ -206,7 +322,7 @@ def desktop_final_verifier(
     prior_fd: int,
     selected: Path,
     *,
-    staged_receipt_fd: int,
+    staged_receipt: _StagedReceipt,
 ) -> Callable[[], None]:
     """Prepare the mandatory per-rename producer, receipt and location check."""
     from github_repo_auditor.github_security_coverage import (
@@ -215,18 +331,16 @@ def desktop_final_verifier(
     )
 
     root, producer, binding, entries = _require_preflight(records, preflight)
-    staged_path = Path(binding.source_path)
-    if staged_path.name != _SECURITY or not staged_path.is_absolute():
-        raise ValueError("Desktop receipt source path is unsupported.")
+    if (
+        not isinstance(staged_receipt, _StagedReceipt)
+        or str(staged_receipt.path) != binding.source_path
+    ):
+        raise ValueError("Desktop staged receipt does not match preflight.")
     # The producer consumes a private staged copy. Publication separately
     # asserts the original output receipt is still current. Bind each handle
     # to its own named location, even when their bytes happen to be identical.
-    with _open_directory(staged_path.parent) as staged_dir:
-        staged_identity = _descriptor_identity(staged_dir)
-        staged_fingerprint, staged_digest, _ = _read_bound_input(
-            staged_dir, staged_path.name, staged_receipt_fd
-        )
-    if staged_digest != binding.content_sha256:
+    staged_receipt._read()
+    if staged_receipt._digest != binding.content_sha256:
         raise ValueError("Desktop staged receipt does not match preflight.")
     receipt_fingerprint, receipt_digest, receipt_bytes = _read_bound_input(
         output_fd, _SECURITY, receipt_fd, collect=True
@@ -303,12 +417,7 @@ def desktop_final_verifier(
         )
         if current_prior != prior_fingerprint or digest != prior_digest:
             raise ValueError("Desktop prior truth changed.")
-        with _open_directory(staged_path.parent) as staged_dir:
-            if _descriptor_identity(staged_dir) != staged_identity:
-                raise ValueError("Desktop staged directory changed.")
-            _check_named_input(
-                staged_dir, staged_path.name, staged_receipt_fd, staged_fingerprint
-            )
+        staged_receipt.check_named()
         with _open_directory(selected) as current:
             if (
                 _descriptor_identity(current) != identity
