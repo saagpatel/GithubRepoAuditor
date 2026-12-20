@@ -1188,6 +1188,59 @@ def resolve_retained_slot(slot_id: str, *, target=None, role=None) -> Path:
     return _validate_retained_slot(slot_id, target=target, role=role)
 
 
+def finalize_retained_slot(
+    slot_id: str, *, target: Path, role: str, verify_authority
+) -> Path:
+    """Durably record only an already-effected, independently authorized transition.
+
+    Prepared operations remain retryable through their normal paths. Missing or
+    ambiguous evidence requires manual reconciliation. Completed slots are
+    validated idempotently and do not require the target to remain unchanged.
+    """
+    if not callable(verify_authority) or role not in {"stage", "retirement"}:
+        raise ValueError("A bound retention authority is required.")
+    path = _validate_retained_slot(slot_id, target=target, role=role)
+    fd, root_fd, _ = _stage_directory(path.parent)
+    record = _slot_record(fd, path.parent.name)
+    intent = _slot_intent(fd, record)
+    if intent is None:
+        raise ValueError("Private retention has no completed transition.")
+    _retention_usage(root_fd)
+    verify_authority()
+    if "complete.json" in _retention_names(fd, 5):
+        return _validate_retained_slot(slot_id, target=target, role=role)
+    binding = _read_retention_record(fd, "binding.json")
+    incoming = binding["evidence"]
+    _, target_fd = publication_location(target)
+    if target_fd is None:
+        raise ValueError("A pinned publication directory is required.")
+
+    def verify_effect():
+        actual = _bound_file_evidence(path)
+        installed = _bound_file_evidence(target)
+        if intent["mode"] == "exclusive":
+            valid = actual is None and _same_renamed_evidence(installed, incoming)
+        elif intent["mode"] == "exchange":
+            valid = _same_renamed_evidence(
+                actual, intent["evidence"]
+            ) and _same_renamed_evidence(installed, incoming)
+        else:
+            valid = _same_renamed_evidence(actual, incoming) and installed is None
+        if not valid:
+            raise ValueError("Private retention transition is not positively verified.")
+        _validate_retained_slot(slot_id, target=target, role=role)
+
+    verify_effect()
+    os.fsync(fd)
+    os.fsync(root_fd)
+    os.fsync(target_fd)
+    verify_authority()
+    verify_effect()
+    _complete_retention(path)
+    verify_effect()
+    return _validate_retained_slot(slot_id, target=target, role=role)
+
+
 def _remove_empty_stage_directory(directory: Path) -> None:
     """Retain even empty slots for explicit operator cleanup."""
     fd, parent_fd, _ = _stage_directory(directory)

@@ -1192,3 +1192,114 @@ def test_prepared_retry_respects_reduced_total_budget(
             assert not target.exists()
         else:
             assert target.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("mode", ["exclusive", "exchange", "retirement"])
+def test_finalize_only_proven_interrupted_transition(
+    tmp_path, monkeypatch, replacement_backend, mode
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    if mode != "exclusive":
+        target.write_bytes(b"old")
+    complete = refresh._complete_retention
+
+    def interrupt(*args):
+        raise OSError("interrupted before completion")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if mode != "retirement":
+            stage = refresh.stage_refresh_bytes(target, b"new")
+            slot = refresh.retained_slot_id(stage)
+        monkeypatch.setattr(refresh, "_complete_retention", interrupt)
+        with pytest.raises(refresh.RefreshOutputUncertain):
+            if mode == "retirement":
+                identity_, access, digest = refresh._bound_file_evidence(target)
+                refresh.retire_verified_publication(
+                    target, identity=identity_, access=access, digest=digest
+                )
+                pytest.fail("Unreachable")
+            else:
+                refresh.publication_replace(stage, target)
+        if mode == "retirement":
+            stage = next(vault().glob("*/payload"))
+            slot = refresh.retained_slot_id(stage)
+        assert not (stage.parent / "complete.json").exists()
+        monkeypatch.setattr(refresh, "_complete_retention", complete)
+        authority_calls = []
+
+        def authority():
+            authority_calls.append(True)
+
+        role = "retirement" if mode == "retirement" else "stage"
+        assert (
+            refresh.finalize_retained_slot(
+                slot, target=target, role=role, verify_authority=authority
+            )
+            == stage
+        )
+        assert len(authority_calls) >= 2
+        assert (stage.parent / "complete.json").is_file()
+        target.write_bytes(b"later authorized change")
+        assert refresh.resolve_retained_slot(slot, target=target, role=role) == stage
+        assert (
+            refresh.finalize_retained_slot(
+                slot, target=target, role=role, verify_authority=authority
+            )
+            == stage
+        )
+
+
+@pytest.mark.parametrize("mode", ["exclusive", "exchange", "retirement"])
+def test_finalize_refuses_pre_effect_or_unauthorized_state(
+    tmp_path, monkeypatch, replacement_backend, mode
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    if mode != "exclusive":
+        target.write_bytes(b"old")
+
+    def interrupt(*args, **kwargs):
+        raise OSError("before rename")
+
+    def denied():
+        raise ValueError("authority denied")
+
+    monkeypatch.setattr(refresh, "_rename_bound_stage", interrupt)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if mode == "retirement":
+            identity_, access, digest = refresh._bound_file_evidence(target)
+            with pytest.raises(OSError):
+                refresh.retire_verified_publication(
+                    target, identity=identity_, access=access, digest=digest
+                )
+            stage = next(vault().glob("*/record.json")).parent / "payload"
+            role = "retirement"
+        else:
+            stage = refresh.stage_refresh_bytes(target, b"new")
+            with pytest.raises(OSError):
+                refresh.publication_replace(stage, target)
+            role = "stage"
+        slot = refresh.retained_slot_id(stage)
+        with pytest.raises(
+            ValueError, match="payload" if mode == "retirement" else "authority denied"
+        ):
+            refresh.finalize_retained_slot(
+                slot, target=target, role=role, verify_authority=denied
+            )
+        with pytest.raises(
+            ValueError,
+            match="payload" if mode == "retirement" else "positively verified",
+        ):
+            refresh.finalize_retained_slot(
+                slot, target=target, role=role, verify_authority=lambda: None
+            )
+        with pytest.raises(ValueError, match="target or role"):
+            refresh.finalize_retained_slot(
+                slot, target=Path("other"), role=role, verify_authority=lambda: None
+            )
+        assert not (stage.parent / "complete.json").exists()
+        if mode == "exclusive":
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == b"old"
