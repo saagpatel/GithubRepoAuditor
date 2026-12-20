@@ -1717,3 +1717,45 @@ def test_parent_private_access_rechecked_at_mutation(
         tmp_path.chmod(original_mode)
     assert changed[0]
     assert target.read_bytes() == b"old"
+
+
+def test_parent_sync_failure_withholds_completion_and_can_retry(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    parent = tmp_path.stat()
+    sync = os.fsync
+    sync_file = refresh._sync_verified_file
+    files_synced = []
+
+    def track_file(path, expected):
+        sync_file(path, expected)
+        files_synced.append(path)
+
+    def fail_parent(fd):
+        if files_synced and os.path.samestat(os.fstat(fd), parent):
+            raise OSError("parent sync failed")
+        return sync(fd)
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(target, b"new")
+        slot = refresh.retained_slot_id(stage)
+        monkeypatch.setattr(refresh, "_sync_verified_file", track_file)
+        monkeypatch.setattr(os, "fsync", fail_parent)
+        with pytest.raises(refresh.RefreshOutputUncertain):
+            refresh.publication_replace(stage, target)
+        assert not (stage.parent / "complete.json").exists()
+        with pytest.raises(OSError, match="parent sync failed"):
+            refresh.finalize_retained_slot(
+                slot, target=target, role="stage", verify_authority=lambda: None
+            )
+        assert not (stage.parent / "complete.json").exists()
+        monkeypatch.setattr(os, "fsync", sync)
+        refresh.finalize_retained_slot(
+            slot, target=target, role="stage", verify_authority=lambda: None
+        )
+        assert (stage.parent / "complete.json").exists()
+    assert target.read_bytes() == b"new"
+    assert stage.read_bytes() == b"old"

@@ -866,7 +866,9 @@ def _retention_state_digest(record, binding, intent) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def _require_retention_target(record: dict, target: Path, *, private=False) -> int:
+def _require_retention_target(
+    record: dict, target: Path, *, private=False, sync_parent=False
+) -> None:
     """Bind a recorded target to its current pinned physical parent."""
     from github_repo_auditor.replacement_metadata import require_private_access
 
@@ -875,9 +877,10 @@ def _require_retention_target(record: dict, target: Path, *, private=False) -> i
     _, fd = publication_location(target)
     if fd is None or _descriptor_identity(fd) != record["target_parent_identity"]:
         raise ValueError("Private retention target parent changed.")
-    if private:
+    if private or sync_parent:
         require_private_access(fd, directory=True, parent=True)
-    return fd
+    if sync_parent:
+        os.fsync(fd)
 
 
 def _record_retention_intent(
@@ -1389,10 +1392,10 @@ def _complete_verified_retention(
         _sync_verified_file(source, actual)
     if installed is not None:
         _sync_verified_file(target, installed)
-    target_fd = _require_retention_target(record, target, private=True)
+    _require_retention_target(record, target, private=True)
     os.fsync(fd)
     os.fsync(root_fd)
-    os.fsync(target_fd)
+    _require_retention_target(record, target, private=True, sync_parent=True)
     _sync_retention_records(fd, root_fd, ("record.json", "binding.json", "intent.json"))
     if verify_authority is not None:
         verify_authority()
