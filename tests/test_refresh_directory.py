@@ -2720,12 +2720,14 @@ def test_racing_oversized_payload_is_preserved_and_blocks_future_writes(
 
     with refresh.pin_refresh_directory(identity(tmp_path)):
         evidence = refresh._bound_file_evidence(target)
+        stage = None
         if operation == "exchange":
             stage = refresh.stage_refresh_bytes(target, b"new")
         with monkeypatch.context() as patch:
             patch.setattr(refresh, "_rename_bound_stage", replace_before_rename)
             with pytest.raises(refresh.RefreshOutputUncertain) as error:
                 if operation == "exchange":
+                    assert stage is not None
                     refresh.publication_replace(stage, target)
                 else:
                     refresh.retire_verified_publication(
