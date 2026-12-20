@@ -1921,3 +1921,214 @@ def test_directory_attributes_block_further_reservations(
             refresh.stage_refresh_bytes(Path("other"), b"other")
         assert stage.read_bytes() == b"candidate"
         assert len(list(vault().iterdir())) == 1
+
+
+@pytest.mark.parametrize("operation", ["unlink", "replace", "write"])
+def test_unbound_directory_alias_cannot_mutate_retention(
+    tmp_path, monkeypatch, replacement_backend, operation
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+    alias = tmp_path / "alias"
+    alias.symlink_to(stage.parent, target_is_directory=True)
+    source = tmp_path / "source"
+    source.write_bytes(b"replacement")
+    for child in ("payload", "record.json", "binding.json"):
+        protected = stage.parent / child
+        original = protected.read_bytes()
+        destination = alias / child
+        with pytest.raises(ValueError, match="Private retention"):
+            if operation == "unlink":
+                refresh.publication_unlink(destination)
+            elif operation == "replace":
+                refresh.publication_replace(source, destination)
+            else:
+                refresh.write_refresh_text(destination, "replacement")
+        assert protected.read_bytes() == original
+    assert source.read_bytes() == b"replacement"
+
+
+def test_prepared_retirement_blocks_other_effect_but_can_resume(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"original")
+    evidence = None
+
+    def interrupt(*_args, **_kwargs):
+        raise OSError("interrupted before rename")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(target)
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_rename_bound_stage", interrupt)
+            with pytest.raises(OSError, match="interrupted"):
+                refresh.retire_verified_publication(
+                    target, identity=evidence[0], access=evidence[1], digest=evidence[2]
+                )
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        candidate = refresh.stage_refresh_bytes(target, b"replacement")
+        with pytest.raises(ValueError, match="earlier publication"):
+            refresh.publication_replace(candidate, target)
+        assert target.read_bytes() == b"original"
+        refresh.retire_verified_publication(
+            target, identity=evidence[0], access=evidence[1], digest=evidence[2]
+        )
+    assert not target.exists()
+    assert sorted(path.read_bytes() for path in vault().glob("*/payload")) == [
+        b"original",
+        b"replacement",
+    ]
+
+
+def test_visible_completion_cannot_release_target_without_sync(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    write = refresh._write_retention_record
+    sync = refresh._sync_retention_records
+
+    def interrupt_completion(fd, name, value):
+        write(fd, name, value)
+        if name == "complete.json":
+            raise OSError("completion sync uncertain")
+
+    def fail_completed_sync(fd, root_fd, names):
+        if "complete.json" in names:
+            raise OSError("completion sync failed")
+        return sync(fd, root_fd, names)
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        first = refresh.stage_refresh_bytes(target, b"first")
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_write_retention_record", interrupt_completion)
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                refresh.publication_replace(first, target)
+        assert (first.parent / "complete.json").exists()
+        second = refresh.stage_refresh_bytes(target, b"second")
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_sync_retention_records", fail_completed_sync)
+            with pytest.raises(OSError, match="completion sync failed"):
+                refresh.publication_replace(second, target)
+        assert target.read_bytes() == b"first"
+        refresh.publication_replace(second, target)
+    assert target.read_bytes() == b"second"
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_cross_pin_inventory_requires_target_for_effected_state(
+    tmp_path, monkeypatch, replacement_backend, interrupted
+):
+    output = tmp_path / "output"
+    other = tmp_path / "other"
+    output.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(output)
+
+    def interrupt(_source):
+        raise OSError("completion interrupted")
+
+    with refresh.pin_refresh_directory(identity(output)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"first")
+        if interrupted:
+            with monkeypatch.context() as patch:
+                patch.setattr(refresh, "_complete_retention", interrupt)
+                with pytest.raises(refresh.RefreshOutputUncertain):
+                    refresh.publication_replace(stage, Path("target"))
+    monkeypatch.chdir(other)
+    with refresh.pin_refresh_directory(identity(other)):
+        if interrupted:
+            with pytest.raises(ValueError, match="not pinned"):
+                refresh.stage_refresh_bytes(Path("other"), b"other")
+        else:
+            candidate = refresh.stage_refresh_bytes(Path("other"), b"other")
+            refresh.publication_replace(candidate, Path("other"))
+    if interrupted:
+        monkeypatch.chdir(output)
+        with refresh.pin_refresh_directory(identity(output)):
+            refresh.finalize_retained_slot(
+                refresh.retained_slot_id(stage),
+                target=Path("target"),
+                role="stage",
+                verify_authority=lambda: None,
+            )
+
+
+def test_unbound_mutation_uses_the_checked_parent_descriptor(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+    ordinary = tmp_path / "ordinary"
+    ordinary.mkdir()
+    (ordinary / "payload").write_bytes(b"ordinary")
+    alias = tmp_path / "alias"
+    alias.symlink_to(ordinary, target_is_directory=True)
+    guard = refresh._guard_unbound_retention_target
+
+    def redirect(parent_fd, name, **kwargs):
+        guard(parent_fd, name, **kwargs)
+        alias.unlink()
+        alias.symlink_to(stage.parent, target_is_directory=True)
+
+    monkeypatch.setattr(refresh, "_guard_unbound_retention_target", redirect)
+    refresh.publication_unlink(alias / "payload")
+    assert not (ordinary / "payload").exists()
+    assert stage.read_bytes() == b"candidate"
+
+
+def test_missing_uninstalled_payload_cannot_be_counted_from_another_pin(
+    tmp_path, monkeypatch, replacement_backend
+):
+    output = tmp_path / "output"
+    other = tmp_path / "other"
+    output.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(output)
+
+    def interrupt(*_args, **_kwargs):
+        raise OSError("before rename")
+
+    with refresh.pin_refresh_directory(identity(output)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_rename_bound_stage", interrupt)
+            with pytest.raises(OSError, match="before rename"):
+                refresh.publication_replace(stage, Path("target"))
+    preserved = tmp_path / "preserved"
+    stage.rename(preserved)
+    monkeypatch.chdir(other)
+    with refresh.pin_refresh_directory(identity(other)):
+        with pytest.raises(ValueError, match="not pinned|payload"):
+            refresh.stage_refresh_bytes(Path("other"), b"other")
+    assert preserved.read_bytes() == b"candidate"
+    assert not (other / "other").exists()
+
+
+def test_unbound_text_checks_opened_file_before_truncating(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+    destination = tmp_path / "ordinary"
+    destination.write_bytes(b"ordinary")
+    guard = refresh._guard_unbound_retention_target
+
+    def replace_with_link(parent_fd, name, **kwargs):
+        guard(parent_fd, name, **kwargs)
+        if not kwargs:
+            destination.unlink()
+            os.link(stage, destination)
+
+    monkeypatch.setattr(refresh, "_guard_unbound_retention_target", replace_with_link)
+    try:
+        with pytest.raises(ValueError, match="Private retention"):
+            refresh.write_refresh_text(destination, "replacement")
+        assert stage.read_bytes() == b"candidate"
+    finally:
+        destination.unlink(missing_ok=True)

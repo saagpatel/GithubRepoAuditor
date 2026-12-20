@@ -512,8 +512,8 @@ def _require_clean_retention_directory(fd: int) -> None:
         )
 
 
-def _guard_unbound_retention_target(path: Path) -> None:
-    """Keep unbound writes and moves outside the fixed private vault, including aliases."""
+def _guard_unbound_retention_target(parent_fd: int, name: str, *, leaf_fd=None) -> None:
+    """Check the actual parent and, for writes, the opened leaf before mutation."""
     root = _retention_home() / ".ghra-private-retention"
     try:
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
@@ -522,59 +522,63 @@ def _guard_unbound_retention_target(path: Path) -> None:
     try:
         info = os.fstat(root_fd)
         root_identity = (info.st_dev, info.st_ino)
+        if root_identity in _physical_directory_ancestors(parent_fd):
+            raise ValueError("Private retention cannot be an unbound write target.")
         try:
-            leaf = path.stat()
+            leaf = (
+                os.fstat(leaf_fd)
+                if leaf_fd is not None
+                else os.stat(name, dir_fd=parent_fd)
+            )
+            named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
-            pass
-        else:
-            if (leaf.st_dev, leaf.st_ino) == root_identity:
-                raise ValueError("Private retention cannot be an unbound write target.")
-            # An unbound text write follows hard links as well as symlinks.
-            if leaf.st_nlink > 1 and stat.S_ISREG(leaf.st_mode):
-                for name in _retention_names(root_fd, RETENTION_MAX_SLOTS):
-                    if not _STAGE_NAME.fullmatch(name):
-                        continue
-                    slot_fd = os.open(
-                        name,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                        dir_fd=root_fd,
-                    )
-                    try:
-                        for child in (
-                            "payload",
-                            "record.json",
-                            "binding.json",
-                            "intent.json",
-                            "complete.json",
-                        ):
-                            try:
-                                info = os.stat(
-                                    child, dir_fd=slot_fd, follow_symlinks=False
-                                )
-                            except FileNotFoundError:
-                                continue
-                            if os.path.samestat(leaf, info):
-                                raise ValueError(
-                                    "Private retention cannot be an unbound write target."
-                                )
-                    finally:
-                        os.close(slot_fd)
-        # A replace acts on the named leaf, while write_text can follow its symlink.
-        parents = {path.parent.resolve(strict=False), path.resolve(strict=False).parent}
-        for parent in parents:
-            try:
-                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-            except FileNotFoundError:
-                continue
-            try:
-                if root_identity in _physical_directory_ancestors(fd):
-                    raise ValueError(
-                        "Private retention cannot be an unbound write target."
-                    )
-            finally:
-                os.close(fd)
+            return
+        if (leaf.st_dev, leaf.st_ino) == root_identity:
+            raise ValueError("Private retention cannot be an unbound write target.")
+        if leaf.st_nlink > 1 or stat.S_ISLNK(named.st_mode) or leaf_fd is not None:
+            for slot in _retention_names(root_fd, RETENTION_MAX_SLOTS):
+                if not _STAGE_NAME.fullmatch(slot):
+                    continue
+                slot_fd = os.open(
+                    slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd
+                )
+                try:
+                    if os.path.samestat(leaf, os.fstat(slot_fd)):
+                        raise ValueError(
+                            "Private retention cannot be an unbound write target."
+                        )
+                    for child in (
+                        "payload",
+                        "record.json",
+                        "binding.json",
+                        "intent.json",
+                        "complete.json",
+                    ):
+                        try:
+                            entry = os.stat(
+                                child, dir_fd=slot_fd, follow_symlinks=False
+                            )
+                        except FileNotFoundError:
+                            continue
+                        if os.path.samestat(leaf, entry):
+                            raise ValueError(
+                                "Private retention cannot be an unbound write target."
+                            )
+                finally:
+                    os.close(slot_fd)
     finally:
         os.close(root_fd)
+
+
+@contextmanager
+def _pin_unbound_parent(path: Path):
+    """Keep the checked physical parent pinned through an unbound operation."""
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _guard_unbound_retention_target(fd, path.name)
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def _retention_vault():
@@ -1099,9 +1103,7 @@ def _prepared_retirement(target: Path, expected) -> Path | None:
             binding = _read_retention_record(fd, "binding.json")
             if binding != {"evidence": list(expected)}:
                 continue
-            _validate_retained_slot(
-                record["slot"], allow_prepared_retirement=True, inventory=True
-            )
+            _validate_retained_slot(record["slot"], allow_prepared_retirement=True)
             if match is not None:
                 raise ValueError(
                     "Multiple prepared private retirements require reconciliation."
@@ -1128,8 +1130,8 @@ def _record_target_path(record: dict) -> Path:
     return path
 
 
-def _require_target_unencumbered(target: Path) -> None:
-    """Refuse a second effect while an earlier transition needs reconciliation."""
+def _require_target_unencumbered(target: Path, *, own_slot=None) -> None:
+    """Release a target only after all matching transitions are durably complete."""
     from unicodedata import normalize
 
     _, target_fd = publication_location(target)
@@ -1149,27 +1151,16 @@ def _require_target_unencumbered(target: Path) -> None:
                 or normalize("NFD", Path(record["target"]).name).casefold() != name_key
             ):
                 continue
-            children = set(_retention_names(fd, 5))
             slot_path = root / name
             dirs = _STAGE_DIRS.get()
             already_open = slot_path in dirs
             try:
-                _validate_retained_slot(
-                    record["slot"], allow_prepared_retirement=True, inventory=True
-                )
-                if "complete.json" in children:
+                _, state = _classify_retained_slot(record["slot"], sync_complete=True)
+                if state in {"complete", "prepared_stage"}:
                     continue
-                incoming = _read_retention_record(fd, "binding.json")["evidence"]
-                if record["role"] == "stage":
-                    prepared = _bound_file_evidence(slot_path / "payload") == tuple(
-                        incoming
-                    )
-                else:
-                    prepared = "payload" not in children and _record_target_evidence(
-                        record
-                    ) == tuple(incoming)
-                if not prepared:
-                    raise ValueError("An earlier publication requires reconciliation.")
+                if state == "prepared_retirement" and own_slot == record["slot"]:
+                    continue
+                raise ValueError("An earlier publication requires reconciliation.")
             finally:
                 if not already_open and slot_path in dirs:
                     os.close(dirs.pop(slot_path))
@@ -1177,10 +1168,7 @@ def _require_target_unencumbered(target: Path) -> None:
             os.close(fd)
 
 
-_UNAVAILABLE_TARGET = object()
-
-
-def _record_target_evidence(record: dict, *, inventory=False):
+def _record_target_evidence(record: dict):
     """Read a target only when its original parent is pinned in this refresh."""
     path = _record_target_path(record)
     output = _REFRESH.get()
@@ -1195,13 +1183,9 @@ def _record_target_evidence(record: dict, *, inventory=False):
         or (path.is_absolute() and path.parent == output[0])
     )
     if not in_scope:
-        if inventory:
-            return _UNAVAILABLE_TARGET
         raise ValueError("Private retention target is not pinned.")
     _, fd = publication_location(path)
     if fd is None or _descriptor_identity(fd) != record["target_parent_identity"]:
-        if inventory:
-            return _UNAVAILABLE_TARGET
         raise ValueError("Private retention target parent changed.")
     return _bound_file_evidence(path)
 
@@ -1228,9 +1212,7 @@ def _retention_usage(root_fd: int) -> tuple[int, int]:
             dirs = _STAGE_DIRS.get()
             already_open = slot_path in dirs
             try:
-                _validate_retained_slot(
-                    record["slot"], allow_prepared_retirement=True, inventory=True
-                )
+                _classify_retained_slot(record["slot"])
             finally:
                 if not already_open and slot_path in dirs:
                     os.close(dirs.pop(slot_path))
@@ -1388,29 +1370,15 @@ def retained_slot_id(path: Path) -> str:
     return path.parent.name.removeprefix(".ghra-publish-")
 
 
-def _validate_retained_slot(
-    slot_id: str,
-    *,
-    target=None,
-    role=None,
-    allow_prepared_retirement=False,
-    inventory=False,
-) -> Path:
-    """Validate the durable slot state without modifying it.
-
-    A staged payload can be retried before an effect. Completed exclusive
-    installs must have no payload. Exchanges and retirements must retain the
-    exact displaced file. An interrupted exclusive install or exchange is
-    accepted only when the installed target proves the incoming binding.
-    An interrupted retirement with no payload is usable only for inventory
-    when its original source still proves the pre-effect state. All other
-    incomplete or ambiguous states require manual reconciliation.
-    """
+def _classify_retained_slot(
+    slot_id: str, *, target=None, role=None, sync_complete=False
+) -> tuple[Path, str]:
+    """Classify only states established by the same durable slot evidence."""
     if not isinstance(slot_id, str) or not re.fullmatch(r"[0-9a-f]{32}", slot_id):
         raise ValueError("Invalid private retention slot.")
     root, _ = _retention_vault()
     directory = root / (".ghra-publish-" + slot_id)
-    fd, _, _ = _stage_directory(directory)
+    fd, root_fd, _ = _stage_directory(directory)
     record = _slot_record(fd, directory.name)
     if (
         target is not None
@@ -1447,69 +1415,82 @@ def _validate_retained_slot(
     actual = _bound_file_evidence(path) if "payload" in children else None
     sizes = _retained_path_sizes(path) if actual is not None else None
     incoming_sizes = (record["incoming_size"], record["incoming_metadata"])
-    if intent is None:
-        if record["role"] == "stage":
-            valid = actual == tuple(incoming) and sizes == incoming_sizes
-        else:
-            valid = (
-                allow_prepared_retirement
-                and actual is None
-                and (
-                    inventory
-                    and _record_target_evidence(record, inventory=True)
-                    is _UNAVAILABLE_TARGET
-                    or _record_target_evidence(record, inventory=inventory)
-                    == tuple(incoming)
-                )
-            )
-    elif intent["mode"] == "retirement":
-        if (
+    if (
+        intent is not None
+        and intent["mode"] == "retirement"
+        and (
             intent["evidence"] != incoming
             or (intent["size"], intent["metadata"]) != incoming_sizes
-        ):
-            raise ValueError("Private retirement binding changed.")
-        valid = _same_renamed_evidence(actual, incoming) and sizes == incoming_sizes
-        if not complete:
-            original = _record_target_evidence(record, inventory=inventory)
-            if actual is None:
-                valid = allow_prepared_retirement and (
-                    original is _UNAVAILABLE_TARGET or original == tuple(incoming)
-                )
-            else:
-                valid = valid and (original is None or original is _UNAVAILABLE_TARGET)
-    elif intent["mode"] == "exclusive":
-        if complete:
-            valid = actual is None
-        elif actual is None:
-            installed = _record_target_evidence(record, inventory=inventory)
-            valid = installed is _UNAVAILABLE_TARGET or _same_renamed_evidence(
-                installed, incoming
-            )
-        else:
-            valid = actual == tuple(incoming) and sizes == incoming_sizes
-    else:
-        displaced_sizes = (intent["size"], intent["metadata"])
-        if complete:
-            valid = (
-                _same_renamed_evidence(actual, intent["evidence"])
-                and sizes == displaced_sizes
-            )
-        elif actual == tuple(incoming) and sizes == incoming_sizes:
-            valid = True
-        else:
-            installed = _record_target_evidence(record, inventory=inventory)
-            valid = (
-                _same_renamed_evidence(actual, intent["evidence"])
-                and sizes == displaced_sizes
-                and (
-                    installed is _UNAVAILABLE_TARGET
-                    or _same_renamed_evidence(installed, incoming)
-                )
-            )
-    if not valid:
-        raise ValueError(
-            "Private retention payload is missing or its identity or content changed."
         )
+    ):
+        raise ValueError("Private retirement binding changed.")
+
+    intact = actual == tuple(incoming) and sizes == incoming_sizes
+    displaced = (
+        intent is not None
+        and intent["mode"] == "exchange"
+        and _same_renamed_evidence(actual, intent["evidence"])
+        and sizes == (intent["size"], intent["metadata"])
+    )
+    retired = _same_renamed_evidence(actual, incoming) and sizes == incoming_sizes
+    if complete:
+        mode = intent["mode"]
+        valid = (
+            (mode == "exclusive" and actual is None)
+            or (mode == "exchange" and displaced)
+            or (mode == "retirement" and retired)
+        )
+        if valid:
+            if sync_complete:
+                _sync_retention_records(
+                    fd,
+                    root_fd,
+                    ("record.json", "binding.json", "intent.json", "complete.json"),
+                )
+                if (
+                    _slot_record(fd, directory.name) != record
+                    or _read_retention_record(fd, "binding.json") != binding
+                    or _slot_intent(fd, record) != intent
+                    or _classify_retained_slot(slot_id)[1] != "complete"
+                ):
+                    raise ValueError(
+                        "Private retention completion changed during synchronization."
+                    )
+            return path, "complete"
+    elif record["role"] == "stage" and intact:
+        return path, "prepared_stage"
+    elif record["role"] == "retirement" and actual is None:
+        if _record_target_evidence(record) == tuple(incoming):
+            return path, "prepared_retirement"
+    elif intent is not None:
+        mode = intent["mode"]
+        effected = (
+            (mode == "exclusive" and actual is None)
+            or (mode == "exchange" and displaced)
+            or (mode == "retirement" and retired)
+        )
+        if effected:
+            installed = _record_target_evidence(record)
+            if (mode == "retirement" and installed is None) or (
+                mode != "retirement" and _same_renamed_evidence(installed, incoming)
+            ):
+                return path, "effected_pending"
+    raise ValueError(
+        "Private retention payload is missing or its identity or content changed."
+    )
+
+
+def _validate_retained_slot(
+    slot_id: str,
+    *,
+    target=None,
+    role=None,
+    allow_prepared_retirement=False,
+) -> Path:
+    """Validate a slot without adopting unavailable target evidence."""
+    path, state = _classify_retained_slot(slot_id, target=target, role=role)
+    if state == "prepared_retirement" and not allow_prepared_retirement:
+        raise ValueError("Private retention payload has not been retired.")
     return path
 
 
@@ -1963,8 +1944,23 @@ def stage_refresh_bytes(
 def write_refresh_text(path: Path, content: str) -> None:
     """Atomically replace a direct output child without following links."""
     if _REFRESH.get() is None:
-        _guard_unbound_retention_target(path)
-        path.write_text(content, encoding="utf-8")
+        # Resolve a normal text destination's symlink before pinning its parent.
+        resolved = path.resolve(strict=False)
+        with _pin_unbound_parent(resolved) as parent_fd:
+            fd = os.open(
+                resolved.name,
+                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                0o666,
+                dir_fd=parent_fd,
+            )
+            try:
+                _guard_unbound_retention_target(parent_fd, resolved.name, leaf_fd=fd)
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.ftruncate(fd, 0)
+                with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+                    stream.write(content)
+            finally:
+                os.close(fd)
         return
     write_pinned_refresh_text(path, content)
 
@@ -2515,9 +2511,13 @@ def publication_replace(
     if _REFRESH.get() is None:
         if _STAGE_NAME.fullmatch(source.parent.name):
             raise ValueError("A pinned refresh is required for a private stage.")
-        _guard_unbound_retention_target(target)
-        _guard_unbound_retention_target(source)
-        source.replace(target)
+        with (
+            _pin_unbound_parent(source) as source_fd,
+            _pin_unbound_parent(target) as target_fd,
+        ):
+            os.replace(
+                source.name, target.name, src_dir_fd=source_fd, dst_dir_fd=target_fd
+            )
         return None
     staged = _STAGED.get()
     evidence = _STAGE_EVIDENCE.get()
@@ -2672,7 +2672,7 @@ def retire_verified_publication(
             verify_authority()
         record = _slot_record(private_fd, parked.parent.name)
         _require_retention_target(record, path, private=True)
-        _require_target_unencumbered(path)
+        _require_target_unencumbered(path, own_slot=retained_slot_id(parked))
         _rename_bound_stage(
             source_name, source_fd, parked.name, private_fd, exchange=False
         )
@@ -2705,7 +2705,11 @@ def publication_unlink(path: Path) -> None:
     if _REFRESH.get() is None:
         if _STAGE_NAME.fullmatch(path.parent.name):
             raise ValueError("A pinned refresh is required for a private stage.")
-        path.unlink(missing_ok=True)
+        try:
+            with _pin_unbound_parent(path) as parent_fd:
+                os.unlink(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
         return
     staged = _STAGED.get()
     evidence = _STAGE_EVIDENCE.get()
