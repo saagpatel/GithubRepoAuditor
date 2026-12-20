@@ -23,6 +23,7 @@ def run_automation_proposals_mode(args) -> None:
         ACTION_CONTEXT_PR,
         ProposalApprovalError,
         ProposalNotFoundError,
+        ProposalQueueVersionError,
         approve_proposal,
         build_automation_proposals,
         load_proposals,
@@ -35,11 +36,18 @@ def run_automation_proposals_mode(args) -> None:
     proposals_path = output_dir / "pending-proposals.json"
     now = datetime.now(timezone.utc).isoformat()
 
+    def load_queue():
+        try:
+            return load_proposals(proposals_path)
+        except ProposalQueueVersionError as error:
+            print_warning(str(error))
+            raise SystemExit(1) from None
+
     if getattr(args, "approve_proposal", None) or getattr(
         args, "reject_proposal", None
     ):
         try:
-            proposals = load_proposals(proposals_path)
+            proposals = load_queue()
             if getattr(args, "approve_proposal", None):
                 updated = approve_proposal(
                     proposals,
@@ -61,7 +69,7 @@ def run_automation_proposals_mode(args) -> None:
         return
 
     if getattr(args, "list_proposals", False):
-        proposals = load_proposals(proposals_path)
+        proposals = load_queue()
         if not proposals:
             print_info("No bounded-automation proposals in the queue.")
             return
@@ -73,6 +81,7 @@ def run_automation_proposals_mode(args) -> None:
         return
 
     if getattr(args, "propose_automation", False):
+        load_queue()
         from github_repo_auditor.weekly_command_center import (
             load_latest_portfolio_truth,
         )
@@ -95,7 +104,7 @@ def run_automation_proposals_mode(args) -> None:
         candidates = select_automation_candidates(
             truth, decision_quality_status=decision_quality_status
         )
-        existing = load_proposals(proposals_path)
+        existing = load_queue()
         merged = build_automation_proposals(
             candidates, action_type=ACTION_CONTEXT_PR, created_at=now, existing=existing
         )
@@ -116,7 +125,7 @@ def run_automation_proposals_mode(args) -> None:
             build_portfolio_truth_snapshot,
         )
 
-        if not executable_proposals(load_proposals(proposals_path)):
+        if not executable_proposals(load_queue()):
             print_info("No approved bounded-automation proposals to execute.")
             return
 
@@ -143,14 +152,18 @@ def run_automation_proposals_mode(args) -> None:
             include_notion=True,
         )
         apply = bool(getattr(args, "apply", False))
-        results = execute_approved_proposals(
-            proposals_path=proposals_path,
-            snapshot=build_result.snapshot,
-            workspace_root=workspace_root,
-            catalog_path=catalog_path,
-            executed_at=now,
-            dry_run=not apply,
-        )
+        try:
+            results = execute_approved_proposals(
+                proposals_path=proposals_path,
+                snapshot=build_result.snapshot,
+                workspace_root=workspace_root,
+                catalog_path=catalog_path,
+                executed_at=now,
+                dry_run=not apply,
+            )
+        except ProposalQueueVersionError as error:
+            print_warning(str(error))
+            raise SystemExit(1) from None
         if not results:
             print_info("No approved bounded-automation proposals to execute.")
             return
