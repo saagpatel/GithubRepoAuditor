@@ -13,7 +13,6 @@ from github_repo_auditor.github_security_coverage import (
     GITHUB_SECURITY_RECEIPT_FILENAME,
     _provider_result,
     _with_receipt_id,
-    collect_security_coverage,
     validate_security_coverage_receipt,
 )
 
@@ -100,77 +99,95 @@ def test_preflight_requires_exact_prior_and_canonical_producer(tmp_path, monkeyp
 
 @pytest.fixture
 def final_evidence(tmp_path, monkeypatch):
-    produced = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    produced = datetime.now(timezone.utc)
     commit = "a" * 40
-    payload = collect_security_coverage(
-        {
-            "projects": [
-                {
-                    "identity": {"repo_full_name": "synthetic/Alpha"},
-                    "derived": {"attention_state": "active-product"},
-                }
-            ]
-        },
-        token=None,
-        expected_cohort_count=1,
-        now=produced,
-        producer_commit=commit,
+    prior_bytes = b"synthetic prior truth"
+    prior = tmp_path / "desktop-prior-truth.json"
+    prior.write_bytes(prior_bytes)
+    receipt = _synthetic_transition_receipt(
+        tmp_path / GITHUB_SECURITY_RECEIPT_FILENAME, now=produced
     )
-    payload["repositories"]["synthetic/Alpha"]["providers"]["dependabot"] = (
-        _provider_result(
-            "dependabot",
-            state="observed",
-            observed_at=(produced - timedelta(hours=23)).isoformat(),
-            http_status=200,
-            pagination_complete=True,
-            counts={"critical": 0, "high": 0, "medium": 0, "low": 0},
-        )
+    payload = json.loads(receipt.read_bytes())
+    repository = next(iter(payload["repositories"].values()))
+    repository["providers"]["dependabot"] = _provider_result(
+        "dependabot",
+        state="observed",
+        observed_at=(produced - timedelta(hours=23)).isoformat(),
+        http_status=200,
+        pagination_complete=True,
+        counts={"critical": 0, "high": 0, "medium": 0, "low": 0},
     )
+    payload.pop("receipt_id", None)
     data = json.dumps(_with_receipt_id(payload)).encode()
-    receipt = tmp_path / GITHUB_SECURITY_RECEIPT_FILENAME
     receipt.write_bytes(data)
-    handle = os.open(receipt, os.O_RDONLY)
-    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-    identity = {"synthetic": True}
-    monkeypatch.setattr(desktop_evidence, "_descriptor_identity", lambda _: identity)
-    clock = [produced + timedelta(minutes=59, seconds=59)]
-    monkeypatch.setattr(desktop_evidence, "_desktop_now", lambda: clock[0])
+    producer = SimpleNamespace(
+        checkout_role="portfolio-command-center",
+        repository="saagpatel/GithubRepoAuditor",
+        ref="refs/remotes/origin/main",
+        commit=commit,
+    )
+    monkeypatch.setenv("GHRA_PRODUCER_REPO_ROOT", str(tmp_path))
+    monkeypatch.setenv("GHRA_PRODUCER_EVIDENCE", str(tmp_path / "synthetic"))
+    monkeypatch.setattr(
+        producer_preflight, "load_producer_evidence", lambda _: producer
+    )
     monkeypatch.setattr(
         producer_preflight, "verify_evidence_still_current", lambda *_: None
     )
+    preflight = desktop_evidence._load_desktop_preflight(tmp_path, receipt, prior_bytes)
+    binding = preflight[2]
+    clock = [produced + timedelta(hours=1, seconds=-1)]
     loaded = validate_security_coverage_receipt(
         json.loads(data),
-        expected_cohort_count=1,
+        expected_cohort_count=None,
         expected_producer_commit=commit,
+        max_cohort_size=binding.max_cohort_size,
+        require_cohort_transition=True,
         now=clock[0],
         source_path=str(receipt),
         content_sha256=hashlib.sha256(data).hexdigest(),
     )
-    check = desktop_evidence.desktop_final_verifier(
-        [
-            (
-                tmp_path,
-                SimpleNamespace(commit=commit),
-                loaded.binding(),
-                loaded.entries_by_full_name,
-            )
-        ],
-        parent,
-        identity,
-        handle,
-        tmp_path.resolve(),
-        data,
-        desktop_evidence._receipt_fingerprint(os.fstat(handle)),
-    )
+    assert loaded.binding() == binding
+    records = [(tmp_path, producer, binding, loaded.entries_by_full_name)]
+    handle = os.open(receipt, os.O_RDONLY)
+    prior_handle = os.open(prior, os.O_RDONLY)
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    identity = {"synthetic": True}
+    monkeypatch.setattr(desktop_evidence, "_descriptor_identity", lambda _: identity)
+    monkeypatch.setattr(desktop_evidence, "_desktop_now", lambda: clock[0])
+
+    def make_check(receipt_fd=handle):
+        return desktop_evidence.desktop_final_verifier(
+            records,
+            preflight,
+            parent,
+            identity,
+            receipt_fd,
+            prior_handle,
+            tmp_path.resolve(),
+        )
+
     try:
-        yield check, clock, receipt
+        yield SimpleNamespace(
+            check=make_check(),
+            make_check=make_check,
+            clock=clock,
+            receipt=receipt,
+            prior=prior,
+            records=records,
+            preflight=preflight,
+        )
     finally:
         os.close(handle)
+        os.close(prior_handle)
         os.close(parent)
 
 
 def test_final_checks_producer_and_receipt_fingerprint(final_evidence, monkeypatch):
-    check, _, receipt = final_evidence
+    check = final_evidence.check
+    desktop_evidence.verify_desktop_publication_evidence(
+        final_evidence.records, final_evidence.preflight
+    )
     check()
 
     def changed(*_):
@@ -182,6 +199,7 @@ def test_final_checks_producer_and_receipt_fingerprint(final_evidence, monkeypat
     monkeypatch.setattr(
         producer_preflight, "verify_evidence_still_current", lambda *_: None
     )
+    receipt = final_evidence.receipt
     before = receipt.stat()
     with receipt.open("r+b") as stream:
         stream.write(b"!")
@@ -193,13 +211,97 @@ def test_final_checks_producer_and_receipt_fingerprint(final_evidence, monkeypat
 def test_observation_expiring_during_final_check_is_rejected(
     final_evidence, monkeypatch
 ):
-    check, clock, _ = final_evidence
     identity = desktop_evidence._descriptor_identity
 
     def slow_identity(fd):
-        clock[0] += timedelta(seconds=2)
+        final_evidence.clock[0] += timedelta(seconds=2)
         return identity(fd)
 
     monkeypatch.setattr(desktop_evidence, "_descriptor_identity", slow_identity)
     with pytest.raises(ValueError, match="no longer fresh"):
-        check()
+        final_evidence.check()
+
+
+def test_named_prior_replaced_after_preflight_is_rejected(final_evidence):
+    final_evidence.check()
+    prior = final_evidence.prior
+    replacement = prior.with_suffix(".replacement")
+    replacement.write_bytes(b"newer prior truth")
+    os.replace(replacement, prior)
+    with pytest.raises(ValueError, match="evidence location changed"):
+        final_evidence.check()
+
+
+def test_validated_receipt_cannot_be_paired_with_another_descriptor(final_evidence):
+    receipt = final_evidence.receipt
+    replacement = receipt.with_suffix(".replacement")
+    replacement.write_bytes(b"different receipt")
+    os.replace(replacement, receipt)
+    handle = os.open(receipt, os.O_RDONLY)
+    try:
+        with pytest.raises(ValueError, match="fresh bound receipt"):
+            final_evidence.make_check(handle)
+    finally:
+        os.close(handle)
+
+
+def test_final_apis_reject_legacy_and_mismatched_preflight(final_evidence):
+    from dataclasses import replace
+
+    root, producer, binding = final_evidence.preflight
+    legacy = replace(binding, require_cohort_transition=False)
+    records = [(root, producer, legacy, final_evidence.records[0][3])]
+    with pytest.raises(ValueError, match="matching transition preflight"):
+        desktop_evidence.verify_desktop_publication_evidence(
+            records, (root, producer, legacy)
+        )
+    with pytest.raises(ValueError, match="matching transition preflight"):
+        desktop_evidence.desktop_final_verifier(
+            records, (root, producer, legacy), -1, None, -1, -1, root
+        )
+    with pytest.raises(ValueError, match="matching transition preflight"):
+        desktop_evidence.verify_desktop_publication_evidence(
+            final_evidence.records, (root / "other", producer, binding)
+        )
+
+
+def test_actual_legacy_receipt_cannot_authorize_desktop_publication(final_evidence):
+    from github_repo_auditor.github_security_coverage import (
+        collect_security_coverage,
+        load_security_coverage_receipt,
+        write_security_coverage_receipt,
+    )
+
+    root, producer, _ = final_evidence.preflight
+    receipt = root / "legacy.json"
+    payload = collect_security_coverage(
+        {
+            "projects": [
+                {
+                    "identity": {"repo_full_name": "synthetic/Alpha"},
+                    "derived": {"attention_state": "active-product"},
+                }
+            ]
+        },
+        token=None,
+        expected_cohort_count=1,
+        producer_commit=producer.commit,
+    )
+    write_security_coverage_receipt(payload, receipt, expected_cohort_count=1)
+    legacy = load_security_coverage_receipt(
+        receipt, expected_cohort_count=1, expected_producer_commit=producer.commit
+    )
+    with pytest.raises(ValueError, match="transition"):
+        desktop_evidence._load_desktop_preflight(
+            root, receipt, b"synthetic prior truth"
+        )
+    binding = legacy.binding()
+    records = [(root, producer, binding, legacy.entries_by_full_name)]
+    with pytest.raises(ValueError, match="matching transition preflight"):
+        desktop_evidence.verify_desktop_publication_evidence(
+            records, (root, producer, binding)
+        )
+    with pytest.raises(ValueError, match="matching transition preflight"):
+        desktop_evidence.desktop_final_verifier(
+            records, (root, producer, binding), -1, None, -1, -1, root
+        )

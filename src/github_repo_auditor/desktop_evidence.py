@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 from typing import TYPE_CHECKING
 
 from github_repo_auditor.github_security_coverage import (
@@ -73,6 +75,7 @@ def _load_desktop_preflight(
 
 def verify_desktop_publication_evidence(
     records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
+    preflight: tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding],
 ) -> None:
     """Revalidate current producer and receipt at the final publication boundary."""
     from github_repo_auditor.github_security_coverage import (
@@ -80,21 +83,37 @@ def verify_desktop_publication_evidence(
     )
     from github_repo_auditor.producer_preflight import verify_evidence_still_current
 
-    if len(records) != 1:
-        raise ValueError(
-            "Desktop publication requires verified producer and receipt evidence."
-        )
-    root, producer, binding, entries = records[0]
-    if binding.receipt_state != "fresh":
-        raise ValueError("Desktop publication requires a fresh security receipt.")
+    root, producer, binding, entries = _require_preflight(records, preflight)
     verify_evidence_still_current(root, producer)
     with verified_security_coverage_receipt_binding(binding) as loaded:
         if (
-            loaded.receipt_state != "fresh"
+            loaded.binding() != binding
+            or loaded.receipt_state != "fresh"
             or loaded.producer_commit != producer.commit
             or loaded.entries_by_full_name != entries
         ):
             raise ValueError("Desktop security receipt evidence changed.")
+
+
+def _require_preflight(records, preflight):
+    """Require the publication record to match the bounded desktop preflight."""
+    from github_repo_auditor.github_security_coverage import DEFAULT_MAX_COHORT_SIZE
+
+    if not preflight or len(records) != 1:
+        raise ValueError(
+            "Desktop publication requires verified producer and receipt evidence."
+        )
+    root, producer, binding, entries = records[0]
+    if (
+        (root, producer, binding) != preflight
+        or binding.receipt_state != "fresh"
+        or binding.require_cohort_transition is not True
+        or binding.max_cohort_size != DEFAULT_MAX_COHORT_SIZE
+        or binding.max_age_hours != 24
+        or binding.expected_producer_commit != producer.commit
+    ):
+        raise ValueError("Desktop publication requires matching transition preflight.")
+    return root, producer, binding, entries
 
 
 def _desktop_now() -> datetime:
@@ -116,14 +135,51 @@ def _receipt_fingerprint(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
+def _read_bound_input(parent: int, name: str, fd: int, *, collect: bool = False):
+    """Hash only a borrowed, read-only regular file that still has its named identity."""
+    before = os.fstat(fd)
+    if before.st_nlink != 1:
+        raise ValueError("Desktop evidence location changed.")
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+        or before.st_size > 512 * 1024 * 1024
+    ):
+        raise ValueError("Desktop evidence requires a verified read-only file.")
+    fingerprint = _receipt_fingerprint(before)
+
+    def check_identity():
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (
+            _receipt_fingerprint(named) != fingerprint
+            or _receipt_fingerprint(os.fstat(fd)) != fingerprint
+        ):
+            raise ValueError("Desktop evidence location changed.")
+
+    check_identity()
+    digest = hashlib.sha256()
+    data = bytearray() if collect else None
+    offset = 0
+    while offset < before.st_size:
+        chunk = os.pread(fd, min(1024 * 1024, before.st_size - offset), offset)
+        if not chunk:
+            raise ValueError("Desktop evidence changed while reading.")
+        digest.update(chunk)
+        if data is not None:
+            data.extend(chunk)
+        offset += len(chunk)
+    check_identity()
+    return fingerprint, digest.hexdigest(), bytes(data) if data is not None else None
+
+
 def desktop_final_verifier(
     records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
+    preflight: tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding],
     output_fd: int,
     identity: object,
     receipt_fd: int,
+    prior_fd: int,
     selected: Path,
-    receipt_bytes: bytes,
-    receipt_fingerprint: tuple[int, ...],
 ) -> Callable[[], None]:
     """Prepare the mandatory per-rename producer, receipt and location check."""
     from github_repo_auditor.github_security_coverage import (
@@ -131,16 +187,26 @@ def desktop_final_verifier(
         validate_security_coverage_receipt,
     )
 
-    if len(records) != 1:
-        raise ValueError("Desktop publication requires one verified receipt.")
-    root, producer, binding, entries = records[0]
+    root, producer, binding, entries = _require_preflight(records, preflight)
+    receipt_fingerprint, receipt_digest, receipt_bytes = _read_bound_input(
+        output_fd, _SECURITY, receipt_fd, collect=True
+    )
     if (
-        binding.receipt_state != "fresh"
-        or hashlib.sha256(receipt_bytes).hexdigest() != binding.content_sha256
+        receipt_digest != binding.content_sha256
+        or receipt_bytes is None
         or binding.max_age_hours <= 0
     ):
         raise ValueError("Desktop publication requires a fresh bound receipt.")
     payload = json.loads(receipt_bytes)
+    transition = payload.get("cohort", {}).get("transition")
+    if not isinstance(transition, dict) or not transition.get("prior_truth_sha256"):
+        raise ValueError("Desktop publication requires a bound prior truth.")
+    prior_digest = transition["prior_truth_sha256"]
+    prior_fingerprint, actual_prior_digest, _ = _read_bound_input(
+        output_fd, "desktop-prior-truth.json", prior_fd
+    )
+    if actual_prior_digest != prior_digest:
+        raise ValueError("Desktop prior truth does not match the security receipt.")
     produced = _parse_datetime(payload.get("produced_at"), field_name="produced_at")
     # The canonical validator ages observed providers and repository metadata
     # independently of the receipt. Bound the final clock read by those same
@@ -174,15 +240,19 @@ def desktop_final_verifier(
         loaded = validate_security_coverage_receipt(
             payload,
             max_age_hours=binding.max_age_hours,
-            expected_cohort_count=binding.expected_cohort_count,
+            expected_cohort_count=None,
             expected_producer_commit=producer.commit,
             max_cohort_size=binding.max_cohort_size,
-            require_cohort_transition=binding.require_cohort_transition,
+            require_cohort_transition=True,
             now=validated_at,
             source_path=binding.source_path,
             content_sha256=binding.content_sha256,
         )
-        if loaded.receipt_state != "fresh" or loaded.entries_by_full_name != entries:
+        if (
+            loaded.binding() != binding
+            or loaded.receipt_state != "fresh"
+            or loaded.entries_by_full_name != entries
+        ):
             raise ValueError(
                 "Desktop security receipt is no longer fresh or unchanged."
             )
@@ -204,6 +274,11 @@ def desktop_final_verifier(
                 or _receipt_fingerprint(borrowed) != receipt_fingerprint
             ):
                 raise ValueError("Desktop receipt location changed.")
+            current_prior, digest, _ = _read_bound_input(
+                current, "desktop-prior-truth.json", prior_fd
+            )
+            if current_prior != prior_fingerprint or digest != prior_digest:
+                raise ValueError("Desktop prior truth changed.")
         finally:
             os.close(current)
         current = _desktop_now()
