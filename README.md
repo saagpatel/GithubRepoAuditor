@@ -544,7 +544,8 @@ serialized queue content against the same limits before creating or writing
 files. A successful read may include a hard-linked regular file and does not
 prove exclusive ownership or write eligibility. Save prevalidation checks
 content only. Reading an approval in a queue does not establish execution
-authority.
+authority. Legacy queue reads use ordinary path-based I/O with consistency
+checks and cannot establish safe acquisition or serve as protected reads.
 
 ## Proof Packages
 

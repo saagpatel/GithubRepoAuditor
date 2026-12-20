@@ -1,6 +1,5 @@
 """Read-only proposal queue parsing and snapshot boundaries."""
 
-import hashlib
 import json
 import os
 
@@ -23,13 +22,7 @@ def test_legacy_queue_reads_without_changing_or_authorizing_it(tmp_path):
         }
     ).encode()
     path.write_bytes(payload)
-    content, identity = proposals.read_regular_queue_snapshot(path)
-    assert content == payload
-    assert identity == (
-        path.stat().st_dev,
-        path.stat().st_ino,
-        hashlib.sha256(payload).hexdigest(),
-    )
+    assert proposals._read_legacy_queue_snapshot(path) == payload
     loaded = proposals.load_proposals(path)
     assert len(loaded) == 1 and loaded[0].status == proposals.STATUS_APPROVED
     assert path.read_bytes() == payload
@@ -461,14 +454,14 @@ def test_queue_snapshot_bounds_with_and_without_pin(tmp_path, monkeypatch, pinne
     monkeypatch.setattr(proposals, "MAX_PROPOSAL_QUEUE_BYTES", len(content))
     with pin_queue_directory(path) if pinned else nullcontext():
         path.write_bytes(content)
-        assert proposals.read_regular_queue_snapshot(path)[0] == content
+        assert proposals._read_legacy_queue_snapshot(path) == content
         path.write_bytes(content + b" ")
         with pytest.raises(ValueError, match="size limit"):
-            proposals.read_regular_queue_snapshot(path)
+            proposals._read_legacy_queue_snapshot(path)
         path.unlink()
         os.mkfifo(path)
         with pytest.raises(ValueError, match="regular file"):
-            proposals.read_regular_queue_snapshot(path)
+            proposals._read_legacy_queue_snapshot(path)
 
 
 @pytest.mark.parametrize("pinned", [False, True])
@@ -483,6 +476,6 @@ def test_legacy_hard_linked_regular_queue_remains_readable(tmp_path, pinned):
     other.write_bytes(content)
     os.link(other, path)
     with pin_queue_directory(path) if pinned else nullcontext():
-        assert proposals.read_regular_queue_snapshot(path)[0] == content
+        assert proposals._read_legacy_queue_snapshot(path) == content
     assert os.path.samefile(path, other)
     assert other.read_bytes() == content

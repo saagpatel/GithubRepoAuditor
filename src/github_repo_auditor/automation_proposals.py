@@ -15,7 +15,6 @@ status, so operator approvals and rejections are sticky.
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 import stat
@@ -184,8 +183,12 @@ def _verify_read_directory(path: Path) -> None:
         raise ValueError("Proposal output directory identity changed.") from error
 
 
-def read_regular_queue_snapshot(path: Path) -> tuple[bytes, tuple[int, int, str]]:
-    """Read one bounded regular file and verify it still names the same bytes."""
+def _read_legacy_queue_snapshot(path: Path) -> bytes:
+    """Read bounded legacy queue content with consistency checks.
+
+    This path-based read is not a protected read. It cannot establish safe
+    acquisition, exclusive ownership, write eligibility or execution authority.
+    """
     name, directory_fd = queue_location(path)
     try:
         named_before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
@@ -242,11 +245,7 @@ def read_regular_queue_snapshot(path: Path) -> tuple[bytes, tuple[int, int, str]
         if identity(before) != identity(after) or identity(after) != identity(named):
             raise ValueError("Proposal queue changed during reading.")
         _verify_read_directory(path)
-        return content, (
-            after.st_dev,
-            after.st_ino,
-            hashlib.sha256(content).hexdigest(),
-        )
+        return content
     finally:
         os.close(fd)
 
@@ -273,7 +272,7 @@ def parse_proposals_bytes(
 def load_proposals(path: Path) -> list[AutomationProposal]:
     """Load proposals from a bounded snapshot; a missing file returns []."""
     try:
-        payload, _ = read_regular_queue_snapshot(path)
+        payload = _read_legacy_queue_snapshot(path)
         return parse_proposals_bytes(payload, path=path)
     except _ProposalQueueMissing:
         return []
