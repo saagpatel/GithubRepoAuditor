@@ -453,13 +453,26 @@ def test_weekly_digest_and_burndown_agree_with_the_snapshot() -> None:
     )
     assert digest["headline"].endswith("blocking GitHub security findings.")
     assert all("security_admission_status" in item for item in posture["top_alerts"])
-    assert burndown["repos_touched"] == sum(
-        1
-        for p in snapshot["projects"]
-        if (p["security"]["open_high_critical"] or 0) > 0
+    assert burndown["repos_touched"] == len(
+        {repo for entry in burndown["entries"] for repo in entry["affected_repos"]}
     )
     assert all(
         entry["ghsa_id"].startswith("GHSA-DEMO-") for entry in burndown["entries"]
+    )
+
+
+def test_committed_demo_burndown_matches_emitted_repository_union() -> None:
+    generated = build_security_burndown(_snapshot())
+    committed = json.loads(
+        (DEMO_OUTPUT_DIR / "security-burndown-demo.json").read_text()
+    )
+    assert committed == generated
+    touched = {
+        repo for entry in committed["entries"] for repo in entry["affected_repos"]
+    }
+    assert committed["repos_touched"] == len(touched)
+    assert committed["total_repo_instances"] == sum(
+        len(entry["affected_repos"]) for entry in committed["entries"]
     )
 
 

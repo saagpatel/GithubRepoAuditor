@@ -1,7 +1,7 @@
 {
   "distinct_advisories": 3,
   "total_repo_instances": 12,
-  "repos_touched": 10,
+  "repos_touched": 6,
   "entries": [
     {
       "package": "demo-crypto-core",
