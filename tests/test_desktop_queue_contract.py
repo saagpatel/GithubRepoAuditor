@@ -231,6 +231,13 @@ def test_desktop_cli_preview_uses_pinned_working_directory(tmp_path, monkeypatch
         calls.append(True)
         return []
 
+    from github_repo_auditor.app import automation_proposals as handler
+
+    checkout = tmp_path / "checkout"
+    (checkout / "config").mkdir(parents=True)
+    catalog = checkout / "config" / "portfolio-catalog.yaml"
+    catalog.write_text("{}")
+    monkeypatch.setattr(handler, "_desktop_checkout_root", lambda: checkout)
     monkeypatch.setattr(
         portfolio_truth_reconcile,
         "build_portfolio_truth_snapshot",
@@ -240,7 +247,13 @@ def test_desktop_cli_preview_uses_pinned_working_directory(tmp_path, monkeypatch
     try:
         request(path, contract, "--execute-proposals")
         run_automation_proposals_mode(
-            SimpleNamespace(output_dir=".", execute_proposals=True, apply=False)
+            SimpleNamespace(
+                output_dir=".",
+                execute_proposals=True,
+                apply=False,
+                catalog=str(catalog),
+                config=str(checkout / "audit-config.yaml"),
+            )
         )
         assert calls == [True]
         assert path.read_bytes() == original
@@ -282,5 +295,85 @@ def test_cli_main_desktop_username_never_dispatches_server(tmp_path, monkeypatch
         with pytest.raises(SystemExit, match="Desktop preview refused"):
             cli.main()
         assert hashlib.sha256(path.read_bytes()).hexdigest() == contract["sha256"]
+    finally:
+        os.close(fd)
+
+
+def test_desktop_cli_preview_uses_checkout_config_not_output_config(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor import cli, desktop_refresh, portfolio_truth_reconcile
+    from github_repo_auditor.app import automation_proposals as handler
+
+    checkout = tmp_path / "checkout"
+    config = checkout / "config"
+    config.mkdir(parents=True)
+    catalog = config / "portfolio-catalog.yaml"
+    catalog.write_text("defaults: {}\ngroups: {}\nrepos: {}\n")
+    audit_config = checkout / "audit-config.yaml"
+    audit_config.write_text("{}")
+    (config / "project-registry-overrides.json").write_text(
+        json.dumps({"notion_title_aliases": {"Source Title": "Checkout Alias"}})
+    )
+    output = tmp_path / "output"
+    (output / "config").mkdir(parents=True)
+    (output / "config" / "portfolio-catalog.yaml").write_text("repos: {foreign: {}}")
+    (output / "config" / "project-registry-overrides.json").write_text(
+        json.dumps({"notion_title_aliases": {"Source Title": "Foreign Alias"}})
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    path, row, contract, fd = fixture_queue(output)
+    monkeypatch.chdir(output)
+    monkeypatch.setattr(handler, "_desktop_checkout_root", lambda: checkout)
+    monkeypatch.setattr(handler, "DEFAULT_PORTFOLIO_WORKSPACE", workspace)
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_sources.load_notion_project_context",
+        lambda config_dir: {"Source Title": {"portfolio_call": "fixture"}},
+    )
+    monkeypatch.setattr(
+        portfolio_truth_reconcile, "_cataloged_supplementary_projects", lambda **k: []
+    )
+    contexts = []
+    real_context = portfolio_truth_reconcile.build_materialization_context
+
+    def capture_context(**kwargs):
+        context = real_context(**kwargs)
+        contexts.append(context)
+        return context
+
+    monkeypatch.setattr(
+        portfolio_truth_reconcile, "build_materialization_context", capture_context
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_approved_proposals",
+        lambda **kwargs: [],
+    )
+    argv = [
+        "audit",
+        "example",
+        "--output-dir",
+        ".",
+        "--catalog",
+        str(catalog),
+        "--config",
+        str(audit_config),
+        "--execute-proposals",
+        "--desktop-queue-contract",
+        json.dumps(contract),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    try:
+        cli.main()
+        assert len(contexts) == 1
+        assert contexts[0].catalog_data["path"] == str(catalog)
+        assert "checkoutalias" in contexts[0].notion_context
+        assert "foreignalias" not in contexts[0].notion_context
+        assert desktop_refresh.desktop_config_dir() is None
+        catalog.unlink()
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit, match="Desktop preview refused"):
+            cli.main()
+        assert len(contexts) == 1
     finally:
         os.close(fd)

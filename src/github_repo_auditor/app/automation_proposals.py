@@ -6,12 +6,35 @@ loading and its approval/execution safety boundaries.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 from github_repo_auditor.cli_output import print_info, print_warning
 from github_repo_auditor.control_center_report_state import refresh_latest_report_state
 
 DEFAULT_PORTFOLIO_WORKSPACE = Path.home() / "Projects"
+
+
+def _desktop_checkout_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _desktop_preview_catalog(args) -> tuple[Path, Path]:
+    """Require the catalog and configuration locations owned by this checkout."""
+    checkout = _desktop_checkout_root()
+    config_dir = checkout / "config"
+    catalog = config_dir / "portfolio-catalog.yaml"
+    if (
+        not getattr(args, "catalog", None)
+        or not getattr(args, "config", None)
+        or Path(args.catalog) != catalog
+        or Path(args.config) != checkout / "audit-config.yaml"
+        or not catalog.is_file()
+        or catalog.resolve(strict=True) != catalog
+        or config_dir.resolve(strict=True) != config_dir
+    ):
+        raise ValueError("Verified checkout catalog and configuration are required.")
+    return catalog, config_dir
 
 
 def run_automation_proposals_mode(args) -> None:
@@ -176,12 +199,24 @@ def _run_automation_proposals_mode(args) -> None:
         legacy_registry_path = (
             Path(args.registry) if getattr(args, "registry", None) else registry_output
         )
-        build_result = build_portfolio_truth_snapshot(
-            workspace_root=workspace_root,
-            catalog_path=catalog_path if catalog_path.exists() else None,
-            legacy_registry_path=legacy_registry_path,
-            include_notion=True,
-        )
+        if active_contract() is not None:
+            from github_repo_auditor.desktop_refresh import desktop_checkout_config
+
+            catalog_path, config_dir = _desktop_preview_catalog(args)
+            config_scope = desktop_checkout_config(config_dir)
+        else:
+            config_scope = nullcontext()
+        with config_scope:
+            build_result = build_portfolio_truth_snapshot(
+                workspace_root=workspace_root,
+                catalog_path=(
+                    catalog_path
+                    if active_contract() is not None or catalog_path.exists()
+                    else None
+                ),
+                legacy_registry_path=legacy_registry_path,
+                include_notion=True,
+            )
         apply = bool(getattr(args, "apply", False))
         try:
             results = execute_approved_proposals(

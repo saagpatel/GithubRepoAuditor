@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from contextvars import ContextVar
 from collections.abc import Callable
@@ -55,6 +56,16 @@ _DESKTOP_CONFIG: ContextVar[Path | None] = ContextVar(
 def desktop_config_dir() -> Path | None:
     """Return the checkout configuration only during a desktop refresh."""
     return _DESKTOP_CONFIG.get()
+
+
+@contextmanager
+def desktop_checkout_config(config_dir: Path):
+    """Scope checkout configuration to a desktop operation and restore it on exit."""
+    token = _DESKTOP_CONFIG.set(config_dir)
+    try:
+        yield
+    finally:
+        _DESKTOP_CONFIG.reset(token)
 
 
 def desktop_staging_active() -> bool:
