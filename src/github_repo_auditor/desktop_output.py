@@ -222,10 +222,21 @@ def preflight_desktop_files(
             fcntl.flock(parent, fcntl.LOCK_UN)
 
 
-def _verify_inputs(parent: int, inputs: dict[str, tuple[int, str]]) -> None:
+def _verify_inputs(
+    parent: int,
+    inputs: dict[str, tuple[int, str]],
+    source_mtimes: dict[str, int] | None = None,
+) -> None:
     """Recheck borrowed inputs while holding the same lock as publication."""
     _validate_names(inputs, inputs=True)
+    if source_mtimes is not None and set(source_mtimes) != set(inputs):
+        raise ValueError("Invalid desktop input timestamps.")
     for name, (handle, digest) in inputs.items():
+        if (
+            source_mtimes is not None
+            and os.fstat(handle).st_mtime_ns != source_mtimes[name]
+        ):
+            raise ValueError("Desktop input timestamps changed during refresh.")
         _verify_handle(parent, name, handle)
         before = _identity(os.fstat(handle))
         if _digest(handle) != digest or _identity(os.fstat(handle)) != before:
@@ -240,6 +251,7 @@ def publish_desktop_files(
     expected: dict[str, str | None],
     handles: dict[str, int | None],
     inputs: dict[str, tuple[int, str]] | None = None,
+    source_mtimes: dict[str, int] | None = None,
 ) -> None:
     """Publish only new files. Existing outputs require manual handling.
 
@@ -262,7 +274,7 @@ def publish_desktop_files(
     with pinned_output(output_fd, identity) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
         try:
-            _verify_inputs(parent, inputs or {})
+            _verify_inputs(parent, inputs or {}, source_mtimes)
             retained = _retained_size(parent)
             if retained + sum(map(len, files.values())) > _LIMIT:
                 raise ValueError("Desktop retention limit requires manual cleanup.")
@@ -314,7 +326,7 @@ def publish_desktop_files(
                             os.close(fd)
                         staged[leaf] = stage
                     os.fsync(transaction)
-                    _verify_inputs(parent, inputs or {})
+                    _verify_inputs(parent, inputs or {}, source_mtimes)
                     for leaf, stage in staged.items():
                         _verify_handle(parent, leaf, None)
                         _record(

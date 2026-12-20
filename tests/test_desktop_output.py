@@ -178,3 +178,31 @@ def test_unsupported_platform_refuses_even_a_valid_new_file(directory, monkeypat
         )
     assert not (path / "new.json").exists()
     assert not list(path.glob(".desktop-refresh-*"))
+
+
+def test_input_mtime_change_blocks_publication(directory):
+    path, parent, identity = directory
+    file = path / "audit-report-example-a.json"
+    file.write_bytes(b"{}")
+    handle = os.open(file, os.O_RDONLY)
+    try:
+        stamp = os.fstat(handle).st_mtime_ns
+        digest = hashlib.sha256(b"{}").hexdigest()
+        inputs = {file.name: (handle, digest)}
+        output._verify_inputs(parent, inputs, {file.name: stamp})
+        os.utime(file, ns=(stamp + 1_000_000_000, stamp + 1_000_000_000))
+        with pytest.raises(ValueError, match="timestamps changed"):
+            output._verify_inputs(parent, inputs, {file.name: stamp})
+        with pytest.raises(ValueError, match="timestamps changed"):
+            output.publish_desktop_files(
+                parent,
+                identity,
+                {"new.json": b"{}"},
+                {"new.json": None},
+                {"new.json": None},
+                inputs,
+                {file.name: stamp},
+            )
+        assert not (path / "new.json").exists()
+    finally:
+        os.close(handle)

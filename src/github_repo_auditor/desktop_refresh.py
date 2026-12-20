@@ -160,7 +160,17 @@ def _run_locked(fd, identity, handles, username, mode):
         read_desktop_files,
     )
 
+    # Preserve the metadata used by latest_audit_report_path. Capture it from
+    # the borrowed handles and verify it again under the publication lock.
+    source_mtimes = {
+        name: os.fstat(handle).st_mtime_ns for name, handle in handles.items()
+    }
     initial, expected = read_desktop_files(fd, identity, handles)
+    if any(
+        os.fstat(handles[name]).st_mtime_ns != stamp
+        for name, stamp in source_mtimes.items()
+    ):
+        raise ValueError("Desktop input timestamps changed during refresh.")
     # The truth publisher requires compatibility targets inside its
     # workspace. Keep all staging files in a private directory there.
     workspace = Path.home() / "Projects"
@@ -168,6 +178,10 @@ def _run_locked(fd, identity, handles, username, mode):
         stage = Path(tmp)
         for name, data in initial.items():
             (stage / name).write_bytes(data)
+            # Audit report selection uses nanosecond mtime and filename.
+            # Writing the staged copy must retain the source ordering.
+            stamp = source_mtimes[name]
+            os.utime(stage / name, ns=(stamp, stamp))
         # The process cwd remains the selected output, never the checkout.
         checkout = Path(__file__).resolve().parents[2]
         profile = [
@@ -251,4 +265,5 @@ def _run_locked(fd, identity, handles, username, mode):
                 prior,
                 {name: handles.get(name) for name in files},
                 {name: (handle, expected[name]) for name, handle in handles.items()},
+                source_mtimes,
             )

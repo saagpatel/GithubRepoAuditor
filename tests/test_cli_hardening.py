@@ -1988,8 +1988,9 @@ def test_regenerate_outputs_from_latest_report_uses_existing_json(
     assert captured["client"] is None
 
 
+@pytest.mark.parametrize("desktop", [False, True])
 def test_write_report_outputs_forwards_analyst_view_args(
-    monkeypatch, tmp_path, sample_metadata
+    monkeypatch, tmp_path, sample_metadata, desktop
 ):
     args = _make_args(
         username="testuser",
@@ -2016,6 +2017,23 @@ def test_write_report_outputs_forwards_analyst_view_args(
         "github_repo_auditor.history.load_repo_score_history", lambda: {}
     )
     monkeypatch.setattr("github_repo_auditor.history.find_previous", lambda *_: None)
+    if desktop:
+        monkeypatch.chdir(tmp_path)
+        history = tmp_path / "output" / "history"
+        history.mkdir(parents=True)
+        (history / "audit-report-unrelated.json").write_text(
+            '{"average_score": 99, "audits": [{"metadata": {"name": "unrelated"}, "overall_score": 99}]}'
+        )
+
+        def forbidden(*_):
+            raise AssertionError("Desktop staging read unverified history")
+
+        monkeypatch.setattr(
+            "github_repo_auditor.desktop_refresh.desktop_staging_active", lambda: True
+        )
+        for name in ("find_previous", "load_trend_data", "load_repo_score_history"):
+            monkeypatch.setattr("github_repo_auditor.history." + name, forbidden)
+
     monkeypatch.setattr(
         "github_repo_auditor.history.save_fingerprints", lambda *_: None
     )
@@ -2051,6 +2069,11 @@ def test_write_report_outputs_forwards_analyst_view_args(
     )
 
     outputs = run_audit._write_report_outputs(report, args, tmp_path)
+
+    if desktop:
+        assert excel_calls["trend_data"] == []
+        assert excel_calls["score_history"] == {}
+        assert excel_calls["diff_data"] is None
 
     assert html_calls["portfolio_profile"] == "shipping"
     assert html_calls["collection"] == "showcase"

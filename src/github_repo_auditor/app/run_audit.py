@@ -1080,7 +1080,11 @@ def _write_report_outputs(
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
 
-    if diff_source is None and write_json:
+    from github_repo_auditor.desktop_refresh import desktop_staging_active
+
+    # Desktop staging accepts verified flat inputs only. The ordinary history
+    # directory is relative to the caller's working directory and is unverified.
+    if diff_source is None and write_json and not desktop_staging_active():
         diff_source = find_previous(json_path.name)
 
     diff_dict = None
@@ -1125,8 +1129,8 @@ def _write_report_outputs(
     if write_json:
         json_path = write_json_report(report, output_dir)
 
-    trend_data = load_trend_data()
-    score_history = load_repo_score_history()
+    trend_data = [] if desktop_staging_active() else load_trend_data()
+    score_history = {} if desktop_staging_active() else load_repo_score_history()
     workbook_start = perf_counter()
     excel_path = export_excel(
         json_path,
@@ -1147,8 +1151,6 @@ def _write_report_outputs(
     md_path = write_markdown_report(report, output_dir, diff_data=diff_dict)
     pcc_path = write_pcc_export(report, output_dir)
     raw_path = write_raw_metadata(report, output_dir)
-    from github_repo_auditor.desktop_refresh import desktop_staging_active
-
     warehouse_report = (
         Path.cwd() / json_path.name if desktop_staging_active() else json_path
     )

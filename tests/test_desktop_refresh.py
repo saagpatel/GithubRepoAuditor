@@ -122,7 +122,8 @@ def test_full_stages_all_commands_before_publishing(refresh):
             checkout / "audit-config.yaml"
         )
     assert len(published) == 1
-    _, _, files, expected, handles, inputs = published[0]
+    _, _, files, expected, handles, inputs, mtimes = published[0]
+    assert set(mtimes) == desktop_refresh._SECURITY_INPUTS
     assert set(inputs) == desktop_refresh._SECURITY_INPUTS
     assert set(files) == {
         "ghas-alerts-example-2026-01-01.json",
@@ -215,3 +216,48 @@ def test_collector_in_progress_and_missing_handles_block_staging(refresh):
     with pytest.raises(ValueError, match="verified file handles"):
         desktop_refresh.run_desktop_refresh(args("fast")[:-2])
     assert not calls and not published
+
+
+def test_full_refresh_preserves_verified_report_mtime_order(refresh, monkeypatch):
+    from github_repo_auditor.portfolio_truth_status import latest_audit_report_path
+
+    output, _, _, args, _, published = refresh
+    older = "audit-report-example-2025-01-01.json"
+    newer = "audit-report-example-2025-01-02.json"
+    # Deliberately invert filename and handle order relative to source mtime.
+    (output / older).write_text('{"source":"newer"}')
+    (output / newer).write_text('{"source":"older"}')
+    os.utime(output / older, ns=(2_000_000_000, 2_000_000_000))
+    os.utime(output / newer, ns=(1_000_000_000, 1_000_000_000))
+    original = cli.main
+    selected = []
+
+    def inspect_stage():
+        stage = Path(sys.argv[sys.argv.index("--output-dir") + 1])
+        if sys.argv[1] == "report":
+            selected.append(
+                latest_audit_report_path(output_dir=stage, username="example").name
+            )
+        original()
+
+    monkeypatch.setattr(cli, "main", inspect_stage)
+    with (output / newer).open("rb") as old, (output / older).open("rb") as new:
+        desktop_refresh.run_desktop_refresh(
+            args("full", {newer: old.fileno(), older: new.fileno()})
+        )
+    assert selected == [older]
+    assert len(published) == 1
+    assert published[0][6][older] == 2_000_000_000
+
+
+def test_report_selection_breaks_equal_mtime_ties_by_name(tmp_path):
+    from github_repo_auditor.portfolio_truth_status import latest_audit_report_path
+
+    for name in ("audit-report-example-a.json", "audit-report-example-z.json"):
+        path = tmp_path / name
+        path.write_text("{}")
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+    assert (
+        latest_audit_report_path(output_dir=tmp_path, username="example").name
+        == "audit-report-example-z.json"
+    )
