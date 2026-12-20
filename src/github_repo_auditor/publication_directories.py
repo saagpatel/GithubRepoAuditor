@@ -53,6 +53,25 @@ class PublicationDirectories:
 
 
 @contextmanager
+def _entry_directory(recovery_directory: Path) -> Iterator[tuple[int, Path]]:
+    """Pin the working directory before consuming the caller's path iterable."""
+    try:
+        fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise PublicationDirectoryError(recovery_directory, exc) from exc
+    try:
+        try:
+            cwd = Path.cwd()
+            if not os.path.samestat(os.fstat(fd), cwd.stat()):
+                raise OSError("Working directory changed while binding.")
+        except OSError as exc:
+            raise PublicationDirectoryError(recovery_directory, exc) from exc
+        yield fd, cwd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def locked_publication_directories(
     paths: Iterable[Path], *, recovery_directory: Path
 ) -> Iterator[PublicationDirectories]:
@@ -62,19 +81,10 @@ def locked_publication_directories(
     directory even if a path is subsequently redirected. The caller owns no
     descriptors and must not use them after leaving this scope.
     """
-    with ExitStack() as resources:
-        # Capture the directory object before consuming an arbitrary iterable.
-        # A pathname alone cannot retain the entry directory across a rename.
-        try:
-            cwd_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
-            resources.callback(os.close, cwd_fd)
-            cwd = Path.cwd()
-            cwd_info = os.fstat(cwd_fd)
-            cwd_named = cwd.stat()
-            if not os.path.samestat(cwd_info, cwd_named):
-                raise OSError("Working directory changed while binding.")
-        except OSError as exc:
-            raise PublicationDirectoryError(recovery_directory, exc) from exc
+    with (
+        _entry_directory(recovery_directory) as (cwd_fd, cwd),
+        ExitStack() as resources,
+    ):
         # Keep relative and absolute spellings distinct. Relative paths are
         # opened against cwd_fd even if cwd has since been renamed or changed.
         keys = set(paths)
