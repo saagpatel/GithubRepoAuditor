@@ -188,12 +188,24 @@ def read_regular_queue_snapshot(path: Path) -> tuple[bytes, tuple[int, int, str]
     """Read one bounded regular file and verify it still names the same bytes."""
     name, directory_fd = queue_location(path)
     try:
-        fd = os.open(
-            name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd
-        )
+        named_before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
     except FileNotFoundError as error:
         _verify_read_directory(path)
         raise _ProposalQueueMissing(str(path)) from error
+    if stat.S_ISLNK(named_before.st_mode):
+        raise ValueError("Proposal queue must not be a symbolic link.")
+    if not stat.S_ISREG(named_before.st_mode):
+        raise ValueError("Proposal queue must be a regular file.")
+    if named_before.st_size > MAX_PROPOSAL_QUEUE_BYTES:
+        raise ValueError("Proposal queue exceeds the size limit.")
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY,
+            dir_fd=directory_fd,
+        )
+    except FileNotFoundError as error:
+        raise ValueError("Proposal queue changed during reading.") from error
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise ValueError("Proposal queue must not be a symbolic link.") from error
@@ -212,6 +224,8 @@ def read_regular_queue_snapshot(path: Path) -> tuple[bytes, tuple[int, int, str]
 
     try:
         before = os.fstat(fd)
+        if identity(named_before) != identity(before):
+            raise ValueError("Proposal queue changed during reading.")
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("Proposal queue must be a regular file.")
         if before.st_size > MAX_PROPOSAL_QUEUE_BYTES:

@@ -99,9 +99,14 @@ def test_queue_replaced_during_read_is_rejected(tmp_path, monkeypatch):
     replacement.write_bytes(b'{"proposals":[]}')
     original_stat = os.stat
 
+    calls = 0
+
     def replace_before_named_stat(name, *args, **kwargs):
+        nonlocal calls
         if name == path:
-            os.replace(replacement, path)
+            calls += 1
+            if calls == 2:
+                os.replace(replacement, path)
         return original_stat(name, *args, **kwargs)
 
     with monkeypatch.context() as patch:
@@ -399,3 +404,85 @@ def test_cli_execution_does_not_handle_unrelated_errors(
                 execute_proposals=True,
             )
         )
+
+
+@pytest.mark.parametrize("kind", ["fifo", "directory", "symlink", "oversized"])
+def test_invalid_queue_is_rejected_before_opening_leaf(tmp_path, monkeypatch, kind):
+    path = tmp_path / "queue.json"
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "symlink":
+        path.symlink_to(tmp_path / "missing")
+    else:
+        path.write_bytes(b"x" * 9)
+        monkeypatch.setattr(proposals, "MAX_PROPOSAL_QUEUE_BYTES", 8)
+
+    def unexpected_open(*_, **__):
+        pytest.fail("An invalid queue must be rejected before opening the leaf.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(proposals.os, "open", unexpected_open)
+        with pytest.raises(ValueError):
+            proposals.load_proposals(path)
+
+
+def test_queue_replaced_between_stat_and_open_is_rejected(tmp_path, monkeypatch):
+    path = tmp_path / "queue.json"
+    replacement = tmp_path / "replacement.json"
+    path.write_bytes(b'{"proposals":[]}')
+    replacement.write_bytes(b'{"proposals":[]}')
+    original_open = os.open
+
+    def replace_before_open(name, flags, **kwargs):
+        if name == path:
+            assert flags & os.O_NONBLOCK
+            assert flags & os.O_NOFOLLOW
+            assert flags & os.O_NOCTTY
+            os.replace(replacement, path)
+        return original_open(name, flags, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(proposals.os, "open", replace_before_open)
+        with pytest.raises(ValueError, match="changed during reading"):
+            proposals.load_proposals(path)
+    assert path.read_bytes() == b'{"proposals":[]}'
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_queue_snapshot_bounds_with_and_without_pin(tmp_path, monkeypatch, pinned):
+    from contextlib import nullcontext
+
+    from github_repo_auditor.queue_directory import pin_queue_directory
+
+    path = tmp_path.resolve() / "pending-proposals.json"
+    content = b'{"proposals":[]}'
+    monkeypatch.setattr(proposals, "MAX_PROPOSAL_QUEUE_BYTES", len(content))
+    with pin_queue_directory(path) if pinned else nullcontext():
+        path.write_bytes(content)
+        assert proposals.read_regular_queue_snapshot(path)[0] == content
+        path.write_bytes(content + b" ")
+        with pytest.raises(ValueError, match="size limit"):
+            proposals.read_regular_queue_snapshot(path)
+        path.unlink()
+        os.mkfifo(path)
+        with pytest.raises(ValueError, match="regular file"):
+            proposals.read_regular_queue_snapshot(path)
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_legacy_hard_linked_regular_queue_remains_readable(tmp_path, pinned):
+    from contextlib import nullcontext
+
+    from github_repo_auditor.queue_directory import pin_queue_directory
+
+    path = tmp_path.resolve() / "pending-proposals.json"
+    other = tmp_path / "legacy.json"
+    content = b'{"proposals":[]}'
+    other.write_bytes(content)
+    os.link(other, path)
+    with pin_queue_directory(path) if pinned else nullcontext():
+        assert proposals.read_regular_queue_snapshot(path)[0] == content
+    assert os.path.samefile(path, other)
+    assert other.read_bytes() == content

@@ -540,8 +540,11 @@ There is also a longer operator guide in [docs/operator-troubleshooting.md](docs
 The local proposal queue is limited to 16 MiB of UTF-8 JSON. Reads reject
 nonregular files, symbolic links, duplicate JSON keys or proposal IDs, and
 non-finite numbers. A missing queue is treated as empty. Saving validates the
-serialized queue against the same limits before creating or writing files.
-Reading an approval in a queue does not establish execution authority.
+serialized queue content against the same limits before creating or writing
+files. A successful read may include a hard-linked regular file and does not
+prove exclusive ownership or write eligibility. Save prevalidation checks
+content only. Reading an approval in a queue does not establish execution
+authority.
 
 ## Proof Packages
 
