@@ -1880,6 +1880,13 @@ def test_unbound_writes_cannot_modify_vault_or_aliases(
     tmp_path, monkeypatch, replacement_backend
 ):
     monkeypatch.chdir(tmp_path)
+    ordinary = tmp_path / "ordinary"
+    source = tmp_path / "source"
+    source.write_bytes(b"replacement")
+    refresh.write_refresh_text(ordinary, "ordinary")
+    refresh.publication_replace(source, ordinary)
+    assert ordinary.read_bytes() == b"replacement"
+    assert not source.exists()
     with refresh.pin_refresh_directory(identity(tmp_path)):
         stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
     source = tmp_path / "source"
@@ -1902,10 +1909,11 @@ def test_unbound_writes_cannot_modify_vault_or_aliases(
         alias.unlink()
         assert protected.read_bytes() == original
         assert source.read_bytes() == b"replacement"
-    ordinary = tmp_path / "ordinary"
-    refresh.write_refresh_text(ordinary, "ordinary")
-    refresh.publication_replace(source, ordinary)
-    assert ordinary.read_bytes() == b"replacement"
+
+    fresh = tmp_path / "fresh"
+    refresh.publication_replace(source, fresh)
+    assert fresh.read_bytes() == b"replacement"
+    assert not source.exists()
 
 
 @pytest.mark.parametrize("directory", ["vault", "slot"])
@@ -2747,3 +2755,122 @@ def test_racing_oversized_payload_is_preserved_and_blocks_future_writes(
     assert list(vault().iterdir()) == slots
     assert (slots[0] / "payload").read_bytes() == large
     assert not Path("unrelated").exists()
+
+
+def test_unbound_existing_replace_retains_both_files(tmp_path, replacement_backend):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"new")
+    target.write_bytes(b"old")
+    target.chmod(0o640)
+    refresh.publication_replace(source, target)
+    assert target.read_bytes() == b"new"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    assert not source.exists()
+    assert sorted(p.read_bytes() for p in vault().glob("*/payload")) == [b"new", b"old"]
+    assert len(list(vault().glob("*/complete.json"))) == 2
+
+
+def test_unbound_new_replace_never_clobbers_racing_target(
+    tmp_path, monkeypatch, replacement_backend
+):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"new")
+    move = refresh._move_unbound_no_clobber
+
+    def race(*args):
+        target.write_bytes(b"operator")
+        return move(*args)
+
+    monkeypatch.setattr(refresh, "_move_unbound_no_clobber", race)
+    with pytest.raises(FileExistsError):
+        refresh.publication_replace(source, target)
+    assert source.read_bytes() == b"new"
+    assert target.read_bytes() == b"operator"
+
+
+@pytest.mark.parametrize("after_install", [False, True])
+def test_existing_text_checks_requested_alias(
+    tmp_path, monkeypatch, replacement_backend, after_install
+):
+    first, second, alias = (tmp_path / n for n in ("first", "second", "alias"))
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    alias.symlink_to(first)
+
+    def redirect():
+        alias.unlink()
+        alias.symlink_to(second)
+
+    if after_install:
+        publish = refresh.publication_replace
+
+        def change_after(*args, **kwargs):
+            result = publish(*args, **kwargs)
+            redirect()
+            return result
+
+        monkeypatch.setattr(refresh, "publication_replace", change_after)
+    else:
+        reserve = refresh._new_retention_slot
+
+        def change_before(*args, **kwargs):
+            result = reserve(*args, **kwargs)
+            redirect()
+            return result
+
+        monkeypatch.setattr(refresh, "_new_retention_slot", change_before)
+    error = refresh.RefreshOutputUncertain if after_install else ValueError
+    with pytest.raises(error):
+        refresh.write_refresh_text(alias, "candidate")
+    assert first.read_bytes() == (b"candidate" if after_install else b"first")
+    assert second.read_bytes() == b"second"
+
+
+@pytest.mark.parametrize("source_selected", [False, True])
+def test_stage_uses_frozen_metadata_after_admission(
+    tmp_path, monkeypatch, replacement_backend, source_selected
+):
+    monkeypatch.chdir(tmp_path)
+    target, source = Path("target"), Path("source")
+    target.write_bytes(b"old")
+    source.write_bytes(b"source")
+    key = b"com.example.ghra-test" if sys.platform == "darwin" else b"user.ghra-test"
+    selected = source if source_selected else target
+    _set_test_attribute(selected, key, b"before")
+    reserve = refresh._new_retention_slot
+
+    def change_after_capture(*args, **kwargs):
+        _set_test_attribute(selected, key, b"after" * 100)
+        return reserve(*args, **kwargs)
+
+    monkeypatch.setattr(refresh, "_new_retention_slot", change_after_capture)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises((OSError, ValueError)):
+            refresh.stage_refresh_bytes(
+                target,
+                b"candidate",
+                metadata_source=source if source_selected else None,
+            )
+    payloads = list(vault().glob("*/payload"))
+    assert len(payloads) == 1
+    from github_repo_auditor import replacement_metadata as metadata
+
+    fd = os.open(payloads[0], os.O_RDONLY)
+    try:
+        attrs = metadata._darwin_xattrs(ctypes.CDLL(None, use_errno=True), fd)
+        assert attrs[key] == b"before"
+    finally:
+        os.close(fd)
+    assert target.read_bytes() == b"old"
+
+
+def test_fresh_unbound_text_in_home_with_existing_vault(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        refresh.publication_replace(stage, Path("target"))
+    home = refresh._retention_home()
+    refresh.write_refresh_text(home / "report", "new")
+    assert (home / "report").read_bytes() == b"new"

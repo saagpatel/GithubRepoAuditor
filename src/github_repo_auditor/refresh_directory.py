@@ -11,6 +11,7 @@ import json
 import fcntl
 import ctypes
 import sys
+import struct
 import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -470,13 +471,13 @@ def require_refresh_directory() -> None:
 
 
 @contextmanager
-def _pin_detached_text_output(parent: Path, fd: int):
+def _pin_detached_text_output(parent: Path, fd: int, *, inspection=False):
     """Borrow a checked parent for a single unbound text publication without chdir."""
     if _REFRESH.get() is not None:
         raise ValueError("A detached text output cannot replace an active refresh.")
     identity = _descriptor_identity(fd)
     stages = {}
-    vault = {}
+    vault = {"inspection": inspection}
     tokens = (
         (_DETACHED_OUTPUT, _DETACHED_OUTPUT.set(True)),
         (_REFRESH, _REFRESH.set((parent, fd, identity))),
@@ -656,7 +657,7 @@ def _guard_unbound_pending_target(path: Path, parent_fd: int) -> None:
     except FileNotFoundError:
         return
     parent = path.parent.resolve(strict=True)
-    with _pin_detached_text_output(parent, parent_fd):
+    with _pin_detached_text_output(parent, parent_fd, inspection=True):
         _retention_vault(require_existing=True)
         _require_target_unencumbered(Path(path.name))
 
@@ -683,6 +684,9 @@ def _retention_vault(*, require_existing=False):
     checkout = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
     if checkout:
         excluded.append(Path(checkout))
+    if state.get("inspection"):
+        require_existing = True
+        excluded = []
     for path in excluded:
         if not path.is_absolute() or path.resolve(strict=True) != path:
             raise ValueError(
@@ -737,10 +741,14 @@ def _retention_vault(*, require_existing=False):
                     )
             finally:
                 os.close(existing_root)
-        if os.fstat(home_fd).st_dev != os.fstat(output[1]).st_dev:
+        if (
+            not state.get("inspection")
+            and os.fstat(home_fd).st_dev != os.fstat(output[1]).st_dev
+        ):
             raise ValueError("Private retention must share the output volume.")
         if (
-            workspace is not None
+            not state.get("inspection")
+            and workspace is not None
             and os.fstat(home_fd).st_dev != os.fstat(workspace[1]).st_dev
         ):
             raise ValueError("Private retention must share the workspace volume.")
@@ -1413,6 +1421,8 @@ def _new_retention_slot(
     destination_metadata: int = 0,
 ) -> Path:
     """Reserve capacity before creating any publication payload."""
+    if (_VAULT.get() or {}).get("inspection"):
+        raise ValueError("Read-only retention inspection cannot reserve a slot.")
     sizes = (incoming_size, incoming_metadata, destination_size, destination_metadata)
     reserve = _RETENTION_OVERHEAD + sum(sizes)
     if min(sizes) < 0 or reserve > RETENTION_MAX_BYTES:
@@ -1975,13 +1985,123 @@ def _require_output_destination(path: Path) -> None:
     publication_location(path)
 
 
+def _frozen_access_fingerprint(info, acl, attrs):
+    digest = hashlib.sha256(b"ghra-access-metadata-v2\0")
+    digest.update(
+        struct.pack(">QQQ", info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+    )
+    values = [b"0" if acl is None else b"1" + acl]
+    for key, value in attrs:
+        values.extend((key, value))
+    for value in values:
+        digest.update(len(value).to_bytes(8, "big"))
+        digest.update(value)
+    return digest.hexdigest()
+
+
+def _freeze_replacement_metadata(path: Path):
+    """Capture bounded access-control bytes from one verified writable file."""
+    from github_repo_auditor.replacement_metadata import (
+        ReplacementMetadata,
+        _darwin_acl_bytes,
+        _darwin_xattrs,
+        _identity,
+        _require_replaceable,
+        access_metadata_fingerprint,
+    )
+
+    name, parent = publication_location(path)
+    if parent is None:
+        raise ValueError("A pinned publication directory is required.")
+    try:
+        fd = os.open(name, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        _require_replaceable(info, fd)
+        libc = ctypes.CDLL(None, use_errno=True)
+        acl = _darwin_acl_bytes(libc, fd)
+        attrs = tuple(sorted(_darwin_xattrs(libc, fd).items()))
+        access = _frozen_access_fingerprint(info, acl, attrs)
+        if access_metadata_fingerprint(fd) != access:
+            raise ValueError("Publication metadata changed while capturing.")
+        if _identity(os.fstat(fd)) != _identity(info) or _identity(
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+        ) != _identity(info):
+            raise ValueError("Publication metadata changed while capturing.")
+        return ReplacementMetadata(_identity(info), access), acl, attrs
+    finally:
+        os.close(fd)
+
+
+def _frozen_metadata_size(snapshot) -> int:
+    if snapshot is None:
+        return 0
+    _, acl, attrs = snapshot
+    return len(acl or b"") + sum(len(key) + len(value) for key, value in attrs)
+
+
+def _apply_frozen_metadata(fd: int, snapshot) -> None:
+    """Apply only the captured metadata, then verify the resulting controls."""
+    from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
+
+    metadata, acl, attrs = snapshot
+    _, _, uid, gid, mode, *_ = metadata.identity
+    current = os.fstat(fd)
+    if (current.st_uid, current.st_gid) != (uid, gid):
+        os.fchown(fd, uid, gid)
+    os.fchmod(fd, stat.S_IMODE(mode))
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        if acl is not None:
+            copy = libc.acl_copy_int
+            copy.argtypes = (ctypes.c_void_p,)
+            copy.restype = ctypes.c_void_p
+            buffer = ctypes.create_string_buffer(acl)
+            native = copy(buffer)
+            if not native:
+                raise OSError(ctypes.get_errno(), "Could not restore frozen ACL.")
+            try:
+                setter = libc.acl_set_fd_np
+                setter.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+                setter.restype = ctypes.c_int
+                if setter(fd, native, 0x100):
+                    raise OSError(ctypes.get_errno(), "Could not restore frozen ACL.")
+            finally:
+                libc.acl_free.argtypes = (ctypes.c_void_p,)
+                libc.acl_free(native)
+        setter = libc.fsetxattr
+        setter.argtypes = (
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        )
+        setter.restype = ctypes.c_int
+        for key, value in attrs:
+            buffer = ctypes.create_string_buffer(value)
+            if setter(fd, key, buffer, len(value), 0, 0):
+                raise OSError(ctypes.get_errno(), "Could not restore frozen attribute.")
+    else:
+        # The verified backend rejects non-Darwin platforms. This branch permits
+        # isolated tests to exercise the same frozen-byte contract.
+        if acl is not None:
+            raise OSError("Cannot restore frozen ACL on this platform.")
+        for key, value in attrs:
+            os.setxattr(fd, key, value)
+    if access_metadata_fingerprint(fd) != metadata.access:
+        raise OSError("Could not preserve frozen file access controls.")
+
+
 def stage_refresh_bytes(
     target: Path, content: bytes, *, metadata_source: Path | None = None
 ) -> Path:
     """Stage bytes in bounded private retention; failures preserve partial state."""
     from github_repo_auditor.replacement_metadata import (
         require_verified_replacement_support,
-        copy_replacement_metadata,
         verify_replacement_metadata,
         access_metadata_fingerprint,
         require_writable_regular_file,
@@ -2005,13 +2125,20 @@ def stage_refresh_bytes(
         if not info.st_mode & stat.S_IWUSR:
             raise PermissionError("Publication metadata source is read-only.")
         require_writable_regular_file(source_name, dir_fd=source_fd)
-    target_size, target_metadata_size = (
-        _retained_path_sizes(target) if destination else (0, 0)
+    target_snapshot = _freeze_replacement_metadata(target) if destination else None
+    source_snapshot = (
+        _freeze_replacement_metadata(metadata_source)
+        if metadata_source is not None
+        else None
     )
-    if metadata_source is not None:
-        _, incoming_metadata_size = _retained_path_sizes(metadata_source)
-    else:
-        incoming_metadata_size = target_metadata_size
+    if metadata_source is not None and source_snapshot is None:
+        raise OSError("Publication backup metadata is unavailable.")
+    target_size = _retained_path_sizes(target)[0] if destination else 0
+    target_metadata_size = _frozen_metadata_size(target_snapshot)
+    selected_snapshot = (
+        source_snapshot if metadata_source is not None else target_snapshot
+    )
+    incoming_metadata_size = _frozen_metadata_size(selected_snapshot)
     digest = hashlib.sha256(content).hexdigest()
     staged = _new_retention_slot(
         target,
@@ -2036,15 +2163,12 @@ def stage_refresh_bytes(
         with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(content)
             stream.flush()
-        target_metadata = copy_replacement_metadata(name, fd, dir_fd=parent_fd)
-        source_metadata = None
+        target_metadata = target_snapshot[0] if target_snapshot is not None else None
+        source_metadata = source_snapshot[0] if source_snapshot is not None else None
+        if selected_snapshot is not None:
+            _apply_frozen_metadata(fd, selected_snapshot)
         if metadata_source is not None:
             source_name, source_fd = publication_location(metadata_source)
-            source_metadata = copy_replacement_metadata(
-                source_name, fd, dir_fd=source_fd
-            )
-            if source_metadata is None:
-                raise OSError("Publication backup metadata is unavailable.")
             verify_replacement_metadata(source_name, source_metadata, dir_fd=source_fd)
         os.fsync(fd)
         os.fsync(private_fd)
@@ -2101,7 +2225,9 @@ def stage_refresh_bytes(
             os.close(fd)
 
 
-def _move_new_text_stage(parent_fd: int, stage: str, name: str) -> None:
+def _move_unbound_no_clobber(
+    source_fd: int, stage: str, target_fd: int, name: str
+) -> None:
     """Move a new file atomically without replacing an existing destination."""
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform == "darwin":
@@ -2122,9 +2248,13 @@ def _move_new_text_stage(parent_fd: int, stage: str, name: str) -> None:
         ctypes.c_uint,
     )
     rename.restype = ctypes.c_int
-    if rename(parent_fd, os.fsencode(stage), parent_fd, os.fsencode(name), flag):
+    if rename(source_fd, os.fsencode(stage), target_fd, os.fsencode(name), flag):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
+
+
+def _move_new_text_stage(parent_fd: int, stage: str, name: str) -> None:
+    _move_unbound_no_clobber(parent_fd, stage, parent_fd, name)
 
 
 def _create_unbound_text(
@@ -2244,6 +2374,14 @@ def _require_private_new_text(fd: int) -> None:
         raise OSError("Private text file changed during access verification.")
 
 
+def _verify_requested_parent(requested: Path, resolved: Path, parent_fd: int) -> None:
+    """Re-resolve the original spelling against the held physical parent."""
+    if requested.resolve(strict=False) != resolved or not os.path.samestat(
+        os.fstat(parent_fd), os.stat(resolved.parent, follow_symlinks=False)
+    ):
+        raise ValueError("Text publication parent changed.")
+
+
 def write_refresh_text(path: Path, content: str) -> None:
     """Publish text atomically, retaining existing files before replacement."""
     if _REFRESH.get() is not None:
@@ -2259,10 +2397,7 @@ def write_refresh_text(path: Path, content: str) -> None:
             _guard_unbound_pending_target(resolved, parent_fd)
 
             def verify_parent():
-                if path.resolve(strict=False) != resolved or not os.path.samestat(
-                    os.fstat(parent_fd), os.stat(resolved.parent, follow_symlinks=False)
-                ):
-                    raise ValueError("Text publication parent changed.")
+                _verify_requested_parent(path, resolved, parent_fd)
 
             _create_unbound_text(parent_fd, resolved.name, encoded, verify_parent)
             return
@@ -2280,6 +2415,7 @@ def write_refresh_text(path: Path, content: str) -> None:
                 _retention_vault()  # Reuse the held home lock and pin the vault.
 
                 def verify_original():
+                    _verify_requested_parent(path, resolved, parent_fd)
                     current = os.stat(
                         resolved.name, dir_fd=parent_fd, follow_symlinks=False
                     )
@@ -2289,7 +2425,21 @@ def write_refresh_text(path: Path, content: str) -> None:
                 verify_original()
                 target = Path(resolved.name)
                 staged = stage_refresh_bytes(target, encoded)
-                publication_replace(staged, target, verify_authority=verify_original)
+                binding = publication_replace(
+                    staged, target, verify_authority=verify_original
+                )
+                try:
+                    _verify_requested_parent(path, resolved, parent_fd)
+                    if binding is None or _bound_file_evidence(target) != (
+                        binding[0],
+                        binding[1],
+                        hashlib.sha256(encoded).hexdigest(),
+                    ):
+                        raise ValueError("Installed text publication changed.")
+                except (OSError, ValueError, RuntimeError) as error:
+                    raise RefreshOutputUncertain(
+                        "Text publication outcome is uncertain; preserve the target."
+                    ) from error
         finally:
             os.close(fd)
 
@@ -2863,6 +3013,164 @@ def _verified_file_replace(
         raise
 
 
+def _replace_unbound_publication(source: Path, target: Path) -> None:
+    """Move new files exclusively; retain verified predecessors for replacements."""
+    if source.name in {"", ".", ".."} or target.name in {"", ".", ".."}:
+        raise ValueError("Publication requires file names.")
+    source_parent = source.parent.resolve(strict=True)
+    target_parent = target.parent.resolve(strict=True)
+    source_path = source_parent / source.name
+    target_path = target_parent / target.name
+    with (
+        _lock_unbound_text_home(),
+        _pin_unbound_parent(source) as source_fd,
+        _pin_unbound_parent(target) as target_fd,
+    ):
+
+        def verify_parents():
+            _verify_requested_parent(source, source_path, source_fd)
+            _verify_requested_parent(target, target_path, target_fd)
+
+        verify_parents()
+        _guard_unbound_pending_target(source_path, source_fd)
+        _guard_unbound_pending_target(target_path, target_fd)
+        fd = os.open(
+            source.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=source_fd
+        )
+        try:
+            original = os.fstat(fd)
+            if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+                raise ValueError("Publication requires a single-link regular source.")
+
+            def verify_source():
+                verify_parents()
+                named = os.stat(source.name, dir_fd=source_fd, follow_symlinks=False)
+                current = os.fstat(fd)
+                if (
+                    not os.path.samestat(original, current)
+                    or not os.path.samestat(named, current)
+                    or current.st_ctime_ns != original.st_ctime_ns
+                    or current.st_size != original.st_size
+                ):
+                    raise ValueError("Publication source changed.")
+
+            try:
+                target_info = os.stat(
+                    target.name, dir_fd=target_fd, follow_symlinks=False
+                )
+            except FileNotFoundError:
+                target_info = None
+            if target_info is None:
+                verify_source()
+                _move_unbound_no_clobber(source_fd, source.name, target_fd, target.name)
+                try:
+                    if not os.path.samestat(
+                        os.fstat(fd),
+                        os.stat(target.name, dir_fd=target_fd, follow_symlinks=False),
+                    ):
+                        raise ValueError("Installed publication changed.")
+                    os.fsync(source_fd)
+                    os.fsync(target_fd)
+                    if (
+                        target.resolve(strict=False) != target_path
+                        or not os.path.samestat(
+                            os.fstat(target_fd),
+                            os.stat(target_parent, follow_symlinks=False),
+                        )
+                        or not os.path.samestat(
+                            os.fstat(fd),
+                            os.stat(
+                                target.name, dir_fd=target_fd, follow_symlinks=False
+                            ),
+                        )
+                    ):
+                        raise ValueError("Installed publication changed.")
+                except (OSError, ValueError, RuntimeError) as error:
+                    raise RefreshOutputUncertain(
+                        "Publication outcome is uncertain; preserve the target."
+                    ) from error
+                return
+            if (
+                not stat.S_ISREG(target_info.st_mode)
+                or os.path.samestat(original, target_info)
+                or not os.path.samestat(os.fstat(source_fd), os.fstat(target_fd))
+            ):
+                raise ValueError(
+                    "Replacement requires distinct files in one directory."
+                )
+            with _pin_detached_text_output(target_parent, target_fd):
+                _, root_fd = _retention_vault()
+                source_name, target_name = Path(source.name), Path(target.name)
+                source_evidence = _bound_file_evidence(source_name)
+                target_evidence = _bound_file_evidence(target_name)
+                if source_evidence is None or target_evidence is None:
+                    raise ValueError("Publication source or destination changed.")
+                target_snapshot = _freeze_replacement_metadata(target_name)
+                if target_snapshot is None:
+                    raise ValueError("Publication metadata changed.")
+                source_size, source_metadata_size = _retained_path_sizes(source_name)
+                target_size, _ = _retained_path_sizes(target_name)
+                count, used = _retention_usage(root_fd)
+                reserve = (
+                    2 * _RETENTION_OVERHEAD
+                    + 2 * source_size
+                    + target_size
+                    + 2 * _frozen_metadata_size(target_snapshot)
+                    + source_metadata_size
+                )
+                if (
+                    count + 2 > RETENTION_MAX_SLOTS
+                    or used + reserve > RETENTION_MAX_BYTES
+                ):
+                    raise ValueError("Private retention capacity exceeded.")
+                content = publication_read(source_name, max_bytes=RETENTION_MAX_BYTES)
+
+                def verify_authority():
+                    verify_source()
+                    if (
+                        _bound_file_evidence(source_name) != source_evidence
+                        or _bound_file_evidence(target_name) != target_evidence
+                    ):
+                        raise ValueError("Publication source or destination changed.")
+
+                verify_authority()
+                staged = stage_refresh_bytes(target_name, content)
+                binding = publication_replace(
+                    staged, target_name, verify_authority=verify_authority
+                )
+                try:
+
+                    def verify_installed():
+                        verify_source()
+                        if binding is None or _bound_file_evidence(target_name) != (
+                            binding[0],
+                            binding[1],
+                            source_evidence[2],
+                        ):
+                            raise ValueError("Installed publication changed.")
+
+                    verify_installed()
+                    retire_verified_publication(
+                        source_name,
+                        identity=source_evidence[0],
+                        access=source_evidence[1],
+                        digest=source_evidence[2],
+                        verify_authority=verify_installed,
+                    )
+                    if binding is None or _bound_file_evidence(target_name) != (
+                        binding[0],
+                        binding[1],
+                        source_evidence[2],
+                    ):
+                        raise ValueError("Installed publication changed.")
+                except (OSError, ValueError, RuntimeError) as error:
+                    raise RefreshOutputUncertain(
+                        "Publication outcome is uncertain; preserve both files."
+                    ) from error
+        finally:
+            os.close(fd)
+
+
 def publication_replace(
     source: Path, target: Path, *, verify_authority=None
 ) -> tuple[list[int], str] | None:
@@ -2871,18 +3179,7 @@ def publication_replace(
             raise ValueError("A pinned refresh is required for a private stage.")
         if verify_authority is not None:
             raise ValueError("A pinned refresh is required for publication authority.")
-        source_parent = source.parent.resolve(strict=True)
-        target_parent = target.parent.resolve(strict=True)
-        with (
-            _lock_unbound_text_home(),
-            _pin_unbound_parent(source) as source_fd,
-            _pin_unbound_parent(target) as target_fd,
-        ):
-            _guard_unbound_pending_target(source_parent / source.name, source_fd)
-            _guard_unbound_pending_target(target_parent / target.name, target_fd)
-            os.replace(
-                source.name, target.name, src_dir_fd=source_fd, dst_dir_fd=target_fd
-            )
+        _replace_unbound_publication(source, target)
         return None
     staged = _STAGED.get()
     evidence = _STAGE_EVIDENCE.get()
