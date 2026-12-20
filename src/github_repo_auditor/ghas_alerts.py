@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 GITHUB_API_BASE_URL = os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")
 
 # Sentinel params used to namespace GHAS cache entries separately from GitHub API
-_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts"}
+_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts", "__count_contract": "2"}
 
 # 403 / 404 / 410 → GHAS not enabled for this repo (expected, not an error)
 _EXPECTED_UNAVAILABLE_STATUSES = {403, 404, 410}
@@ -74,9 +74,14 @@ def _paginate(
     while next_url:
         resp = session.get(next_url, params=current_params, timeout=30)
         resp.raise_for_status()
+        if resp.status_code != 200:
+            raise ValueError(
+                f"Expected a complete HTTP 200 response, got {resp.status_code}"
+            )
         page = resp.json()
-        if isinstance(page, list):
-            results.extend(page)
+        if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+            raise ValueError("Expected a list of alert objects")
+        results.extend(page)
 
         # After first page, params are baked into the next URL from Link header
         current_params = {}
@@ -141,16 +146,17 @@ def _fetch_dependabot_counts(
     url = f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts"
     try:
         alerts = _paginate(session, url, {"state": "open", "per_page": "100"})
+        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
         for alert in alerts:
             severity = (
                 alert.get("security_advisory", {}).get("severity", "")
                 or alert.get("security_vulnerability", {}).get("severity", "")
                 or ""
             ).lower()
-            if severity in base:
-                base[severity] += 1
-        base["available"] = True
-        return base
+            if severity not in counts:
+                raise ValueError("Unrecognized Dependabot severity")
+            counts[severity] += 1
+        return {**counts, "available": True}
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else None
         if status in _EXPECTED_UNAVAILABLE_STATUSES:
@@ -185,16 +191,19 @@ def _fetch_code_scanning_counts(
     url = f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/code-scanning/alerts"
     try:
         alerts = _paginate(session, url, {"state": "open", "per_page": "100"})
+        counts = {"critical": 0, "high": 0, "warning": 0, "note": 0}
         for alert in alerts:
             rule = alert.get("rule", {}) if isinstance(alert, dict) else {}
             raw_severity = (
                 rule.get("security_severity_level") or rule.get("severity") or ""
             ).lower()
+            if raw_severity == "none":
+                continue
             bucket = _CODE_SCANNING_BUCKET.get(raw_severity)
-            if bucket and bucket in base:
-                base[bucket] += 1
-        base["available"] = True
-        return base
+            if bucket is None:
+                raise ValueError("Unrecognized code scanning severity")
+            counts[bucket] += 1
+        return {**counts, "available": True}
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else None
         if status in _EXPECTED_UNAVAILABLE_STATUSES:
@@ -365,7 +374,9 @@ def format_ghas_summary(alerts: dict[str, dict]) -> str:
                 ss_repos += 1
 
         # Sum critical across all categories for top-N
-        critical = dep.get("critical", 0) + cs.get("critical", 0)
+        critical = (dep.get("critical", 0) if dep.get("available") else 0) + (
+            cs.get("critical", 0) if cs.get("available") else 0
+        )
         if critical > 0:
             repo_critical[repo_name] = critical
 
