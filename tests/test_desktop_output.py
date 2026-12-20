@@ -427,6 +427,9 @@ def test_staged_descriptor_closes_on_write_failure(tmp_path, monkeypatch):
 
 
 def test_transaction_retains_the_exact_file_and_closes_it(directory):
+    def fail_final_validation():
+        raise ValueError("late failure")
+
     path, fd, _ = directory
     with pytest.raises(ValueError, match="late failure"):
         with ExitStack() as resources:
@@ -434,6 +437,6 @@ def test_transaction_retains_the_exact_file_and_closes_it(directory):
             (path / "file-0").rename(path / "moved")
             (path / "file-0").write_bytes(b"replacement")
             assert os.pread(retained, 8, 0) == b"original"
-            raise ValueError("late failure")
+            resources.callback(fail_final_validation)
     with pytest.raises(OSError):
         os.fstat(retained)
