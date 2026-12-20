@@ -7,6 +7,7 @@ import selectors
 import signal
 import subprocess
 import time
+from contextlib import suppress
 from pathlib import Path
 
 MAX_OUTPUT = 32 * 1024 * 1024
@@ -95,10 +96,9 @@ def read_git(
             return code, bytes(output)
     finally:
         if not complete:
-            try:
+            # The group may already have exited. Always reap the child below.
+            with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
             process.wait()
         if process.stdout is not None:
             process.stdout.close()
