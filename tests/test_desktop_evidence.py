@@ -317,7 +317,8 @@ def test_staging_requires_exclusive_private_creation_and_live_scope(tmp_path):
     with pytest.raises(ValueError, match="scope has ended"):
         staged._read()
     public = tmp_path / "public"
-    public.mkdir(mode=0o755)
+    public.mkdir()
+    public.chmod(0o755)  # Exercise the nonprivate case even with a restrictive umask.
     with pytest.raises(ValueError, match="must be private"):
         with desktop_evidence.desktop_staged_receipt(
             public / GITHUB_SECURITY_RECEIPT_FILENAME, b"synthetic"
