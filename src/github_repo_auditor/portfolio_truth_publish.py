@@ -7,7 +7,7 @@ import os
 import stat
 import tempfile
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -49,6 +49,7 @@ from github_repo_auditor.portfolio_truth_validate import (
     validate_truth_snapshot,
 )
 from github_repo_auditor.publication_directories import (
+    PublicationDirectoryError,
     PublicationDirectories,
     locked_publication_directories,
 )
@@ -293,12 +294,17 @@ def _portfolio_truth_publication_lock(
 ) -> Iterator[PublicationDirectories]:
     """Serialize complete truth builds and replacement across local publishers."""
     lock_path = latest_path.with_name(f".{latest_path.name}.lock")
-    with (
-        _PORTFOLIO_TRUTH_IN_PROCESS_LOCK,
-        locked_publication_directories(
-            target_directories, recovery_directory=latest_path.parent
-        ) as directories,
-    ):
+    with _PORTFOLIO_TRUTH_IN_PROCESS_LOCK, ExitStack() as resources:
+        try:
+            directories = resources.enter_context(
+                locked_publication_directories(
+                    target_directories, recovery_directory=latest_path.parent
+                )
+            )
+        except PublicationDirectoryError as exc:
+            raise PortfolioTruthPublishError(
+                f"PortfolioTruth publication directory lock is unavailable: {exc.path}: {exc}"
+            ) from exc
         try:
             descriptor = os.open(
                 lock_path.name,
@@ -311,10 +317,17 @@ def _portfolio_truth_publication_lock(
                 f"PortfolioTruth publication lock is unavailable: {lock_path}: {exc}"
             ) from exc
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield directories
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise PortfolioTruthPublishError(
+                    f"PortfolioTruth publication lock is unavailable: {lock_path}: {exc}"
+                ) from exc
+            try:
+                yield directories
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
 
 

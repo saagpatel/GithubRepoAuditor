@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import stat
 
 import pytest
 
@@ -64,6 +65,58 @@ def test_binding_survives_parent_alias_redirection(tmp_path):
         assert (os.fstat(bound.fd).st_dev, os.fstat(bound.fd).st_ino) == bound.identity
         assert bound.identity == (original.stat().st_dev, original.stat().st_ino)
         assert bound.identity != (replacement.stat().st_dev, replacement.stat().st_ino)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_symlink_then_parent_binds_actual_directory(tmp_path, monkeypatch, relative):
+    work, data = tmp_path / "work", tmp_path / "data"
+    work.mkdir()
+    (data / "child").mkdir(parents=True)
+    (work / "link").symlink_to(data / "child", target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    alias = (type(work)("work") if relative else work) / "link" / ".."
+    with publisher._portfolio_truth_publication_lock(
+        alias / "portfolio-truth-latest.json", target_directories=(data,)
+    ) as directories:
+        assert directories.recovery is directories.directory(data)
+        assert directories.directory(alias).identity == (
+            data.stat().st_dev,
+            data.stat().st_ino,
+        )
+        assert (data / ".portfolio-truth-latest.json.lock").exists()
+        assert not (work / ".portfolio-truth-latest.json.lock").exists()
+
+
+def test_directory_open_error_names_path_and_body_errors_are_unchanged(tmp_path):
+    missing = tmp_path / "missing"
+    with pytest.raises(publisher.PortfolioTruthPublishError, match="missing"):
+        with publisher._portfolio_truth_publication_lock(
+            tmp_path / "portfolio-truth-latest.json", target_directories=(missing,)
+        ):
+            pytest.fail("missing directory must not be acquired")
+    with pytest.raises(OSError, match="body failure"):
+        with publisher._portfolio_truth_publication_lock(
+            tmp_path / "portfolio-truth-latest.json"
+        ):
+            raise OSError("body failure")
+
+
+@pytest.mark.parametrize("kind", ["directory", "truth"])
+def test_lock_acquisition_errors_name_path(tmp_path, monkeypatch, kind):
+    original_flock = fcntl.flock
+
+    def fail_lock(fd, operation):
+        is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if operation == fcntl.LOCK_EX and is_directory == (kind == "directory"):
+            raise OSError("simulated lock failure")
+        return original_flock(fd, operation)
+
+    monkeypatch.setattr(locking.fcntl, "flock", fail_lock)
+    with pytest.raises(publisher.PortfolioTruthPublishError, match=str(tmp_path)):
+        with publisher._portfolio_truth_publication_lock(
+            tmp_path / "portfolio-truth-latest.json"
+        ):
+            pytest.fail("lock acquisition must fail")
 
 
 def test_ordinary_publication_creates_target_directories(tmp_path, monkeypatch):

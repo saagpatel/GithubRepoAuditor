@@ -15,7 +15,17 @@ from pathlib import Path
 
 
 def _path_key(path: Path) -> Path:
-    return Path(os.path.abspath(path))
+    # abspath/normpath collapse '..' before resolving a preceding symlink.
+    # Preserve that spelling until the filesystem resolves the full path.
+    return path if path.is_absolute() else Path.cwd() / path
+
+
+class PublicationDirectoryError(OSError):
+    """A directory could not be bound or locked for publication."""
+
+    def __init__(self, path: Path, cause: OSError):
+        super().__init__(cause.errno, str(cause), str(path))
+        self.path = path
 
 
 @dataclass(frozen=True)
@@ -63,27 +73,34 @@ def locked_publication_directories(
         by_identity: dict[tuple[int, int], BoundDirectory] = {}
         bindings = {}
         for path in sorted(keys):
-            resolved = path.resolve(strict=True)
-            fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                info = os.fstat(fd)
-                identity = (info.st_dev, info.st_ino)
-                named = resolved.stat(follow_symlinks=False)
-                if (named.st_dev, named.st_ino) != identity:
-                    raise ValueError("Publication directory changed while binding.")
-                bound = by_identity.get(identity)
-                if bound is None:
-                    bound = BoundDirectory(fd, identity, resolved)
-                    by_identity[identity] = bound
-                    resources.callback(os.close, fd)
-                    fd = -1
-                bindings[path] = bound
-            finally:
-                if fd != -1:
-                    os.close(fd)
+                resolved = path.resolve(strict=True)
+                fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    info = os.fstat(fd)
+                    identity = (info.st_dev, info.st_ino)
+                    named = resolved.stat(follow_symlinks=False)
+                    if (named.st_dev, named.st_ino) != identity:
+                        raise ValueError("Publication directory changed while binding.")
+                    bound = by_identity.get(identity)
+                    if bound is None:
+                        bound = BoundDirectory(fd, identity, resolved)
+                        by_identity[identity] = bound
+                        resources.callback(os.close, fd)
+                        fd = -1
+                    bindings[path] = bound
+                finally:
+                    if fd != -1:
+                        os.close(fd)
+            except OSError as exc:
+                raise PublicationDirectoryError(path, exc) from exc
         for identity in sorted(by_identity):
-            fd = by_identity[identity].fd
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            bound = by_identity[identity]
+            fd = bound.fd
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise PublicationDirectoryError(bound.path, exc) from exc
             resources.callback(fcntl.flock, fd, fcntl.LOCK_UN)
         directories = PublicationDirectories(bindings, _path_key(recovery_directory))
         try:
