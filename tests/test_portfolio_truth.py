@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import threading
 import time
@@ -73,13 +74,43 @@ from github_repo_auditor.registry_parser import parse_registry
 @pytest.fixture
 def isolated_cli_providers(monkeypatch):
     """Run synthetic CLI tests without consulting installed provider credentials."""
+    attempts = []
+
+    def forbidden(operation):
+        def reject(*args, **kwargs):
+            attempts.append(operation)
+            raise AssertionError(f"Unexpected external operation: {operation}")
+
+        return reject
+
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
     monkeypatch.setattr(
+        "github_repo_auditor.app.portfolio_truth.load_live_repo_status_by_name",
+        lambda **_: {},
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_status.GitHubClient",
+        forbidden("GitHub client"),
+    )
+    monkeypatch.setattr(
         "github_repo_auditor.portfolio_truth_sources.load_notion_project_context",
         lambda *_: None,
     )
+    monkeypatch.setattr(
+        "github_repo_auditor.notion_client.get_notion_token", lambda: None
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.project_registry.fetch_scoring_pageids",
+        forbidden("Notion scoring fetch"),
+    )
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden("DNS"))
+    monkeypatch.setattr(socket.socket, "connect", forbidden("socket connect"))
+    monkeypatch.setattr(socket.socket, "connect_ex", forbidden("socket connect_ex"))
+    yield
+    # Some provider adapters catch exceptions. Record attempts so those still fail.
+    assert not attempts, f"Unexpected external operations: {attempts}"
 
 
 def _write(path: Path, content: str) -> None:
