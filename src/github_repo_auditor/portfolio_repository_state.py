@@ -136,10 +136,9 @@ def _observe_working_tree(path: Path) -> dict[str, Any]:
     from github_repo_auditor.desktop_config import desktop_config_dir
 
     if desktop_config_dir() is not None:
-        from github_repo_auditor.desktop_git_status import desktop_worktree_dirty
+        from github_repo_auditor.desktop_git_status import desktop_worktree_observation
 
-        dirty_state = desktop_worktree_dirty(path)
-        dirty_count = 0 if dirty_state is False else None
+        dirty_state, dirty_count = desktop_worktree_observation(path)
     else:
         dirty = _git(path, "status", "--porcelain", "--untracked-files=all")
         dirty_state = bool(dirty)
@@ -168,6 +167,8 @@ def _observe_working_tree(path: Path) -> dict[str, Any]:
         )
         behind_text, ahead_text = counts.split()
         behind, ahead = int(behind_text), int(ahead_text)
+    if dirty_state is None:
+        raise ValueError("Desktop worktree observation is unknown.")
     return {
         "path": str(path),
         "head": head,
@@ -511,14 +512,11 @@ def _unknown_result(
 
 
 def _git(path: Path, *args: str) -> str:
-    from github_repo_auditor.desktop_config import desktop_git_read_options
+    from github_repo_auditor.desktop_git import git_result
 
-    return subprocess.run(
-        ["git", *desktop_git_read_options(), "-C", str(path), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    result = git_result(path, *args)
+    result.check_returncode()
+    return result.stdout.strip()
 
 
 def _git_optional(path: Path, *args: str) -> str | None:

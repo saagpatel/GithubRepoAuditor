@@ -1176,24 +1176,11 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
         "default_branch": _git_default_branch(project_path),
     }
 
-    from github_repo_auditor.desktop_config import desktop_git_read_options
+    from github_repo_auditor.desktop_git import git_result
 
     try:
-        result = subprocess.run(
-            [
-                "git",
-                *desktop_git_read_options(),
-                "-C",
-                str(project_path),
-                "log",
-                "-1",
-                "--no-show-signature",
-                "--format=%cI",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
+        result = git_result(
+            project_path, "log", "-1", "--no-show-signature", "--format=%cI"
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return base
@@ -1241,11 +1228,10 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
 
             if desktop_config_dir() is not None:
                 from github_repo_auditor.desktop_git_status import (
-                    desktop_worktree_dirty,
+                    desktop_worktree_observation,
                 )
 
-                dirty = desktop_worktree_dirty(project_path)
-                dirty_path_count = 0 if dirty is False else None
+                dirty, dirty_path_count = desktop_worktree_observation(project_path)
             else:
                 status = _git_read(
                     project_path, "status", "--porcelain", "--untracked-files=all"
@@ -1266,7 +1252,7 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             ),
         }
     return {
-        "state": "observed",
+        "state": "unknown" if not bare and dirty is None else "observed",
         "head": head or None,
         "branch": branch or None,
         "dirty": dirty,
@@ -1280,22 +1266,12 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
 
 
 def _git_read(project_path: Path, *args: str) -> str:
-    from github_repo_auditor.desktop_config import desktop_git_read_options
+    from github_repo_auditor.desktop_git import git_result
 
-    result = subprocess.run(
-        ["git", *desktop_git_read_options(), "-C", str(project_path), *args],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-    )
+    result = git_result(project_path, *args)
     if result.returncode != 0:
         raise subprocess.CalledProcessError(
-            result.returncode,
-            result.args,
-            output=result.stdout,
-            stderr=result.stderr,
+            result.returncode, result.args, output=result.stdout, stderr=result.stderr
         )
     return result.stdout.strip()
 
@@ -1378,23 +1354,11 @@ def _path_is_within(candidate: Path, root: Path) -> bool:
 
 def _is_bare_repository_root(project_path: Path) -> bool:
     """Recognize a conventional bare repository without climbing into parents."""
-    from github_repo_auditor.desktop_config import desktop_git_read_options
+    from github_repo_auditor.desktop_git import git_result
 
     try:
-        result = subprocess.run(
-            [
-                "git",
-                *desktop_git_read_options(),
-                "-C",
-                str(project_path),
-                "rev-parse",
-                "--is-bare-repository",
-                "--absolute-git-dir",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
+        result = git_result(
+            project_path, "rev-parse", "--is-bare-repository", "--absolute-git-dir"
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
@@ -1414,23 +1378,11 @@ def _git_default_branch(project_path: Path) -> str:
     not set locally (common for repos that were ``git init``'d rather than
     cloned) — callers fall back to the portfolio default.
     """
-    from github_repo_auditor.desktop_config import desktop_git_read_options
+    from github_repo_auditor.desktop_git import git_result
 
     try:
-        result = subprocess.run(
-            [
-                "git",
-                *desktop_git_read_options(),
-                "-C",
-                str(project_path),
-                "symbolic-ref",
-                "--short",
-                "refs/remotes/origin/HEAD",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
+        result = git_result(
+            project_path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return ""
@@ -1450,23 +1402,10 @@ def _git_remote_full_name(project_path: Path) -> str:
 
 
 def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
-    from github_repo_auditor.desktop_config import desktop_git_read_options
+    from github_repo_auditor.desktop_git import git_result
 
     try:
-        result = subprocess.run(
-            [
-                "git",
-                *desktop_git_read_options(),
-                "-C",
-                str(project_path),
-                "remote",
-                "-v",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+        result = git_result(project_path, "remote", "-v")
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
 
