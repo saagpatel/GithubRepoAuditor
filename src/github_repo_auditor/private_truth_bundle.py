@@ -1,0 +1,95 @@
+"""Read and compare an already supplied private truth bundle in memory.
+
+This module does not select paths, load external sources, or publish artifacts.
+It checks the current producer's snapshot and the identity and Markdown
+projections supplied alongside it.
+"""
+
+from __future__ import annotations
+
+from datetime import timezone
+
+from github_repo_auditor.portfolio_truth_render import (
+    render_portfolio_report_markdown,
+    render_registry_markdown,
+)
+from github_repo_auditor.portfolio_truth_types import (
+    TRUTH_LATEST_FILENAME,
+    PortfolioTruthSnapshot,
+)
+from github_repo_auditor.portfolio_truth_validate import (
+    _first_payload_mismatch,
+    _snapshot_from_payload,
+    validate_truth_snapshot,
+)
+from github_repo_auditor.project_registry import (
+    SCHEMA_VERSION as REGISTRY_SCHEMA_VERSION,
+)
+
+
+def read_private_truth_bundle(
+    payload: dict,
+    registry: dict,
+    registry_markdown: str,
+    report_markdown: str,
+) -> PortfolioTruthSnapshot:
+    """Validate supplied producer outputs without consulting a filesystem.
+
+    Registry enrichment may include supplementary entries. Only auditor
+    entries must correspond one-to-one with the snapshot's project identities.
+    """
+    if not isinstance(payload, dict) or not isinstance(registry, dict):
+        raise ValueError("Private truth and registry must be objects.")
+    snapshot = _snapshot_from_payload(payload)
+    validate_truth_snapshot(snapshot)
+    if _first_payload_mismatch(payload, snapshot.to_dict()) is not None:
+        raise ValueError("Private truth differs from its canonical reconstruction.")
+    if not snapshot.projects:
+        raise ValueError("Private truth has no projects.")
+    if (
+        registry.get("schema_version") != REGISTRY_SCHEMA_VERSION
+        or registry.get("generated_at")
+        != snapshot.generated_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        or not isinstance(registry.get("entries"), list)
+        or type(registry.get("entry_count")) is not int
+        or registry["entry_count"] != len(registry["entries"])
+    ):
+        raise ValueError("Private registry envelope does not match truth.")
+    expected = {
+        project.identity.project_key: (
+            project.identity.display_name or project.identity.project_key,
+            project.identity.repo_full_name or None,
+        )
+        for project in snapshot.projects
+    }
+    seen = set()
+    auditor_keys = set()
+    for entry in registry["entries"]:
+        if not isinstance(entry, dict):
+            raise ValueError("Private registry entry is invalid.")
+        key = entry.get("canonical_key")
+        if not isinstance(key, str) or not key or key in seen:
+            raise ValueError("Private registry identity is invalid.")
+        seen.add(key)
+        source = entry.get("source")
+        if source == "auditor":
+            if (
+                key not in expected
+                or (entry.get("display_name"), entry.get("repo_full_name"))
+                != expected[key]
+            ):
+                raise ValueError(
+                    "Private registry project identity differs from truth."
+                )
+            auditor_keys.add(key)
+        elif source != "supplementary":
+            raise ValueError("Private registry source is invalid.")
+    if auditor_keys != set(expected):
+        raise ValueError("Private registry does not cover the truth inventory.")
+    if registry_markdown != render_registry_markdown(snapshot):
+        raise ValueError("Private registry Markdown differs from truth.")
+    if report_markdown != render_portfolio_report_markdown(
+        snapshot, TRUTH_LATEST_FILENAME
+    ):
+        raise ValueError("Private report Markdown differs from truth.")
+    return snapshot
