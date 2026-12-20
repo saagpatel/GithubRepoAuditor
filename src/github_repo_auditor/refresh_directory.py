@@ -1785,6 +1785,9 @@ def _verified_file_replace(
                 raise ValueError("Displaced publication changed; preserve both files.")
             _retire_private_file(source, destination_evidence, renamed=True)
         _remove_empty_stage_directory(source.parent)
+        _verify_published_slot(source, destination_evidence)
+        if not _same_renamed_evidence(_bound_file_evidence(target), incoming):
+            raise ValueError("Installed publication changed during synchronization.")
         state = _REPORT_EFFECTS.get()
         if state is not None:
             state[2][_report_destination_key(target)] = installed[0]
@@ -1935,6 +1938,11 @@ def retire_verified_publication(
         _remove_empty_stage_directory(parked.parent)
         if is_stage:
             _remove_empty_stage_directory(path.parent)
+        resolve_retained_slot(retained_slot_id(parked), target=path, role="retirement")
+        if not _same_renamed_evidence(_bound_file_evidence(parked), expected):
+            raise ValueError("Retired publication changed during synchronization.")
+        if publication_exists(path):
+            raise ValueError("Retired publication destination was recreated.")
     except (OSError, ValueError, RuntimeError) as error:
         if moved:
             raise RefreshOutputUncertain(

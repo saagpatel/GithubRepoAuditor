@@ -831,3 +831,62 @@ def test_bound_publication_never_unlinks_or_removes_slots(
             )
     assert not target.exists()
     assert len(list(vault().glob("*/payload"))) == 2
+
+
+def test_recovery_rechecks_displaced_payload_after_sync(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        backup = refresh.stage_refresh_bytes(target, b"old")
+        fingerprint, digest = refresh.verified_stage_binding(backup)
+        access = refresh.publication_access_fingerprint(backup)
+        target.write_bytes(b"new")
+        current = refresh._bound_file_evidence(target)
+        sync = refresh._remove_empty_stage_directory
+
+        def alter_after_sync(directory):
+            sync(directory)
+            (directory / "payload").write_bytes(b"operator")
+
+        monkeypatch.setattr(refresh, "_remove_empty_stage_directory", alter_after_sync)
+        with pytest.raises(refresh.RefreshOutputUncertain):
+            refresh.restore_verified_backup(
+                backup,
+                target,
+                fingerprint=fingerprint,
+                digest=digest,
+                access=access,
+                destination_evidence=current,
+            )
+    assert target.read_bytes() == b"old"
+    assert backup.read_bytes() == b"operator"
+
+
+def test_retirement_rechecks_payload_after_sync(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    sync = refresh._remove_empty_stage_directory
+    altered = []
+
+    def alter_after_sync(directory):
+        sync(directory)
+        payload = directory / "payload"
+        payload.write_bytes(b"operator")
+        altered.append(payload)
+
+    monkeypatch.setattr(refresh, "_remove_empty_stage_directory", alter_after_sync)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        identity_, access, digest = refresh._bound_file_evidence(target)
+        with pytest.raises(refresh.RefreshOutputUncertain):
+            refresh.retire_verified_publication(
+                target, identity=identity_, access=access, digest=digest
+            )
+    assert not target.exists()
+    assert len(altered) == 1
+    assert altered[0].read_bytes() == b"operator"
