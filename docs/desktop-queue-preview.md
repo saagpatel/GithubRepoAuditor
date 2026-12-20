@@ -2,7 +2,7 @@
 
 The opt-in protocol supports a single approved proposal for a read-only preview.
 The capability probe `--desktop-queue-protocol` returns version 1 and advertises
-verified-handle preview support. Approval and Apply are unavailable through this
+verified-handle preview and configuration-handle support. Approval and Apply are unavailable through this
 protocol. Standalone CLI behavior remains separate.
 
 A desktop invocation supplies `--desktop-queue-contract` with a JSON object
@@ -13,6 +13,14 @@ provenance and lifetime. The producer verifies that the descriptor matches the
 queue entry in the pinned output directory and reads the exact bytes through
 that descriptor. It rejects a changed digest, an unsupported contract,
 duplicate identifiers, and an ambiguous approved target.
+
+The contract may also contain `config_fds`, a map of checkout leaf names to
+inherited readable descriptors. On macOS provide handles for `audit-config.yaml`,
+`portfolio-catalog.yaml`, and each existing `notion-config.json`,
+`project-registry-overrides.json`, and `scorecards.yaml`. The producer verifies
+each handle against its named checkout file and parses the verified bytes. On
+Linux, omitting the map is supported only when a same-file reopen through
+`O_PATH` and `/proc/self/fd` is available. Other systems require handles.
 
 Use the pinned output working directory with `--output-dir .`, the verified
 catalog and configuration paths, and `--execute-proposals`. A missing handle or

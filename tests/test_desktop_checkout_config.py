@@ -1,7 +1,10 @@
 """Desktop configuration must come from its checkout, even with a conflicting cwd."""
 
 import json
+import os
 from types import SimpleNamespace
+
+import pytest
 
 from github_repo_auditor import desktop_config, portfolio_truth_reconcile
 from github_repo_auditor.report_scorecards import apply_scorecards
@@ -41,6 +44,7 @@ def test_desktop_loaders_use_checkout_configuration(tmp_path, monkeypatch):
     )
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    (checkout / "portfolio-catalog.yaml").write_text("{}")
 
     def read():
         report = SimpleNamespace(audits=[], operator_queue=[])
@@ -50,18 +54,20 @@ def test_desktop_loaders_use_checkout_configuration(tmp_path, monkeypatch):
         )
         return report, context.notion_context
 
-    token = desktop_config._DESKTOP_CONFIG.set(checkout)
+    handles = {p.name: os.open(p, os.O_RDONLY) for p in checkout.iterdir()}
     try:
-        report, context = read()
-        assert report.scorecards_summary["scorecards_path"] == str(
-            checkout / "scorecards.yaml"
-        )
-        assert "checkout_program" in report.scorecard_programs
-        assert "output_program" not in report.scorecard_programs
-        assert "checkoutalias" in context
-        assert "outputalias" not in context
+        with desktop_config.desktop_checkout_config(checkout, handles=handles):
+            report, context = read()
+            assert report.scorecards_summary["scorecards_path"] == str(
+                checkout / "scorecards.yaml"
+            )
+            assert "checkout_program" in report.scorecard_programs
+            assert "output_program" not in report.scorecard_programs
+            assert "checkoutalias" in context
+            assert "outputalias" not in context
     finally:
-        desktop_config._DESKTOP_CONFIG.reset(token)
+        for fd in handles.values():
+            os.close(fd)
 
     # The ordinary CLI keeps its existing relative configuration behavior.
     report, context = read()
@@ -69,3 +75,36 @@ def test_desktop_loaders_use_checkout_configuration(tmp_path, monkeypatch):
     assert "output_program" in report.scorecard_programs
     assert "outputalias" in context
     assert "checkoutalias" not in context
+
+
+def test_macos_requires_matching_inherited_file_handles(tmp_path, monkeypatch):
+    directory = tmp_path.resolve()
+    catalog = directory / "portfolio-catalog.yaml"
+    catalog.write_text("repos: {}\n")
+    other = directory / "other"
+    other.write_text("repos: {}\n")
+    monkeypatch.setattr(desktop_config, "sys", SimpleNamespace(platform="darwin"))
+    with pytest.raises(ValueError, match="handle is required"):
+        desktop_config.read_checkout_file(directory, catalog.name, required=True)
+    wrong = os.open(other, os.O_RDONLY)
+    right = os.open(catalog, os.O_RDONLY)
+    try:
+        with pytest.raises(ValueError, match="Unverified"):
+            desktop_config.read_checkout_file(
+                directory, catalog.name, required=True, handles={catalog.name: wrong}
+            )
+        assert (
+            desktop_config.read_checkout_file(
+                directory, catalog.name, required=True, handles={catalog.name: right}
+            )
+            == b"repos: {}\n"
+        )
+        catalog.unlink()
+        catalog.symlink_to(other)
+        with pytest.raises(ValueError, match="Unverified"):
+            desktop_config.read_checkout_file(
+                directory, catalog.name, required=True, handles={catalog.name: right}
+            )
+    finally:
+        os.close(wrong)
+        os.close(right)

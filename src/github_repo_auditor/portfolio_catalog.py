@@ -57,8 +57,15 @@ def _declared_operating_path(entry: dict[str, Any]) -> str:
 
 
 def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
+    from github_repo_auditor.desktop_config import (
+        desktop_config_bytes,
+        desktop_config_dir,
+    )
+
     catalog_path = path or DEFAULT_CATALOG_PATH
-    if not catalog_path.is_file():
+    desktop = desktop_config_dir() is not None
+    verified = desktop_config_bytes(catalog_path) if desktop else None
+    if (desktop and verified is None) or (not desktop and not catalog_path.is_file()):
         return {
             "path": str(catalog_path),
             "exists": False,
@@ -108,7 +115,11 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
     )
 
     try:
-        raw = catalog_path.read_text(encoding="utf-8")
+        raw = (
+            verified.decode("utf-8")
+            if desktop
+            else catalog_path.read_text(encoding="utf-8")
+        )
         loaded = yaml.load(raw, Loader=UniqueKeyLoader) or {}
     except UnicodeDecodeError as exc:
         return {

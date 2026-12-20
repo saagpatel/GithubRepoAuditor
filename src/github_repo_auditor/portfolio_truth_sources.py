@@ -979,11 +979,18 @@ def _load_verified_notion_snapshot_context(
 
 
 def _load_notion_title_aliases(config_dir: Path) -> dict[str, str]:
+    from github_repo_auditor.desktop_config import (
+        desktop_config_bytes,
+        desktop_config_dir,
+    )
+
     path = config_dir / "project-registry-overrides.json"
-    if not path.is_file():
+    desktop = desktop_config_dir() is not None
+    raw = desktop_config_bytes(path) if desktop else None
+    if (desktop and raw is None) or (not desktop and not path.is_file()):
         return {}
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(raw if desktop else path.read_text())
     except (OSError, json.JSONDecodeError):
         return {}
     aliases = data.get("notion_title_aliases", {})

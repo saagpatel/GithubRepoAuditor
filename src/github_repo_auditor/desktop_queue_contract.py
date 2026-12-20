@@ -30,6 +30,7 @@ class DesktopQueue:
     action_type: str
     repository: str
     queue_fd: int
+    config_fds: dict[str, int] | None = None
 
 
 _pending: ContextVar[DesktopQueue | None] = ContextVar(
@@ -53,7 +54,7 @@ def consume_desktop_arguments(argv: list[str]) -> list[str]:
     """Remove the opt-in flag before normal CLI parsing. Unsupported actions fail closed."""
     if argv == ["--desktop-queue-protocol"]:
         print(
-            '{"version":1,"verified_handle_preview":true,"approval":false,"apply":false}'
+            '{"version":1,"verified_handle_preview":true,"verified_config_handles":true,"approval":false,"apply":false}'
         )
         raise SystemExit(0)
     if "--desktop-queue-contract" not in argv:
@@ -67,7 +68,7 @@ def consume_desktop_arguments(argv: list[str]) -> list[str]:
         del args[i : i + 2]
         if (
             not isinstance(data, dict)
-            or set(data)
+            or set(data) - {"config_fds"}
             != {
                 "version",
                 "sha256",
@@ -94,6 +95,21 @@ def consume_desktop_arguments(argv: list[str]) -> list[str]:
             )
         ):
             raise ValueError("Invalid desktop queue contract.")
+        handles = data.get("config_fds")
+        allowed = {
+            "audit-config.yaml",
+            "portfolio-catalog.yaml",
+            "notion-config.json",
+            "project-registry-overrides.json",
+            "scorecards.yaml",
+        }
+        if handles is not None and (
+            not isinstance(handles, dict)
+            or not set(handles) <= allowed
+            or any(type(fd) is not int or fd < 3 for fd in handles.values())
+            or len(set(handles.values()) | {data["queue_fd"]}) != len(handles) + 1
+        ):
+            raise ValueError("Invalid desktop configuration handles.")
         # Only the legacy username form and a dry-run are supported.
         values = {"--output-dir", "--catalog", "--config"}
         seen = set()

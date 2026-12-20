@@ -82,8 +82,15 @@ def _labelize(value: str) -> str:
 
 
 def load_scorecards(path: Path | None = None) -> dict[str, Any]:
+    from github_repo_auditor.desktop_config import (
+        desktop_config_bytes,
+        desktop_config_dir,
+    )
+
     scorecards_path = path or DEFAULT_SCORECARDS_PATH
-    if not scorecards_path.is_file():
+    desktop = desktop_config_dir() is not None
+    raw = desktop_config_bytes(scorecards_path) if desktop else None
+    if (desktop and raw is None) or (not desktop and not scorecards_path.is_file()):
         return {
             "path": str(scorecards_path),
             "exists": False,
@@ -106,7 +113,7 @@ def load_scorecards(path: Path | None = None) -> dict[str, Any]:
         }
 
     try:
-        loaded = yaml.safe_load(scorecards_path.read_text()) or {}
+        loaded = yaml.safe_load(raw if desktop else scorecards_path.read_text()) or {}
     except yaml.YAMLError as exc:
         return {
             "path": str(scorecards_path),

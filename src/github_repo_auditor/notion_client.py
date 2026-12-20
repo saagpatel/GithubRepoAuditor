@@ -33,12 +33,19 @@ def _request_is_retryable(method: str, path: str) -> bool:
 
 def load_notion_config(config_dir: Path) -> dict | None:
     """Load Notion database IDs from config."""
+    from github_repo_auditor.desktop_config import (
+        desktop_config_bytes,
+        desktop_config_dir,
+    )
+
     path = config_dir / "notion-config.json"
-    if not path.is_file():
+    desktop = desktop_config_dir() is not None
+    raw = desktop_config_bytes(path) if desktop else None
+    if (desktop and raw is None) or (not desktop and not path.is_file()):
         print("  Notion config not found at config/notion-config.json", file=sys.stderr)
         return None
     try:
-        return json.loads(path.read_text())
+        return json.loads(raw if desktop else path.read_text())
     except (json.JSONDecodeError, OSError) as exc:
         print(f"  Failed to read Notion config: {exc}", file=sys.stderr)
         return None

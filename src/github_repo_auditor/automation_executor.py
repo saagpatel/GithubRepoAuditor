@@ -98,7 +98,12 @@ class ExecutionResult:
 
 
 def _dirty_worktree(repo_path: Path, runner: CommandRunner) -> bool:
-    result = runner(["git", "status", "--porcelain"], repo_path)
+    from github_repo_auditor.desktop_queue_contract import active_contract
+
+    command = ["git", "--no-optional-locks", "status", "--porcelain"]
+    if active_contract() is None:
+        command = ["git", "status", "--porcelain"]
+    result = runner(command, repo_path)
     if result.returncode != 0:
         # A failed status check is treated as "do not touch" (conservative).
         return True

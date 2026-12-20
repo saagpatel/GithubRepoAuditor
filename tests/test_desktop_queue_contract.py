@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -61,6 +62,11 @@ def request(path, contract, *action):
     return desktop.queue_operation(path)
 
 
+def open_config_handles(checkout):
+    paths = [checkout / "audit-config.yaml", *sorted((checkout / "config").iterdir())]
+    return {path.name: os.open(path, os.O_RDONLY) for path in paths if path.is_file()}
+
+
 def test_protocol_and_refused_mutations(tmp_path, capsys):
     path, row, contract, fd = fixture_queue(tmp_path)
     try:
@@ -70,6 +76,7 @@ def test_protocol_and_refused_mutations(tmp_path, capsys):
         assert json.loads(capsys.readouterr().out) == {
             "version": 1,
             "verified_handle_preview": True,
+            "verified_config_handles": True,
             "approval": False,
             "apply": False,
         }
@@ -237,6 +244,9 @@ def test_desktop_cli_preview_uses_pinned_working_directory(tmp_path, monkeypatch
     (checkout / "config").mkdir(parents=True)
     catalog = checkout / "config" / "portfolio-catalog.yaml"
     catalog.write_text("{}")
+    (checkout / "audit-config.yaml").write_text("{}")
+    handles = open_config_handles(checkout)
+    contract["config_fds"] = handles
     monkeypatch.setattr(handler, "_desktop_checkout_root", lambda: checkout)
     monkeypatch.setattr(
         portfolio_truth_reconcile,
@@ -260,6 +270,8 @@ def test_desktop_cli_preview_uses_pinned_working_directory(tmp_path, monkeypatch
         assert desktop.active_contract() is None
     finally:
         os.close(fd)
+        for handle in handles.values():
+            os.close(handle)
 
 
 def test_cli_main_desktop_username_never_dispatches_server(tmp_path, monkeypatch):
@@ -324,6 +336,8 @@ def test_desktop_cli_preview_uses_checkout_config_not_output_config(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     path, row, contract, fd = fixture_queue(output)
+    handles = open_config_handles(checkout)
+    contract["config_fds"] = handles
     monkeypatch.chdir(output)
     monkeypatch.setattr(handler, "_desktop_checkout_root", lambda: checkout)
     monkeypatch.setattr(handler, "DEFAULT_PORTFOLIO_WORKSPACE", workspace)
@@ -370,6 +384,19 @@ def test_desktop_cli_preview_uses_checkout_config_not_output_config(
         assert "checkoutalias" in contexts[0].notion_context
         assert "foreignalias" not in contexts[0].notion_context
         assert desktop_config.desktop_config_dir() is None
+        alias = config / "project-registry-overrides.json"
+        alias.unlink()
+        alias.symlink_to(output / "config" / alias.name)
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit, match="Desktop preview refused"):
+            cli.main()
+        assert len(contexts) == 1
+        alias.unlink()
+        (checkout / "audit-config.yaml").unlink()
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit, match="Desktop preview refused"):
+            cli.main()
+        assert len(contexts) == 1
         catalog.unlink()
         monkeypatch.setattr(sys, "argv", argv)
         with pytest.raises(SystemExit, match="Desktop preview refused"):
@@ -377,3 +404,107 @@ def test_desktop_cli_preview_uses_checkout_config_not_output_config(
         assert len(contexts) == 1
     finally:
         os.close(fd)
+        for handle in handles.values():
+            os.close(handle)
+
+
+def test_desktop_cli_does_not_refresh_any_git_index(tmp_path, monkeypatch):
+    from github_repo_auditor import automation_executor, automation_workflow, cli
+    from github_repo_auditor.app import automation_proposals as handler
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    monkeypatch.delenv("GIT_OPTIONAL_LOCKS", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    def git(repo, *args):
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    indexes = {}
+    for name in ("repo", "unrelated"):
+        repo = workspace / name
+        repo.mkdir()
+        git(repo, "init", "-b", "main")
+        git(repo, "remote", "add", "origin", f"https://github.com/example/{name}.git")
+        tracked = repo / "README.md"
+        tracked.write_text("Synthetic repository\n")
+        git(repo, "add", "README.md")
+        git(
+            repo,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "-m",
+            "Fixture",
+        )
+        # Change stat data without changing file content so ordinary status refreshes the index.
+        stamp = time.time_ns() - 60_000_000_000
+        os.utime(tracked, ns=(stamp, stamp))
+        index = repo / ".git" / "index"
+        indexes[index] = (index.read_bytes(), index.stat().st_mtime_ns)
+
+    checkout = tmp_path / "checkout"
+    (checkout / "config").mkdir(parents=True)
+    (checkout / "config" / "portfolio-catalog.yaml").write_text(
+        "defaults: {}\ngroups: {}\nrepos: {}\n"
+    )
+    (checkout / "audit-config.yaml").write_text("{}")
+    output = tmp_path / "output"
+    output.mkdir()
+    path, row, contract, fd = fixture_queue(output)
+    handles = open_config_handles(checkout)
+    contract["config_fds"] = handles
+    monkeypatch.chdir(output)
+    monkeypatch.setattr(handler, "_desktop_checkout_root", lambda: checkout)
+    monkeypatch.setattr(handler, "DEFAULT_PORTFOLIO_WORKSPACE", workspace)
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_sources.load_notion_project_context",
+        lambda config_dir: {},
+    )
+    calls = []
+
+    def dispatch(proposal, project, **kwargs):
+        assert project.identity.repo_full_name == row.repo_full_name
+        assert kwargs["dry_run"] is True
+        assert not automation_executor._dirty_worktree(
+            workspace / "repo", kwargs["runner"]
+        )
+        calls.append(proposal.proposal_id)
+        return ExecutionResult(proposal.proposal_id, "dry-run", "synthetic")
+
+    monkeypatch.setattr(automation_workflow, "_dispatch_proposal", dispatch)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "example",
+            "--output-dir",
+            ".",
+            "--catalog",
+            str(checkout / "config" / "portfolio-catalog.yaml"),
+            "--config",
+            str(checkout / "audit-config.yaml"),
+            "--execute-proposals",
+            "--desktop-queue-contract",
+            json.dumps(contract),
+        ],
+    )
+    try:
+        cli.main()
+        assert calls == [row.proposal_id]
+        for index, (content, mtime) in indexes.items():
+            assert index.read_bytes() == content
+            assert index.stat().st_mtime_ns == mtime
+    finally:
+        os.close(fd)
+        for handle in handles.values():
+            os.close(handle)

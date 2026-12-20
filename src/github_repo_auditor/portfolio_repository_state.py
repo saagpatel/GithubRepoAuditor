@@ -502,7 +502,10 @@ def _unknown_result(
 
 def _git(path: Path, *args: str) -> str:
     return subprocess.run(
-        ["git", "-C", str(path), *args], check=True, capture_output=True, text=True
+        ["git", "--no-optional-locks", "-C", str(path), *args],
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
 
 
