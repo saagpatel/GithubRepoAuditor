@@ -25,8 +25,12 @@ transaction boundary. Import `DesktopStageResult`, `build_audit_inventory`,
    prior results. Use the explicit modes `report`, `security-burndown`, and
    `truth`. Require every expected stage to succeed. Burndown validation
    rechecks the report digest and compares both outputs against the canonical
-   builder and renderer. Truth validation binds the history filename to the
-   latest snapshot's timezone-aware `generated_at`.
+   builder and renderer. The report's `repos_audited` must equal its validated
+   audit inventory. Truth validation binds the history filename and registry
+   timestamp to the latest snapshot's timezone-aware `generated_at` at UTC
+   second precision. It checks the current snapshot and registry schemas,
+   project and entry counts, and matching auditor identities. Supplementary
+   registry entries may be present.
 4. Before publication, call `require_new_outputs` on the complete set of
    intended output names and the original input inventory. The publication
    layer must independently recheck destination absence and all input evidence
@@ -41,7 +45,7 @@ its offline end-to-end checks.
 
 The report producer must emit `dependabot_details_complete` and each alert's
 `first_patched_version_status` (`available` with a version or `unavailable`
-with a null version). It must also supply scope, package and ecosystem for high
+with a null version) for every alert. It must also supply scope, package and ecosystem for high
 and critical alerts. Advisory IDs may be absent, null or empty, or strings
 without surrounding whitespace. The validator rejects duplicate JSON keys at
 every nesting level.

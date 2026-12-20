@@ -124,29 +124,98 @@ def require_complete_ghas(data: object, report: dict) -> None:
                 not isinstance(ghsa_id, str) or ghsa_id != ghsa_id.strip()
             ):
                 raise ValueError("Desktop GHAS advisory ID is invalid.")
-            if detail["severity"] not in {"critical", "high"}:
-                continue
             patch_status = detail.get("first_patched_version_status")
             patch = detail.get("first_patched_version")
-            if (
-                detail.get("scope") not in ("runtime", "development")
-                or any(
-                    not isinstance(detail.get(key), str) or not detail[key].strip()
-                    for key in ("package", "ecosystem")
+            if "first_patched_version" not in detail or not (
+                (
+                    patch_status == "available"
+                    and isinstance(patch, str)
+                    and bool(patch.strip())
                 )
-                or "first_patched_version" not in detail
-                or not (
-                    (
-                        patch_status == "available"
-                        and isinstance(patch, str)
-                        and bool(patch.strip())
-                    )
-                    or (patch_status == "unavailable" and patch is None)
-                )
+                or (patch_status == "unavailable" and patch is None)
+            ):
+                raise ValueError("Desktop alert patch status is incomplete.")
+            if detail["severity"] not in {"critical", "high"}:
+                continue
+            if detail.get("scope") not in ("runtime", "development") or any(
+                not isinstance(detail.get(key), str) or not detail[key].strip()
+                for key in ("package", "ecosystem")
             ):
                 raise ValueError(
                     "Desktop high-severity alert classification is incomplete."
                 )
+
+
+def require_truth_registry(truth: dict, registry: dict) -> None:
+    """Check the producer's private snapshot inventory against its registry."""
+    from github_repo_auditor.portfolio_truth_types import SCHEMA_VERSION as TRUTH_SCHEMA
+    from github_repo_auditor.project_registry import SCHEMA_VERSION as REGISTRY_SCHEMA
+
+    if (
+        not isinstance(truth, dict)
+        or truth.get("schema_version") != TRUTH_SCHEMA
+        or not isinstance(truth.get("projects"), list)
+        or not truth["projects"]
+        or not isinstance(truth.get("source_summary"), dict)
+        or type(truth["source_summary"].get("project_count")) is not int
+        or truth["source_summary"]["project_count"] != len(truth["projects"])
+    ):
+        raise ValueError("Desktop truth has an invalid project inventory.")
+    projects = {}
+    for project in truth["projects"]:
+        identity = project.get("identity") if isinstance(project, dict) else None
+        if not isinstance(identity, dict):
+            raise ValueError("Desktop truth has an invalid project identity.")
+        key, name = identity.get("project_key"), identity.get("display_name")
+        if (
+            not isinstance(key, str)
+            or not key
+            or key != key.strip()
+            or not isinstance(name, str)
+            or not name.strip()
+            or key in projects
+        ):
+            raise ValueError("Desktop truth has an invalid project identity.")
+        projects[key] = name
+    if (
+        not isinstance(registry, dict)
+        or registry.get("schema_version") != REGISTRY_SCHEMA
+        or not isinstance(registry.get("entries"), list)
+        or not registry["entries"]
+        or type(registry.get("entry_count")) is not int
+        or registry["entry_count"] != len(registry["entries"])
+    ):
+        raise ValueError("Desktop truth produced an invalid registry inventory.")
+    expected_stamp = _generated_at(truth, label="truth").astimezone(timezone.utc)
+    if registry.get("generated_at") != expected_stamp.strftime("%Y-%m-%dT%H:%M:%SZ"):
+        raise ValueError("Desktop registry timestamp does not match truth.")
+    seen = set()
+    auditor_keys = set()
+    for entry in registry["entries"]:
+        if not isinstance(entry, dict):
+            raise ValueError("Desktop registry has an invalid entry.")
+        key, name, source = (
+            entry.get("canonical_key"),
+            entry.get("display_name"),
+            entry.get("source"),
+        )
+        if (
+            not isinstance(key, str)
+            or not key
+            or key != key.strip()
+            or key in seen
+            or not isinstance(name, str)
+            or not name.strip()
+            or source not in ("auditor", "supplementary")
+        ):
+            raise ValueError("Desktop registry has an invalid entry.")
+        seen.add(key)
+        if source == "auditor":
+            if projects.get(key) != name:
+                raise ValueError("Desktop registry does not match truth inventory.")
+            auditor_keys.add(key)
+    if auditor_keys != set(projects):
+        raise ValueError("Desktop registry does not match truth inventory.")
 
 
 def _generated_at(payload: object, *, label: str) -> datetime:
@@ -240,6 +309,8 @@ def validate_stage_result(
             not isinstance(report, dict)
             or report.get("username") != username
             or not isinstance(report.get("audits"), list)
+            or type(report.get("repos_audited")) is not int
+            or report["repos_audited"] != len(report["audits"])
             or not markdown[0].stat().st_size
         ):
             raise ValueError("Desktop report produced invalid audit output.")
@@ -320,6 +391,7 @@ def validate_stage_result(
     if not isinstance(registry, dict):
         raise ValueError("Desktop truth produced an invalid registry.")
     generated = _generated_at(truth, label="truth").astimezone(timezone.utc)
+    require_truth_registry(truth, registry)
     expected_name = f"portfolio-truth-{generated.strftime('%Y-%m-%dT%H%M%SZ')}.json"
     snapshots = [
         path

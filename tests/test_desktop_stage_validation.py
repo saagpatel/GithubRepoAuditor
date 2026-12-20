@@ -26,6 +26,7 @@ def repo(name):
 def report_for(*names):
     return {
         "username": "example",
+        "repos_audited": len(names),
         "generated_at": "2026-01-01T12:00:00+00:00",
         "audits": [
             {"metadata": {"name": n, "full_name": f"synthetic/{n}"}} for n in names
@@ -96,7 +97,7 @@ def test_high_alert_requires_classification_evidence(field):
     entry["dependabot_details"] = [detail]
     require_complete_ghas(data, report_for("Alpha"))
     detail.pop(field)
-    with pytest.raises(ValueError, match="classification"):
+    with pytest.raises(ValueError, match="classification|patch status"):
         require_complete_ghas(data, report_for("Alpha"))
 
 
@@ -380,33 +381,41 @@ def test_burndown_matches_real_handler_and_rejects_missing_alert(tmp_path):
         )
 
 
+def write_truth(stage, stamp="2026-01-01T01:02:03+00:00"):
+    from github_repo_auditor.demo_portfolio import DEMO_PROJECTS, build_snapshot
+    from github_repo_auditor.project_registry import build_project_registry
+
+    generated = datetime.fromisoformat(stamp)
+    truth = build_snapshot(
+        generated.astimezone(timezone.utc), project_specs=DEMO_PROJECTS[:2]
+    )
+    truth["generated_at"] = stamp
+    registry = build_project_registry(
+        truth, generated_at=generated.astimezone(timezone.utc)
+    )
+    utc_stamp = generated.astimezone(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+    (stage / "portfolio-truth-latest.json").write_text(json.dumps(truth))
+    (stage / f"portfolio-truth-{utc_stamp}.json").write_text(json.dumps(truth))
+    (stage / "project-registry.json").write_text(json.dumps(registry))
+    (stage / "project-registry.md").write_text("# Project registry\n")
+    (stage / "PORTFOLIO-AUDIT-REPORT.md").write_text("# Portfolio audit\n")
+    return truth, registry
+
+
 def test_truth_requires_matching_timestamp_and_valid_json(tmp_path):
     before = stage_files(tmp_path)
-    for name in (
-        "project-registry.json",
-        "project-registry.md",
-        "PORTFOLIO-AUDIT-REPORT.md",
-    ):
-        (tmp_path / name).write_text("{}")
+    write_truth(tmp_path)
     latest = tmp_path / "portfolio-truth-latest.json"
     snapshot = tmp_path / "portfolio-truth-2026-01-01T010203Z.json"
-    latest.write_text("not JSON")
-    snapshot.write_text("not JSON")
-    with pytest.raises(ValueError, match="generated_at"):
-        validate_stage_result("truth", tmp_path, "example", before, None)
-    payload = '{"generated_at":"2026-01-02T01:02:03+00:00"}'
-    latest.write_text(payload)
-    snapshot.write_text(payload)
-    with pytest.raises(ValueError, match="matching snapshot"):
-        validate_stage_result("truth", tmp_path, "example", before, None)
-    correct = tmp_path / "portfolio-truth-2026-01-02T010203Z.json"
-    snapshot.rename(correct)
     assert (
         validate_stage_result("truth", tmp_path, "example", before, None).mode
         == "truth"
     )
-    snapshot.write_text(payload)
+    snapshot.write_text("different")
     with pytest.raises(ValueError, match="matching snapshot"):
+        validate_stage_result("truth", tmp_path, "example", before, None)
+    latest.write_text("not JSON")
+    with pytest.raises(ValueError, match="generated_at"):
         validate_stage_result("truth", tmp_path, "example", before, None)
     with pytest.raises(ValueError, match="Unsupported"):
         validate_stage_result("other", tmp_path, "example", before, None)
@@ -414,19 +423,13 @@ def test_truth_requires_matching_timestamp_and_valid_json(tmp_path):
 
 def test_truth_history_uses_utc_instant_across_midnight(tmp_path):
     before = stage_files(tmp_path)
-    for name in (
-        "project-registry.json",
-        "project-registry.md",
-        "PORTFOLIO-AUDIT-REPORT.md",
-    ):
-        (tmp_path / name).write_text("{}")
-    payload = '{"generated_at":"2026-01-01T20:00:00-08:00"}'
-    (tmp_path / "portfolio-truth-latest.json").write_text(payload)
+    write_truth(tmp_path, "2026-01-01T20:00:00-08:00")
+    correct = tmp_path / "portfolio-truth-2026-01-02T040000Z.json"
     local = tmp_path / "portfolio-truth-2026-01-01T200000Z.json"
-    local.write_text(payload)
+    correct.rename(local)
     with pytest.raises(ValueError, match="matching snapshot"):
         validate_stage_result("truth", tmp_path, "example", before, None)
-    local.rename(tmp_path / "portfolio-truth-2026-01-02T040000Z.json")
+    local.rename(correct)
     assert (
         validate_stage_result("truth", tmp_path, "example", before, None).mode
         == "truth"
@@ -435,17 +438,11 @@ def test_truth_history_uses_utc_instant_across_midnight(tmp_path):
 
 def test_truth_rejects_duplicate_generated_at(tmp_path):
     before = stage_files(tmp_path)
-    for name in (
-        "project-registry.json",
-        "project-registry.md",
-        "PORTFOLIO-AUDIT-REPORT.md",
-    ):
-        (tmp_path / name).write_text("{}")
-    payload = (
+    write_truth(tmp_path)
+    latest = tmp_path / "portfolio-truth-latest.json"
+    latest.write_text(
         '{"generated_at":"2026-01-01T00:00:00Z","generated_at":"2026-01-02T00:00:00Z"}'
     )
-    (tmp_path / "portfolio-truth-latest.json").write_text(payload)
-    (tmp_path / "portfolio-truth-2026-01-02T000000Z.json").write_text(payload)
     with pytest.raises(ValueError, match="generated_at") as error:
         validate_stage_result("truth", tmp_path, "example", before, None)
     assert "duplicate keys" in str(error.value.__cause__)
@@ -453,18 +450,89 @@ def test_truth_rejects_duplicate_generated_at(tmp_path):
 
 def test_truth_rejects_duplicate_registry_fields(tmp_path):
     before = stage_files(tmp_path)
-    (tmp_path / "portfolio-truth-latest.json").write_text(
-        '{"generated_at":"2026-01-01T00:00:00Z"}'
-    )
-    (tmp_path / "portfolio-truth-2026-01-01T000000Z.json").write_text(
-        '{"generated_at":"2026-01-01T00:00:00Z"}'
-    )
-    (tmp_path / "project-registry.json").write_text('{"projects":{"a":1,"a":2}}')
-    for name in ("project-registry.md", "PORTFOLIO-AUDIT-REPORT.md"):
-        (tmp_path / name).write_text("report")
+    write_truth(tmp_path)
+    (tmp_path / "project-registry.json").write_text('{"entries":[],"entries":[]}')
     with pytest.raises(ValueError, match="invalid registry") as error:
         validate_stage_result("truth", tmp_path, "example", before, None)
     assert "duplicate keys" in str(error.value.__cause__)
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "projects",
+        "schema",
+        "project-count",
+        "entries",
+        "entry-count",
+        "old-registry",
+        "identity",
+    ],
+)
+def test_truth_rejects_incomplete_or_unrelated_inventory(tmp_path, problem):
+    before = stage_files(tmp_path)
+    truth, registry = write_truth(tmp_path)
+    if problem == "projects":
+        truth.pop("projects")
+    elif problem == "schema":
+        truth["schema_version"] = "unknown"
+    elif problem == "project-count":
+        truth["source_summary"]["project_count"] = False
+    elif problem == "entries":
+        registry.pop("entries")
+    elif problem == "entry-count":
+        registry["entry_count"] = False
+    elif problem == "old-registry":
+        registry["generated_at"] = "2025-12-31T01:02:03Z"
+    else:
+        registry["entries"][0]["canonical_key"] = "unrelated"
+    payload = json.dumps(truth)
+    (tmp_path / "portfolio-truth-latest.json").write_text(payload)
+    (tmp_path / "portfolio-truth-2026-01-01T010203Z.json").write_text(payload)
+    (tmp_path / "project-registry.json").write_text(json.dumps(registry))
+    with pytest.raises(ValueError):
+        validate_stage_result("truth", tmp_path, "example", before, None)
+
+
+@pytest.mark.parametrize("count", [None, False, 0, 2])
+def test_report_rejects_contradictory_count(tmp_path, count):
+    before = stage_files(tmp_path)
+    report = report_for("Alpha")
+    if count is None:
+        report.pop("repos_audited")
+    else:
+        report["repos_audited"] = count
+    write_report(tmp_path, report, ghas_for("Alpha"))
+    with pytest.raises(ValueError, match="invalid audit output"):
+        validate_stage_result(
+            "report",
+            tmp_path,
+            "example",
+            before,
+            build_audit_inventory([repo("Alpha")], []),
+        )
+
+
+@pytest.mark.parametrize("severity", ["low", "medium"])
+def test_lower_severity_patch_status_must_agree(severity):
+    data = ghas_for("Alpha")
+    entry = data["Alpha"]
+    entry["dependabot"][severity] = 1
+    detail = {
+        "severity": severity,
+        "first_patched_version_status": "available",
+        "first_patched_version": "2.0",
+    }
+    entry["dependabot_details"] = [detail]
+    require_complete_ghas(data, report_for("Alpha"))
+    detail["first_patched_version"] = None
+    with pytest.raises(ValueError, match="patch status"):
+        require_complete_ghas(data, report_for("Alpha"))
+    detail["first_patched_version_status"] = "unavailable"
+    require_complete_ghas(data, report_for("Alpha"))
+    detail.pop("first_patched_version_status")
+    with pytest.raises(ValueError, match="patch status"):
+        require_complete_ghas(data, report_for("Alpha"))
 
 
 def test_collisions_refused_even_for_identical_outputs(tmp_path):
