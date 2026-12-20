@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -117,6 +117,10 @@ def require_complete_ghas(data: object, report: dict) -> None:
         ):
             raise ValueError("Desktop GHAS counts and detail do not agree.")
         for detail in details:
+            if detail.get("ghsa_id") is not None and not isinstance(
+                detail["ghsa_id"], str
+            ):
+                raise ValueError("Desktop GHAS advisory ID is invalid.")
             if detail["severity"] not in {"critical", "high"}:
                 continue
             patch_status = detail.get("first_patched_version_status")
@@ -140,6 +144,23 @@ def require_complete_ghas(data: object, report: dict) -> None:
                 raise ValueError(
                     "Desktop high-severity alert classification is incomplete."
                 )
+
+
+def _generated_at(payload: object, *, label: str) -> datetime:
+    """Parse the timezone-aware timestamp emitted by the artifact producer."""
+    try:
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("generated_at"), str
+        ):
+            raise ValueError("Missing timestamp.")
+        generated = datetime.fromisoformat(
+            payload["generated_at"].replace("Z", "+00:00")
+        )
+        if generated.utcoffset() is None:
+            raise ValueError("Timestamp must include a timezone.")
+        return generated
+    except (ValueError, OverflowError) as error:
+        raise ValueError(f"Desktop {label} has an invalid generated_at.") from error
 
 
 def stage_files(stage: Path) -> dict[str, tuple[int, str]]:
@@ -219,6 +240,15 @@ def validate_stage_result(
             or not markdown[0].stat().st_size
         ):
             raise ValueError("Desktop report produced invalid audit output.")
+        # Both report writers and the GHAS writer use the producer's
+        # generated_at wall date, without converting it to the local timezone.
+        stamp = _generated_at(report, label="report").strftime("%Y-%m-%d")
+        if (
+            ghas[0].name != f"ghas-alerts-{username}-{stamp}.json"
+            or reports[0].name != f"audit-report-{username}-{stamp}.json"
+            or markdown[0].name != f"audit-report-{username}-{stamp}.md"
+        ):
+            raise ValueError("Desktop report filenames do not match generated_at.")
         require_selected_audits(report, selected)
         require_complete_ghas(data, report)
         return DesktopStageResult(
@@ -278,11 +308,9 @@ def validate_stage_result(
     try:
         latest_bytes = (stage / required[0]).read_bytes()
         truth = json.loads(latest_bytes)
-        generated = datetime.fromisoformat(truth["generated_at"].replace("Z", "+00:00"))
-        if generated.tzinfo is None:
-            raise ValueError("Timestamp must include a timezone.")
-    except (ValueError, TypeError, KeyError, AttributeError, OSError) as error:
+    except (ValueError, OSError) as error:
         raise ValueError("Desktop truth has an invalid generated_at.") from error
+    generated = _generated_at(truth, label="truth").astimezone(timezone.utc)
     expected_name = f"portfolio-truth-{generated.strftime('%Y-%m-%dT%H%M%SZ')}.json"
     snapshots = [
         path

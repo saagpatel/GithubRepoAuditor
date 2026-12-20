@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,7 @@ def repo(name):
 def report_for(*names):
     return {
         "username": "example",
+        "generated_at": "2026-01-01T12:00:00+00:00",
         "audits": [
             {"metadata": {"name": n, "full_name": f"synthetic/{n}"}} for n in names
         ],
@@ -96,6 +98,105 @@ def test_high_alert_requires_classification_evidence(field):
     detail.pop(field)
     with pytest.raises(ValueError, match="classification"):
         require_complete_ghas(data, report_for("Alpha"))
+
+
+@pytest.mark.parametrize(
+    "ghsa_id", [[], {}, ["GHSA-synthetic"], {"id": "GHSA"}, 1, False]
+)
+def test_report_rejects_non_string_advisory_id(ghsa_id):
+    data = ghas_for("Alpha")
+    data["Alpha"]["dependabot"]["critical"] = 1
+    data["Alpha"]["dependabot_details"] = [
+        {
+            "severity": "critical",
+            "scope": "runtime",
+            "package": "example",
+            "ecosystem": "pip",
+            "first_patched_version": "2.0",
+            "first_patched_version_status": "available",
+            "ghsa_id": ghsa_id,
+        }
+    ]
+    with pytest.raises(ValueError, match="advisory ID"):
+        require_complete_ghas(data, report_for("Alpha"))
+
+
+@pytest.mark.parametrize("identifier", [None, "", "missing"])
+def test_advisory_id_fallback_remains_supported(identifier):
+    from github_repo_auditor.security_burndown import build_security_burndown
+
+    data = ghas_for("Alpha")
+    data["Alpha"]["dependabot"]["high"] = 1
+    detail = {
+        "severity": "high",
+        "scope": "runtime",
+        "package": "example",
+        "ecosystem": "pip",
+        "first_patched_version": "2.0",
+        "first_patched_version_status": "available",
+    }
+    if identifier != "missing":
+        detail["ghsa_id"] = identifier
+    data["Alpha"]["dependabot_details"] = [detail]
+    require_complete_ghas(data, report_for("Alpha"))
+    assert build_security_burndown(data).distinct_advisories == 1
+
+
+def test_report_filenames_follow_real_producer_date(tmp_path):
+    from github_repo_auditor.app.run_audit import _date_str as ghas_date
+    from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
+    from github_repo_auditor.reporter import write_json_report, write_markdown_report
+
+    generated = datetime(2026, 1, 1, 20, tzinfo=timezone(timedelta(hours=-8)))
+    metadata = RepoMetadata(
+        name="Alpha",
+        full_name="synthetic/Alpha",
+        description=None,
+        language=None,
+        languages={},
+        private=False,
+        fork=False,
+        archived=False,
+        created_at=generated,
+        updated_at=generated,
+        pushed_at=generated,
+        default_branch="main",
+        stars=0,
+        forks=0,
+        open_issues=0,
+        size_kb=0,
+        html_url="https://example.invalid/Alpha",
+        clone_url="https://example.invalid/Alpha.git",
+    )
+    report = AuditReport(
+        username="example",
+        generated_at=generated,
+        total_repos=1,
+        repos_audited=1,
+        tier_distribution={},
+        average_score=0.0,
+        language_distribution={},
+        audits=[
+            RepoAudit(
+                metadata=metadata,
+                analyzer_results=[],
+                overall_score=0.0,
+                completeness_tier="minimal",
+            )
+        ],
+        errors=[],
+    )
+    before = stage_files(tmp_path)
+    write_json_report(report, tmp_path)
+    write_markdown_report(report, tmp_path)
+    ghas = tmp_path / f"ghas-alerts-example-{ghas_date(report.generated_at)}.json"
+    ghas.write_text(json.dumps(ghas_for("Alpha")))
+    selected = build_audit_inventory([repo("Alpha")], [])
+    result = validate_stage_result("report", tmp_path, "example", before, selected)
+    assert result.outputs[0] == "ghas-alerts-example-2026-01-01.json"
+    ghas.rename(tmp_path / "ghas-alerts-example-2026-01-02.json")
+    with pytest.raises(ValueError, match="filenames"):
+        validate_stage_result("report", tmp_path, "example", before, selected)
 
 
 @pytest.mark.parametrize(
@@ -243,6 +344,27 @@ def test_truth_requires_matching_timestamp_and_valid_json(tmp_path):
         validate_stage_result("truth", tmp_path, "example", before, None)
     with pytest.raises(ValueError, match="Unsupported"):
         validate_stage_result("other", tmp_path, "example", before, None)
+
+
+def test_truth_history_uses_utc_instant_across_midnight(tmp_path):
+    before = stage_files(tmp_path)
+    for name in (
+        "project-registry.json",
+        "project-registry.md",
+        "PORTFOLIO-AUDIT-REPORT.md",
+    ):
+        (tmp_path / name).write_text("{}")
+    payload = '{"generated_at":"2026-01-01T20:00:00-08:00"}'
+    (tmp_path / "portfolio-truth-latest.json").write_text(payload)
+    local = tmp_path / "portfolio-truth-2026-01-01T200000Z.json"
+    local.write_text(payload)
+    with pytest.raises(ValueError, match="matching snapshot"):
+        validate_stage_result("truth", tmp_path, "example", before, None)
+    local.rename(tmp_path / "portfolio-truth-2026-01-02T040000Z.json")
+    assert (
+        validate_stage_result("truth", tmp_path, "example", before, None).mode
+        == "truth"
+    )
 
 
 def test_collisions_refused_even_for_identical_outputs(tmp_path):
