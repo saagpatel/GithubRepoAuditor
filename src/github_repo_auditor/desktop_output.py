@@ -1,6 +1,6 @@
 """Publish staged refresh artifacts using borrowed verified file handles.
 
-Displaced files and transaction journals are retained for manual cleanup.
+Only new files are published. Private journals are retained for manual cleanup.
 An unfinished transaction prevents further publication.
 """
 
@@ -211,12 +211,24 @@ def preflight_desktop_files(
             fcntl.flock(parent, fcntl.LOCK_UN)
 
 
+def _verify_inputs(parent: int, inputs: dict[str, tuple[int, str]]) -> None:
+    """Recheck borrowed inputs while holding the same lock as publication."""
+    _validate_names(inputs)
+    for name, (handle, digest) in inputs.items():
+        _verify_handle(parent, name, handle)
+        before = _identity(os.fstat(handle))
+        if _digest(handle) != digest or _identity(os.fstat(handle)) != before:
+            raise ValueError("Desktop inputs changed during refresh.")
+        _verify_handle(parent, name, handle)
+
+
 def publish_desktop_files(
     output_fd: int,
     identity: object,
     files: dict[str, bytes],
     expected: dict[str, str | None],
     handles: dict[str, int | None],
+    inputs: dict[str, tuple[int, str]] | None = None,
 ) -> None:
     """Publish only new files. Existing outputs require manual handling.
 
@@ -237,6 +249,7 @@ def publish_desktop_files(
     with pinned_output(output_fd, identity) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
         try:
+            _verify_inputs(parent, inputs or {})
             retained = _retained_size(parent)
             if retained + sum(map(len, files.values())) > _LIMIT:
                 raise ValueError("Desktop retention limit requires manual cleanup.")
@@ -285,6 +298,7 @@ def publish_desktop_files(
                             os.close(fd)
                         staged[leaf] = stage
                     os.fsync(transaction)
+                    _verify_inputs(parent, inputs or {})
                     for leaf, stage in staged.items():
                         _verify_handle(parent, leaf, None)
                         _record(

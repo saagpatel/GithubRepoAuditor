@@ -133,3 +133,34 @@ def test_native_publish_new_and_replace_retains_original(directory):
     finally:
         os.close(original)
     assert (path / "sample.json").read_bytes() == b"one"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
+def test_changed_input_between_preflight_and_commit_is_refused(directory, monkeypatch):
+    path, fd, identity = directory
+    old = path / "source.json"
+    old.write_bytes(b"original")
+    real = output.preflight_desktop_files
+
+    def delayed(*args):
+        real(*args)
+        old.write_bytes(b"updated")
+
+    monkeypatch.setattr(output, "preflight_desktop_files", delayed)
+    with old.open("rb") as src:
+        with pytest.raises(ValueError, match="inputs changed"):
+            output.publish_desktop_files(
+                fd,
+                identity,
+                {"new.json": b"new"},
+                {"new.json": None},
+                {"new.json": None},
+                {
+                    "source.json": (
+                        src.fileno(),
+                        hashlib.sha256(b"original").hexdigest(),
+                    )
+                },
+            )
+    assert not (path / "new.json").exists()
+    assert not list(path.glob(".desktop-refresh-*"))

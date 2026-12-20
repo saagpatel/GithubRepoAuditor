@@ -70,7 +70,8 @@ def test_full_stages_all_commands_before_publishing(refresh):
         "--portfolio-truth",
     ]
     assert len(published) == 1
-    _, _, files, expected, handles = published[0]
+    _, _, files, expected, handles, inputs = published[0]
+    assert inputs == {}
     assert set(files) == {
         "ghas-alerts-example-2026-01-01.json",
         "security-burndown-example-2026-01-01.json",
@@ -161,3 +162,9 @@ def test_staged_replacement_refused(refresh):
             )
     assert not published
     assert path.read_text() == "old"
+
+
+def test_protocol_probe_does_not_start_a_stage(refresh, capsys):
+    desktop_refresh.run_desktop_refresh(["--desktop-output-protocol"])
+    assert json.loads(capsys.readouterr().out) == {"version": 1}
+    assert not refresh[4] and not refresh[5]

@@ -85,6 +85,9 @@ def run_desktop_refresh(argv: list[str]) -> None:
         read_desktop_files,
     )
 
+    if argv == ["--desktop-output-protocol"]:
+        print(json.dumps({"version": 1}))
+        return
     mode, username, raw_identity, handles = _supported(argv)
     identity = json.loads(raw_identity)
     if not valid_local_identity(identity):
@@ -189,6 +192,10 @@ def run_desktop_refresh(argv: list[str]) -> None:
                     files,
                     prior,
                     {name: handles.get(name) for name in files},
+                    {
+                        name: (handle, expected[name])
+                        for name, handle in handles.items()
+                    },
                 )
     finally:
         os.close(fd)
