@@ -806,3 +806,29 @@ def test_preview_does_not_require_space_for_execution_results(tmp_path, monkeypa
     )
     assert [result.outcome for result in results] == ["dry-run"]
     assert path.read_bytes() == original
+
+
+def test_catalog_reservation_uses_exact_serialized_path_at_boundary(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    from github_repo_auditor import automation_proposals as store
+    from github_repo_auditor import automation_workflow as workflow
+
+    path = tmp_path / "queue.json"
+    catalog = Path('café-"'.replace("/", "_"))
+    proposal = _proposal(action_type=ACTION_CATALOG_SEED)
+    projected = replace(
+        proposal, status=STATUS_EXECUTED, executed_at=NOW, execution_ref=str(catalog)
+    )
+    exact = len(store.serialize_proposals([projected], path=path).encode())
+    monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", exact)
+    workflow._require_batch_fits(
+        [proposal], path=path, catalog_path=catalog, executed_at=NOW
+    )
+    monkeypatch.setattr(store, "MAX_PROPOSAL_QUEUE_BYTES", exact - 1)
+    with pytest.raises(store.ProposalQueueValidationError, match="size limit"):
+        workflow._require_batch_fits(
+            [proposal], path=path, catalog_path=catalog, executed_at=NOW
+        )

@@ -162,7 +162,6 @@ def _resolve_project(
 # Limit includes JSON quotes and escaping, as written by serialize_proposals.
 MAX_EXECUTION_REFERENCE_JSON_BYTES = 2048
 _REFERENCE_DIGEST_PREFIX = "oversized-result-json-sha256:"
-_DIGEST_REFERENCE_LENGTH = len(json.dumps(_REFERENCE_DIGEST_PREFIX + "0" * 64))
 
 
 def _json_size(value: object) -> int:
@@ -208,7 +207,7 @@ def _require_batch_fits(
                 raise ProposalQueueValidationError(
                     "Catalog reference exceeds the writer limit."
                 )
-            reference_size = max(reference_size, _DIGEST_REFERENCE_LENGTH)
+            # The catalog executor returns this exact path on success.
         else:
             continue
         projected = replace(
