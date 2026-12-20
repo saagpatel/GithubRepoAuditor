@@ -16,6 +16,7 @@ import secrets
 import stat
 import sys
 from contextlib import contextmanager
+from collections.abc import Callable
 
 from github_repo_auditor.local_identity import (
     _descriptor_identity,
@@ -26,6 +27,8 @@ from github_repo_auditor.replacement_metadata import (
     require_replacement_mount,
 )
 
+_TRUTH_LOCK = ".portfolio-truth-latest.json.lock"
+_TRUTH_JOURNAL = ".portfolio-truth-publish-journal.json"
 _SECURITY_LOCK = ".github-security-coverage-latest.json.lock"
 _LIMIT = 512 * 1024 * 1024
 _PENDING = ".desktop-refresh-pending-"
@@ -44,8 +47,6 @@ def pinned_output(fd: int, expected: object):
             or _descriptor_identity(owned) != expected
         ):
             raise ValueError("Desktop output identity changed.")
-        require_private_access(owned, directory=True, parent=True)
-        require_replacement_mount(owned)
         yield owned
     finally:
         os.close(owned)
@@ -98,7 +99,7 @@ def _verify_handle(parent: int, name: str, fd: int | None) -> None:
 def _validate_names(names, *, inputs: bool = False) -> None:
     if len(set(names)) != len(names) or any(
         not isinstance(n, str)
-        or not (_NAME.fullmatch(n) or (inputs and n == _SECURITY_LOCK))
+        or not (_NAME.fullmatch(n) or (inputs and n in {_SECURITY_LOCK, _TRUTH_LOCK}))
         for n in names
     ):
         raise ValueError("Invalid desktop artifact names.")
@@ -117,7 +118,12 @@ def _retained_size(parent: int) -> int:
             name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
         )
         try:
-            require_private_access(directory, directory=True)
+            if sys.platform == "darwin":
+                require_private_access(directory, directory=True)
+            else:
+                info = os.fstat(directory)
+                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                    raise ValueError("Invalid retained desktop directory.")
             for leaf in os.listdir(directory):
                 info = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode):
@@ -200,6 +206,43 @@ def _record(journal: int, data: dict) -> None:
     os.fsync(journal)
 
 
+@contextmanager
+def _truth_publication_lock(parent: int, handles: dict[str, int | None]):
+    """Acquire the ordinary publisher lock after the directory lock."""
+    handle = handles.get(_TRUTH_LOCK)
+    _verify_handle(parent, _TRUTH_LOCK, handle)
+    owned = handle is None
+    if owned:
+        handle = os.open(
+            _TRUTH_LOCK,
+            os.O_RDONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent,
+        )
+    assert handle is not None
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise ValueError("Invalid truth publication lock.")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            _check_truth_lock(parent, handle)
+            yield handle
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        if owned:
+            os.close(handle)
+
+
+def _check_truth_lock(parent: int, handle: int) -> None:
+    _verify_handle(parent, _TRUTH_LOCK, handle)
+    try:
+        os.stat(_TRUTH_JOURNAL, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise ValueError("An unfinished truth publication requires reconciliation.")
+
+
 def _require_publication_platform() -> None:
     if sys.platform != "darwin" or not hasattr(ctypes.CDLL(None), "renameatx_np"):
         raise OSError("Verified desktop publication requires macOS rename support.")
@@ -218,6 +261,8 @@ def preflight_desktop_files(
             for name, fd in handles.items():
                 _verify_handle(parent, name, fd)
             _require_publication_platform()
+            require_private_access(parent, directory=True, parent=True)
+            require_replacement_mount(parent)
         finally:
             fcntl.flock(parent, fcntl.LOCK_UN)
 
@@ -252,6 +297,7 @@ def publish_desktop_files(
     handles: dict[str, int | None],
     inputs: dict[str, tuple[int, str]] | None = None,
     source_mtimes: dict[str, int] | None = None,
+    verify_current: Callable[[], None] | None = None,
 ) -> None:
     """Publish only new files. Existing outputs require manual handling.
 
@@ -270,78 +316,114 @@ def publish_desktop_files(
         raise ValueError("Existing desktop outputs require manual handling.")
     if sum(map(len, files.values())) > _LIMIT:
         raise ValueError("Desktop retention limit requires manual cleanup.")
+    if inputs and _TRUTH_LOCK in inputs:
+        handles = {**handles, _TRUTH_LOCK: inputs[_TRUTH_LOCK][0]}
     preflight_desktop_files(output_fd, identity, handles)
+    if verify_current is None:
+        raise ValueError("Current producer and receipt verification is required.")
     with pinned_output(output_fd, identity) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
         try:
-            _verify_inputs(parent, inputs or {}, source_mtimes)
-            retained = _retained_size(parent)
-            if retained + sum(map(len, files.values())) > _LIMIT:
-                raise ValueError("Desktop retention limit requires manual cleanup.")
-            for name, handle in handles.items():
-                _verify_handle(parent, name, handle)
-            # Keep the same read-only validation on each platform. Publication
-            # still requires exclusive rename support before the first write.
-            _require_publication_platform()
-            token = secrets.token_hex(16)
-            pending = _PENDING + token
-            os.mkdir(pending, mode=0o700, dir_fd=parent)
-            os.fsync(parent)
-            transaction = os.open(
-                pending, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+            with _truth_publication_lock(parent, handles) as truth_lock:
+                _publish_locked(
+                    parent,
+                    identity,
+                    files,
+                    expected,
+                    handles,
+                    inputs,
+                    source_mtimes,
+                    verify_current,
+                    truth_lock,
+                )
+        finally:
+            fcntl.flock(parent, fcntl.LOCK_UN)
+
+
+def _publish_locked(
+    parent,
+    identity,
+    files,
+    expected,
+    handles,
+    inputs,
+    source_mtimes,
+    verify_current,
+    truth_lock,
+):
+    _verify_inputs(parent, inputs or {}, source_mtimes)
+    retained = _retained_size(parent)
+    if retained + sum(map(len, files.values())) > _LIMIT:
+        raise ValueError("Desktop retention limit requires manual cleanup.")
+    for name, handle in handles.items():
+        _verify_handle(parent, name, handle)
+    # Keep the same read-only validation on each platform. Publication
+    # still requires exclusive rename support before the first write.
+    _require_publication_platform()
+    token = secrets.token_hex(16)
+    pending = _PENDING + token
+    os.mkdir(pending, mode=0o700, dir_fd=parent)
+    os.fsync(parent)
+    transaction = os.open(
+        pending, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+    )
+    try:
+        require_private_access(transaction, directory=True)
+        journal = os.open(
+            "journal.jsonl",
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=transaction,
+        )
+        try:
+            _record(
+                journal,
+                {
+                    "state": "pending",
+                    "identity": identity,
+                    "expected": expected,
+                },
             )
-            try:
-                require_private_access(transaction, directory=True)
-                journal = os.open(
-                    "journal.jsonl",
-                    os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            os.fsync(transaction)
+            staged = {}
+            for index, (leaf, content) in enumerate(files.items()):
+                stage = f"file-{index}"
+                fd = os.open(
+                    stage,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                     0o600,
                     dir_fd=transaction,
                 )
                 try:
-                    _record(
-                        journal,
-                        {
-                            "state": "pending",
-                            "identity": identity,
-                            "expected": expected,
-                        },
-                    )
-                    os.fsync(transaction)
-                    staged = {}
-                    for index, (leaf, content) in enumerate(files.items()):
-                        stage = f"file-{index}"
-                        fd = os.open(
-                            stage,
-                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                            0o600,
-                            dir_fd=transaction,
-                        )
-                        try:
-                            with os.fdopen(os.dup(fd), "wb") as stream:
-                                stream.write(content)
-                                stream.flush()
-                            os.fsync(fd)
-                        finally:
-                            os.close(fd)
-                        staged[leaf] = stage
-                    os.fsync(transaction)
-                    _verify_inputs(parent, inputs or {}, source_mtimes)
-                    for leaf, stage in staged.items():
-                        _verify_handle(parent, leaf, None)
-                        _record(
-                            journal,
-                            {"state": "publishing", "name": leaf, "stage": stage},
-                        )
-                        _rename(transaction, stage, parent, leaf, 4)  # RENAME_EXCL
-                        os.fsync(parent)
-                        os.fsync(transaction)
-                    _record(journal, {"state": "complete"})
+                    with os.fdopen(os.dup(fd), "wb") as stream:
+                        stream.write(content)
+                        stream.flush()
+                    os.fsync(fd)
                 finally:
-                    os.close(journal)
-                _rename(parent, pending, parent, _RETAINED + token, 4)
+                    os.close(fd)
+                staged[leaf] = stage
+            os.fsync(transaction)
+            _verify_inputs(parent, inputs or {}, source_mtimes)
+            _check_truth_lock(parent, truth_lock)
+            if verify_current is None:
+                raise ValueError(
+                    "Current producer and receipt verification is required."
+                )
+            verify_current()
+            _check_truth_lock(parent, truth_lock)
+            for leaf, stage in staged.items():
+                _verify_handle(parent, leaf, None)
+                _record(
+                    journal,
+                    {"state": "publishing", "name": leaf, "stage": stage},
+                )
+                _rename(transaction, stage, parent, leaf, 4)  # RENAME_EXCL
                 os.fsync(parent)
-            finally:
-                os.close(transaction)
+                os.fsync(transaction)
+            _record(journal, {"state": "complete"})
         finally:
-            fcntl.flock(parent, fcntl.LOCK_UN)
+            os.close(journal)
+        _rename(parent, pending, parent, _RETAINED + token, 4)
+        os.fsync(parent)
+    finally:
+        os.close(transaction)

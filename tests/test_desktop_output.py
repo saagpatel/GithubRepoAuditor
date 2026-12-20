@@ -120,6 +120,7 @@ def test_native_publish_new_and_replace_retains_original(directory):
         {"sample.json": b"one"},
         {"sample.json": None},
         {"sample.json": None},
+        verify_current=lambda: None,
     )
     original = os.open(path / "sample.json", os.O_RDONLY)
     try:
@@ -162,6 +163,7 @@ def test_changed_input_between_preflight_and_commit_is_refused(directory, monkey
                         hashlib.sha256(b"original").hexdigest(),
                     )
                 },
+                verify_current=lambda: None,
             )
     assert not (path / "new.json").exists()
     assert not list(path.glob(".desktop-refresh-*"))
@@ -180,6 +182,7 @@ def test_unsupported_platform_refuses_even_a_valid_new_file(directory, monkeypat
     assert not list(path.glob(".desktop-refresh-*"))
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
 def test_input_mtime_change_blocks_publication(directory):
     path, parent, identity = directory
     file = path / "audit-report-example-a.json"
@@ -202,7 +205,109 @@ def test_input_mtime_change_blocks_publication(directory):
                 {"new.json": None},
                 inputs,
                 {file.name: stamp},
+                verify_current=lambda: None,
             )
         assert not (path / "new.json").exists()
     finally:
         os.close(handle)
+
+
+def test_linux_diagnostics_use_real_storage_helpers(tmp_path, monkeypatch):
+    """Read-only diagnostics precede unsupported publication on Linux."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(output, "sys", SimpleNamespace(platform="linux"))
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        identity = _descriptor_identity(fd)
+        pending = tmp_path / ".desktop-refresh-pending-test"
+        pending.mkdir(mode=0o700)
+        with pytest.raises(ValueError, match="reconciliation"):
+            output.preflight_desktop_files(fd, identity, {})
+        pending.rmdir()
+        (tmp_path / "unexpected.json").write_bytes(b"x")
+        with pytest.raises(ValueError, match="verified regular"):
+            output.preflight_desktop_files(fd, identity, {"unexpected.json": None})
+        retained = tmp_path / ".desktop-refresh-retained-test"
+        retained.mkdir(mode=0o700)
+        with (retained / "retained").open("wb") as stream:
+            stream.truncate(output._LIMIT)
+        with pytest.raises(ValueError, match="limit"):
+            output.preflight_desktop_files(fd, identity, {})
+        (retained / "retained").unlink()
+        retained.rmdir()
+        with pytest.raises(OSError, match="requires macOS"):
+            output.preflight_desktop_files(fd, identity, {"new.json": None})
+        assert not (tmp_path / "new.json").exists()
+    finally:
+        os.close(fd)
+
+
+def test_ordinary_publication_lock_and_late_journal(tmp_path):
+    """An ordinary publisher that starts after preflight blocks desktop."""
+    import fcntl
+    import threading
+
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    lock_path = tmp_path / output._TRUTH_LOCK
+    lock_path.touch(mode=0o600)
+    read = os.open(lock_path, os.O_RDONLY)
+    writer = os.open(lock_path, os.O_RDWR)
+    started = threading.Event()
+    release = threading.Event()
+
+    def ordinary():
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        started.set()
+        assert release.wait(5)
+        (tmp_path / output._TRUTH_JOURNAL).write_text("{}")
+        fcntl.flock(writer, fcntl.LOCK_UN)
+
+    worker = threading.Thread(target=ordinary)
+    worker.start()
+    try:
+        assert started.wait(5)
+        release.set()
+        with pytest.raises(ValueError, match="unfinished truth"):
+            with output._truth_publication_lock(parent, {output._TRUTH_LOCK: read}):
+                pytest.fail("An ordinary recovery journal must block publication")
+    finally:
+        release.set()
+        worker.join(timeout=5)
+        os.close(writer)
+        os.close(read)
+        os.close(parent)
+    assert not worker.is_alive()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
+def test_final_verification_runs_under_ordinary_lock_before_rename(directory):
+    import fcntl
+
+    path, parent, identity = directory
+    lock_path = path / output._TRUTH_LOCK
+    lock_path.touch(mode=0o600)
+    inherited = os.open(lock_path, os.O_RDONLY)
+    competing = os.open(lock_path, os.O_RDWR)
+
+    def expired():
+        assert not (path / "new.json").exists()
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raise ValueError("Receipt expired.")
+
+    try:
+        with pytest.raises(ValueError, match="expired"):
+            output.publish_desktop_files(
+                parent,
+                identity,
+                {"new.json": b"new"},
+                {"new.json": None},
+                {output._TRUTH_LOCK: inherited, "new.json": None},
+                verify_current=expired,
+            )
+        assert not (path / "new.json").exists()
+        assert list(path.glob(".desktop-refresh-pending-*"))
+    finally:
+        os.close(competing)
+        os.close(inherited)
