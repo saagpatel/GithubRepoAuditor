@@ -19,6 +19,7 @@ from uuid import uuid4
 from github_repo_auditor.local_identity import (
     _descriptor_identity,
     local_project_identity,
+    valid_local_identity,
 )
 from github_repo_auditor.queue_directory import parse_output_identity
 
@@ -519,25 +520,33 @@ def _retention_vault():
         ):
             raise ValueError("Private retention must share the workspace volume.")
         if "fd" not in state:
-            created = False
             try:
                 os.mkdir(root.name, 0o700, dir_fd=home_fd)
-                created = True
             except FileExistsError:
                 existing = os.stat(root.name, dir_fd=home_fd, follow_symlinks=False)
                 if not stat.S_ISDIR(existing.st_mode):
                     raise ValueError("Private retention root is not a directory.")
-            if created:
-                os.fsync(home_fd)
             fd = os.open(
                 root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd
             )
             try:
                 require_replacement_mount(fd)
                 require_private_access(fd, directory=True)
-                if os.fstat(fd).st_dev != os.fstat(home_fd).st_dev:
-                    raise ValueError("Private retention volume changed.")
+                if os.fstat(fd).st_dev != os.fstat(
+                    home_fd
+                ).st_dev or not os.path.samestat(
+                    os.fstat(fd),
+                    os.stat(root.name, dir_fd=home_fd, follow_symlinks=False),
+                ):
+                    raise ValueError("Private retention volume or identity changed.")
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A previous mkdir may have succeeded even if its home sync failed.
+                os.fsync(home_fd)
+                if not os.path.samestat(
+                    os.fstat(fd),
+                    os.stat(root.name, dir_fd=home_fd, follow_symlinks=False),
+                ):
+                    raise ValueError("Private retention root changed.")
                 state.update(
                     fd=fd,
                     home_fd=home_fd,
@@ -754,6 +763,7 @@ def _slot_record(fd: int, name: str) -> dict:
         "slot",
         "role",
         "target",
+        "target_parent_identity",
         "vault_identity",
         "directory_identity",
         "reserved_bytes",
@@ -778,6 +788,7 @@ def _slot_record(fd: int, name: str) -> dict:
         != _RETENTION_OVERHEAD + sum(record[key] for key in sizes)
         or not isinstance(record.get("target"), str)
         or not Path(record["target"]).is_absolute()
+        or not valid_local_identity(record.get("target_parent_identity"))
         or not isinstance(record.get("incoming_digest"), str)
         or not re.fullmatch(r"[0-9a-f]{64}", record["incoming_digest"])
         or (
@@ -855,13 +866,26 @@ def _retention_state_digest(record, binding, intent) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+def _require_retention_target(record: dict, target: Path, *, private=False) -> int:
+    """Bind a recorded target to its current pinned physical parent."""
+    from github_repo_auditor.replacement_metadata import require_private_access
+
+    if record["target"] != str(_absolute_publication_path(target)):
+        raise ValueError("Private retention target changed.")
+    _, fd = publication_location(target)
+    if fd is None or _descriptor_identity(fd) != record["target_parent_identity"]:
+        raise ValueError("Private retention target parent changed.")
+    if private:
+        require_private_access(fd, directory=True, parent=True)
+    return fd
+
+
 def _record_retention_intent(
     source: Path, target: Path, *, mode: str, evidence, sizes=(0, 0)
 ) -> None:
     fd, root_fd, _ = _stage_directory(source.parent)
     record = _slot_record(fd, source.parent.name)
-    if record["target"] != str(_absolute_publication_path(target)):
-        raise ValueError("Private retention target changed.")
+    _require_retention_target(record, target, private=True)
     size, metadata = sizes
     extra = (
         max(
@@ -928,8 +952,12 @@ def _prepared_retirement(target: Path, expected) -> Path | None:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
         try:
             record = _slot_record(fd, name)
-            if record["role"] != "retirement" or record["target"] != str(
-                _absolute_publication_path(target)
+            _, target_fd = publication_location(target)
+            if (
+                record["role"] != "retirement"
+                or record["target"] != str(_absolute_publication_path(target))
+                or target_fd is None
+                or record["target_parent_identity"] != _descriptor_identity(target_fd)
             ):
                 continue
             children = set(_retention_names(fd, 5))
@@ -938,7 +966,9 @@ def _prepared_retirement(target: Path, expected) -> Path | None:
             binding = _read_retention_record(fd, "binding.json")
             if binding != {"evidence": list(expected)}:
                 continue
-            _validate_retained_slot(record["slot"], allow_prepared_retirement=True)
+            _validate_retained_slot(
+                record["slot"], allow_prepared_retirement=True, inventory=True
+            )
             if match is not None:
                 raise ValueError(
                     "Multiple prepared private retirements require reconciliation."
@@ -955,6 +985,35 @@ def _record_target_path(record: dict) -> Path:
     if output is not None and path.is_relative_to(output[0]):
         return path.relative_to(output[0])
     return path
+
+
+_UNAVAILABLE_TARGET = object()
+
+
+def _record_target_evidence(record: dict, *, inventory=False):
+    """Read a target only when its original parent is pinned in this refresh."""
+    path = _record_target_path(record)
+    output = _REFRESH.get()
+    workspace = _WORKSPACE.get()
+    history = _HISTORY.get()
+    in_scope = output is not None and (
+        (not path.is_absolute() and path.parent == Path("."))
+        or (history is not None and path.parent == Path("history"))
+        or (
+            workspace is not None and path.is_absolute() and path.parent == workspace[0]
+        )
+        or (path.is_absolute() and path.parent == output[0])
+    )
+    if not in_scope:
+        if inventory:
+            return _UNAVAILABLE_TARGET
+        raise ValueError("Private retention target is not pinned.")
+    _, fd = publication_location(path)
+    if fd is None or _descriptor_identity(fd) != record["target_parent_identity"]:
+        if inventory:
+            return _UNAVAILABLE_TARGET
+        raise ValueError("Private retention target parent changed.")
+    return _bound_file_evidence(path)
 
 
 def _retention_usage(root_fd: int) -> tuple[int, int]:
@@ -1073,6 +1132,7 @@ def _new_retention_slot(
                 "slot": slot,
                 "role": role,
                 "target": str(_absolute_publication_path(target)),
+                "target_parent_identity": _descriptor_identity(target_fd),
                 "vault_identity": retained_vault_identity(),
                 "directory_identity": _directory_identity(fd),
                 "reserved_bytes": reserve,
@@ -1134,7 +1194,12 @@ def retained_slot_id(path: Path) -> str:
 
 
 def _validate_retained_slot(
-    slot_id: str, *, target=None, role=None, allow_prepared_retirement=False
+    slot_id: str,
+    *,
+    target=None,
+    role=None,
+    allow_prepared_retirement=False,
+    inventory=False,
 ) -> Path:
     """Validate the durable slot state without modifying it.
 
@@ -1157,6 +1222,8 @@ def _validate_retained_slot(
         and record["target"] != str(_absolute_publication_path(Path(target)))
     ) or (role is not None and record["role"] != role):
         raise ValueError("Private retention target or role changed.")
+    if target is not None:
+        _require_retention_target(record, Path(target))
     children = set(_retention_names(fd, 5))
     if not {"record.json", "binding.json"} <= children or not children <= {
         "record.json",
@@ -1192,7 +1259,13 @@ def _validate_retained_slot(
             valid = (
                 allow_prepared_retirement
                 and actual is None
-                and _bound_file_evidence(_record_target_path(record)) == tuple(incoming)
+                and (
+                    inventory
+                    and _record_target_evidence(record, inventory=True)
+                    is _UNAVAILABLE_TARGET
+                    or _record_target_evidence(record, inventory=inventory)
+                    == tuple(incoming)
+                )
             )
     elif intent["mode"] == "retirement":
         if (
@@ -1202,17 +1275,20 @@ def _validate_retained_slot(
             raise ValueError("Private retirement binding changed.")
         valid = _same_renamed_evidence(actual, incoming) and sizes == incoming_sizes
         if not complete:
-            original = _bound_file_evidence(_record_target_path(record))
+            original = _record_target_evidence(record, inventory=inventory)
             if actual is None:
-                valid = allow_prepared_retirement and original == tuple(incoming)
+                valid = allow_prepared_retirement and (
+                    original is _UNAVAILABLE_TARGET or original == tuple(incoming)
+                )
             else:
-                valid = valid and original is None
+                valid = valid and (original is None or original is _UNAVAILABLE_TARGET)
     elif intent["mode"] == "exclusive":
         if complete:
             valid = actual is None
         elif actual is None:
-            valid = _same_renamed_evidence(
-                _bound_file_evidence(_record_target_path(record)), incoming
+            installed = _record_target_evidence(record, inventory=inventory)
+            valid = installed is _UNAVAILABLE_TARGET or _same_renamed_evidence(
+                installed, incoming
             )
         else:
             valid = actual == tuple(incoming) and sizes == incoming_sizes
@@ -1226,11 +1302,13 @@ def _validate_retained_slot(
         elif actual == tuple(incoming) and sizes == incoming_sizes:
             valid = True
         else:
+            installed = _record_target_evidence(record, inventory=inventory)
             valid = (
                 _same_renamed_evidence(actual, intent["evidence"])
                 and sizes == displaced_sizes
-                and _same_renamed_evidence(
-                    _bound_file_evidence(_record_target_path(record)), incoming
+                and (
+                    installed is _UNAVAILABLE_TARGET
+                    or _same_renamed_evidence(installed, incoming)
                 )
             )
     if not valid:
@@ -1243,6 +1321,87 @@ def _validate_retained_slot(
 def resolve_retained_slot(slot_id: str, *, target=None, role=None) -> Path:
     """Resolve a journal's logical slot only within the pinned, verified vault."""
     return _validate_retained_slot(slot_id, target=target, role=role)
+
+
+def _sync_verified_file(path: Path, expected) -> None:
+    """Sync the exact verified file, then prove its name and bytes still match."""
+    name, parent_fd = publication_location(path)
+    if parent_fd is None or expected is None:
+        raise ValueError("A pinned publication file is required.")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    try:
+        info = os.fstat(fd)
+        identity = [
+            info.st_dev,
+            info.st_ino,
+            info.st_uid,
+            info.st_gid,
+            info.st_mode,
+            info.st_nlink,
+            info.st_ctime_ns,
+        ]
+        if identity != expected[0] or _bound_file_evidence(path) != expected:
+            raise ValueError("Publication file changed before synchronization.")
+        os.fsync(fd)
+        after = os.fstat(fd)
+        if (
+            not os.path.samestat(info, after)
+            or after.st_ctime_ns != info.st_ctime_ns
+            or _bound_file_evidence(path) != expected
+        ):
+            raise ValueError("Publication file changed during synchronization.")
+    finally:
+        os.close(fd)
+
+
+def _complete_verified_retention(
+    source: Path, target: Path, *, verify_authority=None
+) -> None:
+    """Sync the actual effect and its evidence before committing completion."""
+    slot = retained_slot_id(source)
+    fd, root_fd, _ = _stage_directory(source.parent)
+    record = _slot_record(fd, source.parent.name)
+    intent = _slot_intent(fd, record)
+    if intent is None or "complete.json" in _retention_names(fd, 5):
+        raise ValueError("Private retention transition is not pending.")
+    binding = _read_retention_record(fd, "binding.json")
+    incoming = binding["evidence"]
+
+    def verify_effect():
+        _require_retention_target(record, target, private=True)
+        _validate_retained_slot(slot, target=target, role=record["role"])
+        actual = _bound_file_evidence(source)
+        installed = _bound_file_evidence(target)
+        if intent["mode"] == "exclusive":
+            valid = actual is None and _same_renamed_evidence(installed, incoming)
+        elif intent["mode"] == "exchange":
+            valid = _same_renamed_evidence(
+                actual, intent["evidence"]
+            ) and _same_renamed_evidence(installed, incoming)
+        else:
+            valid = _same_renamed_evidence(actual, incoming) and installed is None
+        if not valid:
+            raise ValueError("Private retention transition is not positively verified.")
+        return actual, installed
+
+    actual, installed = verify_effect()
+    if actual is not None:
+        _sync_verified_file(source, actual)
+    if installed is not None:
+        _sync_verified_file(target, installed)
+    target_fd = _require_retention_target(record, target, private=True)
+    os.fsync(fd)
+    os.fsync(root_fd)
+    os.fsync(target_fd)
+    _sync_retention_records(fd, root_fd, ("record.json", "binding.json", "intent.json"))
+    if verify_authority is not None:
+        verify_authority()
+    _require_retention_target(record, target, private=True)
+    if verify_effect() != (actual, installed):
+        raise ValueError("Private retention transition changed during synchronization.")
+    _complete_retention(source)
+    if verify_effect() != (actual, installed):
+        raise ValueError("Private retention transition changed during completion.")
 
 
 def finalize_retained_slot(
@@ -1270,36 +1429,7 @@ def finalize_retained_slot(
         )
         verify_authority()
         return _validate_retained_slot(slot_id, target=target, role=role)
-    _sync_retention_records(fd, root_fd, ("record.json", "binding.json", "intent.json"))
-    binding = _read_retention_record(fd, "binding.json")
-    incoming = binding["evidence"]
-    _, target_fd = publication_location(target)
-    if target_fd is None:
-        raise ValueError("A pinned publication directory is required.")
-
-    def verify_effect():
-        actual = _bound_file_evidence(path)
-        installed = _bound_file_evidence(target)
-        if intent["mode"] == "exclusive":
-            valid = actual is None and _same_renamed_evidence(installed, incoming)
-        elif intent["mode"] == "exchange":
-            valid = _same_renamed_evidence(
-                actual, intent["evidence"]
-            ) and _same_renamed_evidence(installed, incoming)
-        else:
-            valid = _same_renamed_evidence(actual, incoming) and installed is None
-        if not valid:
-            raise ValueError("Private retention transition is not positively verified.")
-        _validate_retained_slot(slot_id, target=target, role=role)
-
-    verify_effect()
-    os.fsync(fd)
-    os.fsync(root_fd)
-    os.fsync(target_fd)
-    verify_authority()
-    verify_effect()
-    _complete_retention(path)
-    verify_effect()
+    _complete_verified_retention(path, target, verify_authority=verify_authority)
     return _validate_retained_slot(slot_id, target=target, role=role)
 
 
@@ -2137,6 +2267,8 @@ def _verified_file_replace(
         raise ValueError("Publication changed before replacement.")
     if verify_destination is not None:
         verify_destination()
+    record = _slot_record(_stage_directory(source.parent)[0], source.parent.name)
+    _require_retention_target(record, target, private=True)
     replaced = False
     try:
         _rename_bound_stage(
@@ -2164,7 +2296,7 @@ def _verified_file_replace(
                 raise ValueError("Displaced publication changed; preserve both files.")
             _retire_private_file(source, destination_evidence, renamed=True)
         _remove_empty_stage_directory(source.parent)
-        _complete_retention(source)
+        _complete_verified_retention(source, target)
         _verify_published_slot(source, destination_evidence)
         if not _same_renamed_evidence(_bound_file_evidence(target), incoming):
             raise ValueError("Installed publication changed during synchronization.")
@@ -2306,15 +2438,9 @@ def retire_verified_publication(
             if name in names
         )
         _sync_retention_records(fd, root_fd, records)
-        payload_fd = os.open(
-            source_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_fd
-        )
-        try:
-            os.fsync(payload_fd)
-            os.fsync(source_fd)
-            os.fsync(root_fd)
-        finally:
-            os.close(payload_fd)
+        _sync_verified_file(path, expected)
+        os.fsync(source_fd)
+        os.fsync(root_fd)
         if verify_authority is not None:
             verify_authority()
         resolve_retained_slot(slot, role="stage")
@@ -2345,6 +2471,8 @@ def retire_verified_publication(
             raise ValueError("Publication retirement binding changed.")
         if verify_authority is not None:
             verify_authority()
+        record = _slot_record(private_fd, parked.parent.name)
+        _require_retention_target(record, path, private=True)
         _rename_bound_stage(
             source_name, source_fd, parked.name, private_fd, exchange=False
         )
@@ -2358,7 +2486,7 @@ def retire_verified_publication(
         _remove_empty_stage_directory(parked.parent)
         if publication_exists(path):
             raise ValueError("Retired publication destination was recreated.")
-        _complete_retention(parked)
+        _complete_verified_retention(parked, path)
         resolve_retained_slot(retained_slot_id(parked), target=path, role="retirement")
         if not _same_renamed_evidence(_bound_file_evidence(parked), expected):
             raise ValueError("Retired publication changed during synchronization.")

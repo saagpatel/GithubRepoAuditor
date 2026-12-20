@@ -3,6 +3,7 @@
 import hashlib
 import ctypes
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -1529,3 +1530,190 @@ def test_sync_retention_records_closes_owned_descriptors(
                 os.fstat(fd)
             assert error.value.errno == errno.EBADF
         assert os.fstat(slot_fd) and os.fstat(root_fd)
+
+
+def test_cross_pin_recovery_rejects_replaced_parent(
+    tmp_path, monkeypatch, replacement_backend
+):
+    output = tmp_path / "output"
+    output.mkdir()
+    monkeypatch.chdir(output)
+    rename = refresh._rename_bound_stage
+
+    def stop_before_rename(*args, **kwargs):
+        raise OSError("before rename")
+
+    with refresh.pin_refresh_directory(identity(output)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"backup")
+        fingerprint, digest = refresh.verified_stage_binding(stage)
+        access = refresh.publication_access_fingerprint(stage)
+        monkeypatch.setattr(refresh, "_rename_bound_stage", stop_before_rename)
+        with pytest.raises(OSError):
+            refresh.publication_replace(stage, Path("target"))
+    monkeypatch.setattr(refresh, "_rename_bound_stage", rename)
+    output.rename(tmp_path / "old-output")
+    output.mkdir()
+    monkeypatch.chdir(output)
+    with refresh.pin_refresh_directory(identity(output)):
+        with pytest.raises(ValueError, match="parent changed"):
+            refresh.restore_verified_backup(
+                stage,
+                Path("target"),
+                fingerprint=fingerprint,
+                digest=digest,
+                access=access,
+                destination_evidence=None,
+            )
+        with pytest.raises(ValueError, match="parent changed"):
+            refresh.finalize_retained_slot(
+                refresh.retained_slot_id(stage),
+                target=Path("target"),
+                role="stage",
+                verify_authority=lambda: None,
+            )
+        refresh.stage_refresh_bytes(Path("other"), b"independent")
+    assert not list(output.iterdir())
+    assert stage.read_bytes() == b"backup"
+
+
+@pytest.mark.parametrize("retire", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+def test_completion_requires_displaced_payload_sync(
+    tmp_path, monkeypatch, replacement_backend, retire, recover
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    original = target.stat()
+    sync = os.fsync
+    complete = refresh._complete_retention
+
+    def stop_completion(*args):
+        raise OSError("before completion")
+
+    def fail_payload_sync(fd):
+        if os.path.samestat(os.fstat(fd), original):
+            raise OSError("payload sync failed")
+        return sync(fd)
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if not retire:
+            stage = refresh.stage_refresh_bytes(target, b"new")
+        if recover:
+            monkeypatch.setattr(refresh, "_complete_retention", stop_completion)
+        else:
+            monkeypatch.setattr(os, "fsync", fail_payload_sync)
+        with pytest.raises(refresh.RefreshOutputUncertain):
+            if retire:
+                identity_, access, digest = refresh._bound_file_evidence(target)
+                refresh.retire_verified_publication(
+                    target, identity=identity_, access=access, digest=digest
+                )
+            else:
+                refresh.publication_replace(stage, target)
+        if retire:
+            stage = next(vault().glob("*/payload"))
+        assert stage.read_bytes() == b"old"
+        assert not (stage.parent / "complete.json").exists()
+        monkeypatch.setattr(refresh, "_complete_retention", complete)
+        monkeypatch.setattr(os, "fsync", fail_payload_sync)
+        with pytest.raises(OSError, match="payload sync failed"):
+            refresh.finalize_retained_slot(
+                refresh.retained_slot_id(stage),
+                target=target,
+                role="retirement" if retire else "stage",
+                verify_authority=lambda: None,
+            )
+        assert not (stage.parent / "complete.json").exists()
+        monkeypatch.setattr(os, "fsync", sync)
+        refresh.finalize_retained_slot(
+            refresh.retained_slot_id(stage),
+            target=target,
+            role="retirement" if retire else "stage",
+            verify_authority=lambda: None,
+        )
+        assert (stage.parent / "complete.json").exists()
+
+
+def test_vault_home_sync_failure_blocks_both_pins(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    home = refresh._retention_home().stat()
+    sync = os.fsync
+    attempts = []
+
+    def fail_home(fd):
+        if os.path.samestat(os.fstat(fd), home):
+            attempts.append(True)
+            raise OSError("home sync failed")
+        return sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_home)
+    for _ in range(2):
+        with refresh.pin_refresh_directory(identity(tmp_path)):
+            identity_, access, digest = refresh._bound_file_evidence(target)
+            with pytest.raises(OSError, match="home sync failed"):
+                refresh.retire_verified_publication(
+                    target, identity=identity_, access=access, digest=digest
+                )
+        assert target.read_bytes() == b"old"
+    assert len(attempts) == 2
+    assert vault().is_dir() and not list(vault().iterdir())
+
+
+@pytest.mark.parametrize("retire", [False, True])
+@pytest.mark.parametrize("change", ["mode", "acl"])
+def test_parent_private_access_rechecked_at_mutation(
+    tmp_path, monkeypatch, replacement_backend, retire, change
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    parent = tmp_path.stat()
+    original_mode = stat.S_IMODE(parent.st_mode)
+    acl = metadata._darwin_acl_bytes
+    changed = [False]
+    calls = []
+
+    def access_controls(libc, fd):
+        if change == "acl" and changed[0] and os.path.samestat(os.fstat(fd), parent):
+            return b"unexpected ACL"
+        return acl(libc, fd)
+
+    def withdraw_private_parent():
+        calls.append(True)
+        if retire or len(calls) == 2:
+            changed[0] = True
+            if change == "mode":
+                tmp_path.chmod(0o770)
+
+    monkeypatch.setattr(metadata, "_darwin_acl_bytes", access_controls)
+    try:
+        with refresh.pin_refresh_directory(identity(tmp_path)):
+            if retire:
+                identity_, access, digest = refresh._bound_file_evidence(target)
+                with pytest.raises(
+                    (OSError, ValueError), match="ownership|permissions|ACL"
+                ):
+                    refresh.retire_verified_publication(
+                        target,
+                        identity=identity_,
+                        access=access,
+                        digest=digest,
+                        verify_authority=withdraw_private_parent,
+                    )
+            else:
+                stage = refresh.stage_refresh_bytes(target, b"new")
+                with pytest.raises(
+                    (OSError, ValueError), match="ownership|permissions|ACL"
+                ):
+                    refresh.publication_replace(
+                        stage, target, verify_authority=withdraw_private_parent
+                    )
+    finally:
+        tmp_path.chmod(original_mode)
+    assert changed[0]
+    assert target.read_bytes() == b"old"
