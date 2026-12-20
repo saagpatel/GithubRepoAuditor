@@ -188,7 +188,7 @@ class TestPagination:
             resp.raise_for_status = MagicMock()
             call_count["n"] += 1
 
-            if "page2token" in url:
+            if "page2token" in url or (params or {}).get("cursor") == "page2token":
                 # Second page of dependabot alerts (followed from Link header)
                 resp.json.return_value = page2_alerts
                 resp.links = {}

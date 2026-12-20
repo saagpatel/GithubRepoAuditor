@@ -117,5 +117,8 @@ def test_count_pagination_accepts_same_endpoint():
     assert ghas_alerts._paginate(session, endpoint, {"state": "open"}) == [{}, {}]
     assert session.get.call_count == 2
     session.get.assert_called_with(
-        endpoint + "?page=2", params={}, timeout=30, allow_redirects=False
+        endpoint,
+        params={"state": "open", "page": "2"},
+        timeout=30,
+        allow_redirects=False,
     )

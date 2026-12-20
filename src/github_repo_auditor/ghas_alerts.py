@@ -23,14 +23,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from collections import defaultdict
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import requests
 
 from github_repo_auditor.cache import ResponseCache
-from github_repo_auditor.http_link_header import next_link_from_header
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +81,118 @@ def _alert_endpoint(url: str) -> tuple[str, str, int, str]:
     return parsed.scheme, parsed.hostname, port, parsed.path
 
 
+def _next_alert_link(response) -> str | None:
+    """Distinguish no continuation from a malformed advertised continuation."""
+    header = response.headers.get("Link", "")
+    if header:
+        if not isinstance(header, str) or len(header) > 65536:
+            raise ValueError("Invalid alert pagination header.")
+        entry = re.compile(r'[ \t]*<([^<>]*)>;[ \t]*rel="([^"]+)"[ \t]*')
+        position = 0
+        next_url = None
+        while position < len(header):
+            match = entry.match(header, position)
+            if (
+                not match
+                or not match[1]
+                or match[2] not in {"next", "prev", "first", "last"}
+            ):
+                raise ValueError("Invalid alert pagination header.")
+            if match[2] == "next":
+                if next_url is not None:
+                    raise ValueError("Duplicate alert continuation.")
+                next_url = match[1]
+            position = match.end()
+            if position == len(header):
+                break
+            if header[position] != "," or position + 1 == len(header):
+                raise ValueError("Invalid alert pagination header.")
+            position += 1
+        return next_url
+    links = response.links
+    if "next" not in links:
+        return None
+    target = links["next"].get("url")
+    if not isinstance(target, str) or not target:
+        raise ValueError("Invalid alert continuation.")
+    return target
+
+
+def _alert_page_params(target: str, filters: dict) -> dict:
+    if re.search(r"%(?![0-9A-Fa-f]{2})", target) or "#" in target:
+        raise ValueError("Invalid alert page query.")
+    pairs = parse_qsl(
+        urlsplit(target).query,
+        keep_blank_values=True,
+        strict_parsing=True,
+        errors="strict",
+    )
+    query = {}
+    for key, value in pairs:
+        if (
+            key in query
+            or not value
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)
+        ):
+            raise ValueError("Invalid alert page query.")
+        query[key] = value
+    locators = {"page", "after", "before", "cursor"}
+    if len(set(query).intersection(locators)) > 1:
+        raise ValueError("Ambiguous alert pagination.")
+    for key, value in query.items():
+        if key in filters:
+            if value != str(filters[key]):
+                raise ValueError("Alert pagination changed filters.")
+        elif key not in locators:
+            raise ValueError("Unknown alert pagination parameter.")
+    if "page" in query and not re.fullmatch(r"[1-9][0-9]*", query["page"]):
+        raise ValueError("Invalid alert page number.")
+    return {
+        **filters,
+        **{key: value for key, value in query.items() if key in locators},
+    }
+
+
+def _verified_alert_alias(session, initial_url: str, target: str) -> bool:
+    """Verify a numeric repository alias against separate repository metadata."""
+    initial = urlsplit(initial_url)
+    candidate = urlsplit(target)
+    match = re.fullmatch(
+        r"(.*)/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(/(?:dependabot|code-scanning|secret-scanning)/alerts)",
+        initial.path,
+    )
+    if not match:
+        return False
+    alias = re.fullmatch(
+        re.escape(match[1]) + r"/repositories/([1-9][0-9]{0,19})" + re.escape(match[4]),
+        candidate.path,
+    )
+    if not alias:
+        return False
+    metadata_url = urlunsplit(
+        (
+            initial.scheme,
+            initial.netloc,
+            f"{match[1]}/repos/{match[2]}/{match[3]}",
+            "",
+            "",
+        )
+    )
+    response = session.get(metadata_url, timeout=30, allow_redirects=False)
+    if isinstance(response.status_code, int) and response.status_code != 200:
+        return False
+    response.raise_for_status()
+    data = response.json()
+    return (
+        isinstance(data, dict)
+        and type(data.get("id")) is int
+        and 0 < data["id"] < 2**64
+        and str(data["id"]) == alias[1]
+        and isinstance(data.get("full_name"), str)
+        and data["full_name"].casefold() == f"{match[2]}/{match[3]}".casefold()
+    )
+
+
 def _paginate(
     session: requests.Session,
     url: str,
@@ -93,16 +205,33 @@ def _paginate(
     """
     results: list[dict] = []
     next_url: str | None = url
-    current_params = dict(params or {})
+    filters = dict(params or {})
+    current_params = dict(filters)
     endpoint = _alert_endpoint(url)
-    seen: set[str] = set()
+    seen: set[tuple] = set()
+    alias_path = None
 
     while next_url:
-        if _alert_endpoint(next_url) != endpoint or next_url in seen:
+        candidate = _alert_endpoint(next_url)
+        if candidate[:3] != endpoint[:3]:
             raise ValueError("Mismatched or repeated alert page.")
-        seen.add(next_url)
+        current_params = _alert_page_params(next_url, filters)
+        page_key = (
+            tuple(sorted({"page": "1", **current_params}.items()))
+            if not set(current_params).intersection({"after", "before", "cursor"})
+            else tuple(sorted(current_params.items()))
+        )
+        if page_key in seen or len(seen) >= 1000:
+            raise ValueError("Repeated or excessive alert pages.")
+        if candidate[3] != endpoint[3] and candidate[3] != alias_path:
+            if not _verified_alert_alias(session, url, next_url):
+                raise ValueError("Mismatched alert repository.")
+            alias_path = candidate[3]
+        seen.add(page_key)
+        parsed = urlsplit(next_url)
+        request_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
         resp = session.get(
-            next_url, params=current_params, timeout=30, allow_redirects=False
+            request_url, params=current_params, timeout=30, allow_redirects=False
         )
         if isinstance(resp.status_code, int) and 300 <= resp.status_code < 400:
             raise ValueError("Redirected alert page.")
@@ -112,17 +241,7 @@ def _paginate(
             raise ValueError("Invalid alert page.")
         results.extend(page)
 
-        # After first page, params are baked into the next URL from Link header
-        current_params = {}
-
-        # Parse Link header for rel="next"
-        next_url = None
-        next_link = resp.links.get("next", {}).get("url")
-        if next_link:
-            next_url = next_link
-        else:
-            link_header = resp.headers.get("Link", "")
-            next_url = next_link_from_header(link_header)
+        next_url = _next_alert_link(resp)
 
     return results
 

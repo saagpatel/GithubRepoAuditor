@@ -68,9 +68,9 @@ def test_same_endpoint_pagination_on_configured_prefix(endpoint):
     result, complete = fetch(session)
     assert complete == {"project": True}
     assert len(result["project"]) == 2
-    assert session.get.call_args.args == (next_url,)
+    assert session.get.call_args.args == (endpoint,)
     assert session.get.call_args.kwargs == {
-        "params": {},
+        "params": {"state": "open", "per_page": "100", "page": "2"},
         "timeout": 30,
         "allow_redirects": False,
     }
