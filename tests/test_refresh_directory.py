@@ -1450,3 +1450,78 @@ def test_group_rejects_metadata_dependencies_before_staging(
     assert first.read_bytes() == b"old"
     assert not Path("second").exists()
     assert not vault().exists()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["success", "slot-sync", "root-sync"]
+    + [
+        f"{phase}-{index}"
+        for phase in ("validate", "sync", "revalidate")
+        for index in range(4)
+    ],
+)
+def test_sync_retention_records_closes_owned_descriptors(
+    tmp_path, monkeypatch, replacement_backend, failure
+):
+    import errno
+    from contextlib import nullcontext
+
+    monkeypatch.chdir(tmp_path)
+    names = ("record.json", "binding.json", "intent.json", "complete.json")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        refresh.replace_refresh_and_sync(stage, Path("target"))
+        slot_fd, root_fd, _ = refresh._stage_directory(stage.parent)
+        identities = {name: (stage.parent / name).stat() for name in names}
+        original_open = os.open
+        original_sync = os.fsync
+        original_read = refresh._read_retention_record
+        opened = []
+        reads = {}
+
+        def track_open(name, *args, **kwargs):
+            fd = original_open(name, *args, **kwargs)
+            if name in names and kwargs.get("dir_fd") == slot_fd:
+                opened.append(fd)
+            return fd
+
+        def fail_sync(fd):
+            info = os.fstat(fd)
+            if (failure == "slot-sync" and fd == slot_fd) or (
+                failure == "root-sync" and fd == root_fd
+            ):
+                raise OSError("injected sync")
+            for index, name in enumerate(names):
+                if failure == f"sync-{index}" and os.path.samestat(
+                    info, identities[name]
+                ):
+                    raise OSError("injected sync")
+            return original_sync(fd)
+
+        def fail_read(fd, name):
+            reads[name] = reads.get(name, 0) + 1
+            index = names.index(name)
+            if (failure == f"validate-{index}" and reads[name] == 1) or (
+                failure == f"revalidate-{index}" and reads[name] == 2
+            ):
+                raise ValueError("injected validation")
+            return original_read(fd, name)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", track_open)
+            patch.setattr(os, "fsync", fail_sync)
+            patch.setattr(refresh, "_read_retention_record", fail_read)
+            expected = (
+                nullcontext()
+                if failure == "success"
+                else pytest.raises((ValueError, OSError), match="injected")
+            )
+            with expected:
+                refresh._sync_retention_records(slot_fd, root_fd, names)
+        assert opened
+        for fd in set(opened):
+            with pytest.raises(OSError) as error:
+                os.fstat(fd)
+            assert error.value.errno == errno.EBADF
+        assert os.fstat(slot_fd) and os.fstat(root_fd)
