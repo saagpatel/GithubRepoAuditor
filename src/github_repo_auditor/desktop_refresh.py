@@ -40,6 +40,9 @@ from github_repo_auditor.local_identity import (
 _STAGING: ContextVar[tuple[Path, Path, str] | None] = ContextVar(
     "desktop_refresh_staging", default=None
 )
+_AUDIT_INVENTORY: ContextVar[frozenset[tuple[str, str]] | None] = ContextVar(
+    "desktop_selected_audit_inventory", default=None
+)
 _PUBLICATION_EVIDENCE: ContextVar[
     list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]] | None
 ] = ContextVar("desktop_publication_evidence", default=None)
@@ -70,6 +73,49 @@ def desktop_checkout_config(config_dir: Path):
 
 def desktop_staging_active() -> bool:
     return _STAGING.get() is not None
+
+
+def record_desktop_audit_inventory(repos, errors) -> None:
+    """Record the selected inventory before cloning or analysis can skip entries."""
+    if not desktop_staging_active():
+        return
+    if errors or _AUDIT_INVENTORY.get() is not None:
+        raise ValueError("Desktop repository enumeration was incomplete or repeated.")
+    identities = [(repo.name, repo.full_name) for repo in repos]
+    if (
+        not identities
+        or any(
+            not isinstance(name, str)
+            or not name
+            or not isinstance(full_name, str)
+            or len(full_name.split("/")) != 2
+            or not full_name.split("/")[0]
+            or full_name.split("/")[1] != name
+            for name, full_name in identities
+        )
+        or len({name.casefold() for name, _ in identities}) != len(identities)
+    ):
+        raise ValueError("Desktop repository inventory is ambiguous or empty.")
+    _AUDIT_INVENTORY.set(frozenset(identities))
+
+
+def _require_selected_audits(report: dict) -> None:
+    """Require every selected repository, including any failed clone, in the report."""
+    selected = _AUDIT_INVENTORY.get()
+    audits = report.get("audits")
+    if not selected or not isinstance(audits, list):
+        raise ValueError("Desktop selected repository inventory is missing.")
+    identities = []
+    for audit in audits:
+        metadata = audit.get("metadata") if isinstance(audit, dict) else None
+        if not isinstance(metadata, dict):
+            raise ValueError("Desktop audit identity is incomplete.")
+        name, full_name = metadata.get("name"), metadata.get("full_name")
+        if not isinstance(name, str) or not isinstance(full_name, str):
+            raise ValueError("Desktop audit identity is incomplete.")
+        identities.append((name, full_name))
+    if len(identities) != len(selected) or set(identities) != selected:
+        raise ValueError("Desktop audit does not cover the selected repositories.")
 
 
 def desktop_preflight_evidence() -> tuple[
@@ -410,6 +456,7 @@ def _run_staged_command(
             or not markdown[0].stat().st_size
         ):
             raise ValueError("Desktop report produced invalid audit output.")
+        _require_selected_audits(report)
         _require_complete_ghas(data, report)
         return DesktopStageResult(
             mode, tuple(path.name for path in (*ghas, *reports, *markdown))
@@ -586,6 +633,7 @@ def _run_locked(fd, identity, handles, username, mode):
         ] = []
         evidence_token = _PUBLICATION_EVIDENCE.set(records)
         config_token = _DESKTOP_CONFIG.set(checkout / "config")
+        inventory_token = _AUDIT_INVENTORY.set(None)
         try:
             outcomes = []
             for command in commands:
@@ -601,7 +649,12 @@ def _run_locked(fd, identity, handles, username, mode):
             _DESKTOP_PREFLIGHT.reset(preflight_token)
             _DESKTOP_CONFIG.reset(config_token)
             _PUBLICATION_EVIDENCE.reset(evidence_token)
+            _AUDIT_INVENTORY.reset(inventory_token)
             _STAGING.reset(token)
+        if any(name in initial for outcome in outcomes for name in outcome.outputs):
+            raise ValueError(
+                "Replacing existing desktop files requires manual handling."
+            )
         files: dict[str, bytes] = {}
         for path in stage.iterdir():
             if path.is_symlink() or not path.is_file():

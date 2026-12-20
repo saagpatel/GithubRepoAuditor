@@ -78,12 +78,15 @@ def refresh(tmp_path, monkeypatch):
         calls.append(sys.argv[1:])
         stage = Path(sys.argv[sys.argv.index("--output-dir") + 1])
         if sys.argv[1] == "report":
+            desktop_refresh.record_desktop_audit_inventory(
+                [SimpleNamespace(name="repo", full_name="example/repo")], []
+            )
             (stage / "ghas-alerts-example-2026-01-01.json").write_text(
                 '{"repo":{"dependabot_details":[],"dependabot_details_complete":true,'
                 '"dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0}}}'
             )
             (stage / "audit-report-example-2026-01-01.json").write_text(
-                '{"username":"example","audits":[{"metadata":{"name":"repo"}}]}'
+                '{"username":"example","audits":[{"metadata":{"name":"repo","full_name":"example/repo"}}]}'
             )
             (stage / "audit-report-example-2026-01-01.md").write_text(
                 "synthetic report"
@@ -263,6 +266,91 @@ def test_staged_replacement_refused(refresh):
             desktop_refresh.run_desktop_refresh(args("full", {name: stream.fileno()}))
     assert not published
     assert path.read_text() == "old"
+
+
+def test_selected_clone_failure_cannot_publish_partial_burndown(refresh, monkeypatch):
+    _, _, _, args, calls, published = refresh
+    record = desktop_refresh.record_desktop_audit_inventory
+
+    def selected_repositories(repos, errors):
+        record(
+            [*repos, SimpleNamespace(name="failed", full_name="example/failed")],
+            errors,
+        )
+
+    monkeypatch.setattr(
+        desktop_refresh, "record_desktop_audit_inventory", selected_repositories
+    )
+    with pytest.raises(ValueError, match="does not cover the selected repositories"):
+        desktop_refresh.run_desktop_refresh(args("full"))
+    assert [call[0] for call in calls] == ["report"]
+    assert not published
+
+
+def test_desktop_enumeration_errors_stop_before_analysis(monkeypatch, tmp_path):
+    from github_repo_auditor.app import run_audit
+
+    monkeypatch.setattr(run_audit, "_load_scoring_profile", lambda _: ({}, "synthetic"))
+    monkeypatch.setattr(run_audit, "GitHubClient", lambda **_: object())
+    monkeypatch.setattr(
+        run_audit,
+        "_fetch_repo_metadata",
+        lambda *_: (
+            [SimpleNamespace(name="repo", full_name="example/repo")],
+            [{"repo": "example/failed", "error": "synthetic"}],
+        ),
+    )
+    args = SimpleNamespace(
+        preflight_mode="off",
+        scoring_profile=None,
+        token="synthetic",
+        no_cache=True,
+        output_dir=str(tmp_path),
+        username="example",
+        skip_forks=False,
+        skip_archived=False,
+    )
+    stage = desktop_refresh._STAGING.set((tmp_path, tmp_path, "example"))
+    inventory = desktop_refresh._AUDIT_INVENTORY.set(None)
+    try:
+        with pytest.raises(ValueError, match="enumeration was incomplete"):
+            run_audit._run_main_audit_cycle(args, None)
+    finally:
+        desktop_refresh._AUDIT_INVENTORY.reset(inventory)
+        desktop_refresh._STAGING.reset(stage)
+
+
+def test_identical_existing_burndown_is_still_a_collision(refresh, monkeypatch):
+    output, _, _, args, _, published = refresh
+    names = {
+        "security-burndown-example-2026-01-01.json": b'{"entries":[]}',
+        "security-burndown-example-2026-01-01.md": b"synthetic burndown",
+    }
+    for name, data in names.items():
+        (output / name).write_bytes(data)
+    streams = {name: (output / name).open("rb") for name in names}
+    original = cli.main
+
+    def run_with_distinct_mtime():
+        original()
+        if sys.argv[1] == "security-burndown":
+            stage = Path(sys.argv[sys.argv.index("--output-dir") + 1])
+            for name in names:
+                path = stage / name
+                stamp = path.stat().st_mtime_ns + 2_000_000_000
+                os.utime(path, ns=(stamp, stamp))
+
+    monkeypatch.setattr(cli, "main", run_with_distinct_mtime)
+    try:
+        with pytest.raises(ValueError, match="Replacing existing"):
+            desktop_refresh.run_desktop_refresh(
+                args("full", {name: stream.fileno() for name, stream in streams.items()})
+            )
+    finally:
+        for stream in streams.values():
+            stream.close()
+    assert not published
+    assert all((output / name).read_bytes() == data for name, data in names.items())
 
 
 def test_protocol_probe_does_not_start_a_stage(refresh, capsys):

@@ -228,6 +228,13 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         skip_forks=args.skip_forks,
         skip_archived=args.skip_archived,
     )
+    from github_repo_auditor.desktop_refresh import (
+        desktop_staging_active,
+        record_desktop_audit_inventory,
+    )
+
+    if desktop_staging_active():
+        record_desktop_audit_inventory(repos, errors)
     _print_filter_summary(all_repos, repos, args)
 
     if getattr(args, "dry_run", False):
