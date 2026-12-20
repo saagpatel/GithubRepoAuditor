@@ -1245,7 +1245,9 @@ def build_security_burndown(snapshot: dict[str, Any]) -> dict[str, Any]:
     return {
         "distinct_advisories": len(entries),
         "total_repo_instances": sum(entry["affected_repo_count"] for entry in entries),
-        "repos_touched": len(affected),
+        "repos_touched": len(
+            {repo for entry in entries for repo in entry["affected_repos"]}
+        ),
         "entries": entries,
     }
 
