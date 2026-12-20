@@ -303,11 +303,33 @@ def verify_report_destination(path: Path) -> None:
         raise ValueError("Bound report destination changed during analysis.")
 
 
-def record_refresh_destination(path: Path) -> None:
-    """Record the new identity after a verified in-place publication."""
+def _record_verified_history_child(path: Path, identity) -> None:
+    """Update only the verified child, leaving every other history snapshot intact."""
+    state = _scope_get(_REPORT_EFFECTS)
+    history = _scope_get(_HISTORY)
+    if state is None or history is None:
+        return
+    name, parent = publication_location(path)
+    if parent is None or not os.path.samestat(os.fstat(parent), os.fstat(history[0])):
+        return
+    if identity is None:
+        state[5].pop(name, None)
+    else:
+        state[5][name] = identity
+    state[2][Path("history") / name] = identity
+
+
+def _record_verified_destination(path: Path, identity) -> None:
     state = _scope_get(_REPORT_EFFECTS)
     if state is not None:
-        state[2][_report_destination_key(path)] = publication_file_identity(path)
+        state[2][_report_destination_key(path)] = identity
+        _record_verified_history_child(path, identity)
+
+
+def record_refresh_destination(path: Path) -> None:
+    """Record the new identity after a verified in-place publication."""
+    if _scope_get(_REPORT_EFFECTS) is not None:
+        _record_verified_destination(path, publication_file_identity(path))
 
 
 def bind_refresh_report(path: Path, content: bytes) -> None:
@@ -353,11 +375,16 @@ def record_verified_report_rollback(checkpoint, restored_paths) -> None:
     if state is None or checkpoint is None:
         return
     prior_effect, prior_destinations = checkpoint
+    restored = []
     for path in restored_paths:
         key = _report_destination_key(path)
+        identity = publication_file_identity(path)
         if key in prior_destinations:
-            prior_destinations[key] = publication_file_identity(path)
+            prior_destinations[key] = identity
+        restored.append((path, identity))
     state[0], state[2] = prior_effect, prior_destinations
+    for path, identity in restored:
+        _record_verified_history_child(path, identity)
 
 
 @_leased_scope
@@ -475,6 +502,92 @@ def refresh_checkout_config() -> Path:
     return directory
 
 
+_HISTORY_STAGE = ".ghra-history-stage"
+
+
+def _create_private_history(output_fd: int) -> int:
+    """Install a newly created, held empty directory without clobbering."""
+    from github_repo_auditor.replacement_metadata import (
+        require_private_access,
+        require_replacement_mount,
+    )
+
+    home_fd = _scope_get(_HOME_LOCK)
+    if home_fd is None:
+        raise ValueError("The retention home lock is required.")
+    require_replacement_mount(home_fd)
+    require_private_access(home_fd, directory=True, parent=True)
+    if os.fstat(home_fd).st_dev != os.fstat(output_fd).st_dev:
+        raise ValueError("History staging requires the same verified volume.")
+    # A previous interrupted attempt is never adopted or removed.
+    try:
+        os.mkdir(_HISTORY_STAGE, 0o700, dir_fd=home_fd)
+    except FileExistsError as error:
+        error.add_note("Preserve the private history stage for manual reconciliation.")
+        raise
+    fd = None
+    installed = False
+    try:
+        named = os.stat(_HISTORY_STAGE, dir_fd=home_fd, follow_symlinks=False)
+        fd = os.open(
+            _HISTORY_STAGE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd
+        )
+        if not os.path.samestat(named, os.fstat(fd)):
+            raise ValueError("Private history stage changed.")
+        identity = _descriptor_identity(fd)
+
+        def verify_stage():
+            require_private_access(fd, directory=True)
+            _require_clean_retention_directory(fd)
+            if (
+                _descriptor_identity(fd) != identity
+                or _history_children(fd)
+                or not os.path.samestat(
+                    os.fstat(fd),
+                    os.stat(_HISTORY_STAGE, dir_fd=home_fd, follow_symlinks=False),
+                )
+                or not os.path.samestat(
+                    os.fstat(home_fd), os.stat(_retention_home(), follow_symlinks=False)
+                )
+            ):
+                raise ValueError("Private history stage changed.")
+
+        verify_stage()
+        os.fsync(fd)
+        os.fsync(home_fd)
+        require_refresh_directory()
+        _guard_pinned_pending_target(Path("history"), output_fd)
+        verify_stage()
+        _move_unbound_no_clobber(home_fd, _HISTORY_STAGE, output_fd, "history")
+        installed = True
+        mark_refresh_report_outputs_started()
+        os.fsync(home_fd)
+        os.fsync(output_fd)
+        require_refresh_directory()
+        require_private_access(fd, directory=True)
+        if (
+            _descriptor_identity(fd) != identity
+            or _history_children(fd)
+            or not os.path.samestat(
+                os.fstat(fd),
+                os.stat("history", dir_fd=output_fd, follow_symlinks=False),
+            )
+        ):
+            raise ValueError("Installed history directory changed.")
+        result, fd = fd, None
+        return result
+    except BaseException as error:
+        if installed and isinstance(error, Exception):
+            raise RefreshOutputUncertain(
+                "History directory installation durability is uncertain."
+            ) from error
+        error.add_note("Preserve any private history stage for manual reconciliation.")
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 @_leased_scope
 @contextmanager
 def pin_refresh_history():
@@ -510,18 +623,8 @@ def pin_refresh_history():
                 require_private_access(output[1], directory=True, parent=True)
                 _guard_pinned_pending_target(Path("history"), output[1])
                 require_refresh_directory()
-                try:
-                    os.mkdir("history", 0o700, dir_fd=output[1])
-                    created = True
-                    mark_refresh_report_outputs_started()
-                except FileExistsError:
-                    # The no-follow open below verifies the competing entry.
-                    pass
-                fd = os.open(
-                    "history",
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                    dir_fd=output[1],
-                )
+                fd = _create_private_history(output[1])
+                created = True
             require_refresh_directory()
             if not os.path.samestat(
                 os.fstat(fd),
@@ -700,7 +803,10 @@ def _guard_unbound_retention_target(parent_fd: int, name: str, *, leaf_fd=None) 
     reserved = ".ghra-private-retention"
     if os.path.samestat(os.fstat(parent_fd), os.fstat(home_fd)) and (
         unicodedata.normalize("NFD", name).casefold()
-        == unicodedata.normalize("NFD", reserved).casefold()
+        in {
+            unicodedata.normalize("NFD", item).casefold()
+            for item in (reserved, _HISTORY_STAGE)
+        }
     ):
         raise ValueError("Private retention cannot be an unbound write target.")
     try:
@@ -1932,9 +2038,10 @@ def _complete_verified_retention(
     if verify_effect() != (actual, installed):
         raise ValueError("Private retention transition changed during synchronization.")
     _complete_retention(source)
+    _require_completed_retained_slot(slot, target=target, role=record["role"])
     if verify_effect() != (actual, installed):
         raise ValueError("Private retention transition changed during completion.")
-    _require_completed_retained_slot(slot, target=target, role=record["role"])
+    return source
 
 
 def finalize_retained_slot(
@@ -1962,8 +2069,7 @@ def finalize_retained_slot(
         )
         verify_authority()
         return _require_completed_retained_slot(slot_id, target=target, role=role)
-    _complete_verified_retention(path, target, verify_authority=verify_authority)
-    return _require_completed_retained_slot(slot_id, target=target, role=role)
+    return _complete_verified_retention(path, target, verify_authority=verify_authority)
 
 
 def _remove_empty_stage_directory(directory: Path) -> None:
@@ -3374,9 +3480,7 @@ def _verified_file_replace(
         _verify_published_slot(source, destination_evidence)
         if not _same_renamed_evidence(_bound_file_evidence(target), incoming):
             raise ValueError("Installed publication changed during synchronization.")
-        state = _scope_get(_REPORT_EFFECTS)
-        if state is not None:
-            state[2][_report_destination_key(target)] = installed[0]
+        _record_verified_destination(target, installed[0])
         return installed[0], installed[1]
     except (OSError, ValueError, RuntimeError) as error:
         if replaced:
@@ -3722,6 +3826,9 @@ def retire_verified_publication(
         if _bound_file_evidence(path) != expected:
             raise ValueError("Publication retirement binding changed.")
         _require_retention_target(record, path, private=True)
+        checked_fd, _, _ = _stage_directory(parked.parent)
+        if not os.path.samestat(os.fstat(checked_fd), os.fstat(private_fd)):
+            raise ValueError("Private retention slot changed.")
         _rename_bound_stage(
             source_name, source_fd, parked.name, private_fd, exchange=False
         )
@@ -3742,6 +3849,7 @@ def retire_verified_publication(
             raise ValueError("Retired publication changed during synchronization.")
         if publication_exists(path):
             raise ValueError("Retired publication destination was recreated.")
+        _record_verified_destination(path, None)
     except (OSError, ValueError, RuntimeError) as error:
         if moved:
             raise RefreshOutputUncertain(

@@ -3306,18 +3306,18 @@ def test_history_precreation_failure_remains_ordinary(
     assert not Path("history").exists()
 
 
-def test_history_post_mkdir_setup_failure_is_uncertain(
+def test_history_post_install_setup_failure_is_uncertain(
     tmp_path, monkeypatch, replacement_backend
 ):
     monkeypatch.chdir(tmp_path)
-    open_file = os.open
+    require_history = refresh.require_refresh_history
 
-    def fail_history(name, flags, *args, **kwargs):
-        if name == "history" and Path("history").exists():
-            raise OSError("history open failed")
-        return open_file(name, flags, *args, **kwargs)
+    def fail_history():
+        if Path("history").exists():
+            raise OSError("history verification failed")
+        return require_history()
 
-    monkeypatch.setattr(os, "open", fail_history)
+    monkeypatch.setattr(refresh, "require_refresh_history", fail_history)
     with refresh.pin_refresh_directory(identity(tmp_path)):
         with pytest.raises(refresh.RefreshOutputUncertain, match="creation outcome"):
             with refresh.pin_refresh_history():
@@ -3446,3 +3446,160 @@ def test_history_failed_sync_does_not_record_identity(
     with refresh.pin_refresh_directory(identity(tmp_path)):
         with refresh.guard_refresh_report_outputs(), refresh.pin_refresh_history():
             assert Path("history").is_dir()
+
+
+def test_retirement_rechecks_named_slot_after_authority(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"original")
+    moved = tmp_path / "moved-slot"
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(target)
+
+        def move_slot():
+            next(vault().glob(".ghra-publish-*")).rename(moved)
+
+        with pytest.raises((OSError, ValueError)):
+            refresh.retire_verified_publication(
+                target,
+                identity=evidence[0],
+                access=evidence[1],
+                digest=evidence[2],
+                verify_authority=move_slot,
+            )
+    assert target.read_bytes() == b"original"
+    assert (moved / "record.json").exists()
+    assert not (moved / "payload").exists()
+
+
+@pytest.mark.parametrize("operation", ["install", "retire"])
+def test_completion_sync_rechecks_live_effect_before_return(
+    tmp_path, monkeypatch, replacement_backend, operation
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if operation == "retire":
+            target.write_bytes(b"old")
+            evidence = refresh._bound_file_evidence(target)
+
+            def run():
+                return refresh.retire_verified_publication(
+                    target, identity=evidence[0], access=evidence[1], digest=evidence[2]
+                )
+        else:
+            stage = refresh.stage_refresh_bytes(target, b"new")
+
+            def run():
+                return refresh.publication_replace(stage, target)
+
+        complete = refresh._complete_retention
+
+        def interrupt(_source):
+            raise OSError("completion interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_complete_retention", interrupt)
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                run()
+        record = next(vault().glob("*/record.json"))
+        import json
+
+        slot = json.loads(record.read_text())["slot"]
+        strict = refresh._require_completed_retained_slot
+
+        def change_after_sync(*args, **kwargs):
+            result = strict(*args, **kwargs)
+            target.write_bytes(b"operator")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                refresh, "_require_completed_retained_slot", change_after_sync
+            )
+            with pytest.raises(
+                ValueError, match="transition changed|positively verified"
+            ):
+                refresh.finalize_retained_slot(
+                    slot,
+                    target=target,
+                    role="retirement" if operation == "retire" else "stage",
+                    verify_authority=lambda: None,
+                )
+        assert refresh._complete_retention is complete
+        assert target.read_bytes() == b"operator"
+        # Once completed, historical evidence remains idempotently readable.
+        refresh.finalize_retained_slot(
+            slot,
+            target=target,
+            role="retirement" if operation == "retire" else "stage",
+            verify_authority=lambda: None,
+        )
+
+
+def test_history_guard_tracks_only_verified_children(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.guard_refresh_report_outputs() as state:
+            with refresh.pin_refresh_history():
+                first = Path("history/first")
+                second = Path("history/second")
+                for target in (first, second):
+                    stage = refresh.stage_refresh_bytes(target, b"original")
+                    refresh.publication_replace(stage, target)
+                checkpoint = refresh.report_effect_checkpoint()
+                stage = refresh.stage_refresh_bytes(first, b"changed")
+                refresh.publication_replace(stage, first)
+                evidence = refresh._bound_file_evidence(first)
+                refresh.retire_verified_publication(
+                    first, identity=evidence[0], access=evidence[1], digest=evidence[2]
+                )
+                stage = refresh.stage_refresh_bytes(first, b"original")
+                refresh.publication_replace(stage, first)
+                refresh.record_verified_report_rollback(checkpoint, [first])
+                assert state[5]["first"] == refresh.publication_file_identity(first)
+                assert state[5]["second"] == refresh.publication_file_identity(second)
+            with refresh.pin_refresh_history():
+                pass
+            second.write_bytes(b"operator edit")
+            with pytest.raises(ValueError, match="history children changed"):
+                with refresh.pin_refresh_history():
+                    pytest.fail("Unrelated history edit was adopted")
+
+
+@pytest.mark.parametrize("operation", ["text", "move"])
+def test_unbound_cannot_write_reserved_history_stage(
+    tmp_path, replacement_backend, operation
+):
+    home = refresh._retention_home()
+    alias = tmp_path / "home-alias"
+    alias.symlink_to(home, target_is_directory=True)
+    source = tmp_path / "source"
+    source.write_bytes(b"source")
+    target = alias / refresh._HISTORY_STAGE.upper()
+    with pytest.raises(ValueError, match="Private retention"):
+        if operation == "text":
+            refresh.write_refresh_text(target, "candidate")
+        else:
+            refresh.publication_replace(source, target)
+    assert not (home / refresh._HISTORY_STAGE).exists()
+    assert source.read_bytes() == b"source"
+
+
+def test_interrupted_private_history_stage_is_never_adopted_or_deleted(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    home = refresh._retention_home()
+    stage = home / refresh._HISTORY_STAGE
+    stage.mkdir(mode=0o700)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(FileExistsError):
+            with refresh.pin_refresh_history():
+                pytest.fail("Existing private stage was adopted")
+    assert stage.is_dir() and not Path("history").exists()
+    assert not vault().exists()
