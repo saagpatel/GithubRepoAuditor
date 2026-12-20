@@ -680,6 +680,49 @@ def _read_retention_record(fd: int, name: str) -> dict:
         os.close(record)
 
 
+def _sync_retention_records(fd: int, root_fd: int, names: tuple[str, ...]) -> None:
+    """Establish durability of the exact verified records before reusing them."""
+    from github_repo_auditor.replacement_metadata import require_private_access
+
+    allowed = {"record.json", "binding.json", "intent.json", "complete.json"}
+    if not names or not set(names) <= allowed or len(set(names)) != len(names):
+        raise ValueError("Invalid private retention record set.")
+    held = []
+    try:
+        for name in names:
+            record_fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
+            )
+            held.append((name, record_fd))
+            require_private_access(record_fd, directory=False)
+            info = os.fstat(record_fd)
+            value = _read_retention_record(fd, name)
+            if not os.path.samestat(
+                info, os.stat(name, dir_fd=fd, follow_symlinks=False)
+            ):
+                raise ValueError("Private retention record changed.")
+            os.fsync(record_fd)
+            held[-1] = (name, record_fd, info, value)
+        os.fsync(fd)
+        os.fsync(root_fd)
+        for name, record_fd, info, value in held:
+            after = os.fstat(record_fd)
+            named = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (
+                not os.path.samestat(info, named)
+                or not os.path.samestat(info, after)
+                or (info.st_size, info.st_ctime_ns)
+                != (after.st_size, after.st_ctime_ns)
+                or _read_retention_record(fd, name) != value
+            ):
+                raise ValueError(
+                    "Private retention record changed during synchronization."
+                )
+    finally:
+        for entry in held:
+            os.close(entry[1])
+
+
 def _valid_retention_evidence(value) -> bool:
     return (
         isinstance(value, (list, tuple))
@@ -837,10 +880,16 @@ def _record_retention_intent(
     if existing is not None:
         if existing != intent or "complete.json" in _retention_names(fd, 5):
             raise ValueError("Private retention intent changed.")
-        return
-    if total + extra > RETENTION_MAX_BYTES:
-        raise ValueError("Private retention capacity exceeded.")
-    _write_retention_record(fd, "intent.json", intent)
+    else:
+        if total + extra > RETENTION_MAX_BYTES:
+            raise ValueError("Private retention capacity exceeded.")
+        _write_retention_record(fd, "intent.json", intent)
+    _sync_retention_records(fd, root_fd, ("record.json", "binding.json", "intent.json"))
+    if (
+        _slot_record(fd, source.parent.name) != record
+        or _slot_intent(fd, record) != intent
+    ):
+        raise ValueError("Private retention intent changed during synchronization.")
 
 
 def _complete_retention(source: Path) -> None:
@@ -1206,7 +1255,12 @@ def finalize_retained_slot(
     _retention_usage(root_fd)
     verify_authority()
     if "complete.json" in _retention_names(fd, 5):
+        _sync_retention_records(
+            fd, root_fd, ("record.json", "binding.json", "intent.json", "complete.json")
+        )
+        verify_authority()
         return _validate_retained_slot(slot_id, target=target, role=role)
+    _sync_retention_records(fd, root_fd, ("record.json", "binding.json", "intent.json"))
     binding = _read_retention_record(fd, "binding.json")
     incoming = binding["evidence"]
     _, target_fd = publication_location(target)
@@ -1447,6 +1501,15 @@ def verified_stage_binding(path: Path) -> tuple[list[int], str]:
     return fingerprint, digest
 
 
+def _require_output_destination(path: Path) -> None:
+    """A retained child is readable evidence and never an output destination."""
+    if _STAGE_NAME.fullmatch(path.parent.name):
+        raise ValueError(
+            "Private retention control records and payloads cannot be an output destination."
+        )
+    publication_location(path)
+
+
 def stage_refresh_bytes(
     target: Path, content: bytes, *, metadata_source: Path | None = None
 ) -> Path:
@@ -1459,6 +1522,7 @@ def stage_refresh_bytes(
     )
 
     require_verified_replacement_support()
+    _require_output_destination(target)
     name, parent_fd = publication_location(target)
     if parent_fd is None or not isinstance(name, str):
         raise ValueError("A pinned publication directory is required.")
@@ -1687,10 +1751,17 @@ def publish_refresh_outputs(
         return key
 
     for target, content, metadata_source in outputs:
+        _require_output_destination(target)
         key = checked_key(target)
         if key in keyed_outputs:
             raise ValueError("Duplicate publication output.")
         keyed_outputs[key] = (target, content, metadata_source)
+
+    for key, (_, _, metadata_source) in keyed_outputs.items():
+        if metadata_source is not None:
+            source_key = checked_key(metadata_source)
+            if source_key != key and source_key in keyed_outputs:
+                raise ValueError("Publication metadata depends on another output.")
 
     def keyed_bindings(bindings):
         result = {}
@@ -2019,6 +2090,7 @@ def _verified_file_replace(
     """Install a verified stage without discarding an unverified destination."""
     if _REFRESH.get() is None or not _STAGE_NAME.fullmatch(source.parent.name):
         raise ValueError("A pinned private publication stage is required.")
+    _require_output_destination(target)
     resolve_retained_slot(retained_slot_id(source), target=target, role="stage")
     source_name, source_fd = publication_location(source)
     target_name, target_fd = publication_location(target)
@@ -2053,6 +2125,8 @@ def _verified_file_replace(
         or _bound_file_evidence(target) != destination_evidence
     ):
         raise ValueError("Publication changed before replacement.")
+    if verify_destination is not None:
+        verify_destination()
     replaced = False
     try:
         _rename_bound_stage(
@@ -2208,6 +2282,35 @@ def retire_verified_publication(
     if _bound_file_evidence(path) != expected:
         raise ValueError("Publication retirement binding changed.")
     source_name, source_fd = publication_location(path)
+    if is_stage:
+        # The authenticated payload already has private retention custody.
+        # Moving it would invalidate the original slot's durable binding.
+        slot = retained_slot_id(path)
+        resolve_retained_slot(slot, role="stage")
+        fd, root_fd, _ = _stage_directory(path.parent)
+        _retention_usage(root_fd)
+        names = set(_retention_names(fd, 5))
+        records = tuple(
+            name
+            for name in ("record.json", "binding.json", "intent.json", "complete.json")
+            if name in names
+        )
+        _sync_retention_records(fd, root_fd, records)
+        payload_fd = os.open(
+            source_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_fd
+        )
+        try:
+            os.fsync(payload_fd)
+            os.fsync(source_fd)
+            os.fsync(root_fd)
+        finally:
+            os.close(payload_fd)
+        if verify_authority is not None:
+            verify_authority()
+        resolve_retained_slot(slot, role="stage")
+        if _bound_file_evidence(path) != expected:
+            raise ValueError("Publication retirement binding changed.")
+        return
     size, metadata_size = _retained_path_sizes(path)
     parked = _prepared_retirement(path, expected)
     if parked is None:
@@ -2243,8 +2346,6 @@ def retire_verified_publication(
             raise ValueError("Quarantined publication changed.")
         _retire_private_file(parked, expected, renamed=True)
         _remove_empty_stage_directory(parked.parent)
-        if is_stage:
-            _remove_empty_stage_directory(path.parent)
         if publication_exists(path):
             raise ValueError("Retired publication destination was recreated.")
         _complete_retention(parked)

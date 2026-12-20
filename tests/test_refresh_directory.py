@@ -1302,3 +1302,151 @@ def test_finalize_refuses_pre_effect_or_unauthorized_state(
             assert not target.exists()
         else:
             assert target.read_bytes() == b"old"
+
+
+def test_retiring_a_stage_preserves_its_original_slot(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"backup")
+        fingerprint, digest = refresh.verified_stage_binding(stage)
+        identity_, access, _ = refresh._bound_file_evidence(stage)
+        refresh.retire_verified_publication(
+            stage,
+            identity=identity_,
+            access=access,
+            digest=digest,
+            stage_fingerprint=fingerprint,
+            verify_authority=lambda: None,
+        )
+        assert stage.read_bytes() == b"backup"
+        assert len(list(vault().iterdir())) == 1
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        refresh.stage_refresh_bytes(Path("other"), b"next")
+        assert stage.read_bytes() == b"backup"
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_retained_payload_cannot_be_an_output_destination(
+    tmp_path, monkeypatch, replacement_backend, completed
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        if completed:
+            refresh.replace_refresh_and_sync(stage, Path("target"))
+            assert not stage.exists()
+        slots = set(vault().iterdir())
+        with pytest.raises(ValueError, match="output destination"):
+            refresh.stage_refresh_bytes(stage, b"overwrite")
+        with pytest.raises(ValueError, match="output destination"):
+            refresh.publish_refresh_outputs(
+                [(Path("other"), b"other", None), (stage, b"overwrite", None)]
+            )
+        assert set(vault().iterdir()) == slots
+        assert not Path("other").exists()
+        if not completed:
+            assert stage.read_bytes() == b"candidate"
+
+
+@pytest.mark.parametrize("record", ["intent.json", "complete.json"])
+@pytest.mark.parametrize("directory_sync", [False, True])
+def test_retry_syncs_visible_records_before_reuse(
+    tmp_path, monkeypatch, replacement_backend, record, directory_sync
+):
+    monkeypatch.chdir(tmp_path)
+    sync = os.fsync
+    rename = refresh._rename_bound_stage
+    renames = []
+    failures = []
+
+    def track_rename(*args, **kwargs):
+        renames.append(True)
+        return rename(*args, **kwargs)
+
+    monkeypatch.setattr(refresh, "_rename_bound_stage", track_rename)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        target = Path("target")
+        stage = refresh.stage_refresh_bytes(target, b"candidate")
+        slot = refresh.retained_slot_id(stage)
+
+        def fail_record_sync(fd):
+            path = stage.parent if directory_sync else stage.parent / record
+            if (stage.parent / record).exists() and os.path.samestat(
+                os.fstat(fd), path.stat()
+            ):
+                failures.append(True)
+                raise OSError("sync failed")
+            return sync(fd)
+
+        monkeypatch.setattr(os, "fsync", fail_record_sync)
+        with pytest.raises(
+            refresh.RefreshOutputUncertain if record == "complete.json" else OSError
+        ):
+            refresh.publication_replace(stage, target)
+        assert (stage.parent / record).exists()
+        if record == "intent.json":
+            assert not target.exists() and not renames
+            with pytest.raises(OSError, match="sync failed"):
+                refresh.publication_replace(stage, target)
+            assert not target.exists() and not renames
+            monkeypatch.setattr(os, "fsync", sync)
+            refresh.publication_replace(stage, target)
+        else:
+            assert target.read_bytes() == b"candidate" and len(renames) == 1
+            with pytest.raises(OSError, match="sync failed"):
+                refresh.finalize_retained_slot(
+                    slot, target=target, role="stage", verify_authority=lambda: None
+                )
+            monkeypatch.setattr(os, "fsync", sync)
+            refresh.finalize_retained_slot(
+                slot, target=target, role="stage", verify_authority=lambda: None
+            )
+        assert len(failures) >= 2 and len(renames) == 1
+
+
+def test_authority_is_rechecked_after_intent_persistence(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+    record_intent = refresh._record_retention_intent
+    authorized = [True]
+
+    def withdraw(*args, **kwargs):
+        record_intent(*args, **kwargs)
+        authorized[0] = False
+
+    def authority():
+        if not authorized[0]:
+            raise ValueError("authority withdrawn")
+
+    monkeypatch.setattr(refresh, "_record_retention_intent", withdraw)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(target, b"new")
+        with pytest.raises(ValueError, match="authority withdrawn"):
+            refresh.publication_replace(stage, target, verify_authority=authority)
+    assert target.read_bytes() == b"old"
+    assert stage.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("source_name", ["first", "FIRST", "café", "cafe\u0301"])
+def test_group_rejects_metadata_dependencies_before_staging(
+    tmp_path, monkeypatch, replacement_backend, source_name
+):
+    monkeypatch.chdir(tmp_path)
+    first = Path("café" if source_name in {"café", "cafe\u0301"} else "first")
+    first.write_bytes(b"old")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError, match="depends|aliases"):
+            refresh.publish_refresh_outputs(
+                [
+                    (first, b"new", None),
+                    (Path("second"), b"second", Path(source_name)),
+                ]
+            )
+    assert first.read_bytes() == b"old"
+    assert not Path("second").exists()
+    assert not vault().exists()
