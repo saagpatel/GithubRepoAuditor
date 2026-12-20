@@ -486,46 +486,83 @@ def pin_refresh_history():
     require_refresh_directory()
     state = _scope_get(_REPORT_EFFECTS)
     created = False
-    try:
-        fd = os.open(
-            "history", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=output[1]
-        )
-    except FileNotFoundError:
-        if state is not None and state[3] is not None:
-            raise ValueError("Bound report history directory changed.") from None
-        from github_repo_auditor.replacement_metadata import (
-            require_private_access,
-            require_verified_replacement_support,
-        )
-
-        require_verified_replacement_support()
-        require_private_access(output[1], directory=True, parent=True)
-        with _lock_unbound_text_home():
-            _guard_pinned_pending_target(Path("history"), output[1])
-            require_refresh_directory()
-            try:
-                os.mkdir("history", 0o700, dir_fd=output[1])
-                created = True
-                mark_refresh_report_outputs_started()
-            except FileExistsError:
-                # The subsequent no-follow directory open verifies the existing entry.
-                pass
-            os.fsync(output[1])
-        fd = os.open(
-            "history", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=output[1]
-        )
+    fd = None
     token = None
     try:
-        state = _scope_get(_REPORT_EFFECTS)
-        if state is not None and (
-            (created and state[3] is not None)
-            or (not created and _descriptor_identity(fd) != state[3])
+        with _lock_unbound_text_home():
+            try:
+                fd = os.open(
+                    "history",
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=output[1],
+                )
+            except FileNotFoundError:
+                if state is not None and state[3] is not None:
+                    raise ValueError(
+                        "Bound report history directory changed."
+                    ) from None
+                from github_repo_auditor.replacement_metadata import (
+                    require_private_access,
+                    require_verified_replacement_support,
+                )
+
+                require_verified_replacement_support()
+                require_private_access(output[1], directory=True, parent=True)
+                _guard_pinned_pending_target(Path("history"), output[1])
+                require_refresh_directory()
+                try:
+                    os.mkdir("history", 0o700, dir_fd=output[1])
+                    created = True
+                    mark_refresh_report_outputs_started()
+                except FileExistsError:
+                    # The no-follow open below verifies the competing entry.
+                    pass
+                fd = os.open(
+                    "history",
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=output[1],
+                )
+            require_refresh_directory()
+            if not os.path.samestat(
+                os.fstat(fd),
+                os.stat("history", dir_fd=output[1], follow_symlinks=False),
+            ):
+                raise ValueError("Bound report history directory changed.")
+            try:
+                os.fsync(output[1])
+            except OSError as error:
+                raise RefreshOutputUncertain(
+                    "History directory durability is uncertain."
+                ) from error
+            if not os.path.samestat(
+                os.fstat(fd),
+                os.stat("history", dir_fd=output[1], follow_symlinks=False),
+            ):
+                raise ValueError("Bound report history directory changed.")
+            if state is not None and (
+                (created and state[3] is not None)
+                or (not created and _descriptor_identity(fd) != state[3])
+            ):
+                raise ValueError("Bound report history directory changed.")
+            if state is not None and _history_children(fd) != state[5]:
+                raise ValueError("Bound report history children changed.")
+            token = _HISTORY.set((fd, _descriptor_identity(fd)))
+            require_refresh_history()
+    except BaseException as error:
+        if token is not None:
+            _HISTORY.reset(token)
+        if fd is not None:
+            os.close(fd)
+        if (
+            created
+            and isinstance(error, Exception)
+            and not isinstance(error, RefreshOutputUncertain)
         ):
-            raise ValueError("Bound report history directory changed.")
-        if state is not None and _history_children(fd) != state[5]:
-            raise ValueError("Bound report history children changed.")
-        token = _HISTORY.set((fd, _descriptor_identity(fd)))
-        require_refresh_history()
+            raise RefreshOutputUncertain(
+                "History directory creation outcome is uncertain."
+            ) from error
+        raise
+    try:
         yield
     finally:
         if token is not None:
@@ -1994,15 +2031,15 @@ def _file_identity(info):
     ]
 
 
-def _held_regular_digest(fd: int):
+def _held_regular_digest(fd: int, *, max_bytes: int = RETENTION_MAX_BYTES):
     """Hash bounded bytes from a stable, held regular file."""
     before = os.fstat(fd)
     if (
         not stat.S_ISREG(before.st_mode)
         or before.st_nlink != 1
-        or before.st_size > RETENTION_MAX_BYTES
+        or before.st_size > max_bytes
     ):
-        raise ValueError("Publication requires a bounded single-link regular file.")
+        raise ValueError("Publication exceeds its size limit or is not a regular file.")
     digest = hashlib.sha256()
     offset = 0
     while offset < before.st_size:
@@ -2428,15 +2465,21 @@ def _move_new_text_stage(parent_fd: int, stage: str, name: str) -> None:
     _move_unbound_no_clobber(parent_fd, stage, parent_fd, name)
 
 
+def _text_stage_name(name: str) -> str:
+    key = unicodedata.normalize("NFD", name).casefold()
+    return ".ghra-text-" + hashlib.sha256(os.fsencode(key)).hexdigest()
+
+
 def _create_unbound_text(
-    parent_fd: int, name: str, content: bytes, verify_parent
+    parent_fd: int, name: str, content: bytes, verify_parent, *, parent: Path
 ) -> None:
     """Install a new private file without replacing an existing entry."""
     if len(content) > RETENTION_MAX_BYTES:
         raise ValueError("Private text stage exceeds its size limit.")
     # A failed attempt leaves at most one private stage for this destination.
-    key = unicodedata.normalize("NFD", name).casefold()
-    temporary = ".ghra-text-" + hashlib.sha256(os.fsencode(key)).hexdigest()
+    temporary = _text_stage_name(name)
+    _guard_unbound_retention_target(parent_fd, temporary)
+    _guard_unbound_pending_target(parent / temporary, parent_fd)
     try:
         fd = os.open(
             temporary,
@@ -2570,7 +2613,9 @@ def write_refresh_text(path: Path, content: str) -> None:
             def verify_parent():
                 _verify_requested_parent(path, resolved, parent_fd)
 
-            _create_unbound_text(parent_fd, resolved.name, encoded, verify_parent)
+            _create_unbound_text(
+                parent_fd, resolved.name, encoded, verify_parent, parent=resolved.parent
+            )
             return
         if not stat.S_ISREG(named.st_mode):
             raise ValueError("Text publication requires a regular file.")
@@ -2721,13 +2766,47 @@ def verify_publication_binding(path: Path, binding) -> None:
         raise ValueError("Publication input or output changed.")
 
 
+def _publication_content_digest(path: Path, limit: int):
+    """Read a bounded digest through the pinned parent without collecting bytes."""
+    name, parent = publication_location(path)
+    if parent is None:
+        raise ValueError("A pinned publication directory is required.")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    try:
+        identity, size, digest = _held_regular_digest(fd, max_bytes=limit)
+        current_name, current_parent = publication_location(path)
+        if (
+            current_parent is None
+            or current_name != name
+            or not os.path.samestat(os.fstat(parent), os.fstat(current_parent))
+            or _file_identity(os.stat(name, dir_fd=parent, follow_symlinks=False))
+            != identity
+        ):
+            raise ValueError("Publication input or output changed.")
+        return size, digest
+    finally:
+        os.close(fd)
+
+
+def _expected_binding_evidence(binding):
+    """Convert a caller's full binding to an equivalent streaming comparison."""
+    identity, access, content = binding
+    if identity is None:
+        if access is not None or content is not None:
+            raise ValueError("Invalid publication binding.")
+        return None
+    if access is None or not isinstance(content, bytes):
+        raise ValueError("Invalid publication binding.")
+    return identity, access, hashlib.sha256(content).hexdigest()
+
+
 def publish_refresh_outputs(
     outputs: list[tuple[Path, bytes, Path | None]],
     *,
     expected_inputs: dict[Path, bytes | None] | None = None,
     expected_destinations: dict[Path, object] | None = None,
 ) -> None:
-    """Stage a bound group. Callers must bound output count and payload sizes."""
+    """Stage a bound group after admitting its complete retention cost."""
     if _scope_get(_REFRESH) is None:
         raise ValueError("A pinned refresh is required.")
     keyed_outputs = {}
@@ -2754,41 +2833,122 @@ def publish_refresh_outputs(
             if source_key != key and source_key in keyed_outputs:
                 raise ValueError("Publication metadata depends on another output.")
 
-    def keyed_bindings(bindings):
+    def keyed_bindings(bindings, convert):
         result = {}
         for path, binding in (bindings or {}).items():
             key = checked_key(path)
-            if key in result and result[key][1] != binding:
+            value = convert(binding)
+            if key in result and result[key][1] != value:
                 raise ValueError("Duplicate or conflicting publication aliases.")
-            result[key] = (path, binding)
+            result[key] = (path, value)
         return result
 
-    inputs = keyed_bindings(expected_inputs)
-    destinations = keyed_bindings(expected_destinations)
-    for key, (target, _, _) in keyed_outputs.items():
-        if key not in destinations:
-            destinations[key] = (
-                target,
-                capture_publication_binding(target, max_bytes=RETENTION_MAX_BYTES),
-            )
+    def input_digest(content):
+        return (
+            None
+            if content is None
+            else (len(content), hashlib.sha256(content).hexdigest())
+        )
+
+    inputs = keyed_bindings(expected_inputs, input_digest)
+    destinations = keyed_bindings(expected_destinations, _expected_binding_evidence)
 
     def verify_inputs():
         for path, expected in inputs.values():
             if expected is None:
                 if publication_exists(path):
                     raise ValueError("Refresh input changed before publication.")
-                continue
-            current = (
-                publication_read(path, max_bytes=len(expected))
-                if publication_exists(path)
-                else None
-            )
-            if current != expected:
+            elif (
+                not publication_exists(path)
+                or _publication_content_digest(path, expected[0]) != expected
+            ):
                 raise ValueError("Refresh input changed before publication.")
 
     def verify_destinations():
-        for path, binding in destinations.values():
-            verify_publication_binding(path, binding)
+        for path, evidence in destinations.values():
+            if _bound_file_evidence(path) != evidence:
+                raise ValueError("Publication input or output changed.")
+
+    # The vault pins the common home lock through the entire refresh scope.
+    # No payload or predecessor content is collected during admission.
+    metadata_bindings = {}
+    if keyed_outputs:
+        from github_repo_auditor.replacement_metadata import (
+            require_private_access,
+            require_replacement_mount,
+            require_writable_regular_file,
+        )
+
+        _, root_fd = _retention_vault()
+        count, used = _retention_usage(root_fd)
+        if count + len(keyed_outputs) > RETENTION_MAX_SLOTS:
+            raise ValueError("Private retention capacity exceeded.")
+        for key, (target, _, _) in keyed_outputs.items():
+            if key not in destinations:
+                destinations[key] = (target, _bound_file_evidence(target))
+        total = 0
+        for key, (target, content, metadata_source) in keyed_outputs.items():
+            name, parent = publication_location(target)
+            if parent is None or not isinstance(name, str):
+                raise ValueError("A pinned publication directory is required.")
+            require_replacement_mount(parent)
+            require_private_access(parent, directory=True, parent=True)
+            if os.fstat(parent).st_dev != os.fstat(root_fd).st_dev:
+                raise ValueError("Private retention must share the publication volume.")
+            destination = destinations[key][1]
+            for path in ([target] if destination is not None else []) + (
+                [metadata_source] if metadata_source is not None else []
+            ):
+                source_name, source_fd = publication_location(path)
+                if source_fd is None or not isinstance(source_name, str):
+                    raise ValueError("A pinned publication directory is required.")
+                info = os.stat(source_name, dir_fd=source_fd, follow_symlinks=False)
+                if not info.st_mode & stat.S_IWUSR:
+                    raise PermissionError("Publication metadata source is read-only.")
+                require_writable_regular_file(source_name, dir_fd=source_fd)
+            target_snapshot = (
+                _freeze_replacement_metadata(target) if destination else None
+            )
+            if destination is not None and (
+                target_snapshot is None
+                or list(target_snapshot[0].identity) != destination[0]
+            ):
+                raise ValueError("Publication destination changed.")
+            source_snapshot = (
+                _freeze_replacement_metadata(metadata_source)
+                if metadata_source is not None
+                else None
+            )
+            if metadata_source is not None and source_snapshot is None:
+                raise OSError("Publication backup metadata is unavailable.")
+            selected = (
+                source_snapshot if metadata_source is not None else target_snapshot
+            )
+            target_size = (
+                _retained_path_sizes(target)[0] if destination is not None else 0
+            )
+            total += (
+                _RETENTION_OVERHEAD
+                + len(content)
+                + target_size
+                + _frozen_metadata_size(target_snapshot)
+                + _frozen_metadata_size(selected)
+            )
+            metadata_bindings[key] = (
+                (target, target_snapshot[0] if target_snapshot else None),
+                (metadata_source, source_snapshot[0] if source_snapshot else None),
+            )
+        if used + total > RETENTION_MAX_BYTES:
+            raise ValueError("Private retention capacity exceeded.")
+
+    def verify_metadata():
+        from github_repo_auditor.replacement_metadata import verify_replacement_metadata
+
+        for pair in metadata_bindings.values():
+            for path, expected in pair:
+                if path is not None:
+                    name, parent = publication_location(path)
+                    verify_replacement_metadata(name, expected, dir_fd=parent)
 
     staged = []
     published = False
@@ -2798,15 +2958,17 @@ def publish_refresh_outputs(
     def verify_authority():
         verify_inputs()
         verify_destinations()
-        for target, binding in installed:
-            verify_publication_binding(target, binding)
+        verify_metadata()
+        for target, evidence in installed:
+            if _bound_file_evidence(target) != evidence:
+                raise ValueError("Installed publication changed.")
         for source, displaced in published_slots:
             _verify_published_slot(source, displaced)
 
     try:
-        verify_inputs()
-        verify_destinations()
+        verify_authority()
         for key, (target, content, metadata_source) in keyed_outputs.items():
+            verify_authority()
             staged.append(
                 (
                     key,
@@ -2816,8 +2978,7 @@ def publish_refresh_outputs(
                 )
             )
         for key, source in staged:
-            verify_inputs()
-            verify_destinations()
+            verify_authority()
             target, content, _ = keyed_outputs[key]
             displaced = _scope_get(_STAGE_EVIDENCE)[source][1]
             identity, access = replace_refresh_and_sync(
@@ -2825,16 +2986,13 @@ def publish_refresh_outputs(
             )
             published_slots.append((source, displaced))
             published = True
-            installed.append((target, (identity, access, content)))
+            digest = hashlib.sha256(content).hexdigest()
+            installed.append((target, (identity, access, digest)))
             destinations.pop(key, None)
+            metadata_bindings.pop(key, None)
             if key in inputs:
-                inputs[key] = (inputs[key][0], content)
-        verify_inputs()
-        verify_destinations()
-        for target, binding in installed:
-            verify_publication_binding(target, binding)
-        for source, displaced in published_slots:
-            _verify_published_slot(source, displaced)
+                inputs[key] = (inputs[key][0], (len(content), digest))
+        verify_authority()
     except (OSError, ValueError, RuntimeError) as error:
         if published and not isinstance(error, RefreshOutputUncertain):
             raise RefreshOutputUncertain(

@@ -3189,3 +3189,137 @@ def test_failed_scope_entry_is_single_use(tmp_path, monkeypatch, replacement_bac
         scope.__enter__()
     with refresh.pin_refresh_directory(identity(tmp_path)):
         assert refresh.refresh_directory() is not None
+
+
+@pytest.mark.parametrize("limit", ["bytes", "slots"])
+def test_group_admits_total_retention_before_any_slot(
+    tmp_path, monkeypatch, replacement_backend, limit
+):
+    monkeypatch.chdir(tmp_path)
+    first, second = Path("first"), Path("second")
+    first.write_bytes(b"a" * 1000)
+    second.write_bytes(b"b" * 1000)
+    key = b"com.example.ghra-test" if sys.platform == "darwin" else b"user.ghra-test"
+    _set_test_attribute(first, key, b"x" * 512)
+    _set_test_attribute(second, key, b"x" * 512)
+    if limit == "bytes":
+        # Each slot fits individually. The combined metadata pushes the group
+        # over budget even though the data and overhead alone would fit.
+        monkeypatch.setattr(
+            refresh, "RETENTION_MAX_BYTES", 2 * refresh._RETENTION_OVERHEAD + 4001
+        )
+    else:
+        monkeypatch.setattr(refresh, "RETENTION_MAX_SLOTS", 1)
+
+    def no_slot(*args, **kwargs):
+        pytest.fail("A slot was created before group admission")
+
+    monkeypatch.setattr(refresh, "_new_retention_slot", no_slot)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError, match="capacity exceeded"):
+            refresh.publish_refresh_outputs(
+                [(first, b"c" * 1000, None), (second, b"d" * 1000, None)]
+            )
+    assert first.read_bytes() == b"a" * 1000
+    assert second.read_bytes() == b"b" * 1000
+    assert not list(vault().glob(".ghra-publish-*"))
+
+
+def test_unbound_text_stage_name_respects_pending_retirement(
+    tmp_path, monkeypatch, replacement_backend
+):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    temporary = Path(refresh._text_stage_name("report"))
+    temporary.write_bytes(b"original")
+    alias = tmp_path.parent / (tmp_path.name + "-alias")
+    alias.symlink_to(tmp_path, target_is_directory=True)
+
+    def interrupt(_source):
+        raise OSError("completion interrupted")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(temporary)
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_complete_retention", interrupt)
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                refresh.retire_verified_publication(
+                    temporary,
+                    identity=evidence[0],
+                    access=evidence[1],
+                    digest=evidence[2],
+                )
+    with pytest.raises(ValueError, match="earlier publication"):
+        refresh.write_refresh_text(alias / "report", "candidate")
+    assert not temporary.exists() and not Path("report").exists()
+    record = json.loads(next(vault().glob("*/record.json")).read_text())
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        refresh.finalize_retained_slot(
+            record["slot"],
+            target=temporary,
+            role="retirement",
+            verify_authority=lambda: None,
+        )
+    refresh.write_refresh_text(alias / "report", "candidate")
+    assert Path("report").read_bytes() == b"candidate"
+
+
+def test_history_parent_sync_retried_before_adoption(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    parent = tmp_path.stat()
+    sync = os.fsync
+
+    def fail_parent(fd):
+        if os.path.samestat(os.fstat(fd), parent):
+            raise OSError("parent sync failed")
+        return sync(fd)
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", fail_parent)
+            for _ in range(2):
+                with pytest.raises(refresh.RefreshOutputUncertain, match="durability"):
+                    with refresh.pin_refresh_history():
+                        pytest.fail("Unsynchronized history was adopted")
+        assert Path("history").is_dir()
+        with refresh.pin_refresh_history():
+            with pytest.raises(ValueError, match="caller failure"):
+                raise ValueError("caller failure")
+
+
+def test_history_precreation_failure_remains_ordinary(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+
+    def deny(*args):
+        raise OSError("admission denied")
+
+    monkeypatch.setattr(refresh, "_guard_pinned_pending_target", deny)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(OSError, match="admission denied"):
+            with refresh.pin_refresh_history():
+                pytest.fail("History was created")
+    assert not Path("history").exists()
+
+
+def test_history_post_mkdir_setup_failure_is_uncertain(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    open_file = os.open
+
+    def fail_history(name, flags, *args, **kwargs):
+        if name == "history" and Path("history").exists():
+            raise OSError("history open failed")
+        return open_file(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fail_history)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(refresh.RefreshOutputUncertain, match="creation outcome"):
+            with refresh.pin_refresh_history():
+                pytest.fail("History setup unexpectedly succeeded")
+    assert Path("history").is_dir()
