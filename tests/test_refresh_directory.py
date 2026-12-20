@@ -1799,10 +1799,11 @@ def test_pending_effect_protects_target_across_pins(
         # Independent targets remain usable while the interrupted one is held.
         other = refresh.stage_refresh_bytes(Path("other"), b"other")
         refresh.publication_replace(other, Path("other"))
+        slots = set(vault().iterdir())
         for spelling in (target, Path("tARGET")):
-            second = refresh.stage_refresh_bytes(spelling, b"second")
-            with pytest.raises((ValueError, OSError)):
-                refresh.publication_replace(second, spelling)
+            with pytest.raises(ValueError, match="earlier publication"):
+                refresh.stage_refresh_bytes(spelling, b"second")
+        assert set(vault().iterdir()) == slots
         refresh.finalize_retained_slot(
             refresh.retained_slot_id(pending),
             target=target,
@@ -1977,18 +1978,16 @@ def test_prepared_retirement_blocks_other_effect_but_can_resume(
                     target, identity=evidence[0], access=evidence[1], digest=evidence[2]
                 )
     with refresh.pin_refresh_directory(identity(tmp_path)):
-        candidate = refresh.stage_refresh_bytes(target, b"replacement")
+        slots = set(vault().iterdir())
         with pytest.raises(ValueError, match="earlier publication"):
-            refresh.publication_replace(candidate, target)
+            refresh.stage_refresh_bytes(target, b"replacement")
+        assert set(vault().iterdir()) == slots
         assert target.read_bytes() == b"original"
         refresh.retire_verified_publication(
             target, identity=evidence[0], access=evidence[1], digest=evidence[2]
         )
     assert not target.exists()
-    assert sorted(path.read_bytes() for path in vault().glob("*/payload")) == [
-        b"original",
-        b"replacement",
-    ]
+    assert [path.read_bytes() for path in vault().glob("*/payload")] == [b"original"]
 
 
 def test_visible_completion_cannot_release_target_without_sync(
@@ -3602,4 +3601,153 @@ def test_interrupted_private_history_stage_is_never_adopted_or_deleted(
             with refresh.pin_refresh_history():
                 pytest.fail("Existing private stage was adopted")
     assert stage.is_dir() and not Path("history").exists()
+    assert not vault().exists()
+
+
+@pytest.mark.parametrize("operation", ["install", "retire"])
+@pytest.mark.parametrize("record", ["binding.json", "intent.json"])
+@pytest.mark.parametrize("change", ["remove", "replace"])
+def test_effect_rechecks_exact_synced_records_after_authority(
+    tmp_path, monkeypatch, replacement_backend, operation, record, change
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"original")
+    calls = []
+    renames = []
+
+    def authority():
+        calls.append(True)
+        if len(calls) != (2 if operation == "install" else 1):
+            return
+        path = next(vault().glob(".ghra-publish-*")) / record
+        if change == "remove":
+            path.unlink()
+        else:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(path.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(path)
+
+    def no_rename(*args, **kwargs):
+        renames.append(True)
+        pytest.fail("An unverified record reached rename")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        if operation == "install":
+            stage = refresh.stage_refresh_bytes(target, b"candidate")
+        else:
+            evidence = refresh._bound_file_evidence(target)
+        monkeypatch.setattr(refresh, "_rename_bound_stage", no_rename)
+        with pytest.raises((OSError, ValueError)):
+            if operation == "install":
+                refresh.publication_replace(stage, target, verify_authority=authority)
+            else:
+                refresh.retire_verified_publication(
+                    target,
+                    identity=evidence[0],
+                    access=evidence[1],
+                    digest=evidence[2],
+                    verify_authority=authority,
+                )
+    assert not renames
+    assert target.read_bytes() == b"original"
+
+
+def test_one_shot_stage_refuses_pending_target_before_allocating(
+    tmp_path, monkeypatch, replacement_backend
+):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"original")
+
+    def interrupt(_source):
+        raise OSError("completion interrupted")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(target)
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_complete_retention", interrupt)
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                refresh.retire_verified_publication(
+                    target, identity=evidence[0], access=evidence[1], digest=evidence[2]
+                )
+        slots = set(vault().iterdir())
+        for _ in range(2):
+            with pytest.raises(ValueError, match="earlier publication"):
+                refresh.stage_refresh_bytes(target, b"candidate")
+            with pytest.raises(ValueError, match="earlier publication"):
+                refresh.write_pinned_refresh_text(target, "candidate")
+            assert set(vault().iterdir()) == slots
+        slot = json.loads(next(vault().glob("*/record.json")).read_text())["slot"]
+        refresh.finalize_retained_slot(
+            slot, target=target, role="retirement", verify_authority=lambda: None
+        )
+        refresh.write_pinned_refresh_text(target, "candidate")
+    assert target.read_bytes() == b"candidate"
+
+
+@pytest.mark.parametrize("scope", ["output", "history"])
+@pytest.mark.parametrize("change", ["edit", "add", "delete"])
+def test_repeated_capture_never_rebases_report_snapshot(
+    tmp_path, monkeypatch, replacement_backend, scope, change
+):
+    monkeypatch.chdir(tmp_path)
+    Path("history").mkdir()
+    directory = Path("history") if scope == "history" else Path(".")
+    child = directory / "existing"
+    child.write_bytes(b"original")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.guard_refresh_report_outputs():
+            with refresh.pin_refresh_history():
+                refresh.capture_report_destinations(history=(scope == "history"))
+                if change == "edit":
+                    child.write_bytes(b"operator")
+                elif change == "add":
+                    (directory / "new").write_bytes(b"operator")
+                else:
+                    child.unlink()
+                with pytest.raises(ValueError, match="snapshot changed"):
+                    refresh.capture_report_destinations(history=(scope == "history"))
+
+
+def test_repeated_capture_accepts_only_verified_history_changes(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.guard_refresh_report_outputs():
+            with refresh.pin_refresh_history():
+                target = Path("history/entry")
+                stage = refresh.stage_refresh_bytes(target, b"verified")
+                refresh.publication_replace(stage, target)
+                refresh.capture_report_destinations(history=True)
+                refresh.capture_report_destinations()
+            with refresh.pin_refresh_history():
+                refresh.capture_report_destinations(history=True)
+
+
+@pytest.mark.parametrize("operation", ["text", "move", "unlink"])
+def test_interrupted_history_stage_ancestry_is_protected_without_vault(
+    tmp_path, replacement_backend, operation
+):
+    home = refresh._retention_home()
+    stage = home / refresh._HISTORY_STAGE
+    stage.mkdir(mode=0o700)
+    alias = tmp_path / "alias"
+    alias.symlink_to(stage, target_is_directory=True)
+    source = tmp_path / "source"
+    source.write_bytes(b"source")
+    target = alias / "child"
+    with pytest.raises(ValueError, match="Private retention"):
+        if operation == "text":
+            refresh.write_refresh_text(target, "candidate")
+        elif operation == "move":
+            refresh.publication_replace(source, target)
+        else:
+            refresh.publication_unlink(target)
+    assert source.read_bytes() == b"source"
+    assert list(stage.iterdir()) == []
     assert not vault().exists()

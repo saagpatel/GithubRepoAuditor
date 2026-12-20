@@ -180,7 +180,7 @@ def guard_refresh_report_outputs(username: str | None = None):
         return
     from github_repo_auditor.bound_github import BoundOriginViolation
 
-    state = [False, None, {}, None, None, {}]
+    state = [False, None, {}, None, None, {}, None]
     token = _REPORT_EFFECTS.set(state)
 
     def verify_ghas():
@@ -243,49 +243,82 @@ def _history_children(fd):
 
 
 def capture_report_destinations(*, history: bool = False) -> None:
-    """Bind existing report destinations before discovery and analysis."""
+    """Capture once, then verify the maintained report snapshots on reentry."""
     state = _scope_get(_REPORT_EFFECTS)
     if state is None:
         return
     directory = _scope_get(_HISTORY) if history else _scope_get(_REFRESH)
     if directory is None:
         return
-    parent = Path("history") if history else Path(".")
-    for name in os.listdir(directory[0] if history else directory[1]):
-        fd = directory[0] if history else directory[1]
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if not history and name == "history" and stat.S_ISDIR(info.st_mode):
+    require_refresh_directory()
+    require_refresh_workspace()
+    if history:
+        require_refresh_history()
+        if (
+            state[6] is None
+            or _descriptor_identity(directory[0]) != state[3]
+            or _history_children(directory[0]) != state[5]
+        ):
+            raise ValueError("Bound report history snapshot changed.")
+        return
+
+    observed = {}
+    history_identity = None
+    history_children = {}
+    for name in os.listdir(directory[1]):
+        info = os.stat(name, dir_fd=directory[1], follow_symlinks=False)
+        if name == "history" and stat.S_ISDIR(info.st_mode):
             fd = os.open(
                 name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory[1]
             )
             try:
                 if not os.path.samestat(info, os.fstat(fd)):
                     raise ValueError("Bound report history directory changed.")
-                state[3] = _descriptor_identity(fd)
-                state[5] = _history_children(fd)
-                for child, identity in state[5].items():
-                    state[2][Path("history") / child] = identity
+                history_identity = _descriptor_identity(fd)
+                history_children = _history_children(fd)
             finally:
                 os.close(fd)
         if stat.S_ISREG(info.st_mode):
             if info.st_nlink != 1:
                 raise ValueError("Bound report refuses linked destinations.")
-            state[2][parent / name] = [
-                info.st_dev,
-                info.st_ino,
-                info.st_uid,
-                info.st_gid,
-                info.st_mode,
-                info.st_nlink,
-                info.st_ctime_ns,
-            ]
+            observed[Path(name)] = _file_identity(info)
     workspace = _scope_get(_WORKSPACE)
-    if not history and workspace is not None:
+    workspace_identity = workspace[2] if workspace is not None else None
+    if workspace is not None:
         for name in ("project-registry.md", "PORTFOLIO-AUDIT-REPORT.md"):
             path = workspace[0] / name
             identity = publication_file_identity(path)
             if identity is not None:
-                state[2][_report_destination_key(path)] = identity
+                observed[_report_destination_key(path)] = identity
+
+    if state[6] is not None:
+        expected = {
+            path: identity
+            for path, identity in state[2].items()
+            if identity is not None
+            and (
+                path.parent == Path(".")
+                or (
+                    workspace is not None
+                    and path.is_absolute()
+                    and path.parent == workspace[0]
+                )
+            )
+        }
+        if (
+            state[6]["workspace"] != workspace_identity
+            or observed != expected
+            or history_identity != state[3]
+            or history_children != state[5]
+        ):
+            raise ValueError("Bound report destination snapshot changed.")
+        return
+
+    state[6] = {"workspace": workspace_identity}
+    state[3], state[5] = history_identity, history_children
+    state[2].update(observed)
+    for child, identity in history_children.items():
+        state[2][Path("history") / child] = identity
 
 
 def _report_destination_key(path: Path) -> Path:
@@ -809,6 +842,36 @@ def _guard_unbound_retention_target(parent_fd: int, name: str, *, leaf_fd=None) 
         }
     ):
         raise ValueError("Private retention cannot be an unbound write target.")
+    # The history stage is protected even when the retention vault does not exist.
+    try:
+        history_fd = os.open(
+            _HISTORY_STAGE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd
+        )
+    except FileNotFoundError:
+        history_fd = None
+    if history_fd is not None:
+        try:
+            stage = os.fstat(history_fd)
+            stage_identity = (stage.st_dev, stage.st_ino)
+            if stage_identity in _physical_directory_ancestors(parent_fd):
+                raise ValueError("Private retention cannot be an unbound write target.")
+            try:
+                leaf = (
+                    os.fstat(leaf_fd)
+                    if leaf_fd is not None
+                    else os.stat(name, dir_fd=parent_fd)
+                )
+            except FileNotFoundError:
+                leaf = None
+            if leaf is not None and (leaf.st_dev, leaf.st_ino) == stage_identity:
+                raise ValueError("Private retention cannot be an unbound write target.")
+            with os.scandir(history_fd) as entries:
+                if next(entries, None) is not None:
+                    raise ValueError(
+                        "Private history stage requires manual reconciliation."
+                    )
+        finally:
+            os.close(history_fd)
     try:
         root_fd = os.open(
             reserved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd
@@ -1218,7 +1281,7 @@ def _read_retention_record(fd: int, name: str) -> dict:
         os.close(record)
 
 
-def _sync_retention_records(fd: int, root_fd: int, names: tuple[str, ...]) -> None:
+def _sync_retention_records(fd: int, root_fd: int, names: tuple[str, ...]):
     """Establish durability of the exact verified records before reusing them."""
     from github_repo_auditor.replacement_metadata import require_private_access
 
@@ -1269,6 +1332,48 @@ def _sync_retention_records(fd: int, root_fd: int, names: tuple[str, ...]) -> No
             os.close(record_fd)
 
     visit(0)
+    return tuple(
+        (name, _file_identity(info), info.st_size, value)
+        for name, _, info, value in held
+    )
+
+
+def _verify_retention_record_snapshot(fd: int, snapshot) -> None:
+    if tuple(name for name, _, _, _ in snapshot) != (
+        "record.json",
+        "binding.json",
+        "intent.json",
+    ):
+        raise ValueError("Invalid private retention record snapshot.")
+    for name, identity, size, value in snapshot:
+        before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if (
+            before.st_size != size
+            or _file_identity(before) != identity
+            or _read_retention_record(fd, name) != value
+            or _file_identity(os.stat(name, dir_fd=fd, follow_symlinks=False))
+            != identity
+        ):
+            raise ValueError("Private retention record changed before publication.")
+
+
+def _require_pre_effect_records(
+    source: Path, target: Path, role: str, snapshot
+) -> None:
+    """Recheck the exact synced records and slot after the authority callback."""
+    fd, _, _ = _stage_directory(source.parent)
+    if snapshot is None:
+        raise ValueError("Private retention records were not synchronized.")
+    _verify_retention_record_snapshot(fd, snapshot)
+    record = _slot_record(fd, source.parent.name)
+    _require_retention_target(record, target, private=True)
+    _, state = _classify_retained_slot(
+        retained_slot_id(source), target=target, role=role
+    )
+    required = "prepared_retirement" if role == "retirement" else "prepared_stage"
+    if state != required or "complete.json" in _retention_names(fd, 5):
+        raise ValueError("Private retention is no longer prepared.")
+    _verify_retention_record_snapshot(fd, snapshot)
 
 
 def _valid_retention_evidence(value) -> bool:
@@ -1450,12 +1555,15 @@ def _record_retention_intent(
         if total + extra > RETENTION_MAX_BYTES:
             raise ValueError("Private retention capacity exceeded.")
         _write_retention_record(fd, "intent.json", intent)
-    _sync_retention_records(fd, root_fd, ("record.json", "binding.json", "intent.json"))
+    snapshot = _sync_retention_records(
+        fd, root_fd, ("record.json", "binding.json", "intent.json")
+    )
     if (
         _slot_record(fd, source.parent.name) != record
         or _slot_intent(fd, record) != intent
     ):
         raise ValueError("Private retention intent changed during synchronization.")
+    return snapshot
 
 
 def _complete_retention(source: Path) -> None:
@@ -2426,6 +2534,19 @@ def _apply_frozen_metadata(fd: int, snapshot) -> None:
 
 
 def stage_refresh_bytes(
+    target: Path, content: bytes, *, metadata_source: Path | None = None
+) -> Path:
+    """Admit every new stage under the same home lock as publication."""
+    _require_output_destination(target)
+    _, parent = publication_location(target)
+    if parent is None:
+        raise ValueError("A pinned publication directory is required.")
+    with _lock_unbound_text_home():
+        _guard_pinned_pending_target(target, parent)
+        return _stage_refresh_bytes(target, content, metadata_source=metadata_source)
+
+
+def _stage_refresh_bytes(
     target: Path, content: bytes, *, metadata_source: Path | None = None
 ) -> Path:
     """Stage bytes in bounded private retention; failures preserve partial state."""
@@ -3423,9 +3544,11 @@ def _verified_file_replace(
         verify_destination()
     _stage_directory(source.parent)
     if destination_evidence is None:
-        _record_retention_intent(source, target, mode="exclusive", evidence=None)
+        record_snapshot = _record_retention_intent(
+            source, target, mode="exclusive", evidence=None
+        )
     else:
-        _record_retention_intent(
+        record_snapshot = _record_retention_intent(
             source,
             target,
             mode="exchange",
@@ -3440,6 +3563,7 @@ def _verified_file_replace(
         raise ValueError("Publication changed before replacement.")
     if verify_destination is not None:
         verify_destination()
+    _require_pre_effect_records(source, target, "stage", record_snapshot)
     record = _slot_record(_stage_directory(source.parent)[0], source.parent.name)
     if (
         _bound_file_evidence(source) != incoming
@@ -3812,7 +3936,7 @@ def retire_verified_publication(
     else:
         private_fd, _, _ = _stage_directory(parked.parent)
     _scope_get(_CREATED_STAGE_DIRS).add(parked.parent)
-    _record_retention_intent(
+    record_snapshot = _record_retention_intent(
         parked, path, mode="retirement", evidence=expected, sizes=(size, metadata_size)
     )
     moved = False
@@ -3822,6 +3946,7 @@ def retire_verified_publication(
             raise ValueError("Publication retirement binding changed.")
         if verify_authority is not None:
             verify_authority()
+        _require_pre_effect_records(parked, path, "retirement", record_snapshot)
         record = _slot_record(private_fd, parked.parent.name)
         if _bound_file_evidence(path) != expected:
             raise ValueError("Publication retirement binding changed.")
