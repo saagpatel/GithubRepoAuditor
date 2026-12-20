@@ -117,9 +117,14 @@ def test_lock_acquisition_error_names_path(tmp_path, monkeypatch):
 
 def test_identity_mismatch_names_directory(tmp_path, monkeypatch):
     original_fstat = os.fstat
+    calls = 0
 
     def changed_identity(fd):
+        nonlocal calls
         info = original_fstat(fd)
+        calls += 1
+        if calls == 1:  # The entry working-directory descriptor.
+            return info
         return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1)
 
     monkeypatch.setattr(locking.os, "fstat", changed_identity)
@@ -164,3 +169,53 @@ def test_symlink_cycle_preserves_kernel_error_and_path(tmp_path):
             pytest.fail("symlink cycle must not be bound")
     assert error.value.path == cycle
     assert error.value.errno == errno.ELOOP
+
+
+def test_renamed_entry_directory_cannot_bind_replacement(tmp_path, monkeypatch):
+    entry, renamed = tmp_path / "entry", tmp_path / "renamed"
+    entry.mkdir()
+    monkeypatch.chdir(entry)
+    original = entry.stat()
+
+    def paths():
+        entry.rename(renamed)
+        entry.mkdir()
+        yield Path(".")
+
+    try:
+        with locking.locked_publication_directories(
+            paths(), recovery_directory=Path(".")
+        ) as directories:
+            bound = directories.recovery
+            assert bound.identity == (original.st_dev, original.st_ino)
+            assert directories.directory(Path(".")) is bound
+    except locking.PublicationDirectoryError:
+        # The saved diagnostic pathname no longer identifies the opened directory.
+        pass
+    assert not os.path.samestat(original, entry.stat())
+
+
+def test_entry_descriptor_closes_if_input_iteration_fails(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    original_open = os.open
+    opened = []
+
+    def observe_open(*args, **kwargs):
+        fd = original_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def paths():
+        raise RuntimeError("input failure")
+        yield Path(".")
+
+    monkeypatch.setattr(locking.os, "open", observe_open)
+    with pytest.raises(RuntimeError, match="input failure"):
+        with locking.locked_publication_directories(
+            paths(), recovery_directory=Path(".")
+        ):
+            pytest.fail("input iteration must fail")
+    assert len(opened) == 1
+    with pytest.raises(OSError) as error:
+        os.fstat(opened[0])
+    assert error.value.errno == errno.EBADF
