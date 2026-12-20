@@ -1,6 +1,7 @@
 """Offline regression checks for publication ownership and ordering."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import os
@@ -59,16 +60,31 @@ def test_ordinary_publication_preserves_foreign_ordinary_journal(tmp_path):
     assert not list(primary.iterdir())
 
 
+@contextmanager
+def _read_descriptor(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
 @pytest.mark.parametrize("kind", ["directory", "truth"])
 def test_shared_borrowed_handles_have_independent_locks(tmp_path, kind):
     if kind == "truth" and not sys.platform.startswith("linux"):
         pytest.skip("Independent verified truth-lock reopen requires Linux.")
-    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-    identity = _descriptor_identity(parent)
     lock_path = tmp_path / output._TRUTH_LOCK
     lock_path.touch(mode=0o600)
-    borrowed = os.open(lock_path, os.O_RDONLY)
-    competing = os.open(tmp_path if kind == "directory" else lock_path, os.O_RDONLY)
+    with (
+        _read_descriptor(tmp_path) as parent,
+        _read_descriptor(lock_path) as borrowed,
+        _read_descriptor(tmp_path if kind == "directory" else lock_path) as competing,
+    ):
+        _assert_independent_locks(kind, parent, borrowed, competing)
+
+
+def _assert_independent_locks(kind, parent, borrowed, competing):
+    identity = _descriptor_identity(parent)
     first_locked, second_attempt, second_locked = (
         threading.Event(),
         threading.Event(),
@@ -78,7 +94,6 @@ def test_shared_borrowed_handles_have_independent_locks(tmp_path, kind):
 
     def acquire():
         if kind == "directory":
-            from contextlib import contextmanager
 
             @contextmanager
             def locked_directory():
@@ -118,8 +133,6 @@ def test_shared_borrowed_handles_have_independent_locks(tmp_path, kind):
         assert second_locked.is_set()
     finally:
         release.set()
-        for fd in (competing, borrowed, parent):
-            os.close(fd)
 
 
 def test_macos_existing_truth_lock_never_reopens_named_file(tmp_path, monkeypatch):

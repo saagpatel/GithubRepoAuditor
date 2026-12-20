@@ -284,6 +284,15 @@ def _verify_prior_security_evidence_current(
 
 
 @contextmanager
+def _open_publication_directory(path: Path) -> Iterator[int]:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
 def _publication_directories(
     paths: Iterable[Path], *, recovery_directory: Path
 ) -> Iterator[None]:
@@ -295,8 +304,7 @@ def _publication_directories(
         identities = set()
         locked = []
         for path in directories:
-            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            resources.callback(os.close, descriptor)
+            descriptor = resources.enter_context(_open_publication_directory(path))
             info = os.fstat(descriptor)
             identity = (info.st_dev, info.st_ino)
             if identity in identities:
