@@ -344,7 +344,9 @@ def test_identical_existing_burndown_is_still_a_collision(refresh, monkeypatch):
     try:
         with pytest.raises(ValueError, match="Replacing existing"):
             desktop_refresh.run_desktop_refresh(
-                args("full", {name: stream.fileno() for name, stream in streams.items()})
+                args(
+                    "full", {name: stream.fileno() for name, stream in streams.items()}
+                )
             )
     finally:
         for stream in streams.values():
