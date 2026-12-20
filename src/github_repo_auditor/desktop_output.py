@@ -31,7 +31,8 @@ _TRUTH_LOCK = ".portfolio-truth-latest.json.lock"
 _TRUTH_JOURNAL = ".portfolio-truth-publish-journal.json"
 _SECURITY_LOCK = ".github-security-coverage-latest.json.lock"
 _LIMIT = 512 * 1024 * 1024
-_PENDING = ".desktop-refresh-pending-"
+PENDING_DESKTOP_PREFIX = ".desktop-refresh-pending-"
+_PENDING = PENDING_DESKTOP_PREFIX
 _RETAINED = ".desktop-refresh-retained-"
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,239}\Z")
 
