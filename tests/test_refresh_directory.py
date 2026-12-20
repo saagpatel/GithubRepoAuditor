@@ -195,45 +195,58 @@ def test_linux_native_replacement_refused(tmp_path, monkeypatch):
     assert not Path("result.json").exists()
 
 
+def vault():
+    return refresh._retention_home() / ".ghra-private-retention"
+
+
 def test_opened_recovery_stage_is_not_owned(tmp_path, monkeypatch, replacement_backend):
     monkeypatch.chdir(tmp_path)
     foreign = Path(".ghra-publish-" + "a" * 32)
     foreign.mkdir(mode=0o700)
     with refresh.pin_refresh_directory(identity(tmp_path)):
-        refresh._stage_directory(foreign)
-        assert foreign not in refresh.active_stage_directories()
+        with pytest.raises(ValueError, match="outside private retention"):
+            refresh._stage_directory(foreign)
         assert not refresh.verify_owned_stage_directory(foreign)
         stage = refresh.stage_refresh_bytes(Path("result.json"), b"candidate")
         assert refresh.verify_owned_stage_directory(stage.parent)
         refresh.publication_unlink(stage)
     assert foreign.is_dir()
+    assert stage.read_bytes() == b"candidate"
 
 
-def test_stage_creation_sync_failure_cleans_verified_empty_directory(
+def test_stage_creation_sync_failure_preserves_slot(
     tmp_path, monkeypatch, replacement_backend
 ):
     monkeypatch.chdir(tmp_path)
+    root = vault()
+    root.mkdir(mode=0o700)
     sync = os.fsync
     failed = []
     with refresh.pin_refresh_directory(identity(tmp_path)):
 
         def fail_once(fd):
-            if os.fstat(fd).st_ino == tmp_path.stat().st_ino and not failed:
+            if os.fstat(fd).st_ino == root.stat().st_ino and not failed:
                 failed.append(True)
                 raise OSError("parent sync failed")
             return sync(fd)
 
         monkeypatch.setattr(os, "fsync", fail_once)
-        with pytest.raises(OSError, match="parent sync failed"):
+        with pytest.raises(OSError, match="parent sync failed") as error:
             refresh.stage_refresh_bytes(Path("result.json"), b"candidate")
-    assert failed == [True]
-    assert not list(tmp_path.glob(".ghra-publish-*"))
+        assert "Preserved private publication slot" in error.value.__notes__[0]
+    assert len(list(root.glob(".ghra-publish-*"))) == 1
+    assert not Path("result.json").exists()
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises((ValueError, FileNotFoundError)):
+            refresh.stage_refresh_bytes(Path("result.json"), b"candidate")
 
 
 def test_stage_open_failure_preserves_unproved_directory(
     tmp_path, monkeypatch, replacement_backend
 ):
     monkeypatch.chdir(tmp_path)
+    root = vault()
+    root.mkdir(mode=0o700)
     open_file = os.open
 
     def fail_stage(path, *args, **kwargs):
@@ -245,23 +258,23 @@ def test_stage_open_failure_preserves_unproved_directory(
         monkeypatch.setattr(os, "open", fail_stage)
         with pytest.raises(OSError, match="stage open failed") as error:
             refresh.stage_refresh_bytes(Path("result.json"), b"candidate")
-        assert any(
-            "Reconcile publication stage" in note for note in error.value.__notes__
-        )
-    assert len(list(tmp_path.glob(".ghra-publish-*"))) == 1
+        assert "Preserved private publication slot" in error.value.__notes__[0]
+    assert len(list(root.glob(".ghra-publish-*"))) == 1
 
 
 def test_stage_creation_failure_preserves_replaced_directory(
     tmp_path, monkeypatch, replacement_backend
 ):
     monkeypatch.chdir(tmp_path)
+    root = vault()
+    root.mkdir(mode=0o700)
     sync = os.fsync
     swapped = []
 
     def swap_then_fail(fd):
-        if os.fstat(fd).st_ino == tmp_path.stat().st_ino and not swapped:
-            stage = next(tmp_path.glob(".ghra-publish-*"))
-            stage.rename(tmp_path / "original-stage")
+        if os.fstat(fd).st_ino == root.stat().st_ino and not swapped:
+            stage = next(root.glob(".ghra-publish-*"))
+            stage.rename(root / "original-stage")
             stage.mkdir(mode=0o700)
             (stage / "operator-file").write_bytes(b"preserve")
             swapped.append(stage)
@@ -272,11 +285,9 @@ def test_stage_creation_failure_preserves_replaced_directory(
         monkeypatch.setattr(os, "fsync", swap_then_fail)
         with pytest.raises(OSError, match="parent sync failed") as error:
             refresh.stage_refresh_bytes(Path("result.json"), b"candidate")
-        assert any(
-            "Reconcile publication stage" in note for note in error.value.__notes__
-        )
+        assert "Preserved private publication slot" in error.value.__notes__[0]
     assert (swapped[0] / "operator-file").read_bytes() == b"preserve"
-    assert (tmp_path / "original-stage").is_dir()
+    assert (root / "original-stage").is_dir()
 
 
 @pytest.mark.parametrize("group", [False, True])
@@ -394,11 +405,7 @@ def test_recovery_requires_original_stage_parent(
         moved = Path(".ghra-publish-" + "b" * 32)
         moved.mkdir(mode=0o700)
         stage.rename(moved / stage.name)
-        # Account for rename ctime while retaining the original parent binding.
-        fingerprint = (
-            fingerprint[:2] + refresh.stage_fingerprint(moved / stage.name)[2:]
-        )
-        with pytest.raises(ValueError, match="parent or file identity"):
+        with pytest.raises(ValueError, match="outside private retention"):
             refresh.restore_verified_backup(
                 moved / stage.name,
                 Path("target"),
@@ -451,7 +458,7 @@ def test_retirement_preserves_racing_replacement(
             refresh.retire_verified_publication(
                 target, identity=original, access=access, digest=digest
             )
-    parked = list(tmp_path.glob(".ghra-publish-*/retired"))
+    parked = list(vault().glob(".ghra-publish-*/payload"))
     assert len(parked) == 1 and parked[0].read_bytes() == b"operator"
 
 
@@ -679,3 +686,148 @@ def test_stage_verification_uses_descriptor_evidence(
 
         monkeypatch.setattr(refresh, "publication_read", no_read)
         refresh.verified_stage_binding(stage)
+
+
+def test_retention_uses_canonical_home_and_isolates_children(
+    tmp_path, monkeypatch, replacement_backend
+):
+    import subprocess
+
+    monkeypatch.setattr(refresh, "_retention_home", Path.home)
+    home = Path(os.environ["HOME"])
+    child = subprocess.run(
+        [sys.executable, "-I", "-c", "from pathlib import Path; print(Path.home())"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert child.stdout.strip() == str(home)
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        assert stage.is_relative_to(home / ".ghra-private-retention")
+        assert not stage.is_relative_to(tmp_path)
+        assert (
+            refresh.resolve_retained_slot(
+                refresh.retained_slot_id(stage), target=Path("target"), role="stage"
+            )
+            == stage
+        )
+
+
+def test_retention_preserves_exact_displaced_recovery_payload(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"original")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        backup = refresh.stage_refresh_bytes(target, b"original")
+        fingerprint, digest = refresh.verified_stage_binding(backup)
+        access = refresh.publication_access_fingerprint(backup)
+        target.write_bytes(b"new published candidate")
+        current = refresh._bound_file_evidence(target)
+        refresh.restore_verified_backup(
+            backup,
+            target,
+            fingerprint=fingerprint,
+            digest=digest,
+            access=access,
+            destination_evidence=current,
+        )
+        assert target.read_bytes() == b"original"
+        slot = refresh.retained_slot_id(backup)
+        assert (
+            refresh.resolve_retained_slot(slot, target=target, role="stage") == backup
+        )
+        assert backup.read_bytes() == b"new published candidate"
+        assert (backup.parent / "exchange.json").is_file()
+        backup.write_bytes(b"tampered")
+        with pytest.raises(ValueError, match="payload"):
+            refresh.resolve_retained_slot(slot)
+        with pytest.raises(ValueError, match="payload"):
+            refresh.stage_refresh_bytes(Path("other"), b"candidate")
+        assert backup.read_bytes() == b"tampered"
+
+
+def test_retention_quota_and_slot_limit_preserve_existing_data(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(refresh, "RETENTION_MAX_SLOTS", 1)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        with pytest.raises(ValueError, match="capacity"):
+            refresh.stage_refresh_bytes(Path("other"), b"second")
+        assert stage.read_bytes() == b"candidate"
+        assert not Path("other").exists()
+
+
+def test_retention_byte_limit_is_checked_before_staging(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(refresh, "RETENTION_MAX_BYTES", refresh._RETENTION_OVERHEAD + 4)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError, match="capacity"):
+            refresh.stage_refresh_bytes(Path("target"), b"12345")
+        assert not vault().exists()
+        stage = refresh.stage_refresh_bytes(Path("target"), b"1234")
+        with pytest.raises(ValueError, match="capacity"):
+            refresh.stage_refresh_bytes(Path("other"), b"x")
+        assert stage.read_bytes() == b"1234"
+
+
+def test_retention_rejects_unknown_entries_and_preserves_them(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        stage = refresh.stage_refresh_bytes(Path("target"), b"candidate")
+        foreign = stage.parent / "operator-file"
+        foreign.write_bytes(b"preserve")
+        with pytest.raises(ValueError, match="unknown|too many"):
+            refresh.resolve_retained_slot(refresh.retained_slot_id(stage))
+        with pytest.raises(ValueError, match="unknown|too many"):
+            refresh.stage_refresh_bytes(Path("other"), b"candidate")
+        assert foreign.read_bytes() == b"preserve"
+
+
+def test_retention_rejects_linked_vault_before_publication(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    vault().symlink_to(elsewhere, target_is_directory=True)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises((OSError, ValueError)):
+            refresh.stage_refresh_bytes(Path("target"), b"candidate")
+    assert not Path("target").exists()
+    assert not list(elsewhere.iterdir())
+
+
+def test_bound_publication_never_unlinks_or_removes_slots(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"old")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Bound publication must preserve retained data")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "unlink", forbidden)
+            patch.setattr(os, "rmdir", forbidden)
+            stage = refresh.stage_refresh_bytes(target, b"new")
+            refresh.replace_refresh_and_sync(stage, target)
+            assert stage.read_bytes() == b"old"
+            identity_, access, digest = refresh._bound_file_evidence(target)
+            refresh.retire_verified_publication(
+                target, identity=identity_, access=access, digest=digest
+            )
+    assert not target.exists()
+    assert len(list(vault().glob("*/payload"))) == 2

@@ -6,6 +6,8 @@ import os
 import re
 import stat
 import hashlib
+import json
+import fcntl
 import ctypes
 import sys
 import unicodedata
@@ -25,6 +27,7 @@ _STAGED = ContextVar("refresh_staged_metadata", default=None)
 _STAGE_EVIDENCE = ContextVar("refresh_stage_evidence", default=None)
 _STAGE_DIRS = ContextVar("refresh_stage_directories", default=None)
 _CREATED_STAGE_DIRS = ContextVar("refresh_created_stage_directories", default=None)
+_VAULT = ContextVar("refresh_retention_vault", default=None)
 _HISTORY = ContextVar("refresh_history_directory", default=None)
 _RUN_DATE = ContextVar("refresh_run_date", default=None)
 _REPORT_EFFECTS = ContextVar("refresh_report_effects", default=None)
@@ -270,6 +273,8 @@ def pin_refresh_directory(expected: str):
     evidence_token = None
     dirs_token = None
     created_token = None
+    vault_token = None
+    vault_state = {}
     stage_dirs = {}
     try:
         from github_repo_auditor.replacement_metadata import require_replacement_mount
@@ -285,11 +290,17 @@ def pin_refresh_directory(expected: str):
         evidence_token = _STAGE_EVIDENCE.set({})
         dirs_token = _STAGE_DIRS.set(stage_dirs)
         created_token = _CREATED_STAGE_DIRS.set(set())
+        vault_token = _VAULT.set(vault_state)
         require_refresh_directory()
         yield
     finally:
         for stage_fd in stage_dirs.values():
             os.close(stage_fd)
+        if "fd" in vault_state:
+            os.close(vault_state["fd"])
+            os.close(vault_state["home_fd"])
+        if vault_token is not None:
+            _VAULT.reset(vault_token)
         if dirs_token is not None:
             _STAGE_DIRS.reset(dirs_token)
         if created_token is not None:
@@ -452,101 +463,521 @@ def require_refresh_directory() -> None:
 
 
 _STAGE_NAME = re.compile(r"\.ghra-publish-[0-9a-f]{32}")
+RETENTION_MAX_SLOTS = 256
+RETENTION_MAX_BYTES = 512 * 1024 * 1024
+_RETENTION_RECORD_LIMIT = 32 * 1024
+_RETENTION_OVERHEAD = 3 * _RETENTION_RECORD_LIMIT
+
+
+def _retention_home() -> Path:
+    return Path.home()
+
+
+def _directory_identity(fd: int) -> list[int]:
+    info = os.fstat(fd)
+    return [info.st_dev, info.st_ino, info.st_uid, info.st_mode]
+
+
+def _retention_vault():
+    """Pin the fixed private vault. Never follow links or adopt a changed root."""
+    from github_repo_auditor.replacement_metadata import (
+        require_private_access,
+        require_replacement_mount,
+    )
+
+    state = _VAULT.get()
+    output = _REFRESH.get()
+    if state is None or output is None:
+        raise ValueError("A pinned refresh is required for private retention.")
+    home = _retention_home()
+    if not home.is_absolute() or home.resolve(strict=True) != home:
+        raise ValueError("Private retention requires a canonical home.")
+    root = home / ".ghra-private-retention"
+    excluded = [output[0], Path(__file__).resolve().parents[2]]
+    workspace = _WORKSPACE.get()
+    if workspace is not None:
+        excluded.append(workspace[0])
+    checkout = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
+    if checkout:
+        excluded.append(Path(checkout))
+    for path in excluded:
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError(
+                "Private retention requires canonical excluded directories."
+            )
+        if root == path or root in path.parents or path in root.parents:
+            raise ValueError("Private retention must be outside protected directories.")
+    home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        require_replacement_mount(home_fd)
+        require_private_access(home_fd, directory=True, parent=True)
+        if os.fstat(home_fd).st_dev != os.fstat(output[1]).st_dev:
+            raise ValueError("Private retention must share the output volume.")
+        if (
+            workspace is not None
+            and os.fstat(home_fd).st_dev != os.fstat(workspace[1]).st_dev
+        ):
+            raise ValueError("Private retention must share the workspace volume.")
+        if "fd" not in state:
+            try:
+                os.mkdir(root.name, 0o700, dir_fd=home_fd)
+                os.fsync(home_fd)
+            except FileExistsError:
+                pass
+            fd = os.open(
+                root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_fd
+            )
+            try:
+                require_replacement_mount(fd)
+                require_private_access(fd, directory=True)
+                if os.fstat(fd).st_dev != os.fstat(home_fd).st_dev:
+                    raise ValueError("Private retention volume changed.")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                state.update(
+                    fd=fd,
+                    home_fd=home_fd,
+                    root=root,
+                    identity=_directory_identity(fd),
+                    home_identity=_directory_identity(home_fd),
+                )
+                home_fd = None
+            except BaseException:
+                os.close(fd)
+                raise
+        else:
+            if (
+                root != state["root"]
+                or _directory_identity(home_fd) != state["home_identity"]
+            ):
+                raise ValueError("Private retention home changed.")
+        fd = state["fd"]
+        named = os.stat(root.name, dir_fd=state["home_fd"], follow_symlinks=False)
+        if (
+            not os.path.samestat(named, os.fstat(fd))
+            or _directory_identity(fd) != state["identity"]
+        ):
+            raise ValueError("Private retention root changed.")
+        require_private_access(fd, directory=True)
+        return root, fd
+    finally:
+        if home_fd is not None:
+            os.close(home_fd)
+
+
+def retained_vault_identity() -> list[int]:
+    """Return the pinned physical identity of the private retention root."""
+    _, fd = _retention_vault()
+    return _directory_identity(fd)
+
+
+def _absolute_publication_path(path: Path) -> Path:
+    if path.is_absolute():
+        return path
+    output = _REFRESH.get()
+    if output is None:
+        raise ValueError("A pinned refresh is required.")
+    return output[0] / path
+
+
+def _write_retention_record(fd: int, name: str, value: dict) -> None:
+    data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    if len(data) > _RETENTION_RECORD_LIMIT:
+        raise ValueError("Private retention record exceeds its limit.")
+    record = os.open(
+        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd
+    )
+    try:
+        with os.fdopen(record, "wb", closefd=False) as stream:
+            stream.write(data)
+            stream.flush()
+        os.fsync(record)
+    finally:
+        os.close(record)
+    os.fsync(fd)
+
+
+def _read_retention_record(fd: int, name: str) -> dict:
+    from github_repo_auditor.replacement_metadata import require_private_access
+
+    record = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        require_private_access(record, directory=False)
+        before = os.fstat(record)
+        if before.st_size > _RETENTION_RECORD_LIMIT:
+            raise ValueError("Private retention record exceeds its limit.")
+        data = os.read(record, _RETENTION_RECORD_LIMIT + 1)
+        if (
+            len(data) != before.st_size
+            or os.fstat(record).st_ctime_ns != before.st_ctime_ns
+        ):
+            raise ValueError("Private retention record changed.")
+
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate private retention field.")
+                result[key] = value
+            return result
+
+        value = json.loads(data, object_pairs_hook=unique_pairs)
+        if not isinstance(value, dict):
+            raise ValueError("Invalid private retention record.")
+        return value
+    finally:
+        os.close(record)
+
+
+def _valid_retention_evidence(value) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 3
+        and isinstance(value[0], (list, tuple))
+        and len(value[0]) == 7
+        and all(type(item) is int and item >= 0 for item in value[0])
+        and all(
+            isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+            for item in value[1:]
+        )
+    )
+
+
+def _slot_record(fd: int, name: str) -> dict:
+    record = _read_retention_record(fd, "record.json")
+    if (
+        set(record)
+        != {
+            "version",
+            "slot",
+            "role",
+            "target",
+            "vault_identity",
+            "directory_identity",
+            "reserved_bytes",
+            "incoming_size",
+            "incoming_digest",
+            "destination_evidence",
+            "destination_size",
+        }
+        or type(record.get("incoming_size")) is not int
+        or type(record.get("destination_size")) is not int
+        or min(record["incoming_size"], record["destination_size"]) < 0
+        or record.get("reserved_bytes")
+        != _RETENTION_OVERHEAD + record["incoming_size"] + record["destination_size"]
+        or not isinstance(record.get("target"), str)
+        or not Path(record["target"]).is_absolute()
+        or not isinstance(record.get("incoming_digest"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", record["incoming_digest"])
+        or (
+            record.get("destination_evidence") is not None
+            and not _valid_retention_evidence(record["destination_evidence"])
+        )
+    ):
+        raise ValueError("Invalid private retention record.")
+    if (
+        record.get("version") != 1
+        or record.get("slot") != name.removeprefix(".ghra-publish-")
+        or record.get("vault_identity") != retained_vault_identity()
+        or record.get("directory_identity") != _directory_identity(fd)
+        or record.get("role") not in {"stage", "retirement"}
+        or type(record.get("reserved_bytes")) is not int
+        or not _RETENTION_OVERHEAD <= record["reserved_bytes"] <= RETENTION_MAX_BYTES
+    ):
+        raise ValueError("Private retention record identity changed.")
+    return record
+
+
+def _retention_names(fd: int, limit: int) -> list[str]:
+    """Bound enumeration even if an unexpected directory is very large."""
+    names = []
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if len(names) >= limit:
+                raise ValueError("Private retention contains too many entries.")
+            names.append(entry.name)
+    return names
+
+
+def _slot_exchange(fd: int, record: dict):
+    if "exchange.json" not in _retention_names(fd, 4):
+        return None
+    exchange = _read_retention_record(fd, "exchange.json")
+    if (
+        set(exchange) != {"target", "evidence", "size", "extra_bytes"}
+        or exchange["target"] != record["target"]
+        or not _valid_retention_evidence(exchange["evidence"])
+        or type(exchange["size"]) is not int
+        or exchange["size"] < 0
+        or type(exchange["extra_bytes"]) is not int
+        or exchange["extra_bytes"]
+        != max(0, exchange["size"] - record["destination_size"])
+    ):
+        raise ValueError("Invalid private retention exchange.")
+    return exchange
+
+
+def _retention_usage(root_fd: int) -> tuple[int, int]:
+    """Validate every slot and its actual sizes before reserving more space."""
+    from github_repo_auditor.replacement_metadata import require_private_access
+
+    names = _retention_names(root_fd, RETENTION_MAX_SLOTS)
+    total = 0
+    for name in names:
+        if not _STAGE_NAME.fullmatch(name):
+            raise ValueError("Private retention contains an unrecognized entry.")
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        try:
+            require_private_access(fd, directory=True)
+            if not os.path.samestat(
+                os.stat(name, dir_fd=root_fd, follow_symlinks=False), os.fstat(fd)
+            ):
+                raise ValueError("Private retention slot changed.")
+            record = _slot_record(fd, name)
+            slot_path = _retention_vault()[0] / name
+            dirs = _STAGE_DIRS.get()
+            already_open = slot_path in dirs
+            try:
+                resolve_retained_slot(record["slot"])
+            finally:
+                if not already_open and slot_path in dirs:
+                    os.close(dirs.pop(slot_path))
+            exchange = _slot_exchange(fd, record)
+            reserved = record["reserved_bytes"] + (
+                exchange["extra_bytes"] if exchange else 0
+            )
+            actual = 0
+            for child in _retention_names(fd, 4):
+                info = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or info.st_uid != os.getuid()
+                ):
+                    raise ValueError("Private retention entry changed.")
+                if child != "payload" and info.st_size > _RETENTION_RECORD_LIMIT:
+                    raise ValueError("Private retention record exceeds its limit.")
+                actual += info.st_size
+            if actual > reserved:
+                raise ValueError("Private retention exceeds its reservation.")
+            total += reserved
+        finally:
+            os.close(fd)
+    return len(names), total
+
+
+def _record_retention_exchange(source: Path, target: Path, expected) -> None:
+    fd, root_fd, _ = _stage_directory(source.parent)
+    record = _slot_record(fd, source.parent.name)
+    if record["target"] != str(_absolute_publication_path(target)):
+        raise ValueError("Private retention target changed.")
+    _, target_fd = publication_location(target)
+    name, _ = publication_location(target)
+    info = os.stat(name, dir_fd=target_fd, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Publication destination changed.")
+    identity = [
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        info.st_gid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_ctime_ns,
+    ]
+    if identity != expected[0]:
+        raise ValueError("Publication destination changed.")
+    extra = max(0, info.st_size - record["destination_size"])
+    exchange = {
+        "target": record["target"],
+        "evidence": expected,
+        "size": info.st_size,
+        "extra_bytes": extra,
+    }
+    existing = _slot_exchange(fd, record)
+    if existing is not None:
+        if (
+            existing["target"] != exchange["target"]
+            or existing["size"] != exchange["size"]
+            or list(existing["evidence"]) != list(expected)
+        ):
+            raise ValueError("Private retention exchange changed.")
+        return
+    _, total = _retention_usage(root_fd)
+    if total + extra > RETENTION_MAX_BYTES:
+        raise ValueError("Private retention capacity exceeded.")
+    _write_retention_record(fd, "exchange.json", exchange)
+
+
+def _new_retention_slot(
+    target: Path,
+    *,
+    role: str,
+    incoming_size: int,
+    incoming_digest: str,
+    destination_evidence=None,
+    destination_size: int = 0,
+) -> Path:
+    """Reserve capacity before creating any publication payload."""
+    reserve = _RETENTION_OVERHEAD + incoming_size + destination_size
+    if incoming_size < 0 or destination_size < 0 or reserve > RETENTION_MAX_BYTES:
+        raise ValueError("Private retention capacity exceeded.")
+    from github_repo_auditor.replacement_metadata import (
+        require_private_access,
+        require_replacement_mount,
+    )
+
+    _, target_fd = publication_location(target)
+    if target_fd is None:
+        raise ValueError("A pinned publication directory is required.")
+    require_replacement_mount(target_fd)
+    require_private_access(target_fd, directory=True, parent=True)
+    root, root_fd = _retention_vault()
+    if os.fstat(target_fd).st_dev != os.fstat(root_fd).st_dev:
+        raise ValueError("Private retention must share the publication volume.")
+    count, total = _retention_usage(root_fd)
+    if count >= RETENTION_MAX_SLOTS or total + reserve > RETENTION_MAX_BYTES:
+        raise ValueError("Private retention capacity exceeded.")
+    slot = uuid4().hex
+    name = ".ghra-publish-" + slot
+    os.mkdir(name, 0o700, dir_fd=root_fd)
+    try:
+        os.fsync(root_fd)
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+    except BaseException as error:
+        error.add_note("Preserved private publication slot for manual reconciliation.")
+        raise
+    try:
+        require_private_access(fd, directory=True)
+        if not os.path.samestat(
+            os.stat(name, dir_fd=root_fd, follow_symlinks=False), os.fstat(fd)
+        ):
+            raise ValueError("Private retention slot changed.")
+        _write_retention_record(
+            fd,
+            "record.json",
+            {
+                "version": 1,
+                "slot": slot,
+                "role": role,
+                "target": str(_absolute_publication_path(target)),
+                "vault_identity": retained_vault_identity(),
+                "directory_identity": _directory_identity(fd),
+                "reserved_bytes": reserve,
+                "incoming_size": incoming_size,
+                "destination_size": destination_size,
+                "incoming_digest": incoming_digest,
+                "destination_evidence": destination_evidence,
+            },
+        )
+    finally:
+        os.close(fd)
+    return root / name / "payload"
 
 
 def _stage_directory(path: Path, *, create: bool = False) -> tuple[int, int, str]:
-    """Open a private transaction directory relative to its pinned parent."""
+    """Open only a slot in the pinned private retention vault."""
     from github_repo_auditor.replacement_metadata import require_private_access
 
-    if not _STAGE_NAME.fullmatch(path.name):
+    if create or not _STAGE_NAME.fullmatch(path.name):
         raise ValueError("Invalid publication stage directory.")
-    parent = path.parent
-    output = _REFRESH.get()
-    workspace = _WORKSPACE.get()
-    history = _HISTORY.get()
-    require_refresh_directory()
-    require_refresh_workspace()
-    require_refresh_history()
-    if output is not None and parent in {Path("."), output[0]}:
-        parent_fd = output[1]
-    elif workspace is not None and parent == workspace[0]:
-        parent_fd = workspace[1]
-    elif history is not None and parent == Path("history"):
-        parent_fd = history[0]
-    else:
-        parent_fd = None
-    if parent_fd is None:
-        raise ValueError("A pinned stage parent is required.")
+    if path.parent != _retention_home() / ".ghra-private-retention":
+        raise ValueError("Publication stage is outside private retention.")
+    root, root_fd = _retention_vault()
+    if path.parent != root:
+        raise ValueError("Publication stage is outside private retention.")
     dirs = _STAGE_DIRS.get()
     if dirs is None:
         raise ValueError("A pinned refresh is required.")
-    created_info = None
-    opened = None
-    if create:
-        from github_repo_auditor.replacement_metadata import require_replacement_mount
-
-        require_replacement_mount(parent_fd)
-        require_private_access(parent_fd, directory=True, parent=True)
-        os.mkdir(path.name, 0o700, dir_fd=parent_fd)
+    fd = dirs.get(path)
+    opened = fd is None
+    if opened:
+        fd = os.open(
+            path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd
+        )
     try:
-        if create:
-            created_info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-        fd = None if create else dirs.get(path)
-        if fd is None:
-            opened = os.open(
-                path.name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=parent_fd,
-            )
-            fd = opened
-        observed = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-        if not os.path.samestat(observed, os.fstat(fd)) or (
-            create and not os.path.samestat(created_info, observed)
+        require_private_access(fd, directory=True)
+        if not os.path.samestat(
+            os.stat(path.name, dir_fd=root_fd, follow_symlinks=False), os.fstat(fd)
         ):
             raise ValueError("Publication stage directory changed.")
-        require_private_access(fd, directory=True)
-        if create:
-            os.fsync(parent_fd)
-        dirs[path] = fd
-        opened = None
-        if create:
-            _CREATED_STAGE_DIRS.get().add(path)
-        return fd, parent_fd, path.name
-    except BaseException as error:
-        if create:
-            try:
-                if opened is None or created_info is None:
-                    raise ValueError("New stage identity could not be established.")
-                observed = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-                if not (
-                    os.path.samestat(created_info, observed)
-                    and os.path.samestat(observed, os.fstat(opened))
-                ):
-                    raise ValueError("New stage identity changed.")
-                require_private_access(opened, directory=True)
-                os.rmdir(path.name, dir_fd=parent_fd)
-                os.fsync(parent_fd)
-            except (OSError, ValueError) as cleanup_error:
-                error.add_note(f"Reconcile publication stage {path}: {cleanup_error}")
+        _slot_record(fd, path.name)
+        if opened:
+            dirs[path] = fd
+        return fd, root_fd, path.name
+    except BaseException:
+        if opened:
+            os.close(fd)
         raise
-    finally:
-        if opened is not None:
-            os.close(opened)
+
+
+def retained_slot_id(path: Path) -> str:
+    """Return a validated logical slot identifier, never a caller-supplied path."""
+    if path.name != "payload":
+        raise ValueError("Invalid private retention payload.")
+    _stage_directory(path.parent)
+    return path.parent.name.removeprefix(".ghra-publish-")
+
+
+def resolve_retained_slot(slot_id: str, *, target=None, role=None) -> Path:
+    """Resolve a journal's logical slot only within the pinned, verified vault."""
+    if not isinstance(slot_id, str) or not re.fullmatch(r"[0-9a-f]{32}", slot_id):
+        raise ValueError("Invalid private retention slot.")
+    root, _ = _retention_vault()
+    directory = root / (".ghra-publish-" + slot_id)
+    fd, _, _ = _stage_directory(directory)
+    record = _slot_record(fd, directory.name)
+    if (
+        target is not None
+        and record.get("target") != str(_absolute_publication_path(Path(target)))
+    ) or (role is not None and record.get("role") != role):
+        raise ValueError("Private retention target or role changed.")
+    children = set(_retention_names(fd, 4))
+    if not {"record.json", "binding.json"} <= children or not children <= {
+        "record.json",
+        "binding.json",
+        "exchange.json",
+        "payload",
+    }:
+        raise ValueError("Private retention contains an incomplete or unknown slot.")
+    binding = _read_retention_record(fd, "binding.json")
+    if set(binding) != {"evidence"} or not _valid_retention_evidence(
+        binding["evidence"]
+    ):
+        raise ValueError("Invalid private retention binding.")
+    path = directory / "payload"
+    incoming = binding["evidence"]
+    exchange = _slot_exchange(fd, record)
+    if "payload" in children:
+        size = os.stat("payload", dir_fd=fd, follow_symlinks=False).st_size
+        allowed_sizes = {record["incoming_size"]}
+        if exchange is not None:
+            allowed_sizes.add(exchange["size"])
+        if size not in allowed_sizes:
+            raise ValueError("Private retention payload size changed.")
+    actual = _bound_file_evidence(path) if "payload" in children else None
+    if incoming[2] != record["incoming_digest"]:
+        raise ValueError("Private retention content binding changed.")
+    exchanged = exchange["evidence"] if exchange else None
+    if actual is not None and not (
+        _same_renamed_evidence(actual, incoming)
+        or (exchanged is not None and _same_renamed_evidence(actual, exchanged))
+    ):
+        raise ValueError("Private retention payload changed.")
+    return path
 
 
 def _remove_empty_stage_directory(directory: Path) -> None:
-    stage_fd, parent_fd, dirname = _stage_directory(directory)
-    if os.listdir(stage_fd):
+    """Retain even empty slots for explicit operator cleanup."""
+    fd, parent_fd, _ = _stage_directory(directory)
+    if not set(_retention_names(fd, 4)) <= {
+        "record.json",
+        "binding.json",
+        "exchange.json",
+        "payload",
+    }:
         raise ValueError("Publication stage contains unexpected entries.")
-    os.fsync(stage_fd)
-    # Recheck the named directory after syncing and before removing it.
-    _stage_directory(directory)
-    os.rmdir(dirname, dir_fd=parent_fd)
+    os.fsync(fd)
     os.fsync(parent_fd)
-    _STAGE_DIRS.get().pop(directory)
-    if _CREATED_STAGE_DIRS.get() is not None:
-        _CREATED_STAGE_DIRS.get().discard(directory)
-    os.close(stage_fd)
 
 
 def stage_fingerprint(path: Path) -> list[int] | None:
@@ -629,8 +1060,16 @@ def _bound_file_evidence(path: Path):
             ]
 
         before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-            raise ValueError("Publication file is not a regular single-link file.")
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or before.st_uid != os.getuid()
+            or getattr(before, "st_flags", 0)
+            or before.st_size > RETENTION_MAX_BYTES
+        ):
+            raise ValueError(
+                "Publication file is not a supported regular private file."
+            )
         access = access_metadata_fingerprint(fd)
         digest = hashlib.sha256()
         offset = 0
@@ -657,7 +1096,7 @@ def _same_renamed_evidence(actual, expected) -> bool:
         actual is not None
         and expected is not None
         and actual[0][:6] == expected[0][:6]
-        and actual[1:] == expected[1:]
+        and list(actual[1:]) == list(expected[1:])
     )
 
 
@@ -737,11 +1176,12 @@ def verified_stage_binding(path: Path) -> tuple[list[int], str]:
 def stage_refresh_bytes(
     target: Path, content: bytes, *, metadata_source: Path | None = None
 ) -> Path:
-    """Keep a private, descriptor-relative stage until durable retirement."""
+    """Stage bytes in bounded private retention; failures preserve partial state."""
     from github_repo_auditor.replacement_metadata import (
         require_verified_replacement_support,
         copy_replacement_metadata,
         verify_replacement_metadata,
+        access_metadata_fingerprint,
     )
 
     require_verified_replacement_support()
@@ -750,13 +1190,27 @@ def stage_refresh_bytes(
         raise ValueError("A pinned publication directory is required.")
     publication_exists(target)
     verify_report_destination(target)
-    directory = target.parent / (".ghra-publish-" + uuid4().hex)
-    private_fd, _, _ = _stage_directory(directory, create=True)
-    staged = directory / target.name
+    destination = _bound_file_evidence(target)
+    target_size = (
+        os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_size
+        if destination
+        else 0
+    )
+    digest = hashlib.sha256(content).hexdigest()
+    staged = _new_retention_slot(
+        target,
+        role="stage",
+        incoming_size=len(content),
+        incoming_digest=digest,
+        destination_evidence=destination,
+        destination_size=target_size,
+    )
+    private_fd, _, _ = _stage_directory(staged.parent)
+    _CREATED_STAGE_DIRS.get().add(staged.parent)
     fd = None
     try:
         fd = os.open(
-            name,
+            staged.name,
             os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
             0o600,
             dir_fd=private_fd,
@@ -787,8 +1241,6 @@ def stage_refresh_bytes(
             info.st_nlink,
             info.st_ctime_ns,
         ]
-        from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
-
         created_access = access_metadata_fingerprint(fd)
         selected_metadata = (
             source_metadata if metadata_source is not None else target_metadata
@@ -803,33 +1255,27 @@ def stage_refresh_bytes(
             or source_evidence[0] != created_identity
             or source_evidence[1] != created_access
             or fingerprint[2:] != created_identity
-            or source_evidence[2] != hashlib.sha256(content).hexdigest()
+            or source_evidence[2] != digest
+            or target_evidence != destination
             or (list(target_metadata.identity) if target_metadata else None)
             != (target_evidence[0] if target_evidence else None)
         ):
             raise ValueError("Publication stage or destination changed.")
+        _write_retention_record(
+            private_fd, "binding.json", {"evidence": source_evidence}
+        )
         _STAGED.get()[staged] = (
             target,
             target_metadata,
             metadata_source,
             source_metadata,
             fingerprint,
-            hashlib.sha256(content).hexdigest(),
+            digest,
         )
         _STAGE_EVIDENCE.get()[staged] = (source_evidence, target_evidence)
         return staged
     except BaseException as error:
-        try:
-            _stage_directory(directory)
-            if fd is not None:
-                observed = os.stat(name, dir_fd=private_fd, follow_symlinks=False)
-                if not os.path.samestat(observed, os.fstat(fd)):
-                    raise ValueError("New stage file identity changed.")
-                os.unlink(name, dir_fd=private_fd)
-            # Remove the directory only when it is still the created, empty stage.
-            _remove_empty_stage_directory(directory)
-        except (OSError, ValueError) as cleanup_error:
-            error.add_note(f"Reconcile publication stage {directory}: {cleanup_error}")
+        error.add_note("Preserved private publication slot for manual reconciliation.")
         raise
     finally:
         if fd is not None:
@@ -853,6 +1299,16 @@ def write_pinned_refresh_text(path: Path, content: str) -> None:
     replace_refresh_and_sync(staged, path)
 
 
+def _verify_published_slot(source: Path, displaced) -> None:
+    """Refuse a recreated or changed payload after publication and sync."""
+    actual = _bound_file_evidence(source)
+    if (displaced is None and actual is not None) or (
+        displaced is not None and not _same_renamed_evidence(actual, displaced)
+    ):
+        raise ValueError("Published private retention changed.")
+    resolve_retained_slot(retained_slot_id(source), target=None, role="stage")
+
+
 def replace_refresh_and_sync(staged: Path, path: Path) -> tuple[list[int], str]:
     """Publish a staged output, classifying failures after replacement."""
     bindings = _STAGED.get()
@@ -864,6 +1320,7 @@ def replace_refresh_and_sync(staged: Path, path: Path) -> tuple[list[int], str]:
     ):
         raise ValueError("Publication stage has no matching active binding.")
     verified_stage_binding(staged)
+    displaced = _STAGE_EVIDENCE.get()[staged][1]
     replaced = False
     try:
         binding = publication_replace(staged, path)
@@ -871,6 +1328,7 @@ def replace_refresh_and_sync(staged: Path, path: Path) -> tuple[list[int], str]:
         if binding is None:
             raise ValueError("Bound publication did not return a verified binding.")
         publication_sync(path.parent)
+        _verify_published_slot(staged, displaced)
         verify_bound_report_input()
         return binding
     except BaseException as error:
@@ -978,6 +1436,7 @@ def publish_refresh_outputs(
     staged = []
     published = False
     installed = []
+    published_slots = []
     try:
         verify_inputs()
         verify_destinations()
@@ -994,7 +1453,9 @@ def publish_refresh_outputs(
             verify_inputs()
             verify_destinations()
             target, content, _ = keyed_outputs[key]
+            displaced = _STAGE_EVIDENCE.get()[source][1]
             identity, access = replace_refresh_and_sync(source, target)
+            published_slots.append((source, displaced))
             published = True
             installed.append((target, (identity, access, content)))
             destinations.pop(key, None)
@@ -1004,6 +1465,8 @@ def publish_refresh_outputs(
         verify_destinations()
         for target, binding in installed:
             verify_publication_binding(target, binding)
+        for source, displaced in published_slots:
+            _verify_published_slot(source, displaced)
     except (OSError, ValueError, RuntimeError) as error:
         if published and not isinstance(error, RefreshOutputUncertain):
             raise RefreshOutputUncertain(
@@ -1244,7 +1707,7 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
 
 
 def _retire_private_file(path: Path, expected, *, renamed: bool = False) -> None:
-    """Remove a verified file in a private stage, preserving any unexpected entry."""
+    """Verify and preserve a private file for manual cleanup."""
     if not _STAGE_NAME.fullmatch(path.parent.name):
         raise ValueError("A private publication stage is required.")
     fd, _, _ = _stage_directory(path.parent)
@@ -1254,8 +1717,6 @@ def _retire_private_file(path: Path, expected, *, renamed: bool = False) -> None
     ):
         raise ValueError("Changed publication stage must be preserved.")
     _stage_directory(path.parent)
-    # The private directory is the ownership boundary for this unlink.
-    os.unlink(path.name, dir_fd=fd)
     os.fsync(fd)
 
 
@@ -1290,6 +1751,13 @@ def _verified_file_replace(
     if verify_destination is not None:
         verify_destination()
     _stage_directory(source.parent)
+    if destination_evidence is not None:
+        _record_retention_exchange(source, target, destination_evidence)
+    if (
+        _bound_file_evidence(source) != incoming
+        or _bound_file_evidence(target) != destination_evidence
+    ):
+        raise ValueError("Publication changed before replacement.")
     replaced = False
     try:
         _rename_bound_stage(
@@ -1441,10 +1909,13 @@ def retire_verified_publication(
     if _bound_file_evidence(path) != expected:
         raise ValueError("Publication retirement binding changed.")
     source_name, source_fd = publication_location(path)
-    parent = path.parent.parent if is_stage else path.parent
-    directory = parent / (".ghra-publish-" + uuid4().hex)
-    private_fd, _, _ = _stage_directory(directory, create=True)
-    parked = directory / "retired"
+    size = os.stat(source_name, dir_fd=source_fd, follow_symlinks=False).st_size
+    parked = _new_retention_slot(
+        path, role="retirement", incoming_size=size, incoming_digest=digest
+    )
+    private_fd, _, _ = _stage_directory(parked.parent)
+    _CREATED_STAGE_DIRS.get().add(parked.parent)
+    _write_retention_record(private_fd, "binding.json", {"evidence": expected})
     moved = False
     try:
         if _bound_file_evidence(path) != expected:
@@ -1452,7 +1923,7 @@ def retire_verified_publication(
         if verify_authority is not None:
             verify_authority()
         _rename_bound_stage(
-            source_name, source_fd, "retired", private_fd, exchange=False
+            source_name, source_fd, parked.name, private_fd, exchange=False
         )
         moved = True
         mark_refresh_report_outputs_started()
@@ -1461,18 +1932,15 @@ def retire_verified_publication(
         if not _same_renamed_evidence(_bound_file_evidence(parked), expected):
             raise ValueError("Quarantined publication changed.")
         _retire_private_file(parked, expected, renamed=True)
-        _remove_empty_stage_directory(directory)
+        _remove_empty_stage_directory(parked.parent)
         if is_stage:
             _remove_empty_stage_directory(path.parent)
     except (OSError, ValueError, RuntimeError) as error:
         if moved:
             raise RefreshOutputUncertain(
-                f"Publication retirement is uncertain; preserve quarantine {directory}."
+                "Publication retirement is uncertain; preserve private retention."
             ) from error
-        try:
-            _remove_empty_stage_directory(directory)
-        except (OSError, ValueError) as cleanup_error:
-            error.add_note(f"Reconcile publication stage {directory}: {cleanup_error}")
+        error.add_note("Preserved private publication slot for manual reconciliation.")
         raise
 
 
@@ -1537,15 +2005,10 @@ def active_stage_directories() -> set[Path]:
 
 
 def verify_owned_stage_directory(path: Path) -> bool:
-    """Verify an ignored checkout directory belongs to this active transaction."""
+    """Verify only an active private slot; checkout entries are never exempted."""
     for owned in active_stage_directories():
         if owned.absolute() != path.absolute():
             continue
-        fd, _, _ = _stage_directory(owned)
-        expected = {
-            stage.name for stage in (_STAGED.get() or {}) if stage.parent == owned
-        }
-        if not set(os.listdir(fd)) <= expected:
-            raise ValueError("Publication stage contains unexpected entries.")
+        resolve_retained_slot(owned.name.removeprefix(".ghra-publish-"))
         return True
     return False

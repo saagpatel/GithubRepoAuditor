@@ -40,6 +40,16 @@ def sample_metadata() -> RepoMetadata:
     )
 
 
+@pytest.fixture(autouse=True)
+def isolate_retention_home(monkeypatch, tmp_path_factory):
+    """Keep private retention and inherited child homes in disposable test storage."""
+    from github_repo_auditor import refresh_directory
+
+    home = tmp_path_factory.mktemp("retention-home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(refresh_directory, "_retention_home", lambda: home)
+
+
 @pytest.fixture
 def tmp_repo(tmp_path: Path) -> Path:
     """Create a minimal repo structure for analyzer testing."""
