@@ -241,6 +241,7 @@ class TestPagination:
 class TestCacheIntegration:
     def test_cache_hit_skips_api_calls(self, tmp_path: Path) -> None:
         from github_repo_auditor.cache import ResponseCache
+        from github_repo_auditor.ghas_alerts import _GHAS_CACHE_PARAMS
 
         cache = ResponseCache(cache_dir=tmp_path / ".cache", ttl=21600)
         audit = _make_audit("cached-repo")
@@ -264,7 +265,7 @@ class TestCacheIntegration:
         # Prime the cache manually
         cache.put(
             "ghas-alerts-octocat/cached-repo",
-            {"__source": "ghas-alerts"},
+            _GHAS_CACHE_PARAMS,
             json.dumps(expected),
         )
 
@@ -274,6 +275,24 @@ class TestCacheIntegration:
         # Session should never have been called
         session.get.assert_not_called()
         assert result["cached-repo"]["dependabot"]["critical"] == 5
+
+    def test_legacy_cache_is_not_reused(self, tmp_path: Path) -> None:
+        from github_repo_auditor.cache import ResponseCache
+
+        cache = ResponseCache(cache_dir=tmp_path / ".cache")
+        cache.put(
+            "ghas-alerts-octocat/cached-repo",
+            {"__source": "ghas-alerts"},
+            json.dumps({"dependabot": {"critical": 99, "available": True}}),
+        )
+        session = _mock_session_get(
+            {"dependabot": [], "code-scanning": [], "secret-scanning": []}
+        )
+        result = fetch_ghas_alerts(
+            [_make_audit("cached-repo")], token="tok", cache=cache, session=session
+        )
+        assert result["cached-repo"]["dependabot"]["critical"] == 0
+        assert session.get.call_count == 3
 
 
 # ---------------------------------------------------------------------------

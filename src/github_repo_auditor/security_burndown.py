@@ -11,6 +11,8 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 
+from github_repo_auditor.ghas_contract import dependabot_coverage_complete
+
 
 @dataclass(frozen=True)
 class BurndownEntry:
@@ -80,34 +82,39 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
     """
     # advisory_key → {severity_set, repos_set, representative_detail}
     groups: dict[str | tuple, dict] = {}
-    coverage_complete = True
+    coverage_complete = bool(ghas_data)
 
     for repo_name, repo_data in ghas_data.items():
         if not isinstance(repo_data, dict):
             coverage_complete = False
             continue
         details = repo_data.get("dependabot_details")
-        if (
-            not isinstance(details, list)
-            or repo_data.get("dependabot_details_complete") is False
-        ):
+        if not dependabot_coverage_complete(repo_data):
             coverage_complete = False
         if not isinstance(details, list):
             continue
 
         for detail in details:
+            if not isinstance(detail, dict):
+                continue
             scope = detail.get("scope")
-            severity = (detail.get("severity") or "").lower()
+            raw_severity = detail.get("severity")
+            severity = raw_severity.lower() if isinstance(raw_severity, str) else ""
             first_patched = detail.get("first_patched_version")
 
             # Filter: runtime scope only (exclude "development" and None)
             if scope != "runtime":
                 continue
             # Filter: fixable only
-            if not first_patched:
+            if not isinstance(first_patched, str) or not first_patched.strip():
                 continue
             # Filter: critical or high severity only
             if severity not in _SEVERITY_RANK:
+                continue
+            if any(
+                detail.get(key) is not None and not isinstance(detail.get(key), str)
+                for key in ("ghsa_id", "package", "ecosystem")
+            ):
                 continue
 
             key = _advisory_key(detail)

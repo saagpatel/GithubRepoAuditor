@@ -18,6 +18,10 @@ import logging
 
 import requests
 
+from github_repo_auditor.ghas_contract import (
+    dependabot_coverage_complete,
+    valid_dependabot_details,
+)
 from github_repo_auditor.ghas_alerts import (
     _EXPECTED_UNAVAILABLE_STATUSES,
     GITHUB_API_BASE_URL,
@@ -38,6 +42,13 @@ def attach_dependabot_details(
     """Preserve ordinary output on success and explicitly mark failed collections."""
     for name, entry in ghas_data.items():
         rows = details.get(name, [])
+        complete = completeness.get(name) is True and dependabot_coverage_complete(
+            {
+                "dependabot": entry.get("dependabot"),
+                "dependabot_details": rows,
+                "dependabot_details_complete": True,
+            }
+        )
         entry["dependabot_details"] = [
             row
             if include_evidence
@@ -48,8 +59,14 @@ def attach_dependabot_details(
             }
             for row in rows
         ]
-        complete = completeness.get(name) is True
-        if include_evidence or not complete:
+        # A legacy reader cannot distinguish an explicit null patch from
+        # missing data. Preserve that distinction with a completeness marker.
+        needs_null_evidence = any(
+            row.get("first_patched_version_status") == "unavailable"
+            and row.get("severity") in ("critical", "high")
+            for row in rows
+        )
+        if include_evidence or not complete or needs_null_evidence:
             entry["dependabot_details_complete"] = complete
 
 
@@ -127,18 +144,7 @@ def fetch_dependabot_details(
         try:
             alerts = _paginate(s, url, {"state": "open", "per_page": "100"})
             rows = [_extract_detail(a) for a in alerts]
-            classifiable = all(
-                row.get("severity") not in ("critical", "high")
-                or (
-                    row.get("scope") in ("runtime", "development")
-                    and (
-                        row["scope"] != "runtime"
-                        or row.get("first_patched_version_status")
-                        in ("available", "unavailable")
-                    )
-                )
-                for row in rows
-            )
+            classifiable = valid_dependabot_details(rows)
             if completeness is None:
                 # Preserve the existing ordinary report schema.
                 for row in rows:

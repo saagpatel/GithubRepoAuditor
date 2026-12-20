@@ -857,6 +857,13 @@ class TestRunSecurityBurndownMode:
         today = datetime.date.today().isoformat()
         ghas = {
             "RepoA": {
+                "dependabot": {
+                    "critical": 1,
+                    "high": 0,
+                    "medium": 0,
+                    "low": 0,
+                    "available": True,
+                },
                 "dependabot_details": [
                     {
                         "package": "lodash",
@@ -866,9 +873,16 @@ class TestRunSecurityBurndownMode:
                         "ghsa_id": "GHSA-aaaa-0001",
                         "first_patched_version": "4.17.21",
                     }
-                ]
+                ],
             },
             "RepoB": {
+                "dependabot": {
+                    "critical": 1,
+                    "high": 0,
+                    "medium": 0,
+                    "low": 0,
+                    "available": True,
+                },
                 "dependabot_details": [
                     {
                         "package": "lodash",
@@ -878,7 +892,7 @@ class TestRunSecurityBurndownMode:
                         "ghsa_id": "GHSA-aaaa-0001",
                         "first_patched_version": "4.17.21",
                     }
-                ]
+                ],
             },
         }
         (output_dir / f"ghas-alerts-{username}-{today}.json").write_text(
@@ -915,7 +929,7 @@ class TestRunSecurityBurndownMode:
         assert exc.value.code == 1
 
     def test_counts_only_ghas_exits_without_writing(self, tmp_path) -> None:
-        """A counts-only ghas file (no dependabot_details) exits 0, writes nothing."""
+        """A counts-only report cannot authorize a clear burndown."""
         today = datetime.date.today().isoformat()
         ghas = {"RepoA": {"dependabot": {"critical": 1, "available": True}}}
         (tmp_path / f"ghas-alerts-octocat-{today}.json").write_text(
@@ -924,5 +938,5 @@ class TestRunSecurityBurndownMode:
         args = SimpleNamespace(output_dir=str(tmp_path), username="octocat")
         with pytest.raises(SystemExit) as exc:
             _run_security_burndown_mode(args)
-        assert exc.value.code == 0
+        assert exc.value.code == 1
         assert not list(tmp_path.glob("security-burndown-*"))

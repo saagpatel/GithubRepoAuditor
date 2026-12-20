@@ -211,7 +211,7 @@ def run_security_burndown_mode(args: Any) -> None:
             "Re-run `audit report <username> --ghas-alerts` to capture detail, "
             "then retry security-burndown."
         )
-        raise SystemExit(0)
+        raise SystemExit(1)
     report = build_security_burndown(ghas_data)
     markdown = render_burndown_markdown(report)
     print(markdown)

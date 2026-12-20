@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 GITHUB_API_BASE_URL = os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")
 
 # Sentinel params used to namespace GHAS cache entries separately from GitHub API
-_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts"}
+_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts", "__contract": "bound-pages-v2"}
 
 # 403 / 404 / 410 → GHAS not enabled for this repo (expected, not an error)
 _EXPECTED_UNAVAILABLE_STATUSES = {403, 404, 410}
@@ -188,7 +188,7 @@ def _verified_repository_alert_path(session, initial_url: str) -> str:
         )
     )
     response = session.get(metadata_url, timeout=30, allow_redirects=False)
-    if isinstance(response.status_code, int) and response.status_code != 200:
+    if response.status_code != 200:
         raise ValueError("Cannot verify alert repository.")
     response.raise_for_status()
     data = response.json()
@@ -258,8 +258,8 @@ def _paginate(
         resp = session.get(
             request_url, params=current_params, timeout=30, allow_redirects=False
         )
-        if isinstance(resp.status_code, int) and 300 <= resp.status_code < 400:
-            raise ValueError("Redirected alert page.")
+        if resp.status_code != 200:
+            raise ValueError("Incomplete or redirected alert page.")
         resp.raise_for_status()
         page = resp.json()
         if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
@@ -369,8 +369,9 @@ def _fetch_dependabot_counts(
                 or alert.get("security_vulnerability", {}).get("severity", "")
                 or ""
             ).lower()
-            if severity in base:
-                base[severity] += 1
+            if severity not in ("critical", "high", "medium", "low"):
+                raise ValueError("Unrecognized Dependabot alert severity.")
+            base[severity] += 1
         base["available"] = True
         return base
     except requests.HTTPError as exc:
@@ -413,8 +414,9 @@ def _fetch_code_scanning_counts(
                 rule.get("security_severity_level") or rule.get("severity") or ""
             ).lower()
             bucket = _CODE_SCANNING_BUCKET.get(raw_severity)
-            if bucket and bucket in base:
-                base[bucket] += 1
+            if not bucket:
+                raise ValueError("Unrecognized code-scanning alert severity.")
+            base[bucket] += 1
         base["available"] = True
         return base
     except requests.HTTPError as exc:

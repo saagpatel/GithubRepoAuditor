@@ -68,8 +68,11 @@ def test_same_endpoint_pagination_on_configured_prefix(endpoint):
     session.get.side_effect = [
         response([{"number": 99}], link=next_url),
         response({"id": 123, "full_name": "example/project"}),
-        response([{"number": 1}], link=alias + "?page=2"),
-        response([{"number": 2}]),
+        response(
+            [{"number": 1, "security_advisory": {"severity": "low"}}],
+            link=alias + "?page=2",
+        ),
+        response([{"number": 2, "security_advisory": {"severity": "low"}}]),
     ]
     result, complete = fetch(session)
     assert complete == {"project": True}

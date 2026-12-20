@@ -246,15 +246,21 @@ def test_detail_failure_propagates_to_burndown_and_cli(tmp_path, monkeypatch):
 
 
 def test_successful_ordinary_report_shape_is_unchanged():
-    data = {"project": {"dependabot": {"available": True}}}
-    rows = {
-        "project": [{"severity": "high", "first_patched_version_status": "available"}]
+    counts = {"available": True, "critical": 0, "high": 1, "medium": 0, "low": 0}
+    data = {"project": {"dependabot": counts.copy()}}
+    row = {
+        "severity": "high",
+        "scope": "runtime",
+        "package": "pkg",
+        "ecosystem": "npm",
+        "first_patched_version": "2.0",
     }
+    rows = {"project": [{**row, "first_patched_version_status": "available"}]}
     details.attach_dependabot_details(data, rows, {"project": True})
     assert data == {
         "project": {
-            "dependabot": {"available": True},
-            "dependabot_details": [{"severity": "high"}],
+            "dependabot": counts,
+            "dependabot_details": [row],
         }
     }
 
@@ -290,7 +296,17 @@ def test_fixability_evidence_reaches_burndown_cli(tmp_path, monkeypatch, patch):
         session=session,
         completeness=complete,
     )
-    data = {"project": {"dependabot": {"high": 1, "available": True}}}
+    data = {
+        "project": {
+            "dependabot": {
+                "critical": 0,
+                "high": 1,
+                "medium": 0,
+                "low": 0,
+                "available": True,
+            }
+        }
+    }
     details.attach_dependabot_details(data, rows, complete)
     markdown = render_burndown_markdown(build_security_burndown(data))
     (tmp_path / "ghas-alerts-example-2026-01-01.json").write_text(json.dumps(data))
@@ -305,3 +321,103 @@ def test_fixability_evidence_reaches_burndown_cli(tmp_path, monkeypatch, patch):
         with pytest.raises(SystemExit) as error:
             run_security_burndown_mode(args)
         assert error.value.code == 1
+
+
+def test_partial_http_response_cannot_authorize_clear(monkeypatch):
+    monkeypatch.setattr(alerts, "GITHUB_API_BASE_URL", BASE)
+    monkeypatch.setattr(details, "GITHUB_API_BASE_URL", BASE)
+    session = Mock(spec=requests.Session)
+    session.get.return_value = response([], status=206)
+    assert (
+        alerts._fetch_dependabot_counts(session, "example", "project")["available"]
+        is False
+    )
+    complete = {}
+    assert details.fetch_dependabot_details(
+        [{"metadata": {"name": "project", "full_name": "example/project"}}],
+        token="synthetic",
+        session=session,
+        completeness=complete,
+    ) == {"project": []}
+    assert complete == {"project": False}
+
+
+def test_unknown_severity_cannot_authorize_clear(tmp_path, monkeypatch):
+    from github_repo_auditor.app.security_modes import run_security_burndown_mode
+
+    monkeypatch.setattr(details, "GITHUB_API_BASE_URL", BASE)
+    monkeypatch.setattr(alerts, "GITHUB_API_BASE_URL", BASE)
+    session = Mock(spec=requests.Session)
+    session.get.return_value = response(
+        [
+            {
+                "number": 1,
+                "security_vulnerability": {
+                    "first_patched_version": {"identifier": "2.0"}
+                },
+                "dependency": {
+                    "scope": "runtime",
+                    "package": {"name": "pkg", "ecosystem": "npm"},
+                },
+            }
+        ]
+    )
+    assert (
+        alerts._fetch_dependabot_counts(session, "example", "project")["available"]
+        is False
+    )
+    complete = {}
+    rows = details.fetch_dependabot_details(
+        [{"metadata": {"name": "project", "full_name": "example/project"}}],
+        token="synthetic",
+        session=session,
+        completeness=complete,
+    )
+    data = {
+        "project": {
+            "dependabot": {
+                "available": True,
+                "critical": 0,
+                "high": 1,
+                "medium": 0,
+                "low": 0,
+            }
+        }
+    }
+    details.attach_dependabot_details(data, rows, complete)
+    assert data["project"]["dependabot_details_complete"] is False
+    (tmp_path / "ghas-alerts-example-2026-01-01.json").write_text(json.dumps(data))
+    with pytest.raises(SystemExit) as error:
+        run_security_burndown_mode(
+            SimpleNamespace(output_dir=str(tmp_path), username="example")
+        )
+    assert error.value.code == 1
+    assert "— clear" not in next(tmp_path.glob("security-burndown-*.md")).read_text()
+
+
+@pytest.mark.parametrize("high", [0, 1])
+def test_legacy_saved_report_must_match_counts(tmp_path, high):
+    from github_repo_auditor.app.security_modes import run_security_burndown_mode
+
+    data = {
+        "project": {
+            "dependabot": {
+                "available": True,
+                "critical": 0,
+                "high": high,
+                "medium": 0,
+                "low": 0,
+            },
+            "dependabot_details": [],
+        }
+    }
+    (tmp_path / "ghas-alerts-example-2026-01-01.json").write_text(json.dumps(data))
+    args = SimpleNamespace(output_dir=str(tmp_path), username="example")
+    if high:
+        with pytest.raises(SystemExit) as error:
+            run_security_burndown_mode(args)
+        assert error.value.code == 1
+    else:
+        run_security_burndown_mode(args)
+    markdown = next(tmp_path.glob("security-burndown-*.md")).read_text()
+    assert ("— clear" in markdown) is (high == 0)
