@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
@@ -62,9 +63,22 @@ def request(path, contract, *action):
     return desktop.queue_operation(path)
 
 
-def open_config_handles(checkout):
-    paths = [checkout / "audit-config.yaml", *sorted((checkout / "config").iterdir())]
-    return {path.name: os.open(path, os.O_RDONLY) for path in paths if path.is_file()}
+@pytest.fixture
+def open_config_handles():
+    with ExitStack() as files:
+
+        def acquire(checkout):
+            paths = [
+                checkout / "audit-config.yaml",
+                *sorted((checkout / "config").iterdir()),
+            ]
+            return {
+                path.name: files.enter_context(path.open("rb")).fileno()
+                for path in paths
+                if path.is_file()
+            }
+
+        yield acquire
 
 
 def test_protocol_and_refused_mutations(tmp_path, capsys):
@@ -220,7 +234,9 @@ def test_preview_dispatch_is_single_target_and_apply_is_refused(tmp_path, monkey
         os.close(fd)
 
 
-def test_desktop_cli_preview_uses_pinned_working_directory(tmp_path, monkeypatch):
+def test_desktop_cli_preview_uses_pinned_working_directory(
+    tmp_path, monkeypatch, open_config_handles
+):
     from github_repo_auditor import automation_workflow, portfolio_truth_reconcile
     from github_repo_auditor.app.automation_proposals import (
         run_automation_proposals_mode,
@@ -270,8 +286,6 @@ def test_desktop_cli_preview_uses_pinned_working_directory(tmp_path, monkeypatch
         assert desktop.active_contract() is None
     finally:
         os.close(fd)
-        for handle in handles.values():
-            os.close(handle)
 
 
 def test_cli_main_desktop_username_never_dispatches_server(tmp_path, monkeypatch):
@@ -312,7 +326,7 @@ def test_cli_main_desktop_username_never_dispatches_server(tmp_path, monkeypatch
 
 
 def test_desktop_cli_preview_uses_checkout_config_not_output_config(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, open_config_handles
 ):
     from github_repo_auditor import cli, desktop_config, portfolio_truth_reconcile
     from github_repo_auditor.app import automation_proposals as handler
@@ -404,11 +418,11 @@ def test_desktop_cli_preview_uses_checkout_config_not_output_config(
         assert len(contexts) == 1
     finally:
         os.close(fd)
-        for handle in handles.values():
-            os.close(handle)
 
 
-def test_desktop_cli_does_not_refresh_any_git_index(tmp_path, monkeypatch):
+def test_desktop_cli_does_not_refresh_any_git_index(
+    tmp_path, monkeypatch, open_config_handles
+):
     from github_repo_auditor import automation_executor, automation_workflow, cli
     from github_repo_auditor.app import automation_proposals as handler
     from github_repo_auditor.automation_executor import ExecutionResult
@@ -506,5 +520,3 @@ def test_desktop_cli_does_not_refresh_any_git_index(tmp_path, monkeypatch):
             assert index.stat().st_mtime_ns == mtime
     finally:
         os.close(fd)
-        for handle in handles.values():
-            os.close(handle)

@@ -1,7 +1,7 @@
 """Desktop configuration must come from its checkout, even with a conflicting cwd."""
 
 import json
-import os
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
@@ -54,8 +54,11 @@ def test_desktop_loaders_use_checkout_configuration(tmp_path, monkeypatch):
         )
         return report, context.notion_context
 
-    handles = {p.name: os.open(p, os.O_RDONLY) for p in checkout.iterdir()}
-    try:
+    with ExitStack() as files:
+        handles = {
+            p.name: files.enter_context(p.open("rb")).fileno()
+            for p in checkout.iterdir()
+        }
         with desktop_config.desktop_checkout_config(checkout, handles=handles):
             report, context = read()
             assert report.scorecards_summary["scorecards_path"] == str(
@@ -65,9 +68,6 @@ def test_desktop_loaders_use_checkout_configuration(tmp_path, monkeypatch):
             assert "output_program" not in report.scorecard_programs
             assert "checkoutalias" in context
             assert "outputalias" not in context
-    finally:
-        for fd in handles.values():
-            os.close(fd)
 
     # The ordinary CLI keeps its existing relative configuration behavior.
     report, context = read()
@@ -86,9 +86,8 @@ def test_macos_requires_matching_inherited_file_handles(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop_config, "sys", SimpleNamespace(platform="darwin"))
     with pytest.raises(ValueError, match="handle is required"):
         desktop_config.read_checkout_file(directory, catalog.name, required=True)
-    wrong = os.open(other, os.O_RDONLY)
-    right = os.open(catalog, os.O_RDONLY)
-    try:
+    with other.open("rb") as other_file, catalog.open("rb") as catalog_file:
+        wrong, right = other_file.fileno(), catalog_file.fileno()
         with pytest.raises(ValueError, match="Unverified"):
             desktop_config.read_checkout_file(
                 directory, catalog.name, required=True, handles={catalog.name: wrong}
@@ -105,6 +104,3 @@ def test_macos_requires_matching_inherited_file_handles(tmp_path, monkeypatch):
             desktop_config.read_checkout_file(
                 directory, catalog.name, required=True, handles={catalog.name: right}
             )
-    finally:
-        os.close(wrong)
-        os.close(right)
