@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from datetime import date, datetime
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +15,20 @@ import re
 class DesktopStageResult:
     mode: str
     outputs: tuple[str, ...]
+    ghas_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class VerifiedGhasInput:
+    """The exact validated report bytes for the burndown consumer."""
+
+    name: str
+    sha256: str
+    content: bytes
+
+    def data(self) -> dict:
+        """Decode the verified bytes without reopening the report."""
+        return json.loads(self.content)
 
 
 def build_audit_inventory(repos, errors) -> frozenset[tuple[str, str]]:
@@ -141,14 +156,23 @@ def stage_files(stage: Path) -> dict[str, tuple[int, str]]:
 
 def require_burndown_input(
     stage: Path, username: str, prior: tuple[DesktopStageResult, ...]
-) -> None:
-    """Check the handler's mtime-selected GHAS input belongs to this run."""
-    ghas = sorted(
-        stage.glob(f"ghas-alerts-{username}-*.json"),
-        key=lambda path: path.stat().st_mtime,
-    )
-    if not prior or not ghas or ghas[-1].name not in prior[0].outputs:
+) -> VerifiedGhasInput:
+    """Resolve the handler's selection and bind it to the validated report bytes."""
+    ghas = list(stage.glob(f"ghas-alerts-{username}-*.json"))
+    if not prior or prior[0].mode != "report" or not prior[0].ghas_sha256 or not ghas:
         raise ValueError("Desktop burndown would use an unverified GHAS report.")
+    newest = max(path.stat().st_mtime for path in ghas)
+    candidates = [path for path in ghas if path.stat().st_mtime == newest]
+    if len(candidates) != 1:
+        raise ValueError("Desktop burndown has ambiguous newest GHAS reports.")
+    path = candidates[0]
+    if path.is_symlink() or not prior[0].outputs or path.name != prior[0].outputs[0]:
+        raise ValueError("Desktop burndown would use an unverified GHAS report.")
+    content = path.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    if digest != prior[0].ghas_sha256:
+        raise ValueError("Desktop burndown GHAS report changed after validation.")
+    return VerifiedGhasInput(path.name, digest, content)
 
 
 def validate_stage_result(
@@ -157,6 +181,8 @@ def validate_stage_result(
     username: str,
     before: Mapping[str, tuple[int, str]],
     selected: frozenset[tuple[str, str]] | None,
+    *,
+    prior: tuple[DesktopStageResult, ...] = (),
 ) -> DesktopStageResult:
     """Validate freshly written outputs after the caller runs a single stage."""
     after = stage_files(stage)
@@ -181,7 +207,8 @@ def validate_stage_result(
                 "Desktop report stage did not produce its required outputs."
             )
         try:
-            data = json.loads(ghas[0].read_bytes())
+            ghas_bytes = ghas[0].read_bytes()
+            data = json.loads(ghas_bytes)
             report = json.loads(reports[0].read_bytes())
         except (ValueError, OSError) as error:
             raise ValueError("Desktop report produced invalid data.") from error
@@ -195,9 +222,18 @@ def validate_stage_result(
         require_selected_audits(report, selected)
         require_complete_ghas(data, report)
         return DesktopStageResult(
-            mode, tuple(path.name for path in (*ghas, *reports, *markdown))
+            mode,
+            tuple(path.name for path in (*ghas, *reports, *markdown)),
+            hashlib.sha256(ghas_bytes).hexdigest(),
         )
     if mode == "security-burndown":
+        from github_repo_auditor.security_burndown import (
+            build_security_burndown,
+            render_burndown_markdown,
+        )
+
+        verified = require_burndown_input(stage, username, prior)
+        expected = build_security_burndown(verified.data())
         outputs = fresh(f"security-burndown-{username}-*.json")
         markdown = fresh(f"security-burndown-{username}-*.md")
         if (
@@ -212,8 +248,20 @@ def validate_stage_result(
             data = json.loads(outputs[0].read_bytes())
         except (ValueError, OSError) as error:
             raise ValueError("Desktop burndown produced invalid output.") from error
-        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        expected_json = json.loads(json.dumps(expected.to_dict()))
+        if json.dumps(data, sort_keys=True) != json.dumps(
+            expected_json, sort_keys=True
+        ) or markdown[0].read_bytes() != render_burndown_markdown(expected).encode(
+            "utf-8"
+        ):
             raise ValueError("Desktop burndown produced invalid output.")
+        stamp = outputs[0].stem.removeprefix(f"security-burndown-{username}-")
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+                raise ValueError("Invalid date format.")
+            date.fromisoformat(stamp)
+        except ValueError as error:
+            raise ValueError("Desktop burndown has an invalid date.") from error
         return DesktopStageResult(mode, (outputs[0].name, markdown[0].name))
     if mode != "truth":
         raise ValueError("Unsupported desktop stage.")
@@ -227,6 +275,15 @@ def validate_stage_result(
         name not in changed or (stage / name).stat().st_size == 0 for name in required
     ):
         raise ValueError("Desktop truth stage did not produce its required outputs.")
+    try:
+        latest_bytes = (stage / required[0]).read_bytes()
+        truth = json.loads(latest_bytes)
+        generated = datetime.fromisoformat(truth["generated_at"].replace("Z", "+00:00"))
+        if generated.tzinfo is None:
+            raise ValueError("Timestamp must include a timezone.")
+    except (ValueError, TypeError, KeyError, AttributeError, OSError) as error:
+        raise ValueError("Desktop truth has an invalid generated_at.") from error
+    expected_name = f"portfolio-truth-{generated.strftime('%Y-%m-%dT%H%M%SZ')}.json"
     snapshots = [
         path
         for path in fresh("portfolio-truth-*.json")
@@ -234,7 +291,8 @@ def validate_stage_result(
     ]
     if (
         len(snapshots) != 1
-        or snapshots[0].read_bytes() != (stage / required[0]).read_bytes()
+        or snapshots[0].name != expected_name
+        or snapshots[0].read_bytes() != latest_bytes
     ):
         raise ValueError("Desktop truth stage did not produce a matching snapshot.")
     return DesktopStageResult(mode, (*required, *(path.name for path in snapshots)))

@@ -16,11 +16,17 @@ transaction boundary. Import `DesktopStageResult`, `build_audit_inventory`,
    repeated capture within the same stage.
 2. Snapshot `before = stage_files(stage)` immediately before each command.
    Before the burndown command, call `require_burndown_input(stage, username, prior)`.
+   Pass the returned `VerifiedGhasInput.data()` directly to the burndown
+   builder and renderer, or to a handler explicitly accepting those verified
+   bytes. Do not let the handler reopen or rediscover the report.
    Treat command exceptions and `SystemExit`, including zero, as failure.
 3. After a successful command, append
-   `validate_stage_result(mode, stage, username, before, selected)` to the
+   `validate_stage_result(mode, stage, username, before, selected, prior=prior)` to the
    prior results. Use the explicit modes `report`, `security-burndown`, and
-   `truth`. Require every expected stage to succeed.
+   `truth`. Require every expected stage to succeed. Burndown validation
+   rechecks the report digest and compares both outputs against the canonical
+   builder and renderer. Truth validation binds the history filename to the
+   latest snapshot's timezone-aware `generated_at`.
 4. Before publication, call `require_new_outputs` on the complete set of
    intended output names and the original input inventory. The publication
    layer must independently recheck destination absence and all input evidence

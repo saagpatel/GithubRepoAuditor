@@ -130,60 +130,115 @@ def test_incomplete_or_inconsistent_ghas_refused(problem):
 
 def test_report_must_be_fresh_and_cover_all_selected_repos(tmp_path):
     selected = build_audit_inventory([repo("Alpha"), repo("Beta")], [])
-    write_report(tmp_path, report_for("Alpha"), ghas_for("Alpha"))
-    before = stage_files(tmp_path)
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    write_report(existing, report_for("Alpha"), ghas_for("Alpha"))
+    before = stage_files(existing)
     with pytest.raises(ValueError, match="required outputs"):
-        validate_stage_result("report", tmp_path, "example", before, selected)
-    (tmp_path / "audit-report-example-2026-01-01.json").unlink()
-    write_report(tmp_path, report_for("Alpha"), ghas_for("Alpha"))
+        validate_stage_result("report", existing, "example", before, selected)
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    before = stage_files(fresh)
+    write_report(fresh, report_for("Alpha"), ghas_for("Alpha"))
     with pytest.raises(ValueError, match="selected repositories"):
-        validate_stage_result("report", tmp_path, "example", before, selected)
+        validate_stage_result("report", fresh, "example", before, selected)
 
 
-def test_burndown_requires_this_runs_selected_ghas(tmp_path):
+def test_burndown_requires_unchanged_unambiguous_report(tmp_path):
     selected = build_audit_inventory([repo("Alpha")], [])
     before = stage_files(tmp_path)
     write_report(tmp_path, report_for("Alpha"), ghas_for("Alpha"))
     result = validate_stage_result("report", tmp_path, "example", before, selected)
-    require_burndown_input(tmp_path, "example", (result,))
+    verified = require_burndown_input(tmp_path, "example", (result,))
+    assert verified.data() == ghas_for("Alpha")
+    original = tmp_path / verified.name
+    original.write_text('{"replacement":true}')
+    with pytest.raises(ValueError, match="changed"):
+        require_burndown_input(tmp_path, "example", (result,))
+    original.write_bytes(verified.content)
     other = tmp_path / "ghas-alerts-example-2026-01-02.json"
     other.write_text("{}")
-    os.utime(other, ns=(2_000_000_000_000_000_000,) * 2)
+    stamp = original.stat().st_mtime_ns
+    os.utime(other, ns=(stamp, stamp))
+    with pytest.raises(ValueError, match="ambiguous"):
+        require_burndown_input(tmp_path, "example", (result,))
+    os.utime(other, ns=(stamp + 2_000_000_000, stamp + 2_000_000_000))
     with pytest.raises(ValueError, match="unverified"):
         require_burndown_input(tmp_path, "example", (result,))
 
 
-def test_burndown_and_truth_require_matching_fresh_outputs(tmp_path):
+def test_burndown_matches_real_handler_and_rejects_missing_alert(tmp_path):
+    from github_repo_auditor.app.security_modes import run_security_burndown_mode
+
+    selected = build_audit_inventory([repo("Alpha")], [])
     before = stage_files(tmp_path)
-    (tmp_path / "security-burndown-example-2026-01-01.json").write_text("{}")
-    (tmp_path / "security-burndown-example-2026-01-01.md").write_text("burndown")
-    with pytest.raises(ValueError, match="invalid output"):
-        validate_stage_result("security-burndown", tmp_path, "example", before, None)
-    (tmp_path / "security-burndown-example-2026-01-01.json").write_text(
-        '{"entries":[]}'
+    data = ghas_for("Alpha")
+    data["Alpha"]["dependabot"]["critical"] = 1
+    data["Alpha"]["dependabot_details"] = [
+        {
+            "severity": "critical",
+            "scope": "runtime",
+            "package": "example",
+            "ecosystem": "pip",
+            "ghsa_id": "GHSA-synthetic",
+            "first_patched_version": "2.0",
+            "first_patched_version_status": "available",
+        }
+    ]
+    write_report(tmp_path, report_for("Alpha"), data)
+    report = validate_stage_result("report", tmp_path, "example", before, selected)
+    before = stage_files(tmp_path)
+    run_security_burndown_mode(
+        SimpleNamespace(output_dir=str(tmp_path), username="example")
     )
     result = validate_stage_result(
-        "security-burndown", tmp_path, "example", before, None
+        "security-burndown", tmp_path, "example", before, None, prior=(report,)
     )
     assert result.mode == "security-burndown"
+    json_path = tmp_path / result.outputs[0]
+    md_path = tmp_path / result.outputs[1]
+    correct = json_path.read_bytes()
+    json_path.write_text(
+        '{"entries":[],"distinct_advisories":0,"total_repo_instances":0,"repos_touched":0}'
+    )
+    with pytest.raises(ValueError, match="invalid output"):
+        validate_stage_result(
+            "security-burndown", tmp_path, "example", before, None, prior=(report,)
+        )
+    json_path.write_bytes(correct)
+    md_path.write_bytes(b"")
+    with pytest.raises(ValueError, match="invalid output"):
+        validate_stage_result(
+            "security-burndown", tmp_path, "example", before, None, prior=(report,)
+        )
+
+
+def test_truth_requires_matching_timestamp_and_valid_json(tmp_path):
     before = stage_files(tmp_path)
     for name in (
-        "portfolio-truth-latest.json",
         "project-registry.json",
         "project-registry.md",
         "PORTFOLIO-AUDIT-REPORT.md",
     ):
         (tmp_path / name).write_text("{}")
+    latest = tmp_path / "portfolio-truth-latest.json"
     snapshot = tmp_path / "portfolio-truth-2026-01-01T010203Z.json"
-    snapshot.write_text('{"other":true}')
+    latest.write_text("not JSON")
+    snapshot.write_text("not JSON")
+    with pytest.raises(ValueError, match="generated_at"):
+        validate_stage_result("truth", tmp_path, "example", before, None)
+    payload = '{"generated_at":"2026-01-02T01:02:03+00:00"}'
+    latest.write_text(payload)
+    snapshot.write_text(payload)
     with pytest.raises(ValueError, match="matching snapshot"):
         validate_stage_result("truth", tmp_path, "example", before, None)
-    snapshot.write_text("{}")
+    correct = tmp_path / "portfolio-truth-2026-01-02T010203Z.json"
+    snapshot.rename(correct)
     assert (
         validate_stage_result("truth", tmp_path, "example", before, None).mode
         == "truth"
     )
-    (tmp_path / "portfolio-truth-2026-01-01T010204Z.json").write_text("{}")
+    snapshot.write_text(payload)
     with pytest.raises(ValueError, match="matching snapshot"):
         validate_stage_result("truth", tmp_path, "example", before, None)
     with pytest.raises(ValueError, match="Unsupported"):
