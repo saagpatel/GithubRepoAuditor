@@ -77,6 +77,21 @@ from github_repo_auditor.registry_parser import _normalize, parse_registry_markd
 from github_repo_auditor.security_admission import derive_security_admission
 
 
+def _same_json_value(left: object, right: object) -> bool:
+    """Compare producer JSON without equating booleans and numeric counts."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _same_json_value(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _same_json_value(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
 def validate_truth_snapshot(
     snapshot: PortfolioTruthSnapshot,
     *,
@@ -304,7 +319,7 @@ def validate_truth_snapshot(
         notion_context_carried_forward=notion_context_carried_forward,
         notion_context_rows=notion_context_rows,
     )
-    if snapshot.coverage != expected_coverage:
+    if not _same_json_value(snapshot.coverage, expected_coverage):
         raise ValueError("PortfolioTruth coverage differs from the producer envelope.")
 
 
@@ -684,7 +699,7 @@ def _validate_snapshot_metadata(
         ):
             raise ValueError("PortfolioTruth security coverage clock sets overlap.")
         expected_summary["security_coverage_clock"] = clock
-    if summary != expected_summary:
+    if not _same_json_value(summary, expected_summary):
         raise ValueError("PortfolioTruth source summary differs from producer facts.")
     expected_warnings = build_warnings(
         catalog_errors=catalog_errors,
@@ -1361,6 +1376,17 @@ def _validate_repository_state_shape(
         raise ValueError(f"Repository worktrees for {project_key} are invalid.")
     for index, worktree in enumerate(worktrees):
         _validate_worktree(worktree, project_key=project_key, index=index)
+        if recorded_paths_only:
+            path = _path_identity(worktree["path"], recorded_only=True)
+            opaque = not Path(path).is_absolute()
+            external = (
+                worktree["state"] == "unknown"
+                and worktree.get("reason_code") == "external_worktree_outside_workspace"
+            )
+            if opaque != external:
+                raise ValueError(
+                    f"Recorded worktree path does not match state for {project_key}."
+                )
     paths = [worktree["path"] for worktree in worktrees]
     if len(
         {_path_identity(path, recorded_only=recorded_paths_only) for path in paths}

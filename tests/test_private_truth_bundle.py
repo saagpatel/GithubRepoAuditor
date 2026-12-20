@@ -108,6 +108,60 @@ def test_boolean_is_not_a_numeric_rollup(bundle):
         read_private_truth_bundle(payload, registry, registry_md, report_md)
 
 
+def test_coverage_and_summary_counts_are_type_sensitive(bundle):
+    for section in ("coverage", "summary"):
+        payload, registry, registry_md, report_md = deepcopy(bundle)
+        if section == "coverage":
+            assert payload["coverage"][0]["project_count"] == 1
+            payload["coverage"][0]["project_count"] = True
+        else:
+            assert payload["source_summary"]["project_count"] == 1
+            payload["source_summary"]["project_count"] = True
+        with pytest.raises(ValueError, match="coverage|source summary"):
+            read_private_truth_bundle(payload, registry, registry_md, report_md)
+
+
+def test_distinct_supplementary_identity_is_allowed(bundle):
+    payload, registry, registry_md, report_md = deepcopy(bundle)
+    entry = deepcopy(next(e for e in registry["entries"] if e["source"] == "auditor"))
+    entry.update(
+        canonical_key="Extra",
+        display_name="Extra",
+        source="supplementary",
+        supp_key="supp:Extra",
+    )
+    registry["entries"].append(entry)
+    registry["entry_count"] += 1
+    assert read_private_truth_bundle(payload, registry, registry_md, report_md).projects
+
+
+def test_duplicate_supplementary_identity_is_refused(bundle):
+    payload, registry, registry_md, report_md = deepcopy(bundle)
+    entry = deepcopy(next(e for e in registry["entries"] if e["source"] == "auditor"))
+    entry.update(canonical_key=entry["supp_key"], source="supplementary")
+    registry["entries"].append(entry)
+    registry["entry_count"] += 1
+    with pytest.raises(ValueError, match="supplementary identity"):
+        read_private_truth_bundle(payload, registry, registry_md, report_md)
+
+
+def test_duplicate_repository_identity_is_case_insensitive(observed_bundle):
+    payload, registry, registry_md, report_md = deepcopy(observed_bundle)
+    entry = deepcopy(next(e for e in registry["entries"] if e["source"] == "auditor"))
+    entry.update(
+        canonical_key="Extra",
+        display_name="Extra",
+        source="supplementary",
+        repo_full_name=entry["repo_full_name"].upper(),
+    )
+    registry["entries"].append(entry)
+    registry["entry_count"] += 1
+    with pytest.raises(ValueError, match="repository identity"):
+        read_private_truth_bundle(
+            payload, registry, registry_md, report_md, security_max_age_hours=48
+        )
+
+
 def test_rejects_different_repository_for_same_project(bundle):
     from github_repo_auditor.portfolio_truth_validate import _snapshot_from_payload
 
@@ -288,6 +342,57 @@ def test_ambiguous_recorded_worktree_path_is_refused(observed_bundle):
     worktree = payload["projects"][0]["repository_state"]["worktrees"][0]
     worktree["path"] += "/../Alpha"
     with pytest.raises(ValueError, match="Recorded worktree path"):
+        read_private_truth_bundle(
+            payload, registry, registry_md, report_md, security_max_age_hours=48
+        )
+
+
+def test_opaque_worktree_requires_external_unknown_state(observed_bundle):
+    from github_repo_auditor.portfolio_truth_validate import _snapshot_from_payload
+
+    payload, registry, _, _ = deepcopy(observed_bundle)
+    state = payload["projects"][0]["repository_state"]
+    state["worktrees"].append(
+        {
+            "state": "unknown",
+            "reason_code": "external_worktree_outside_workspace",
+            "reason": "the linked worktree is outside the observed workspace",
+            "path": "external-worktree",
+            "head": None,
+            "branch": None,
+            "detached": False,
+            "bare": False,
+            "dirty": None,
+            "dirty_path_count": None,
+        }
+    )
+    state["topology"]["worktree_count"] += 1
+    state["topology"]["linked_worktree_count"] += 1
+    snapshot = _snapshot_from_payload(payload)
+    payload = snapshot.to_dict()
+    assert read_private_truth_bundle(
+        payload,
+        registry,
+        render_registry_markdown(snapshot),
+        render_portfolio_report_markdown(snapshot, "portfolio-truth-latest.json"),
+        security_max_age_hours=48,
+    ).projects
+
+
+def test_observed_worktree_cannot_use_opaque_label(observed_bundle):
+    payload, registry, registry_md, report_md = deepcopy(observed_bundle)
+    state = payload["projects"][0]["repository_state"]
+    original = state["worktrees"][0]["path"]
+
+    def relabel(value):
+        if isinstance(value, dict):
+            return {key: relabel(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [relabel(item) for item in value]
+        return "external-worktree" if value == original else value
+
+    payload["projects"][0]["repository_state"] = relabel(state)
+    with pytest.raises(ValueError, match="path does not match state"):
         read_private_truth_bundle(
             payload, registry, registry_md, report_md, security_max_age_hours=48
         )

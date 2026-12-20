@@ -77,6 +77,8 @@ def read_private_truth_bundle(
         for project in snapshot.projects
     }
     seen = set()
+    seen_repositories = set()
+    seen_supp_keys = set()
     auditor_keys = set()
     for entry in registry["entries"]:
         if not isinstance(entry, dict) or not {
@@ -104,6 +106,16 @@ def read_private_truth_bundle(
         ):
             raise ValueError("Private registry identity is invalid.")
         seen.add(key)
+        supp_key = entry["supp_key"]
+        if repo_name:
+            identity = repo_name.casefold()
+            if identity in seen_repositories:
+                raise ValueError("Private registry repository identity is duplicated.")
+            seen_repositories.add(identity)
+        elif supp_key in seen_supp_keys:
+            raise ValueError("Private registry supplementary identity is duplicated.")
+        else:
+            seen_supp_keys.add(supp_key)
         source = entry.get("source")
         if source == "auditor":
             if (
