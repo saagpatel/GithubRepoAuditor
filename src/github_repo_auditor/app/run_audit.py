@@ -1340,13 +1340,29 @@ def _write_report_outputs(
         # fetch_dependabot_details paginates the same endpoint as fetch_ghas_alerts
         # but lives in a separate module to keep ghas_alerts.py byte-identical to
         # main (editing it triggers ruff-format reflows that CodeQL flags).
-        dep_details = fetch_dependabot_details(
-            report_data.get("audits", []),
-            token=ghas_token,
-            cache=cache,
-        )
+        from github_repo_auditor.desktop_refresh import desktop_staging_active
+
+        desktop = desktop_staging_active()
+        completeness = {} if desktop else None
+        if desktop:
+            dep_details = fetch_dependabot_details(
+                report_data.get("audits", []),
+                token=ghas_token,
+                cache=cache,
+                completeness=completeness,
+            )
+        else:
+            dep_details = fetch_dependabot_details(
+                report_data.get("audits", []),
+                token=ghas_token,
+                cache=cache,
+            )
         for repo_name in ghas_data:
             ghas_data[repo_name]["dependabot_details"] = dep_details.get(repo_name, [])
+            if desktop:
+                ghas_data[repo_name]["dependabot_details_complete"] = bool(
+                    completeness and completeness.get(repo_name) is True
+                )
         print_info(format_ghas_summary(ghas_data))
         if ghas_data:
             ghas_path = (

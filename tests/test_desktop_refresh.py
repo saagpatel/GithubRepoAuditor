@@ -60,10 +60,11 @@ def refresh(tmp_path, monkeypatch):
         stage = Path(sys.argv[sys.argv.index("--output-dir") + 1])
         if sys.argv[1] == "report":
             (stage / "ghas-alerts-example-2026-01-01.json").write_text(
-                '{"example/repo":{"dependabot_details":[]}}'
+                '{"repo":{"dependabot_details":[],"dependabot_details_complete":true,'
+                '"dependabot":{"available":true,"critical":0,"high":0,"medium":0,"low":0}}}'
             )
             (stage / "audit-report-example-2026-01-01.json").write_text(
-                '{"username":"example","audits":[]}'
+                '{"username":"example","audits":[{"metadata":{"name":"repo"}}]}'
             )
             (stage / "audit-report-example-2026-01-01.md").write_text(
                 "synthetic report"
@@ -353,3 +354,53 @@ def test_inherited_counts_only_ghas_cannot_satisfy_report(refresh, monkeypatch):
     assert calls == ["report"]
     assert not published
     assert (output / name).read_text() == '{"example/repo":{"dependabot":3}}'
+
+
+def test_desktop_ghas_requires_successful_detail_even_when_empty():
+    from unittest.mock import MagicMock
+    from github_repo_auditor.ghas_alert_details import fetch_dependabot_details
+
+    audits = [{"metadata": {"name": "repo", "full_name": "example/repo"}}]
+    report = {"audits": audits}
+    session = MagicMock()
+    response = session.get.return_value
+    response.links = {}
+    response.headers = {}
+    response.json.return_value = []
+    complete = {}
+    details = fetch_dependabot_details(
+        audits, token="synthetic", session=session, completeness=complete
+    )
+    assert complete == {"repo": True} and details == {"repo": []}
+    entry = {
+        "dependabot": {
+            "available": True,
+            "critical": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0,
+        },
+        "dependabot_details": details["repo"],
+        "dependabot_details_complete": complete["repo"],
+    }
+    desktop_refresh._require_complete_ghas({"repo": entry}, report)
+
+    response.raise_for_status.side_effect = OSError("synthetic collection failure")
+    complete = {}
+    details = fetch_dependabot_details(
+        audits, token="synthetic", session=session, completeness=complete
+    )
+    assert complete == {"repo": False} and details == {"repo": []}
+    failed = {
+        **entry,
+        "dependabot": {**entry["dependabot"], "high": 1},
+        "dependabot_details": details["repo"],
+        "dependabot_details_complete": complete["repo"],
+    }
+    with pytest.raises(ValueError, match="collection was incomplete"):
+        desktop_refresh._require_complete_ghas({"repo": failed}, report)
+    # A successful response with inconsistent counts also cannot establish a clear result.
+    with pytest.raises(ValueError, match="counts and detail"):
+        desktop_refresh._require_complete_ghas(
+            {"repo": {**failed, "dependabot_details_complete": True}}, report
+        )

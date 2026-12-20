@@ -175,6 +175,51 @@ def _stage_files(stage: Path) -> dict[str, tuple[int, str]]:
     }
 
 
+def _require_complete_ghas(data: object, report: dict) -> None:
+    """Require successful, count-consistent detail for every audited repository."""
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Desktop report has no complete GHAS evidence.")
+    audits = report.get("audits")
+    if not isinstance(audits, list):
+        raise ValueError("Desktop report has no audit inventory.")
+    names = []
+    for audit in audits:
+        metadata = audit.get("metadata") if isinstance(audit, dict) else None
+        name = metadata.get("name") if isinstance(metadata, dict) else None
+        if not isinstance(name, str) or not name:
+            raise ValueError("Desktop audit identity is incomplete.")
+        names.append(name)
+    if len(set(names)) != len(names) or set(names) != set(data):
+        raise ValueError("Desktop GHAS inventory is incomplete.")
+    severities = ("critical", "high", "medium", "low")
+    for entry in data.values():
+        if (
+            not isinstance(entry, dict)
+            or entry.get("dependabot_details_complete") is not True
+        ):
+            raise ValueError("Desktop GHAS detail collection was incomplete.")
+        counts = entry.get("dependabot")
+        details = entry.get("dependabot_details")
+        if (
+            not isinstance(counts, dict)
+            or counts.get("available") is not True
+            or not isinstance(details, list)
+            or any(
+                type(counts.get(key)) is not int or counts[key] < 0
+                for key in severities
+            )
+            or any(
+                not isinstance(detail, dict) or detail.get("severity") not in severities
+                for detail in details
+            )
+            or any(
+                sum(detail["severity"] == key for detail in details) != counts[key]
+                for key in severities
+            )
+        ):
+            raise ValueError("Desktop GHAS counts and detail do not agree.")
+
+
 def _run_staged_command(
     cli,
     command: list[str],
@@ -238,12 +283,7 @@ def _run_staged_command(
             or not markdown[0].stat().st_size
         ):
             raise ValueError("Desktop report produced invalid audit output.")
-        if not isinstance(data, dict) or not any(
-            isinstance(entry, dict)
-            and isinstance(entry.get("dependabot_details"), list)
-            for entry in data.values()
-        ):
-            raise ValueError("Desktop report produced no per-alert GHAS detail.")
+        _require_complete_ghas(data, report)
         return DesktopStageResult(
             mode, tuple(path.name for path in (*ghas, *reports, *markdown))
         )

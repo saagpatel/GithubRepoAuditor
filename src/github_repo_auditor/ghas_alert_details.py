@@ -18,6 +18,7 @@ import logging
 
 import requests
 
+from github_repo_auditor.http_link_header import next_link_from_header
 from github_repo_auditor.ghas_alerts import (
     _EXPECTED_UNAVAILABLE_STATUSES,
     GITHUB_API_BASE_URL,
@@ -55,12 +56,37 @@ def _extract_detail(alert: dict) -> dict:
     }
 
 
+def _paginate_complete_details(session, url: str) -> list[dict]:
+    """Require a valid response on every page before declaring collection complete."""
+    results = []
+    seen = set()
+    params = {"state": "open", "per_page": "100"}
+    while url:
+        if url in seen:
+            raise ValueError("Repeated detail page.")
+        seen.add(url)
+        response = session.get(url, params=params, timeout=30)
+        response.raise_for_status()
+        page = response.json()
+        if not isinstance(page, list) or any(
+            not isinstance(item, dict) for item in page
+        ):
+            raise ValueError("Invalid detail page.")
+        results.extend(page)
+        params = {}
+        url = response.links.get("next", {}).get("url") or next_link_from_header(
+            response.headers.get("Link", "")
+        )
+    return results
+
+
 def fetch_dependabot_details(
     audits: list[dict],
     *,
     token: str | None = None,
     cache: object = None,
     session: requests.Session | None = None,
+    completeness: dict[str, bool] | None = None,
 ) -> dict[str, list[dict]]:
     """Fetch per-alert Dependabot detail for each repo, keyed by repo name.
 
@@ -91,8 +117,14 @@ def fetch_dependabot_details(
         url = f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts"
 
         try:
-            alerts = _paginate(s, url, {"state": "open", "per_page": "100"})
+            alerts = (
+                _paginate_complete_details(s, url)
+                if completeness is not None
+                else _paginate(s, url, {"state": "open", "per_page": "100"})
+            )
             results[repo_name] = [_extract_detail(a) for a in alerts]
+            if completeness is not None:
+                completeness[repo_name] = True
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
             if status not in _EXPECTED_UNAVAILABLE_STATUSES:
@@ -101,9 +133,13 @@ def fetch_dependabot_details(
                     "Dependabot detail fetch unavailable for a repo (best-effort)"
                 )
             results[repo_name] = []
+            if completeness is not None:
+                completeness[repo_name] = False
         except Exception:
             # Static message only — no interpolated values (CodeQL contract)
             logger.debug("Dependabot detail fetch failed for a repo (best-effort)")
             results[repo_name] = []
+            if completeness is not None:
+                completeness[repo_name] = False
 
     return results
