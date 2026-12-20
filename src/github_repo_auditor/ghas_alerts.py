@@ -206,7 +206,7 @@ def _paginate(
     results: list[dict] = []
     next_url: str | None = url
     filters = dict(params or {})
-    current_params = dict(filters)
+    pagination = None
     endpoint = _alert_endpoint(url)
     seen: set[tuple] = set()
     alias_path = None
@@ -216,6 +216,20 @@ def _paginate(
         if candidate[:3] != endpoint[:3]:
             raise ValueError("Mismatched or repeated alert page.")
         current_params = _alert_page_params(next_url, filters)
+        if seen:
+            locator = next(
+                (
+                    k
+                    for k in ("page", "after", "cursor", "before")
+                    if k in current_params
+                ),
+                None,
+            )
+            if locator in (None, "before") or (pagination and locator != pagination):
+                raise ValueError("Missing or inconsistent forward alert pagination.")
+            if locator == "page" and current_params["page"] != str(len(seen) + 1):
+                raise ValueError("Skipped or repeated alert page.")
+            pagination = locator
         page_key = (
             tuple(sorted({"page": "1", **current_params}.items()))
             if not set(current_params).intersection({"after", "before", "cursor"})

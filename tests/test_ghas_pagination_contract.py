@@ -35,6 +35,8 @@ def link(url):
         link(ENDPOINT + "?page=2&state=open&state=fixed"),
         link(ENDPOINT + "?per_page=100&state=open"),
         link(ENDPOINT + "?page=1"),
+        link(ENDPOINT + "?page=3"),
+        link(ENDPOINT + "?before=previous"),
         '<>; rel="next"',
         '<https://api.example.test/>; rel="next",',
     ],
@@ -99,3 +101,14 @@ def test_numeric_alias_cannot_change_api_prefix_or_alert_kind():
         with pytest.raises(ValueError):
             alerts._paginate(session, ENDPOINT, FILTERS)
         assert session.get.call_count == 1
+
+
+def test_numbered_pages_cannot_switch_to_a_cursor():
+    session = Mock(spec=requests.Session)
+    session.get.side_effect = [
+        response([{}], link(ENDPOINT + "?page=2")),
+        response([{}], link(ENDPOINT + "?after=next")),
+    ]
+    with pytest.raises(ValueError, match="inconsistent"):
+        alerts._paginate(session, ENDPOINT, FILTERS)
+    assert session.get.call_count == 2
