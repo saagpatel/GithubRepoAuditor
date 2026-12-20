@@ -386,6 +386,10 @@ on or after `--today` minus `--since-days`, and is blank when a substantive date
 is unavailable. Activity analysis adds the local history as supplemental details
 while retaining the existing scoring rules.
 
+With the development tools available, run `scripts/check.sh` for the offline
+last-touch census tests and CLI oracle. Set `P04_PYTHON` to use a specific
+Python interpreter with the development dependencies installed.
+
 ### Run tests
 
 Use the [contributor verification lanes](CONTRIBUTING.md#safe-smoke-and-focused-tests)
