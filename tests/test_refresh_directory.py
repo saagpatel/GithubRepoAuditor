@@ -2480,3 +2480,140 @@ def test_new_unbound_text_does_not_clobber_a_racing_destination(
     assert len(list(tmp_path.glob(".ghra-text-*"))) == 1
     with refresh._lock_unbound_text_home():
         pass
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Native macOS ACL inheritance")
+def test_new_unbound_text_refuses_inherited_read_acl(tmp_path, replacement_backend):
+    import subprocess
+
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    subprocess.run(
+        [
+            "/bin/chmod",
+            "+a",
+            "everyone allow read,readattr,readextattr,readsecurity,file_inherit,directory_inherit",
+            str(parent),
+        ],
+        check=True,
+        timeout=10,
+    )
+    try:
+        probe = parent / "probe"
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_RDONLY, 0o600)
+        try:
+            assert metadata._darwin_acl_bytes(ctypes.CDLL(None, use_errno=True), fd)
+        finally:
+            os.close(fd)
+        with pytest.raises(OSError, match="ACL"):
+            refresh.write_refresh_text(parent / "report", "private")
+        assert not (parent / "report").exists()
+        stages = list(parent.glob(".ghra-text-*"))
+        assert len(stages) == 1
+        assert stages[0].read_bytes() == b""
+    finally:
+        subprocess.run(["/bin/chmod", "-N", str(parent)], check=True, timeout=10)
+
+
+def test_unbound_creation_preserves_pending_retirement(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"original")
+
+    def interrupt(_source):
+        raise OSError("completion interrupted")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(target)
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_complete_retention", interrupt)
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                refresh.retire_verified_publication(
+                    target, identity=evidence[0], access=evidence[1], digest=evidence[2]
+                )
+        parked = next(vault().glob("*/payload"))
+    assert not target.exists()
+    with pytest.raises(ValueError, match="earlier publication"):
+        refresh.write_refresh_text(tmp_path / target, "replacement")
+    assert not target.exists()
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        refresh.finalize_retained_slot(
+            refresh.retained_slot_id(parked),
+            target=target,
+            role="retirement",
+            verify_authority=lambda: None,
+        )
+    assert parked.read_bytes() == b"original"
+
+
+def test_new_text_parent_sync_failure_is_uncertain(
+    tmp_path, monkeypatch, replacement_backend
+):
+    parent = tmp_path.stat()
+    sync = os.fsync
+
+    def fail_parent(fd):
+        if os.path.samestat(os.fstat(fd), parent):
+            raise OSError("parent sync failed")
+        return sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_parent)
+    target = tmp_path / "target"
+    with pytest.raises(refresh.RefreshOutputUncertain) as error:
+        refresh.write_refresh_text(target, "installed")
+    assert isinstance(error.value.__cause__, OSError)
+    assert str(error.value.__cause__) == "parent sync failed"
+    assert target.read_bytes() == b"installed"
+    assert not list(tmp_path.glob(".ghra-text-*"))
+
+
+@pytest.mark.parametrize("change", ["output", "history", "leaf"])
+def test_bound_read_rechecks_named_parent_and_leaf(
+    tmp_path, monkeypatch, replacement_backend, change
+):
+    from contextlib import nullcontext
+
+    output = tmp_path / "output"
+    output.mkdir()
+    history = output / "history"
+    history.mkdir()
+    target = Path("history/report") if change == "history" else Path("report")
+    named = output / target
+    named.write_bytes(b"original")
+    monkeypatch.chdir(output)
+    fdopen = os.fdopen
+
+    class ChangingRead:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.stream.close()
+
+        def read(self, *args):
+            content = self.stream.read(*args)
+            if change == "leaf":
+                replacement = named.with_name("replacement")
+                replacement.write_bytes(b"changed")
+                replacement.replace(named)
+            else:
+                directory = history if change == "history" else output
+                directory.rename(directory.with_name(directory.name + "-old"))
+                directory.mkdir()
+                (directory / "report").write_bytes(b"changed")
+            return content
+
+    def change_after_read(fd, mode="r", *args, **kwargs):
+        stream = fdopen(fd, mode, *args, **kwargs)
+        return ChangingRead(stream) if mode == "rb" else stream
+
+    with refresh.pin_refresh_directory(identity(output)):
+        with refresh.pin_refresh_history() if change == "history" else nullcontext():
+            monkeypatch.setattr(os, "fdopen", change_after_read)
+            with pytest.raises((ValueError, OSError)):
+                refresh.publication_read(target, max_bytes=100)

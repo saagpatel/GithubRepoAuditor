@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import errno
 import re
 import stat
 import hashlib
@@ -2086,7 +2087,9 @@ def _create_unbound_text(parent_fd: int, name: str, content: bytes) -> None:
     except FileExistsError as error:
         error.add_note(f"Private text stage {temporary} requires manual handling.")
         raise
+    installed = False
     try:
+        _require_private_new_text(fd)
         with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(content)
             stream.flush()
@@ -2095,19 +2098,89 @@ def _create_unbound_text(parent_fd: int, name: str, content: bytes) -> None:
             os.fstat(fd), os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
         ):
             raise ValueError("Private text stage changed.")
+        _require_private_new_text(fd)
         _move_new_text_stage(parent_fd, temporary, name)
+        installed = True
         if not os.path.samestat(
             os.fstat(fd), os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         ):
             raise RefreshOutputUncertain("New text publication identity changed.")
+        info = os.fstat(fd)
+        if info.st_size != len(content):
+            raise ValueError("New text publication size changed.")
+        offset = 0
+        while offset < len(content):
+            chunk = os.pread(fd, min(1024 * 1024, len(content) - offset), offset)
+            if not chunk or chunk != content[offset : offset + len(chunk)]:
+                raise ValueError("New text publication content changed.")
+            offset += len(chunk)
+        if os.fstat(fd).st_ctime_ns != info.st_ctime_ns:
+            raise ValueError("New text publication changed during verification.")
+        _require_private_new_text(fd)
         os.fsync(parent_fd)
+        if (
+            not os.path.samestat(
+                os.fstat(fd), os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            )
+            or os.fstat(fd).st_ctime_ns != info.st_ctime_ns
+        ):
+            raise ValueError("New text publication changed during synchronization.")
     except BaseException as error:
+        if installed:
+            raise RefreshOutputUncertain(
+                "New text publication outcome is uncertain; preserve the target."
+            ) from error
         error.add_note(
             f"Preserve any remaining private text stage {temporary} for manual handling."
         )
         raise
     finally:
         os.close(fd)
+
+
+def _require_private_new_text(fd: int) -> None:
+    """Require descriptor-proven owner-only access before writing report bytes."""
+    if sys.platform == "darwin":
+        from github_repo_auditor.replacement_metadata import require_private_access
+
+        require_private_access(fd, directory=False)
+        return
+    if sys.platform != "linux":
+        raise OSError("Private text file access cannot be verified on this platform.")
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) & 0o077
+    ):
+        raise OSError("Private text file has unsafe ownership or permissions.")
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        fstatfs = libc.fstatfs
+    except AttributeError as error:
+        raise OSError("Private text filesystem cannot be verified.") from error
+    fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
+    fstatfs.restype = ctypes.c_int
+    buffer = (ctypes.c_long * 32)()
+    if fstatfs(fd, ctypes.byref(buffer)):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    # Local Linux filesystems with POSIX mode and ACL semantics.
+    if buffer[0] & 0xFFFFFFFF not in {0xEF53, 0x01021994, 0x58465342, 0x9123683E}:
+        raise OSError("Private text filesystem cannot be verified.")
+    try:
+        os.getxattr(fd, "system.posix_acl_access")
+    except OSError as error:
+        if error.errno != errno.ENODATA:
+            raise
+    else:
+        raise OSError("Private text file must not have an access ACL.")
+    if (
+        not os.path.samestat(info, os.fstat(fd))
+        or os.fstat(fd).st_ctime_ns != info.st_ctime_ns
+    ):
+        raise OSError("Private text file changed during access verification.")
 
 
 def write_refresh_text(path: Path, content: str) -> None:
@@ -2122,6 +2195,19 @@ def write_refresh_text(path: Path, content: str) -> None:
             named = os.stat(resolved.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             _guard_unbound_retention_target(parent_fd, resolved.name)
+            home_fd = _HOME_LOCK.get()
+            try:
+                os.stat(
+                    ".ghra-private-retention", dir_fd=home_fd, follow_symlinks=False
+                )
+            except FileNotFoundError:
+                vault_present = False
+            else:
+                vault_present = True
+            if vault_present:
+                with _pin_detached_text_output(resolved.parent, parent_fd):
+                    _retention_vault()
+                    _require_target_unencumbered(Path(resolved.name))
             _create_unbound_text(parent_fd, resolved.name, encoded)
             return
         if not stat.S_ISREG(named.st_mode):
@@ -2577,6 +2663,28 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
             after.st_ctime_ns,
         ) or (max_bytes is not None and len(content) > max_bytes):
             raise ValueError("Bound refresh input changed or exceeded its size limit.")
+        current_name, current_fd = publication_location(path)
+        if (
+            current_fd is None
+            or current_name != name
+            or _descriptor_identity(current_fd) != _descriptor_identity(fd)
+        ):
+            raise ValueError("Bound refresh input parent changed.")
+        named = os.stat(current_name, dir_fd=current_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(named.st_mode)
+            or named.st_nlink != 1
+            or (named.st_dev, named.st_ino, named.st_size, named.st_ctime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns)
+        ):
+            raise ValueError("Bound refresh input changed or exceeded its size limit.")
+        final_name, final_fd = publication_location(path)
+        if (
+            final_fd is None
+            or final_name != name
+            or _descriptor_identity(final_fd) != _descriptor_identity(fd)
+        ):
+            raise ValueError("Bound refresh input parent changed.")
         return content
     finally:
         os.close(opened)
