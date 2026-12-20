@@ -75,18 +75,33 @@ def test_invalid_descriptor_arguments(fd):
         observation.observe_regular_file(fd)
 
 
-def test_rejects_nonregular_and_write_only_descriptors(regular, tmp_path):
+def test_rejects_pipe_descriptors():
     read_end, write_end = os.pipe()
-    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-    write_only = os.open(regular, os.O_WRONLY)
     try:
-        for fd in (read_end, write_end, directory, write_only):
+        try:
             with pytest.raises(ValueError):
-                observation.observe_regular_file(fd)
-            os.fstat(fd)
+                observation.observe_regular_file(read_end)
+            with pytest.raises(ValueError):
+                observation.observe_regular_file(write_end)
+            os.fstat(read_end)
+            os.fstat(write_end)
+        finally:
+            os.close(write_end)
     finally:
-        for fd in (read_end, write_end, directory, write_only):
-            os.close(fd)
+        os.close(read_end)
+
+
+@pytest.mark.parametrize("kind", ["directory", "write_only"])
+def test_rejects_directory_and_write_only_descriptors(regular, tmp_path, kind):
+    path = tmp_path if kind == "directory" else regular
+    flags = os.O_RDONLY | os.O_DIRECTORY if kind == "directory" else os.O_WRONLY
+    fd = os.open(path, flags)
+    try:
+        with pytest.raises(ValueError):
+            observation.observe_regular_file(fd)
+        os.fstat(fd)
+    finally:
+        os.close(fd)
 
 
 @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="O_PATH is Linux-specific")
@@ -177,6 +192,26 @@ def test_rejects_change_during_streaming(regular, monkeypatch):
         with pytest.raises(ValueError, match="changed"):
             observation.observe_regular_file(stream.fileno())
         assert not stream.closed
+
+
+def test_rejects_change_during_empty_eof_probe(tmp_path, monkeypatch):
+    path = tmp_path / "empty"
+    path.touch()
+    original = os.pread
+    with path.open("rb") as stream, path.open("ab") as writer:
+
+        def changing_eof(fd, amount, offset):
+            data = original(fd, amount, offset)
+            assert (amount, offset, data) == (1, 0, b"")
+            writer.write(b"X")
+            writer.flush()
+            return data
+
+        monkeypatch.setattr(os, "pread", changing_eof)
+        with pytest.raises(ValueError, match="changed"):
+            observation.observe_regular_file(stream.fileno())
+        assert stream.tell() == 0
+        assert stream.read() == b"X"
 
 
 def test_read_failure_does_not_close_caller_descriptor(regular, monkeypatch):

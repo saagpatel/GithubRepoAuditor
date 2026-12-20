@@ -91,7 +91,10 @@ def observe_regular_file(
 
     The accepted content is bounded by both max_bytes and the hard limit.
     A one-byte positional EOF probe detects files whose reported size does not
-    match their readable content. I/O errors and changes fail the observation.
+    match their readable content. I/O errors and detected identity changes
+    fail the observation. Callers requiring a coherent snapshot must keep the
+    contents stable throughout the read. Metadata checks alone cannot detect
+    every concurrent rewrite.
     """
     if type(fd) is not int or fd < 0:
         raise ValueError("A valid caller-owned file descriptor is required.")
