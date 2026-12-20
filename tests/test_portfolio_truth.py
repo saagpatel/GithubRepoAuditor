@@ -5419,6 +5419,37 @@ def test_publish_uses_bound_security_max_age_for_remote_evidence(
     with pytest.raises(ValueError, match="configured freshness window"):
         validate_truth_snapshot(built.snapshot, security_max_age_hours=24)
 
+    # The desktop validates a staged copy twice. The public envelope must
+    # retain the original location without changing either binding check.
+    from github_repo_auditor import desktop_refresh
+
+    durable = tmp_path / "github-security-coverage-latest.json"
+    token = desktop_refresh._STAGING.set(
+        (Path(binding.source_path), durable, binding.content_sha256)
+    )
+    try:
+        published = publish_portfolio_truth(
+            workspace_root=portfolio_workspace,
+            output_dir=tmp_path / "desktop-stage",
+            registry_output=portfolio_workspace / "desktop-registry.md",
+            portfolio_report_output=portfolio_workspace / "desktop-report.md",
+            catalog_path=portfolio_catalog,
+            legacy_registry_path=legacy_registry,
+            include_notion=False,
+            security_alerts_by_name=security,
+            security_coverage_metadata=metadata,
+            security_receipt_binding=binding,
+            now=now,
+        )
+    finally:
+        desktop_refresh._STAGING.reset(token)
+    evidence = json.loads(published.latest_path.read_text())["inputs"][
+        "github_security"
+    ]
+    assert evidence["path"] == str(durable)
+    assert evidence["content_sha256"] == binding.content_sha256
+    assert metadata["path"] == binding.source_path
+
     published = publish_portfolio_truth(
         workspace_root=portfolio_workspace,
         output_dir=tmp_path / "max-age-output",
