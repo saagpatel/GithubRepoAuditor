@@ -1,0 +1,246 @@
+"""Validate private desktop stage artifacts without dispatching or publishing."""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import re
+
+
+@dataclass(frozen=True)
+class DesktopStageResult:
+    mode: str
+    outputs: tuple[str, ...]
+
+
+def build_audit_inventory(repos, errors) -> frozenset[tuple[str, str]]:
+    """Capture the selected repositories before cloning or analysis can skip any."""
+    if errors:
+        raise ValueError("Desktop repository enumeration was incomplete or repeated.")
+    identities = [(repo.name, repo.full_name) for repo in repos]
+    if (
+        not identities
+        or any(
+            not isinstance(name, str)
+            or not name
+            or not isinstance(full_name, str)
+            or len(full_name.split("/")) != 2
+            or not full_name.split("/")[0]
+            or full_name.split("/")[1] != name
+            for name, full_name in identities
+        )
+        or len({name.casefold() for name, _ in identities}) != len(identities)
+    ):
+        raise ValueError("Desktop repository inventory is ambiguous or empty.")
+    return frozenset(identities)
+
+
+def require_selected_audits(
+    report: dict, selected: frozenset[tuple[str, str]] | None
+) -> None:
+    """Require every selected repository, including any failed clone, in the report."""
+    audits = report.get("audits")
+    if not selected or not isinstance(audits, list):
+        raise ValueError("Desktop selected repository inventory is missing.")
+    identities = []
+    for audit in audits:
+        metadata = audit.get("metadata") if isinstance(audit, dict) else None
+        if not isinstance(metadata, dict):
+            raise ValueError("Desktop audit identity is incomplete.")
+        name, full_name = metadata.get("name"), metadata.get("full_name")
+        if not isinstance(name, str) or not isinstance(full_name, str):
+            raise ValueError("Desktop audit identity is incomplete.")
+        identities.append((name, full_name))
+    if len(identities) != len(selected) or set(identities) != selected:
+        raise ValueError("Desktop audit does not cover the selected repositories.")
+
+
+def require_complete_ghas(data: object, report: dict) -> None:
+    """Require complete, count-consistent and classifiable alert details."""
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Desktop report has no complete GHAS evidence.")
+    audits = report.get("audits")
+    if not isinstance(audits, list):
+        raise ValueError("Desktop report has no audit inventory.")
+    names = []
+    for audit in audits:
+        metadata = audit.get("metadata") if isinstance(audit, dict) else None
+        name = metadata.get("name") if isinstance(metadata, dict) else None
+        if not isinstance(name, str) or not name:
+            raise ValueError("Desktop audit identity is incomplete.")
+        names.append(name)
+    if len(set(names)) != len(names) or set(names) != set(data):
+        raise ValueError("Desktop GHAS inventory is incomplete.")
+    severities = ("critical", "high", "medium", "low")
+    for entry in data.values():
+        if (
+            not isinstance(entry, dict)
+            or entry.get("dependabot_details_complete") is not True
+        ):
+            raise ValueError("Desktop GHAS detail collection was incomplete.")
+        counts = entry.get("dependabot")
+        details = entry.get("dependabot_details")
+        if (
+            not isinstance(counts, dict)
+            or counts.get("available") is not True
+            or not isinstance(details, list)
+            or any(
+                type(counts.get(key)) is not int or counts[key] < 0
+                for key in severities
+            )
+            or any(
+                not isinstance(detail, dict) or detail.get("severity") not in severities
+                for detail in details
+            )
+            or any(
+                sum(detail["severity"] == key for detail in details) != counts[key]
+                for key in severities
+            )
+        ):
+            raise ValueError("Desktop GHAS counts and detail do not agree.")
+        for detail in details:
+            if detail["severity"] not in {"critical", "high"}:
+                continue
+            patch_status = detail.get("first_patched_version_status")
+            patch = detail.get("first_patched_version")
+            if (
+                detail.get("scope") not in ("runtime", "development")
+                or any(
+                    not isinstance(detail.get(key), str) or not detail[key].strip()
+                    for key in ("package", "ecosystem")
+                )
+                or "first_patched_version" not in detail
+                or not (
+                    (
+                        patch_status == "available"
+                        and isinstance(patch, str)
+                        and bool(patch.strip())
+                    )
+                    or (patch_status == "unavailable" and patch is None)
+                )
+            ):
+                raise ValueError(
+                    "Desktop high-severity alert classification is incomplete."
+                )
+
+
+def stage_files(stage: Path) -> dict[str, tuple[int, str]]:
+    """Fingerprint private stage files to distinguish new outputs from inputs."""
+    return {
+        path.name: (
+            path.stat().st_mtime_ns,
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+        for path in stage.iterdir()
+        if path.is_file() and not path.is_symlink()
+    }
+
+
+def require_burndown_input(
+    stage: Path, username: str, prior: tuple[DesktopStageResult, ...]
+) -> None:
+    """Check the handler's mtime-selected GHAS input belongs to this run."""
+    ghas = sorted(
+        stage.glob(f"ghas-alerts-{username}-*.json"),
+        key=lambda path: path.stat().st_mtime,
+    )
+    if not prior or not ghas or ghas[-1].name not in prior[0].outputs:
+        raise ValueError("Desktop burndown would use an unverified GHAS report.")
+
+
+def validate_stage_result(
+    mode: str,
+    stage: Path,
+    username: str,
+    before: Mapping[str, tuple[int, str]],
+    selected: frozenset[tuple[str, str]] | None,
+) -> DesktopStageResult:
+    """Validate freshly written outputs after the caller runs a single stage."""
+    after = stage_files(stage)
+    changed = {
+        name for name, fingerprint in after.items() if before.get(name) != fingerprint
+    }
+
+    def fresh(pattern: str) -> list[Path]:
+        return sorted(path for path in stage.glob(pattern) if path.name in changed)
+
+    if mode == "report":
+        ghas = fresh(f"ghas-alerts-{username}-*.json")
+        reports = fresh(f"audit-report-{username}-*.json")
+        markdown = fresh(f"audit-report-{username}-*.md")
+        if (
+            len(ghas) != 1
+            or len(reports) != 1
+            or len(markdown) != 1
+            or reports[0].stem != markdown[0].stem
+        ):
+            raise ValueError(
+                "Desktop report stage did not produce its required outputs."
+            )
+        try:
+            data = json.loads(ghas[0].read_bytes())
+            report = json.loads(reports[0].read_bytes())
+        except (ValueError, OSError) as error:
+            raise ValueError("Desktop report produced invalid data.") from error
+        if (
+            not isinstance(report, dict)
+            or report.get("username") != username
+            or not isinstance(report.get("audits"), list)
+            or not markdown[0].stat().st_size
+        ):
+            raise ValueError("Desktop report produced invalid audit output.")
+        require_selected_audits(report, selected)
+        require_complete_ghas(data, report)
+        return DesktopStageResult(
+            mode, tuple(path.name for path in (*ghas, *reports, *markdown))
+        )
+    if mode == "security-burndown":
+        outputs = fresh(f"security-burndown-{username}-*.json")
+        markdown = fresh(f"security-burndown-{username}-*.md")
+        if (
+            len(outputs) != 1
+            or len(markdown) != 1
+            or outputs[0].stem != markdown[0].stem
+        ):
+            raise ValueError(
+                "Desktop burndown stage did not produce its required outputs."
+            )
+        try:
+            data = json.loads(outputs[0].read_bytes())
+        except (ValueError, OSError) as error:
+            raise ValueError("Desktop burndown produced invalid output.") from error
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            raise ValueError("Desktop burndown produced invalid output.")
+        return DesktopStageResult(mode, (outputs[0].name, markdown[0].name))
+    if mode != "truth":
+        raise ValueError("Unsupported desktop stage.")
+    required = (
+        "portfolio-truth-latest.json",
+        "project-registry.json",
+        "project-registry.md",
+        "PORTFOLIO-AUDIT-REPORT.md",
+    )
+    if any(
+        name not in changed or (stage / name).stat().st_size == 0 for name in required
+    ):
+        raise ValueError("Desktop truth stage did not produce its required outputs.")
+    snapshots = [
+        path
+        for path in fresh("portfolio-truth-*.json")
+        if re.fullmatch(r"portfolio-truth-\d{4}-\d\d-\d\dT\d{6}Z\.json", path.name)
+    ]
+    if (
+        len(snapshots) != 1
+        or snapshots[0].read_bytes() != (stage / required[0]).read_bytes()
+    ):
+        raise ValueError("Desktop truth stage did not produce a matching snapshot.")
+    return DesktopStageResult(mode, (*required, *(path.name for path in snapshots)))
+
+
+def require_new_outputs(names: Collection[str], existing: Collection[str]) -> None:
+    """Refuse all collisions, including identical existing files."""
+    if any(name in existing for name in names):
+        raise ValueError("Replacing existing desktop files requires manual handling.")
