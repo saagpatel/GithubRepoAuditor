@@ -70,6 +70,18 @@ from github_repo_auditor.project_registry import build_project_registry
 from github_repo_auditor.registry_parser import parse_registry
 
 
+@pytest.fixture
+def isolated_cli_providers(monkeypatch):
+    """Run synthetic CLI tests without consulting installed provider credentials."""
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr("github_repo_auditor.cli._gh_auth_token", lambda: None)
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_sources.load_notion_project_context",
+        lambda *_: None,
+    )
+
+
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
@@ -6641,6 +6653,7 @@ def test_portfolio_truth_app_passes_validated_producer_receipt_to_publisher(
     assert captured["now"] is None
 
 
+@pytest.mark.usefixtures("isolated_cli_providers")
 def test_cli_portfolio_truth_allow_empty_notion_carries_forward(
     portfolio_workspace: Path,
     portfolio_catalog: Path,
@@ -7191,6 +7204,7 @@ def test_context_recovery_does_not_use_unknown_as_stack(
     assert _classify_context_quality(target_repo, ["AGENTS.md"]) == "minimum-viable"
 
 
+@pytest.mark.usefixtures("isolated_cli_providers")
 def test_cli_portfolio_truth_respects_path_overrides(
     portfolio_workspace: Path,
     portfolio_catalog: Path,
@@ -7238,12 +7252,14 @@ def test_cli_portfolio_truth_respects_path_overrides(
     assert calibrate["derived"]["path_override"] == "investigate"
 
 
+@pytest.mark.usefixtures("isolated_cli_providers")
 def test_sync_registry_flag_is_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.argv", ["audit", "testuser", "--sync-registry"])
     with pytest.raises(SystemExit):
         main()
 
 
+@pytest.mark.usefixtures("isolated_cli_providers")
 def test_cli_context_recovery_dry_run_does_not_mutate_repo(
     portfolio_workspace: Path,
     portfolio_catalog: Path,
