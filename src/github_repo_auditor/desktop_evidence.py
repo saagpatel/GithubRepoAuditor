@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from github_repo_auditor.producer_preflight import ProducerEvidence
 
 _SECURITY = GITHUB_SECURITY_RECEIPT_FILENAME
+SECURITY_LOCK = f".{_SECURITY}.lock"
 
 
 @dataclass(frozen=True)
@@ -83,11 +84,11 @@ def _load_desktop_preflight(
     return _DesktopPreflight(root, producer, binding, receipt)
 
 
-def verify_desktop_publication_evidence(
+def verify_desktop_preliminary_evidence(
     records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
     preflight: _DesktopPreflight,
 ) -> None:
-    """Revalidate current producer and receipt at the final publication boundary."""
+    """Check preliminary evidence only. Publication requires the per-rename verifier."""
     from github_repo_auditor.producer_preflight import verify_evidence_still_current
 
     root, producer, binding, entries = _require_preflight(records, preflight)
@@ -211,6 +212,54 @@ def _check_named_input(parent: int, name: str, fd: int, fingerprint: tuple[int, 
 
 
 _CREATED_STAGE = object()
+_OWNED_COLLECTOR = object()
+
+
+class _CollectorLease:
+    """A shared collector lock held by one publication scope."""
+
+    def __init__(self, key, fd, identity, fingerprint):
+        if key is not _OWNED_COLLECTOR:
+            raise ValueError("Desktop collector lease requires transferred ownership.")
+        self._fd = fd
+        self._identity = identity
+        self._fingerprint = fingerprint
+        self._active = True
+
+    def check(self, output_fd: int, identity: object):
+        if not self._active:
+            raise ValueError("Desktop collector lease has ended.")
+        if identity != self._identity or _descriptor_identity(output_fd) != identity:
+            raise ValueError("Desktop collector directory changed.")
+        _check_named_input(output_fd, SECURITY_LOCK, self._fd, self._fingerprint)
+
+
+@contextmanager
+def desktop_collector_lease(output_fd: int, identity: object, owned_lock_fd: int):
+    """Take ownership of a dedicated, independently opened collector descriptor.
+
+    The trusted caller must transfer an unlocked open file description used
+    by no other lock owner. A borrowed or duplicated description is unsafe.
+    The scope closes the transferred descriptor and never issues LOCK_UN.
+    """
+    lease = None
+    try:
+        if _descriptor_identity(output_fd) != identity:
+            raise ValueError("Desktop collector directory changed.")
+        if os.fstat(owned_lock_fd).st_size != 0:
+            raise ValueError("Desktop collector lock must be empty.")
+        fingerprint, _, _ = _read_bound_input(output_fd, SECURITY_LOCK, owned_lock_fd)
+        try:
+            fcntl.flock(owned_lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Desktop security collection is active.") from exc
+        lease = _CollectorLease(_OWNED_COLLECTOR, owned_lock_fd, identity, fingerprint)
+        lease.check(output_fd, identity)
+        yield lease
+    finally:
+        if lease is not None:
+            lease._active = False
+        os.close(owned_lock_fd)
 
 
 class _StagedReceipt:
@@ -329,6 +378,8 @@ def desktop_final_verifier(
     receipt_fd: int,
     prior_fd: int,
     selected: Path,
+    *,
+    collector_lease: _CollectorLease,
 ) -> Callable[[], None]:
     """Prepare the mandatory per-rename producer, receipt and location check."""
     from github_repo_auditor.github_security_coverage import (
@@ -337,6 +388,9 @@ def desktop_final_verifier(
     )
 
     root, producer, binding, entries = _require_preflight(records, preflight)
+    if not isinstance(collector_lease, _CollectorLease):
+        raise ValueError("Desktop publication requires an active collector lease.")
+    collector_lease.check(output_fd, identity)
     staged_receipt = preflight.staged_receipt
     if str(staged_receipt.path) != binding.source_path:
         raise ValueError("Desktop staged receipt does not match preflight.")
@@ -344,6 +398,12 @@ def desktop_final_verifier(
     # asserts the original output receipt is still current. Bind each handle
     # to its own named location, even when their bytes happen to be identical.
     staged_receipt._read()
+    staged_info, original_info = os.fstat(staged_receipt._fd), os.fstat(receipt_fd)
+    if (staged_info.st_dev, staged_info.st_ino) == (
+        original_info.st_dev,
+        original_info.st_ino,
+    ):
+        raise ValueError("Desktop staged and original receipts must be distinct files.")
     if staged_receipt._digest != binding.content_sha256:
         raise ValueError("Desktop staged receipt does not match preflight.")
     receipt_fingerprint, receipt_digest, receipt_bytes = _read_bound_input(
@@ -393,6 +453,7 @@ def desktop_final_verifier(
         from github_repo_auditor.producer_preflight import verify_evidence_still_current
 
         # Called after the final input scan and journal sync, for every rename.
+        collector_lease.check(output_fd, identity)
         validated_at = _desktop_now()
         loaded = validate_security_coverage_receipt(
             payload,
@@ -433,6 +494,7 @@ def desktop_final_verifier(
             _check_named_input(
                 current, "desktop-prior-truth.json", prior_fd, prior_fingerprint
             )
+            collector_lease.check(current, identity)
         current = _desktop_now()
         if current < validated_at or current > deadline:
             raise ValueError("Desktop security receipt is no longer fresh.")

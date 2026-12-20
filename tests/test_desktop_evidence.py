@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import hashlib
 import json
 import os
+import fcntl
 from types import SimpleNamespace
 
 import pytest
@@ -167,6 +168,13 @@ def final_evidence(tmp_path, monkeypatch):
     prior_handle = os.open(prior, os.O_RDONLY)
     parent = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
     identity = desktop_evidence._descriptor_identity(parent)
+    collector_scope = ExitStack()
+    lock_path = output / desktop_evidence.SECURITY_LOCK
+    lease = collector_scope.enter_context(
+        desktop_evidence.desktop_collector_lease(
+            parent, identity, os.open(lock_path, os.O_RDONLY)
+        )
+    )
     monkeypatch.setattr(desktop_evidence, "_desktop_now", lambda: clock[0])
 
     def make_check(receipt_fd=handle):
@@ -178,6 +186,7 @@ def final_evidence(tmp_path, monkeypatch):
             receipt_fd,
             prior_handle,
             output.resolve(),
+            collector_lease=lease,
         )
 
     try:
@@ -189,6 +198,12 @@ def final_evidence(tmp_path, monkeypatch):
             staged_receipt=staged_receipt,
             staged=staged,
             scope=scope,
+            collector_scope=collector_scope,
+            lease=lease,
+            parent=parent,
+            identity=identity,
+            lock_path=lock_path,
+            handle=handle,
             output=output,
             prior_handle=prior_handle,
             prior=prior,
@@ -197,6 +212,7 @@ def final_evidence(tmp_path, monkeypatch):
         )
     finally:
         os.close(handle)
+        collector_scope.close()
         scope.close()
         os.close(prior_handle)
         os.close(parent)
@@ -204,7 +220,7 @@ def final_evidence(tmp_path, monkeypatch):
 
 def test_final_checks_producer_and_receipt_fingerprint(final_evidence, monkeypatch):
     check = final_evidence.check
-    desktop_evidence.verify_desktop_publication_evidence(
+    desktop_evidence.verify_desktop_preliminary_evidence(
         final_evidence.records, final_evidence.preflight
     )
     check()
@@ -237,6 +253,17 @@ def test_observation_expiring_during_final_check_is_rejected(
         return identity(fd)
 
     monkeypatch.setattr(desktop_evidence, "_descriptor_identity", slow_identity)
+    with pytest.raises(ValueError, match="no longer fresh"):
+        final_evidence.check()
+
+
+def test_deadline_rechecked_after_producer_verification(final_evidence, monkeypatch):
+    def slow_producer(*_):
+        final_evidence.clock[0] += timedelta(seconds=2)
+
+    monkeypatch.setattr(
+        producer_preflight, "verify_evidence_still_current", slow_producer
+    )
     with pytest.raises(ValueError, match="no longer fresh"):
         final_evidence.check()
 
@@ -302,7 +329,7 @@ def test_recreated_staged_scope_cannot_replace_original_preflight(final_evidence
     path.unlink()
     with desktop_evidence.desktop_staged_receipt(path, data):
         with pytest.raises(ValueError, match="scope has ended"):
-            desktop_evidence.verify_desktop_publication_evidence(
+            desktop_evidence.verify_desktop_preliminary_evidence(
                 final_evidence.records, final_evidence.preflight
             )
         with pytest.raises(ValueError, match="scope has ended"):
@@ -332,6 +359,75 @@ def test_producer_change_during_prior_read_is_rejected(final_evidence, monkeypat
     with pytest.raises(ValueError, match="Producer changed during prior read"):
         final_evidence.check()
     assert changed
+
+
+def test_collector_writer_intent_refuses_publication(final_evidence):
+    final_evidence.collector_scope.close()
+    writer = os.open(final_evidence.lock_path, os.O_RDONLY)
+    try:
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValueError, match="collection is active"):
+            with desktop_evidence.desktop_collector_lease(
+                final_evidence.parent,
+                final_evidence.identity,
+                os.open(final_evidence.lock_path, os.O_RDONLY),
+            ):
+                pytest.fail("An active collector must block publication.")
+        with pytest.raises(ValueError, match="lease has ended"):
+            final_evidence.check()
+    finally:
+        os.close(writer)
+
+
+def test_collector_lease_spans_all_rename_checks(final_evidence):
+    writer = os.open(final_evidence.lock_path, os.O_RDONLY)
+    try:
+        final_evidence.check()
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        final_evidence.check()
+        final_evidence.collector_scope.close()
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValueError, match="lease has ended"):
+            final_evidence.check()
+    finally:
+        os.close(writer)
+
+
+def test_collector_lease_rejects_replaced_lock(final_evidence):
+    path = final_evidence.lock_path
+    replacement = path.with_suffix(".replacement")
+    replacement.touch(mode=0o600)
+    os.replace(replacement, path)
+    with pytest.raises(ValueError, match="evidence location changed"):
+        final_evidence.check()
+
+
+def test_staged_receipt_cannot_be_the_original_file(final_evidence):
+    stage = final_evidence.staged_receipt.parent
+    lock = stage / desktop_evidence.SECURITY_LOCK
+    lock.touch(mode=0o600)
+    parent = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+    receipt = os.open(final_evidence.staged_receipt, os.O_RDONLY)
+    try:
+        identity = desktop_evidence._descriptor_identity(parent)
+        with desktop_evidence.desktop_collector_lease(
+            parent, identity, os.open(lock, os.O_RDONLY)
+        ) as lease:
+            with pytest.raises(ValueError, match="must be distinct files"):
+                desktop_evidence.desktop_final_verifier(
+                    final_evidence.records,
+                    final_evidence.preflight,
+                    parent,
+                    identity,
+                    receipt,
+                    final_evidence.prior_handle,
+                    stage,
+                    collector_lease=lease,
+                )
+    finally:
+        os.close(receipt)
+        os.close(parent)
 
 
 def test_staging_requires_exclusive_private_creation_and_live_scope(tmp_path):
@@ -410,7 +506,7 @@ def test_final_apis_reject_legacy_and_mismatched_preflight(final_evidence):
     legacy_preflight = replace(preflight, binding=legacy)
     records = [(root, producer, legacy, final_evidence.records[0][3])]
     with pytest.raises(ValueError, match="matching transition preflight"):
-        desktop_evidence.verify_desktop_publication_evidence(records, legacy_preflight)
+        desktop_evidence.verify_desktop_preliminary_evidence(records, legacy_preflight)
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.desktop_final_verifier(
             records,
@@ -420,9 +516,10 @@ def test_final_apis_reject_legacy_and_mismatched_preflight(final_evidence):
             -1,
             -1,
             root,
+            collector_lease=final_evidence.lease,
         )
     with pytest.raises(ValueError, match="verified producer and receipt"):
-        desktop_evidence.verify_desktop_publication_evidence(
+        desktop_evidence.verify_desktop_preliminary_evidence(
             final_evidence.records, None
         )
 
@@ -465,7 +562,7 @@ def test_actual_legacy_receipt_cannot_authorize_desktop_publication(final_eviden
     binding = legacy.binding()
     records = [(root, producer, binding, legacy.entries_by_full_name)]
     with pytest.raises(ValueError, match="matching transition preflight"):
-        desktop_evidence.verify_desktop_publication_evidence(
+        desktop_evidence.verify_desktop_preliminary_evidence(
             records, final_evidence.preflight
         )
     with pytest.raises(ValueError, match="matching transition preflight"):
@@ -477,4 +574,5 @@ def test_actual_legacy_receipt_cannot_authorize_desktop_publication(final_eviden
             -1,
             -1,
             root,
+            collector_lease=final_evidence.lease,
         )
