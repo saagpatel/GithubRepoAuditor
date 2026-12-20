@@ -405,6 +405,7 @@ def test_recovery_requires_original_stage_parent(
                 fingerprint=fingerprint,
                 digest=digest,
                 access=access,
+                destination_evidence=None,
             )
     assert (moved / stage.name).read_bytes() == b"backup"
     assert not Path("target").exists()
@@ -530,3 +531,127 @@ def test_tree_scan_refuses_directory_substituted_with_symlink(
         monkeypatch.setattr(os, "open", swap_then_open)
         with pytest.raises((OSError, ValueError)):
             refresh.validate_refresh_output_tree()
+
+
+def test_recovery_rejects_operator_edit_before_call(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    target = Path("target")
+    target.write_bytes(b"authorized")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        expected = refresh._bound_file_evidence(target)
+        stage = refresh.stage_refresh_bytes(target, b"backup")
+        fingerprint, digest = refresh.verified_stage_binding(stage)
+        access = refresh.publication_access_fingerprint(stage)
+        target.write_bytes(b"operator edit")
+        with pytest.raises(ValueError):
+            refresh.restore_verified_backup(
+                stage,
+                target,
+                fingerprint=fingerprint,
+                digest=digest,
+                access=access,
+                destination_evidence=expected,
+            )
+        assert target.read_bytes() == b"operator edit"
+        assert stage.read_bytes() == b"backup"
+
+
+@pytest.mark.parametrize(
+    "names", [("Result.json", "result.json"), ("café.json", "cafe\u0301.json")]
+)
+def test_group_rejects_filesystem_aliases_before_staging(
+    tmp_path, monkeypatch, replacement_backend, names
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError, match="Duplicate"):
+            refresh.publish_refresh_outputs([(Path(n), b"value", None) for n in names])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_history_snapshot_precedes_pin(tmp_path, monkeypatch, replacement_backend):
+    monkeypatch.chdir(tmp_path)
+    Path("history").mkdir()
+    Path("history/existing.md").write_bytes(b"original")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.guard_refresh_report_outputs():
+            Path("history/existing.md").write_bytes(b"operator edit")
+            with pytest.raises(ValueError, match="history children changed"):
+                with refresh.pin_refresh_history():
+                    pytest.fail("Changed history was accepted")
+    assert Path("history/existing.md").read_bytes() == b"operator edit"
+
+
+def test_known_input_size_is_bounded(tmp_path, monkeypatch, replacement_backend):
+    monkeypatch.chdir(tmp_path)
+    Path("source").write_bytes(b"oversized")
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises(ValueError):
+            refresh.publish_refresh_outputs(
+                [(Path("target"), b"value", None)],
+                expected_inputs={Path("source"): b"x"},
+            )
+    assert not Path("target").exists()
+
+
+def test_stage_registration_binds_creation_descriptor(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    original = refresh.stage_fingerprint
+    substituted = []
+
+    def substitute(path):
+        if not substituted:
+            replacement = Path("operator")
+            replacement.write_bytes(b"candidate")
+            replacement.chmod(0o644)
+            os.replace(replacement, path)
+            substituted.append(path)
+        return original(path)
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        monkeypatch.setattr(refresh, "stage_fingerprint", substitute)
+        with pytest.raises(ValueError, match="stage or destination changed"):
+            refresh.stage_refresh_bytes(Path("target"), b"candidate")
+    assert substituted[0].read_bytes() == b"candidate"
+    assert not Path("target").exists()
+
+
+def test_history_pin_does_not_recapture_after_comparison(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    Path("history").mkdir()
+    child = Path("history/existing.md")
+    child.write_bytes(b"original")
+    original = refresh._history_children
+    calls = []
+
+    def edit_after_comparison(fd):
+        result = original(fd)
+        calls.append(True)
+        if len(calls) == 2:
+            child.write_bytes(b"operator edit")
+        return result
+
+    monkeypatch.setattr(refresh, "_history_children", edit_after_comparison)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.guard_refresh_report_outputs():
+            with refresh.pin_refresh_history():
+                with pytest.raises(ValueError, match="destination changed"):
+                    refresh.verify_report_destination(child)
+
+
+def test_removed_history_is_not_recreated(tmp_path, monkeypatch, replacement_backend):
+    monkeypatch.chdir(tmp_path)
+    Path("history").mkdir()
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.guard_refresh_report_outputs():
+            Path("history").rmdir()
+            with pytest.raises(ValueError, match="history directory changed"):
+                with refresh.pin_refresh_history():
+                    pytest.fail("Removed history accepted")
+    assert not Path("history").exists()

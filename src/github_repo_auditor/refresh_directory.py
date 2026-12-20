@@ -8,6 +8,7 @@ import stat
 import hashlib
 import ctypes
 import sys
+import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -78,7 +79,7 @@ def guard_refresh_report_outputs(username: str | None = None):
         return
     from github_repo_auditor.bound_github import BoundOriginViolation
 
-    state = [False, None, {}, None, None]
+    state = [False, None, {}, None, None, {}]
     token = _REPORT_EFFECTS.set(state)
 
     def verify_ghas():
@@ -117,6 +118,24 @@ def guard_refresh_report_outputs(username: str | None = None):
         _REPORT_EFFECTS.reset(token)
 
 
+def _history_children(fd):
+    result = {}
+    for name in os.listdir(fd):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Bound history refuses linked or nonregular children.")
+        result[name] = [
+            info.st_dev,
+            info.st_ino,
+            info.st_uid,
+            info.st_gid,
+            info.st_mode,
+            info.st_nlink,
+            info.st_ctime_ns,
+        ]
+    return result
+
+
 def capture_report_destinations(*, history: bool = False) -> None:
     """Bind existing report destinations before discovery and analysis."""
     state = _REPORT_EFFECTS.get()
@@ -134,7 +153,12 @@ def capture_report_destinations(*, history: bool = False) -> None:
                 name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory[1]
             )
             try:
+                if not os.path.samestat(info, os.fstat(fd)):
+                    raise ValueError("Bound report history directory changed.")
                 state[3] = _descriptor_identity(fd)
+                state[5] = _history_children(fd)
+                for child, identity in state[5].items():
+                    state[2][Path("history") / child] = identity
             finally:
                 os.close(fd)
         if stat.S_ISREG(info.st_mode):
@@ -194,7 +218,7 @@ def verify_bound_report_input() -> None:
         return
     path, content = state[4]
     verify_report_destination(path)
-    if publication_read(path) != content:
+    if publication_read(path, max_bytes=len(content)) != content:
         raise ValueError("Bound report bytes changed before dependent publication.")
 
 
@@ -344,12 +368,15 @@ def pin_refresh_history():
         yield
         return
     require_refresh_directory()
+    state = _REPORT_EFFECTS.get()
     created = False
     try:
         fd = os.open(
             "history", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=output[1]
         )
     except FileNotFoundError:
+        if state is not None and state[3] is not None:
+            raise ValueError("Bound report history directory changed.") from None
         from github_repo_auditor.replacement_metadata import (
             require_private_access,
             require_verified_replacement_support,
@@ -376,9 +403,10 @@ def pin_refresh_history():
             or (not created and _descriptor_identity(fd) != state[3])
         ):
             raise ValueError("Bound report history directory changed.")
+        if state is not None and _history_children(fd) != state[5]:
+            raise ValueError("Bound report history children changed.")
         token = _HISTORY.set((fd, _descriptor_identity(fd)))
         require_refresh_history()
-        capture_report_destinations(history=True)
         yield
     finally:
         if token is not None:
@@ -737,11 +765,32 @@ def stage_refresh_bytes(
         os.fsync(fd)
         os.fsync(private_fd)
         verify_replacement_metadata(name, target_metadata, dir_fd=parent_fd)
+        info = os.fstat(fd)
+        created_identity = [
+            info.st_dev,
+            info.st_ino,
+            info.st_uid,
+            info.st_gid,
+            info.st_mode,
+            info.st_nlink,
+            info.st_ctime_ns,
+        ]
+        from github_repo_auditor.replacement_metadata import access_metadata_fingerprint
+
+        created_access = access_metadata_fingerprint(fd)
+        selected_metadata = (
+            source_metadata if metadata_source is not None else target_metadata
+        )
+        if selected_metadata is not None and created_access != selected_metadata.access:
+            raise ValueError("Created publication access controls changed.")
         fingerprint = stage_fingerprint(staged)
         source_evidence = _bound_file_evidence(staged)
         target_evidence = _bound_file_evidence(target)
         if (
             source_evidence is None
+            or source_evidence[0] != created_identity
+            or source_evidence[1] != created_access
+            or fingerprint[2:] != created_identity
             or source_evidence[2] != hashlib.sha256(content).hexdigest()
             or (list(target_metadata.identity) if target_metadata else None)
             != (target_evidence[0] if target_evidence else None)
@@ -838,12 +887,12 @@ def publication_key(path: Path):
     return parent.st_dev, parent.st_ino, name
 
 
-def capture_publication_binding(path: Path):
+def capture_publication_binding(path: Path, *, max_bytes: int | None = None):
     """Capture a pinned file's bytes, identity and access controls, including absence."""
     identity = publication_file_identity(path)
     if identity is None:
         return (None, None, None)
-    content = publication_read(path)
+    content = publication_read(path, max_bytes=max_bytes)
     access = publication_access_fingerprint(path)
     if publication_file_identity(path) != identity:
         raise ValueError("Publication input changed during observation.")
@@ -851,7 +900,17 @@ def capture_publication_binding(path: Path):
 
 
 def verify_publication_binding(path: Path, binding) -> None:
-    if capture_publication_binding(path) != binding:
+    identity, access, content = binding
+    if publication_file_identity(path) != identity:
+        raise ValueError("Publication input or output changed.")
+    if identity is None:
+        return
+    if (
+        content is None
+        or publication_read(path, max_bytes=len(content)) != content
+        or publication_access_fingerprint(path) != access
+        or publication_file_identity(path) != identity
+    ):
         raise ValueError("Publication input or output changed.")
 
 
@@ -865,10 +924,13 @@ def publish_refresh_outputs(
     if _REFRESH.get() is None:
         raise ValueError("A pinned refresh is required.")
     keyed_outputs = {}
+    comparison_keys = set()
     for target, content, metadata_source in outputs:
         key = publication_key(target)
-        if key in keyed_outputs:
+        comparison = (*key[:2], unicodedata.normalize("NFD", key[2]).casefold())
+        if key in keyed_outputs or comparison in comparison_keys:
             raise ValueError("Duplicate publication output.")
+        comparison_keys.add(comparison)
         keyed_outputs[key] = (target, content, metadata_source)
 
     def keyed_bindings(bindings):
@@ -885,7 +947,15 @@ def publish_refresh_outputs(
 
     def verify_inputs():
         for path, expected in inputs.values():
-            current = publication_read(path) if publication_exists(path) else None
+            if expected is None:
+                if publication_exists(path):
+                    raise ValueError("Refresh input changed before publication.")
+                continue
+            current = (
+                publication_read(path, max_bytes=len(expected))
+                if publication_exists(path)
+                else None
+            )
             if current != expected:
                 raise ValueError("Refresh input changed before publication.")
 
@@ -1304,19 +1374,25 @@ def publication_replace(
 
 
 def restore_verified_backup(
-    source: Path, target: Path, *, fingerprint, digest, access, verify_recovery=None
+    source: Path,
+    target: Path,
+    *,
+    fingerprint,
+    digest,
+    access,
+    destination_evidence,
+    verify_recovery=None,
 ):
     """Move a journal-verified backup without discarding an unverified target."""
     if _REFRESH.get() is None:
         raise ValueError("A pinned refresh is required for recovery.")
-    original = _bound_file_evidence(target)
     return _verified_file_replace(
         source,
         target,
         fingerprint=fingerprint,
         digest=digest,
         access=access,
-        destination_evidence=original,
+        destination_evidence=destination_evidence,
         verify_destination=verify_recovery,
     )
 
