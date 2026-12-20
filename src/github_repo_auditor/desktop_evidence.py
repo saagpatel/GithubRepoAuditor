@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -27,9 +28,17 @@ if TYPE_CHECKING:
 _SECURITY = GITHUB_SECURITY_RECEIPT_FILENAME
 
 
+@dataclass(frozen=True)
+class _DesktopPreflight:
+    root: Path
+    producer: ProducerEvidence
+    binding: SecurityCoverageReceiptBinding
+    staged_receipt: _StagedReceipt
+
+
 def _load_desktop_preflight(
     checkout: Path, receipt: _StagedReceipt, prior_truth: bytes
-) -> tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding]:
+) -> _DesktopPreflight:
     """Validate the single-use producer input and staged receipt before any command."""
     from datetime import datetime, timezone
 
@@ -71,23 +80,18 @@ def _load_desktop_preflight(
         prior_truth
     ).hexdigest() != loaded.transition.get("prior_truth_sha256"):
         raise ValueError("Desktop prior truth does not match the security receipt.")
-    return root, producer, binding
+    return _DesktopPreflight(root, producer, binding, receipt)
 
 
 def verify_desktop_publication_evidence(
     records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
-    preflight: tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding],
-    *,
-    staged_receipt: _StagedReceipt,
+    preflight: _DesktopPreflight,
 ) -> None:
     """Revalidate current producer and receipt at the final publication boundary."""
     from github_repo_auditor.producer_preflight import verify_evidence_still_current
 
     root, producer, binding, entries = _require_preflight(records, preflight)
-    verify_evidence_still_current(root, producer)
-    if not isinstance(staged_receipt, _StagedReceipt):
-        raise ValueError("Desktop publication requires a scoped staged receipt.")
-    with staged_receipt.verified_binding(binding) as loaded:
+    with preflight.staged_receipt.verified_binding(binding) as loaded:
         if (
             loaded.binding() != binding
             or loaded.receipt_state != "fresh"
@@ -95,19 +99,22 @@ def verify_desktop_publication_evidence(
             or loaded.entries_by_full_name != entries
         ):
             raise ValueError("Desktop security receipt evidence changed.")
+    verify_evidence_still_current(root, producer)
+    preflight.staged_receipt.check_named()
 
 
 def _require_preflight(records, preflight):
     """Require the publication record to match the bounded desktop preflight."""
     from github_repo_auditor.github_security_coverage import DEFAULT_MAX_COHORT_SIZE
 
-    if not preflight or len(records) != 1:
+    if not isinstance(preflight, _DesktopPreflight) or len(records) != 1:
         raise ValueError(
             "Desktop publication requires verified producer and receipt evidence."
         )
     root, producer, binding, entries = records[0]
     if (
-        (root, producer, binding) != preflight
+        (root, producer, binding)
+        != (preflight.root, preflight.producer, preflight.binding)
         or binding.receipt_state != "fresh"
         or binding.require_cohort_transition is not True
         or binding.max_cohort_size != DEFAULT_MAX_COHORT_SIZE
@@ -115,6 +122,7 @@ def _require_preflight(records, preflight):
         or binding.expected_producer_commit != producer.commit
     ):
         raise ValueError("Desktop publication requires matching transition preflight.")
+    preflight.staged_receipt.check_named()
     return root, producer, binding, entries
 
 
@@ -315,14 +323,12 @@ def desktop_staged_receipt(path: Path, content: bytes):
 
 def desktop_final_verifier(
     records: list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]],
-    preflight: tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding],
+    preflight: _DesktopPreflight,
     output_fd: int,
     identity: object,
     receipt_fd: int,
     prior_fd: int,
     selected: Path,
-    *,
-    staged_receipt: _StagedReceipt,
 ) -> Callable[[], None]:
     """Prepare the mandatory per-rename producer, receipt and location check."""
     from github_repo_auditor.github_security_coverage import (
@@ -331,10 +337,8 @@ def desktop_final_verifier(
     )
 
     root, producer, binding, entries = _require_preflight(records, preflight)
-    if (
-        not isinstance(staged_receipt, _StagedReceipt)
-        or str(staged_receipt.path) != binding.source_path
-    ):
+    staged_receipt = preflight.staged_receipt
+    if str(staged_receipt.path) != binding.source_path:
         raise ValueError("Desktop staged receipt does not match preflight.")
     # The producer consumes a private staged copy. Publication separately
     # asserts the original output receipt is still current. Bind each handle
@@ -389,7 +393,6 @@ def desktop_final_verifier(
         from github_repo_auditor.producer_preflight import verify_evidence_still_current
 
         # Called after the final input scan and journal sync, for every rename.
-        verify_evidence_still_current(root, producer)
         validated_at = _desktop_now()
         loaded = validate_security_coverage_receipt(
             payload,
@@ -417,6 +420,8 @@ def desktop_final_verifier(
         )
         if current_prior != prior_fingerprint or digest != prior_digest:
             raise ValueError("Desktop prior truth changed.")
+        # Producer state must be checked after all bulk receipt and prior reads.
+        verify_evidence_still_current(root, producer)
         staged_receipt.check_named()
         with _open_directory(selected) as current:
             if (

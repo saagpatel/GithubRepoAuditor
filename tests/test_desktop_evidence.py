@@ -92,11 +92,10 @@ def test_preflight_requires_exact_prior_and_canonical_producer(tmp_path, monkeyp
     with desktop_evidence.desktop_staged_receipt(
         stage / receipt.name, receipt.read_bytes()
     ) as staged:
-        root, observed, binding = desktop_evidence._load_desktop_preflight(
-            tmp_path, staged, prior
-        )
-        assert root == tmp_path and observed == producer
-        assert binding.require_cohort_transition and binding.receipt_state == "fresh"
+        preflight = desktop_evidence._load_desktop_preflight(tmp_path, staged, prior)
+        assert preflight.root == tmp_path and preflight.producer == producer
+        assert preflight.binding.require_cohort_transition
+        assert preflight.binding.receipt_state == "fresh"
         with pytest.raises(ValueError, match="prior truth does not match"):
             desktop_evidence._load_desktop_preflight(tmp_path, staged, b"changed")
         with pytest.raises(ValueError, match="canonical producer"):
@@ -150,7 +149,7 @@ def final_evidence(tmp_path, monkeypatch):
         desktop_evidence.desktop_staged_receipt(staged_receipt, data)
     )
     preflight = desktop_evidence._load_desktop_preflight(tmp_path, staged, prior_bytes)
-    binding = preflight[2]
+    binding = preflight.binding
     clock = [produced + timedelta(hours=1, seconds=-1)]
     loaded = validate_security_coverage_receipt(
         json.loads(data),
@@ -170,7 +169,7 @@ def final_evidence(tmp_path, monkeypatch):
     identity = desktop_evidence._descriptor_identity(parent)
     monkeypatch.setattr(desktop_evidence, "_desktop_now", lambda: clock[0])
 
-    def make_check(receipt_fd=handle, staged_receipt=staged):
+    def make_check(receipt_fd=handle):
         return desktop_evidence.desktop_final_verifier(
             records,
             preflight,
@@ -179,7 +178,6 @@ def final_evidence(tmp_path, monkeypatch):
             receipt_fd,
             prior_handle,
             output.resolve(),
-            staged_receipt=staged_receipt,
         )
 
     try:
@@ -190,6 +188,7 @@ def final_evidence(tmp_path, monkeypatch):
             receipt=receipt,
             staged_receipt=staged_receipt,
             staged=staged,
+            scope=scope,
             output=output,
             prior_handle=prior_handle,
             prior=prior,
@@ -206,9 +205,7 @@ def final_evidence(tmp_path, monkeypatch):
 def test_final_checks_producer_and_receipt_fingerprint(final_evidence, monkeypatch):
     check = final_evidence.check
     desktop_evidence.verify_desktop_publication_evidence(
-        final_evidence.records,
-        final_evidence.preflight,
-        staged_receipt=final_evidence.staged,
+        final_evidence.records, final_evidence.preflight
     )
     check()
 
@@ -291,18 +288,50 @@ def test_staged_and_publication_locations_are_independently_bound(final_evidence
     staged = final_evidence.staged_receipt
     receipt = final_evidence.receipt
     assert staged.read_bytes() == receipt.read_bytes()
-    # Identical content in the wrong directory cannot stand in for the source.
-    wrong_handle = os.open(receipt, os.O_RDONLY)
-    try:
-        with pytest.raises(ValueError, match="does not match preflight"):
-            final_evidence.make_check(staged_receipt=wrong_handle)
-    finally:
-        os.close(wrong_handle)
     replacement = staged.with_suffix(".replacement")
     replacement.write_bytes(staged.read_bytes())
     os.replace(replacement, staged)
     with pytest.raises(ValueError, match="evidence location changed"):
         final_evidence.check()
+
+
+def test_recreated_staged_scope_cannot_replace_original_preflight(final_evidence):
+    path = final_evidence.staged_receipt
+    data = path.read_bytes()
+    final_evidence.scope.close()
+    path.unlink()
+    with desktop_evidence.desktop_staged_receipt(path, data):
+        with pytest.raises(ValueError, match="scope has ended"):
+            desktop_evidence.verify_desktop_publication_evidence(
+                final_evidence.records, final_evidence.preflight
+            )
+        with pytest.raises(ValueError, match="scope has ended"):
+            final_evidence.make_check()
+        with pytest.raises(ValueError, match="scope has ended"):
+            final_evidence.check()
+
+
+def test_producer_change_during_prior_read_is_rejected(final_evidence, monkeypatch):
+    pread = os.pread
+    changed = False
+
+    def change_during_read(fd, size, offset):
+        nonlocal changed
+        if fd == final_evidence.prior_handle:
+            changed = True
+        return pread(fd, size, offset)
+
+    def verify_producer(*_):
+        if changed:
+            raise ValueError("Producer changed during prior read")
+
+    monkeypatch.setattr(os, "pread", change_during_read)
+    monkeypatch.setattr(
+        producer_preflight, "verify_evidence_still_current", verify_producer
+    )
+    with pytest.raises(ValueError, match="Producer changed during prior read"):
+        final_evidence.check()
+    assert changed
 
 
 def test_staging_requires_exclusive_private_creation_and_live_scope(tmp_path):
@@ -345,8 +374,10 @@ def test_scoped_load_does_not_open_the_staged_filename(final_evidence, monkeypat
         return original_open(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", reject_named_file)
-    with final_evidence.staged.verified_binding(final_evidence.preflight[2]) as loaded:
-        assert loaded.binding() == final_evidence.preflight[2]
+    with final_evidence.staged.verified_binding(
+        final_evidence.preflight.binding
+    ) as loaded:
+        assert loaded.binding() == final_evidence.preflight.binding
 
 
 def test_output_directory_moved_during_prior_read_is_rejected(
@@ -373,29 +404,26 @@ def test_output_directory_moved_during_prior_read_is_rejected(
 def test_final_apis_reject_legacy_and_mismatched_preflight(final_evidence):
     from dataclasses import replace
 
-    root, producer, binding = final_evidence.preflight
+    preflight = final_evidence.preflight
+    root, producer, binding = preflight.root, preflight.producer, preflight.binding
     legacy = replace(binding, require_cohort_transition=False)
+    legacy_preflight = replace(preflight, binding=legacy)
     records = [(root, producer, legacy, final_evidence.records[0][3])]
     with pytest.raises(ValueError, match="matching transition preflight"):
-        desktop_evidence.verify_desktop_publication_evidence(
-            records, (root, producer, legacy), staged_receipt=None
-        )
+        desktop_evidence.verify_desktop_publication_evidence(records, legacy_preflight)
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.desktop_final_verifier(
             records,
-            (root, producer, legacy),
+            legacy_preflight,
             -1,
             None,
             -1,
             -1,
             root,
-            staged_receipt=None,
         )
-    with pytest.raises(ValueError, match="matching transition preflight"):
+    with pytest.raises(ValueError, match="verified producer and receipt"):
         desktop_evidence.verify_desktop_publication_evidence(
-            final_evidence.records,
-            (root / "other", producer, binding),
-            staged_receipt=None,
+            final_evidence.records, None
         )
 
 
@@ -406,7 +434,7 @@ def test_actual_legacy_receipt_cannot_authorize_desktop_publication(final_eviden
         write_security_coverage_receipt,
     )
 
-    root, producer, _ = final_evidence.preflight
+    root, producer = final_evidence.preflight.root, final_evidence.preflight.producer
     receipt = root / "legacy.json"
     payload = collect_security_coverage(
         {
@@ -438,16 +466,15 @@ def test_actual_legacy_receipt_cannot_authorize_desktop_publication(final_eviden
     records = [(root, producer, binding, legacy.entries_by_full_name)]
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.verify_desktop_publication_evidence(
-            records, (root, producer, binding), staged_receipt=None
+            records, final_evidence.preflight
         )
     with pytest.raises(ValueError, match="matching transition preflight"):
         desktop_evidence.desktop_final_verifier(
             records,
-            (root, producer, binding),
+            final_evidence.preflight,
             -1,
             None,
             -1,
             -1,
             root,
-            staged_receipt=None,
         )
