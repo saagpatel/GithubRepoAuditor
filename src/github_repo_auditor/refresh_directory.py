@@ -581,6 +581,22 @@ def _pin_unbound_parent(path: Path):
         os.close(fd)
 
 
+@contextmanager
+def _lock_unbound_text_home():
+    """Serialize in-place writes with bound retention, even before vault creation."""
+    home = _retention_home()
+    if not home.is_absolute() or home.resolve(strict=True) != home:
+        raise ValueError("Private retention requires a canonical home.")
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(fd), os.stat(home, follow_symlinks=False)):
+            raise ValueError("Private retention home changed.")
+        yield
+    finally:
+        os.close(fd)
+
+
 def _retention_vault():
     """Pin the fixed private vault. Never follow links or adopt a changed root."""
     from github_repo_auditor.replacement_metadata import (
@@ -611,6 +627,13 @@ def _retention_vault():
 
     home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        if "fd" not in state:
+            # The home inode is the common lock anchor before the vault exists.
+            fcntl.flock(home_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(
+            os.fstat(home_fd), os.stat(home, follow_symlinks=False)
+        ):
+            raise ValueError("Private retention home changed.")
         require_replacement_mount(home_fd)
         require_private_access(home_fd, directory=True, parent=True)
         home_ancestors = _physical_directory_ancestors(home_fd)
@@ -1121,12 +1144,23 @@ def _record_target_path(record: dict) -> Path:
     workspace = _WORKSPACE.get()
     history = _HISTORY.get()
     identity = record["target_parent_identity"]
-    if workspace is not None and _descriptor_identity(workspace[1]) == identity:
-        return workspace[0] / path.name
-    if output is not None and _descriptor_identity(output[1]) == identity:
-        return Path(path.name)
-    if history is not None and _descriptor_identity(history[0]) == identity:
-        return Path("history") / path.name
+    candidates = []
+    if output is not None:
+        if history is not None and path.parent == output[0] / "history":
+            candidates.append(Path("history") / path.name)
+        if path.parent == output[0]:
+            candidates.append(Path(path.name))
+    if workspace is not None and path.parent == workspace[0]:
+        candidates.append(workspace[0] / path.name)
+    for candidate in candidates:
+        if _absolute_publication_path(candidate) != path:
+            continue
+        try:
+            _, fd = publication_location(candidate)
+        except ValueError:
+            continue
+        if fd is not None and _descriptor_identity(fd) == identity:
+            return candidate
     return path
 
 
@@ -1835,6 +1869,7 @@ def stage_refresh_bytes(
         copy_replacement_metadata,
         verify_replacement_metadata,
         access_metadata_fingerprint,
+        require_writable_regular_file,
     )
 
     require_verified_replacement_support()
@@ -1845,6 +1880,16 @@ def stage_refresh_bytes(
     publication_exists(target)
     verify_report_destination(target)
     destination = _bound_file_evidence(target)
+    for path in ([target] if destination is not None else []) + (
+        [metadata_source] if metadata_source is not None else []
+    ):
+        source_name, source_fd = publication_location(path)
+        if source_fd is None or not isinstance(source_name, str):
+            raise ValueError("A pinned publication directory is required.")
+        info = os.stat(source_name, dir_fd=source_fd, follow_symlinks=False)
+        if not info.st_mode & stat.S_IWUSR:
+            raise PermissionError("Publication metadata source is read-only.")
+        require_writable_regular_file(source_name, dir_fd=source_fd)
     target_size, target_metadata_size = (
         _retained_path_sizes(target) if destination else (0, 0)
     )
@@ -1946,7 +1991,7 @@ def write_refresh_text(path: Path, content: str) -> None:
     if _REFRESH.get() is None:
         # Resolve a normal text destination's symlink before pinning its parent.
         resolved = path.resolve(strict=False)
-        with _pin_unbound_parent(resolved) as parent_fd:
+        with _lock_unbound_text_home(), _pin_unbound_parent(resolved) as parent_fd:
             fd = os.open(
                 resolved.name,
                 os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,

@@ -2192,3 +2192,134 @@ def test_unbound_unlink_propagates_nonmissing_os_errors(
     with pytest.raises(PermissionError, match="operation failed"):
         refresh.publication_unlink(existing)
     assert existing.read_bytes() == b"contents"
+
+
+@pytest.mark.parametrize("existing_vault", [False, True])
+def test_unbound_write_serializes_before_bound_retirement(
+    tmp_path, monkeypatch, replacement_backend, existing_vault
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    monkeypatch.chdir(tmp_path)
+    target = Path("target").absolute()
+    target.write_bytes(b"original")
+    if existing_vault:
+        with refresh.pin_refresh_directory(identity(tmp_path)):
+            refresh.stage_refresh_bytes(Path("other"), b"other")
+    else:
+        assert not vault().exists()
+    checked, proceed = Event(), Event()
+    guard = refresh._guard_unbound_retention_target
+
+    def pause_after_check(parent_fd, name, **kwargs):
+        guard(parent_fd, name, **kwargs)
+        if kwargs.get("leaf_fd") is not None:
+            checked.set()
+            if not proceed.wait(10):
+                raise TimeoutError("writer was not released")
+
+    monkeypatch.setattr(refresh, "_guard_unbound_retention_target", pause_after_check)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(refresh.write_refresh_text, target, "updated")
+        try:
+            assert checked.wait(10)
+            with refresh.pin_refresh_directory(identity(tmp_path)):
+                evidence = refresh._bound_file_evidence(target)
+                with pytest.raises(BlockingIOError):
+                    refresh.retire_verified_publication(
+                        target,
+                        identity=evidence[0],
+                        access=evidence[1],
+                        digest=evidence[2],
+                    )
+            assert target.read_bytes() == b"original"
+            if not existing_vault:
+                assert not vault().exists()
+        finally:
+            proceed.set()
+        writer.result(timeout=10)
+    assert target.read_bytes() == b"updated"
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(target)
+        refresh.retire_verified_publication(
+            target, identity=evidence[0], access=evidence[1], digest=evidence[2]
+        )
+    assert any(path.read_bytes() == b"updated" for path in vault().glob("*/payload"))
+
+
+def test_bound_retirement_blocks_unbound_write_until_pin_closes(
+    tmp_path, monkeypatch, replacement_backend
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.chdir(tmp_path)
+    target = Path("target").absolute()
+    target.write_bytes(b"original")
+    assert not vault().exists()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with refresh.pin_refresh_directory(identity(tmp_path)):
+            evidence = refresh._bound_file_evidence(target)
+            refresh.retire_verified_publication(
+                target, identity=evidence[0], access=evidence[1], digest=evidence[2]
+            )
+            writer = pool.submit(refresh.write_refresh_text, target, "updated")
+            with pytest.raises(BlockingIOError):
+                writer.result(timeout=10)
+            assert not target.exists()
+            assert next(vault().glob("*/payload")).read_bytes() == b"original"
+        pool.submit(refresh.write_refresh_text, target, "updated").result(timeout=10)
+    assert target.read_bytes() == b"updated"
+    assert next(vault().glob("*/payload")).read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("read_only", ["target", "metadata"])
+def test_read_only_metadata_is_rejected_before_slot_allocation(
+    tmp_path, monkeypatch, replacement_backend, read_only
+):
+    monkeypatch.chdir(tmp_path)
+    target, source = Path("target"), Path("metadata")
+    target.write_bytes(b"old")
+    source.write_bytes(b"metadata")
+    (target if read_only == "target" else source).chmod(0o444)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with pytest.raises((PermissionError, OSError)):
+            refresh.stage_refresh_bytes(
+                target,
+                b"new",
+                metadata_source=source if read_only == "metadata" else None,
+            )
+        assert not vault().exists() or not list(vault().iterdir())
+        stage = refresh.stage_refresh_bytes(Path("other"), b"other")
+        refresh.publication_replace(stage, Path("other"))
+    assert target.read_bytes() == b"old"
+    assert Path("other").read_bytes() == b"other"
+
+
+def test_history_spelling_wins_when_workspace_is_history(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / "history"
+    workspace.mkdir()
+    target = Path("history/daily.md")
+    target.write_bytes(b"old")
+
+    def interrupt(_source):
+        raise OSError("completion interrupted")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.pin_refresh_history(), refresh.pin_refresh_workspace(workspace):
+            stage = refresh.stage_refresh_bytes(target, b"new")
+            with monkeypatch.context() as patch:
+                patch.setattr(refresh, "_complete_retention", interrupt)
+                with pytest.raises(refresh.RefreshOutputUncertain):
+                    refresh.publication_replace(stage, target)
+            refresh.finalize_retained_slot(
+                refresh.retained_slot_id(stage),
+                target=target,
+                role="stage",
+                verify_authority=lambda: None,
+            )
+    assert target.read_bytes() == b"new"
+    assert stage.read_bytes() == b"old"
