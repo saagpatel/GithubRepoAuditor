@@ -47,6 +47,7 @@ class _ScopeLease:
     thread: threading.Thread
     task: object
     ancestor: _ScopeLease | None
+    token: object = None
     active: bool = True
 
 
@@ -72,6 +73,11 @@ def _current_lease():
         ):
             raise ValueError("Expired or foreign refresh scope.")
         current = current.ancestor
+    if lease is not None:
+        # Tokens belong to the exact Context that created them. A copied
+        # Context can share the lease object but cannot reset this token.
+        _LEASE.reset(lease.token)
+        lease.token = _LEASE.set(lease)
     return lease
 
 
@@ -86,29 +92,33 @@ class _OwnedScope:
     def __init__(self, manager):
         self.manager = manager
         self.lease = None
-        self.token = None
+        self.state = "new"
 
     def __enter__(self):
+        if self.state != "new":
+            raise ValueError("Refresh scope is single-use.")
         ancestor = _current_lease()
+        self.state = "entering"
         self.lease = _ScopeLease(
             os.getpid(), threading.current_thread(), _task(), ancestor
         )
-        self.token = _LEASE.set(self.lease)
+        self.lease.token = _LEASE.set(self.lease)
         try:
-            return self.manager.__enter__()
+            value = self.manager.__enter__()
         except BaseException:
-            _LEASE.reset(self.token)
+            _LEASE.reset(self.lease.token)
             self.lease.active = False
+            self.state = "closed"
             raise
+        self.state = "entered"
+        return value
 
     def __exit__(self, exc_type, exc, traceback):
-        if _current_lease() is not self.lease:
+        if self.state != "entered" or _current_lease() is not self.lease:
             raise ValueError("Expired or foreign refresh scope.")
-        # Reset first so a copied context cannot close the owner's manager.
-        # The owner resumes its ancestor for cleanup, while copies retain
-        # the invalidated lease.
-        _LEASE.reset(self.token)
+        _LEASE.reset(self.lease.token)
         self.lease.active = False
+        self.state = "closed"
         return self.manager.__exit__(exc_type, exc, traceback)
 
 
@@ -490,14 +500,17 @@ def pin_refresh_history():
 
         require_verified_replacement_support()
         require_private_access(output[1], directory=True, parent=True)
-        try:
-            os.mkdir("history", 0o700, dir_fd=output[1])
-            created = True
-            mark_refresh_report_outputs_started()
-        except FileExistsError:
-            # The subsequent no-follow directory open verifies the existing entry.
-            pass
-        os.fsync(output[1])
+        with _lock_unbound_text_home():
+            _guard_pinned_pending_target(Path("history"), output[1])
+            require_refresh_directory()
+            try:
+                os.mkdir("history", 0o700, dir_fd=output[1])
+                created = True
+                mark_refresh_report_outputs_started()
+            except FileExistsError:
+                # The subsequent no-follow directory open verifies the existing entry.
+                pass
+            os.fsync(output[1])
         fd = os.open(
             "history", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=output[1]
         )
@@ -730,6 +743,17 @@ def _lock_unbound_text_home():
             raise ValueError("Private retention home changed.")
         yield
         return
+    vault = _scope_get(_VAULT)
+    if vault is not None and "home_fd" in vault:
+        fd = vault["home_fd"]
+        if not os.path.samestat(os.fstat(fd), os.stat(home, follow_symlinks=False)):
+            raise ValueError("Private retention home changed.")
+        token = _HOME_LOCK.set(fd)
+        try:
+            yield
+        finally:
+            _HOME_LOCK.reset(token)
+        return
     fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -757,6 +781,28 @@ def _guard_unbound_pending_target(path: Path, parent_fd: int) -> None:
     with _pin_detached_text_output(parent, parent_fd, inspection=True):
         _retention_vault(require_existing=True)
         _require_target_unencumbered(Path(path.name))
+
+
+def _guard_pinned_pending_target(path: Path, parent_fd: int) -> None:
+    """Inspect an already pinned output without creating or adopting a vault."""
+    home_fd = _scope_get(_HOME_LOCK)
+    if home_fd is None:
+        raise ValueError("The retention home lock is required.")
+    _guard_unbound_retention_target(parent_fd, path.name)
+    try:
+        os.stat(".ghra-private-retention", dir_fd=home_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    state = _scope_get(_VAULT)
+    if state is None:
+        raise ValueError("A pinned refresh is required for retention inspection.")
+    previous = state.get("inspection", False)
+    state["inspection"] = True
+    try:
+        _retention_vault(require_existing=True)
+        _require_target_unencumbered(path)
+    finally:
+        state["inspection"] = previous
 
 
 def _retention_vault(*, require_existing=False):
@@ -799,6 +845,9 @@ def _retention_vault(*, require_existing=False):
                 fcntl.flock(home_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             elif not os.path.samestat(os.fstat(held), os.fstat(home_fd)):
                 raise ValueError("Private retention home changed.")
+            else:
+                # Keep the shared lock alive for the entire vault lifetime.
+                os.dup2(held, home_fd, inheritable=False)
         if not os.path.samestat(
             os.fstat(home_fd), os.stat(home, follow_symlinks=False)
         ):
@@ -2592,7 +2641,9 @@ def _verify_published_slot(source: Path, displaced) -> None:
     resolve_retained_slot(retained_slot_id(source), target=None, role="stage")
 
 
-def replace_refresh_and_sync(staged: Path, path: Path) -> tuple[list[int], str]:
+def replace_refresh_and_sync(
+    staged: Path, path: Path, *, verify_authority=None
+) -> tuple[list[int], str]:
     """Publish a staged output, classifying failures after replacement."""
     bindings = _scope_get(_STAGED)
     if (
@@ -2607,7 +2658,7 @@ def replace_refresh_and_sync(staged: Path, path: Path) -> tuple[list[int], str]:
     digest = bindings[staged][-1]
     replaced = False
     try:
-        binding = publication_replace(staged, path)
+        binding = publication_replace(staged, path, verify_authority=verify_authority)
         replaced = True
         if binding is None:
             raise ValueError("Bound publication did not return a verified binding.")
@@ -2714,6 +2765,12 @@ def publish_refresh_outputs(
 
     inputs = keyed_bindings(expected_inputs)
     destinations = keyed_bindings(expected_destinations)
+    for key, (target, _, _) in keyed_outputs.items():
+        if key not in destinations:
+            destinations[key] = (
+                target,
+                capture_publication_binding(target, max_bytes=RETENTION_MAX_BYTES),
+            )
 
     def verify_inputs():
         for path, expected in inputs.values():
@@ -2737,6 +2794,15 @@ def publish_refresh_outputs(
     published = False
     installed = []
     published_slots = []
+
+    def verify_authority():
+        verify_inputs()
+        verify_destinations()
+        for target, binding in installed:
+            verify_publication_binding(target, binding)
+        for source, displaced in published_slots:
+            _verify_published_slot(source, displaced)
+
     try:
         verify_inputs()
         verify_destinations()
@@ -2754,7 +2820,9 @@ def publish_refresh_outputs(
             verify_destinations()
             target, content, _ = keyed_outputs[key]
             displaced = _scope_get(_STAGE_EVIDENCE)[source][1]
-            identity, access = replace_refresh_and_sync(source, target)
+            identity, access = replace_refresh_and_sync(
+                source, target, verify_authority=verify_authority
+            )
             published_slots.append((source, displaced))
             published = True
             installed.append((target, (identity, access, content)))
@@ -3290,6 +3358,7 @@ def _replace_unbound_publication(source: Path, target: Path) -> None:
                         digest=source_evidence[2],
                         verify_authority=verify_installed,
                     )
+                    _verify_requested_parent(target, target_path, target_fd)
                     if binding is None or _bound_file_evidence(target_name) != (
                         binding[0],
                         binding[1],

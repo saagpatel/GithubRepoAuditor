@@ -299,8 +299,8 @@ def test_post_replace_uncertainty_survives_cleanup_failure(
     replace = refresh.publication_replace
     cleanup_calls = []
 
-    def uncertain(source, target):
-        replace(source, target)
+    def uncertain(source, target, **kwargs):
+        replace(source, target, **kwargs)
         raise refresh.RefreshOutputUncertain("installed readback failed")
 
     def cleanup_failure(path):
@@ -3050,3 +3050,142 @@ def test_copied_context_cannot_close_owner_scope(
         assert refresh.refresh_directory() is not None
     with pytest.raises(ValueError, match="Expired or foreign"):
         same_thread.run(refresh.refresh_directory)
+
+
+def test_history_creation_respects_pending_retirement(
+    tmp_path, monkeypatch, replacement_backend
+):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    history = Path("history")
+    history.write_bytes(b"original")
+
+    def interrupt(_source):
+        raise OSError("completion interrupted")
+
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        evidence = refresh._bound_file_evidence(history)
+        with monkeypatch.context() as patch:
+            patch.setattr(refresh, "_complete_retention", interrupt)
+            with pytest.raises(refresh.RefreshOutputUncertain):
+                refresh.retire_verified_publication(
+                    history,
+                    identity=evidence[0],
+                    access=evidence[1],
+                    digest=evidence[2],
+                )
+        assert not history.exists()
+        with pytest.raises(ValueError, match="earlier publication"):
+            with refresh.pin_refresh_history():
+                pytest.fail("Pending history was recreated")
+        assert not history.exists()
+        record = json.loads(next(vault().glob("*/record.json")).read_text())
+        refresh.finalize_retained_slot(
+            record["slot"],
+            target=history,
+            role="retirement",
+            verify_authority=lambda: None,
+        )
+        with refresh.pin_refresh_history():
+            assert history.is_dir()
+
+
+def test_history_creation_does_not_create_a_vault(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        with refresh.pin_refresh_history():
+            assert Path("history").is_dir()
+    assert not vault().exists()
+
+
+@pytest.mark.parametrize("change", ["input", "outstanding", "installed"])
+def test_group_rechecks_all_authority_at_rename(
+    tmp_path, monkeypatch, replacement_backend, change
+):
+    monkeypatch.chdir(tmp_path)
+    first, second, input_path = (Path(n) for n in ("first", "second", "input"))
+    input_path.write_bytes(b"input")
+    record_intent = refresh._record_retention_intent
+    count = []
+
+    def change_during_intent(*args, **kwargs):
+        result = record_intent(*args, **kwargs)
+        count.append(True)
+        if len(count) == (2 if change == "installed" else 1):
+            {"input": input_path, "outstanding": second, "installed": first}[
+                change
+            ].write_bytes(b"operator")
+        return result
+
+    monkeypatch.setattr(refresh, "_record_retention_intent", change_during_intent)
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        error = refresh.RefreshOutputUncertain if change == "installed" else ValueError
+        with pytest.raises(error):
+            refresh.publish_refresh_outputs(
+                [(first, b"first", None), (second, b"second", None)],
+                expected_inputs={input_path: b"input"},
+            )
+    if change == "installed":
+        assert first.read_bytes() == b"operator"
+        assert not second.exists()
+    elif change == "outstanding":
+        assert not first.exists()
+        assert second.read_bytes() == b"operator"
+    else:
+        assert not first.exists() and not second.exists()
+        assert input_path.read_bytes() == b"operator"
+
+
+def test_same_task_copied_context_cannot_access_or_reenter_scope(
+    tmp_path, monkeypatch, replacement_backend
+):
+    from contextvars import copy_context
+
+    monkeypatch.chdir(tmp_path)
+    scope = refresh.pin_refresh_directory(identity(tmp_path))
+    with scope:
+        copied = copy_context()
+        with refresh.guard_refresh_report_outputs():
+            with pytest.raises(ValueError):
+                copied.run(refresh.refresh_directory)
+            with pytest.raises(ValueError, match="single-use"):
+                scope.__enter__()
+            assert refresh.refresh_directory() is not None
+    with pytest.raises(ValueError, match="single-use"):
+        scope.__enter__()
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        assert refresh.refresh_directory() is not None
+
+
+def test_group_updates_overlapping_history_input_after_publication(
+    tmp_path, monkeypatch, replacement_backend
+):
+    monkeypatch.chdir(tmp_path)
+    Path("history").mkdir()
+    index = Path("history/index.md")
+    index.write_bytes(b"old index")
+    report = Path("report.md")
+    with (
+        refresh.pin_refresh_directory(identity(tmp_path)),
+        refresh.pin_refresh_history(),
+    ):
+        refresh.publish_refresh_outputs(
+            [(index, b"new index", None), (report, b"report", None)],
+            expected_inputs={index: b"old index"},
+        )
+    assert index.read_bytes() == b"new index"
+    assert report.read_bytes() == b"report"
+
+
+def test_failed_scope_entry_is_single_use(tmp_path, monkeypatch, replacement_backend):
+    monkeypatch.chdir(tmp_path)
+    scope = refresh.pin_refresh_directory("invalid")
+    with pytest.raises(ValueError):
+        scope.__enter__()
+    with pytest.raises(ValueError, match="single-use"):
+        scope.__enter__()
+    with refresh.pin_refresh_directory(identity(tmp_path)):
+        assert refresh.refresh_directory() is not None
