@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import re
 
+from github_repo_auditor.strict_json import load_unique_json
+
 
 @dataclass(frozen=True)
 class DesktopStageResult:
@@ -28,7 +30,7 @@ class VerifiedGhasInput:
 
     def data(self) -> dict:
         """Decode the verified bytes without reopening the report."""
-        return json.loads(self.content)
+        return load_unique_json(self.content)
 
 
 def build_audit_inventory(repos, errors) -> frozenset[tuple[str, str]]:
@@ -117,8 +119,9 @@ def require_complete_ghas(data: object, report: dict) -> None:
         ):
             raise ValueError("Desktop GHAS counts and detail do not agree.")
         for detail in details:
-            if detail.get("ghsa_id") is not None and not isinstance(
-                detail["ghsa_id"], str
+            ghsa_id = detail.get("ghsa_id")
+            if ghsa_id is not None and (
+                not isinstance(ghsa_id, str) or ghsa_id != ghsa_id.strip()
             ):
                 raise ValueError("Desktop GHAS advisory ID is invalid.")
             if detail["severity"] not in {"critical", "high"}:
@@ -229,8 +232,8 @@ def validate_stage_result(
             )
         try:
             ghas_bytes = ghas[0].read_bytes()
-            data = json.loads(ghas_bytes)
-            report = json.loads(reports[0].read_bytes())
+            data = load_unique_json(ghas_bytes)
+            report = load_unique_json(reports[0].read_bytes())
         except (ValueError, OSError) as error:
             raise ValueError("Desktop report produced invalid data.") from error
         if (
@@ -275,10 +278,10 @@ def validate_stage_result(
                 "Desktop burndown stage did not produce its required outputs."
             )
         try:
-            data = json.loads(outputs[0].read_bytes())
+            data = load_unique_json(outputs[0].read_bytes())
         except (ValueError, OSError) as error:
             raise ValueError("Desktop burndown produced invalid output.") from error
-        expected_json = json.loads(json.dumps(expected.to_dict()))
+        expected_json = load_unique_json(json.dumps(expected.to_dict()))
         if json.dumps(data, sort_keys=True) != json.dumps(
             expected_json, sort_keys=True
         ) or markdown[0].read_bytes() != render_burndown_markdown(expected).encode(
@@ -307,9 +310,15 @@ def validate_stage_result(
         raise ValueError("Desktop truth stage did not produce its required outputs.")
     try:
         latest_bytes = (stage / required[0]).read_bytes()
-        truth = json.loads(latest_bytes)
+        truth = load_unique_json(latest_bytes)
     except (ValueError, OSError) as error:
         raise ValueError("Desktop truth has an invalid generated_at.") from error
+    try:
+        registry = load_unique_json((stage / "project-registry.json").read_bytes())
+    except (ValueError, OSError) as error:
+        raise ValueError("Desktop truth produced an invalid registry.") from error
+    if not isinstance(registry, dict):
+        raise ValueError("Desktop truth produced an invalid registry.")
     generated = _generated_at(truth, label="truth").astimezone(timezone.utc)
     expected_name = f"portfolio-truth-{generated.strftime('%Y-%m-%dT%H%M%SZ')}.json"
     snapshots = [

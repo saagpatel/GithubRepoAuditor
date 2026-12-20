@@ -142,6 +142,64 @@ def test_advisory_id_fallback_remains_supported(identifier):
     assert build_security_burndown(data).distinct_advisories == 1
 
 
+@pytest.mark.parametrize("identifier", [" ", " GHSA-synthetic", "GHSA-synthetic "])
+def test_whitespace_advisory_ids_cannot_collapse_different_packages(identifier):
+    data = ghas_for("Alpha")
+    data["Alpha"]["dependabot"]["high"] = 2
+    data["Alpha"]["dependabot_details"] = [
+        {
+            "severity": "high",
+            "scope": "runtime",
+            "package": package,
+            "ecosystem": "pip",
+            "first_patched_version": "2.0",
+            "first_patched_version_status": "available",
+            "ghsa_id": identifier,
+        }
+        for package in ("first", "second")
+    ]
+    with pytest.raises(ValueError, match="advisory ID"):
+        require_complete_ghas(data, report_for("Alpha"))
+
+
+def test_report_rejects_duplicate_nested_ghas_counts(tmp_path):
+    before = stage_files(tmp_path)
+    write_report(tmp_path, report_for("Alpha"), ghas_for("Alpha"))
+    ghas = tmp_path / "ghas-alerts-example-2026-01-01.json"
+    ghas.write_text(
+        ghas.read_text().replace('"critical": 0', '"critical": 7, "critical": 0')
+    )
+    with pytest.raises(ValueError, match="invalid data") as error:
+        validate_stage_result(
+            "report",
+            tmp_path,
+            "example",
+            before,
+            build_audit_inventory([repo("Alpha")], []),
+        )
+    assert "duplicate keys" in str(error.value.__cause__)
+
+
+def test_report_rejects_duplicate_nested_audit_fields(tmp_path):
+    before = stage_files(tmp_path)
+    write_report(tmp_path, report_for("Alpha"), ghas_for("Alpha"))
+    report = tmp_path / "audit-report-example-2026-01-01.json"
+    report.write_text(
+        report.read_text().replace(
+            '"name": "Alpha"', '"name": "Other", "name": "Alpha"'
+        )
+    )
+    with pytest.raises(ValueError, match="invalid data") as error:
+        validate_stage_result(
+            "report",
+            tmp_path,
+            "example",
+            before,
+            build_audit_inventory([repo("Alpha")], []),
+        )
+    assert "duplicate keys" in str(error.value.__cause__)
+
+
 def test_report_filenames_follow_real_producer_date(tmp_path):
     from github_repo_auditor.app.run_audit import _date_str as ghas_date
     from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
@@ -299,6 +357,14 @@ def test_burndown_matches_real_handler_and_rejects_missing_alert(tmp_path):
     json_path = tmp_path / result.outputs[0]
     md_path = tmp_path / result.outputs[1]
     correct = json_path.read_bytes()
+    json_path.write_bytes(
+        correct.replace(b'"entries": [', b'"entries": [], "entries": [')
+    )
+    with pytest.raises(ValueError, match="invalid output") as error:
+        validate_stage_result(
+            "security-burndown", tmp_path, "example", before, None, prior=(report,)
+        )
+    assert "duplicate keys" in str(error.value.__cause__)
     json_path.write_text(
         '{"entries":[],"distinct_advisories":0,"total_repo_instances":0,"repos_touched":0}'
     )
@@ -365,6 +431,40 @@ def test_truth_history_uses_utc_instant_across_midnight(tmp_path):
         validate_stage_result("truth", tmp_path, "example", before, None).mode
         == "truth"
     )
+
+
+def test_truth_rejects_duplicate_generated_at(tmp_path):
+    before = stage_files(tmp_path)
+    for name in (
+        "project-registry.json",
+        "project-registry.md",
+        "PORTFOLIO-AUDIT-REPORT.md",
+    ):
+        (tmp_path / name).write_text("{}")
+    payload = (
+        '{"generated_at":"2026-01-01T00:00:00Z","generated_at":"2026-01-02T00:00:00Z"}'
+    )
+    (tmp_path / "portfolio-truth-latest.json").write_text(payload)
+    (tmp_path / "portfolio-truth-2026-01-02T000000Z.json").write_text(payload)
+    with pytest.raises(ValueError, match="generated_at") as error:
+        validate_stage_result("truth", tmp_path, "example", before, None)
+    assert "duplicate keys" in str(error.value.__cause__)
+
+
+def test_truth_rejects_duplicate_registry_fields(tmp_path):
+    before = stage_files(tmp_path)
+    (tmp_path / "portfolio-truth-latest.json").write_text(
+        '{"generated_at":"2026-01-01T00:00:00Z"}'
+    )
+    (tmp_path / "portfolio-truth-2026-01-01T000000Z.json").write_text(
+        '{"generated_at":"2026-01-01T00:00:00Z"}'
+    )
+    (tmp_path / "project-registry.json").write_text('{"projects":{"a":1,"a":2}}')
+    for name in ("project-registry.md", "PORTFOLIO-AUDIT-REPORT.md"):
+        (tmp_path / name).write_text("report")
+    with pytest.raises(ValueError, match="invalid registry") as error:
+        validate_stage_result("truth", tmp_path, "example", before, None)
+    assert "duplicate keys" in str(error.value.__cause__)
 
 
 def test_collisions_refused_even_for_identical_outputs(tmp_path):

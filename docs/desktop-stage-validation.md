@@ -38,3 +38,16 @@ validator does not replace those checks. The report handler must record the
 selected inventory before it can skip failed clones. No entry point or protocol
 advertisement should be enabled until the complete paired integration passes
 its offline end-to-end checks.
+
+The report producer must emit `dependabot_details_complete` and each alert's
+`first_patched_version_status` (`available` with a version or `unavailable`
+with a null version). It must also supply scope, package and ecosystem for high
+and critical alerts. Advisory IDs may be absent, null or empty, or strings
+without surrounding whitespace. The validator rejects duplicate JSON keys at
+every nesting level.
+
+These requirements depend on the separate GHAS producer changes. Before
+activation, run a paired integration test on the exact combined revisions that
+executes the real report writer with mocked provider responses and passes the
+emitted GHAS file directly to this validator. A hand-written GHAS fixture alone
+does not establish producer compatibility.
