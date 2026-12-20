@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 import fcntl
@@ -175,6 +176,133 @@ def _supported(argv: list[str]) -> tuple[str, str, str, dict[str, int]]:
     return mode, args[0], identity, handles
 
 
+@dataclass(frozen=True)
+class DesktopStageResult:
+    mode: str
+    outputs: tuple[str, ...]
+
+
+def _stage_files(stage: Path) -> dict[str, tuple[int, str]]:
+    return {
+        path.name: (
+            path.stat().st_mtime_ns,
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+        for path in stage.iterdir()
+        if path.is_file() and not path.is_symlink()
+    }
+
+
+def _run_staged_command(
+    cli,
+    command: list[str],
+    stage: Path,
+    username: str,
+    prior: tuple[DesktopStageResult, ...] = (),
+) -> DesktopStageResult:
+    """Run one stage and require its own freshly produced outputs."""
+    mode = command[0] if command[0] in {"report", "security-burndown"} else "truth"
+    before = _stage_files(stage)
+    if mode == "security-burndown":
+        # The handler selects by mtime. Require the report from this run.
+        ghas = sorted(
+            stage.glob(f"ghas-alerts-{username}-*.json"),
+            key=lambda path: path.stat().st_mtime,
+        )
+        if not prior or not ghas or ghas[-1].name not in prior[0].outputs:
+            raise ValueError("Desktop burndown would use an unverified GHAS report.")
+
+    original_argv = sys.argv
+    try:
+        sys.argv = [original_argv[0], *command, "--output-dir", str(stage)]
+        try:
+            cli.main()
+        except SystemExit as error:
+            # Ordinary handlers can exit with zero after skipping a stage.
+            raise ValueError(f"Desktop {mode} stage did not complete.") from error
+    finally:
+        sys.argv = original_argv
+
+    after = _stage_files(stage)
+    changed = {
+        name for name, fingerprint in after.items() if before.get(name) != fingerprint
+    }
+
+    def fresh(pattern: str) -> list[Path]:
+        return sorted(path for path in stage.glob(pattern) if path.name in changed)
+
+    if mode == "report":
+        ghas = fresh(f"ghas-alerts-{username}-*.json")
+        reports = fresh(f"audit-report-{username}-*.json")
+        markdown = fresh(f"audit-report-{username}-*.md")
+        if (
+            len(ghas) != 1
+            or len(reports) != 1
+            or len(markdown) != 1
+            or reports[0].stem != markdown[0].stem
+        ):
+            raise ValueError(
+                "Desktop report stage did not produce its required outputs."
+            )
+        try:
+            data = json.loads(ghas[0].read_bytes())
+            report = json.loads(reports[0].read_bytes())
+        except (ValueError, OSError) as error:
+            raise ValueError("Desktop report produced invalid data.") from error
+        if (
+            not isinstance(report, dict)
+            or report.get("username") != username
+            or not isinstance(report.get("audits"), list)
+            or not markdown[0].stat().st_size
+        ):
+            raise ValueError("Desktop report produced invalid audit output.")
+        if not isinstance(data, dict) or not any(
+            isinstance(entry, dict)
+            and isinstance(entry.get("dependabot_details"), list)
+            for entry in data.values()
+        ):
+            raise ValueError("Desktop report produced no per-alert GHAS detail.")
+        return DesktopStageResult(
+            mode, tuple(path.name for path in (*ghas, *reports, *markdown))
+        )
+    if mode == "security-burndown":
+        outputs = fresh(f"security-burndown-{username}-*.json")
+        markdown = fresh(f"security-burndown-{username}-*.md")
+        if (
+            len(outputs) != 1
+            or len(markdown) != 1
+            or outputs[0].stem != markdown[0].stem
+        ):
+            raise ValueError(
+                "Desktop burndown stage did not produce its required outputs."
+            )
+        try:
+            data = json.loads(outputs[0].read_bytes())
+        except (ValueError, OSError) as error:
+            raise ValueError("Desktop burndown produced invalid output.") from error
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            raise ValueError("Desktop burndown produced invalid output.")
+        return DesktopStageResult(mode, (outputs[0].name, markdown[0].name))
+    required = (
+        "portfolio-truth-latest.json",
+        "project-registry.json",
+        "project-registry.md",
+        "PORTFOLIO-AUDIT-REPORT.md",
+    )
+    if any(
+        name not in changed or (stage / name).stat().st_size == 0 for name in required
+    ):
+        raise ValueError("Desktop truth stage did not produce its required outputs.")
+    snapshots = [
+        p
+        for p in fresh("portfolio-truth-*.json")
+        if p.name != required[0] and _OUTPUT.fullmatch(p.name)
+    ]
+    if not any(p.read_bytes() == (stage / required[0]).read_bytes() for p in snapshots):
+        raise ValueError("Desktop truth stage did not produce a matching snapshot.")
+    return DesktopStageResult(mode, (*required, *(p.name for p in snapshots)))
+
+
 def run_desktop_refresh(argv: list[str]) -> None:
     from github_repo_auditor.desktop_output import (
         preflight_desktop_files,
@@ -304,9 +432,15 @@ def _run_locked(fd, identity, handles, username, mode):
         evidence_token = _PUBLICATION_EVIDENCE.set(records)
         config_token = _DESKTOP_CONFIG.set(checkout / "config")
         try:
+            outcomes = []
             for command in commands:
-                sys.argv = [original_argv[0], *command, "--output-dir", str(stage)]
-                cli.main()
+                outcomes.append(
+                    _run_staged_command(cli, command, stage, username, tuple(outcomes))
+                )
+            if len(outcomes) != len(commands) or any(
+                not outcome.outputs for outcome in outcomes
+            ):
+                raise ValueError("Desktop refresh stages did not complete.")
         finally:
             sys.argv = original_argv
             _DESKTOP_CONFIG.reset(config_token)

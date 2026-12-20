@@ -59,9 +59,22 @@ def refresh(tmp_path, monkeypatch):
         calls.append(sys.argv[1:])
         stage = Path(sys.argv[sys.argv.index("--output-dir") + 1])
         if sys.argv[1] == "report":
-            (stage / "ghas-alerts-example-2026-01-01.json").write_text("{}")
+            (stage / "ghas-alerts-example-2026-01-01.json").write_text(
+                '{"example/repo":{"dependabot_details":[]}}'
+            )
+            (stage / "audit-report-example-2026-01-01.json").write_text(
+                '{"username":"example","audits":[]}'
+            )
+            (stage / "audit-report-example-2026-01-01.md").write_text(
+                "synthetic report"
+            )
         elif sys.argv[1] == "security-burndown":
-            (stage / "security-burndown-example-2026-01-01.json").write_text("{}")
+            (stage / "security-burndown-example-2026-01-01.json").write_text(
+                '{"entries":[]}'
+            )
+            (stage / "security-burndown-example-2026-01-01.md").write_text(
+                "synthetic burndown"
+            )
         else:
             assert (stage / desktop_refresh._SECURITY).read_bytes() == evidence[
                 desktop_refresh._SECURITY
@@ -87,6 +100,12 @@ def refresh(tmp_path, monkeypatch):
             )
             (stage / desktop_refresh._TRUTH_LOCK).touch()
             (stage / "portfolio-truth-latest.json").write_text("{}")
+            (stage / "portfolio-truth-2026-01-01T000000Z.json").write_text("{}")
+            (stage / "project-registry.json").write_text("{}")
+            (stage / "project-registry.md").write_text("synthetic registry")
+            (stage / "PORTFOLIO-AUDIT-REPORT.md").write_text(
+                "synthetic portfolio report"
+            )
 
     monkeypatch.setattr(cli, "main", run_cli)
 
@@ -137,8 +156,15 @@ def test_full_stages_all_commands_before_publishing(refresh):
     assert set(inputs) == desktop_refresh._SECURITY_INPUTS
     assert set(files) == {
         "ghas-alerts-example-2026-01-01.json",
+        "audit-report-example-2026-01-01.json",
+        "audit-report-example-2026-01-01.md",
         "security-burndown-example-2026-01-01.json",
+        "security-burndown-example-2026-01-01.md",
         "portfolio-truth-latest.json",
+        "portfolio-truth-2026-01-01T000000Z.json",
+        "project-registry.json",
+        "project-registry.md",
+        "PORTFOLIO-AUDIT-REPORT.md",
     }
     assert all(value is None for value in expected.values())
     assert expected == handles
@@ -197,7 +223,13 @@ def test_verified_read_only_input_is_preserved(refresh):
         desktop_refresh.run_desktop_refresh(args("fast", {name: fd}))
     assert len(calls) == 1
     assert len(published) == 1
-    assert set(published[0][2]) == {"portfolio-truth-latest.json"}
+    assert set(published[0][2]) == {
+        "portfolio-truth-latest.json",
+        "portfolio-truth-2026-01-01T000000Z.json",
+        "project-registry.json",
+        "project-registry.md",
+        "PORTFOLIO-AUDIT-REPORT.md",
+    }
     assert path.read_bytes() == content
 
 
@@ -273,3 +305,49 @@ def test_report_selection_breaks_equal_mtime_ties_by_name(tmp_path):
         latest_audit_report_path(output_dir=tmp_path, username="example").name
         == "audit-report-example-z.json"
     )
+
+
+def test_real_counts_only_burndown_cannot_end_refresh_successfully(tmp_path):
+    from github_repo_auditor.app.security_modes import run_security_burndown_mode
+
+    (tmp_path / "ghas-alerts-example-2025-01-01.json").write_text(
+        '{"example/repo":{"dependabot":3}}'
+    )
+    calls = []
+
+    def run_cli():
+        calls.append("burndown")
+        run_security_burndown_mode(
+            SimpleNamespace(output_dir=str(tmp_path), username="example")
+        )
+
+    fake_cli = SimpleNamespace(main=run_cli)
+    prior = (
+        desktop_refresh.DesktopStageResult(
+            "report", ("ghas-alerts-example-2025-01-01.json",)
+        ),
+    )
+    with pytest.raises(ValueError, match="burndown stage did not complete"):
+        desktop_refresh._run_staged_command(
+            fake_cli, ["security-burndown", "example"], tmp_path, "example", prior
+        )
+    assert calls == ["burndown"]
+    assert not list(tmp_path.glob("security-burndown-*"))
+
+
+def test_inherited_counts_only_ghas_cannot_satisfy_report(refresh, monkeypatch):
+    output, _, _, args, _, published = refresh
+    name = "ghas-alerts-example-2025-01-01.json"
+    (output / name).write_text('{"example/repo":{"dependabot":3}}')
+    calls = []
+
+    def no_new_report():
+        calls.append(sys.argv[1])
+
+    monkeypatch.setattr(cli, "main", no_new_report)
+    with (output / name).open("rb") as stream:
+        with pytest.raises(ValueError, match="report stage did not produce"):
+            desktop_refresh.run_desktop_refresh(args("full", {name: stream.fileno()}))
+    assert calls == ["report"]
+    assert not published
+    assert (output / name).read_text() == '{"example/repo":{"dependabot":3}}'
