@@ -8,7 +8,11 @@ from unittest.mock import MagicMock
 
 import requests
 
-from github_repo_auditor.ghas_alerts import fetch_ghas_alerts, format_ghas_summary
+from github_repo_auditor.ghas_alerts import (
+    _GHAS_CACHE_PARAMS,
+    fetch_ghas_alerts,
+    format_ghas_summary,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -248,7 +252,7 @@ class TestCacheIntegration:
         # Prime the cache manually
         cache.put(
             "ghas-alerts-octocat/cached-repo",
-            {"__source": "ghas-alerts"},
+            _GHAS_CACHE_PARAMS,
             json.dumps(expected),
         )
 
