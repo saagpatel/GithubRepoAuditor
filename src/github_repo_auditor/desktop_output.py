@@ -20,6 +20,7 @@ from collections.abc import Callable
 
 from github_repo_auditor.desktop_inventory import (
     PRIOR_TRUTH as _PRIOR_TRUTH,
+    SECURITY_INPUTS as _SECURITY_INPUTS,
     SECURITY_LOCK as _SECURITY_LOCK,
     TRUTH_JOURNAL as _TRUTH_JOURNAL,
     TRUTH_LOCK as _TRUTH_LOCK,
@@ -46,7 +47,9 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,239}\Z")
 def pinned_output(fd: int, expected: object):
     if not valid_local_identity(expected):
         raise ValueError("Invalid desktop output identity.")
-    owned = os.dup(fd)
+    # dup() shares the caller's open file description and therefore its flock.
+    # Each operation needs a separate description for independent ownership.
+    owned = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
     try:
         if (
             not stat.S_ISDIR(os.fstat(owned).st_mode)
@@ -103,9 +106,18 @@ def _verify_handle(parent: int, name: str, fd: int | None) -> None:
 
 
 def _validate_names(names, *, inputs: bool = False) -> None:
-    if len(set(names)) != len(names) or any(
+    names = list(names)
+    if any(not isinstance(n, str) for n in names):
+        raise ValueError("Invalid desktop artifact names.")
+    reserved = {n.lower() for n in (_PRIOR_TRUTH, *_SECURITY_INPUTS)}
+    if len({n.lower() for n in names}) != len(names) or any(
         not isinstance(n, str)
-        or (not inputs and n == _PRIOR_TRUTH)
+        or (not inputs and n.lower() in reserved)
+        or (
+            inputs
+            and n.lower() in reserved
+            and n not in {_PRIOR_TRUTH, *_SECURITY_INPUTS}
+        )
         or not (_NAME.fullmatch(n) or (inputs and n in {_SECURITY_LOCK, _TRUTH_LOCK}))
         for n in names
     ):
@@ -259,18 +271,37 @@ def _truth_publication_lock(parent: int, handles: dict[str, int | None]):
     """Acquire the ordinary publisher lock after the directory lock."""
     handle = handles.get(_TRUTH_LOCK)
     _verify_handle(parent, _TRUTH_LOCK, handle)
-    owned = handle is None
-    if owned:
+    if handle is None:
         handle = os.open(
             _TRUTH_LOCK,
             os.O_RDONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
             0o600,
             dir_fd=parent,
         )
-    assert handle is not None
+    else:
+        # A duplicate shares the caller's flock. Linux can reopen the
+        # verified descriptor itself; macOS has no verified same-file reopen.
+        # Never open the existing lock by name, even with O_NOFOLLOW.
+        if not sys.platform.startswith("linux"):
+            raise ValueError(
+                "Existing truth lock requires manual handling on this platform."
+            )
+        try:
+            independent = os.open(
+                f"/proc/self/fd/{handle}", os.O_RDONLY | os.O_NONBLOCK
+            )
+        except OSError as exc:
+            raise ValueError("Independent truth lock is unavailable.") from exc
+        try:
+            _verify_handle(parent, _TRUTH_LOCK, independent)
+            if _identity(os.fstat(independent)) != _identity(os.fstat(handle)):
+                raise ValueError("Truth publication lock changed.")
+        except BaseException:
+            os.close(independent)
+            raise
+        handle = independent
     try:
-        if not stat.S_ISREG(os.fstat(handle).st_mode):
-            raise ValueError("Invalid truth publication lock.")
+        _verify_handle(parent, _TRUTH_LOCK, handle)
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             _check_truth_lock(parent, handle)
@@ -278,8 +309,7 @@ def _truth_publication_lock(parent: int, handles: dict[str, int | None]):
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
     finally:
-        if owned:
-            os.close(handle)
+        os.close(handle)
 
 
 def _check_truth_lock(parent: int, handle: int) -> None:
@@ -308,6 +338,12 @@ def preflight_desktop_files(
                 raise ValueError("Desktop retention limit requires manual cleanup.")
             for name, fd in handles.items():
                 _verify_handle(parent, name, fd)
+            if handles.get(_TRUTH_LOCK) is not None and not sys.platform.startswith(
+                "linux"
+            ):
+                raise ValueError(
+                    "Existing truth lock requires manual handling on this platform."
+                )
             _require_publication_platform()
             require_private_access(parent, directory=True, parent=True)
             require_replacement_mount(parent)
@@ -417,6 +453,10 @@ def publish_desktop_files(
     with pinned_output(output_fd, identity) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
         try:
+            # Preflight released its lock. Recheck the actual parent before
+            # creating any lock, journal, or output in it.
+            require_private_access(parent, directory=True, parent=True)
+            require_replacement_mount(parent)
             with _truth_publication_lock(parent, handles) as truth_lock:
                 _publish_locked(
                     parent,
@@ -523,6 +563,21 @@ def _publish_locked(
                 ):
                     raise ValueError("Staged desktop output changed during refresh.")
                 verify_final()
+                # The callback can take time. Revalidate every mutable input
+                # and the staged file after it returns, before the rename.
+                _verify_inputs(
+                    parent, inputs or {}, source_mtimes, published, fingerprints
+                )
+                _check_truth_lock(parent, truth_lock)
+                _verify_handle(parent, leaf, None)
+                if (
+                    _published_fingerprint(
+                        os.stat(stage, dir_fd=transaction, follow_symlinks=False)
+                    )
+                    != _published_fingerprint(os.fstat(fd))
+                    or _digest(fd) != hashlib.sha256(files[leaf]).hexdigest()
+                ):
+                    raise ValueError("Staged desktop output changed during refresh.")
                 _rename(transaction, stage, parent, leaf, 4)  # RENAME_EXCL
                 published[leaf] = (
                     fd,

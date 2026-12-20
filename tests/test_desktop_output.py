@@ -273,7 +273,12 @@ def test_ordinary_publication_lock_and_late_journal(tmp_path):
     try:
         assert started.wait(5)
         release.set()
-        with pytest.raises(ValueError, match="unfinished truth"):
+        reason = (
+            "unfinished truth"
+            if sys.platform.startswith("linux")
+            else "manual handling"
+        )
+        with pytest.raises(ValueError, match=reason):
             with output._truth_publication_lock(parent, {output._TRUTH_LOCK: read}):
                 pytest.fail("An ordinary recovery journal must block publication")
     finally:
@@ -291,32 +296,29 @@ def test_final_verification_runs_under_ordinary_lock_before_rename(directory):
 
     path, parent, identity = directory
     lock_path = path / output._TRUTH_LOCK
-    lock_path.touch(mode=0o600)
-    inherited = os.open(lock_path, os.O_RDONLY)
-    competing = os.open(lock_path, os.O_RDWR)
 
     def expired():
         assert not (path / "new.json").exists()
-        with pytest.raises(BlockingIOError):
-            fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        competing = os.open(lock_path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(competing)
         raise ValueError("Receipt expired.")
 
-    try:
-        with pytest.raises(ValueError, match="expired"):
-            output.publish_desktop_files(
-                parent,
-                identity,
-                {"new.json": b"new"},
-                {"new.json": None},
-                {output._TRUTH_LOCK: inherited, "new.json": None},
-                verify_current=expired,
-                verify_final=lambda: None,
-            )
-        assert not (path / "new.json").exists()
-        assert list(path.glob(".desktop-refresh-pending-*"))
-    finally:
-        os.close(competing)
-        os.close(inherited)
+    with pytest.raises(ValueError, match="expired"):
+        output.publish_desktop_files(
+            parent,
+            identity,
+            {"new.json": b"new"},
+            {"new.json": None},
+            {"new.json": None},
+            verify_current=expired,
+            verify_final=lambda: None,
+        )
+    assert not (path / "new.json").exists()
+    assert list(path.glob(".desktop-refresh-pending-*"))
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
