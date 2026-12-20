@@ -40,6 +40,7 @@ def _make_dep_alert(
 ) -> dict:
     """Build a minimal GitHub Dependabot alert API dict (raw API shape)."""
     return {
+        "number": 1,
         "security_advisory": {
             "ghsa_id": ghsa_id,
             "severity": severity,
@@ -67,7 +68,9 @@ def _mock_session_dep(alerts: list) -> MagicMock:
         resp.links = {}
         resp.headers = {}
         if "dependabot" in url:
-            resp.json.return_value = alerts
+            resp.json.return_value = [
+                {**alert, "number": index} for index, alert in enumerate(alerts, 1)
+            ]
         else:
             resp.json.return_value = []
         return resp

@@ -34,7 +34,9 @@ def _mock_session_get(responses: dict[str, object]) -> MagicMock:
             if key in url:
                 resp = MagicMock(spec=requests.Response)
                 resp.status_code = 200
-                resp.json.return_value = body
+                resp.json.return_value = [
+                    {**row, "number": index} for index, row in enumerate(body, 1)
+                ]
                 resp.links = {}
                 resp.headers = {}
                 resp.raise_for_status = MagicMock()
@@ -173,8 +175,14 @@ class TestUnavailableEndpoints:
 class TestPagination:
     def test_multi_page_dependabot_aggregated(self) -> None:
         """Two pages of Dependabot alerts should both be counted."""
-        page1_alerts = [{"security_advisory": {"severity": "critical"}}] * 3
-        page2_alerts = [{"security_advisory": {"severity": "high"}}] * 2
+        page1_alerts = [
+            {"number": n, "security_advisory": {"severity": "critical"}}
+            for n in range(1, 4)
+        ]
+        page2_alerts = [
+            {"number": n, "security_advisory": {"severity": "high"}}
+            for n in range(4, 6)
+        ]
 
         call_count = {"n": 0}
 
@@ -188,10 +196,18 @@ class TestPagination:
             resp.raise_for_status = MagicMock()
             call_count["n"] += 1
 
-            if "page2token" in url or (params or {}).get("cursor") == "page2token":
+            if url.endswith("/repos/octocat/paged-repo"):
+                resp.json.return_value = {"id": 123, "full_name": "octocat/paged-repo"}
+                resp.links = {}
+                resp.headers = {}
+            elif "page2token" in url or (params or {}).get("cursor") == "page2token":
                 # Second page of dependabot alerts (followed from Link header)
                 resp.json.return_value = page2_alerts
                 resp.links = {}
+                resp.headers = {}
+            elif "/repositories/123/dependabot/alerts" in url:
+                resp.json.return_value = page1_alerts
+                resp.links = {"next": {"url": page2_url}}
                 resp.headers = {}
             elif "dependabot" in url:
                 # First page of dependabot alerts

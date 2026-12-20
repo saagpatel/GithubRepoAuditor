@@ -46,7 +46,7 @@ def link(url):
 def test_invalid_or_repeated_continuation_is_incomplete(monkeypatch, header):
     monkeypatch.setattr(details, "GITHUB_API_BASE_URL", BASE)
     session = Mock(spec=requests.Session)
-    session.get.return_value = response([{}], header)
+    session.get.return_value = response([{"number": 1}], header)
     complete = {}
     result = details.fetch_dependabot_details(
         [{"metadata": {"name": "project", "full_name": "example/project"}}],
@@ -64,18 +64,20 @@ def test_invalid_or_repeated_continuation_is_incomplete(monkeypatch, header):
 def test_numeric_alias_requires_separately_verified_repository(repository_id):
     session = Mock(spec=requests.Session)
     session.get.side_effect = [
-        response([{"n": 1}], link(ALIAS + "?page=2")),
+        response([{"number": 99}], link(ALIAS + "?page=2")),
         response({"id": repository_id, "full_name": "example/project"}),
-        response([{"n": 2}]),
+        response([{"number": 1}], link(ALIAS + "?page=2")),
+        response([{"number": 2}]),
     ]
     if repository_id == 123:
-        assert alerts._paginate(session, ENDPOINT, FILTERS) == [{"n": 1}, {"n": 2}]
-        assert session.get.call_count == 3
-        session.get.assert_called_with(
-            ALIAS, params={**FILTERS, "page": "2"}, timeout=30, allow_redirects=False
-        )
+        assert alerts._paginate(session, ENDPOINT, FILTERS) == [
+            {"number": 1},
+            {"number": 2},
+        ]
+        assert session.get.call_count == 4
+        assert session.get.call_args.args == (ALIAS,)
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Mismatched alert repository"):
             alerts._paginate(session, ENDPOINT, FILTERS)
         assert session.get.call_count == 2
     assert session.get.call_args_list[1].args == (BASE + "/repos/example/project",)
@@ -88,7 +90,7 @@ def test_redirected_repository_metadata_cannot_authorize_alias():
         response([], link(ALIAS + "?page=2")),
         response({"id": 123, "full_name": "example/project"}, status=302),
     ]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Cannot verify"):
         alerts._paginate(session, ENDPOINT, FILTERS)
     assert session.get.call_count == 2
 
@@ -99,7 +101,10 @@ def test_numeric_alias_cannot_change_api_prefix_or_alert_kind():
         BASE + "/repositories/123/secret-scanning/alerts?page=2",
     ):
         session = Mock(spec=requests.Session)
-        session.get.return_value = response([], link(target))
+        session.get.side_effect = [
+            response([], link(target)),
+            response({"id": 123, "full_name": "example/project"}),
+        ]
         with pytest.raises(ValueError):
             alerts._paginate(session, ENDPOINT, FILTERS)
         assert session.get.call_count == 1
@@ -108,52 +113,80 @@ def test_numeric_alias_cannot_change_api_prefix_or_alert_kind():
 def test_numbered_pages_cannot_switch_to_a_cursor():
     session = Mock(spec=requests.Session)
     session.get.side_effect = [
-        response([{}], link(ENDPOINT + "?page=2")),
-        response([{}], link(ENDPOINT + "?after=next")),
+        response([{"number": 99}], link(ENDPOINT + "?page=2")),
+        response({"id": 123, "full_name": "example/project"}),
+        response([{"number": 1}], link(ENDPOINT + "?page=2")),
+        response([{"number": 2}], link(ENDPOINT + "?after=next")),
     ]
     with pytest.raises(ValueError, match="inconsistent"):
         alerts._paginate(session, ENDPOINT, FILTERS)
-    assert session.get.call_count == 2
+    assert session.get.call_count == 4
 
 
 def test_repository_id_is_pinned_even_when_name_is_reassigned():
     session = Mock(spec=requests.Session)
     other = BASE + "/repositories/456/dependabot/alerts"
     session.get.side_effect = [
-        response([{"number": 1}], link(ALIAS + "?page=2")),
+        response([{"number": 99}], link(ALIAS + "?page=2")),
         response({"id": 123, "full_name": "example/project"}),
-        response([{"number": 2}], link(other + "?page=3")),
+        response([{"number": 1}], link(other + "?page=2")),
     ]
     with pytest.raises(ValueError, match="Mismatched alert repository"):
         alerts._paginate(session, ENDPOINT, FILTERS)
     assert session.get.call_count == 3
 
 
-def test_name_continuation_uses_pinned_repository_id():
+def test_name_continuation_restarts_at_verified_repository_id():
     session = Mock(spec=requests.Session)
     session.get.side_effect = [
-        response([{"number": 1}], link(ALIAS + "?page=2")),
+        response([{"number": 99}], link(ENDPOINT + "?page=2")),
         response({"id": 123, "full_name": "example/project"}),
+        response([{"number": 1}], link(ENDPOINT + "?page=2")),
         response([{"number": 2}], link(ENDPOINT + "?page=3")),
         response([{"number": 3}]),
     ]
-    assert len(alerts._paginate(session, ENDPOINT, FILTERS)) == 3
-    assert session.get.call_args.args == (ALIAS,)
+    assert alerts._paginate(session, ENDPOINT, FILTERS) == [
+        {"number": 1},
+        {"number": 2},
+        {"number": 3},
+    ]
+    assert all(call.args == (ALIAS,) for call in session.get.call_args_list[2:])
 
 
 def test_count_rejects_overlapping_alert_numbers(monkeypatch):
     monkeypatch.setattr(alerts, "GITHUB_API_BASE_URL", BASE)
     session = Mock(spec=requests.Session)
+    first = {"number": 1, "security_advisory": {"severity": "high"}}
     session.get.side_effect = [
-        response(
-            [{"number": 1, "security_advisory": {"severity": "high"}}],
-            link(ENDPOINT + "?page=2"),
-        ),
-        response([{"number": 1, "security_advisory": {"severity": "high"}}]),
+        response([first], link(ENDPOINT + "?page=2")),
+        response({"id": 123, "full_name": "example/project"}),
+        response([first], link(ALIAS + "?page=2")),
+        response([first]),
     ]
     counts = alerts._fetch_dependabot_counts(session, "example", "project")
     assert counts["available"] is False
-    assert session.get.call_count == 2
+    assert session.get.call_count == 4
+
+
+@pytest.mark.parametrize("number", [None, 0, -1, True, "1"])
+def test_unidentified_alerts_are_incomplete(monkeypatch, number):
+    monkeypatch.setattr(alerts, "GITHUB_API_BASE_URL", BASE)
+    monkeypatch.setattr(details, "GITHUB_API_BASE_URL", BASE)
+    row = {} if number is None else {"number": number}
+    session = Mock(spec=requests.Session)
+    session.get.return_value = response([row])
+    assert (
+        alerts._fetch_dependabot_counts(session, "example", "project")["available"]
+        is False
+    )
+    complete = {}
+    assert details.fetch_dependabot_details(
+        [{"metadata": {"name": "project", "full_name": "example/project"}}],
+        token="synthetic",
+        session=session,
+        completeness=complete,
+    ) == {"project": []}
+    assert complete == {"project": False}
 
 
 @pytest.mark.parametrize(
@@ -163,7 +196,9 @@ def test_count_rejects_overlapping_alert_numbers(monkeypatch):
 def test_valid_link_parameters(parameters):
     session = Mock(spec=requests.Session)
     session.get.side_effect = [
-        response([{"number": 1}], f"<{ENDPOINT}?page=2>{parameters}"),
+        response([{"number": 99}], f"<{ENDPOINT}?page=2>{parameters}"),
+        response({"id": 123, "full_name": "example/project"}),
+        response([{"number": 1}], f"<{ALIAS}?page=2>{parameters}"),
         response([{"number": 2}]),
     ]
     assert len(alerts._paginate(session, ENDPOINT, FILTERS)) == 2
@@ -222,3 +257,51 @@ def test_successful_ordinary_report_shape_is_unchanged():
             "dependabot_details": [{"severity": "high"}],
         }
     }
+
+
+@pytest.mark.parametrize("patch", ["missing", "malformed", "null"])
+def test_fixability_evidence_reaches_burndown_cli(tmp_path, monkeypatch, patch):
+    from github_repo_auditor.app.security_modes import run_security_burndown_mode
+    from github_repo_auditor.security_burndown import (
+        build_security_burndown,
+        render_burndown_markdown,
+    )
+
+    monkeypatch.setattr(details, "GITHUB_API_BASE_URL", BASE)
+    alert = {
+        "number": 1,
+        "security_advisory": {"severity": "high"},
+        "security_vulnerability": {},
+        "dependency": {
+            "scope": "runtime",
+            "package": {"name": "pkg", "ecosystem": "npm"},
+        },
+    }
+    if patch == "malformed":
+        alert["security_vulnerability"]["first_patched_version"] = {"identifier": ""}
+    elif patch == "null":
+        alert["security_vulnerability"]["first_patched_version"] = None
+    session = Mock(spec=requests.Session)
+    session.get.return_value = response([alert])
+    complete = {}
+    rows = details.fetch_dependabot_details(
+        [{"metadata": {"name": "project", "full_name": "example/project"}}],
+        token="synthetic",
+        session=session,
+        completeness=complete,
+    )
+    data = {"project": {"dependabot": {"high": 1, "available": True}}}
+    details.attach_dependabot_details(data, rows, complete)
+    markdown = render_burndown_markdown(build_security_burndown(data))
+    (tmp_path / "ghas-alerts-example-2026-01-01.json").write_text(json.dumps(data))
+    args = SimpleNamespace(output_dir=str(tmp_path), username="example")
+    if patch == "null":
+        assert complete == {"project": True}
+        assert "— clear" in markdown
+        run_security_burndown_mode(args)
+    else:
+        assert complete == {"project": False}
+        assert "incomplete" in markdown and "— clear" not in markdown
+        with pytest.raises(SystemExit) as error:
+            run_security_burndown_mode(args)
+        assert error.value.code == 1

@@ -127,13 +127,25 @@ def fetch_dependabot_details(
         try:
             alerts = _paginate(s, url, {"state": "open", "per_page": "100"})
             rows = [_extract_detail(a) for a in alerts]
+            classifiable = all(
+                row.get("severity") not in ("critical", "high")
+                or (
+                    row.get("scope") in ("runtime", "development")
+                    and (
+                        row["scope"] != "runtime"
+                        or row.get("first_patched_version_status")
+                        in ("available", "unavailable")
+                    )
+                )
+                for row in rows
+            )
             if completeness is None:
                 # Preserve the existing ordinary report schema.
                 for row in rows:
                     row.pop("first_patched_version_status")
             results[repo_name] = rows
             if completeness is not None:
-                completeness[repo_name] = True
+                completeness[repo_name] = classifiable
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
             if status not in _EXPECTED_UNAVAILABLE_STATUSES:

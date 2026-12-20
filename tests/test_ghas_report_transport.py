@@ -111,13 +111,19 @@ def test_count_pagination_accepts_same_endpoint():
     first.links = {"next": {"url": endpoint + "?page=2"}}
     second.links = {}
     first.headers = second.headers = {}
-    first.json.return_value = [{}]
-    second.json.return_value = [{}]
-    session.get.side_effect = [first, second]
-    assert ghas_alerts._paginate(session, endpoint, {"state": "open"}) == [{}, {}]
-    assert session.get.call_count == 2
+    first.json.return_value = [{"number": 1}]
+    second.json.return_value = [{"number": 2}]
+    metadata = Mock(spec=requests.Response)
+    metadata.status_code = 200
+    metadata.json.return_value = {"id": 123, "full_name": "example/project"}
+    session.get.side_effect = [first, metadata, first, second]
+    assert ghas_alerts._paginate(session, endpoint, {"state": "open"}) == [
+        {"number": 1},
+        {"number": 2},
+    ]
+    assert session.get.call_count == 4
     session.get.assert_called_with(
-        endpoint,
+        "https://api.example.test/api/v3/repositories/123/secret-scanning/alerts",
         params={"state": "open", "page": "2"},
         timeout=30,
         allow_redirects=False,

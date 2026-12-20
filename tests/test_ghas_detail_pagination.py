@@ -49,7 +49,7 @@ def fetch(session):
 )
 def test_mismatched_next_link_is_incomplete_without_second_request(endpoint, next_url):
     session = Mock(spec=requests.Session)
-    session.get.return_value = response([{}], link=next_url)
+    session.get.return_value = response([{"number": 1}], link=next_url)
     result, complete = fetch(session)
     assert result == {"project": []}
     assert complete == {"project": False}
@@ -64,11 +64,17 @@ def test_mismatched_next_link_is_incomplete_without_second_request(endpoint, nex
 def test_same_endpoint_pagination_on_configured_prefix(endpoint):
     session = Mock(spec=requests.Session)
     next_url = endpoint + "?page=2"
-    session.get.side_effect = [response([{}], link=next_url), response([{}])]
+    alias = "https://api.example.test/api/v3/repositories/123/dependabot/alerts"
+    session.get.side_effect = [
+        response([{"number": 99}], link=next_url),
+        response({"id": 123, "full_name": "example/project"}),
+        response([{"number": 1}], link=alias + "?page=2"),
+        response([{"number": 2}]),
+    ]
     result, complete = fetch(session)
     assert complete == {"project": True}
     assert len(result["project"]) == 2
-    assert session.get.call_args.args == (endpoint,)
+    assert session.get.call_args.args == (alias,)
     assert session.get.call_args.kwargs == {
         "params": {"state": "open", "per_page": "100", "page": "2"},
         "timeout": 30,
@@ -105,7 +111,7 @@ def test_incomplete_page_never_reports_success(endpoint, data):
 
 def test_ordinary_detail_preserves_existing_schema(endpoint):
     session = Mock(spec=requests.Session)
-    session.get.return_value = response([{}])
+    session.get.return_value = response([{"number": 1}])
     result = details.fetch_dependabot_details(
         [{"metadata": {"name": "project", "full_name": "example/project"}}],
         token="synthetic",

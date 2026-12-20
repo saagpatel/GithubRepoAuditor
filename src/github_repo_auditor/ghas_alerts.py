@@ -57,6 +57,10 @@ _CODE_SCANNING_BUCKET: dict[str, str] = {
     "note": "note",
 }
 
+_NAMED_ALERT_PATH = re.compile(
+    r"(.*)/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(/(?:dependabot|code-scanning|secret-scanning)/alerts)"
+)
+
 
 def _alert_endpoint(url: str) -> tuple[str, str, int, str]:
     """Return the origin and exact alert path for a safe pagination URL."""
@@ -168,22 +172,12 @@ def _alert_page_params(target: str, filters: dict) -> dict:
     }
 
 
-def _verified_alert_alias(session, initial_url: str, target: str) -> bool:
-    """Verify a numeric repository alias against separate repository metadata."""
+def _verified_repository_alert_path(session, initial_url: str) -> str:
+    """Resolve the named repository independently before collecting more pages."""
     initial = urlsplit(initial_url)
-    candidate = urlsplit(target)
-    match = re.fullmatch(
-        r"(.*)/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(/(?:dependabot|code-scanning|secret-scanning)/alerts)",
-        initial.path,
-    )
+    match = _NAMED_ALERT_PATH.fullmatch(initial.path)
     if not match:
-        return False
-    alias = re.fullmatch(
-        re.escape(match[1]) + r"/repositories/([1-9][0-9]{0,19})" + re.escape(match[4]),
-        candidate.path,
-    )
-    if not alias:
-        return False
+        raise ValueError("Invalid alert repository endpoint.")
     metadata_url = urlunsplit(
         (
             initial.scheme,
@@ -195,17 +189,18 @@ def _verified_alert_alias(session, initial_url: str, target: str) -> bool:
     )
     response = session.get(metadata_url, timeout=30, allow_redirects=False)
     if isinstance(response.status_code, int) and response.status_code != 200:
-        return False
+        raise ValueError("Cannot verify alert repository.")
     response.raise_for_status()
     data = response.json()
-    return (
+    if not (
         isinstance(data, dict)
         and type(data.get("id")) is int
         and 0 < data["id"] < 2**64
-        and str(data["id"]) == alias[1]
         and isinstance(data.get("full_name"), str)
         and data["full_name"].casefold() == f"{match[2]}/{match[3]}".casefold()
-    )
+    ):
+        raise ValueError("Cannot verify alert repository.")
+    return f"{match[1]}/repositories/{data['id']}{match[4]}"
 
 
 def _paginate(
@@ -254,11 +249,7 @@ def _paginate(
         if page_key in seen or len(seen) >= 1000:
             raise ValueError("Repeated or excessive alert pages.")
         if candidate[3] != endpoint[3] and candidate[3] != alias_path:
-            if alias_path is not None or not _verified_alert_alias(
-                session, url, next_url
-            ):
-                raise ValueError("Mismatched alert repository.")
-            alias_path = candidate[3]
+            raise ValueError("Mismatched alert repository.")
         seen.add(page_key)
         parsed = urlsplit(url)
         request_url = urlunsplit(
@@ -274,14 +265,52 @@ def _paginate(
         if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
             raise ValueError("Invalid alert page.")
         for row in page:
-            if "number" in row:
-                number = row["number"]
-                if type(number) is not int or number <= 0 or number in alert_numbers:
-                    raise ValueError("Repeated or invalid alert number.")
-                alert_numbers.add(number)
+            number = row.get("number")
+            if type(number) is not int or number <= 0 or number in alert_numbers:
+                raise ValueError("Repeated or invalid alert number.")
+            alert_numbers.add(number)
         results.extend(page)
 
         next_url = _next_alert_link(resp)
+        if next_url and alias_path is None:
+            target = _alert_endpoint(next_url)
+            if target[:3] != endpoint[:3]:
+                raise ValueError("Mismatched or repeated alert page.")
+            named = _NAMED_ALERT_PATH.fullmatch(endpoint[3])
+            if not named or (
+                target[3] != endpoint[3]
+                and not re.fullmatch(
+                    re.escape(named[1])
+                    + r"/repositories/[1-9][0-9]{0,19}"
+                    + re.escape(named[4]),
+                    target[3],
+                )
+            ):
+                raise ValueError("Mismatched alert repository.")
+            next_params = _alert_page_params(next_url, filters)
+            locator = next(
+                (
+                    key
+                    for key in ("page", "after", "cursor", "before")
+                    if key in next_params
+                ),
+                None,
+            )
+            if locator in (None, "before") or (
+                locator == "page" and next_params["page"] != "2"
+            ):
+                raise ValueError("Missing or inconsistent forward alert pagination.")
+            alias_path = _verified_repository_alert_path(session, url)
+            if target[3] not in {endpoint[3], alias_path}:
+                raise ValueError("Mismatched alert repository.")
+            # The name may have been reassigned after the first response.
+            # Discard it and restart at the independently verified numeric ID.
+            parsed = urlsplit(url)
+            next_url = urlunsplit((parsed.scheme, parsed.netloc, alias_path, "", ""))
+            results.clear()
+            seen.clear()
+            alert_numbers.clear()
+            pagination = None
 
     return results
 
