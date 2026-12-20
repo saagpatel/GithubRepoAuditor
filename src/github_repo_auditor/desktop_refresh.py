@@ -42,6 +42,9 @@ _STAGING: ContextVar[tuple[Path, Path, str] | None] = ContextVar(
 _PUBLICATION_EVIDENCE: ContextVar[
     list[tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]] | None
 ] = ContextVar("desktop_publication_evidence", default=None)
+_DESKTOP_PREFLIGHT: ContextVar[
+    tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding] | None
+] = ContextVar("desktop_preflight_evidence", default=None)
 
 
 _DESKTOP_CONFIG: ContextVar[Path | None] = ContextVar(
@@ -58,6 +61,54 @@ def desktop_staging_active() -> bool:
     return _STAGING.get() is not None
 
 
+def desktop_preflight_evidence() -> tuple[
+    Path, ProducerEvidence, SecurityCoverageReceiptBinding
+]:
+    evidence = _DESKTOP_PREFLIGHT.get()
+    if evidence is None:
+        raise ValueError("Desktop refresh requires verified preflight evidence.")
+    return evidence
+
+
+def _load_desktop_preflight(
+    checkout: Path, receipt: Path
+) -> tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding]:
+    """Validate the single-use producer input and staged receipt before any command."""
+    from datetime import datetime, timezone
+
+    from github_repo_auditor.github_security_coverage import (
+        load_security_coverage_receipt,
+    )
+    from github_repo_auditor.producer_preflight import (
+        load_producer_evidence,
+        verify_evidence_still_current,
+    )
+
+    evidence_path = os.environ.get("GHRA_PRODUCER_EVIDENCE")
+    root_value = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
+    if not evidence_path or not root_value:
+        raise ValueError("Desktop refresh requires canonical producer evidence.")
+    root = Path(root_value).resolve()
+    producer = load_producer_evidence(Path(evidence_path))
+    if (
+        root != checkout
+        or producer.checkout_role != "portfolio-command-center"
+        or producer.repository.casefold() != "saagpatel/githubrepoauditor"
+        or producer.ref != "refs/remotes/origin/main"
+    ):
+        raise ValueError("Desktop refresh requires canonical producer evidence.")
+    verify_evidence_still_current(root, producer)
+    loaded = load_security_coverage_receipt(
+        receipt,
+        expected_producer_commit=producer.commit,
+        now=datetime.now(timezone.utc),
+    )
+    binding = loaded.binding()
+    if binding.receipt_state != "fresh":
+        raise ValueError("Desktop refresh requires a fresh security receipt.")
+    return root, producer, binding
+
+
 def record_desktop_publication_evidence(
     root: Path,
     producer: ProducerEvidence,
@@ -66,9 +117,13 @@ def record_desktop_publication_evidence(
 ) -> None:
     """Record evidence only after the staged truth publisher has validated it."""
     records = _PUBLICATION_EVIDENCE.get()
+    preflight_root, preflight_producer, preflight_binding = desktop_preflight_evidence()
     if (
         records is None
         or records
+        or root != preflight_root
+        or producer != preflight_producer
+        or binding != preflight_binding
         or binding.expected_producer_commit != producer.commit
         or binding.receipt_state != "fresh"
     ):
@@ -509,6 +564,12 @@ def _run_locked(fd, identity, handles, username, mode):
         token = _STAGING.set(
             (stage / _SECURITY, selected / _SECURITY, expected[_SECURITY])
         )
+        try:
+            preflight = _load_desktop_preflight(checkout, stage / _SECURITY)
+        except BaseException:
+            _STAGING.reset(token)
+            raise
+        preflight_token = _DESKTOP_PREFLIGHT.set(preflight)
         records: list[
             tuple[Path, ProducerEvidence, SecurityCoverageReceiptBinding, dict]
         ] = []
@@ -526,6 +587,7 @@ def _run_locked(fd, identity, handles, username, mode):
                 raise ValueError("Desktop refresh stages did not complete.")
         finally:
             sys.argv = original_argv
+            _DESKTOP_PREFLIGHT.reset(preflight_token)
             _DESKTOP_CONFIG.reset(config_token)
             _PUBLICATION_EVIDENCE.reset(evidence_token)
             _STAGING.reset(token)

@@ -13,6 +13,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from github_repo_auditor import cli, desktop_refresh
+from github_repo_auditor.desktop_refresh import _load_desktop_preflight
 
 
 @pytest.fixture
@@ -28,6 +29,13 @@ def refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(
         desktop_refresh, "valid_local_identity", lambda value: value == identity
     )
+    producer = SimpleNamespace(commit="a" * 40)
+    binding = SimpleNamespace(expected_producer_commit="a" * 40, receipt_state="fresh")
+    monkeypatch.setattr(
+        desktop_refresh,
+        "_load_desktop_preflight",
+        lambda *_: (workspace, producer, binding),
+    )
     calls = []
     published = []
     fake = ModuleType("github_repo_auditor.desktop_output")
@@ -41,7 +49,10 @@ def refresh(tmp_path, monkeypatch):
     owned = {name: (output / name).open("rb") for name in evidence}
 
     def read_inputs(fd, identity, handles):
-        data = {name: os.pread(handle, 1024, 0) for name, handle in handles.items()}
+        data = {
+            name: os.pread(handle, os.fstat(handle).st_size, 0)
+            for name, handle in handles.items()
+        }
         return data, {
             name: hashlib.sha256(value).hexdigest() for name, value in data.items()
         }
@@ -95,10 +106,8 @@ def refresh(tmp_path, monkeypatch):
                 )
             desktop_refresh.record_desktop_publication_evidence(
                 workspace,
-                SimpleNamespace(commit="a" * 40),
-                SimpleNamespace(
-                    expected_producer_commit="a" * 40, receipt_state="fresh"
-                ),
+                producer,
+                binding,
                 {},
             )
             (stage / desktop_refresh._TRUTH_LOCK).touch()
@@ -262,6 +271,62 @@ def test_collector_in_progress_and_missing_handles_block_staging(refresh):
             desktop_refresh.run_desktop_refresh(args("fast"))
     with pytest.raises(ValueError, match="verified file handles"):
         desktop_refresh.run_desktop_refresh(args("fast")[:-2])
+    assert not calls and not published
+
+
+@pytest.mark.parametrize("missing_producer", [False, True])
+def test_full_preflight_blocks_before_report(refresh, monkeypatch, missing_producer):
+    from datetime import datetime, timedelta, timezone
+
+    from github_repo_auditor import producer_preflight
+    from github_repo_auditor.github_security_coverage import (
+        collect_security_coverage,
+        write_security_coverage_receipt,
+    )
+
+    output, workspace, _, args, calls, published = refresh
+    checkout = Path(desktop_refresh.__file__).resolve().parents[2]
+    producer = SimpleNamespace(
+        checkout_role="portfolio-command-center",
+        repository="saagpatel/GithubRepoAuditor",
+        ref="refs/remotes/origin/main",
+        commit="a" * 40,
+    )
+    fixture = workspace.parent / "receipt-fixture.json"
+    payload = collect_security_coverage(
+        {
+            "projects": [
+                {
+                    "identity": {"repo_full_name": f"synthetic/Alpha{i}"},
+                    "derived": {"attention_state": "active-product"},
+                }
+                for i in range(11)
+            ]
+        },
+        token=None,
+        expected_cohort_count=11,
+        now=datetime.now(timezone.utc) - timedelta(hours=25),
+        producer_commit=producer.commit,
+    )
+    write_security_coverage_receipt(payload, fixture, expected_cohort_count=11)
+    (output / desktop_refresh._SECURITY).write_bytes(fixture.read_bytes())
+    monkeypatch.setattr(
+        desktop_refresh, "_load_desktop_preflight", _load_desktop_preflight
+    )
+    monkeypatch.setattr(
+        producer_preflight, "load_producer_evidence", lambda _: producer
+    )
+    monkeypatch.setattr(
+        producer_preflight, "verify_evidence_still_current", lambda *_: None
+    )
+    monkeypatch.setenv("GHRA_PRODUCER_REPO_ROOT", str(checkout))
+    if missing_producer:
+        monkeypatch.delenv("GHRA_PRODUCER_EVIDENCE", raising=False)
+    else:
+        monkeypatch.setenv("GHRA_PRODUCER_EVIDENCE", "synthetic-pipe")
+
+    with pytest.raises(ValueError, match="producer evidence|fresh security receipt"):
+        desktop_refresh.run_desktop_refresh(args("full"))
     assert not calls and not published
 
 

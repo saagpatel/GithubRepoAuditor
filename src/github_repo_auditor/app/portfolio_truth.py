@@ -7,6 +7,7 @@ from typing import Any
 
 from github_repo_auditor.cli_output import print_info
 from github_repo_auditor.desktop_refresh import (
+    desktop_preflight_evidence,
     desktop_staging_active,
     record_desktop_publication_evidence,
 )
@@ -51,17 +52,22 @@ def run_portfolio_truth_mode(args: Any) -> None:
         else workspace_root / "PORTFOLIO-AUDIT-REPORT.md"
     )
     legacy_registry_path = Path(args.registry) if args.registry else registry_output
-    producer_evidence_path = os.environ.get("GHRA_PRODUCER_EVIDENCE")
-    producer_evidence = (
-        load_producer_evidence(Path(producer_evidence_path))
-        if producer_evidence_path
-        else None
-    )
-    producer_repo_root_value = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
-    producer_repo_root = (
-        Path(producer_repo_root_value) if producer_repo_root_value else None
-    )
     desktop = desktop_staging_active()
+    if desktop:
+        producer_repo_root, producer_evidence, preflight_binding = (
+            desktop_preflight_evidence()
+        )
+    else:
+        producer_evidence_path = os.environ.get("GHRA_PRODUCER_EVIDENCE")
+        producer_evidence = (
+            load_producer_evidence(Path(producer_evidence_path))
+            if producer_evidence_path
+            else None
+        )
+        producer_repo_root_value = os.environ.get("GHRA_PRODUCER_REPO_ROOT")
+        producer_repo_root = (
+            Path(producer_repo_root_value) if producer_repo_root_value else None
+        )
     require_producer_evidence = desktop or bool(
         os.environ.get("GHRA_REQUIRE_PRODUCER_EVIDENCE", "1") == "1"
     )
@@ -179,6 +185,7 @@ def run_portfolio_truth_mode(args: Any) -> None:
         if desktop and (
             security_receipt_binding is None
             or security_receipt_binding.receipt_state != "fresh"
+            or security_receipt_binding != preflight_binding
         ):
             raise SystemExit(
                 "Desktop refresh requires a fresh verified security receipt binding."

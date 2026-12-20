@@ -55,10 +55,14 @@ def test_desktop_cannot_opt_out_of_producer_or_invalid_receipt(
         portfolio_truth_include_security=True,
     )
     token = desktop_refresh._STAGING.set((receipt, receipt, "0" * 64))
+    preflight = desktop_refresh._DESKTOP_PREFLIGHT.set(
+        (checkout, producer, object()) if producer_present else None
+    )
     try:
-        with pytest.raises(SystemExit, match="requires"):
+        with pytest.raises((SystemExit, ValueError), match="requires"):
             portfolio_truth.run_portfolio_truth_mode(args)
     finally:
+        desktop_refresh._DESKTOP_PREFLIGHT.reset(preflight)
         desktop_refresh._STAGING.reset(token)
 
 
@@ -157,10 +161,14 @@ def test_desktop_rejects_already_expired_receipt_at_initial_load(tmp_path, monke
         portfolio_truth_security_cohort_count=1,
     )
     token = desktop_refresh._STAGING.set((receipt, receipt, loaded.content_sha256))
+    preflight = desktop_refresh._DESKTOP_PREFLIGHT.set(
+        (checkout, producer, loaded.binding())
+    )
     try:
         with pytest.raises(SystemExit, match="fresh"):
             portfolio_truth.run_portfolio_truth_mode(args)
     finally:
+        desktop_refresh._DESKTOP_PREFLIGHT.reset(preflight)
         desktop_refresh._STAGING.reset(token)
     with pytest.raises(ValueError, match="fresh"):
         desktop_refresh.verify_desktop_publication_evidence(
