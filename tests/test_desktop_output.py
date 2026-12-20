@@ -311,3 +311,43 @@ def test_final_verification_runs_under_ordinary_lock_before_rename(directory):
     finally:
         os.close(competing)
         os.close(inherited)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
+def test_new_supported_report_after_staging_blocks_publication(directory):
+    from github_repo_auditor.desktop_refresh import supported_input_names
+
+    path, parent, identity = directory
+    source_name = "audit-report-example-2026-01-01.json"
+    new_name = "audit-report-example-2026-01-02.json"
+    (path / source_name).write_bytes(b"original")
+    source = os.open(path / source_name, os.O_RDONLY)
+    try:
+        assert supported_input_names(parent) == {source_name}
+        _, hashes = output.read_desktop_files(parent, identity, {source_name: source})
+        mtimes = {source_name: os.fstat(source).st_mtime_ns}
+        called = []
+
+        def after_staging():
+            called.append(True)
+            (path / new_name).write_bytes(b"newer report")
+
+        with pytest.raises(ValueError, match="inputs changed"):
+            output.publish_desktop_files(
+                parent,
+                identity,
+                {"portfolio-truth-latest.json": b"staged truth"},
+                {"portfolio-truth-latest.json": None},
+                {"portfolio-truth-latest.json": None},
+                {source_name: (source, hashes[source_name])},
+                mtimes,
+                verify_current=after_staging,
+            )
+        assert called == [True]
+        assert not (path / "portfolio-truth-latest.json").exists()
+        assert (path / source_name).read_bytes() == b"original"
+        assert (path / new_name).read_bytes() == b"newer report"
+        # The lock created for this transaction is accounted for separately.
+        assert output._TRUTH_LOCK in supported_input_names(parent)
+    finally:
+        os.close(source)

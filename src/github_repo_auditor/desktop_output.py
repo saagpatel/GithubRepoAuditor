@@ -274,7 +274,19 @@ def _verify_inputs(
     source_mtimes: dict[str, int] | None = None,
 ) -> None:
     """Recheck borrowed inputs while holding the same lock as publication."""
+    from github_repo_auditor.desktop_refresh import (
+        _TRUTH_LOCK as truth_lock_name,
+        is_supported_input,
+        supported_input_names,
+    )
+
     _validate_names(inputs, inputs=True)
+    # The ordinary publisher may create its lock after the initial snapshot.
+    # It is separately verified and held through publication.
+    observed = supported_input_names(parent) - {truth_lock_name}
+    recorded = {name for name in inputs if is_supported_input(name)} - {truth_lock_name}
+    if observed != recorded:
+        raise ValueError("Desktop inputs changed during refresh.")
     if source_mtimes is not None and set(source_mtimes) != set(inputs):
         raise ValueError("Invalid desktop input timestamps.")
     for name, (handle, digest) in inputs.items():
@@ -411,6 +423,7 @@ def _publish_locked(
                     "Current producer and receipt verification is required."
                 )
             verify_current()
+            _verify_inputs(parent, inputs or {}, source_mtimes)
             _check_truth_lock(parent, truth_lock)
             for leaf, stage in staged.items():
                 _verify_handle(parent, leaf, None)

@@ -103,6 +103,17 @@ _TRUTH_LOCK = ".portfolio-truth-latest.json.lock"
 _JOURNAL = ".portfolio-truth-publish-journal.json"
 
 
+def is_supported_input(name: str) -> bool:
+    """Use the same flat input inventory for staging and final publication."""
+    return bool(
+        _OUTPUT.fullmatch(name) or name in _SECURITY_INPUTS or name == _TRUTH_LOCK
+    )
+
+
+def supported_input_names(parent: int) -> set[str]:
+    return {name for name in os.listdir(parent) if is_supported_input(name)}
+
+
 def _supported(argv: list[str]) -> tuple[str, str, str, dict[str, int]]:
     """Accept one fixed desktop refresh mode for a single transaction."""
     args = list(argv)
@@ -169,13 +180,7 @@ def run_desktop_refresh(argv: list[str]) -> None:
         entries = os.listdir(fd)
         if _JOURNAL in entries:
             raise ValueError("An unfinished truth publication requires reconciliation.")
-        names = sorted(
-            name
-            for name in entries
-            if _OUTPUT.fullmatch(name)
-            or name in _SECURITY_INPUTS
-            or name == _TRUTH_LOCK
-        )
+        names = sorted(supported_input_names(fd))
         if len(names) > 4096:
             raise ValueError("Desktop output contains too many supported files.")
         # Existing files must have a verified inherited handle. Directory
