@@ -516,3 +516,68 @@ def test_project_authority_copy_requires_exact_types(collision_bundle):
     representative["dirty_path_count"] = False
     with pytest.raises(ValueError, match="authority differs"):
         read_private_truth_bundle(payload, registry, registry_md, report_md)
+
+
+def test_observed_linked_worktree_must_be_inside_recorded_workspace(observed_bundle):
+    payload, registry, registry_md, report_md = deepcopy(observed_bundle)
+    state = payload["projects"][0]["repository_state"]
+    linked = deepcopy(state["worktrees"][0])
+    linked["path"] = str(Path(payload["workspace_root"]).parent / "outside" / "Alpha")
+    state["worktrees"].append(linked)
+    state["topology"]["worktree_count"] += 1
+    state["topology"]["linked_worktree_count"] += 1
+    with pytest.raises(ValueError, match="worktree path is outside"):
+        read_private_truth_bundle(
+            payload, registry, registry_md, report_md, security_max_age_hours=48
+        )
+
+
+def test_topology_free_project_identity_must_stay_in_workspace(bundle):
+    from github_repo_auditor.portfolio_truth_validate import _snapshot_from_payload
+
+    payload, _, _, _ = deepcopy(bundle)
+    identity = payload["projects"][0]["identity"]
+    identity["project_key"] = identity["path"] = "../Beta"
+    snapshot = _snapshot_from_payload(payload)
+    payload = snapshot.to_dict()
+    registry = build_project_registry(payload, generated_at=snapshot.generated_at)
+    with pytest.raises(ValueError, match="identity path is outside"):
+        read_private_truth_bundle(
+            payload,
+            registry,
+            render_registry_markdown(snapshot),
+            render_portfolio_report_markdown(snapshot, "portfolio-truth-latest.json"),
+        )
+
+
+def test_discarded_checkout_evidence_requires_exact_json_types(collision_bundle):
+    payload, registry, registry_md, report_md = deepcopy(collision_bundle)
+    payload = json.loads(json.dumps(payload))
+    project = next(
+        p for p in payload["projects"] if p["identity"]["project_key"] == "Repo"
+    )
+    project_authority = project["repository_state"]["checkout_authority"]
+    summary_authority = next(
+        group
+        for group in payload["source_summary"]["checkout_collisions"]["groups"]
+        if group["origin"] == project_authority["origin"]
+    )
+    for authority in (project_authority, summary_authority):
+        row = next(
+            item for item in authority["discarded_checkouts"] if item["bare"] is True
+        )
+        row["bare"] = 1
+    with pytest.raises(ValueError, match="Discarded checkout evidence"):
+        read_private_truth_bundle(payload, registry, registry_md, report_md)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_registry_group_must_match_project_identity(bundle, missing):
+    payload, registry, registry_md, report_md = deepcopy(bundle)
+    entry = next(item for item in registry["entries"] if item["source"] == "auditor")
+    if missing:
+        del entry["group_key"]
+    else:
+        entry["group_key"] = "another-group"
+    with pytest.raises(ValueError, match="registry"):
+        read_private_truth_bundle(payload, registry, registry_md, report_md)

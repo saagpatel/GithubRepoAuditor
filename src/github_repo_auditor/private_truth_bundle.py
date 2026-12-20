@@ -73,6 +73,7 @@ def read_private_truth_bundle(
         project.identity.project_key: (
             project.identity.display_name or project.identity.project_key,
             project.identity.repo_full_name or None,
+            project.identity.group_key,
         )
         for project in snapshot.projects
     }
@@ -84,6 +85,7 @@ def read_private_truth_bundle(
         if not isinstance(entry, dict) or not {
             "canonical_key",
             "display_name",
+            "group_key",
             "repo_full_name",
             "supp_key",
             "source",
@@ -120,7 +122,7 @@ def read_private_truth_bundle(
         if source == "auditor":
             if (
                 key not in expected
-                or (entry.get("display_name"), entry.get("repo_full_name"))
+                or (entry["display_name"], entry["repo_full_name"], entry["group_key"])
                 != expected[key]
             ):
                 raise ValueError(

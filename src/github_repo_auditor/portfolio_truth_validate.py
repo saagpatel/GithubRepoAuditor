@@ -75,21 +75,7 @@ from github_repo_auditor.portfolio_truth_types import (
 from github_repo_auditor.producer_preflight import ProducerEvidence
 from github_repo_auditor.registry_parser import _normalize, parse_registry_markdown
 from github_repo_auditor.security_admission import derive_security_admission
-
-
-def _same_json_value(left: object, right: object) -> bool:
-    """Compare producer JSON without equating booleans and numeric counts."""
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(
-            _same_json_value(value, right[key]) for key, value in left.items()
-        )
-    if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(
-            _same_json_value(a, b) for a, b in zip(left, right, strict=True)
-        )
-    return left == right
+from github_repo_auditor.strict_json import same_json_value as _same_json_value
 
 
 def validate_truth_snapshot(
@@ -102,6 +88,11 @@ def validate_truth_snapshot(
     if security_max_age_hours <= 0:
         raise ValueError("Security max age hours must be positive.")
     _validate_runtime_dataclass(snapshot, "snapshot")
+    recorded_root = (
+        _recorded_workspace_root(snapshot.workspace_root)
+        if recorded_paths_only
+        else None
+    )
     if snapshot.schema_version != SCHEMA_VERSION:
         raise ValueError(f"Unexpected schema version: {snapshot.schema_version}")
     if snapshot.derivation_policy_version != DERIVATION_POLICY_VERSION:
@@ -141,8 +132,8 @@ def validate_truth_snapshot(
                 "PortfolioTruth supplementary project identity cannot declare "
                 f"a repository: {key}."
             )
-        if recorded_paths_only:
-            _validate_recorded_configured_path(snapshot, project)
+        if recorded_root is not None:
+            _validate_recorded_configured_path(recorded_root, project)
         required_identity = (
             project.identity.project_key,
             project.identity.display_name,
@@ -325,20 +316,43 @@ def validate_truth_snapshot(
         raise ValueError("PortfolioTruth coverage differs from the producer envelope.")
 
 
+def _recorded_workspace_root(value: str) -> Path:
+    root = Path(value)
+    if not root.is_absolute():
+        raise ValueError("Recorded workspace root must be absolute.")
+    _path_identity(value, recorded_only=True)
+    return root
+
+
 def _validate_recorded_configured_path(
-    snapshot: PortfolioTruthSnapshot, project: PortfolioTruthProject
+    root: Path, project: PortfolioTruthProject
 ) -> None:
-    """Bind the recorded checkout to its identity or validated representative."""
+    """Bind recorded identities and all observed paths to the workspace."""
+    identity = project.identity.path
+    identity_path = Path(identity)
+    if (
+        identity_path.is_absolute()
+        or str(identity_path) != identity
+        or identity == "."
+        or ".." in identity_path.parts
+    ):
+        raise ValueError("Recorded project identity path is outside its workspace.")
     topology = project.repository_state.get("topology")
     if topology is None:
         return
     if not isinstance(topology, Mapping):
         raise ValueError("Recorded repository topology must be an object.")
-    root = Path(snapshot.workspace_root)
-    if not root.is_absolute():
-        raise ValueError("Recorded workspace root must be absolute.")
-    _path_identity(snapshot.workspace_root, recorded_only=True)
-    relative = project.identity.path
+    worktrees = project.repository_state.get("worktrees")
+    for worktree in worktrees if isinstance(worktrees, list) else ():
+        if not isinstance(worktree, Mapping) or not isinstance(
+            worktree.get("path"), str
+        ):
+            continue
+        path = _path_identity(worktree["path"], recorded_only=True)
+        candidate = Path(path)
+        if candidate.is_absolute() and not candidate.is_relative_to(root):
+            raise ValueError("Recorded worktree path is outside its workspace.")
+    relative = identity
     authority = project.repository_state.get("checkout_authority")
     if authority is not None:
         relative = validate_checkout_authority_envelope(

@@ -10,6 +10,7 @@ from github_repo_auditor.portfolio_truth_types import (
     CHECKOUT_COLLISION_SCHEMA_VERSION,
     case_insensitive_sort_key,
 )
+from github_repo_auditor.strict_json import same_json_value
 
 
 @dataclass(frozen=True)
@@ -195,7 +196,7 @@ def validate_checkout_authority_envelope(
     expected_discarded = [
         checkout for checkout in checkouts if checkout["path"] != representative_path
     ]
-    if discarded != expected_discarded:
+    if not same_json_value(discarded, expected_discarded):
         raise ValueError("Discarded checkout evidence does not match the checkout set.")
 
     declared_paths = authority.get("declared_checkout_paths")

@@ -4,6 +4,21 @@ import json
 import math
 
 
+def same_json_value(left: object, right: object) -> bool:
+    """Compare JSON values without equating booleans and numeric counts."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            same_json_value(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            same_json_value(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
 def load_unique_json(payload: str | bytes):
     def unique(pairs):
         result = {}
