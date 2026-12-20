@@ -106,7 +106,8 @@ def test_retention_limit_preflight(directory, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS exclusive rename")
-def test_native_publish_new_and_replace_retains_original(directory):
+@pytest.mark.parametrize("lock_request", [{}, {output._TRUTH_LOCK: None}])
+def test_native_publish_new_and_replace_retains_original(directory, lock_request):
     path, fd, identity = directory
     try:
         from github_repo_auditor.replacement_metadata import require_replacement_mount
@@ -119,7 +120,7 @@ def test_native_publish_new_and_replace_retains_original(directory):
         identity,
         {"sample.json": b"one"},
         {"sample.json": None},
-        {"sample.json": None},
+        {"sample.json": None, **lock_request},
         verify_current=lambda: None,
         verify_final=lambda: None,
     )
@@ -402,3 +403,23 @@ def test_late_changes_leave_transaction_pending(directory, monkeypatch, change):
         assert '"complete"' not in journal
     finally:
         os.close(source)
+
+
+def test_staged_descriptor_closes_on_write_failure(tmp_path, monkeypatch):
+    directory_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    captured = []
+
+    def fail(fd, data):
+        captured.append(fd)
+        raise OSError("synthetic staging failure")
+
+    monkeypatch.setattr(output, "_write_all", fail)
+    try:
+        with pytest.raises(OSError, match="synthetic staging failure"):
+            with output._staged_file(directory_fd, "file-0", b"partial"):
+                pytest.fail("failed stage must not enter publication")
+        assert len(captured) == 1
+        with pytest.raises(OSError):
+            os.fstat(captured[0])
+    finally:
+        os.close(directory_fd)

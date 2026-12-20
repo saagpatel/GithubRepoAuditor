@@ -15,7 +15,7 @@ import re
 import secrets
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections.abc import Callable
 
 from github_repo_auditor.desktop_inventory import (
@@ -206,11 +206,33 @@ def read_desktop_files(
             fcntl.flock(parent, fcntl.LOCK_UN)
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    remaining = memoryview(data)
+    while remaining:
+        size = os.write(fd, remaining)
+        if size <= 0:
+            raise OSError("Desktop write made no progress.")
+        remaining = remaining[size:]
+    os.fsync(fd)
+
+
 def _record(journal: int, data: dict) -> None:
-    payload = (json.dumps(data, sort_keys=True) + "\n").encode()
-    with os.fdopen(os.dup(journal), "ab", buffering=0) as stream:
-        stream.write(payload)
-    os.fsync(journal)
+    _write_all(journal, (json.dumps(data, sort_keys=True) + "\n").encode())
+
+
+@contextmanager
+def _staged_file(transaction: int, stage: str, content: bytes):
+    fd = os.open(
+        stage,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=transaction,
+    )
+    try:
+        _write_all(fd, content)
+        yield fd
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -382,7 +404,7 @@ def publish_desktop_files(
                     identity,
                     files,
                     expected,
-                    handles,
+                    {**handles, _TRUTH_LOCK: truth_lock},
                     inputs,
                     source_mtimes,
                     verify_current,
@@ -435,7 +457,8 @@ def _publish_locked(
         )
         staged_handles = {}
         published = {}
-        try:
+        with ExitStack() as resources:
+            resources.callback(os.close, journal)
             _record(
                 journal,
                 {
@@ -448,17 +471,9 @@ def _publish_locked(
             staged = {}
             for index, (leaf, content) in enumerate(files.items()):
                 stage = f"file-{index}"
-                fd = os.open(
-                    stage,
-                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=transaction,
+                staged_handles[leaf] = resources.enter_context(
+                    _staged_file(transaction, stage, content)
                 )
-                staged_handles[leaf] = fd
-                with os.fdopen(os.dup(fd), "wb") as stream:
-                    stream.write(content)
-                    stream.flush()
-                os.fsync(fd)
                 staged[leaf] = stage
             os.fsync(transaction)
             _verify_inputs(
@@ -507,10 +522,6 @@ def _publish_locked(
             _verify_inputs(parent, inputs or {}, source_mtimes, published, fingerprints)
             _check_truth_lock(parent, truth_lock)
             _record(journal, {"state": "complete"})
-        finally:
-            for fd in staged_handles.values():
-                os.close(fd)
-            os.close(journal)
         _rename(parent, pending, parent, _RETAINED + token, 4)
         os.fsync(parent)
     finally:
