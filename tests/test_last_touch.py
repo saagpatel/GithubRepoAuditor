@@ -396,10 +396,13 @@ def test_rename_from_source_to_root_readme_is_substantive(checkout: Path) -> Non
 @pytest.mark.parametrize(
     "destination", ["refs/remotes/origin/*", "refs/mirror/origin/*"]
 )
+@pytest.mark.parametrize("branch", ["main", "topic\u00a0"])
 def test_behind_remote_uses_local_tracking_ref(
-    checkout: Path, tmp_path: Path, destination: str
+    checkout: Path, tmp_path: Path, destination: str, branch: str
 ) -> None:
     local_sha = _commit(checkout, REAL_DATE, "feat: first change", "src/x.py")
+    if branch != "main":
+        _git(checkout, "branch", "-m", branch)
     clone = tmp_path / "clone"
     _git(tmp_path, "clone", str(checkout), str(clone))
     _git(clone, "config", "remote.origin.fetch", f"+refs/heads/*:{destination}")
@@ -465,6 +468,17 @@ def test_hostile_log_config_does_not_change_result(checkout: Path) -> None:
         "log.showRoot": "false",
     }.items():
         _git(checkout, "config", "--local", key, value)
+
+    assert last_touch(checkout) == expected
+
+
+def test_git_ignores_local_replacement_ref(checkout: Path) -> None:
+    replacement = _commit(checkout, REAL_DATE, SWEEP_SUBJECT, "README.md")
+    real = _commit(checkout, SWEEP_DATE, "feat: substantive change", "src/x.py")
+    expected = last_touch(checkout)
+    assert expected.last_substantive_sha == real
+
+    _git(checkout, "update-ref", f"refs/replace/{real}", replacement)
 
     assert last_touch(checkout) == expected
 

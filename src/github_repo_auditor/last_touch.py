@@ -149,7 +149,15 @@ def _git(
 ) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo_path), "--git-dir=.git", "--work-tree=.", *args],
+            [
+                "git",
+                "--no-replace-objects",
+                "-C",
+                str(repo_path),
+                "--git-dir=.git",
+                "--work-tree=.",
+                *args,
+            ],
             capture_output=True,
             # Partial clones can otherwise fetch missing objects on a read.
             env={
@@ -227,7 +235,7 @@ def _commit_date(repo_path: Path, sha: str) -> str:
 def _remote_newest(repo_path: Path, head: str) -> str | None:
     branch_ref = _git(
         repo_path, "symbolic-ref", "--quiet", "HEAD", ok=(0, 1)
-    ).stdout.strip()
+    ).stdout.removesuffix("\n")
     if not branch_ref.startswith("refs/heads/"):
         return None
     branch = branch_ref.removeprefix("refs/heads/")
@@ -244,7 +252,7 @@ def _remote_newest(repo_path: Path, head: str) -> str | None:
         "--symbolic-full-name",
         "@{upstream}",
         ok=(0, 1, 128),
-    ).stdout.strip()
+    ).stdout.removesuffix("\n")
     if not upstream:
         return None
     upstream_sha = _git(repo_path, "rev-parse", "--verify", upstream).stdout.strip()

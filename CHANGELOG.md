@@ -19,6 +19,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
   housekeeping paths such as `.claude/` are skipped whatever their subject).
   Other bumps that also edit a manifest count as real work and can make a repository look more recently
   active than it is.
+  - 2026-12-20 — The census passes `--no-replace-objects` to every Git command
+    so local replacement refs cannot change the history it reads.
+  - 2026-12-20 — The census removes only Git's newline from branch and upstream
+    ref output, preserving legal trailing Unicode whitespace.
 
 - Preserve missing workspace project keys as explicit inventory gaps across
   portfolio truth generations so consumers can surface incomplete scans.
