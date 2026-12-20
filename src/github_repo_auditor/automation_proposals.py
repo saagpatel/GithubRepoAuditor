@@ -169,6 +169,10 @@ def build_automation_proposals(
 # --- persistence -----------------------------------------------------------
 
 
+class ProposalQueueValidationError(ValueError):
+    """A proposal queue failed validation before it could be used or saved."""
+
+
 class _ProposalQueueMissing(FileNotFoundError):
     """The queue was absent at open, while its pinned directory was valid."""
 
@@ -256,9 +260,11 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
     """Load proposals from a bounded snapshot; a missing file returns []."""
     try:
         payload, _ = read_regular_queue_snapshot(path)
+        return parse_proposals_bytes(payload, path=path)
     except _ProposalQueueMissing:
         return []
-    return parse_proposals_bytes(payload, path=path)
+    except ValueError as error:
+        raise ProposalQueueValidationError(str(error)) from error
 
 
 def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
@@ -267,8 +273,11 @@ def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
         "contract_version": CONTRACT_VERSION,
         "proposals": [proposal.to_dict() for proposal in proposals],
     }
-    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
-    parse_proposals_bytes(text.encode("utf-8"), path=path)
+    try:
+        text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+        parse_proposals_bytes(text.encode("utf-8"), path=path)
+    except ValueError as error:
+        raise ProposalQueueValidationError(str(error)) from error
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 

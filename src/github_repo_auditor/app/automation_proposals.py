@@ -23,6 +23,7 @@ def run_automation_proposals_mode(args) -> None:
         ACTION_CONTEXT_PR,
         ProposalApprovalError,
         ProposalNotFoundError,
+        ProposalQueueValidationError,
         approve_proposal,
         build_automation_proposals,
         load_proposals,
@@ -35,11 +36,33 @@ def run_automation_proposals_mode(args) -> None:
     proposals_path = output_dir / "pending-proposals.json"
     now = datetime.now(timezone.utc).isoformat()
 
+    def load_queue(*, warn_only=False):
+        try:
+            return load_proposals(proposals_path)
+        except (OSError, ValueError):
+            print_warning(
+                "Proposal queue is invalid or unreadable. Check it before retrying."
+            )
+            if warn_only:
+                return None
+            raise SystemExit(1) from None
+
+    def save_queue(proposals):
+        try:
+            save_proposals(proposals_path, proposals)
+        except (OSError, ValueError):
+            print_warning(
+                "Proposal queue could not be saved. Check it before retrying."
+            )
+            raise SystemExit(1) from None
+
     if getattr(args, "approve_proposal", None) or getattr(
         args, "reject_proposal", None
     ):
+        proposals = load_queue(warn_only=True)
+        if proposals is None:
+            return
         try:
-            proposals = load_proposals(proposals_path)
             if getattr(args, "approve_proposal", None):
                 updated = approve_proposal(
                     proposals,
@@ -56,12 +79,12 @@ def run_automation_proposals_mode(args) -> None:
         except (ProposalNotFoundError, ProposalApprovalError, ValueError) as exc:
             print_warning(str(exc))
             return
-        save_proposals(proposals_path, updated)
+        save_queue(updated)
         print_info(label)
         return
 
     if getattr(args, "list_proposals", False):
-        proposals = load_proposals(proposals_path)
+        proposals = load_queue()
         if not proposals:
             print_info("No bounded-automation proposals in the queue.")
             return
@@ -95,14 +118,14 @@ def run_automation_proposals_mode(args) -> None:
         candidates = select_automation_candidates(
             truth, decision_quality_status=decision_quality_status
         )
-        existing = load_proposals(proposals_path)
+        existing = load_queue()
         merged = build_automation_proposals(
             candidates, action_type=ACTION_CONTEXT_PR, created_at=now, existing=existing
         )
         merged = build_automation_proposals(
             candidates, action_type=ACTION_CATALOG_SEED, created_at=now, existing=merged
         )
-        save_proposals(proposals_path, merged)
+        save_queue(merged)
         print_info(
             f"Proposal queue: {len(merged)} total ({len(merged) - len(existing)} new) "
             f"from {len(candidates)} eligible candidate(s)."
@@ -116,7 +139,7 @@ def run_automation_proposals_mode(args) -> None:
             build_portfolio_truth_snapshot,
         )
 
-        if not executable_proposals(load_proposals(proposals_path)):
+        if not executable_proposals(load_queue()):
             print_info("No approved bounded-automation proposals to execute.")
             return
 
@@ -143,14 +166,20 @@ def run_automation_proposals_mode(args) -> None:
             include_notion=True,
         )
         apply = bool(getattr(args, "apply", False))
-        results = execute_approved_proposals(
-            proposals_path=proposals_path,
-            snapshot=build_result.snapshot,
-            workspace_root=workspace_root,
-            catalog_path=catalog_path,
-            executed_at=now,
-            dry_run=not apply,
-        )
+        try:
+            results = execute_approved_proposals(
+                proposals_path=proposals_path,
+                snapshot=build_result.snapshot,
+                workspace_root=workspace_root,
+                catalog_path=catalog_path,
+                executed_at=now,
+                dry_run=not apply,
+            )
+        except ProposalQueueValidationError:
+            print_warning(
+                "Execution could not be confirmed. Check local results and the queue before retrying."
+            )
+            raise SystemExit(1) from None
         if not results:
             print_info("No approved bounded-automation proposals to execute.")
             return

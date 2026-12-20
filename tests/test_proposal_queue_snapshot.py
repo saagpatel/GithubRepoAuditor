@@ -205,3 +205,197 @@ def test_non_utf8_or_bom_queue_is_rejected(tmp_path, payload):
     with pytest.raises(ValueError, match="Malformed proposals"):
         proposals.load_proposals(path)
     assert path.read_bytes() == payload
+
+
+def _prepare_propose_without_external_state(monkeypatch):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+    from github_repo_auditor import portfolio_automation, weekly_command_center
+
+    monkeypatch.setattr(
+        weekly_command_center, "load_latest_portfolio_truth", lambda _: (None, object())
+    )
+    monkeypatch.setattr(
+        app,
+        "refresh_latest_report_state",
+        lambda *_: (None, None, SimpleNamespace(operator_summary={})),
+    )
+    monkeypatch.setattr(
+        portfolio_automation, "select_automation_candidates", lambda *_, **__: []
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "exit_status"),
+    [
+        ({"approve_proposal": "context-pr:o/r"}, None),
+        ({"reject_proposal": "context-pr:o/r"}, None),
+        ({"list_proposals": True}, 1),
+        ({"propose_automation": True}, 1),
+        ({"execute_proposals": True}, 1),
+    ],
+)
+def test_invalid_queue_cli_modes_do_not_report_success_or_leak_data(
+    tmp_path, monkeypatch, mode, exit_status
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+
+    _prepare_propose_without_external_state(monkeypatch)
+    secret = "private-queue-marker"
+    payload = json.dumps(
+        {
+            "proposals": [
+                {"proposal_id": secret, "action_type": "context-pr", "status": secret}
+            ]
+        }
+    ).encode()
+    path = tmp_path / "pending-proposals.json"
+    path.write_bytes(payload)
+    warnings, messages = [], []
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    args = SimpleNamespace(output_dir=str(tmp_path), **mode)
+    if exit_status is None:
+        app.run_automation_proposals_mode(args)
+    else:
+        with pytest.raises(SystemExit) as result:
+            app.run_automation_proposals_mode(args)
+        assert result.value.code == exit_status
+    assert warnings == [
+        "Proposal queue is invalid or unreadable. Check it before retrying."
+    ]
+    assert not messages
+    assert secret not in warnings[0]
+    assert path.read_bytes() == payload
+
+
+def test_cli_propose_invalid_output_does_not_report_success_or_create_queue(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+
+    _prepare_propose_without_external_state(monkeypatch)
+    monkeypatch.setattr(proposals, "MAX_PROPOSAL_QUEUE_BYTES", 8)
+    monkeypatch.setattr(
+        proposals,
+        "build_automation_proposals",
+        lambda *_, **__: [
+            proposals.AutomationProposal(
+                "private-queue-marker", "context-pr", "R", "o/r", "text"
+            )
+        ],
+    )
+    warnings, messages = [], []
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    with pytest.raises(SystemExit) as result:
+        app.run_automation_proposals_mode(
+            SimpleNamespace(output_dir=str(tmp_path), propose_automation=True)
+        )
+    assert result.value.code == 1
+    assert warnings == ["Proposal queue could not be saved. Check it before retrying."]
+    assert not messages and not list(tmp_path.iterdir())
+
+
+def test_cli_execution_queue_failure_reports_uncertainty_without_raw_details(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+    from github_repo_auditor import automation_workflow, portfolio_truth_reconcile
+
+    queue = tmp_path / "pending-proposals.json"
+    proposals.save_proposals(
+        queue,
+        [
+            proposals.AutomationProposal(
+                "context-pr:o/r",
+                "context-pr",
+                "R",
+                "o/r",
+                "text",
+                status=proposals.STATUS_APPROVED,
+            )
+        ],
+    )
+    original = queue.read_bytes()
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "build_portfolio_truth_snapshot",
+        lambda **_: SimpleNamespace(snapshot=object()),
+    )
+    calls = []
+
+    def fail_after_possible_effect(**kwargs):
+        calls.append(kwargs)
+        raise proposals.ProposalQueueValidationError("private-queue-marker")
+
+    monkeypatch.setattr(
+        automation_workflow, "execute_approved_proposals", fail_after_possible_effect
+    )
+    warnings, messages = [], []
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    with pytest.raises(SystemExit) as result:
+        app.run_automation_proposals_mode(
+            SimpleNamespace(
+                output_dir=str(tmp_path),
+                workspace_root=str(tmp_path),
+                execute_proposals=True,
+                apply=True,
+            )
+        )
+    assert result.value.code == 1 and len(calls) == 1
+    assert calls[0]["dry_run"] is False
+    assert warnings == [
+        "Execution could not be confirmed. Check local results and the queue before retrying."
+    ]
+    assert not messages and queue.read_bytes() == original
+
+
+@pytest.mark.parametrize("error_type", [ValueError, OSError])
+def test_cli_execution_does_not_handle_unrelated_errors(
+    tmp_path, monkeypatch, error_type
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+    from github_repo_auditor import automation_workflow, portfolio_truth_reconcile
+
+    proposals.save_proposals(
+        tmp_path / "pending-proposals.json",
+        [
+            proposals.AutomationProposal(
+                "context-pr:o/r",
+                "context-pr",
+                "R",
+                "o/r",
+                "text",
+                status=proposals.STATUS_APPROVED,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "build_portfolio_truth_snapshot",
+        lambda **_: SimpleNamespace(snapshot=object()),
+    )
+
+    def fail(**_):
+        raise error_type("unrelated failure")
+
+    monkeypatch.setattr(automation_workflow, "execute_approved_proposals", fail)
+    with pytest.raises(error_type, match="unrelated failure"):
+        app.run_automation_proposals_mode(
+            SimpleNamespace(
+                output_dir=str(tmp_path),
+                workspace_root=str(tmp_path),
+                execute_proposals=True,
+            )
+        )
