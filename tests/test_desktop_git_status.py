@@ -58,7 +58,7 @@ def test_desktop_observation_never_runs_worktree_filters(
             assert input_data == b"tracked\0"
             value = b"lfs" if path.name in filtered else b"unspecified"
             return 0, b"tracked\0filter\0" + value + b"\0"
-        pytest.fail(f"Unexpected Git command {args!r}")
+        raise AssertionError(f"Unexpected Git command {args!r}")
 
     monkeypatch.setattr(status, "_git", fake_git)
     for name in ("target", "unrelated"):
