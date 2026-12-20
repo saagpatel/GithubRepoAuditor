@@ -334,7 +334,7 @@ def test_cli_execution_queue_failure_reports_uncertainty_without_raw_details(
 
     def fail_after_possible_effect(**kwargs):
         calls.append(kwargs)
-        raise proposals.ProposalQueueValidationError("private-queue-marker")
+        raise automation_workflow.ProposalQueuePersistenceError("private-queue-marker")
 
     monkeypatch.setattr(
         automation_workflow, "execute_approved_proposals", fail_after_possible_effect
@@ -359,7 +359,9 @@ def test_cli_execution_queue_failure_reports_uncertainty_without_raw_details(
     assert not messages and queue.read_bytes() == original
 
 
-@pytest.mark.parametrize("error_type", [ValueError, OSError])
+@pytest.mark.parametrize(
+    "error_type", [ValueError, OSError, proposals.ProposalQueueValidationError]
+)
 def test_cli_execution_does_not_handle_unrelated_errors(
     tmp_path, monkeypatch, error_type
 ):
@@ -535,7 +537,10 @@ def test_propose_checks_invalid_queue_before_missing_truth(tmp_path, monkeypatch
     assert path.read_bytes() == b"{broken"
 
 
-def test_cli_warns_after_applied_queue_save_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "error_type", [PermissionError, proposals.ProposalQueueValidationError]
+)
+def test_cli_warns_after_applied_queue_save_failure(tmp_path, monkeypatch, error_type):
     from types import SimpleNamespace
 
     from github_repo_auditor.app import automation_proposals as app
@@ -570,7 +575,7 @@ def test_cli_warns_after_applied_queue_save_failure(tmp_path, monkeypatch):
         )
 
     def denied(*args, **kwargs):
-        raise PermissionError("private-path-marker")
+        raise error_type("private-path-marker")
 
     monkeypatch.setattr(workflow, "_dispatch_proposal", dispatch)
     monkeypatch.setattr(workflow, "save_proposals", denied)
@@ -593,8 +598,11 @@ def test_cli_warns_after_applied_queue_save_failure(tmp_path, monkeypatch):
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    "error_type", [PermissionError, proposals.ProposalQueueValidationError]
+)
 def test_cli_second_queue_read_failure_is_sanitized_before_dispatch(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, error_type
 ):
     from types import SimpleNamespace
 
@@ -623,7 +631,7 @@ def test_cli_second_queue_read_failure_is_sanitized_before_dispatch(
 
     def denied(_):
         calls.append("second-read")
-        raise PermissionError("private-path-marker")
+        raise error_type("private-path-marker")
 
     monkeypatch.setattr(workflow, "load_proposals", denied)
     monkeypatch.setattr(
@@ -651,3 +659,137 @@ def test_cli_second_queue_read_failure_is_sanitized_before_dispatch(
         "Proposal queue is invalid or unreadable. Check it before retrying."
     ]
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("transition_at", ["refresh", "selection"])
+def test_propose_preserves_execution_recorded_during_refresh(
+    tmp_path, monkeypatch, transition_at
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+
+    _prepare_propose_without_external_state(monkeypatch)
+    path = tmp_path / "pending-proposals.json"
+    proposal = proposals.AutomationProposal(
+        "context-pr:o/r",
+        "context-pr",
+        "R",
+        "o/r",
+        "text",
+        status=proposals.STATUS_APPROVED,
+    )
+    proposals.save_proposals(path, [proposal])
+
+    def record_execution():
+        updated = proposals.mark_executed(
+            proposals.load_proposals(path),
+            proposal.proposal_id,
+            executed_at="2026-12-20T12:00:00Z",
+            execution_ref="synthetic-reference",
+        )
+        proposals.save_proposals(path, updated)
+
+    def refresh(*_):
+        if transition_at == "refresh":
+            record_execution()
+        return None, None, SimpleNamespace(operator_summary={})
+
+    def select(*_, **__):
+        if transition_at == "selection":
+            record_execution()
+        return []
+
+    from github_repo_auditor import portfolio_automation
+
+    monkeypatch.setattr(app, "refresh_latest_report_state", refresh)
+    monkeypatch.setattr(portfolio_automation, "select_automation_candidates", select)
+    warnings, messages = [], []
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    app.run_automation_proposals_mode(
+        SimpleNamespace(output_dir=str(tmp_path), propose_automation=True)
+    )
+    persisted = proposals.load_proposals(path)[0]
+    assert persisted.status == proposals.STATUS_EXECUTED
+    assert persisted.execution_ref == "synthetic-reference"
+    assert not warnings and "1 total (0 new)" in messages[0]
+
+
+def test_cli_capacity_failure_reports_no_dispatch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+    from github_repo_auditor import (
+        automation_workflow as workflow,
+        portfolio_truth_reconcile,
+    )
+
+    path = tmp_path / "pending-proposals.json"
+    proposal = proposals.AutomationProposal(
+        "context-pr:o/r",
+        "context-pr",
+        "R",
+        "o/r",
+        "text",
+        status=proposals.STATUS_APPROVED,
+    )
+    proposals.save_proposals(path, [proposal])
+    original = path.read_bytes()
+    monkeypatch.setattr(proposals, "MAX_PROPOSAL_QUEUE_BYTES", len(original) + 1)
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "build_portfolio_truth_snapshot",
+        lambda **_: SimpleNamespace(snapshot=SimpleNamespace(projects=[])),
+    )
+    monkeypatch.setattr(workflow, "_resolve_project", lambda *_: object())
+    calls, warnings, messages = [], [], []
+    monkeypatch.setattr(
+        workflow, "_dispatch_proposal", lambda *a, **kw: calls.append("dispatch")
+    )
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    with pytest.raises(SystemExit) as result:
+        app.run_automation_proposals_mode(
+            SimpleNamespace(
+                output_dir=str(tmp_path),
+                workspace_root=str(tmp_path),
+                execute_proposals=True,
+                apply=True,
+            )
+        )
+    assert result.value.code == 1 and not calls and not messages
+    assert warnings == [
+        "Proposal batch rejected before dispatch because the executed queue would exceed its writer limits."
+    ]
+    assert path.read_bytes() == original
+
+
+def test_propose_revalidates_after_selection_without_overwriting_bad_queue(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import automation_proposals as app
+    from github_repo_auditor import portfolio_automation
+
+    _prepare_propose_without_external_state(monkeypatch)
+    path = tmp_path / "pending-proposals.json"
+    proposals.save_proposals(path, [])
+
+    def select(*_, **__):
+        path.write_bytes(b"{broken")
+        return []
+
+    monkeypatch.setattr(portfolio_automation, "select_automation_candidates", select)
+    warnings, messages = [], []
+    monkeypatch.setattr(app, "print_warning", warnings.append)
+    monkeypatch.setattr(app, "print_info", messages.append)
+    with pytest.raises(SystemExit) as result:
+        app.run_automation_proposals_mode(
+            SimpleNamespace(output_dir=str(tmp_path), propose_automation=True)
+        )
+    assert result.value.code == 1 and not messages and path.read_bytes() == b"{broken"
+    assert warnings == [
+        "Proposal queue is invalid or unreadable. Check it before retrying."
+    ]

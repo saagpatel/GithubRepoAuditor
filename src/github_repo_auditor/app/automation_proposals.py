@@ -23,7 +23,6 @@ def run_automation_proposals_mode(args) -> None:
         ACTION_CONTEXT_PR,
         ProposalApprovalError,
         ProposalNotFoundError,
-        ProposalQueueValidationError,
         approve_proposal,
         build_automation_proposals,
         load_proposals,
@@ -92,7 +91,7 @@ def run_automation_proposals_mode(args) -> None:
         return
 
     if getattr(args, "propose_automation", False):
-        existing = load_queue()
+        load_queue()
         from github_repo_auditor.weekly_command_center import (
             load_latest_portfolio_truth,
         )
@@ -115,6 +114,9 @@ def run_automation_proposals_mode(args) -> None:
         candidates = select_automation_candidates(
             truth, decision_quality_status=decision_quality_status
         )
+        # Refresh after potentially long-running report and candidate work so
+        # completed transitions observed during it are preserved.
+        existing = load_queue()
         merged = build_automation_proposals(
             candidates, action_type=ACTION_CONTEXT_PR, created_at=now, existing=existing
         )
@@ -132,6 +134,7 @@ def run_automation_proposals_mode(args) -> None:
         from github_repo_auditor.automation_proposals import executable_proposals
         from github_repo_auditor.automation_workflow import (
             ProposalQueuePersistenceError,
+            ProposalQueuePreflightError,
             ProposalQueueReadError,
             execute_approved_proposals,
         )
@@ -180,7 +183,12 @@ def run_automation_proposals_mode(args) -> None:
                 "Proposal queue is invalid or unreadable. Check it before retrying."
             )
             raise SystemExit(1) from None
-        except (ProposalQueueValidationError, ProposalQueuePersistenceError):
+        except ProposalQueuePreflightError:
+            print_warning(
+                "Proposal batch rejected before dispatch because the executed queue would exceed its writer limits."
+            )
+            raise SystemExit(1) from None
+        except ProposalQueuePersistenceError:
             print_warning(
                 "Execution could not be confirmed. Check local results and the queue before retrying."
             )

@@ -192,6 +192,10 @@ class ProposalQueueReadError(RuntimeError):
     """The execution workflow could not read the proposal queue."""
 
 
+class ProposalQueuePreflightError(ProposalQueueValidationError):
+    """The batch was rejected before any proposal was dispatched."""
+
+
 class ProposalQueuePersistenceError(RuntimeError):
     """An applied batch could not be recorded in the proposal queue."""
 
@@ -221,7 +225,7 @@ def _require_batch_fits(
         elif proposal.action_type == ACTION_CATALOG_SEED:
             reference_size = _json_size(str(catalog_path))
             if reference_size > MAX_EXECUTION_REFERENCE_JSON_BYTES:
-                raise ProposalQueueValidationError(
+                raise ProposalQueuePreflightError(
                     "Catalog reference exceeds the writer limit."
                 )
             # The catalog executor returns this exact path on success.
@@ -242,7 +246,7 @@ def _require_batch_fits(
     positive = sum(delta for delta in deltas if delta > 0)
     largest_write = baseline + (positive if positive else max(deltas))
     if largest_write > proposal_store.MAX_PROPOSAL_QUEUE_BYTES:
-        raise ProposalQueueValidationError(
+        raise ProposalQueuePreflightError(
             "Executed proposal queue exceeds the size limit."
         )
 
@@ -269,7 +273,7 @@ def execute_approved_proposals(
     """
     try:
         proposals = load_proposals(proposals_path)
-    except OSError as error:
+    except (OSError, ProposalQueueValidationError) as error:
         raise ProposalQueueReadError("Proposal queue could not be read.") from error
     by_slug, by_name = _index_projects(snapshot)
     resolved_proposals = [
@@ -320,7 +324,7 @@ def execute_approved_proposals(
     if any(result.outcome == "applied" for result in results):
         try:
             save_proposals(proposals_path, working)
-        except OSError as error:
+        except (OSError, ProposalQueueValidationError) as error:
             raise ProposalQueuePersistenceError(
                 "Applied proposals could not be saved to the queue."
             ) from error
