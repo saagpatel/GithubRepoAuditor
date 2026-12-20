@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import fcntl
 import os
 import stat
+import sys
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -152,6 +155,7 @@ def require_refresh_directory() -> None:
     if pin is None:
         return
     named, fd, identity = pin
+    require_ownership_mount(fd)
     try:
         valid = (
             _descriptor_identity(fd) == identity
@@ -219,6 +223,7 @@ def require_refresh_workspace() -> None:
     if pin is not None:
         require_refresh_directory()
         path, fd, identity = pin
+        require_ownership_mount(fd)
         try:
             valid = (
                 _descriptor_identity(fd) == identity
@@ -284,14 +289,137 @@ def _verify_read_parent(path: Path, name, fd: int) -> None:
 
 
 def _read_identity(info):
-    return (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        info.st_gid,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_ctime_ns,
+    )
 
 
-def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
-    """Read a no-follow regular file, up to 512 MiB or the smaller requested limit.
+def _verify_named_read(path: Path, name, parent_fd, expected) -> None:
+    current_name, current_fd = publication_location(path)
+    if current_name != name or (parent_fd is None) != (current_fd is None):
+        raise ValueError("Bound refresh input parent changed.")
+    if parent_fd is not None and not os.path.samestat(
+        os.fstat(parent_fd), os.fstat(current_fd)
+    ):
+        raise ValueError("Bound refresh input parent changed.")
+    try:
+        named = os.stat(current_name, dir_fd=current_fd, follow_symlinks=False)
+    except FileNotFoundError as error:
+        if parent_fd is not None:
+            _verify_read_parent(path, name, parent_fd)
+        raise ValueError("Bound refresh input changed during read.") from error
+    _require_regular(named)
+    if _read_identity(named) != _read_identity(expected):
+        raise ValueError("Bound refresh input changed during read.")
+    publication_location(path)
 
-    This bound also applies without an active pin. Bound reads revalidate the
-    named entry and directory pins before returning.
+
+def _require_readable_file(fd: int, observed) -> None:
+    info = os.fstat(fd)
+    _require_regular(info)
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    if (
+        _read_identity(info) != _read_identity(observed)
+        or flags & os.O_ACCMODE not in (os.O_RDONLY, os.O_RDWR)
+        or flags & getattr(os, "O_PATH", 0)
+    ):
+        raise ValueError("Bound refresh requires a matching readable file handle.")
+
+
+def _require_linux_procfs(fd: int) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        fstatfs = libc.fstatfs
+    except AttributeError as error:
+        raise OSError("Verified procfs is unavailable.") from error
+    fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
+    fstatfs.restype = ctypes.c_int
+    buffer = (ctypes.c_long * 32)()
+    if fstatfs(fd, ctypes.byref(buffer)) != 0 or buffer[0] != 0x9FA0:
+        raise OSError("Verified procfs is unavailable.")
+
+
+def _open_proc_readable(path_fd: int) -> int:
+    """Reopen a held Linux O_PATH object through the kernel's procfs."""
+    proc_fd = os.open(
+        "/proc", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    )
+    try:
+        _require_linux_procfs(proc_fd)
+        if os.readlink("self", dir_fd=proc_fd) != str(os.getpid()):
+            raise OSError("Verified procfs process directory is unavailable.")
+        descriptors = os.open(
+            f"{os.getpid()}/fd",
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=proc_fd,
+        )
+        try:
+            _require_linux_procfs(descriptors)
+            return os.open(
+                str(path_fd),
+                os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC,
+                dir_fd=descriptors,
+            )
+        finally:
+            os.close(descriptors)
+    finally:
+        os.close(proc_fd)
+
+
+@contextmanager
+def _publication_read_handle(name, parent_fd, observed, readable_fd):
+    """Own only the duplicate or Linux-acquired handle, never the caller's fd."""
+    if readable_fd is not None:
+        fd = os.dup(readable_fd)
+        try:
+            _require_readable_file(fd, observed)
+            yield fd
+        finally:
+            os.close(fd)
+        return
+    if not sys.platform.startswith("linux") or not hasattr(os, "O_PATH"):
+        raise ValueError(
+            "A verified readable file handle is required on this platform."
+        )
+    try:
+        path_fd = os.open(
+            name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd
+        )
+    except FileNotFoundError as error:
+        raise ValueError("Bound refresh input changed before opening.") from error
+    try:
+        info = os.fstat(path_fd)
+        _require_regular(info)
+        if _read_identity(info) != _read_identity(observed):
+            raise ValueError("Bound refresh input changed before opening.")
+        try:
+            fd = _open_proc_readable(path_fd)
+        except OSError as error:
+            raise OSError("Verified procfs readable handle is unavailable.") from error
+        try:
+            _require_readable_file(fd, observed)
+            yield fd
+        finally:
+            os.close(fd)
+    finally:
+        os.close(path_fd)
+
+
+def publication_read(
+    path: Path, *, max_bytes: int | None = None, readable_fd: int | None = None
+) -> bytes:
+    """Read a verified regular file up to 512 MiB or the smaller requested limit.
+
+    On macOS the caller must supply a trusted readable descriptor. The caller
+    retains ownership and its offset. Linux may acquire the same object using
+    O_PATH and procfs. Unsupported acquisition fails closed on every platform.
     """
     if max_bytes is not None and max_bytes < 0:
         raise ValueError("Publication size limit must be nonnegative.")
@@ -306,55 +434,24 @@ def publication_read(path: Path, *, max_bytes: int | None = None) -> bytes:
     _require_regular(observed)
     if observed.st_size > limit:
         raise ValueError("Bound refresh input exceeds its size limit.")
-    # Reject special files before opening, and verify again after open in case
-    # the named entry changed between stat and open.
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
-    try:
-        opened = os.open(name, flags, dir_fd=fd)
-    except FileNotFoundError as error:
-        if fd is not None:
-            _verify_read_parent(path, name, fd)
-        raise ValueError("Bound refresh input changed before opening.") from error
-    try:
+    with _publication_read_handle(name, fd, observed, readable_fd) as opened:
         info = os.fstat(opened)
         _require_regular(info)
         if _read_identity(info) != _read_identity(observed):
             raise ValueError("Bound refresh input changed before opening.")
         if info.st_size > limit:
             raise ValueError("Bound refresh input exceeds its size limit.")
+        _verify_named_read(path, name, fd, info)
         content = bytearray()
-        with os.fdopen(opened, "rb", closefd=False) as stream:
-            while len(content) <= limit:
-                chunk = stream.read(min(1024 * 1024, limit + 1 - len(content)))
-                if not chunk:
-                    break
-                content.extend(chunk)
+        while len(content) <= limit:
+            chunk = os.pread(
+                opened, min(1024 * 1024, limit + 1 - len(content)), len(content)
+            )
+            if not chunk:
+                break
+            content.extend(chunk)
         after = os.fstat(opened)
         if _read_identity(info) != _read_identity(after) or len(content) > limit:
             raise ValueError("Bound refresh input changed or exceeded its size limit.")
-        current_name, current_fd = publication_location(path)
-        if current_name != name or (fd is None) != (current_fd is None):
-            raise ValueError("Bound refresh input parent changed.")
-        if fd is not None and not os.path.samestat(os.fstat(fd), os.fstat(current_fd)):
-            raise ValueError("Bound refresh input parent changed.")
-        try:
-            named = os.stat(
-                current_name,
-                **(
-                    {"dir_fd": current_fd, "follow_symlinks": False}
-                    if current_fd is not None
-                    else {"follow_symlinks": False}
-                ),
-            )
-        except FileNotFoundError as error:
-            if fd is not None:
-                _verify_read_parent(path, name, fd)
-            raise ValueError("Bound refresh input changed during read.") from error
-        _require_regular(named)
-        if _read_identity(named) != _read_identity(after):
-            raise ValueError("Bound refresh input changed or exceeded its size limit.")
-        # Revalidate directory pins after checking the named entry.
-        publication_location(path)
+        _verify_named_read(path, name, fd, after)
         return bytes(content)
-    finally:
-        os.close(opened)

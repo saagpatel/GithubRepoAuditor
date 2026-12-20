@@ -2,10 +2,12 @@
 
 import asyncio
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from contextvars import copy_context
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +18,14 @@ from github_repo_auditor.local_identity import local_project_identity
 def identity(path: Path) -> str:
     value = local_project_identity(str(path.resolve()))
     return ":".join(value[key] for key in ("device", "inode", "birth_ns"))
+
+
+def read_fixture(path: Path, *, max_bytes=None):
+    """Supply a handle to a regular file created by this isolated test."""
+    with path.open("rb") as stream:
+        return refresh.publication_read(
+            path, max_bytes=max_bytes, readable_fd=stream.fileno()
+        )
 
 
 @pytest.fixture
@@ -37,7 +47,7 @@ def test_read_limits_and_no_mutation(output, pinned):
     with refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext():
         assert refresh.publication_exists(Path("report.json"))
         assert not refresh.publication_exists(Path("missing"))
-        assert refresh.publication_read(Path("report.json"), max_bytes=3) == b"abc"
+        assert read_fixture(Path("report.json"), max_bytes=3) == b"abc"
         with pytest.raises(ValueError, match="size limit"):
             refresh.publication_read(Path("report.json"), max_bytes=2)
         with pytest.raises(ValueError, match="nonnegative"):
@@ -95,26 +105,98 @@ def test_open_rechecks_observed_leaf(output, monkeypatch, pinned, change):
     target.write_bytes(b"original")
     replacement = output / "replacement"
     replacement.write_bytes(b"original")
-    original_open = os.open
-    seen_flags = []
+    original_dup = os.dup
+    calls = []
 
-    def change_before_open(name, flags, *args, **kwargs):
-        if Path(name).name == "report":
-            seen_flags.append(flags)
-            if change == "replace":
-                replacement.replace(target)
-            else:
-                target.unlink()
-        return original_open(name, flags, *args, **kwargs)
+    def change_before_dup(fd):
+        calls.append(fd)
+        if change == "replace":
+            replacement.replace(target)
+        else:
+            target.unlink()
+        return original_dup(fd)
 
+    with target.open("rb") as stream:
+        with (
+            refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext()
+        ):
+            monkeypatch.setattr(os, "dup", change_before_dup)
+            with pytest.raises(ValueError):
+                refresh.publication_read(Path("report"), readable_fd=stream.fileno())
+            assert os.fstat(stream.fileno()).st_size == len(b"original")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_borrowed_handle_is_not_closed_or_repositioned(output, pinned):
+    target = output / "report"
+    target.write_bytes(b"original")
+    with target.open("rb") as stream:
+        stream.seek(2)
+        with (
+            refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext()
+        ):
+            assert (
+                refresh.publication_read(Path("report"), readable_fd=stream.fileno())
+                == b"original"
+            )
+            with pytest.raises(ValueError, match="size limit"):
+                refresh.publication_read(
+                    Path("report"), max_bytes=2, readable_fd=stream.fileno()
+                )
+        assert stream.tell() == 2
+        assert os.fstat(stream.fileno()).st_size == 8
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_macos_path_only_read_is_blocked(output, monkeypatch, pinned):
+    (output / "report").write_bytes(b"original")
+    monkeypatch.setattr(refresh, "sys", SimpleNamespace(platform="darwin"))
     with refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext():
-        monkeypatch.setattr(os, "open", change_before_open)
-        with pytest.raises(ValueError, match="changed before opening"):
+        with pytest.raises(ValueError, match="verified readable file handle"):
             refresh.publication_read(Path("report"))
-    assert len(seen_flags) == 1
-    assert seen_flags[0] & os.O_NOCTTY
-    assert seen_flags[0] & os.O_NONBLOCK
-    assert seen_flags[0] & os.O_NOFOLLOW
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_write_only_handle_is_rejected_without_closing(output, pinned):
+    target = output / "report"
+    target.write_bytes(b"original")
+    fd = os.open(target, os.O_WRONLY)
+    try:
+        with (
+            refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext()
+        ):
+            with pytest.raises(ValueError, match="matching readable"):
+                refresh.publication_read(Path("report"), readable_fd=fd)
+        assert os.fstat(fd).st_size == 8
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="Linux O_PATH and procfs"
+)
+@pytest.mark.parametrize("pinned", [False, True])
+def test_linux_path_only_uses_verified_object(output, monkeypatch, pinned):
+    target = output / "report"
+    target.write_bytes(b"original")
+    with refresh.pin_refresh_directory(identity(output)) if pinned else nullcontext():
+        assert refresh.publication_read(Path("report")) == b"original"
+        original_open = os.open
+        leaf_flags = []
+
+        def replace_before_metadata_open(name, flags, *args, **kwargs):
+            if Path(name).name == "report":
+                leaf_flags.append(flags)
+                target.rename(output / "original")
+                os.mkfifo(target)
+            return original_open(name, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", replace_before_metadata_open)
+        with pytest.raises(ValueError, match="nonregular"):
+            refresh.publication_read(Path("report"))
+        assert len(leaf_flags) == 1
+        assert leaf_flags[0] & os.O_PATH
 
 
 def test_output_identity_and_substitution(output):
@@ -140,7 +222,7 @@ def test_workspace_restricts_targets_and_detects_substitution(output):
             with refresh.pin_refresh_workspace(workspace, registry=workspace / "other"):
                 pytest.fail("accepted nonstandard workspace target")
         with refresh.pin_refresh_workspace(workspace, registry=registry):
-            assert refresh.publication_read(registry) == b"registry"
+            assert read_fixture(registry) == b"registry"
             with pytest.raises(ValueError, match="outside"):
                 refresh.publication_read(workspace / "other")
             workspace.rename(workspace.with_name("moved-workspace"))
@@ -148,6 +230,28 @@ def test_workspace_restricts_targets_and_detects_substitution(output):
             with pytest.raises(
                 ValueError, match="workspace directory identity changed"
             ):
+                refresh.publication_read(registry)
+
+
+@pytest.mark.parametrize("mount", ["output", "workspace"])
+def test_read_rechecks_mount_ownership(output, monkeypatch, mount):
+    workspace = output.parent / "workspace"
+    workspace.mkdir()
+    registry = workspace / "project-registry.md"
+    registry.write_bytes(b"registry")
+    directory = output if mount == "output" else workspace
+    expected = directory.stat()
+    require_mount = refresh.require_ownership_mount
+
+    def changed_mount(fd):
+        if os.path.samestat(os.fstat(fd), expected):
+            raise OSError("mount ownership changed")
+        require_mount(fd)
+
+    with refresh.pin_refresh_directory(identity(output)):
+        with refresh.pin_refresh_workspace(workspace):
+            monkeypatch.setattr(refresh, "require_ownership_mount", changed_mount)
+            with pytest.raises(OSError, match="ownership changed"):
                 refresh.publication_read(registry)
 
 
@@ -247,7 +351,7 @@ def test_read_rechecks_named_file(output, monkeypatch):
     def change_before_readback(path):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == 4:
             replacement = output / "replacement"
             replacement.write_bytes(b"other")
             replacement.replace(target)
@@ -256,7 +360,7 @@ def test_read_rechecks_named_file(output, monkeypatch):
     with refresh.pin_refresh_directory(identity(output)):
         monkeypatch.setattr(refresh, "publication_location", change_before_readback)
         with pytest.raises(ValueError, match="input changed"):
-            refresh.publication_read(Path("report"))
+            read_fixture(Path("report"))
 
 
 @pytest.mark.parametrize("present", [False, True])
