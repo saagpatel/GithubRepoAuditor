@@ -15,6 +15,26 @@ DEFAULT_PORTFOLIO_WORKSPACE = Path.home() / "Projects"
 
 
 def run_automation_proposals_mode(args) -> None:
+    from github_repo_auditor.desktop_queue_contract import (
+        desktop_pending,
+        queue_operation,
+    )
+
+    if desktop_pending():
+        if not getattr(args, "execute_proposals", False) or getattr(
+            args, "apply", False
+        ):
+            raise SystemExit("Desktop mutation is unavailable.")
+        try:
+            with queue_operation(Path(args.output_dir) / "pending-proposals.json"):
+                _run_automation_proposals_mode(args)
+        except (ValueError, OSError) as error:
+            raise SystemExit("Desktop preview refused.") from error
+    else:
+        _run_automation_proposals_mode(args)
+
+
+def _run_automation_proposals_mode(args) -> None:
     """Triage the durable bounded-automation proposal queue (Arc D phase 3b)."""
     from datetime import datetime, timezone
 
@@ -31,6 +51,7 @@ def run_automation_proposals_mode(args) -> None:
         save_proposals,
     )
     from github_repo_auditor.portfolio_automation import select_automation_candidates
+    from github_repo_auditor.desktop_queue_contract import active_contract, check_target
 
     output_dir = Path(args.output_dir)
     proposals_path = output_dir / "pending-proposals.json"
@@ -48,6 +69,8 @@ def run_automation_proposals_mode(args) -> None:
     ):
         try:
             proposals = load_queue()
+            if active_contract() is not None:
+                raise ValueError("Desktop decisions are unavailable.")
             if getattr(args, "approve_proposal", None):
                 updated = approve_proposal(
                     proposals,
@@ -62,6 +85,8 @@ def run_automation_proposals_mode(args) -> None:
                 )
                 label = f"Rejected proposal {args.reject_proposal!r}."
         except (ProposalNotFoundError, ProposalApprovalError, ValueError) as exc:
+            if active_contract() is not None:
+                raise SystemExit("Desktop proposal decision refused.") from exc
             print_warning(str(exc))
             return
         save_proposals(proposals_path, updated)
@@ -125,7 +150,9 @@ def run_automation_proposals_mode(args) -> None:
             build_portfolio_truth_snapshot,
         )
 
-        if not executable_proposals(load_queue()):
+        proposals = load_queue()
+        check_target(proposals)
+        if not executable_proposals(proposals):
             print_info("No approved bounded-automation proposals to execute.")
             return
 

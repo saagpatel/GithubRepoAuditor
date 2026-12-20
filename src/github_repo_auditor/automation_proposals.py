@@ -168,8 +168,22 @@ def build_automation_proposals(
 
 def load_proposals(path: Path) -> list[AutomationProposal]:
     """Load proposals from ``path``; missing file -> []. Malformed -> ValueError."""
-    if not path.exists():
-        return []
+    from github_repo_auditor.desktop_queue_contract import (
+        active_contract,
+        read_verified_bytes,
+    )
+
+    if active_contract() is not None:
+        raw = read_verified_bytes(path)
+    else:
+        if not path.exists():
+            return []
+        raw = path.read_bytes()
+    return parse_proposals(raw, path)
+
+
+def parse_proposals(raw: bytes, path: Path) -> list[AutomationProposal]:
+    """Parse the exact bytes supplied by the caller."""
     last_object: dict[str, Any] | None = None
     duplicate_version = False
 
@@ -180,8 +194,33 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
         duplicate_version = sum(key == "contract_version" for key, _ in pairs) > 1
         return last_object
 
+    from github_repo_auditor.desktop_queue_contract import active_contract, _object
+
+    if active_contract() is not None:
+        data = json.loads(raw, object_pairs_hook=_object)
+        fields = set(AutomationProposal.__dataclass_fields__)
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"contract_version", "proposals"}
+            or data["contract_version"] != CONTRACT_VERSION
+            or not isinstance(data["proposals"], list)
+        ):
+            raise ValueError("Unsupported desktop proposal queue.")
+        for row in data["proposals"]:
+            if (
+                not isinstance(row, dict)
+                or set(row) - fields
+                or not {"proposal_id", "action_type", "repo_full_name", "status"}
+                <= set(row)
+                or any(not isinstance(v, str) for v in row.values())
+                or row["status"] not in VALID_STATUSES
+                or row["action_type"] not in VALID_ACTION_TYPES
+            ):
+                raise ValueError("Invalid desktop proposal row.")
+        return [AutomationProposal.from_dict(row) for row in data["proposals"]]
+
     try:
-        data = json.loads(path.read_text(), object_pairs_hook=queue_object)
+        data = json.loads(raw, object_pairs_hook=queue_object)
     except json.JSONDecodeError as error:
         raise ValueError(f"Malformed proposals file at {path}: {error}") from error
     if isinstance(data, dict):
@@ -200,12 +239,17 @@ def load_proposals(path: Path) -> list[AutomationProposal]:
 
 def save_proposals(path: Path, proposals: Iterable[AutomationProposal]) -> None:
     """Persist proposals to ``path`` as JSON, creating parent dirs as needed."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "contract_version": CONTRACT_VERSION,
         "proposals": [proposal.to_dict() for proposal in proposals],
     }
-    path.write_text(json.dumps(payload, indent=2) + "\n")
+    raw = (json.dumps(payload, indent=2) + "\n").encode()
+    from github_repo_auditor.desktop_queue_contract import active_contract
+
+    if active_contract() is not None:
+        raise ValueError("Desktop queue writes are unavailable.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
 
 
 # --- status transitions ----------------------------------------------------
