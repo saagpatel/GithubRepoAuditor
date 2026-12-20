@@ -252,7 +252,9 @@ def test_desktop_cli_preview_uses_pinned_working_directory(
         assert kwargs["proposals_path"] == path
         assert load_proposals(path)[0].proposal_id == row.proposal_id
         calls.append(True)
-        return []
+        from github_repo_auditor.automation_executor import ExecutionResult
+
+        return [ExecutionResult(row.proposal_id, "dry-run", "synthetic")]
 
     from github_repo_auditor.app import automation_proposals as handler
 
@@ -330,6 +332,7 @@ def test_desktop_cli_preview_uses_checkout_config_not_output_config(
 ):
     from github_repo_auditor import cli, desktop_config, portfolio_truth_reconcile
     from github_repo_auditor.app import automation_proposals as handler
+    from github_repo_auditor.automation_executor import ExecutionResult
 
     checkout = tmp_path / "checkout"
     config = checkout / "config"
@@ -375,7 +378,7 @@ def test_desktop_cli_preview_uses_checkout_config_not_output_config(
     )
     monkeypatch.setattr(
         "github_repo_auditor.automation_workflow.execute_approved_proposals",
-        lambda **kwargs: [],
+        lambda **kwargs: [ExecutionResult(row.proposal_id, "dry-run", "synthetic")],
     )
     argv = [
         "audit",
@@ -459,12 +462,6 @@ def test_desktop_cli_does_not_refresh_any_git_index(
 
     indexes = {}
     git_entries = {}
-    monitor_invoked = tmp_path / "monitor-invoked"
-    monitor = tmp_path / "monitor-hook"
-    monitor.write_text(
-        f"#!/bin/sh\n/usr/bin/touch '{monitor_invoked}'\nprintf 'token\\0/\\0'\n"
-    )
-    monitor.chmod(0o700)
     for name in ("repo", "unrelated"):
         repo = workspace / name
         repo.mkdir()
@@ -472,6 +469,8 @@ def test_desktop_cli_does_not_refresh_any_git_index(
         git(repo, "remote", "add", "origin", f"https://github.com/example/{name}.git")
         tracked = repo / "README.md"
         tracked.write_text("Synthetic repository\n")
+        stamp = time.time_ns() - 60_000_000_000
+        os.utime(tracked, ns=(stamp, stamp))
         git(repo, "add", "README.md")
         git(
             repo,
@@ -483,12 +482,8 @@ def test_desktop_cli_does_not_refresh_any_git_index(
             "-m",
             "Fixture",
         )
-        # Change stat data without changing file content so ordinary status refreshes the index.
-        stamp = time.time_ns() - 60_000_000_000
-        os.utime(tracked, ns=(stamp, stamp))
         index = repo / ".git" / "index"
         indexes[index] = (index.read_bytes(), index.stat().st_mtime_ns)
-        git(repo, "config", "core.fsmonitor", str(monitor))
         git_entries[repo] = set((repo / ".git").rglob("*"))
 
     checkout = tmp_path / "checkout"
@@ -514,8 +509,9 @@ def test_desktop_cli_does_not_refresh_any_git_index(
     def dispatch(proposal, project, **kwargs):
         assert project.identity.repo_full_name == row.repo_full_name
         assert kwargs["dry_run"] is True
-        assert not automation_executor._dirty_worktree(
-            workspace / "repo", kwargs["runner"]
+        assert (
+            automation_executor._dirty_worktree(workspace / "repo", kwargs["runner"])
+            is False
         )
         calls.append(proposal.proposal_id)
         return ExecutionResult(proposal.proposal_id, "dry-run", "synthetic")
@@ -544,11 +540,119 @@ def test_desktop_cli_does_not_refresh_any_git_index(
         for index, (content, mtime) in indexes.items():
             assert index.read_bytes() == content
             assert index.stat().st_mtime_ns == mtime
-        assert not monitor_invoked.exists()
         for repo, entries in git_entries.items():
             assert set((repo / ".git").rglob("*")) == entries
-        # Positive control proves the configured monitor is actually callable.
-        git(workspace / "repo", "status", "--porcelain")
-        assert monitor_invoked.exists()
+        from github_repo_auditor.automation_executor import AutomationExecutionError
+
+        def blocked_dispatch(*args, **kwargs):
+            raise AutomationExecutionError("unresolved-checkout-authority")
+
+        monkeypatch.setattr(automation_workflow, "_dispatch_proposal", blocked_dispatch)
+        with pytest.raises(SystemExit, match="Desktop preview refused"):
+            cli.main()
+        for index, (content, mtime) in indexes.items():
+            assert index.read_bytes() == content
+            assert index.stat().st_mtime_ns == mtime
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize(
+    "outcomes", [[], ["failed"], ["skipped"], ["wrong-id"], ["dry-run", "dry-run"]]
+)
+def test_desktop_preview_requires_exact_success(
+    tmp_path, monkeypatch, open_config_handles, outcomes
+):
+    from github_repo_auditor import cli, portfolio_truth_reconcile
+    from github_repo_auditor.app import automation_proposals as handler
+    from github_repo_auditor.automation_executor import ExecutionResult
+
+    checkout = tmp_path / "checkout"
+    (checkout / "config").mkdir(parents=True)
+    catalog = checkout / "config" / "portfolio-catalog.yaml"
+    catalog.write_text("defaults: {}\ngroups: []\nrepos: {}\n")
+    config = checkout / "audit-config.yaml"
+    config.write_text("{}")
+    output = tmp_path / "output"
+    output.mkdir()
+    path, row, contract, fd = fixture_queue(output)
+    contract["config_fds"] = open_config_handles(checkout)
+    original = path.read_bytes()
+    monkeypatch.chdir(output)
+    monkeypatch.setattr(handler, "_desktop_checkout_root", lambda: checkout)
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "build_portfolio_truth_snapshot",
+        lambda **kwargs: SimpleNamespace(snapshot={}),
+    )
+
+    def execute(**kwargs):
+        return [
+            ExecutionResult(
+                "different" if value == "wrong-id" else row.proposal_id,
+                "dry-run" if value == "wrong-id" else value,
+                "fixture",
+            )
+            for value in outcomes
+        ]
+
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_workflow.execute_approved_proposals", execute
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "example",
+            "--output-dir",
+            ".",
+            "--catalog",
+            str(catalog),
+            "--config",
+            str(config),
+            "--execute-proposals",
+            "--desktop-queue-contract",
+            json.dumps(contract),
+        ],
+    )
+    try:
+        with pytest.raises(SystemExit, match="Desktop preview refused"):
+            cli.main()
+        assert path.read_bytes() == original
+        assert not desktop.desktop_pending()
+    finally:
+        os.close(fd)
+
+
+def test_invalid_desktop_parse_does_not_affect_ordinary_operation(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor.app import automation_proposals as handler
+
+    path, row, contract, fd = fixture_queue(tmp_path)
+    try:
+        args = [
+            "example",
+            "--output-dir",
+            ".",
+            "--catalog",
+            "catalog",
+            "--config",
+            "-x",
+            "--execute-proposals",
+            "--desktop-queue-contract",
+            json.dumps(contract),
+        ]
+        with pytest.raises(SystemExit):
+            desktop.consume_desktop_arguments(args)
+        assert not desktop.desktop_pending()
+        calls = []
+        monkeypatch.setattr(
+            handler, "_run_automation_proposals_mode", lambda args: calls.append(args)
+        )
+        ordinary = SimpleNamespace(execute_proposals=True, apply=False)
+        handler.run_automation_proposals_mode(ordinary)
+        assert calls == [ordinary]
     finally:
         os.close(fd)

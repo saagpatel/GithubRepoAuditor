@@ -133,7 +133,17 @@ def _repository_kind(path: Path) -> str | None:
 def _observe_working_tree(path: Path) -> dict[str, Any]:
     head = _git(path, "rev-parse", "HEAD")
     branch = _git(path, "branch", "--show-current") or None
-    dirty = _git(path, "status", "--porcelain", "--untracked-files=all")
+    from github_repo_auditor.desktop_config import desktop_config_dir
+
+    if desktop_config_dir() is not None:
+        from github_repo_auditor.desktop_git_status import desktop_worktree_dirty
+
+        dirty_state = desktop_worktree_dirty(path)
+        dirty_count = 0 if dirty_state is False else None
+    else:
+        dirty = _git(path, "status", "--porcelain", "--untracked-files=all")
+        dirty_state = bool(dirty)
+        dirty_count = len(dirty.splitlines()) if dirty else 0
     resolved_upstream = _git_optional(path, "rev-parse", "--abbrev-ref", "@{upstream}")
     upstream_remote, upstream_branch = _upstream_identity(
         path, branch=branch, upstream=resolved_upstream
@@ -162,8 +172,8 @@ def _observe_working_tree(path: Path) -> dict[str, Any]:
         "path": str(path),
         "head": head,
         "branch": branch,
-        "dirty": bool(dirty),
-        "dirty_path_count": len(dirty.splitlines()) if dirty else 0,
+        "dirty": dirty_state,
+        "dirty_path_count": dirty_count,
         "upstream": upstream,
         "upstream_branch": upstream_branch,
         "upstream_remote": upstream_remote,

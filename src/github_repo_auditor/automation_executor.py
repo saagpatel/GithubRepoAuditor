@@ -97,20 +97,14 @@ class ExecutionResult:
     commands: tuple[str, ...] = ()
 
 
-def _dirty_worktree(repo_path: Path, runner: CommandRunner) -> bool:
+def _dirty_worktree(repo_path: Path, runner: CommandRunner) -> bool | None:
     from github_repo_auditor.desktop_queue_contract import active_contract
 
-    command = [
-        "git",
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "status",
-        "--porcelain",
-    ]
-    if active_contract() is None:
-        command = ["git", "status", "--porcelain"]
-    result = runner(command, repo_path)
+    if active_contract() is not None:
+        from github_repo_auditor.desktop_git_status import desktop_worktree_dirty
+
+        return desktop_worktree_dirty(repo_path)
+    result = runner(["git", "status", "--porcelain"], repo_path)
     if result.returncode != 0:
         # A failed status check is treated as "do not touch" (conservative).
         return True
@@ -153,7 +147,12 @@ def execute_context_pr(
         f"gh pr create --base {default_branch} --head {branch} ...",
     ]
 
-    if _dirty_worktree(plan.repo_path, runner):
+    dirty = _dirty_worktree(plan.repo_path, runner)
+    if dirty is None:
+        return ExecutionResult(
+            proposal.proposal_id, "skipped", "worktree-status-unknown"
+        )
+    if dirty:
         return ExecutionResult(proposal.proposal_id, "skipped", "dirty-worktree")
 
     if dry_run:

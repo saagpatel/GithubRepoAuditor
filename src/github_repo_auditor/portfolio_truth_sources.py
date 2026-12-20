@@ -1176,9 +1176,20 @@ def _gather_git_facts(project_path: Path) -> dict[str, Any]:
         "default_branch": _git_default_branch(project_path),
     }
 
+    from github_repo_auditor.desktop_config import desktop_git_read_options
+
     try:
         result = subprocess.run(
-            ["git", "-C", str(project_path), "log", "-1", "--format=%cI"],
+            [
+                "git",
+                *desktop_git_read_options(),
+                "-C",
+                str(project_path),
+                "log",
+                "-1",
+                "--no-show-signature",
+                "--format=%cI",
+            ],
             capture_output=True,
             text=True,
             timeout=5,
@@ -1226,14 +1237,21 @@ def _observe_checkout(project_path: Path, *, workspace_root: Path) -> dict[str, 
             dirty: bool | None = None
             dirty_path_count: int | None = None
         else:
-            status = _git_read(
-                project_path,
-                "status",
-                "--porcelain",
-                "--untracked-files=all",
-            )
-            dirty = bool(status)
-            dirty_path_count = len(status.splitlines()) if status else 0
+            from github_repo_auditor.desktop_config import desktop_config_dir
+
+            if desktop_config_dir() is not None:
+                from github_repo_auditor.desktop_git_status import (
+                    desktop_worktree_dirty,
+                )
+
+                dirty = desktop_worktree_dirty(project_path)
+                dirty_path_count = 0 if dirty is False else None
+            else:
+                status = _git_read(
+                    project_path, "status", "--porcelain", "--untracked-files=all"
+                )
+                dirty = bool(status)
+                dirty_path_count = len(status.splitlines()) if status else 0
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return {
             "state": "unknown",
@@ -1360,10 +1378,13 @@ def _path_is_within(candidate: Path, root: Path) -> bool:
 
 def _is_bare_repository_root(project_path: Path) -> bool:
     """Recognize a conventional bare repository without climbing into parents."""
+    from github_repo_auditor.desktop_config import desktop_git_read_options
+
     try:
         result = subprocess.run(
             [
                 "git",
+                *desktop_git_read_options(),
                 "-C",
                 str(project_path),
                 "rev-parse",
@@ -1393,10 +1414,13 @@ def _git_default_branch(project_path: Path) -> str:
     not set locally (common for repos that were ``git init``'d rather than
     cloned) — callers fall back to the portfolio default.
     """
+    from github_repo_auditor.desktop_config import desktop_git_read_options
+
     try:
         result = subprocess.run(
             [
                 "git",
+                *desktop_git_read_options(),
                 "-C",
                 str(project_path),
                 "symbolic-ref",
@@ -1426,9 +1450,18 @@ def _git_remote_full_name(project_path: Path) -> str:
 
 
 def _git_github_remotes(project_path: Path) -> list[tuple[str, str]]:
+    from github_repo_auditor.desktop_config import desktop_git_read_options
+
     try:
         result = subprocess.run(
-            ["git", "-C", str(project_path), "remote", "-v"],
+            [
+                "git",
+                *desktop_git_read_options(),
+                "-C",
+                str(project_path),
+                "remote",
+                "-v",
+            ],
             capture_output=True,
             text=True,
             timeout=5,

@@ -247,6 +247,15 @@ def _run_automation_proposals_mode(args) -> None:
         except ProposalQueueVersionError as error:
             print_warning(str(error))
             raise SystemExit(1) from None
+        contract = active_contract()
+        if contract is not None and (
+            len(results) != 1
+            or results[0].proposal_id != contract.proposal_id
+            or results[0].outcome != "dry-run"
+        ):
+            raise ValueError(
+                "Desktop preview did not complete for the requested proposal."
+            )
         if not results:
             print_info("No approved bounded-automation proposals to execute.")
             return

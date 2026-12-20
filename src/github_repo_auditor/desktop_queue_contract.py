@@ -59,6 +59,7 @@ def consume_desktop_arguments(argv: list[str]) -> list[str]:
         raise SystemExit(0)
     if "--desktop-queue-contract" not in argv:
         return argv
+    _pending.set(None)
     args = list(argv)
     if args.count("--desktop-queue-contract") != 1:
         raise SystemExit("Duplicate desktop queue contract.")
@@ -118,7 +119,7 @@ def consume_desktop_arguments(argv: list[str]) -> list[str]:
         while j < len(args):
             arg = args[j]
             if arg in values:
-                if arg in seen or j + 1 >= len(args) or args[j + 1].startswith("--"):
+                if arg in seen or j + 1 >= len(args) or args[j + 1].startswith("-"):
                     raise ValueError("Invalid desktop queue arguments.")
                 seen.add(arg)
                 if arg == "--output-dir" and args[j + 1] != ".":
@@ -136,6 +137,7 @@ def consume_desktop_arguments(argv: list[str]) -> list[str]:
                 j += 1
         if len(positional) != 1 or seen != values | {"--execute-proposals"}:
             raise ValueError("Desktop preview requires a verified handle.")
+        parse_desktop_preview_arguments(args)
         _pending.set(DesktopQueue(**{k: v for k, v in data.items() if k != "version"}))
         return args
     except (IndexError, TypeError, ValueError) as error:
