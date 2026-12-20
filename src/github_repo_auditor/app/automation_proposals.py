@@ -54,6 +54,10 @@ def _run_automation_proposals_mode(args) -> None:
     from github_repo_auditor.desktop_queue_contract import active_contract, check_target
 
     output_dir = Path(args.output_dir)
+    # Use the same spelling as queue_operation for the pinned desktop cwd.
+    # Do not resolve a queue filename or reopen the inherited handle.
+    if active_contract() is not None:
+        output_dir = output_dir.absolute()
     proposals_path = output_dir / "pending-proposals.json"
     now = datetime.now(timezone.utc).isoformat()
 

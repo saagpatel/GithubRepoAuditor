@@ -211,3 +211,39 @@ def test_preview_dispatch_is_single_target_and_apply_is_refused(tmp_path, monkey
         assert path.read_bytes() == before
     finally:
         os.close(fd)
+
+
+def test_desktop_cli_preview_uses_pinned_working_directory(tmp_path, monkeypatch):
+    from github_repo_auditor import automation_workflow, portfolio_truth_reconcile
+    from github_repo_auditor.app.automation_proposals import (
+        run_automation_proposals_mode,
+    )
+
+    path, row, contract, fd = fixture_queue(tmp_path)
+    original = path.read_bytes()
+    monkeypatch.chdir(path.parent)
+    calls = []
+
+    def preview(**kwargs):
+        assert kwargs["dry_run"] is True
+        assert kwargs["proposals_path"] == path
+        assert load_proposals(path)[0].proposal_id == row.proposal_id
+        calls.append(True)
+        return []
+
+    monkeypatch.setattr(
+        portfolio_truth_reconcile,
+        "build_portfolio_truth_snapshot",
+        lambda **kwargs: SimpleNamespace(snapshot={}),
+    )
+    monkeypatch.setattr(automation_workflow, "execute_approved_proposals", preview)
+    try:
+        request(path, contract, "--execute-proposals")
+        run_automation_proposals_mode(
+            SimpleNamespace(output_dir=".", execute_proposals=True, apply=False)
+        )
+        assert calls == [True]
+        assert path.read_bytes() == original
+        assert desktop.active_contract() is None
+    finally:
+        os.close(fd)
