@@ -12,8 +12,11 @@ The snapshot builder validates current and prior rows before choosing any
 providers. A fresh claim or a receipt schema requires the supported receipt
 version, a fresh or stale state, production cohort membership and policy,
 the exact repository name, a source timestamp, a normalized repository
-observation and all three providers. Existing receipt loading and snapshot
-validation still check normalization, timestamps and cohort identity.
+observation and all three providers. A receipt claim requires each provider's
+complete normalized response metadata and observation fields before project
+selection. The partial example below is valid only for a standalone row.
+Receipt loading and snapshot validation also check timestamps and cohort
+identity.
 
 A source timestamp or stale label alone cannot supply that proof. The
 snapshot preserves standalone descriptive fields under the project's
@@ -23,6 +26,11 @@ state. Even three observed providers with zero counts cannot clear security
 items without a fresh receipt. The compatibility flag `alerts_available`
 stays false for standalone and legacy rows. Individual observations and
 reported alerts remain visible.
+
+Coverage counts what was observed. A repository with complete observations
+counts once as scanned, even if its evidence cannot authorize clearance.
+The operator checks [the receipt and source report](operator-security-clearance.md)
+independently before removing any warning, including on older snapshots.
 
 ## Legacy rows
 
