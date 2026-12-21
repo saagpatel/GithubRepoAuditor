@@ -43,7 +43,13 @@ def repo(tmp_path, monkeypatch):
     (root / "tracked.txt").write_text("original\n")
     assert run("add", "tracked.txt").returncode == 0
     assert (
+        # Keep background maintenance from changing the synthetic object
+        # directory while the stable-checkout test observes it.
         run(
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
             "-c",
             "user.name=Fixture",
             "-c",
@@ -183,14 +189,18 @@ def test_rejects_gitlinks_and_linked_layout(repo):
         gate.status(other, timeout=5)
 
 
-def test_rechecks_metadata_after_status(repo):
+@pytest.mark.parametrize("change", ["config", "objects"])
+def test_rechecks_metadata_after_status(repo, change):
     root, _, api = repo
     original = api._isolated_status
 
     def changed(*args, **kwargs):
         result = original(*args, **kwargs)
-        with (root / ".git" / "config").open("a") as stream:
-            stream.write("\n")
+        if change == "objects":
+            (root / ".git" / "objects" / "new-directory").mkdir()
+        else:
+            with (root / ".git" / "config").open("a") as stream:
+                stream.write("\n")
         return result
 
     api._isolated_status = changed
