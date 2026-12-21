@@ -160,3 +160,36 @@ def test_sink_selected_destination_is_returned(tmp_path):
         emit_workbook=lambda path, content: selected,
     )
     assert result == selected
+
+
+@pytest.mark.parametrize("mode", ["standard", "template"])
+@pytest.mark.parametrize("alias", ["symlink", "hardlink"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_dated_collision_with_link_preserves_both_inputs(
+    tmp_path, mode, alias, explicit
+):
+    from github_repo_auditor.report_workbook_sink import dated_workbook_sink
+
+    source = tmp_path / "source.json"
+    evidence = json.dumps(report()).encode()
+    source.write_bytes(evidence)
+    output = tmp_path / "audit-dashboard-example-2026-03-29.xlsx"
+    if alias == "symlink":
+        output.symlink_to(source)
+    else:
+        os.link(source, output)
+    kwargs = (
+        {"report_json": evidence, "emit_workbook": dated_workbook_sink(tmp_path)}
+        if explicit
+        else {}
+    )
+    result = export_excel(source, output, excel_mode=mode, **kwargs)
+    assert result != output and result.name.startswith(output.stem + "-")
+    assert source.read_bytes() == output.read_bytes() == evidence
+    assert output.samefile(source)
+    assert output.is_symlink() == (alias == "symlink")
+    workbook = load_workbook_allowing_native_sparklines(result, read_only=True)
+    try:
+        assert "Dashboard" in workbook.sheetnames
+    finally:
+        workbook.close()

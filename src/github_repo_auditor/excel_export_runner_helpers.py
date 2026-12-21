@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 
@@ -14,6 +15,7 @@ from github_repo_auditor.report_display import (
     validate_repo_display_identities,
     workbook_display_copy,
 )
+from github_repo_auditor.report_workbook_sink import DatedWorkbookSink
 from github_repo_auditor.strict_json import load_unique_json
 
 
@@ -224,11 +226,9 @@ def export_excel_workbook(
     load_risk_truth,
     default_template_path: Path,
     resolve_template_path,
-    copy_template_to_output,
     load_workbook_allowing_native_sparklines,
     build_excel_workbook,
     build_risk_summary_sheet,
-    inject_native_sparklines,
     inject_native_sparklines_bytes,
     build_template_sparkline_specs,
     reckoning_overlay: ReckoningOverlay | None = None,
@@ -243,10 +243,20 @@ def export_excel_workbook(
         raise TypeError("report_json must be bytes")
     if emit_workbook is not None and not callable(emit_workbook):
         raise TypeError("emit_workbook must be callable")
-    _reject_output_alias(output_path, report_path)
-    _reject_output_alias(output_path, default_template_path)
-    if template_path is not None:
-        _reject_output_alias(output_path, template_path)
+    # Only the exact new-only writer can safely handle a name already
+    # occupied by a link to the report or template. Other callbacks must
+    # see a separate destination, even when no file is written here.
+    if emit_workbook is None:
+        emit_workbook = DatedWorkbookSink(output_path.parent)
+    if (
+        type(emit_workbook) is not DatedWorkbookSink
+        or output_path.suffix != ".xlsx"
+        or output_path in (report_path, default_template_path, template_path)
+    ):
+        _reject_output_alias(output_path, report_path)
+        _reject_output_alias(output_path, default_template_path)
+        if template_path is not None:
+            _reject_output_alias(output_path, template_path)
     # Workbook cells have XML constraints that do not apply to the saved
     # evidence. Work exclusively on presentation copies from this point.
     raw_data = load_unique_json(
@@ -309,28 +319,23 @@ def export_excel_workbook(
         if excel_mode == "template"
         else []
     )
-    if report_json is not None:
+    if excel_mode == "template" and template_source != default_template_path:
+        # Existing path-based callers can supply their own template. Never
+        # copy it over a destination or reopen the destination for updates.
+        template = resolve_template_path(template_source)
+        wb = load_workbook_allowing_native_sparklines(template)
+        populate(wb)
+        stream = BytesIO()
+        wb.save(stream)
+        content = stream.getvalue()
+    else:
         content = render_private_workbook(
             populate, bundled_template=excel_mode == "template"
         )
-        if excel_mode == "template":
-            content = inject_native_sparklines_bytes(content, specs)
-        assert emit_workbook is not None
-        selected = emit_workbook(output_path, content)
-        if selected is not None:
-            return selected
-    else:
-        if excel_mode == "template":
-            template = resolve_template_path(template_source)
-            copy_template_to_output(output_path, template)
-            wb = load_workbook_allowing_native_sparklines(output_path)
-        else:
-            wb = Workbook()
-        populate(wb)
-        wb.save(str(output_path))
-        if excel_mode == "template":
-            inject_native_sparklines(output_path, specs)
-    return output_path
+    if excel_mode == "template":
+        content = inject_native_sparklines_bytes(content, specs)
+    selected = emit_workbook(output_path, content)
+    return output_path if selected is None else selected
 
 
 def build_template_sparkline_specs(
