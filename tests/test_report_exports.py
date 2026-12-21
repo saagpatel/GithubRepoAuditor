@@ -62,7 +62,7 @@ def test_private_export_never_follows_replaced_ancestor(
         )
     original = tmp_path / "original"
     output = original / "output"
-    output.mkdir(parents=True)
+    output.mkdir(mode=0o700, parents=True)
     replacement = tmp_path / "replacement"
     replacement.mkdir()
     moved = tmp_path / "moved"
