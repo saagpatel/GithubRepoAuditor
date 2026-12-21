@@ -94,7 +94,9 @@ Both formats permit these additional fields.
   `.` or `..`.
 - `cohort_policy` and `receipt_schema_version` are nonempty strings.
   `cohort_member` is a boolean.
-- `source_produced_at` is a timestamp with a time zone.
+- `source_produced_at` is a timestamp with a time zone. When present, it must
+  be at least as recent as every supplied repository and provider observation,
+  including observations outside a complete receipt.
 - `receipt_state` accepts `fresh`, `stale` or `unknown`. Stale rows cannot
   report available or observed counts, including positive issue or code-quality
   counters, or observed or partial repository state. A normalized stale

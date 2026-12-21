@@ -9,6 +9,7 @@ supported metadata. Receipt binding and batch freshness are separate.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 
 from . import github_security_coverage as receipt
 from .security_provider_validation import (
@@ -56,7 +57,7 @@ def _qualified_name(name: str) -> bool:
     ) is not None and not set(name.split("/")).intersection({".", ".."})
 
 
-def _metadata(row: dict) -> None:
+def _metadata(row: dict) -> datetime | None:
     for name in _TEXT_FIELDS.intersection(row):
         _require(type(row[name]) is str and bool(row[name].strip()), "text metadata")
     if "repo_full_name" in row:
@@ -68,8 +69,9 @@ def _metadata(row: dict) -> None:
         _require(type(row["cohort_member"]) is bool, "cohort membership")
     if "receipt_state" in row:
         _require(row["receipt_state"] in ("fresh", "stale", "unknown"), "receipt state")
+    produced_at = None
     if "source_produced_at" in row:
-        receipt._parse_datetime(
+        produced_at = receipt._parse_datetime(
             row["source_produced_at"], field_name="source_produced_at"
         )
     if "issues" in row:
@@ -113,6 +115,23 @@ def _metadata(row: dict) -> None:
                     "stale receipt with current repository observation",
                 )
 
+            _check_observation_time(repo, produced_at, "repository")
+    return produced_at
+
+
+def _check_observation_time(
+    entry: dict, produced_at: datetime | None, kind: str
+) -> None:
+    observation = entry.get("observed_at")
+    if produced_at is not None and observation is not None:
+        observed_at = receipt._parse_datetime(
+            observation, field_name=f"{kind}.observed_at"
+        )
+        _require(
+            observed_at <= produced_at,
+            f"{kind} observation later than source production",
+        )
+
 
 def has_receipt(row: dict) -> bool:
     """Require the complete loaded receipt identity for any authority claim."""
@@ -141,7 +160,7 @@ def validate_security_overlay(row: object) -> None:
     _json_native(row, 0, set(), set())
     _require(row.keys() <= _ROW_FIELDS, "provider name or unsupported metadata")
     try:
-        _metadata(row)
+        produced_at = _metadata(row)
     except (TypeError, OverflowError) as exc:
         raise ValueError("Invalid security overlay metadata.") from exc
     receipt_claimed = has_receipt(row)
@@ -149,25 +168,9 @@ def validate_security_overlay(row: object) -> None:
         _require(_COUNT_KEYS.keys().isdisjoint(row), "mixed provider formats")
         providers = row["providers"]
         _require(type(providers) is dict, "providers")
-        produced_at = (
-            receipt._parse_datetime(
-                row["source_produced_at"], field_name="source_produced_at"
-            )
-            if receipt_claimed
-            else None
-        )
-        if produced_at is not None:
-            observation = row["repository"]["observed_at"]
-            if observation is not None:
-                observed_at = receipt._parse_datetime(
-                    observation, field_name="repository.observed_at"
-                )
-                _require(
-                    observed_at <= produced_at,
-                    "repository observation later than receipt production",
-                )
         for provider, entry in providers.items():
             validate_security_provider(provider, entry)
+            _check_observation_time(entry, produced_at, provider)
             if receipt_claimed:
                 # Standalone overlays may be partial. Receipt claims must retain
                 # the complete normalized envelope, even for unselected rows.

@@ -747,3 +747,50 @@ def test_partial_code_scanning_observation_requires_its_own_count_buckets():
         validate_security_overlay(
             row({"critical": 1, "high": 2, "medium": 3, "low": 4})
         )
+
+
+@pytest.mark.parametrize(
+    "kind", ["repository", "secret_scanning", "code_scanning", "dependabot"]
+)
+@pytest.mark.parametrize(
+    "when,valid",
+    [
+        ("2026-12-15T11:59:59Z", True),
+        ("2026-12-15T13:00:00+01:00", True),
+        ("2026-12-15T11:00:01-01:00", False),
+        ("2026-12-16T12:00:00Z", False),
+    ],
+)
+def test_standalone_observation_cannot_postdate_its_source(kind, when, valid):
+    from github_repo_auditor import github_security_coverage as receipt
+
+    if kind == "repository":
+        row = {
+            "repository": receipt._remote_repository_result(
+                state="observed",
+                observed_at=when,
+                default_branch="main",
+                head_sha="a" * 40,
+                archived=False,
+            )
+        }
+    else:
+        row = {
+            "providers": {
+                kind: receipt._provider_result(
+                    kind,
+                    state="observed",
+                    observed_at=when,
+                    http_status=200,
+                    pagination_complete=True,
+                    counts={key: 0 for key in receipt._COUNT_KEYS[kind]},
+                )
+            }
+        }
+    validate_security_overlay(row)
+    row["source_produced_at"] = "2026-12-15T12:00:00Z"
+    if valid:
+        validate_security_overlay(row)
+    else:
+        with pytest.raises(ValueError, match="later than"):
+            validate_security_overlay(row)
