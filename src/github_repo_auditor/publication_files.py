@@ -145,11 +145,34 @@ def _require_private(fd: int) -> None:
             lib.acl_free(acl)
 
 
+def _verify_payload(fd: int, content: bytes, fingerprint: tuple[int, ...]) -> None:
+    """Compare the exact input with the synced descriptor, bounded per read."""
+    info = os.fstat(fd)
+    if _fingerprint(info) != fingerprint or info.st_size != len(content):
+        raise OSError("Publication stage changed during payload verification.")
+    offset = 0
+    while offset < len(content):
+        chunk = os.pread(fd, min(len(content) - offset, 1024 * 1024), offset)
+        if not chunk or chunk != content[offset : offset + len(chunk)]:
+            raise OSError(
+                "Publication stage payload differs from the requested content."
+            )
+        offset += len(chunk)
+    if _fingerprint(os.fstat(fd)) != fingerprint:
+        raise OSError("Publication stage changed during payload verification.")
+
+
 @dataclass(frozen=True)
 class PublicationFolder:
     scope: PublicationDirectories
     directory: BoundDirectory
     cli_trusted: bool = False
+
+    def __post_init__(self) -> None:
+        # Descriptor numbers can be reused. Equality of values does not prove
+        # that a binding was created by this particular live lock scope.
+        if not any(self.directory is bound for bound in self.scope.all):
+            raise ValueError("Publication directory belongs to a different scope.")
 
     @property
     def identity(self) -> tuple[int, int]:
@@ -363,7 +386,7 @@ class PublicationFile:
             try:
                 fd = os.open(
                     candidate.name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                     0o600,
                     dir_fd=self.parent.fd,
                 )
@@ -381,6 +404,7 @@ class PublicationFile:
                 _require_private(fd)
                 if _fingerprint(os.fstat(fd)) != fingerprint:
                     raise OSError("Stage changed during final privacy verification.")
+                _verify_payload(fd, content, fingerprint)
                 stage = PublicationFile(self.parent, candidate.name, fingerprint)
                 # The held file and its current name must still describe one
                 # verified stage before it can be recorded for recovery.

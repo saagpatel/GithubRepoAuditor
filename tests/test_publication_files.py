@@ -11,6 +11,29 @@ from github_repo_auditor.publication_files import PublicationFiles
 from github_repo_auditor import publication_files
 
 
+@pytest.fixture(autouse=True)
+def local_publication_mount(tmp_path, monkeypatch):
+    """Model local storage even if the test runner lives on overlayfs.
+
+    The mount-rejection tests substitute their own proc records. All cases
+    exercise the production mount classifier and real file operations.
+    """
+    if not publication_files.sys.platform.startswith("linux"):
+        return
+    dev = tmp_path.stat().st_dev
+    number = f"{os.major(dev)}:{os.minor(dev)}".encode()
+    read = publication_files.Path.read_bytes
+
+    def fixture_read(path):
+        if str(path).startswith("/proc/self/fdinfo/"):
+            return b"mnt_id: 72\n"
+        if str(path) == "/proc/self/mountinfo":
+            return b"72 1 " + number + b" / / rw - ext4 fixture rw\n"
+        return read(path)
+
+    monkeypatch.setattr(publication_files.Path, "read_bytes", fixture_read)
+
+
 def test_stage_rejects_permission_change_before_replace(tmp_path, monkeypatch):
     with locked_publication_directories([], recovery_directory=tmp_path) as scope:
         folder = PublicationFiles(scope).folder(tmp_path)
@@ -435,3 +458,55 @@ def test_linux_untrusted_mount_rejects_payload_and_cli_read(
         assert sizes == ([] if block_directory else [0, 8])
         assert os.listdir(folder.fd) == ["output"]
         assert (tmp_path / "output").read_bytes() == b"existing"
+
+
+def test_stage_rechecks_synced_payload_on_same_inode(tmp_path, monkeypatch):
+    original = tmp_path / "target"
+    original.write_bytes(b"original")
+    sync = os.fsync
+
+    def rewrite(fd):
+        before = os.fstat(fd)
+        assert os.pwrite(fd, b"altered", 0) == 7
+        sync(fd)
+        after = os.fstat(fd)
+        assert os.path.samestat(before, after) and before.st_size == after.st_size == 7
+
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        target = PublicationFiles(scope).file(original)
+        monkeypatch.setattr(os, "fsync", rewrite)
+        with pytest.raises(OSError, match="payload differs"):
+            target.stage(b"desired", "tmp")
+    assert original.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [original]
+
+
+def test_stage_requires_stable_fingerprint_across_payload_read(tmp_path, monkeypatch):
+    read = os.pread
+
+    def change_after_read(fd, count, offset):
+        chunk = read(fd, count, offset)
+        os.ftruncate(fd, 0)
+        return chunk
+
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        target = PublicationFiles(scope).folder(tmp_path) / "target"
+        monkeypatch.setattr(os, "pread", change_after_read)
+        with pytest.raises(OSError, match="changed during payload"):
+            target.stage(b"verified", "tmp")
+        assert not os.listdir(target.parent.fd)
+
+
+def test_folder_rejects_foreign_and_equal_but_unowned_bindings(tmp_path):
+    from dataclasses import replace
+
+    with locked_publication_directories([], recovery_directory=tmp_path) as expired:
+        old = expired.recovery
+    with locked_publication_directories([], recovery_directory=tmp_path) as live:
+        for foreign in (old, replace(live.recovery)):
+            with pytest.raises(ValueError, match="different scope"):
+                publication_files.PublicationFolder(live, foreign)
+        folder = publication_files.PublicationFolder(live, live.recovery)
+        assert folder.fd == live.recovery.fd
+    with pytest.raises(ValueError, match="scope has ended"):
+        _ = folder.fd
