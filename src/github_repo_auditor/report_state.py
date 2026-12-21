@@ -200,7 +200,17 @@ def load_latest_report(output_dir: Path) -> tuple[Path | None, dict | None]:
     if not reports:
         return None, None
     latest = reports[0]
-    return latest, json.loads(latest.read_text())
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Saved audit report contains duplicate object keys.")
+            result[key] = value
+        return result
+
+    # Ambiguous evidence must fail before either reopened-report route acts on it.
+    return latest, json.loads(latest.read_text(), object_pairs_hook=unique_object)
 
 
 def report_artifact_datetime(report_path: Path | None, fallback: datetime) -> datetime:

@@ -280,9 +280,21 @@ repos:
         receipt["repositories"]["user/RepoC"]["providers"]["secret_scanning"][
             "observed_at"
         ] = (now - timedelta(hours=provider_lag)).isoformat()
-    loaded = write_security_coverage_receipt(
-        receipt, tmp_path / GITHUB_SECURITY_RECEIPT_FILENAME, expected_cohort_count=1
-    )
+
+    class ReceiptClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    with monkeypatch.context() as clock_patch:
+        clock_patch.setattr(
+            "github_repo_auditor.github_security_coverage.datetime", ReceiptClock
+        )
+        loaded = write_security_coverage_receipt(
+            receipt,
+            tmp_path / GITHUB_SECURITY_RECEIPT_FILENAME,
+            expected_cohort_count=1,
+        )
     metadata = {
         "source_id": "github-security-coverage-receipt",
         "schema_version": loaded.schema_version,
@@ -307,6 +319,42 @@ repos:
     path = tmp_path / "portfolio-truth-latest.json"
     path.write_text(json.dumps(result.snapshot.to_dict()))
     return path, now
+
+
+@pytest.mark.parametrize("duplicate", ["clock", "identity"])
+@pytest.mark.parametrize("route", ["control-center", "shared-refresh"])
+def test_reopened_reports_reject_duplicate_keys_before_processing(
+    tmp_path, monkeypatch, duplicate, route
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import control_center
+    from github_repo_auditor import control_center_report_state
+
+    report = _make_report(audits=[_repo_audit()])
+    raw = json.dumps(report)
+    if duplicate == "clock":
+        raw = raw.replace(
+            '"generated_at":',
+            '"generated_at": "2099-01-01T00:00:00Z", "generated_at":',
+            1,
+        )
+    else:
+        raw = raw.replace('"full_name":', '"full_name": "other/RepoC", "full_name":', 1)
+    (tmp_path / "audit-report-2026-08-04.json").write_text(raw)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Ambiguous report reached downstream processing")
+
+    monkeypatch.setattr(control_center, "find_previous", unexpected)
+    monkeypatch.setattr(control_center_report_state, "find_previous", unexpected)
+    with pytest.raises(ValueError, match="duplicate object keys"):
+        if route == "control-center":
+            control_center.run_control_center_mode(
+                SimpleNamespace(output_dir=tmp_path), None
+            )
+        else:
+            control_center_report_state.refresh_latest_report_state(tmp_path, None)
 
 
 def test_saved_legacy_zero_counts_cannot_suppress_operator_warning(
