@@ -1,0 +1,336 @@
+"""Offline tests for ordinary publication directory bindings."""
+
+import fcntl
+import errno
+import os
+from types import SimpleNamespace
+from pathlib import Path
+
+import pytest
+
+from github_repo_auditor import publication_directories as locking
+
+
+def test_aliases_share_identity_order_and_recovery_binding(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    for name, target in (
+        ("A-first", first),
+        ("z-first", first),
+        ("B-second", second),
+        ("y-second", second),
+    ):
+        (tmp_path / name).symlink_to(target, target_is_directory=True)
+    calls = []
+    original_flock = fcntl.flock
+
+    def observe(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            info = os.fstat(fd)
+            calls.append((info.st_dev, info.st_ino))
+        original_flock(fd, operation)
+
+    monkeypatch.setattr(locking.fcntl, "flock", observe)
+    with locking.locked_publication_directories(
+        [tmp_path / "A-first", tmp_path / "y-second", tmp_path / "z-first"],
+        recovery_directory=tmp_path / "z-first",
+    ) as directories:
+        assert (
+            directories.directory(tmp_path / "A-first").identity
+            == directories.recovery.identity
+        )
+        assert directories.directory(tmp_path / "A-first").fd != directories.recovery.fd
+        assert directories.directory(tmp_path / "z-first") is directories.recovery
+    first_order = calls[:]
+    calls.clear()
+    with locking.locked_publication_directories(
+        [tmp_path / "z-first", tmp_path / "B-second"],
+        recovery_directory=tmp_path / "B-second",
+    ) as directories:
+        assert directories.recovery is directories.directory(tmp_path / "B-second")
+    assert first_order == calls == sorted(set(first_order))
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match="scope has ended"):
+        directories.directory(tmp_path / "B-second")
+
+
+def test_binding_survives_parent_alias_redirection(tmp_path):
+    original, replacement = tmp_path / "original", tmp_path / "replacement"
+    original.mkdir()
+    replacement.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(original, target_is_directory=True)
+    with locking.locked_publication_directories(
+        [alias], recovery_directory=alias
+    ) as directories:
+        bound = directories.directory(alias)
+        alias.unlink()
+        alias.symlink_to(replacement, target_is_directory=True)
+        assert (os.fstat(bound.fd).st_dev, os.fstat(bound.fd).st_ino) == bound.identity
+        assert bound.identity == (original.stat().st_dev, original.stat().st_ino)
+        assert bound.identity != (replacement.stat().st_dev, replacement.stat().st_ino)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_symlink_then_parent_binds_actual_directory(tmp_path, monkeypatch, relative):
+    work, data = tmp_path / "work", tmp_path / "data"
+    work.mkdir()
+    (data / "child").mkdir(parents=True)
+    (work / "link").symlink_to(data / "child", target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    alias = (type(work)("work") if relative else work) / "link" / ".."
+    with locking.locked_publication_directories(
+        [data], recovery_directory=alias
+    ) as directories:
+        assert directories.recovery.identity == directories.directory(data).identity
+        assert directories.directory(alias).identity == (
+            data.stat().st_dev,
+            data.stat().st_ino,
+        )
+        assert directories.recovery.path == data.resolve()
+
+
+def test_directory_open_error_names_path_and_body_errors_are_unchanged(tmp_path):
+    missing = tmp_path / "missing"
+    with pytest.raises(locking.PublicationDirectoryError, match="missing") as error:
+        with locking.locked_publication_directories(
+            [missing], recovery_directory=tmp_path
+        ):
+            pytest.fail("missing directory must not be acquired")
+    assert error.value.path == missing
+    with pytest.raises(OSError, match="body failure"):
+        with locking.locked_publication_directories([], recovery_directory=tmp_path):
+            raise OSError("body failure")
+
+
+def test_lock_acquisition_error_names_path(tmp_path, monkeypatch):
+    original_flock = fcntl.flock
+
+    def fail_lock(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            raise OSError("simulated lock failure")
+        return original_flock(fd, operation)
+
+    monkeypatch.setattr(locking.fcntl, "flock", fail_lock)
+    with pytest.raises(locking.PublicationDirectoryError) as error:
+        with locking.locked_publication_directories([], recovery_directory=tmp_path):
+            pytest.fail("lock acquisition must fail")
+    assert error.value.path == tmp_path.resolve()
+
+
+def test_identity_mismatch_names_directory(tmp_path, monkeypatch):
+    original_fstat = os.fstat
+    calls = 0
+
+    def changed_identity(fd):
+        nonlocal calls
+        info = original_fstat(fd)
+        calls += 1
+        if calls == 1:  # The entry working-directory descriptor.
+            return info
+        return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1)
+
+    monkeypatch.setattr(locking.os, "fstat", changed_identity)
+    with pytest.raises(
+        locking.PublicationDirectoryError, match="changed while binding"
+    ) as error:
+        with locking.locked_publication_directories([], recovery_directory=tmp_path):
+            pytest.fail("changed directory must not be acquired")
+    assert error.value.path == tmp_path
+
+
+def test_non_directory_component_is_not_erased(tmp_path):
+    file = tmp_path / "file"
+    file.write_text("not a directory", encoding="utf-8")
+    invalid = file / ".."
+    with pytest.raises(locking.PublicationDirectoryError) as error:
+        with locking.locked_publication_directories([], recovery_directory=invalid):
+            pytest.fail("invalid path must not be bound")
+    assert error.value.path == invalid
+    assert error.value.errno == errno.ENOTDIR
+
+
+def test_relative_lookups_keep_entry_working_directory(tmp_path, monkeypatch):
+    child = tmp_path / "child"
+    child.mkdir()
+    monkeypatch.chdir(tmp_path)
+    with locking.locked_publication_directories(
+        [child], recovery_directory=Path(".")
+    ) as directories:
+        original = directories.recovery
+        monkeypatch.chdir(child)
+        assert directories.directory(Path(".")) is original
+        assert directories.recovery is original
+        assert original is not directories.directory(child)
+
+
+def test_symlink_cycle_preserves_kernel_error_and_path(tmp_path):
+    cycle = tmp_path / "cycle"
+    cycle.symlink_to(cycle, target_is_directory=True)
+    with pytest.raises(locking.PublicationDirectoryError) as error:
+        with locking.locked_publication_directories([], recovery_directory=cycle):
+            pytest.fail("symlink cycle must not be bound")
+    assert error.value.path == cycle
+    assert error.value.errno == errno.ELOOP
+
+
+def test_renamed_entry_directory_cannot_bind_replacement(tmp_path, monkeypatch):
+    entry, renamed = tmp_path / "entry", tmp_path / "renamed"
+    entry.mkdir()
+    monkeypatch.chdir(entry)
+    original = entry.stat()
+
+    def paths():
+        entry.rename(renamed)
+        entry.mkdir()
+        yield Path(".")
+
+    try:
+        with locking.locked_publication_directories(
+            paths(), recovery_directory=Path(".")
+        ) as directories:
+            bound = directories.recovery
+            assert bound.identity == (original.st_dev, original.st_ino)
+            assert directories.directory(Path(".")) is bound
+    except locking.PublicationDirectoryError:
+        # The saved diagnostic pathname no longer identifies the opened directory.
+        pass
+    assert not os.path.samestat(original, entry.stat())
+
+
+def test_entry_descriptor_closes_if_input_iteration_fails(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    original_open = os.open
+    opened = []
+
+    def observe_open(*args, **kwargs):
+        fd = original_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def paths():
+        raise RuntimeError("input failure")
+        yield Path(".")
+
+    monkeypatch.setattr(locking.os, "open", observe_open)
+    with pytest.raises(RuntimeError, match="input failure"):
+        with locking.locked_publication_directories(
+            paths(), recovery_directory=Path(".")
+        ):
+            pytest.fail("input iteration must fail")
+    assert len(opened) == 1
+    with pytest.raises(OSError) as error:
+        os.fstat(opened[0])
+    assert error.value.errno == errno.EBADF
+
+
+def test_binding_failure_closes_each_descriptor_once(tmp_path, monkeypatch):
+    original_open, original_close, original_fstat = os.open, os.close, os.fstat
+    opened, closed = [], []
+
+    def track_open(path, *args, **kwargs):
+        fd = original_open(path, *args, **kwargs)
+        opened.append((path, fd))
+        return fd
+
+    def fail_binding(fd):
+        if opened and opened[-1] == (tmp_path, fd):
+            raise OSError(errno.EIO, "simulated binding failure")
+        return original_fstat(fd)
+
+    def track_close(fd):
+        closed.append(fd)
+        original_close(fd)
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(os, "fstat", fail_binding)
+    with pytest.raises(locking.PublicationDirectoryError) as error:
+        with locking.locked_publication_directories([], recovery_directory=tmp_path):
+            pytest.fail("binding must fail")
+    assert error.value.path == tmp_path
+    assert closed == [fd for _, fd in reversed(opened)]
+    assert len(closed) == len(set(closed)) == 2
+    for fd in closed:
+        with pytest.raises(OSError) as error:
+            original_fstat(fd)
+        assert error.value.errno == errno.EBADF
+
+
+def test_alias_keeps_its_own_descriptor_and_single_lock(tmp_path, monkeypatch):
+    # Symlink aliases model distinct spellings. A mount may apply different
+    # permissions to two descriptors for the same inode.
+    root = tmp_path / "root"
+    root.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    calls = []
+    original = fcntl.flock
+
+    def observe(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            calls.append(fd)
+        original(fd, operation)
+
+    monkeypatch.setattr(locking.fcntl, "flock", observe)
+    with locking.locked_publication_directories(
+        [alias], recovery_directory=root
+    ) as dirs:
+        assert dirs.directory(alias).fd != dirs.recovery.fd
+        assert dirs.directory(alias).identity == dirs.recovery.identity
+        assert len(calls) == 1
+        assert len(dirs.all) == 2
+
+
+def test_absolute_only_works_when_cwd_cannot_be_opened(tmp_path, monkeypatch):
+    original = os.open
+
+    def open_without_cwd(path, *args, **kwargs):
+        if path == ".":
+            raise PermissionError(errno.EACCES, "cwd unavailable")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(locking.os, "open", open_without_cwd)
+    with locking.locked_publication_directories(
+        [tmp_path], recovery_directory=tmp_path
+    ) as dirs:
+        assert dirs.recovery.identity == (
+            tmp_path.stat().st_dev,
+            tmp_path.stat().st_ino,
+        )
+    with pytest.raises(locking.PublicationDirectoryError) as error:
+        with locking.locked_publication_directories(
+            [Path(".")], recovery_directory=tmp_path
+        ):
+            pytest.fail("relative path must require the entry directory")
+    assert error.value.path == Path(".")
+
+
+def test_borrowed_directory_lifetime_cannot_be_copied(tmp_path):
+    import copy
+    import pickle
+    from dataclasses import replace
+
+    with locking.locked_publication_directories(
+        [], recovery_directory=tmp_path
+    ) as scope:
+        bound = scope.recovery
+        alias = replace(bound)
+        assert alias.fd == bound.fd
+        for value in (scope, bound):
+            with pytest.raises(TypeError, match="cannot be copied"):
+                copy.copy(value)
+            with pytest.raises(TypeError, match="cannot be copied"):
+                copy.deepcopy(value)
+            with pytest.raises(TypeError, match="cannot be serialized"):
+                pickle.dumps(value)
+    with locking.locked_publication_directories(
+        [], recovery_directory=tmp_path
+    ) as fresh:
+        assert os.fstat(fresh.recovery.fd).st_ino == tmp_path.stat().st_ino
+        for expired in (bound, alias):
+            with pytest.raises(ValueError, match="scope has ended"):
+                _ = expired.fd
+        with pytest.raises(ValueError, match="scope has ended"):
+            _ = scope.all
