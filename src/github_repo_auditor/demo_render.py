@@ -20,6 +20,10 @@ from github_repo_auditor.web_export import _render_html
 
 def render_demo_dashboard(report: dict, diff: dict, snapshot: dict) -> bytes:
     """Render the demo using the supplied truth snapshot."""
+    # A missing language history ordinarily enables the local history reader.
+    # An explicit empty sequence selects the report's own distribution instead.
+    if report.get("language_trends") is None:
+        report = {**report, "language_trends": []}
     lookup = risk_lookup_from_snapshot(snapshot)
     return _render_html(
         report,
@@ -55,6 +59,8 @@ def render_demo_workbook(report: dict, diff: dict) -> bytes:
 
     def populate(workbook):
         with track_workbook_formulas(workbook):
-            _build_excel_workbook(workbook, data, diff_data=changes)
+            _build_excel_workbook(
+                workbook, data, diff_data=changes, include_local_data=False
+            )
 
     return render_private_workbook(populate)

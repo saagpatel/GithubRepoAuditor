@@ -8,6 +8,7 @@ tech stack, trends, tier breakdown, activity, and registry reconciliation.
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 
 from github_repo_auditor.reckoning_overlay import (
@@ -662,6 +663,7 @@ def _build_dashboard(
     diff_data: dict | None = None,
     score_history: dict[str, list[float]] | None = None,
     *,
+    include_local_data: bool = True,
     excel_mode: str = "standard",
     risk_lookup: dict[str, str] | None = None,
 ) -> None:
@@ -680,7 +682,7 @@ def _build_dashboard(
         write_kpi_card=write_kpi_card,
         sheet_location=_sheet_location,
         build_dashboard_portfolio_trend_sparkline=_build_dashboard_portfolio_trend_sparkline,
-        load_trend_data=load_trend_data,
+        load_trend_data=load_trend_data if include_local_data else lambda: [],
         render_sparkline=render_sparkline,
         build_dashboard_story_blocks=_build_dashboard_story_blocks,
         write_dashboard_story_sections=_write_dashboard_story_sections,
@@ -1324,10 +1326,13 @@ def _build_campaigns(wb: Workbook, data: dict) -> None:
     )
 
 
-def _build_initiative_tracker(wb: Workbook, data: dict) -> None:
+def _build_initiative_tracker(
+    wb: Workbook, data: dict, *, include_local_data: bool = True
+) -> None:
     _build_initiative_tracker_sheet(
         wb,
         data,
+        include_local_data=include_local_data,
         get_or_create_sheet=_get_or_create_sheet,
         configure_sheet_view=_configure_sheet_view,
         set_sheet_header=_set_sheet_header,
@@ -1811,6 +1816,7 @@ def _build_excel_workbook(
     wb: Workbook,
     data: dict,
     *,
+    include_local_data: bool = True,
     trend_data: list[dict] | None = None,
     diff_data: dict | None = None,
     score_history: dict[str, list[float]] | None = None,
@@ -1836,7 +1842,9 @@ def _build_excel_workbook(
         **_build_excel_workbook_runtime(
             build_reckoning_sheet=_build_reckoning_sheet,
             reckoning_present=reckoning_overlay is not None,
-            build_dashboard=_build_dashboard,
+            build_dashboard=partial(
+                _build_dashboard, include_local_data=include_local_data
+            ),
             build_all_repos=_build_all_repos,
             build_portfolio_explorer=_build_portfolio_explorer,
             build_portfolio_catalog_sheet=_build_portfolio_catalog_sheet,
@@ -1859,7 +1867,9 @@ def _build_excel_workbook(
             build_supply_chain=_build_supply_chain,
             build_security_debt=_build_security_debt,
             build_campaigns=_build_campaigns,
-            build_initiative_tracker=_build_initiative_tracker,
+            build_initiative_tracker=partial(
+                _build_initiative_tracker, include_local_data=include_local_data
+            ),
             build_writeback_audit=_build_writeback_audit,
             build_governance_controls=_build_governance_controls,
             build_governance_audit=_build_governance_audit,

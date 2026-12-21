@@ -156,6 +156,7 @@ def build_initiative_tracker_sheet(
     subtitle_font,
     # Data source override (for tests)
     output_dir: Path | None = None,
+    include_local_data: bool = True,
 ) -> None:
     """Build the 'Initiative Tracker' worksheet inside *wb*.
 
@@ -182,7 +183,9 @@ def build_initiative_tracker_sheet(
 
     # Load data
     resolved_dir = output_dir or Path("output")
-    initiatives = load_initiatives(initiatives_path(resolved_dir))
+    initiatives = (
+        load_initiatives(initiatives_path(resolved_dir)) if include_local_data else []
+    )
 
     if not initiatives:
         _write_empty_state(ws, wrap_alignment, subtitle_font)
