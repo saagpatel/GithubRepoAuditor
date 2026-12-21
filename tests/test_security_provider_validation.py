@@ -339,3 +339,26 @@ def test_inferred_and_explicit_status_share_integer_bounds(
     validate_security_provider("dependabot", entry(endpoint))
     with pytest.raises(ValueError, match="integer"):
         validate_security_provider("dependabot", entry(outside))
+
+
+@pytest.mark.parametrize("header", ["etag", "last_modified"])
+@pytest.mark.parametrize("base", [{}, {"state": "unknown"}])
+def test_unknown_observation_has_no_response_headers(header, base):
+    validate_security_provider("dependabot", base)
+    validate_security_provider("dependabot", {**base, header: None})
+    for value in ("v1", ""):
+        with pytest.raises(ValueError, match="unknown HTTP evidence"):
+            validate_security_provider("dependabot", {**base, header: value})
+
+
+def test_observed_response_preserves_cache_headers():
+    entry = {
+        "state": "observed",
+        "counts": {"open": 1},
+        "pagination_complete": True,
+        "etag": "v1",
+        "last_modified": "Mon, 06 Apr 2026 01:02:03 GMT",
+    }
+    validate_security_provider("secret_scanning", entry)
+    assert entry["etag"] == "v1"
+    assert entry["last_modified"] == "Mon, 06 Apr 2026 01:02:03 GMT"

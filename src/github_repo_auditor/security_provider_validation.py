@@ -227,6 +227,8 @@ def _response(provider: str, state: str, entry: dict) -> None:
                     "http_classification",
                     "reason",
                     "conditional",
+                    "etag",
+                    "last_modified",
                 )
             ),
             "unknown HTTP evidence",
