@@ -5,7 +5,7 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
-from github_repo_auditor.warehouse import WAREHOUSE_FILENAME
+from github_repo_auditor.warehouse import WAREHOUSE_FILENAME, warehouse_report_path
 
 
 def _normalize_profile_name(report_data: dict, profile_name: str | None) -> str:
@@ -282,14 +282,18 @@ def load_previous_report_path(
     catalog = load_run_catalog(output_dir, username)
     if not catalog:
         return None
-    current_str = str(current_report_path) if current_report_path else None
+    current = (
+        warehouse_report_path(output_dir, str(current_report_path)).absolute()
+        if current_report_path
+        else None
+    )
     for entry in catalog:
         report_path = entry.get("report_path")
         if not report_path:
             continue
-        if current_str and report_path == current_str:
+        path = warehouse_report_path(output_dir, report_path)
+        if current is not None and path.absolute() == current:
             continue
-        path = Path(report_path)
         if path.is_file():
             return path
     return None

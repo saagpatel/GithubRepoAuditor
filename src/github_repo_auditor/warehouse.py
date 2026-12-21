@@ -1789,6 +1789,14 @@ def _connect(output_dir: Path) -> sqlite3.Connection | None:
     return conn
 
 
+def warehouse_report_path(output_dir: Path, stored: str) -> Path:
+    """Resolve a portable demo reference without reinterpreting legacy paths."""
+    path = Path(stored)
+    if path == Path("demo-report.json"):
+        return output_dir / path
+    return path
+
+
 def load_audit_report_path(output_dir: Path, run_id: str) -> Path | None:
     conn = _connect(output_dir)
     if conn is None:
@@ -1802,7 +1810,7 @@ def load_audit_report_path(output_dir: Path, run_id: str) -> Path | None:
         conn.close()
     if not row or not row["report_path"]:
         return None
-    return Path(row["report_path"])
+    return warehouse_report_path(output_dir, row["report_path"])
 
 
 def load_campaign_run(output_dir: Path, run_id: str) -> dict | None:

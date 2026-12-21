@@ -1,6 +1,7 @@
 """Synthetic demo runs keep their outputs isolated from the committed snapshot."""
 
 import json
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -8,6 +9,8 @@ from pathlib import Path
 def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from scripts import build_demo_artifacts as demo
+    from github_repo_auditor.analyst_views import load_previous_report_path
+    from github_repo_auditor.governance_activation import load_report_data_for_run
 
     checkout = tmp_path / "checkout"
     monkeypatch.setattr(demo, "ROOT", checkout)
@@ -31,6 +34,10 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
     assert second.stat().st_mode & 0o077 == 0
     assert snapshot.read_bytes() == b"committed snapshot"
     assert original == {p.name: p.read_bytes() for p in first.iterdir() if p.is_file()}
+    elsewhere = tmp_path / "unrelated"
+    elsewhere.mkdir()
+    (elsewhere / "demo-report.json").write_text('{"username":"wrong-run"}')
+    monkeypatch.chdir(elsewhere)
     for folder, output in ((first, first_output), (second, second_output)):
         workbook = folder / "demo-workbook.xlsx"
         assert workbook.is_file()
@@ -46,13 +53,27 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
         assert database.is_file()
         conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
         try:
+            run_id, username = conn.execute(
+                "SELECT run_id, username FROM audit_runs"
+            ).fetchone()
             assert conn.execute("SELECT report_path FROM audit_runs").fetchall() == [
                 ("demo-report.json",)
             ]
         finally:
             conn.close()
         assert str(checkout).encode() not in database.read_bytes()
-        assert json.loads((folder / "demo-report.json").read_text())["audits"]
+        actual = folder / "demo-report.json"
+        expected = json.loads(actual.read_text())
+        assert expected["audits"]
+        assert load_report_data_for_run(folder, run_id) == expected
+        assert load_previous_report_path(folder, username) == actual
+        assert load_previous_report_path(folder, username, actual) is None
+        assert load_previous_report_path(folder, username, Path(actual.name)) is None
+        moved = folder / "saved.json"
+        actual.rename(moved)
+        assert load_previous_report_path(folder, username) is None
+        assert load_report_data_for_run(folder, run_id) is None
+        moved.rename(actual)
 
     from scripts.validate_proof_package import validate_manifest
 
@@ -68,7 +89,11 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
     via_link.symlink_to(copy)
     assert validate_manifest(via_link, first) == []
     assert "--demo-dir" in validate_manifest(target)[0]
-    assert validate_manifest(target, committed)
+    archive = tmp_path / "other-checkout" / "output" / "demo"
+    shutil.copytree(first, archive)
+    for manifest in (copy, via_link):
+        errors = validate_manifest(manifest, archive)
+        assert errors == ["select a generated directory, not the reference snapshot"]
     old = second / "demo-workbook.xlsx"
     old.rename(second / "preserved.xlsx")
     assert any(
@@ -78,3 +103,14 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
     assert any("demo-workbook.xlsx" in e for e in validate_manifest(via_link, second))
     old.symlink_to(first / "demo-workbook.xlsx")
     assert "regular demo file" in validate_manifest(target, second)[0]
+
+
+def test_existing_warehouse_paths_keep_their_original_base(tmp_path):
+    from github_repo_auditor.warehouse import warehouse_report_path
+
+    for path in (
+        tmp_path / "archived/demo-report.json",
+        Path("output/demo/demo-report.json"),
+        Path("audit-report-2026-04-12.json"),
+    ):
+        assert warehouse_report_path(tmp_path, str(path)) == path

@@ -189,9 +189,15 @@ def validate_manifest(path: Path, demo_dir: Path | None = None) -> list[str]:
     if isinstance(source_state, dict) and source_state.get("require_demo_dir") is True:
         if demo_dir is None:
             return ["this manifest requires --demo-dir for one generated run"]
+        selected = demo_dir.resolve()
+        references = {(_PROJECT_ROOT / "output/demo").resolve()}
+        location = path.resolve()
+        if location.parent.parts[-3:] == ("docs", "demo-proof", "public-fixture"):
+            references.add((location.parents[3] / "output/demo").resolve())
         if (
             demo_dir.is_symlink()
-            or demo_dir.resolve() == (_PROJECT_ROOT / "output" / "demo").resolve()
+            or selected.parts[-2:] == ("output", "demo")
+            or selected in references
         ):
             return ["select a generated directory, not the reference snapshot"]
 
