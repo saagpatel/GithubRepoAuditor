@@ -227,9 +227,10 @@ class RiskFields:
 class SecurityFields:
     """Receipt-backed GitHub security coverage with compatibility count fields.
 
-    ``alerts_available`` remains for older consumers, but now means all three
-    providers were freshly and completely observed.  Provider-specific states in
-    ``providers`` are the authority for partial or unavailable coverage.
+    ``alerts_available`` remains for older consumers and indicates receipt-backed
+    admission. Coverage states describe observation independently of admission.
+    Provider-specific states in ``providers`` describe partial or unavailable
+    coverage.
     """
 
     alerts_available: bool = False
@@ -418,7 +419,10 @@ class PortfolioTruthRollups:
                     unknown_count += 1
                     if security.cohort_member:
                         cohort_unknown_count += 1
-                if not security.alerts_available:
+                # Observation coverage is independent of receipt admission.
+                # A complete but unattested observation is scanned here while
+                # derive_security_admission still refuses clearance.
+                if security.coverage_state != "complete":
                     unavailable_count += 1
             attention = project.derived.attention_state
             if attention == "decision-needed":
