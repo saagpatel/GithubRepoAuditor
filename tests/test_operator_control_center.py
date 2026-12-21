@@ -127,7 +127,7 @@ def test_operator_snapshot_assigns_expected_lanes(tmp_path: Path):
     assert lanes["Review RepoB"] == "deferred"
 
 
-def test_operator_snapshot_suppresses_cleared_security_posture_from_latest_truth(
+def test_operator_snapshot_keeps_security_warnings_despite_clean_latest_truth(
     tmp_path: Path,
 ):
     (tmp_path / "portfolio-truth-latest.json").write_text(
@@ -206,9 +206,9 @@ def test_operator_snapshot_suppresses_cleared_security_posture_from_latest_truth
     snapshot = build_operator_snapshot(report, output_dir=tmp_path)
     titles = {item["title"] for item in snapshot["operator_queue"]}
 
-    assert "RepoC security posture changed" not in titles
-    assert "RepoC shifted on security posture" not in titles
-    assert "Review RepoC" not in titles
+    assert "RepoC security posture changed" in titles
+    assert "RepoC shifted on security posture" in titles
+    assert "Review RepoC" in titles
     assert "RepoC shifted on ship readiness" in titles
 
 
