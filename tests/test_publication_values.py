@@ -5,7 +5,6 @@ import struct
 import zoneinfo
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -191,13 +190,15 @@ def named_zone(tmp_path):
     try:
         yield key
     finally:
-        ZoneInfo.clear_cache(only_keys=[key])
+        zoneinfo.ZoneInfo.clear_cache(only_keys=[key])
         zoneinfo.reset_tzpath(original)
 
 
 @pytest.mark.parametrize("fold", [0, 1])
 def test_named_clock_roundtrip(named_zone, fold):
-    clock = datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo(named_zone), fold=fold)
+    clock = datetime(
+        2025, 11, 2, 1, 30, tzinfo=zoneinfo.ZoneInfo(named_zone), fold=fold
+    )
     decoded = values._clock(values._clock(clock, decoding=False), decoding=True)
     assert decoded.fold == fold
     assert decoded.astimezone(UTC) == datetime(2025, 11, 2, 5 + fold, 30, tzinfo=UTC)
@@ -206,7 +207,7 @@ def test_named_clock_roundtrip(named_zone, fold):
 @pytest.mark.parametrize("missing", [True, False])
 def test_file_backed_zone_requires_resolvable_matching_offset(named_zone, missing):
     key = "Fixture/Missing" if missing else named_zone
-    zone = ZoneInfo.from_file(io.BytesIO(_fixture_zone(0, 0)), key=key)
+    zone = zoneinfo.ZoneInfo.from_file(io.BytesIO(_fixture_zone(0, 0)), key=key)
     with pytest.raises(ValueError):
         values._clock(datetime(2026, 1, 1, tzinfo=zone), decoding=False)
 
