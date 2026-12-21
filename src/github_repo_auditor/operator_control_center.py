@@ -7,6 +7,9 @@ from pathlib import Path
 
 from github_repo_auditor.baseline_context import build_watch_guidance
 from github_repo_auditor.governance_activation import build_governance_summary
+from github_repo_auditor.github_security_coverage import (
+    GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+)
 from github_repo_auditor.intervention_ledger import load_intervention_ledger_bundle
 from github_repo_auditor.operator_acknowledgments import (
     is_change_acknowledged,
@@ -17,6 +20,7 @@ from github_repo_auditor.operator_effectiveness import (
 )
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 from github_repo_auditor.recurring_review import build_review_bundle
+from github_repo_auditor.security_admission import derive_security_admission
 from github_repo_auditor.warehouse import (
     load_operator_calibration_history,
     load_operator_state_history,
@@ -966,11 +970,20 @@ def _latest_truth_cleared_security_repos(output_dir: Path) -> set[str]:
     for project in truth.get("projects") or []:
         if not isinstance(project, dict):
             continue
-        security = project.get("security") or {}
-        if not security.get("alerts_available"):
+        security = project.get("security")
+        if not isinstance(security, dict):
             continue
+        if (
+            security.get("receipt_schema_version")
+            != GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION
+            or security.get("receipt_state") != "fresh"
+            or security.get("alerts_available") is not True
+        ):
+            continue
+        # Missing, malformed, and contradictory compatibility counts cannot
+        # establish clearance, even when a historical flag says otherwise.
         if any(
-            int(security.get(key) or 0) > 0
+            type(security.get(key)) is not int or security[key] != 0
             for key in (
                 "dependabot_critical",
                 "dependabot_high",
@@ -979,6 +992,8 @@ def _latest_truth_cleared_security_repos(output_dir: Path) -> set[str]:
                 "secret_scanning_open",
             )
         ):
+            continue
+        if derive_security_admission(security).status != "pass":
             continue
         identity = project.get("identity") or {}
         for name in (

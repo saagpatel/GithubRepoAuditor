@@ -3,15 +3,52 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 import github_repo_auditor.operator_control_center as operator_control_center
 import github_repo_auditor.operator_follow_through as operator_follow_through
 import github_repo_auditor.operator_resolution_trend as operator_resolution_trend
 import github_repo_auditor.operator_snapshot_packaging as operator_snapshot_packaging
 import github_repo_auditor.operator_trend_closure_forecast_reset_controls as reset_controls
+from github_repo_auditor.github_security_coverage import (
+    GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+)
 
 build_operator_snapshot = operator_control_center.build_operator_snapshot
 normalize_review_state = operator_control_center.normalize_review_state
 render_control_center_markdown = operator_control_center.render_control_center_markdown
+
+
+def _fresh_clear_security() -> dict:
+    counts = {
+        "dependabot": {"critical": 0, "high": 0, "medium": 2, "low": 1},
+        "code_scanning": {"critical": 0, "high": 0},
+        "secret_scanning": {"open": 0},
+    }
+    return {
+        "alerts_available": True,
+        "coverage_state": "complete",
+        "receipt_schema_version": GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+        "receipt_state": "fresh",
+        "source_produced_at": "2026-08-05T05:48:00+00:00",
+        "dependabot_critical": 0,
+        "dependabot_high": 0,
+        "dependabot_medium": 2,
+        "dependabot_low": 1,
+        "code_scanning_critical": 0,
+        "code_scanning_high": 0,
+        "secret_scanning_open": 0,
+        "providers": {
+            name: {
+                "state": "observed",
+                "reason_code": "observed",
+                "observed_at": "2026-08-05T05:47:30+00:00",
+                "pagination_complete": True,
+                "counts": values,
+            }
+            for name, values in counts.items()
+        },
+    }
 
 
 def _make_report(**overrides) -> dict:
@@ -140,16 +177,7 @@ def test_operator_snapshot_suppresses_cleared_security_posture_from_latest_truth
                             "project_key": "RepoC",
                             "repo_full_name": "user/RepoC",
                         },
-                        "security": {
-                            "alerts_available": True,
-                            "dependabot_critical": 0,
-                            "dependabot_high": 0,
-                            "dependabot_medium": 2,
-                            "dependabot_low": 1,
-                            "code_scanning_critical": 0,
-                            "code_scanning_high": 0,
-                            "secret_scanning_open": 0,
-                        },
+                        "security": _fresh_clear_security(),
                     }
                 ]
             }
@@ -210,6 +238,63 @@ def test_operator_snapshot_suppresses_cleared_security_posture_from_latest_truth
     assert "RepoC shifted on security posture" not in titles
     assert "Review RepoC" not in titles
     assert "RepoC shifted on ship readiness" in titles
+
+
+@pytest.mark.parametrize("invalid", [None, False, "0", -1, 1])
+def test_security_clearance_rejects_invalid_or_open_counts(tmp_path, invalid):
+    security = _fresh_clear_security()
+    security["secret_scanning_open"] = invalid
+    path = tmp_path / "portfolio-truth-latest.json"
+    path.write_text(
+        json.dumps(
+            {"projects": [{"identity": {"project_key": "RepoC"}, "security": security}]}
+        )
+    )
+    assert (
+        operator_control_center._latest_truth_cleared_security_repos(tmp_path) == set()
+    )
+    security.pop("secret_scanning_open")
+    path.write_text(
+        json.dumps(
+            {"projects": [{"identity": {"project_key": "RepoC"}, "security": security}]}
+        )
+    )
+    assert (
+        operator_control_center._latest_truth_cleared_security_repos(tmp_path) == set()
+    )
+
+
+@pytest.mark.parametrize(
+    "change", ["legacy", "unknown", "missing_provider_clock", "incomplete"]
+)
+def test_security_clearance_requires_fresh_receipt_evidence(tmp_path, change):
+    security = _fresh_clear_security()
+    if change == "legacy":
+        security = {
+            key: security[key]
+            for key in (
+                "alerts_available",
+                "dependabot_critical",
+                "dependabot_high",
+                "code_scanning_critical",
+                "code_scanning_high",
+                "secret_scanning_open",
+            )
+        }
+    elif change == "unknown":
+        security["receipt_state"] = "unknown"
+    elif change == "missing_provider_clock":
+        security["providers"]["secret_scanning"].pop("observed_at")
+    else:
+        security["providers"]["secret_scanning"]["pagination_complete"] = False
+    (tmp_path / "portfolio-truth-latest.json").write_text(
+        json.dumps(
+            {"projects": [{"identity": {"project_key": "RepoC"}, "security": security}]}
+        )
+    )
+    assert (
+        operator_control_center._latest_truth_cleared_security_repos(tmp_path) == set()
+    )
 
 
 def test_operator_snapshot_treats_project_mirror_drift_as_campaign_drift(
