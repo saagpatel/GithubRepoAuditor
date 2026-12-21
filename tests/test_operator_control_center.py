@@ -468,6 +468,83 @@ def test_operator_clearance_requires_unique_report_repository_identity(
     assert ("Review RepoC" in titles) is visible
 
 
+@pytest.mark.parametrize(
+    "alias,visible", [("Kit", False), ("kit", False), ("Kit", True), ("user/Kit", True)]
+)
+def test_operator_clearance_rejects_non_ascii_warning_aliases(
+    tmp_path, monkeypatch, alias, visible
+):
+    monkeypatch.setattr(
+        operator_control_center,
+        "_latest_truth_cleared_security_repos",
+        lambda *args, **kwargs: {"user/Kit"},
+    )
+    report = _make_report(
+        generated_at="2026-08-04T12:00:00+00:00",
+        audits=[_repo_audit("user/Kit")],
+        material_changes=[
+            {
+                "change_key": "security-1",
+                "change_type": "security-change",
+                "repo_name": alias,
+                "severity": 1.0,
+                "title": "Security warning",
+                "summary": "Changed.",
+                "recommended_next_step": "Review.",
+            }
+        ],
+        review_targets=[
+            {
+                "repo": alias,
+                "reason": "Changed.",
+                "recommended_next_step": "Review.",
+                "severity": 1.0,
+            }
+        ],
+    )
+    snapshot = build_operator_snapshot(report, output_dir=tmp_path)
+    titles = {item["title"] for item in snapshot["operator_queue"]}
+    assert ("Security warning" in titles) is visible
+    assert (f"Review {alias}" in titles) is visible
+
+
+@pytest.mark.parametrize(
+    "urls,accepted",
+    [
+        ({}, True),
+        ({"html_url": "", "clone_url": ""}, True),
+        (
+            {
+                "html_url": "https://github.com/user/Kit",
+                "clone_url": "https://github.com/user/Kit.git",
+            },
+            True,
+        ),
+        ({"html_url": None}, False),
+        ({"html_url": " "}, False),
+        ({"html_url": "https://github.com/bob/Kit"}, False),
+        ({"html_url": "https://github.com/user/K\nit"}, False),
+    ],
+)
+def test_report_repository_urls_match_before_and_after_reconstruction(urls, accepted):
+    from github_repo_auditor.report_state import audit_from_dict
+
+    audit = {
+        "metadata": {
+            "name": "Kit",
+            "full_name": "user/Kit",
+            "private": False,
+            "fork": False,
+            "archived": False,
+            **urls,
+        }
+    }
+    reconstructed = audit_from_dict(audit).to_dict()
+    for candidate in (audit, reconstructed):
+        identities = operator_control_center._report_repository_identities([candidate])
+        assert (identities.get("kit") == "user/Kit") is accepted
+
+
 def test_security_clearance_does_not_hide_unrelated_text_or_conflicting_identity(
     tmp_path, receipt_backed_truth
 ):

@@ -1322,6 +1322,9 @@ def _report_repository_identities(audits: object) -> dict[str, str]:
                 if field not in metadata:
                     continue
                 url = metadata[field]
+                # Report reconstruction supplies an empty string for an absent URL.
+                if isinstance(url, str) and url == "":
+                    continue
                 # URL parsing can silently remove control characters.
                 expected = f"https://github.com/{full}".lower()
                 if field == "clone_url":
@@ -1331,13 +1334,21 @@ def _report_repository_identities(audits: object) -> dict[str, str]:
                 )
                 if not valid:
                     break
-        for alias in {v.casefold() for v in (name, full) if isinstance(v, str) and v}:
+        for alias in {v.lower() for v in (name, full) if _repository_identifier(v)}:
             candidates.setdefault(alias, []).append(full if valid else None)
     return {
         alias: values[0]
         for alias, values in candidates.items()
         if len(values) == 1 and values[0] is not None
     }
+
+
+def _repository_identifier(value: object) -> bool:
+    """Accept only ASCII repository names before case-insensitive matching."""
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", value) is not None
+    )
 
 
 def _is_security_change(item: dict) -> bool:
@@ -1360,9 +1371,9 @@ def _is_cleared_security_posture_item(
         names.extend(
             details[key] for key in ("name", "repo", "repo_full_name") if key in details
         )
-    if not names or any(not isinstance(name, str) or not name for name in names):
+    if not names or any(not _repository_identifier(name) for name in names):
         return False
-    resolved = [report_repositories.get(name.casefold()) for name in names]
+    resolved = [report_repositories.get(name.lower()) for name in names]
     return (
         resolved[0] is not None
         and all(name == resolved[0] for name in resolved)
