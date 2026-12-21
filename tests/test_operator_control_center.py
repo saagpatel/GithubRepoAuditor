@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -10,45 +13,16 @@ import github_repo_auditor.operator_follow_through as operator_follow_through
 import github_repo_auditor.operator_resolution_trend as operator_resolution_trend
 import github_repo_auditor.operator_snapshot_packaging as operator_snapshot_packaging
 import github_repo_auditor.operator_trend_closure_forecast_reset_controls as reset_controls
+from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
 from github_repo_auditor.github_security_coverage import (
-    GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+    GITHUB_SECURITY_RECEIPT_FILENAME,
+    collect_security_coverage,
+    write_security_coverage_receipt,
 )
 
 build_operator_snapshot = operator_control_center.build_operator_snapshot
 normalize_review_state = operator_control_center.normalize_review_state
 render_control_center_markdown = operator_control_center.render_control_center_markdown
-
-
-def _fresh_clear_security() -> dict:
-    counts = {
-        "dependabot": {"critical": 0, "high": 0, "medium": 2, "low": 1},
-        "code_scanning": {"critical": 0, "high": 0},
-        "secret_scanning": {"open": 0},
-    }
-    return {
-        "alerts_available": True,
-        "coverage_state": "complete",
-        "receipt_schema_version": GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
-        "receipt_state": "fresh",
-        "source_produced_at": "2026-08-05T05:48:00+00:00",
-        "dependabot_critical": 0,
-        "dependabot_high": 0,
-        "dependabot_medium": 2,
-        "dependabot_low": 1,
-        "code_scanning_critical": 0,
-        "code_scanning_high": 0,
-        "secret_scanning_open": 0,
-        "providers": {
-            name: {
-                "state": "observed",
-                "reason_code": "observed",
-                "observed_at": "2026-08-05T05:47:30+00:00",
-                "pagination_complete": True,
-                "counts": values,
-            }
-            for name, values in counts.items()
-        },
-    }
 
 
 def _make_report(**overrides) -> dict:
@@ -164,26 +138,126 @@ def test_operator_snapshot_assigns_expected_lanes(tmp_path: Path):
     assert lanes["Review RepoB"] == "deferred"
 
 
+@pytest.fixture
+def receipt_backed_truth(tmp_path: Path, monkeypatch, request):
+    """Produce real receipt and truth envelopes using a synthetic local repository."""
+    for key in tuple(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    now = datetime(2026, 8, 4, 12, tzinfo=timezone.utc)
+    workspace = tmp_path / "workspace"
+    repo = workspace / "RepoC"
+    repo.mkdir(parents=True)
+    (repo / "README.md").write_text("# RepoC\n\nSynthetic project.\n")
+    os.utime(repo / "README.md", (now.timestamp(), now.timestamp()))
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/user/RepoC.git"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text("""
+repos:
+  RepoC:
+    owner: user
+    lifecycle_state: active
+    review_cadence: weekly
+    operating_path: maintain
+    category: infrastructure
+""")
+
+    class EmptyResponse:
+        status_code = 200
+        headers = {"X-RateLimit-Remaining": "4000"}
+        links = {}
+
+        def json(self):
+            return []
+
+    class OfflineSession:
+        headers = {}
+
+        def get(self, *args, **kwargs):
+            return EmptyResponse()
+
+        def post(self, url, **kwargs):
+            assert url == "https://api.example.test/graphql"
+            response = EmptyResponse()
+            response.json = lambda: {
+                "data": {
+                    "repo0": {
+                        "nameWithOwner": "user/RepoC",
+                        "isArchived": False,
+                        "defaultBranchRef": {
+                            "name": "main",
+                            "target": {"oid": "b" * 40},
+                        },
+                    }
+                }
+            }
+            return response
+
+    receipt = collect_security_coverage(
+        {
+            "projects": [
+                {
+                    "identity": {"repo_full_name": "user/RepoC"},
+                    "derived": {"attention_state": "active-product"},
+                }
+            ]
+        },
+        token="synthetic-token",
+        expected_cohort_count=1,
+        session=OfflineSession(),
+        now=now,
+        producer_commit="a" * 40,
+        api_base_url="https://api.example.test",
+    )
+    provider_lag = getattr(request, "param", 0)
+    if provider_lag:
+        receipt["repositories"]["user/RepoC"]["providers"]["secret_scanning"][
+            "observed_at"
+        ] = (now - timedelta(hours=provider_lag)).isoformat()
+    loaded = write_security_coverage_receipt(
+        receipt, tmp_path / GITHUB_SECURITY_RECEIPT_FILENAME, expected_cohort_count=1
+    )
+    metadata = {
+        "source_id": "github-security-coverage-receipt",
+        "schema_version": loaded.schema_version,
+        "produced_at": loaded.produced_at,
+        "state": loaded.receipt_state,
+        "age_hours": 0.0,
+        "producer_commit": loaded.producer_commit,
+        "cohort_policy": loaded.cohort_policy,
+        "cohort_repository_count": 1,
+        "path": loaded.source_path,
+        "receipt_id": loaded.receipt_id,
+        "content_sha256": loaded.content_sha256,
+    }
+    result = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        include_notion=False,
+        now=now,
+        security_alerts_by_name=loaded.entries_by_full_name,
+        security_coverage_metadata=metadata,
+    )
+    path = tmp_path / "portfolio-truth-latest.json"
+    path.write_text(json.dumps(result.snapshot.to_dict()))
+    return path, now
+
+
 def test_operator_snapshot_suppresses_cleared_security_posture_from_latest_truth(
     tmp_path: Path,
+    receipt_backed_truth,
 ):
-    (tmp_path / "portfolio-truth-latest.json").write_text(
-        json.dumps(
-            {
-                "projects": [
-                    {
-                        "identity": {
-                            "display_name": "RepoC",
-                            "project_key": "RepoC",
-                            "repo_full_name": "user/RepoC",
-                        },
-                        "security": _fresh_clear_security(),
-                    }
-                ]
-            }
-        )
-    )
+    _, now = receipt_backed_truth
     report = _make_report(
+        generated_at=now.isoformat(),
         preflight_summary={
             "status": "ok",
             "blocking_errors": 0,
@@ -240,60 +314,100 @@ def test_operator_snapshot_suppresses_cleared_security_posture_from_latest_truth
     assert "RepoC shifted on ship readiness" in titles
 
 
-@pytest.mark.parametrize("invalid", [None, False, "0", -1, 1])
-def test_security_clearance_rejects_invalid_or_open_counts(tmp_path, invalid):
-    security = _fresh_clear_security()
-    security["secret_scanning_open"] = invalid
-    path = tmp_path / "portfolio-truth-latest.json"
-    path.write_text(
-        json.dumps(
-            {"projects": [{"identity": {"project_key": "RepoC"}, "security": security}]}
+@pytest.mark.parametrize(
+    "offset,cleared",
+    [
+        (timedelta(hours=23, minutes=59), True),
+        (timedelta(hours=24, seconds=1), False),
+        (timedelta(seconds=-1), False),
+    ],
+)
+def test_security_clearance_uses_operator_clock(
+    tmp_path, receipt_backed_truth, offset, cleared
+):
+    _, now = receipt_backed_truth
+    repos = operator_control_center._latest_truth_cleared_security_repos(
+        tmp_path, evaluation_time=now + offset
+    )
+    assert ("RepoC" in repos) is cleared
+
+
+@pytest.mark.parametrize("receipt_backed_truth", [2], indirect=True)
+def test_security_clearance_expires_provider_before_receipt(
+    tmp_path, receipt_backed_truth
+):
+    _, now = receipt_backed_truth
+    check = operator_control_center._latest_truth_cleared_security_repos
+    assert "RepoC" in check(tmp_path, evaluation_time=now + timedelta(hours=22))
+    assert (
+        check(tmp_path, evaluation_time=now + timedelta(hours=22, seconds=1)) == set()
+    )
+    assert check(tmp_path, evaluation_time=now, security_max_age_hours=1) == set()
+
+
+def test_security_clearance_rejects_duplicate_json_and_symlink(
+    tmp_path, receipt_backed_truth
+):
+    path, now = receipt_backed_truth
+    check = operator_control_center._latest_truth_cleared_security_repos
+    original = path.read_bytes()
+    path.write_bytes(
+        original.replace(
+            b'"generated_at":', b'"generated_at": null, "generated_at":', 1
         )
     )
-    assert (
-        operator_control_center._latest_truth_cleared_security_repos(tmp_path) == set()
-    )
-    security.pop("secret_scanning_open")
-    path.write_text(
-        json.dumps(
-            {"projects": [{"identity": {"project_key": "RepoC"}, "security": security}]}
-        )
-    )
-    assert (
-        operator_control_center._latest_truth_cleared_security_repos(tmp_path) == set()
-    )
+    assert check(tmp_path, evaluation_time=now) == set()
+    path.unlink()
+    other = tmp_path / "other.json"
+    other.write_bytes(original)
+    path.symlink_to(other)
+    assert check(tmp_path, evaluation_time=now) == set()
 
 
 @pytest.mark.parametrize(
-    "change", ["legacy", "unknown", "missing_provider_clock", "incomplete"]
+    "mutation",
+    [
+        "http_403",
+        "reason_list",
+        "missing_binding",
+        "wrong_digest",
+        "wrong_identity",
+        "duplicate_project",
+        "missing_count",
+        "future_observation",
+    ],
 )
-def test_security_clearance_requires_fresh_receipt_evidence(tmp_path, change):
-    security = _fresh_clear_security()
-    if change == "legacy":
-        security = {
-            key: security[key]
-            for key in (
-                "alerts_available",
-                "dependabot_critical",
-                "dependabot_high",
-                "code_scanning_critical",
-                "code_scanning_high",
-                "secret_scanning_open",
-            )
-        }
-    elif change == "unknown":
-        security["receipt_state"] = "unknown"
-    elif change == "missing_provider_clock":
-        security["providers"]["secret_scanning"].pop("observed_at")
+def test_security_clearance_rejects_invalid_evidence(
+    tmp_path, receipt_backed_truth, mutation
+):
+    path, now = receipt_backed_truth
+    truth = json.loads(path.read_text())
+    project = truth["projects"][0]
+    security = project["security"]
+    if mutation == "http_403":
+        security["providers"]["secret_scanning"]["http_status"] = 403
+    elif mutation == "reason_list":
+        security["providers"]["secret_scanning"]["reason_code"] = []
+    elif mutation == "missing_binding":
+        truth["inputs"]["github_security"].pop("receipt_id")
+    elif mutation == "wrong_digest":
+        truth["inputs"]["github_security"]["content_sha256"] = "b" * 64
+    elif mutation == "wrong_identity":
+        project["identity"]["repo_full_name"] = "other/RepoC"
+    elif mutation == "duplicate_project":
+        truth["projects"].append(project)
+    elif mutation == "missing_count":
+        security.pop("secret_scanning_open")
     else:
-        security["providers"]["secret_scanning"]["pagination_complete"] = False
-    (tmp_path / "portfolio-truth-latest.json").write_text(
-        json.dumps(
-            {"projects": [{"identity": {"project_key": "RepoC"}, "security": security}]}
-        )
-    )
+        security["providers"]["secret_scanning"]["observed_at"] = (
+            now + timedelta(seconds=1)
+        ).isoformat()
+    path.write_text(json.dumps(truth))
     assert (
-        operator_control_center._latest_truth_cleared_security_repos(tmp_path) == set()
+        operator_control_center._latest_truth_cleared_security_repos(
+            tmp_path, evaluation_time=now
+        )
+        == set()
     )
 
 
