@@ -1571,10 +1571,11 @@ def _build_truth_project(
         raw_project.get("repo_full_name"),
         raw_project["name"],
     )
+    repository_metadata = (security_entry or {}).get("repository") or {}
+    # A simple id/name identifies a repository without observing its remote
+    # default branch or archive state.
     remote_repository = (
-        dict(security_entry.get("repository") or {})
-        if security_entry is not None
-        else {}
+        dict(repository_metadata) if "state" in repository_metadata else {}
     )
     status_entry = _select_repo_status_entry(
         repo_status_by_name or {},
@@ -1830,11 +1831,7 @@ def _build_truth_project(
         "source": "derived",
         "detail": str(risk_entry["doctor_gap"]).lower(),
     }
-    remote_default_branch = (
-        dict(security_entry.get("repository") or {})
-        if security_entry is not None
-        else None
-    )
+    remote_default_branch = remote_repository or None
     repository_state = (
         observe_repository_state(
             project_path,

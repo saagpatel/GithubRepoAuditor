@@ -2865,6 +2865,53 @@ def test_github_archived_status_reconciles_to_archived_attention(
     )
 
 
+@pytest.mark.parametrize("git_repository", [False, True])
+def test_simple_repository_identity_does_not_become_remote_observation(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    git_repository: bool,
+) -> None:
+    from github_repo_auditor.security_overlay_validation import (
+        validate_security_overlay,
+    )
+
+    if git_repository:
+        subprocess.run(
+            ["git", "init"],
+            cwd=portfolio_workspace / "Alpha",
+            capture_output=True,
+            check=True,
+        )
+    row = {
+        "repository": {"id": 4, "name": "example"},
+        "issues": {"available": True, "open": 4},
+        "secret_scanning": {"available": True, "open": 2},
+    }
+    validate_security_overlay(row)
+    result = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+        now=datetime.fromtimestamp(1_700_200_000, tz=timezone.utc),
+        security_alerts_by_name={"Alpha": row},
+    )
+    alpha = next(
+        project
+        for project in result.snapshot.projects
+        if project.identity.display_name == "Alpha"
+    )
+    assert alpha.security.secret_scanning_open == 2
+    assert alpha.derived.archived is False
+    assert alpha.repository_state["remote_default_branch"] == {
+        "state": "unknown",
+        "reason_code": "not_requested",
+        "reason": "no independent live remote read was performed by portfolio generation",
+    }
+    validate_truth_snapshot(result.snapshot)
+
+
 @pytest.mark.parametrize("remote_state", ["observed", "partial"])
 def test_receipt_archived_state_is_fallback_when_live_status_is_unavailable(
     portfolio_workspace: Path,

@@ -580,6 +580,65 @@ def test_issue_counts_coexist_with_legacy_and_normalized_results(issues):
         assert _build_security_fields(row).secret_scanning_open == 2
 
 
+def test_positive_legacy_total_cannot_hide_open_secrets():
+    from github_repo_auditor.portfolio_truth_reconcile import _build_security_fields
+
+    row = {
+        "dependabot": {"available": True, "critical": 0},
+        "code_scanning": {"available": True, "critical": 0},
+        "secret_scanning": {"available": True, "total": 4},
+    }
+    with pytest.raises(ValueError, match="legacy total"):
+        validate_security_overlay(row)
+    row["secret_scanning"]["open"] = 4
+    validate_security_overlay(row)
+    fields = _build_security_fields(row)
+    assert fields.alerts_available is True
+    assert fields.secret_scanning_open == 4
+    row["secret_scanning"]["open"] = 2
+    with pytest.raises(ValueError, match="legacy total"):
+        validate_security_overlay(row)
+
+
+@pytest.mark.parametrize("provider", ["dependabot", "code_scanning"])
+def test_legacy_total_must_match_supplied_buckets(provider):
+    row = {provider: {"available": True, "critical": 2, "high": 1, "total": 3}}
+    validate_security_overlay(row)
+    row[provider]["total"] = 4
+    with pytest.raises(ValueError, match="legacy total"):
+        validate_security_overlay(row)
+    row[provider]["total"] = 2
+    with pytest.raises(ValueError, match="legacy total"):
+        validate_security_overlay(row)
+
+
+@pytest.mark.parametrize("state", ["observed", "partial", "stale"])
+def test_stale_receipt_cannot_claim_current_repository_state(state):
+    from github_repo_auditor.github_security_coverage import (
+        _remote_repository_result,
+    )
+
+    repository = _remote_repository_result(
+        state=state,
+        observed_at="2026-12-15T12:00:00Z",
+        reason={
+            "observed": None,
+            "partial": "default_branch_head_unavailable",
+            "stale": "receipt_stale",
+        }[state],
+        default_branch="main",
+        head_sha="b" * 40,
+        archived=True,
+    )
+    row = {"receipt_state": "stale", "repository": repository}
+    if state == "stale":
+        validate_security_overlay(row)
+    else:
+        with pytest.raises(ValueError, match="stale receipt"):
+            validate_security_overlay(row)
+        validate_security_overlay({**row, "receipt_state": "fresh"})
+
+
 @pytest.mark.parametrize(
     "row",
     [

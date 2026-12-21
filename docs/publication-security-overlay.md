@@ -12,8 +12,9 @@ A row can contain any subset of the following providers. The optional
 `available` flag is a boolean. Counts are nonnegative integers up to
 9,223,372,036,854,775,807. A positive count requires `available` to be true.
 Partial legacy counts and unavailable zero placeholders are supported.
-The optional `total` extension is a counter and cannot substitute for an
-individual bucket.
+The optional `total` must equal the sum of the supplied individual buckets.
+An ambiguous positive total requires manual review. In particular, a positive
+secret-scanning total requires an explicit, matching `open` count.
 
 | Provider | Count fields |
 | --- | --- |
@@ -71,11 +72,13 @@ Both formats permit these additional fields.
   and optional nonempty `name`. A normalized observation includes exactly
   `source`, `state`, `reason_code`, `reason`, `observed_at`, `default_branch`,
   `head_sha` and `archived`, validated together by the receipt loader.
+  Simple identity metadata does not establish remote branch or archive state.
 - `repo_full_name`, `cohort_policy` and `receipt_schema_version` are nonempty
   strings. `cohort_member` is a boolean.
 - `source_produced_at` is a timestamp with a time zone.
 - `receipt_state` accepts `fresh`, `stale` or `unknown`. Stale rows cannot
-  report available or observed counts.
+  report available or observed counts, or observed or partial repository
+  state. A normalized stale repository observation may be supplied.
 
 Issue and code quality counters never supply security counts. A valid
 legacy row can report both four open issues and two open security alerts.

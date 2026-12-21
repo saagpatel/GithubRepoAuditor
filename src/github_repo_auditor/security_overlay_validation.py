@@ -76,6 +76,11 @@ def _metadata(row: dict) -> None:
                 )
         else:
             receipt._validate_normalized_remote_repository(repo)
+            if row.get("receipt_state") == "stale":
+                _require(
+                    repo.get("state") not in {"observed", "partial"},
+                    "stale receipt with current repository observation",
+                )
 
 
 def validate_security_overlay(row: object) -> None:
@@ -102,6 +107,12 @@ def validate_security_overlay(row: object) -> None:
     for provider, buckets in _COUNT_KEYS.items():
         if provider in row:
             _counters(row[provider], buckets | {"total"}, legacy=True)
+            entry = row[provider]
+            if "total" in entry:
+                _require(
+                    entry["total"] == sum(entry.get(key, 0) for key in buckets),
+                    "ambiguous legacy total",
+                )
             if row.get("receipt_state") == "stale":
                 _require(
                     row[provider].get("available") is not True,
