@@ -3568,13 +3568,14 @@ def test_receipt_partial_provider_coverage_emits_explicit_denominators(
         capture_output=True,
         check=True,
     )
-    observed = {
-        "state": "observed",
-        "observed_at": now.isoformat(),
-        "http_status": 200,
-        "pagination_complete": True,
-        "counts": {"critical": 0, "high": 0, "medium": 0, "low": 0},
-    }
+    observed = _provider_result(
+        "dependabot",
+        state="observed",
+        observed_at=now.isoformat(),
+        http_status=200,
+        pagination_complete=True,
+        counts={"critical": 0, "high": 0, "medium": 0, "low": 0},
+    )
     security = {
         "d/Alpha": {
             "repo_full_name": "d/Alpha",
@@ -3595,16 +3596,19 @@ def test_receipt_partial_provider_coverage_emits_explicit_denominators(
             },
             "providers": {
                 "dependabot": observed,
-                "code_scanning": {
-                    "state": "forbidden",
-                    "counts": None,
-                    "pagination_complete": False,
-                },
-                "secret_scanning": {
-                    "state": "not_requested",
-                    "counts": None,
-                    "pagination_complete": False,
-                },
+                "code_scanning": _provider_result(
+                    "code_scanning",
+                    state="forbidden",
+                    observed_at=now.isoformat(),
+                    http_status=403,
+                    reason="github_forbidden",
+                    conditional_result="failed",
+                ),
+                "secret_scanning": _provider_result(
+                    "secret_scanning",
+                    state="not_requested",
+                    reason="fixture_not_requested",
+                ),
             },
         }
     }
@@ -4336,12 +4340,14 @@ repos:
             "receipt_state": "fresh",
             "source_produced_at": observed_at,
             "providers": {
-                "dependabot": {
-                    "state": "observed",
-                    "observed_at": observed_at,
-                    "pagination_complete": True,
-                    "counts": {"critical": 0, "high": 1, "medium": 0, "low": 0},
-                }
+                "dependabot": _provider_result(
+                    "dependabot",
+                    state="observed",
+                    observed_at=observed_at,
+                    http_status=200,
+                    pagination_complete=True,
+                    counts={"critical": 0, "high": 1, "medium": 0, "low": 0},
+                )
             },
         }
     }
@@ -4410,12 +4416,15 @@ repos:
             "receipt_state": "fresh",
             "source_produced_at": now.isoformat(),
             "providers": {
-                "dependabot": {
-                    "state": state,
-                    "observed_at": now.isoformat(),
-                    "pagination_complete": state == "observed",
-                    "counts": counts,
-                }
+                "dependabot": _provider_result(
+                    "dependabot",
+                    state=state,
+                    observed_at=now.isoformat() if state == "observed" else None,
+                    http_status=200 if state == "observed" else None,
+                    reason=None if state == "observed" else "fixture_not_requested",
+                    pagination_complete=state == "observed",
+                    counts=counts,
+                )
             },
         }
 
