@@ -111,10 +111,105 @@ def _legacy(entry: object) -> None:
         )
 
 
+def _status_domain(state: str, entry: dict):
+    """Possible (status, reason, conditional result) for partial rows.
+
+    These are constraints, never values added to an observation. Dynamic
+    HTTP codes can also be specified by a reason or classification alone.
+    """
+    if state in {"observed", "stale"}:
+        stale = state == "stale"
+        for result in ("not_used", "modified"):
+            yield 200, "receipt_stale" if stale else None, result
+        yield 304, "receipt_stale" if stale else "not_modified", "not_modified"
+    elif state == "not_requested":
+        for reason in receipt._PROVIDER_NOT_REQUESTED_REASONS:
+            yield None, reason, "not_used"
+            yield None, reason, "incomplete"
+    elif state == "credential_unavailable":
+        yield None, "github_authentication_missing", "not_used"
+        yield 401, "github_authentication_missing", "failed"
+    elif state == "forbidden":
+        yield 403, "github_forbidden", "failed"
+    elif state == "not_found":
+        yield 404, "github_not_found", "failed"
+    elif state == "gone":
+        yield 410, "github_gone", "failed"
+    elif state == "rate_limited":
+        yield 403, "github_rate_limit", "failed"
+        yield 429, "github_rate_limit", "failed"
+    elif state == "feature_unavailable":
+        yield 200, receipt.ELIGIBILITY_REASON, "not_used"
+        yield 403, "code_scanning_not_enabled", "failed"
+    elif state in {"malformed", "transient_error"}:
+        if state == "malformed":
+            yield 200, "non_list_or_invalid_alert_payload", "malformed"
+            yield 304, "conditional_response_without_observed_prior", "invalid_prior"
+            prefix, default = "unexpected_http_", 400
+        else:
+            yield None, "network_error", "failed"
+            prefix, default = "github_http_", 500
+        code = entry.get("http_status", default)
+        for key in ("reason", "http_classification"):
+            text = entry.get(key)
+            if text is not None and text.startswith(prefix):
+                digits = text[len(prefix) :]
+                if (
+                    1 <= len(digits) <= 20
+                    and digits.isascii()
+                    and digits.removeprefix("-").isdecimal()
+                ):
+                    code = int(digits)
+        if code is not None:
+            yield code, f"{prefix}{code}", "failed"
+
+
+def _matches_response(provider: str, state: str, entry: dict) -> bool:
+    for code, reason, result in _status_domain(state, entry):
+        if (
+            entry.get("http_status", code) != code
+            or entry.get("reason", reason) != reason
+        ):
+            continue
+        classification = {None: None, 200: "success", 304: "not_modified"}.get(
+            code, reason
+        )
+        if reason == receipt.ELIGIBILITY_REASON:
+            classification = "eligibility"
+        if entry.get("http_classification", classification) != classification:
+            continue
+        for requested in (False, True):
+            conditional = {"requested": requested, "result": result}
+            if entry.get("conditional", conditional) != conditional:
+                continue
+            try:
+                receipt._validate_provider_reason_domain(
+                    provider,
+                    state=state,
+                    http_status=code,
+                    reason=reason,
+                    conditional_result=result,
+                )
+                receipt._validate_provider_conditional_domain(
+                    provider,
+                    state=state,
+                    http_status=code,
+                    reason=reason,
+                    conditional=conditional,
+                )
+            except receipt.SecurityCoverageError:
+                continue
+            return True
+    return False
+
+
 def _response(provider: str, state: str, entry: dict) -> None:
     """Require supplied evidence to describe one consistent observation."""
     if "http_status" in entry and entry["http_status"] is not None:
-        _require(type(entry["http_status"]) is int, "HTTP status")
+        _require(
+            type(entry["http_status"]) is int,
+            "HTTP status",
+        )
     if "conditional" in entry:
         conditional = entry["conditional"]
         _require(
@@ -133,34 +228,31 @@ def _response(provider: str, state: str, entry: dict) -> None:
             and entry["reason_code"] == receipt._provider_reason_code(state),
             "reason code",
         )
+    if "observed_at" in entry and not (
+        state in {"not_requested", "unknown"} and entry["observed_at"] is None
+    ):
+        try:
+            receipt._parse_datetime(entry["observed_at"], field_name="observed_at")
+        except OverflowError as exc:
+            raise ValueError("Invalid security overlay observation time.") from exc
+    if state == "unknown":
+        _require(
+            all(
+                entry.get(key) is None
+                for key in (
+                    "http_status",
+                    "http_classification",
+                    "reason",
+                    "conditional",
+                )
+            ),
+            "unknown HTTP evidence",
+        )
+        return
     if entry.keys() == _NORMALIZED_FIELDS:
-        # Complete envelopes must also pass the producer's own field checks.
         receipt.validate_normalized_security_provider(provider, entry)
         return
-    if state not in {"observed", "stale"}:
-        return
-    if "observed_at" in entry:
-        receipt._parse_datetime(entry["observed_at"], field_name="observed_at")
-    # Partial overlays may omit HTTP evidence. Never infer a response or
-    # fill in the row. All supplied fields must agree with a single result.
-    for code, requested, result in (
-        (200, False, "not_used"),
-        (200, True, "modified"),
-        (304, True, "not_modified"),
-    ):
-        response = {
-            "http_status": code,
-            "http_classification": "success" if code == 200 else "not_modified",
-            "reason": "receipt_stale"
-            if state == "stale"
-            else ("not_modified" if code == 304 else None),
-            "conditional": {"requested": requested, "result": result},
-        }
-        if all(
-            key not in entry or entry[key] == value for key, value in response.items()
-        ):
-            return
-    raise ValueError("Invalid security overlay HTTP evidence.")
+    _require(_matches_response(provider, state, entry), "HTTP evidence")
 
 
 def _normalized(provider: str, entry: object) -> None:
@@ -203,6 +295,43 @@ def _normalized(provider: str, entry: object) -> None:
     _response(provider, state, entry)
 
 
+def _resembles_provider(name: str, provider: str) -> bool:
+    """Recognize one typo in a provider name, including a transposition."""
+    if abs(len(name) - len(provider)) > 1:
+        return False
+    name = name.lower().replace("-", "_")
+    if name == provider:
+        return True
+    for i in range(min(len(name), len(provider)) + 1):
+        if name[:i] != provider[:i]:
+            break
+        if name[i + 1 :] == provider[i:] or name[i:] == provider[i + 1 :]:
+            return True
+        if name[i + 1 :] == provider[i + 1 :]:
+            return True
+        if (
+            name[i : i + 2][::-1] == provider[i : i + 2]
+            and name[i + 2 :] == provider[i + 2 :]
+        ):
+            return True
+    return False
+
+
+def _provider_like(name: str, value: dict) -> bool:
+    # Either a provider envelope or a flat availability/count pair is
+    # recognizable on its own. A bare counter such as issues.open is not.
+    if "counts" in value and ("state" in value or "pagination_complete" in value):
+        return True
+    if "available" in value and any(
+        type(v) in (bool, int) for k, v in value.items() if k != "available"
+    ):
+        return True
+    for provider, keys in _COUNT_KEYS.items():
+        if not keys.isdisjoint(value) and _resembles_provider(name, provider):
+            return True
+    return False
+
+
 def validate_security_overlay(row: object) -> None:
     """Validate one repository's security evidence without modifying it.
 
@@ -216,31 +345,7 @@ def validate_security_overlay(row: object) -> None:
     for name, value in row.items():
         if name == "providers" or name in _COUNT_KEYS or type(value) is not dict:
             continue
-        # Metadata may itself be an object. Reject misplaced provider
-        # evidence without restricting unrelated repository metadata.
-        _require(
-            not (
-                (
-                    "available" in value
-                    and len(value) > 1
-                    and any(
-                        type(v) in (bool, int)
-                        for k, v in value.items()
-                        if k != "available"
-                    )
-                )
-                or (
-                    "counts" in value
-                    and ("state" in value or "pagination_complete" in value)
-                )
-                or any(
-                    type(value.get(key)) is int
-                    for keys in _COUNT_KEYS.values()
-                    for key in keys
-                )
-            ),
-            "unrecognized provider name",
-        )
+        _require(not _provider_like(name, value), "unrecognized provider name")
     if "providers" in row:
         _require(_COUNT_KEYS.keys().isdisjoint(row), "mixed provider formats")
         providers = row["providers"]

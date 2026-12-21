@@ -364,3 +364,162 @@ def test_misspelled_provider_cannot_hide_evidence_beside_valid_row(evidence):
     validate_security_overlay(row)
     with pytest.raises(ValueError, match="provider name"):
         validate_security_overlay({**row, "secret_scaning": evidence})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "forbidden", "http_status": 200},
+        {"state": "forbidden", "observed_at": []},
+        {"state": "forbidden", "observed_at": None},
+        {"state": "gone", "observed_at": "yesterday"},
+        {"state": "gone", "observed_at": "0001-01-01T00:00:00+12:00"},
+        {"state": "forbidden", "http_classification": "success"},
+        {"state": "forbidden", "reason": "github_not_found"},
+        {
+            "state": "forbidden",
+            "conditional": {"requested": False, "result": "not_used"},
+        },
+        {"state": "not_requested", "http_status": 200},
+        {"state": "not_requested", "http_classification": "success"},
+        {"state": "not_requested", "reason": "github_forbidden"},
+        {"state": "credential_unavailable", "http_status": 403},
+        {"state": "unknown", "http_status": 200},
+        {"state": "not_found", "http_status": 403},
+        {"state": "gone", "http_status": 404},
+        {"state": "rate_limited", "http_status": 200},
+        {"state": "transient_error", "http_status": 404},
+        {"state": "malformed", "http_status": 401},
+        {"state": "feature_unavailable", "http_status": 200},
+    ],
+)
+def test_partial_unavailable_metadata_must_agree_with_state(change):
+    with pytest.raises(ValueError):
+        validate_security_overlay({"providers": {"dependabot": change}})
+
+
+@pytest.mark.parametrize(
+    ("provider", "state", "code", "reason", "requested", "result"),
+    [
+        ("dependabot", "observed", 200, None, False, "not_used"),
+        ("dependabot", "observed", 304, "not_modified", True, "not_modified"),
+        ("dependabot", "stale", 200, "receipt_stale", True, "modified"),
+        (
+            "dependabot",
+            "credential_unavailable",
+            None,
+            "github_authentication_missing",
+            False,
+            "not_used",
+        ),
+        (
+            "dependabot",
+            "credential_unavailable",
+            401,
+            "github_authentication_missing",
+            True,
+            "failed",
+        ),
+        ("dependabot", "forbidden", 403, "github_forbidden", False, "failed"),
+        ("dependabot", "not_found", 404, "github_not_found", True, "failed"),
+        ("dependabot", "gone", 410, "github_gone", False, "failed"),
+        ("dependabot", "rate_limited", 429, "github_rate_limit", True, "failed"),
+        (
+            "dependabot",
+            "not_requested",
+            None,
+            "base_request_limit",
+            False,
+            "incomplete",
+        ),
+        ("dependabot", "transient_error", 503, "github_http_503", False, "failed"),
+        ("dependabot", "transient_error", None, "network_error", False, "failed"),
+        (
+            "dependabot",
+            "malformed",
+            200,
+            "non_list_or_invalid_alert_payload",
+            False,
+            "malformed",
+        ),
+        (
+            "dependabot",
+            "malformed",
+            304,
+            "conditional_response_without_observed_prior",
+            True,
+            "invalid_prior",
+        ),
+        ("dependabot", "malformed", 422, "unexpected_http_422", False, "failed"),
+        (
+            "code_scanning",
+            "feature_unavailable",
+            403,
+            "code_scanning_not_enabled",
+            False,
+            "failed",
+        ),
+    ],
+)
+def test_real_provider_outputs_remain_valid_with_optional_metadata_omitted(
+    provider, state, code, reason, requested, result
+):
+    from github_repo_auditor.github_security_coverage import _provider_result
+
+    entry = _provider_result(
+        provider,
+        state=state,
+        observed_at="2026-12-15T12:00:00Z",
+        http_status=code,
+        reason=reason,
+        conditional_request=requested,
+        conditional_result=result,
+        pagination_complete=state in {"observed", "stale"},
+        counts=observed()["counts"] if state == "observed" else None,
+    )
+    required = {"state"}
+    if state == "observed":
+        required.update({"counts", "pagination_complete"})
+    core = {k: entry[k] for k in required}
+    for row in [
+        entry,
+        core,
+        *[{**core, k: v} for k, v in entry.items()],
+        *[
+            {k: v for k, v in entry.items() if k != field}
+            for field in entry.keys() - required
+        ],
+    ]:
+        validate_security_overlay({"providers": {provider: row}})
+
+
+def test_issue_metadata_does_not_count_as_a_security_provider():
+    from github_repo_auditor.portfolio_truth_reconcile import _build_security_fields
+
+    row = {"secret_scanning": {"available": True, "open": 3}, "issues": {"open": 4}}
+    validate_security_overlay(row)
+    assert _build_security_fields(row).secret_scanning_open == 3
+
+
+@pytest.mark.parametrize(
+    "name", ["secret_scaning", "secre_scanning", "secret-scanNING", "secret_scannign"]
+)
+def test_partial_provider_typo_is_not_metadata(name):
+    with pytest.raises(ValueError, match="provider name"):
+        validate_security_overlay({name: {"open": 3}})
+    validate_security_overlay({"issues": {"open": 3}, "code_quality": {"warning": 4}})
+
+
+def test_partial_eligibility_evidence_is_provider_specific():
+    from github_repo_auditor.github_security_coverage import ELIGIBILITY_REASON
+
+    entry = {
+        "state": "feature_unavailable",
+        "reason": ELIGIBILITY_REASON,
+        "http_status": 200,
+        "http_classification": "eligibility",
+    }
+    for provider in ("code_scanning", "secret_scanning"):
+        validate_security_overlay({"providers": {provider: entry}})
+    with pytest.raises(ValueError):
+        validate_security_overlay({"providers": {"dependabot": entry}})
