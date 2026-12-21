@@ -108,8 +108,14 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
 
+    # Stripping a control character can turn a malformed evidence clock
+    # into a valid one. Let the JSON encoder escape the original value.
+    payload = {
+        key: value if key == "generated_at" else _sanitize_for_json(value)
+        for key, value in report.to_dict().items()
+    }
     with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
+        json.dump(payload, f, indent=2)
 
     return path
 

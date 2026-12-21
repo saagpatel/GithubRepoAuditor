@@ -299,6 +299,11 @@ def test_saved_legacy_zero_counts_cannot_suppress_operator_warning(
     tmp_path, receipt_backed_truth
 ):
     path, now = receipt_backed_truth
+    report = _make_report(generated_at=now.isoformat(), audits=[_repo_audit()])
+    baseline = build_operator_snapshot(report, output_dir=tmp_path, evaluation_time=now)
+    assert "RepoC security posture changed" not in {
+        item["title"] for item in baseline["operator_queue"]
+    }
     legacy = build_portfolio_truth_snapshot(
         workspace_root=tmp_path / "workspace",
         catalog_path=tmp_path / "catalog.yaml",
@@ -322,7 +327,7 @@ def test_saved_legacy_zero_counts_cannot_suppress_operator_warning(
     # Even a real, current, zero-count receipt beside this unrelated
     # snapshot cannot turn a legacy observation into clearance.
     snapshot = build_operator_snapshot(
-        _make_report(generated_at=now.isoformat()),
+        report,
         output_dir=tmp_path,
         evaluation_time=now,
     )
@@ -9859,7 +9864,7 @@ def test_acknowledgment_filter_drops_review_target_when_repo_fully_acknowledged(
 
 
 @pytest.mark.parametrize(
-    "clock_kind", ["valid", "unknown-offset", "invalid", "non-string"]
+    "clock_kind", ["valid", "unknown-offset", "invalid", "non-string", "control"]
 )
 def test_reopened_report_preserves_security_clock_and_renders_artifacts(
     tmp_path, receipt_backed_truth, monkeypatch, clock_kind
@@ -9874,6 +9879,8 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
         clock = clock.replace("+00:00", "-00:00")
     elif clock_kind == "invalid":
         clock = "invalid"
+    elif clock_kind == "control":
+        clock = clock.replace("T", "\x00T")
     elif clock_kind == "non-string":
         clock = 1
 
@@ -9948,7 +9955,16 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
     saved = tmp_path / "reserialized"
     written_report = write_json_report(reopened, saved)
     written_metadata = write_raw_metadata(reopened, saved)
-    assert json.loads(written_report.read_text())["generated_at"] == clock
+    persisted = json.loads(written_report.read_text())
+    assert persisted["generated_at"] == clock
+    reread = build_operator_snapshot(
+        report_from_dict(persisted).to_dict(), output_dir=tmp_path, evaluation_time=now
+    )
+    refreshed_titles = {item["title"] for item in reread["operator_queue"]}
+    assert ("RepoC security posture changed" in refreshed_titles) is (
+        clock_kind != "valid"
+    )
+    assert ("Review RepoC" in refreshed_titles) is (clock_kind != "valid")
     assert json.loads(written_metadata.read_text())["generated_at"] == clock
     titles = {item["title"] for item in reopened.operator_queue}
     assert ("RepoC security posture changed" in titles) is (clock_kind != "valid")
