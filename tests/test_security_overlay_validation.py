@@ -174,7 +174,7 @@ def test_receipt_generated_providers_preserve_reconciled_counts():
     for row in (normalized, legacy):
         validate_security_overlay(row)
         fields = _build_security_fields(row)
-        assert fields.alerts_available is True
+        assert fields.alerts_available is False
         assert fields.dependabot_high == 3
         assert fields.code_scanning_high == 2
         assert fields.secret_scanning_open == 1
@@ -593,7 +593,7 @@ def test_positive_legacy_total_cannot_hide_open_secrets():
     row["secret_scanning"]["open"] = 4
     validate_security_overlay(row)
     fields = _build_security_fields(row)
-    assert fields.alerts_available is True
+    assert fields.alerts_available is False
     assert fields.secret_scanning_open == 4
     row["secret_scanning"]["open"] = 2
     with pytest.raises(ValueError, match="legacy total"):

@@ -225,6 +225,34 @@ def test_isolated_cli_providers_ignore_inherited_sources(
     )
 
 
+def _complete_receipt_rows(rows: dict | None) -> dict | None:
+    """Supply canonical unavailable evidence for omitted synthetic receipt fields."""
+    if rows is None:
+        return None
+    result = deepcopy(rows)
+    for name, row in result.items():
+        if not row.get("receipt_schema_version"):
+            continue
+        row.setdefault("repo_full_name", name)
+        row.setdefault("cohort_member", True)
+        row.setdefault("cohort_policy", "portfolio-default-attention-v1")
+        row.setdefault(
+            "repository",
+            _remote_repository_result(
+                state="not_requested", reason="remote_observation_not_in_receipt"
+            ),
+        )
+        providers = row.setdefault("providers", {})
+        for provider in ("dependabot", "code_scanning", "secret_scanning"):
+            providers.setdefault(
+                provider,
+                _provider_result(
+                    provider, state="not_requested", reason="fixture_not_requested"
+                ),
+            )
+    return result
+
+
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
@@ -2913,6 +2941,135 @@ def test_simple_repository_identity_does_not_become_remote_observation(
     validate_truth_snapshot(result.snapshot)
 
 
+def test_builder_rejects_mixed_security_evidence_before_projection(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+) -> None:
+    mixed = {
+        "providers": {
+            "secret_scanning": {
+                "state": "observed",
+                "pagination_complete": True,
+                "counts": {"open": 0},
+            }
+        },
+        "secret_scanning": {"available": True, "open": 4},
+    }
+    with pytest.raises(ValueError, match="mixed"):
+        build_portfolio_truth_snapshot(
+            workspace_root=portfolio_workspace,
+            catalog_path=portfolio_catalog,
+            legacy_registry_path=legacy_registry,
+            include_notion=False,
+            now=datetime.fromtimestamp(1_700_200_000, tz=timezone.utc),
+            security_alerts_by_name={"Alpha": mixed},
+        )
+
+
+@pytest.mark.parametrize("normalized", [False, True])
+def test_unattested_zero_counts_cannot_clear_operator_security_posture(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    tmp_path: Path,
+    normalized: bool,
+) -> None:
+    from github_repo_auditor.operator_control_center import (
+        _latest_truth_cleared_security_repos,
+    )
+
+    counts = {
+        "dependabot": {"critical": 0, "high": 0, "medium": 0, "low": 0},
+        "code_scanning": {"critical": 0, "high": 0, "warning": 0, "note": 0},
+        "secret_scanning": {"open": 0},
+    }
+    row = (
+        {
+            "providers": {
+                name: {
+                    "state": "observed",
+                    "pagination_complete": True,
+                    "counts": value,
+                }
+                for name, value in counts.items()
+            }
+        }
+        if normalized
+        else {name: {"available": True, **value} for name, value in counts.items()}
+    )
+    result = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+        now=datetime.fromtimestamp(1_700_200_000, tz=timezone.utc),
+        security_alerts_by_name={"Alpha": row},
+    )
+    payload = json.loads(json.dumps(result.snapshot.to_dict()))
+    project = next(
+        p for p in payload["projects"] if p["identity"]["display_name"] == "Alpha"
+    )
+    assert project["security"]["alerts_available"] is False
+    assert project["security"]["secret_scanning_open"] == 0
+    validate_truth_snapshot(_snapshot_from_payload(payload))
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(payload))
+    assert "Alpha" not in _latest_truth_cleared_security_repos(tmp_path)
+
+
+@pytest.mark.parametrize("git_repository", [False, True])
+@pytest.mark.parametrize("metadata_kind", ["timestamp", "stale", "repository"])
+def test_standalone_overlay_metadata_roundtrips_without_receipt_authority(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    git_repository: bool,
+    metadata_kind: str,
+) -> None:
+    now = datetime.fromtimestamp(1_700_200_000, tz=timezone.utc)
+    if git_repository:
+        subprocess.run(
+            ["git", "init"],
+            cwd=portfolio_workspace / "Alpha",
+            capture_output=True,
+            check=True,
+        )
+    metadata = {
+        "timestamp": {"source_produced_at": now.isoformat()},
+        "stale": {"receipt_state": "stale"},
+        "repository": {
+            "repository": _remote_repository_result(
+                state="observed",
+                observed_at=now.isoformat(),
+                default_branch="main",
+                head_sha="b" * 40,
+                archived=True,
+            )
+        },
+    }[metadata_kind]
+    result = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+        now=now,
+        security_alerts_by_name={"Alpha": {"providers": {}, **metadata}},
+    )
+    payload = json.loads(json.dumps(result.snapshot.to_dict()))
+    project = next(
+        p for p in payload["projects"] if p["identity"]["display_name"] == "Alpha"
+    )
+    assert project["security"]["receipt_state"] == "unknown"
+    assert not project["security"]["receipt_schema_version"]
+    assert not project["security"]["source_produced_at"]
+    assert project["security"]["alerts_available"] is False
+    for key, value in metadata.items():
+        assert project["unattested_metadata"][key] == value
+    assert project["derived"]["archived"] is False
+    assert project["repository_state"]["remote_default_branch"]["state"] == "unknown"
+    validate_truth_snapshot(_snapshot_from_payload(payload))
+
+
 @pytest.mark.parametrize("example", [0, 1])
 @pytest.mark.parametrize("extra_metadata", [False, True])
 def test_documented_security_examples_survive_serialized_snapshot(
@@ -3061,6 +3218,10 @@ def test_receipt_archived_state_is_fallback_when_live_status_is_unavailable(
     )
     security = {
         "d/Alpha": {
+            "repo_full_name": "d/Alpha",
+            "cohort_member": True,
+            "cohort_policy": "portfolio-default-attention-v1",
+            "source_produced_at": now.isoformat(),
             "receipt_schema_version": "GitHubSecurityCoverageReceiptV1",
             "receipt_state": "fresh",
             "repository": {
@@ -3071,7 +3232,9 @@ def test_receipt_archived_state_is_fallback_when_live_status_is_unavailable(
                     if remote_state == "observed"
                     else "default_branch_head_unavailable"
                 ),
-                "reason": None,
+                "reason": None
+                if remote_state == "observed"
+                else "default_branch_head_unavailable",
                 "observed_at": now.isoformat(),
                 "default_branch": ("main" if remote_state == "observed" else None),
                 "head_sha": ("b" * 40 if remote_state == "observed" else None),
@@ -3094,7 +3257,7 @@ def test_receipt_archived_state_is_fallback_when_live_status_is_unavailable(
         legacy_registry_path=legacy_registry,
         include_notion=False,
         now=now,
-        security_alerts_by_name=security,
+        security_alerts_by_name=_complete_receipt_rows(security),
         repo_status_by_name=stale_status,
     )
     alpha = next(
@@ -3116,7 +3279,7 @@ def test_receipt_archived_state_is_fallback_when_live_status_is_unavailable(
         legacy_registry_path=legacy_registry,
         include_notion=False,
         now=now,
-        security_alerts_by_name=security,
+        security_alerts_by_name=_complete_receipt_rows(security),
         repo_status_by_name={
             "Alpha": {
                 "full_name": "d/Alpha",
@@ -3153,7 +3316,7 @@ def test_build_security_fields_maps_ghas_entry() -> None:
             "secret_scanning": {"open": 7, "available": True},
         }
     )
-    assert fields.alerts_available is True
+    assert fields.alerts_available is False
     assert fields.dependabot_critical == 2
     assert fields.dependabot_high == 3
     assert fields.dependabot_medium == 4
@@ -3261,7 +3424,7 @@ def test_receipt_partial_provider_coverage_emits_explicit_denominators(
         legacy_registry_path=legacy_registry,
         include_notion=False,
         now=now,
-        security_alerts_by_name=security,
+        security_alerts_by_name=_complete_receipt_rows(security),
     )
     repeated = build_portfolio_truth_snapshot(
         workspace_root=portfolio_workspace,
@@ -3269,7 +3432,7 @@ def test_receipt_partial_provider_coverage_emits_explicit_denominators(
         legacy_registry_path=legacy_registry,
         include_notion=False,
         now=now,
-        security_alerts_by_name=security,
+        security_alerts_by_name=_complete_receipt_rows(security),
     )
     assert repeated.snapshot.to_dict() == result.snapshot.to_dict()
     alpha = next(
@@ -3319,7 +3482,7 @@ def test_receipt_partial_provider_coverage_emits_explicit_denominators(
         legacy_registry_path=legacy_registry,
         include_notion=False,
         now=now,
-        security_alerts_by_name=security,
+        security_alerts_by_name=_complete_receipt_rows(security),
     )
     github_coverage = next(
         item
@@ -3362,7 +3525,7 @@ def test_security_overlay_populates_and_force_elevates(
     )
     projects = {p.identity.display_name: p for p in result.snapshot.projects}
     alpha = projects["Alpha"]
-    assert alpha.security.alerts_available is True
+    assert alpha.security.alerts_available is False
     assert alpha.security.dependabot_critical == 1
     assert alpha.risk.security_risk is True
     assert alpha.risk.risk_tier == "elevated"
@@ -3529,7 +3692,7 @@ def test_bound_security_identity_and_high_findings_reach_decision_queue(
         legacy_registry_path=legacy_registry,
         include_notion=False,
         now=now,
-        security_alerts_by_name=security,
+        security_alerts_by_name=_complete_receipt_rows(security),
         security_coverage_metadata=metadata,
     )
     truth = result.snapshot.to_dict()
@@ -3644,9 +3807,9 @@ repos:
             catalog_path=catalog_path,
             include_notion=False,
             now=now,
-            security_alerts_by_name=security,
+            security_alerts_by_name=_complete_receipt_rows(security),
             security_coverage_metadata=metadata,
-            prior_security_alerts_by_name=security,
+            prior_security_alerts_by_name=_complete_receipt_rows(security),
             prior_security_cohort_repositories=("d/Old",),
         )
 
@@ -3680,9 +3843,9 @@ repos:
             catalog_path=catalog_path,
             include_notion=False,
             now=now,
-            security_alerts_by_name=replacement_security,
+            security_alerts_by_name=_complete_receipt_rows(replacement_security),
             security_coverage_metadata=metadata,
-            prior_security_alerts_by_name=security,
+            prior_security_alerts_by_name=_complete_receipt_rows(security),
             prior_security_cohort_repositories=("d/Old",),
             repo_status_by_name={"Old": {"source": "github_api", "archived": True}},
         )
@@ -3853,7 +4016,7 @@ repos:
         catalog_path=catalog_path,
         include_notion=False,
         now=now,
-        security_alerts_by_name=security,
+        security_alerts_by_name=_complete_receipt_rows(security),
         security_coverage_metadata=metadata,
     )
     validate_truth_snapshot(result.snapshot)
@@ -4010,7 +4173,7 @@ repos:
             catalog_path=catalog_path,
             include_notion=False,
             now=now,
-            security_alerts_by_name=security,
+            security_alerts_by_name=_complete_receipt_rows(security),
             security_coverage_metadata=metadata,
         )
 
@@ -4085,9 +4248,9 @@ repos:
         catalog_path=catalog_path,
         include_notion=False,
         now=now,
-        security_alerts_by_name=current_security,
+        security_alerts_by_name=_complete_receipt_rows(current_security),
         security_coverage_metadata=metadata,
-        prior_security_alerts_by_name=prior_security,
+        prior_security_alerts_by_name=_complete_receipt_rows(prior_security),
     )
     manual = result.snapshot.projects[0]
 
@@ -4106,9 +4269,9 @@ repos:
             catalog_path=catalog_path,
             include_notion=False,
             now=now,
-            security_alerts_by_name=unavailable_security,
+            security_alerts_by_name=_complete_receipt_rows(unavailable_security),
             security_coverage_metadata=metadata,
-            prior_security_alerts_by_name=prior_security,
+            prior_security_alerts_by_name=_complete_receipt_rows(prior_security),
         )
 
     contradictory_archive = receipt_entry(high=0, state="not_requested")
@@ -4125,9 +4288,11 @@ repos:
             catalog_path=catalog_path,
             include_notion=False,
             now=now,
-            security_alerts_by_name={"d/Manual": contradictory_archive},
+            security_alerts_by_name=_complete_receipt_rows(
+                {"d/Manual": contradictory_archive}
+            ),
             security_coverage_metadata=metadata,
-            prior_security_alerts_by_name=prior_security,
+            prior_security_alerts_by_name=_complete_receipt_rows(prior_security),
             repo_status_by_name={"Manual": {"source": "github_api", "archived": False}},
         )
 
@@ -4207,9 +4372,11 @@ repos:
             catalog_path=catalog_path,
             include_notion=False,
             now=now,
-            security_alerts_by_name={"d/Active": receipt_entry(archived=False)},
+            security_alerts_by_name=_complete_receipt_rows(
+                {"d/Active": receipt_entry(archived=False)}
+            ),
             security_coverage_metadata=metadata,
-            prior_security_alerts_by_name=prior_active_security,
+            prior_security_alerts_by_name=_complete_receipt_rows(prior_active_security),
             repo_status_by_name=live_archived_status,
         )
 
@@ -4218,9 +4385,11 @@ repos:
         catalog_path=catalog_path,
         include_notion=False,
         now=now,
-        security_alerts_by_name={"d/Active": receipt_entry(archived=True)},
+        security_alerts_by_name=_complete_receipt_rows(
+            {"d/Active": receipt_entry(archived=True)}
+        ),
         security_coverage_metadata=metadata,
-        prior_security_alerts_by_name=prior_active_security,
+        prior_security_alerts_by_name=_complete_receipt_rows(prior_active_security),
         repo_status_by_name=live_archived_status,
     )
 
@@ -4241,9 +4410,13 @@ repos:
         catalog_path=catalog_path,
         include_notion=False,
         now=now,
-        security_alerts_by_name={"d/Active": receipt_entry(archived=False)},
+        security_alerts_by_name=_complete_receipt_rows(
+            {"d/Active": receipt_entry(archived=False)}
+        ),
         security_coverage_metadata=metadata,
-        prior_security_alerts_by_name={"d/Active": receipt_entry(archived=True)},
+        prior_security_alerts_by_name=_complete_receipt_rows(
+            {"d/Active": receipt_entry(archived=True)}
+        ),
         repo_status_by_name={"Active": {"source": "github_api", "archived": False}},
     )
     reactivated = unarchived.snapshot.projects[0]
@@ -4257,9 +4430,11 @@ repos:
             catalog_path=catalog_path,
             include_notion=False,
             now=now,
-            security_alerts_by_name={},
+            security_alerts_by_name=_complete_receipt_rows({}),
             security_coverage_metadata=empty_metadata,
-            prior_security_alerts_by_name={"d/Active": receipt_entry(archived=True)},
+            prior_security_alerts_by_name=_complete_receipt_rows(
+                {"d/Active": receipt_entry(archived=True)}
+            ),
             repo_status_by_name={"Active": {"source": "github_api", "archived": False}},
         )
 
@@ -4269,9 +4444,11 @@ repos:
             catalog_path=catalog_path,
             include_notion=False,
             now=now,
-            security_alerts_by_name={},
+            security_alerts_by_name=_complete_receipt_rows({}),
             security_coverage_metadata=empty_metadata,
-            prior_security_alerts_by_name={"d/Active": receipt_entry(archived=True)},
+            prior_security_alerts_by_name=_complete_receipt_rows(
+                {"d/Active": receipt_entry(archived=True)}
+            ),
             repo_status_by_name={
                 "Active": {"source": "audit_report", "archived": False}
             },
@@ -4282,9 +4459,13 @@ repos:
         catalog_path=catalog_path,
         include_notion=False,
         now=now,
-        security_alerts_by_name={"d/Active": receipt_entry(archived=True)},
+        security_alerts_by_name=_complete_receipt_rows(
+            {"d/Active": receipt_entry(archived=True)}
+        ),
         security_coverage_metadata=metadata,
-        prior_security_alerts_by_name={"d/Active": receipt_entry(archived=True)},
+        prior_security_alerts_by_name=_complete_receipt_rows(
+            {"d/Active": receipt_entry(archived=True)}
+        ),
         # The prior canonical truth kept this identity in its final cohort because
         # live GitHub status contradicted the receipt's archive claim.
         prior_security_cohort_repositories=("d/Active",),
@@ -4391,7 +4572,9 @@ repos:
         catalog_path=catalog_path,
         include_notion=False,
         now=first_at,
-        security_alerts_by_name={"d/Active": security_entry(first_at)},
+        security_alerts_by_name=_complete_receipt_rows(
+            {"d/Active": security_entry(first_at)}
+        ),
         security_coverage_metadata=metadata(first_at, "a"),
         repo_status_by_name={"Active": {"source": "github_api", "archived": False}},
     )
@@ -4412,7 +4595,9 @@ repos:
         catalog_path=catalog_path,
         include_notion=False,
         now=second_at,
-        security_alerts_by_name={"d/Active": security_entry(second_at)},
+        security_alerts_by_name=_complete_receipt_rows(
+            {"d/Active": security_entry(second_at)}
+        ),
         security_coverage_metadata=metadata(second_at, "b"),
     )
     second_payload = json.loads(second.latest_path.read_text())
@@ -4531,9 +4716,9 @@ repos:
         catalog_path=catalog_path,
         include_notion=False,
         now=first_at,
-        security_alerts_by_name={
-            "d/Manual": security_entry(high=1, observed_at=first_at)
-        },
+        security_alerts_by_name=_complete_receipt_rows(
+            {"d/Manual": security_entry(high=1, observed_at=first_at)}
+        ),
         security_coverage_metadata=metadata(observed_at=first_at, marker="a"),
     )
 
@@ -4600,9 +4785,9 @@ repos:
                 catalog_path=catalog_path,
                 include_notion=False,
                 now=observed_at,
-                security_alerts_by_name={
-                    "d/Manual": security_entry(high=0, observed_at=observed_at)
-                },
+                security_alerts_by_name=_complete_receipt_rows(
+                    {"d/Manual": security_entry(high=0, observed_at=observed_at)}
+                ),
                 security_coverage_metadata=metadata(
                     observed_at=observed_at,
                     marker=marker,
@@ -4663,7 +4848,7 @@ repos:
             catalog_path=catalog_path,
             include_notion=False,
             now=second_at + timedelta(hours=1),
-            security_alerts_by_name={},
+            security_alerts_by_name=_complete_receipt_rows({}),
             security_coverage_metadata=metadata(
                 observed_at=second_at + timedelta(hours=1),
                 marker="d",
@@ -5590,7 +5775,7 @@ def test_publish_uses_bound_security_max_age_for_remote_evidence(
         legacy_registry_path=legacy_registry,
         include_notion=False,
         now=now,
-        security_alerts_by_name=security,
+        security_alerts_by_name=_complete_receipt_rows(security),
         security_coverage_metadata=metadata,
     )
     validate_truth_snapshot(built.snapshot, security_max_age_hours=48)
@@ -5605,7 +5790,7 @@ def test_publish_uses_bound_security_max_age_for_remote_evidence(
         catalog_path=portfolio_catalog,
         legacy_registry_path=legacy_registry,
         include_notion=False,
-        security_alerts_by_name=security,
+        security_alerts_by_name=_complete_receipt_rows(security),
         security_coverage_metadata=metadata,
         security_receipt_binding=binding,
         now=now,
@@ -5649,7 +5834,7 @@ def test_publish_uses_bound_security_max_age_for_remote_evidence(
         catalog_path=portfolio_catalog,
         legacy_registry_path=legacy_registry,
         include_notion=False,
-        security_alerts_by_name=second_security,
+        security_alerts_by_name=_complete_receipt_rows(second_security),
         security_coverage_metadata=second_metadata,
         security_receipt_binding=second_binding,
         now=second_at,
@@ -6092,7 +6277,7 @@ def test_publish_refuses_prior_truth_pointer_replacement_after_load(
             catalog_path=portfolio_catalog,
             legacy_registry_path=legacy_registry,
             include_notion=False,
-            security_alerts_by_name=security,
+            security_alerts_by_name=_complete_receipt_rows(security),
             security_coverage_metadata=metadata,
             now=now,
         )
