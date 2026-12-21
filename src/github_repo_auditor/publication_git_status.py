@@ -350,6 +350,9 @@ def status(root: Path, *, timeout: float) -> subprocess.CompletedProcess[str]:
                 (scratch / "info" / "exclude").write_bytes(exclude[0])
             (scratch / "objects").symlink_to(objects, target_is_directory=True)
             result = _isolated_status(root, scratch, timeout=timeout, core=core)
+        # Git may return success after skipping an unreadable directory.
+        if result.stderr:
+            raise _unsupported()
         if (
             head() != commit
             or _read(gitdir / "config", _MAX_TEXT) != config

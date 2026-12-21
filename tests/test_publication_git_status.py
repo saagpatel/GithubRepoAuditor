@@ -196,3 +196,15 @@ def test_rechecks_metadata_after_status(repo):
     api._isolated_status = changed
     with pytest.raises(OSError):
         gate.status(root, timeout=5)
+
+
+def test_success_with_incomplete_scan_warning_is_unverifiable(repo):
+    root, _, api = repo
+    api._isolated_status = lambda *args, **kwargs: subprocess.CompletedProcess(
+        ["fixture"],
+        0,
+        "",
+        "warning: could not open directory 'private/': Permission denied\n",
+    )
+    with pytest.raises(OSError, match="cannot be verified"):
+        gate.status(root, timeout=5)
