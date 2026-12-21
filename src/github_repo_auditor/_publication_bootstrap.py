@@ -3,9 +3,19 @@
 import sys
 
 
-def _deny_python_fork(event, args):
-    if event in ("os.fork", "os.forkpty"):
-        raise RuntimeError("Publication workers cannot fork.")
+def _deny_process_creation(event, args):
+    # A subprocess can run pre-exec code in a forked child without emitting
+    # os.fork. Such a child could retain the worker's directory locks.
+    if event in (
+        "os.fork",
+        "os.forkpty",
+        "subprocess.Popen",
+        "os.posix_spawn",
+        "os.spawn",
+        "os.exec",
+        "os.system",
+    ):
+        raise RuntimeError("Publication workers cannot launch processes.")
 
 
 def _main():
@@ -129,7 +139,7 @@ def _main():
 
 if __name__ == "__main__":
     # Install only in the fresh worker, before any transaction imports.
-    sys.addaudithook(_deny_python_fork)
+    sys.addaudithook(_deny_process_creation)
     try:
         _main()
     except (Exception, KeyboardInterrupt, SystemExit):

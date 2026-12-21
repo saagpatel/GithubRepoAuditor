@@ -66,6 +66,10 @@ def _exchange(process: subprocess.Popen, payload: bytes) -> bytes:
     outgoing = process.stdin.fileno()
     os.set_blocking(incoming, False)
     os.set_blocking(outgoing, False)
+    # poll supports descriptors above select's FD_SETSIZE on macOS and Linux.
+    poller = select.poll()
+    poller.register(incoming, select.POLLIN)
+    poller.register(outgoing, select.POLLOUT)
     parts = [memoryview(_HEADER.pack(_MAGIC, len(payload))), memoryview(payload)]
     part = 0
     header = bytearray()
@@ -76,15 +80,22 @@ def _exchange(process: subprocess.Popen, payload: bytes) -> bytes:
         while part < len(parts) and not parts[part]:
             part += 1
         if part == len(parts) and not process.stdin.closed:
+            poller.unregister(outgoing)
             process.stdin.close()
 
         status = process.poll()
+        if (
+            status is None
+            and complete_at is not None
+            and time.monotonic() - complete_at > 5
+        ):
+            raise RuntimeError("Publication worker outcome is unknown.")
+        events = poller.poll(0 if status is not None else 100)
+        readable = any(fd == incoming for fd, _ in events)
+        writable = any(fd == outgoing for fd, _ in events)
         if status is not None:
             # Pipes can remain open in an unrelated fork child. Consume only
             # currently available bytes, then decide using the worker status.
-            readable, writable, _ = select.select(
-                [incoming], [] if process.stdin.closed else [outgoing], [], 0
-            )
             if not readable:
                 if (
                     status != 0
@@ -94,12 +105,6 @@ def _exchange(process: subprocess.Popen, payload: bytes) -> bytes:
                 ):
                     raise RuntimeError("Publication worker outcome is unknown.")
                 return bytes(body)
-        else:
-            if complete_at is not None and time.monotonic() - complete_at > 5:
-                raise RuntimeError("Publication worker outcome is unknown.")
-            readable, writable, _ = select.select(
-                [incoming], [] if process.stdin.closed else [outgoing], [], 0.1
-            )
 
         if writable:
             try:

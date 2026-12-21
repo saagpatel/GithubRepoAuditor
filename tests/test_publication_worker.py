@@ -128,6 +128,81 @@ def test_installed_layout_keeps_stdlib_first_and_checks_dependency_files(
     assert not marker.exists()
 
 
+def test_process_launch_denied_while_directory_locked(package, tmp_path):
+    directory = tmp_path / "output"
+    directory.mkdir()
+    marker = tmp_path / "child-ran"
+    (package / "publication_transaction.py").write_text(
+        textwrap.dedent(f"""
+            from pathlib import Path
+            import subprocess
+            import sys
+            from .publication_directories import locked_publication_directories
+
+            def transact(payload):
+                directory = Path({str(directory)!r})
+                with locked_publication_directories([directory], recovery_directory=directory):
+                    try:
+                        subprocess.Popen(
+                            [sys.executable, "-c", "pass"],
+                            preexec_fn=lambda: Path({str(marker)!r}).touch(),
+                        )
+                    except RuntimeError as error:
+                        assert "cannot launch processes" in str(error)
+                    else:
+                        raise AssertionError("process launch allowed")
+                return b"denied"
+        """)
+    )
+    _run(
+        package,
+        """
+        from github_repo_auditor.publication_worker import invoke
+        assert invoke(b"test") == b"denied"
+        """,
+    )
+    assert not marker.exists()
+
+
+def test_round_trip_with_high_numbered_pipes(package):
+    import resource
+
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 1030:
+        pytest.skip("descriptor limit does not permit high-numbered pipes")
+    (package / "publication_transaction.py").write_text(
+        "def transact(payload): return payload[::-1]\n"
+    )
+    _run(
+        package,
+        """
+        import fcntl
+        import os
+        import resource
+        from github_repo_auditor import publication_worker as worker
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft < 1030:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1030, hard))
+        real_popen = worker.subprocess.Popen
+
+        def high_pipes(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            for name, mode in (("stdin", "wb"), ("stdout", "rb")):
+                stream = getattr(process, name)
+                fd = fcntl.fcntl(stream.fileno(), fcntl.F_DUPFD, 1024)
+                assert fd >= 1024
+                os.set_inheritable(fd, False)
+                stream.close()
+                setattr(process, name, os.fdopen(fd, mode, buffering=0))
+            return process
+
+        worker.subprocess.Popen = high_pipes
+        assert worker.invoke(b"high descriptors") == b"srotpircsed hgih"
+        """,
+    )
+
+
 def test_lost_response_is_unknown_and_never_retried(package, tmp_path):
     count = tmp_path / "calls"
     directory = tmp_path / "output"
