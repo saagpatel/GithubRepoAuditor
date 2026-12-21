@@ -142,6 +142,23 @@ def test_query_fails_closed_on_unsupported_abi_or_syscall(monkeypatch):
         mount._query_mount(42)
 
 
+def _native_mount_or_skip(fd):
+    try:
+        return mount._query_mount(fd)
+    except OSError as error:
+        # Only kernel/ABI unavailability or a permission restriction is
+        # independently sufficient to skip. Parsing/identity errors have
+        # no errno and must fail this test.
+        if error.errno not in {
+            errno.ENOSYS,
+            errno.ENOTSUP,
+            errno.EPERM,
+            errno.EACCES,
+        }:
+            raise
+        pytest.skip(f"Linux mount query unavailable: errno {error.errno}")
+
+
 def test_native_mount_query_matches_kernel_descriptor_or_blocks(tmp_path):
     if not sys.platform.startswith("linux"):
         pytest.skip("Native Linux descriptor query")
@@ -150,21 +167,7 @@ def test_native_mount_query_matches_kernel_descriptor_or_blocks(tmp_path):
         pytest.skip("Kernel predates statmount and unique mount IDs")
     fd = os.open(tmp_path, os.O_DIRECTORY | os.O_RDONLY)
     try:
-        try:
-            identity = mount._query_mount(fd)
-        except OSError as error:
-            # Only kernel/ABI unavailability or a permission restriction is
-            # independently sufficient to skip. Parsing/identity errors have
-            # no errno and must fail this test.
-            if error.errno not in {
-                errno.ENOSYS,
-                errno.ENOTSUP,
-                errno.EPERM,
-                errno.EACCES,
-            }:
-                raise
-            pytest.skip(f"Linux mount query unavailable: errno {error.errno}")
-
+        identity = _native_mount_or_skip(fd)
         info = mount.Path(f"/proc/self/fdinfo/{fd}").read_bytes()
         old = [
             int(line[7:]) for line in info.splitlines() if line.startswith(b"mnt_id:")
