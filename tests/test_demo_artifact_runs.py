@@ -37,3 +37,19 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
             assert str(path) in output
         assert (folder / "portfolio-truth-latest.json").is_file()
         assert json.loads((folder / "demo-report.json").read_text())["audits"]
+
+    from scripts.validate_proof_package import validate_manifest
+
+    proof = Path(__file__).resolve().parents[1] / "docs/demo-proof/public-fixture"
+    target = proof / "demo-run.json"
+    assert validate_manifest(target, first) == []
+    assert validate_manifest(target, second) == []
+    assert "--demo-dir" in validate_manifest(target)[0]
+    assert validate_manifest(target, committed)
+    old = second / "demo-workbook.xlsx"
+    old.rename(second / "preserved.xlsx")
+    assert any(
+        "demo-workbook.xlsx" in message for message in validate_manifest(target, second)
+    )
+    old.symlink_to(first / "demo-workbook.xlsx")
+    assert "regular demo file" in validate_manifest(target, second)[0]

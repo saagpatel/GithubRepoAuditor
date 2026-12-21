@@ -251,6 +251,7 @@ To browse the same fixture in the local web UI:
 
 ```bash
 pip install -e ".[serve]"
+DEMO_DIR="<directory printed by make demo>"
 audit serve --output-dir "$DEMO_DIR"
 ```
 

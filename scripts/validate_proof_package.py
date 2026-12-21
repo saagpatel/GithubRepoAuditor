@@ -185,6 +185,16 @@ def validate_manifest(path: Path, demo_dir: Path | None = None) -> list[str]:
         return [f"selected demo directory does not exist: {demo_dir}"]
     manifest = _load_manifest(path)
 
+    source_state = manifest.get("source_state")
+    if isinstance(source_state, dict) and source_state.get("require_demo_dir") is True:
+        if demo_dir is None:
+            return ["this manifest requires --demo-dir for one generated run"]
+        if (
+            demo_dir.is_symlink()
+            or demo_dir.resolve() == (_PROJECT_ROOT / "output" / "demo").resolve()
+        ):
+            return ["select a generated directory, not the reference snapshot"]
+
     missing = sorted(REQUIRED_TOP_LEVEL - set(manifest))
     if missing:
         errors.append(f"missing top-level fields: {', '.join(missing)}")
@@ -217,7 +227,17 @@ def validate_manifest(path: Path, demo_dir: Path | None = None) -> list[str]:
                 and not artifact.get("external", False)
                 and artifact.get("required", False)
             ):
-                if not _resolve_artifact_path(path, artifact_path, demo_dir).exists():
+                resolved = _resolve_artifact_path(path, artifact_path, demo_dir)
+                if (
+                    demo_dir is not None
+                    and resolved.parent == demo_dir
+                    and (
+                        resolved.is_symlink()
+                        or (resolved.exists() and not resolved.is_file())
+                    )
+                ):
+                    return [f"expected a regular demo file: {artifact_path}"]
+                if not resolved.exists():
                     errors.append(f"required artifact missing: {artifact_path}")
 
     claims = manifest.get("claims")
@@ -277,6 +297,8 @@ def main() -> int:
         for error in errors:
             print(f"proof package invalid: {error}")
         return 1
+    if args.demo_dir is not None:
+        print(f"Validated demo directory: {args.demo_dir}")
     print(f"proof package valid: {args.manifest}")
     return 0
 

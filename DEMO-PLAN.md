@@ -40,6 +40,7 @@ The command prints a fresh directory under `output/demo-runs/` containing
 Then launch the desktop shell from the sibling app:
 
 ```sh
+DEMO_DIR="<absolute directory printed by make demo>"
 cd ../PortfolioCommandCenter
 pnpm install
 PCC_OUTPUT_DIR="$DEMO_DIR" VITE_DEMO_OUTPUT_DIR="$DEMO_DIR" pnpm demo:desktop:fixture

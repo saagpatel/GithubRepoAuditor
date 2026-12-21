@@ -14,7 +14,7 @@ From the GitHub Repo Auditor repo:
 ```sh
 make demo
 DEMO_DIR="<directory printed by make demo>"
-python scripts/validate_proof_package.py docs/demo-proof/public-fixture/proof-package.json --demo-dir "$DEMO_DIR"
+python scripts/validate_proof_package.py docs/demo-proof/public-fixture/demo-run.json --demo-dir "$DEMO_DIR"
 ```
 
 Expected artifacts inside the selected directory follow. The committed
@@ -35,10 +35,10 @@ Expected artifacts inside the selected directory follow. The committed
 The truth artifacts are regenerated on every run: the schema version comes from
 the producer constant and the timestamp is computed at generation time, so the
 demo always reflects the current contract. `validate_proof_package.py` fails the
-package if either drifts. The committed proof manifest still declares schema
+package if either drifts. The run manifest checks the 19 expected files in the selected folder. It does
+not certify desktop captures. The archived `proof-package.json` still declares schema
 `0.11.0`, while the producer emits `0.12.0`; `make demo` does not update that
-manifest. Validation requires its schema metadata to be reconciled with the
-current producer as well as fresh generated artifacts.
+manifest. Its original schema and freshness checks continue to apply.
 
 ## Desktop Demo
 

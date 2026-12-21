@@ -270,6 +270,12 @@ def test_selected_demo_directory_is_used_for_presence_and_currency(
     selected_truth.write_bytes(truth.read_bytes())
     assert validate_manifest(manifest_path, selected) == []
     assert truth.exists()
+    manifest["source_state"]["source_truth_schema"] = "obsolete-schema"
+    manifest_path.write_text(json.dumps(manifest))
+    assert any(
+        "source_truth_schema" in error
+        for error in validate_manifest(manifest_path, selected)
+    )
 
 
 def test_missing_selected_demo_directory_is_rejected(tmp_path: Path) -> None:

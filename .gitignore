@@ -5,6 +5,7 @@ output/*.html
 output/*.sh
 output/*.db
 output/workbook-gate/
+output/demo-runs/
 output/~$*
 output/.cache/
 output/history/
