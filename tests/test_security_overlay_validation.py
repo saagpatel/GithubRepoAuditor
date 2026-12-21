@@ -270,3 +270,97 @@ def test_supplied_pagination_must_agree_with_provider_state(state, complete):
     entry = {"state": state, "pagination_complete": complete}
     with pytest.raises(ValueError, match="pagination"):
         validate_security_overlay({"providers": {"secret_scanning": entry}})
+
+
+@pytest.mark.parametrize("status", [403, 404, 500, None, True, 200.0, "200", [], {}])
+def test_http_failure_cannot_reconcile_as_zero_open_secrets(status):
+    entry = {
+        "state": "observed",
+        "counts": {"open": 0},
+        "pagination_complete": True,
+        "http_status": status,
+    }
+    with pytest.raises(ValueError, match="HTTP"):
+        validate_security_overlay({"providers": {"secret_scanning": entry}})
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {},
+        {"http_status": 200},
+        {"http_status": 304},
+        {
+            "http_status": 304,
+            "http_classification": "not_modified",
+            "conditional": {"requested": True, "result": "not_modified"},
+        },
+    ],
+)
+def test_consistent_partial_http_evidence_is_preserved(details):
+    entry = {**observed(), **details}
+    before = repr(entry)
+    validate_security_overlay({"providers": {"dependabot": entry}})
+    assert repr(entry) == before
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"http_status": 200, "reason": "not_modified"},
+        {"http_classification": "forbidden"},
+        {"reason_code": "forbidden"},
+        {"http_status": 304, "conditional": {"requested": False, "result": "not_used"}},
+        {"http_status": 200, "conditional": {"requested": 0, "result": "not_used"}},
+        {"reason": "forbidden"},
+        {"observed_at": None},
+    ],
+)
+def test_partial_observations_reject_contradictory_metadata(details):
+    with pytest.raises(ValueError):
+        validate_security_overlay(
+            {"providers": {"dependabot": {**observed(), **details}}}
+        )
+
+
+def test_complete_observation_uses_receipt_contract():
+    from github_repo_auditor.github_security_coverage import _provider_result
+
+    entry = _provider_result(
+        "secret_scanning",
+        state="observed",
+        observed_at="2026-12-15T12:00:00Z",
+        http_status=200,
+        pagination_complete=True,
+        counts={"open": 0},
+    )
+    validate_security_overlay({"providers": {"secret_scanning": entry}})
+    for change in (
+        {"http_status": 403},
+        {"http_classification": "forbidden"},
+        {"conditional": {"requested": True, "result": []}},
+    ):
+        with pytest.raises(ValueError):
+            validate_security_overlay(
+                {"providers": {"secret_scanning": {**entry, **change}}}
+            )
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"available": True, "open": 4},
+        {"available": True, "total": 4},
+        {"open": 4},
+        {"state": "observed", "counts": {"open": 4}},
+    ],
+)
+def test_misspelled_provider_cannot_hide_evidence_beside_valid_row(evidence):
+    row = {
+        "secret_scanning": {"available": True, "open": 0},
+        "repository": {"id": 4, "name": "example"},
+        "extra": {"note": "metadata", "counts": {"unrelated": 4}},
+    }
+    validate_security_overlay(row)
+    with pytest.raises(ValueError, match="provider name"):
+        validate_security_overlay({**row, "secret_scaning": evidence})

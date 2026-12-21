@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import math
 
+from . import github_security_coverage as receipt
+
 # These buckets match the GitHub security receipt's provider count contract.
 _COUNT_KEYS = {
     "dependabot": frozenset({"critical", "high", "medium", "low"}),
@@ -109,6 +111,58 @@ def _legacy(entry: object) -> None:
         )
 
 
+def _response(provider: str, state: str, entry: dict) -> None:
+    """Require supplied evidence to describe one consistent observation."""
+    if "http_status" in entry and entry["http_status"] is not None:
+        _require(type(entry["http_status"]) is int, "HTTP status")
+    if "conditional" in entry:
+        conditional = entry["conditional"]
+        _require(
+            type(conditional) is dict
+            and conditional.keys() == {"requested", "result"}
+            and type(conditional["requested"]) is bool
+            and type(conditional["result"]) is str
+            and conditional["result"] in receipt.PROVIDER_CONDITIONAL_RESULTS,
+            "conditional response",
+        )
+    for key in ("reason", "http_classification", "etag", "last_modified"):
+        _require(entry.get(key) is None or type(entry[key]) is str, "response metadata")
+    if "reason_code" in entry:
+        _require(
+            state != "unknown"
+            and entry["reason_code"] == receipt._provider_reason_code(state),
+            "reason code",
+        )
+    if entry.keys() == _NORMALIZED_FIELDS:
+        # Complete envelopes must also pass the producer's own field checks.
+        receipt.validate_normalized_security_provider(provider, entry)
+        return
+    if state not in {"observed", "stale"}:
+        return
+    if "observed_at" in entry:
+        receipt._parse_datetime(entry["observed_at"], field_name="observed_at")
+    # Partial overlays may omit HTTP evidence. Never infer a response or
+    # fill in the row. All supplied fields must agree with a single result.
+    for code, requested, result in (
+        (200, False, "not_used"),
+        (200, True, "modified"),
+        (304, True, "not_modified"),
+    ):
+        response = {
+            "http_status": code,
+            "http_classification": "success" if code == 200 else "not_modified",
+            "reason": "receipt_stale"
+            if state == "stale"
+            else ("not_modified" if code == 304 else None),
+            "conditional": {"requested": requested, "result": result},
+        }
+        if all(
+            key not in entry or entry[key] == value for key, value in response.items()
+        ):
+            return
+    raise ValueError("Invalid security overlay HTTP evidence.")
+
+
 def _normalized(provider: str, entry: object) -> None:
     _require(provider in _COUNT_KEYS, "provider name")
     _require(type(entry) is dict, "provider")
@@ -146,6 +200,8 @@ def _normalized(provider: str, entry: object) -> None:
         else:
             _require(zero is None, "unobserved zero findings")
 
+    _response(provider, state, entry)
+
 
 def validate_security_overlay(row: object) -> None:
     """Validate one repository's security evidence without modifying it.
@@ -157,6 +213,34 @@ def validate_security_overlay(row: object) -> None:
     """
     _require(type(row) is dict, "row")
     _json_native(row, 0, set(), set())
+    for name, value in row.items():
+        if name == "providers" or name in _COUNT_KEYS or type(value) is not dict:
+            continue
+        # Metadata may itself be an object. Reject misplaced provider
+        # evidence without restricting unrelated repository metadata.
+        _require(
+            not (
+                (
+                    "available" in value
+                    and len(value) > 1
+                    and any(
+                        type(v) in (bool, int)
+                        for k, v in value.items()
+                        if k != "available"
+                    )
+                )
+                or (
+                    "counts" in value
+                    and ("state" in value or "pagination_complete" in value)
+                )
+                or any(
+                    type(value.get(key)) is int
+                    for keys in _COUNT_KEYS.values()
+                    for key in keys
+                )
+            ),
+            "unrecognized provider name",
+        )
     if "providers" in row:
         _require(_COUNT_KEYS.keys().isdisjoint(row), "mixed provider formats")
         providers = row["providers"]
