@@ -860,3 +860,21 @@ def test_legacy_demo_basename_keeps_the_process_directory(tmp_path, monkeypatch)
     write_warehouse_snapshot(report, output, bare)
     assert load_previous_report_path(output, "user") == bare
     assert load_report_data_for_run(output, run) == {"legacy": True}
+
+
+def test_marked_report_requires_exact_stored_spelling(tmp_path, monkeypatch):
+    from pathlib import PureWindowsPath
+    import pytest
+    from github_repo_auditor import warehouse
+    from github_repo_auditor.models import AuditReport
+
+    report = AuditReport.from_audits(
+        "user", [score_repo(_make_metadata(), _make_results())], [], 1
+    )
+    monkeypatch.setattr(warehouse, "Path", PureWindowsPath)
+    output = tmp_path / "new"
+    with pytest.raises(ValueError, match="portable demo filename"):
+        write_warehouse_snapshot(
+            report, output, PureWindowsPath("DEMO-REPORT.JSON"), demo_relative=True
+        )
+    assert not output.exists()

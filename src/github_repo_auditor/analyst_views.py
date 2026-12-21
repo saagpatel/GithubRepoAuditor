@@ -7,8 +7,8 @@ from pathlib import Path
 
 from github_repo_auditor.warehouse import (
     WAREHOUSE_FILENAME,
-    has_demo_report_base,
-    warehouse_report_path,
+    published_report_path,
+    report_base_column,
 )
 
 
@@ -256,17 +256,11 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
         return []
 
     conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
-            """
-            SELECT generated_at, report_path, run_mode, scoring_profile, demo_report_base
-            FROM audit_runs
-            WHERE username = ? AND report_path IS NOT NULL
-            ORDER BY generated_at DESC
-            """
-            if has_demo_report_base(conn)
-            else """
-            SELECT generated_at, report_path, run_mode, scoring_profile, NULL
+            f"""
+            SELECT generated_at, report_path, run_mode, scoring_profile, {report_base_column(conn)}
             FROM audit_runs
             WHERE username = ? AND report_path IS NOT NULL
             ORDER BY generated_at DESC
@@ -278,11 +272,10 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
 
     return [
         {
-            "generated_at": row[0],
-            "report_path": row[1],
-            **({"demo_report_base": row[4]} if row[4] is not None else {}),
-            "run_mode": row[2],
-            "scoring_profile": row[3],
+            "generated_at": row["generated_at"],
+            "report_path": published_report_path(output_dir, row),
+            "run_mode": row["run_mode"],
+            "scoring_profile": row["scoring_profile"],
         }
         for row in rows
     ]
@@ -299,9 +292,7 @@ def load_previous_report_path(
         report_path = entry.get("report_path")
         if not report_path:
             continue
-        path = warehouse_report_path(
-            output_dir, report_path, entry.get("demo_report_base")
-        )
+        path = Path(report_path)
         if current is not None and path.absolute() == current:
             continue
         if path.is_file():
