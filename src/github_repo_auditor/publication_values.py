@@ -17,8 +17,13 @@ def _require(condition: bool, label: str) -> None:
         raise ValueError(f"Invalid publication wire {label}.")
 
 
+def _string_keys(value: object, label: str) -> None:
+    _require(type(value) is dict and all(type(k) is str for k in value), label)
+
+
 def _object(value: object, fields: set | frozenset, label: str) -> dict:
-    _require(type(value) is dict and value.keys() == fields, label)
+    _string_keys(value, label)
+    _require(value.keys() == fields, label)
     return value
 
 
@@ -40,28 +45,10 @@ def _count(value: object, label: str, *, positive: bool = False) -> int:
     return value
 
 
-def _json_value(value: object, depth: int = 0) -> object:
-    _require(depth <= 64, "metadata nesting")
-    if value is None or type(value) is bool:
-        return value
-    if type(value) is str:
-        return _text(value, "metadata text")
-    if type(value) is int:
-        _require(-(2**63) <= value < 2**63, "metadata integer")
-        return value
-    if type(value) is float:
-        _require(math.isfinite(value), "metadata number")
-        return value
-    if type(value) is list:
-        for item in value:
-            _json_value(item, depth + 1)
-        return value
-    if type(value) is dict:
-        for key, item in value.items():
-            _text(key, "metadata key")
-            _json_value(item, depth + 1)
-        return value
-    raise ValueError("Invalid publication wire metadata type.")
+def _json_value(value: object, *, limit: int = MAX_WIRE_BYTES) -> object:
+    """Validate metadata and charge its entire expanded representation."""
+    _measure(value, _Budget(limit), metadata=True)
+    return value
 
 
 def _path(value: object, *, decoding: bool) -> Path | str:
@@ -91,12 +78,16 @@ def _clock(value: object, *, decoding: bool) -> datetime | dict:
             value.astimezone(UTC)
         except OverflowError as exc:
             raise ValueError("Invalid publication wire UTC clock range.") from exc
-        return {
+        encoded = {
             "local": value.replace(tzinfo=None).isoformat(),
             "fold": value.fold,
             "offset_us": _offset_us(value.utcoffset()),
             "zone": zone,
         }
+        # File-backed zones can carry arbitrary keys. Only emit a clock
+        # whose local time, fold and offset survive the actual decoder.
+        _clock(encoded, decoding=True)
+        return encoded
     row = _object(value, {"local", "fold", "offset_us", "zone"}, "clock")
     _require(type(row["fold"]) is int and row["fold"] in (0, 1), "clock fold")
     _require(
@@ -111,14 +102,15 @@ def _clock(value: object, *, decoding: bool) -> datetime | dict:
             local.tzinfo is None and local.isoformat() == row["local"], "clock local"
         )
         zone = row["zone"]
-        _require(type(zone) is dict, "clock zone")
-        if zone.get("kind") == "fixed":
+        _string_keys(zone, "clock zone")
+        kind = _text(zone.get("kind"), "clock zone kind")
+        if kind == "fixed":
             _object(zone, {"kind", "name"}, "clock zone")
             tz = timezone(
                 timedelta(microseconds=row["offset_us"]),
                 _text(zone["name"], "zone name"),
             )
-        elif zone.get("kind") == "zoneinfo":
+        elif kind == "zoneinfo":
             _object(zone, {"kind", "key"}, "clock zone")
             tz = ZoneInfo(_text(zone["key"], "zone key", nonempty=True))
         else:
@@ -127,7 +119,7 @@ def _clock(value: object, *, decoding: bool) -> datetime | dict:
         _require(_offset_us(result.utcoffset()) == row["offset_us"], "clock offset")
         result.astimezone(UTC)
         return result
-    except (OverflowError, ZoneInfoNotFoundError, TypeError) as exc:
+    except (OverflowError, ZoneInfoNotFoundError, TypeError, OSError) as exc:
         raise ValueError("Invalid publication wire clock.") from exc
 
 
@@ -152,12 +144,34 @@ class _Budget:
 
 
 def _measure(
-    value: object, budget: _Budget, depth: int = 0, *, typed: bool = False
+    value: object,
+    budget: _Budget,
+    depth: int = 0,
+    *,
+    typed: bool = False,
+    metadata: bool = False,
+    _sizes: dict[tuple[int, int], int] | None = None,
 ) -> None:
-    _require(depth <= 70, "metadata nesting")
+    _require(depth <= (64 if metadata else 70), "metadata nesting")
+    # Memoize only within a single traversal. Depth is part of the key so a
+    # second, deeper occurrence cannot skip nesting checks. Repeated values
+    # still consume their full serialized size.
+    container = (
+        type(value) is list or type(value) is dict or (typed and type(value) is tuple)
+    )
+    if container:
+        if _sizes is None:
+            _sizes = {}
+        identity = (id(value), depth)
+        if identity in _sizes:
+            budget.add(_sizes[identity])
+            return
+        before = budget.remaining
     if type(value) is str:
         # Even unescaped UTF-8 needs at least one byte per character.
         _require(len(value) + 2 <= budget.remaining, "size")
+        if metadata:
+            _require("\0" not in value, "metadata text")
         budget.add(2)
         try:
             for start in range(0, len(value), 4096):
@@ -178,16 +192,24 @@ def _measure(
         for index, item in enumerate(value):
             if index:
                 budget.add(1)
-            _measure(item, budget, depth + 1, typed=typed)
+            _measure(
+                item, budget, depth + 1, typed=typed, metadata=metadata, _sizes=_sizes
+            )
     elif type(value) is dict:
         budget.add(2)
         for index, (key, item) in enumerate(value.items()):
             _require(type(key) is str, "metadata key")
             budget.add(1 + bool(index))
-            _measure(key, budget, depth + 1, typed=typed)
-            _measure(item, budget, depth + 1, typed=typed)
+            _measure(
+                key, budget, depth + 1, typed=typed, metadata=metadata, _sizes=_sizes
+            )
+            _measure(
+                item, budget, depth + 1, typed=typed, metadata=metadata, _sizes=_sizes
+            )
     elif not typed:
         raise ValueError("Invalid publication wire metadata type.")
+    if container and len(_sizes) < 4096:
+        _sizes[identity] = before - budget.remaining
     # Typed publisher values are validated and expanded by the field codecs.
     # They are counted again as JSON before serialization.
 
@@ -217,4 +239,7 @@ def _load_json(raw: bytes, limit: int) -> object:
         )
     except (UnicodeError, RecursionError, json.JSONDecodeError) as exc:
         raise ValueError("Invalid publication wire JSON.") from exc
+    # Parsing may expand exponents or produce non-finite floats. Recheck
+    # the complete canonical representation before returning any result.
+    _measure(value, _Budget(limit))
     return value

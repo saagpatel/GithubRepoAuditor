@@ -97,3 +97,85 @@ def test_unsupported_types_never_dispatch_metaclass_comparison():
     clock = datetime(2026, 1, 1, tzinfo=UntrustedZone())
     with pytest.raises(ValueError, match="timezone"):
         values._clock(clock, decoding=False)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"1e400",
+        b"-1e400",
+        b"9223372036854775808",
+        b"-9223372036854775809",
+        b'{"x":[1e400]}',
+        b'"\\ud800"',
+        b'{"\\udfff":0}',
+        b"[" * 71 + b"0" + b"]" * 71,
+    ],
+)
+def test_decode_rejects_values_outside_encoder_domain(raw):
+    with pytest.raises(ValueError):
+        values._load_json(raw, 1024)
+
+
+def test_decode_charges_expanded_canonical_representation():
+    with pytest.raises(ValueError, match="size"):
+        values._load_json(b"1e3", 3)
+    assert values._load_json(b"1e3", 6) == 1000.0
+
+
+def test_shared_metadata_consumes_budget_for_every_occurrence():
+    shared = ["sample"]
+    for _ in range(40):
+        shared = [shared, shared]
+    with pytest.raises(ValueError, match="size"):
+        values._json_value(shared, limit=1024)
+    child = ["ok"]
+    row = [child, child]
+    size = len(values._dump_json(row, 100))
+    assert values._json_value(row, limit=size) is row
+    with pytest.raises(ValueError, match="size"):
+        values._json_value(row, limit=size - 1)
+    with pytest.raises(ValueError, match="metadata text"):
+        values._json_value(["a\0b"])
+
+
+def test_clock_requires_native_keys_and_kind_before_comparison():
+    class Key:
+        def __init__(self, name):
+            self.name = name
+
+        def __hash__(self):
+            return hash(self.name)
+
+        def __eq__(self, other):
+            pytest.fail("unsupported key or discriminator was compared")
+
+    clock = values._clock(datetime(2026, 1, 1, tzinfo=UTC), decoding=False)
+    for key in ("local", "zone"):
+        row = dict(clock)
+        row[Key(key)] = row.pop(key)
+        with pytest.raises(ValueError):
+            values._clock(row, decoding=True)
+    for zone in (
+        {Key("kind"): "fixed", "name": "UTC"},
+        {"kind": Key("fixed"), "name": "UTC"},
+    ):
+        with pytest.raises(ValueError):
+            values._clock({**clock, "zone": zone}, decoding=True)
+
+
+@pytest.mark.parametrize("key", ["Synthetic/Missing", "America/New_York"])
+def test_file_backed_zone_requires_resolvable_matching_offset(key):
+    from zoneinfo import TZPATH
+
+    utc = next(
+        (Path(root) / "UTC" for root in TZPATH if (Path(root) / "UTC").is_file()), None
+    )
+    if utc is None:
+        from importlib.resources import files
+
+        utc = files("tzdata.zoneinfo").joinpath("UTC")
+    with utc.open("rb") as source:
+        zone = ZoneInfo.from_file(source, key=key)
+    with pytest.raises(ValueError):
+        values._clock(datetime(2026, 1, 1, tzinfo=zone), decoding=False)
