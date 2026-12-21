@@ -3,7 +3,11 @@
 import fcntl
 import errno
 import os
+import shutil
+import subprocess
 import sys
+import textwrap
+import time
 from types import ModuleType, SimpleNamespace
 from pathlib import Path
 
@@ -36,7 +40,7 @@ def test_aliases_share_identity_order_and_recovery_binding(tmp_path, monkeypatch
     original_flock = fcntl.flock
 
     def observe(fd, operation):
-        if operation == fcntl.LOCK_EX:
+        if operation == (fcntl.LOCK_EX | fcntl.LOCK_NB):
             info = os.fstat(fd)
             calls.append((info.st_dev, info.st_ino))
         original_flock(fd, operation)
@@ -118,7 +122,7 @@ def test_lock_acquisition_error_names_path(tmp_path, monkeypatch):
     original_flock = fcntl.flock
 
     def fail_lock(fd, operation):
-        if operation == fcntl.LOCK_EX:
+        if operation == (fcntl.LOCK_EX | fcntl.LOCK_NB):
             raise OSError("simulated lock failure")
         return original_flock(fd, operation)
 
@@ -127,6 +131,110 @@ def test_lock_acquisition_error_names_path(tmp_path, monkeypatch):
         with locking.locked_publication_directories([], recovery_directory=tmp_path):
             pytest.fail("lock acquisition must fail")
     assert error.value.path == tmp_path.resolve()
+
+
+def test_all_directory_locks_share_one_deadline(tmp_path, monkeypatch):
+    child = tmp_path / "child"
+    child.mkdir()
+    deadlines = []
+    original = locking._lock_until
+
+    def observe(fd, deadline):
+        deadlines.append(deadline)
+        original(fd, deadline)
+
+    monkeypatch.setattr(locking, "_lock_until", observe)
+    with locking.locked_publication_directories([child], recovery_directory=tmp_path):
+        assert len(deadlines) == 2
+        assert deadlines[0] == deadlines[1]
+
+
+def test_worker_releases_first_lock_after_parent_exits(tmp_path):
+    first, second = tmp_path / "one", tmp_path / "two"
+    first.mkdir()
+    second.mkdir()
+    first, second = sorted(
+        (first, second), key=lambda path: (path.stat().st_dev, path.stat().st_ino)
+    )
+    second_info = second.stat()
+    marker = tmp_path / "waiting"
+    source = Path(locking.__file__).parent
+    package = tmp_path / "src" / "github_repo_auditor"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    for name in (
+        "publication_worker.py",
+        "_publication_bootstrap.py",
+        "publication_directories.py",
+    ):
+        shutil.copyfile(source / name, package / name)
+    (package / "publication_transaction.py").write_text(
+        textwrap.dedent(f"""
+            from pathlib import Path
+            from . import publication_directories as locking
+
+            locking._LOCK_TIMEOUT = 2
+            original = locking.fcntl.flock
+            def observe(fd, operation):
+                info = locking.os.fstat(fd)
+                if (operation == locking.fcntl.LOCK_EX | locking.fcntl.LOCK_NB
+                        and (info.st_dev, info.st_ino) == {(second_info.st_dev, second_info.st_ino)!r}):
+                    Path({str(marker)!r}).touch()
+                return original(fd, operation)
+            locking.fcntl.flock = observe
+
+            def transact(payload):
+                with locking.locked_publication_directories(
+                    [Path({str(first)!r})], recovery_directory=Path({str(second)!r})
+                ):
+                    raise AssertionError("second lock must remain held")
+        """)
+    )
+    caller = (
+        f"import sys; sys.path.insert(0, {str(package.parent)!r}); "
+        "from github_repo_auditor.publication_worker import invoke; invoke(b'test')"
+    )
+    second_fd = os.open(second, os.O_RDONLY | os.O_DIRECTORY)
+    first_fd = os.open(first, os.O_RDONLY | os.O_DIRECTORY)
+    process = None
+    try:
+        fcntl.flock(second_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-c", caller],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 6
+        while not marker.exists():
+            assert process.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(first_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        process.terminate()
+        process.wait(timeout=3)
+        deadline = time.monotonic() + 6
+        while True:
+            try:
+                fcntl.flock(first_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                assert time.monotonic() < deadline, "worker retained first lock"
+                time.sleep(0.02)
+        # The second directory is still held by this test throughout.
+        contender = os.open(second, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(contender)
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+        os.close(first_fd)
+        os.close(second_fd)
 
 
 def test_identity_mismatch_names_directory(tmp_path, monkeypatch):
@@ -279,7 +387,7 @@ def test_alias_keeps_its_own_descriptor_and_single_lock(tmp_path, monkeypatch):
     original = fcntl.flock
 
     def observe(fd, operation):
-        if operation == fcntl.LOCK_EX:
+        if operation == (fcntl.LOCK_EX | fcntl.LOCK_NB):
             calls.append(fd)
         original(fd, operation)
 
@@ -400,7 +508,7 @@ def test_lock_uses_private_description_and_releases_it(tmp_path, monkeypatch):
     acquired = []
 
     def observe(fd, operation):
-        if operation == fcntl.LOCK_EX:
+        if operation == (fcntl.LOCK_EX | fcntl.LOCK_NB):
             acquired.append(fd)
         return original(fd, operation)
 

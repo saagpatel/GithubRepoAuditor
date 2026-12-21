@@ -9,9 +9,26 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+import errno
 import fcntl
 import os
 from pathlib import Path
+import time
+
+_LOCK_TIMEOUT = 120.0
+
+
+def _lock_until(fd: int, deadline: float) -> None:
+    """Acquire without blocking indefinitely if the caller has disappeared."""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(errno.ETIMEDOUT, "Publication lock deadline expired.")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(min(0.05, remaining))
 
 
 class PublicationDirectoryError(OSError):
@@ -205,6 +222,10 @@ def locked_publication_directories(
                     raise PublicationDirectoryError(path, exc) from exc
             with ExitStack() as locks:
                 try:
+                    # All identities share one deadline, including time spent
+                    # waiting for earlier locks. The worker enforces it even
+                    # when the invoking process has already exited.
+                    deadline = time.monotonic() + _LOCK_TIMEOUT
                     for identity in sorted(by_identity):
                         bound = by_identity[identity]
                         try:
@@ -216,7 +237,7 @@ def locked_publication_directories(
                             info = os.fstat(fd)
                             if (info.st_dev, info.st_ino) != identity:
                                 raise OSError("Publication lock directory changed.")
-                            fcntl.flock(fd, fcntl.LOCK_EX)
+                            _lock_until(fd, deadline)
                         except OSError as exc:
                             raise PublicationDirectoryError(bound.path, exc) from exc
                         locks.callback(
