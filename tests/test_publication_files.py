@@ -166,3 +166,113 @@ def test_linux_path_read_uses_bound_regular_file(tmp_path):
         assert (
             PublicationFiles(scope).folder(tmp_path) / "file"
         ).read_bytes() == b"content"
+
+
+@pytest.mark.parametrize("name", ["/absolute", "../outside", "nested/file", ".."])
+def test_direct_file_construction_rejects_unbound_names(tmp_path, name):
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+        with pytest.raises(ValueError, match="Invalid publication filename"):
+            publication_files.PublicationFile(folder, name)
+
+
+def test_stage_rejects_untrusted_source_directory(tmp_path, monkeypatch):
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+        original_fstat = os.fstat
+
+        def untrusted_directory(fd):
+            info = original_fstat(fd)
+            if fd != folder.fd:
+                return info
+            return SimpleNamespace(
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+                st_uid=info.st_uid,
+                st_mode=info.st_mode | 0o020,
+            )
+
+        monkeypatch.setattr(os, "fstat", untrusted_directory)
+        with pytest.raises(OSError, match="trusted source directory"):
+            (folder / "target").stage(b"secret", "tmp")
+        assert os.listdir(folder.fd) == []
+
+
+def test_stage_rechecks_trusted_source_before_rename(tmp_path, monkeypatch):
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+        target = folder / "target"
+        stage = target.stage(b"new", "tmp")
+        original_fstat = os.fstat
+
+        def untrusted_directory(fd):
+            info = original_fstat(fd)
+            if fd != folder.fd:
+                return info
+            return SimpleNamespace(
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+                st_uid=info.st_uid,
+                st_mode=info.st_mode | 0o020,
+            )
+
+        monkeypatch.setattr(os, "fstat", untrusted_directory)
+        with pytest.raises(OSError, match="trusted source directory"):
+            stage.replace(target)
+        assert not target.exists()
+
+
+def test_stage_rejects_ignored_ownership_before_writing(tmp_path, monkeypatch):
+    sizes = []
+
+    def reject_ownership(fd, *, writable=False):
+        sizes.append(os.fstat(fd).st_size)
+        raise OSError("ownership ignored")
+
+    monkeypatch.setattr(publication_files, "require_ownership_mount", reject_ownership)
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+        with pytest.raises(OSError, match="ownership ignored"):
+            (folder / "target").stage(b"secret", "tmp")
+        assert sizes == [0]
+        assert os.listdir(folder.fd) == []
+
+
+@pytest.mark.parametrize("error_type", [OSError, FileExistsError])
+def test_failed_fsync_removes_only_its_stage(tmp_path, monkeypatch, error_type):
+    (tmp_path / "target").write_bytes(b"original")
+    calls = []
+
+    def fail_fsync(fd):
+        calls.append(fd)
+        raise error_type("simulated fsync failure")
+
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+        with pytest.raises(error_type, match="simulated fsync failure"):
+            (folder / "target").stage(b"new", "tmp")
+        assert os.listdir(folder.fd) == ["target"]
+    assert len(calls) == 1
+    assert (tmp_path / "target").read_bytes() == b"original"
+
+
+def test_failed_stage_preserves_substituted_file(tmp_path, monkeypatch):
+    (tmp_path / "target").write_bytes(b"original")
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+        substituted = []
+
+        def substitute_then_fail(fd):
+            name = next(name for name in os.listdir(folder.fd) if name != "target")
+            os.rename(name, "displaced", src_dir_fd=folder.fd, dst_dir_fd=folder.fd)
+            (tmp_path / name).write_bytes(b"other file")
+            substituted.append(name)
+            raise OSError("simulated fsync failure")
+
+        monkeypatch.setattr(os, "fsync", substitute_then_fail)
+        with pytest.raises(OSError, match="simulated fsync failure"):
+            (folder / "target").stage(b"new", "tmp")
+    assert (tmp_path / substituted[0]).read_bytes() == b"other file"
+    assert (tmp_path / "target").read_bytes() == b"original"
+    assert (tmp_path / "displaced").exists()

@@ -23,7 +23,10 @@ from github_repo_auditor.publication_directories import (
     BoundDirectory,
     PublicationDirectories,
 )
-from github_repo_auditor.replacement_metadata import require_private_access
+from github_repo_auditor.replacement_metadata import (
+    require_ownership_mount,
+    require_private_access,
+)
 
 
 def _leaf(name: str) -> str:
@@ -50,6 +53,7 @@ def _fingerprint(info: os.stat_result) -> tuple[int, ...]:
 
 def _require_private(fd: int) -> None:
     """Reject staged files whose access cannot be established as private."""
+    require_ownership_mount(fd, writable=True)
     info = os.fstat(fd)
     if (
         not stat.S_ISREG(info.st_mode)
@@ -131,6 +135,22 @@ class PublicationFolder:
         os.fsync(self.fd)
 
 
+def _require_stage_directory(folder: PublicationFolder) -> None:
+    """Require a source directory without other writers before staging or rename."""
+    info = os.fstat(folder.fd)
+    if (
+        (info.st_dev, info.st_ino) != folder.identity
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o022
+    ):
+        raise OSError("Publication stage requires a trusted source directory.")
+    if sys.platform == "darwin":
+        require_private_access(folder.fd, directory=True, parent=True)
+    elif not sys.platform.startswith("linux"):
+        raise OSError("Publication staging is unsupported on this platform.")
+
+
 @dataclass(frozen=True)
 class PublicationFile:
     parent: PublicationFolder
@@ -138,6 +158,9 @@ class PublicationFile:
     _staged_fingerprint: tuple[int, ...] | None = field(
         default=None, compare=False, repr=False
     )
+
+    def __post_init__(self) -> None:
+        _leaf(self.name)
 
     def resolve(self) -> Path:
         # The canonical label was captured when the directory was bound.
@@ -250,6 +273,7 @@ class PublicationFile:
     def check_stage(self) -> None:
         if self._staged_fingerprint is None:
             raise OSError("Publication stage has no captured identity.")
+        _require_stage_directory(self.parent)
         # The original descriptor was checked for private access at creation.
         # Do not open a path that may now name a device or other special file.
         if _fingerprint(self._stat()) != self._staged_fingerprint:
@@ -278,25 +302,50 @@ class PublicationFile:
                 raise
 
     def stage(self, content: bytes, suffix: str) -> PublicationFile:
+        _require_stage_directory(self.parent)
         for _ in range(8):
             candidate = self.parent / f".{secrets.token_hex(16)}.{self.name}.{suffix}"
-
-            def opener(name: str, flags: int) -> int:
-                return os.open(
-                    name, flags | os.O_NOFOLLOW, 0o600, dir_fd=self.parent.fd
-                )
-
             try:
-                with open(candidate.name, "xb", opener=opener) as stream:
-                    _require_private(stream.fileno())
-                    stream.write(content)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    _require_private(stream.fileno())
-                    fingerprint = _fingerprint(os.fstat(stream.fileno()))
-                return PublicationFile(self.parent, candidate.name, fingerprint)
+                fd = os.open(
+                    candidate.name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=self.parent.fd,
+                )
             except FileExistsError:
                 continue
+            identity = None
+            try:
+                identity = os.fstat(fd)
+                _require_private(fd)
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(fd)
+                _require_private(fd)
+                fingerprint = _fingerprint(os.fstat(fd))
+                return PublicationFile(self.parent, candidate.name, fingerprint)
+            except BaseException as error:
+                if identity is None:
+                    error.add_note(
+                        "Stage identity unavailable; preserve for reconciliation."
+                    )
+                else:
+                    try:
+                        _require_stage_directory(self.parent)
+                        named = candidate._stat()
+                        if not os.path.samestat(identity, named) or named.st_nlink != 1:
+                            raise OSError("Publication stage identity changed.")
+                        candidate.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        error.add_note(
+                            "Stage cleanup could not be verified; preserve for reconciliation."
+                        )
+                raise
+            finally:
+                os.close(fd)
         raise OSError("Could not create a unique publication stage.")
 
 
