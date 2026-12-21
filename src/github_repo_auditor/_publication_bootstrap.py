@@ -10,6 +10,7 @@ def _deny_python_fork(event, args):
 
 def _main():
     import os
+    import stat
 
     # Keep the protocol channel private from ordinary stdout, including native
     # writes to fd 1. The duplicate is non-inheritable across exec.
@@ -20,6 +21,8 @@ def _main():
     finally:
         os.close(null)
 
+    import importlib.machinery
+    import importlib.util
     from pathlib import Path
 
     if not sys.flags.isolated or not sys.flags.no_site:
@@ -27,13 +30,70 @@ def _main():
     # Read package sources rather than accepting a separately writable cache.
     sys.dont_write_bytecode = True
     sys.pycache_prefix = os.devnull
-    source = Path(__file__).resolve(strict=True).parent.parent
-    sys.path.insert(0, str(source))
+
+    def trusted(path, *, directory=False):
+        # Check both the spelling and resolved object. A protected directory
+        # alone does not establish that an individual module is protected.
+        absolute = Path(path).absolute()
+        resolved = absolute.resolve(strict=True)
+        for item in (absolute, *absolute.parents, resolved, *resolved.parents):
+            info = item.lstat()
+            if info.st_uid not in (0, os.geteuid()):
+                raise RuntimeError("Untrusted publication import.")
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            sticky_root = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+            if info.st_mode & 0o022 and not (
+                stat.S_ISDIR(info.st_mode) and sticky_root
+            ):
+                raise RuntimeError("Untrusted publication import.")
+        mode = resolved.stat().st_mode
+        if not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)):
+            raise RuntimeError("Untrusted publication import.")
+        return resolved
+
+    package = trusted(Path(__file__).resolve(strict=True).parent, directory=True)
+    dependency_dirs = [trusted(Path(arg), directory=True) for arg in sys.argv[1:]]
+    roots = [package, *dependency_dirs]
+    # The isolated interpreter's original paths contain its standard library.
+    # Never put the package's parent on sys.path merely to import the package.
+    roots.extend(Path(p).resolve() for p in sys.path if p and Path(p).is_dir())
+
+    def in_roots(path):
+        return any(path.is_relative_to(root) for root in roots)
+
+    class TrustedFinder:
+        @staticmethod
+        def find_spec(fullname, path=None, target=None):
+            if fullname == "github_repo_auditor":
+                spec = importlib.util.spec_from_file_location(
+                    fullname,
+                    trusted(package / "__init__.py"),
+                    submodule_search_locations=[str(package)],
+                )
+            else:
+                spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+            if spec is None:
+                return None
+            if spec.origin is not None:
+                origin = trusted(Path(spec.origin))
+                if not in_roots(origin):
+                    raise ImportError("Publication import is outside trusted roots.")
+            else:
+                locations = spec.submodule_search_locations
+                if not locations or not all(
+                    in_roots(trusted(Path(location), directory=True))
+                    for location in locations
+                ):
+                    raise ImportError("Untrusted publication namespace package.")
+            return spec
+
+    index = sys.meta_path.index(importlib.machinery.PathFinder)
+    sys.meta_path[index] = TrustedFinder
+    sys.path.extend(str(path) for path in dependency_dirs)
     from github_repo_auditor.publication_worker import _HEADER, _LIMIT, _MAGIC, _trusted
 
-    _trusted(source, directory=True)
-    for arg in sys.argv[1:]:
-        sys.path.append(str(_trusted(Path(arg), directory=True)))
+    _trusted(package, directory=True)
 
     def read_exact(size):
         parts = []

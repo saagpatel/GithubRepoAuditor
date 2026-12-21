@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import textwrap
@@ -82,6 +83,49 @@ def test_isolation_and_fork_guard(package, tmp_path):
     )
     assert result.stdout == b""
     assert result.stderr == b""
+
+
+def test_installed_layout_keeps_stdlib_first_and_checks_dependency_files(
+    package, tmp_path
+):
+    # The package's parent doubles as a site-packages directory. Its siblings
+    # must never shadow the standard library or evade the per-file trust check.
+    installed = tmp_path / "site-packages"
+    shutil.copytree(package, installed / package.name)
+    package = installed / package.name
+    marker = tmp_path / "unexpected-import"
+    (installed / "struct.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+        "raise RuntimeError('shadowed stdlib')\n"
+    )
+    (installed / "struct.py").chmod(0o666)
+    helper = installed / "publication_test_helper.py"
+    helper.write_text("VALUE = b'loaded'\n")
+    transaction = package / "publication_transaction.py"
+    transaction.write_text(
+        "import struct\nfrom publication_test_helper import VALUE\n"
+        "def transact(payload): return VALUE\n"
+    )
+    bootstrap = package / "_publication_bootstrap.py"
+    frame = struct.pack(">8sQ", b"PUBTXN01", 1) + b"x"
+
+    def run():
+        return subprocess.run(
+            [sys.executable, "-I", "-S", str(bootstrap), str(installed)],
+            input=frame,
+            capture_output=True,
+            timeout=30,
+        )
+
+    result = run()
+    assert result.returncode == 0
+    assert result.stdout == struct.pack(">8sQ", b"PUBTXN01", 6) + b"loaded"
+    assert not marker.exists()
+    helper.chmod(0o666)
+    result = run()
+    assert result.returncode != 0
+    assert result.stdout == b""
+    assert not marker.exists()
 
 
 def test_lost_response_is_unknown_and_never_retried(package, tmp_path):
