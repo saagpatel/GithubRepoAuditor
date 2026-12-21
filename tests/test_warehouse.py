@@ -819,3 +819,44 @@ def test_approval_followup_events_round_trip(tmp_path):
     loaded = load_approval_followup_events(tmp_path, "user")
     assert loaded[0]["review_note"] == "Still valid"
     assert loaded[0]["cadence_days"] == 7
+
+
+def test_legacy_demo_basename_keeps_the_process_directory(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from github_repo_auditor.analyst_views import load_previous_report_path
+    from github_repo_auditor.governance_activation import load_report_data_for_run
+    from github_repo_auditor.models import AuditReport
+
+    output = tmp_path / "warehouse"
+    output.mkdir()
+    monkeypatch.chdir(tmp_path)
+    bare = Path("demo-report.json")
+    bare.write_text('{"legacy": true}')
+    (output / bare).write_text('{"legacy": false}')
+    report = AuditReport.from_audits(
+        "user", [score_repo(_make_metadata(), _make_results())], [], 1
+    )
+    run = f"{report.username}:{report.generated_at.isoformat()}"
+    write_warehouse_snapshot(report, output, bare)
+    assert load_previous_report_path(output, "user") == bare
+    assert load_report_data_for_run(output, run) == {"legacy": True}
+    assert load_previous_report_path(output, "user", bare) is None
+
+    # A newer warehouse can hold either convention. Reusing the run ID for
+    # an ordinary write must remove the old row's portable interpretation.
+    write_warehouse_snapshot(report, output, bare, demo_relative=True)
+    assert load_previous_report_path(output, "user") == output / bare
+    assert load_report_data_for_run(output, run) == {"legacy": False}
+    assert load_previous_report_path(output, "user", bare) == output / bare
+    assert load_previous_report_path(output, "user", output / bare) is None
+    alias = tmp_path / "alias"
+    alias.symlink_to(output, target_is_directory=True)
+    assert load_previous_report_path(output, "user", alias / bare) is None
+    saved = (output / bare).rename(output / "preserved")
+    assert load_previous_report_path(output, "user") is None
+    assert load_report_data_for_run(output, run) is None
+    saved.rename(output / bare)
+    write_warehouse_snapshot(report, output, bare)
+    assert load_previous_report_path(output, "user") == bare
+    assert load_report_data_for_run(output, run) == {"legacy": True}
