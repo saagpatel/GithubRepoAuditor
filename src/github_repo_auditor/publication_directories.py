@@ -86,14 +86,19 @@ def _after_fork_parent() -> None:
 
 def _after_fork_child() -> None:
     try:
-        for fd in _descriptors:
+        current_pid = os.getpid()
+        # Earlier child callbacks may already have opened new scopes. Preserve
+        # their handles, and never close a number whose registry entry changed.
+        for fd, owned in tuple(_descriptors.items()):
+            if owned._pid == current_pid or _descriptors.get(fd) is not owned:
+                continue
+            del _descriptors[fd]
             try:
                 os.close(fd)
             except OSError:
                 # Close may already have released this number. Retrying could
                 # close a reused fd. Still release every other inherited copy.
                 continue
-        _descriptors.clear()
     finally:
         _fork_gate.release()
 
@@ -253,7 +258,9 @@ def locked_publication_directories(
                             fcntl.flock(fd, fcntl.LOCK_EX)
                         except OSError as exc:
                             raise PublicationDirectoryError(bound.path, exc) from exc
-                        locks.callback(_unlock_in_owner, fd, lifetime.owner_pid)
+                        locks.callback(
+                            _unlock_in_owner, lock_handle, lifetime.owner_pid
+                        )
                     directories = PublicationDirectories(
                         bindings, recovery_directory, lifetime
                     )
@@ -267,7 +274,7 @@ def locked_publication_directories(
             cwd_handle.close()
 
 
-def _unlock_in_owner(fd: int, owner_pid: int) -> None:
+def _unlock_in_owner(handle: _OwnedDescriptor, owner_pid: int) -> None:
     """A forked child must not unlock the parent's open file description."""
     if os.getpid() == owner_pid:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        fcntl.flock(handle.fd, fcntl.LOCK_UN)

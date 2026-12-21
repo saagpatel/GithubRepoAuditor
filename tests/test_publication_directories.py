@@ -692,7 +692,9 @@ def test_fork_serializes_descriptor_registration_and_close(tmp_path):
 
 
 def test_child_does_not_retry_uncertain_close_or_skip_remaining_handles(monkeypatch):
-    inherited = {10: object(), 11: object()}
+    inherited = {fd: locking._OwnedDescriptor(fd) for fd in (10, 11)}
+    for owned in inherited.values():
+        owned._pid = -1
     calls = []
 
     def close(fd):
@@ -702,8 +704,115 @@ def test_child_does_not_retry_uncertain_close_or_skip_remaining_handles(monkeypa
 
     with monkeypatch.context() as patch:
         patch.setattr(locking, "_descriptors", inherited)
-        patch.setattr(locking, "os", SimpleNamespace(close=close))
+        patch.setattr(locking, "os", SimpleNamespace(close=close, getpid=os.getpid))
         locking._before_fork()
         locking._after_fork_child()
     assert calls == [10, 11]
     assert not inherited
+
+
+def test_child_cleanup_preserves_replaced_registry_entries(monkeypatch):
+    old = locking._OwnedDescriptor(10)
+    old._pid = -1
+    replaced = locking._OwnedDescriptor(11)
+    replaced._pid = -1
+    fresh = locking._OwnedDescriptor(11)
+    entries = {10: old, 11: replaced}
+    calls = []
+
+    def close(fd):
+        calls.append(fd)
+        if fd == 10:
+            entries[11] = fresh
+
+    with monkeypatch.context() as patch:
+        patch.setattr(locking, "_descriptors", entries)
+        patch.setattr(locking, "os", SimpleNamespace(close=close, getpid=os.getpid))
+        locking._before_fork()
+        locking._after_fork_child()
+    assert calls == [10]
+    assert entries == {11: fresh}
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is unavailable")
+@pytest.mark.parametrize("threaded", [False, True])
+def test_earlier_child_callback_retains_fresh_scope(tmp_path, threaded):
+    parent_dir, child_dir = tmp_path / "parent", tmp_path / "child"
+    parent_dir.mkdir()
+    child_dir.mkdir()
+    script = textwrap.dedent(
+        """
+        import fcntl, os, signal, sys, threading, traceback
+        from pathlib import Path
+
+        signal.alarm(7)
+        parent_dir, child_dir = map(Path, sys.argv[1:3])
+        retained = []
+        def enter_fresh_scope():
+            context = locking.locked_publication_directories([], recovery_directory=child_dir)
+            scope = context.__enter__()
+            retained.extend([context, scope])
+
+        # Registration order matters. This callback runs before the module's.
+        os.register_at_fork(after_in_child=enter_fresh_scope)
+        from github_repo_auditor import publication_directories as locking
+
+        def fork_and_check():
+            child = os.fork()
+            if child == 0:
+                signal.alarm(4)
+                try:
+                    context, scope = retained
+                    info = os.fstat(scope.recovery.fd)
+                    assert (info.st_dev, info.st_ino) == scope.recovery.identity
+                    contender = os.open(child_dir, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise AssertionError('fresh child scope lost its lock')
+                    context.__exit__(None, None, None)
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(contender, fcntl.LOCK_UN)
+                    os.close(contender)
+                except BaseException:
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            _, status = os.waitpid(child, 0)
+            assert os.waitstatus_to_exitcode(status) == 0, status
+
+        with locking.locked_publication_directories([], recovery_directory=parent_dir):
+            if sys.argv[3] == 'threaded':
+                errors = []
+                def run():
+                    try:
+                        fork_and_check()
+                    except BaseException as error:
+                        errors.append(repr(error))
+                worker = threading.Thread(target=run)
+                worker.start()
+                worker.join(5)
+                assert not worker.is_alive() and not errors, errors
+            else:
+                fork_and_check()
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(locking.__file__).resolve().parents[1])
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(parent_dir),
+            str(child_dir),
+            "threaded" if threaded else "main",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
