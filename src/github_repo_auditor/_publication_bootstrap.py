@@ -52,8 +52,8 @@ def _main():
     if os.read(0, 1):
         raise RuntimeError("Invalid publication request.")
 
-    global _PUBLICATION_OWNER_PID
-    _PUBLICATION_OWNER_PID = os.getpid()
+    # require_worker checks this attribute on the active entry module.
+    sys.modules[__name__]._PUBLICATION_OWNER_PID = os.getpid()
     from github_repo_auditor.publication_transaction import transact
 
     result = transact(payload)
@@ -74,7 +74,7 @@ if __name__ == "__main__":
     sys.addaudithook(_deny_python_fork)
     try:
         _main()
-    except BaseException:
+    except (Exception, KeyboardInterrupt, SystemExit):
         # A partial response never authorizes retry. Do not print payloads or
         # exception details on the protocol channel.
         sys.exit(1)
