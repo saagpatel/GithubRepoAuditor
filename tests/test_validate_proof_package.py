@@ -256,6 +256,16 @@ def test_selected_demo_directory_is_used_for_presence_and_currency(
     selected.mkdir(parents=True)
 
     assert validate_manifest(manifest_path) == []
+    assert validate_manifest(manifest_path, selected)
+    manifest["source_state"]["require_demo_dir"] = True
+    for invalid in ("", "..", "../outside.json", "/outside.json", "dir/other.json"):
+        manifest["artifacts"][0]["path"] = invalid
+        manifest_path.write_text(json.dumps(manifest))
+        assert (
+            "required local demo file" in validate_manifest(manifest_path, selected)[0]
+        )
+    manifest["artifacts"][0]["path"] = truth.name
+    manifest_path.write_text(json.dumps(manifest))
     assert any(
         "required artifact missing" in e
         for e in validate_manifest(manifest_path, selected)

@@ -56,7 +56,8 @@ For a token-free local demo from a clone:
 
 ```bash
 make demo
-audit serve --output-dir output/demo
+DEMO_DIR="<directory printed by make demo>"
+audit serve --output-dir "$DEMO_DIR"
 ```
 
 ## Routes

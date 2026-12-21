@@ -73,7 +73,7 @@ This wedge is strong because it is concrete:
 Use fixture-backed Portfolio Command Center:
 
 1. Generate fixture artifacts with `make demo`.
-2. Open Portfolio Command Center against `output/demo`.
+2. Open Portfolio Command Center against the directory printed by `make demo`.
 3. Show five frames: Portfolio, Risk + Security, Burndown, Trends, Weekly Digest.
 4. Close on the Operator OS thesis.
 

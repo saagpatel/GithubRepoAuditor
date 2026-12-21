@@ -55,133 +55,133 @@
     {
       "id": "demo-report",
       "kind": "json",
-      "path": "../../../output/demo/demo-report.json",
+      "path": "demo-report.json",
       "description": "Generated demo report.",
       "required": true
     },
     {
       "id": "demo-workbook",
       "kind": "workbook",
-      "path": "../../../output/demo/demo-workbook.xlsx",
+      "path": "demo-workbook.xlsx",
       "description": "Generated demo workbook.",
       "required": true
     },
     {
       "id": "demo-dashboard",
       "kind": "html",
-      "path": "../../../output/demo/dashboard-sample-user-2026-04-12.html",
+      "path": "dashboard-sample-user-2026-04-12.html",
       "description": "Generated demo HTML dashboard.",
       "required": true
     },
     {
       "id": "demo-control-center-json",
       "kind": "json",
-      "path": "../../../output/demo/operator-control-center-demo.json",
+      "path": "operator-control-center-demo.json",
       "description": "Generated demo operator control-center JSON.",
       "required": true
     },
     {
       "id": "demo-control-center-markdown",
       "kind": "markdown",
-      "path": "../../../output/demo/operator-control-center-demo.md",
+      "path": "operator-control-center-demo.md",
       "description": "Generated demo operator control-center Markdown.",
       "required": true
     },
     {
       "id": "demo-portfolio-truth",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-latest.json",
+      "path": "portfolio-truth-latest.json",
       "description": "Generated demo portfolio truth snapshot at the producer's current schema.",
       "required": true
     },
     {
       "id": "demo-weekly-digest",
       "kind": "json",
-      "path": "../../../output/demo/weekly-command-center-demo.json",
+      "path": "weekly-command-center-demo.json",
       "description": "Generated demo weekly command-center digest.",
       "required": true
     },
     {
       "id": "demo-security-burndown",
       "kind": "json",
-      "path": "../../../output/demo/security-burndown-demo.json",
+      "path": "security-burndown-demo.json",
       "description": "Generated demo security burndown report.",
       "required": true
     },
     {
       "id": "demo-truth-history-01",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-history-01.json",
+      "path": "portfolio-truth-history-01.json",
       "description": "Oldest generated demo truth snapshot for the trends view.",
       "required": true
     },
     {
       "id": "demo-truth-history-02",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-history-02.json",
+      "path": "portfolio-truth-history-02.json",
       "description": "Generated demo truth snapshot for the trends view.",
       "required": true
     },
     {
       "id": "demo-truth-history-03",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-history-03.json",
+      "path": "portfolio-truth-history-03.json",
       "description": "Generated demo truth snapshot for the trends view.",
       "required": true
     },
     {
       "id": "demo-truth-history-04",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-history-04.json",
+      "path": "portfolio-truth-history-04.json",
       "description": "Generated demo truth snapshot for the trends view.",
       "required": true
     },
     {
       "id": "demo-truth-history-05",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-history-05.json",
+      "path": "portfolio-truth-history-05.json",
       "description": "Generated demo truth snapshot for the trends view.",
       "required": true
     },
     {
       "id": "demo-truth-history-06",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-history-06.json",
+      "path": "portfolio-truth-history-06.json",
       "description": "Generated demo truth snapshot for the trends view.",
       "required": true
     },
     {
       "id": "demo-truth-history-07",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-history-07.json",
+      "path": "portfolio-truth-history-07.json",
       "description": "Generated demo truth snapshot for the trends view.",
       "required": true
     },
     {
       "id": "demo-truth-history-08",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-history-08.json",
+      "path": "portfolio-truth-history-08.json",
       "description": "Generated demo truth snapshot for the trends view.",
       "required": true
     },
     {
       "id": "demo-truth-history-09",
       "kind": "json",
-      "path": "../../../output/demo/portfolio-truth-history-09.json",
+      "path": "portfolio-truth-history-09.json",
       "description": "Newest generated demo truth snapshot for the trends view.",
       "required": true
     },
     {
       "id": "demo-proposals",
       "kind": "json",
-      "path": "../../../output/demo/pending-proposals.json",
+      "path": "pending-proposals.json",
       "description": "Generated mixed-state automation proposal queue.",
       "required": true
     },
     {
       "id": "demo-warehouse",
       "kind": "sqlite",
-      "path": "../../../output/demo/portfolio-warehouse.db",
+      "path": "portfolio-warehouse.db",
       "description": "Generated demo warehouse snapshot.",
       "required": true
     }

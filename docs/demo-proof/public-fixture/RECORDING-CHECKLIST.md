@@ -5,9 +5,11 @@ Use this checklist for a public-safe Portfolio Command Center recording.
 ## Preflight
 
 - [ ] Run `make demo` from `GithubRepoAuditor`.
-- [ ] Run `pnpm demo:desktop:fixture` from `PortfolioCommandCenter`. Use this
-      target specifically: it sets `VITE_DEMO_OUTPUT_DIR`, which is one of the
-      two gates that enable demo redaction.
+- [ ] Set `DEMO_DIR` to the printed absolute directory and verify it with
+      `python scripts/validate_proof_package.py docs/demo-proof/public-fixture/demo-run.json --demo-dir "$DEMO_DIR"`.
+- [ ] In `PortfolioCommandCenter`, run
+      `PCC_OUTPUT_DIR="$DEMO_DIR" VITE_DEMO_OUTPUT_DIR="$DEMO_DIR" pnpm demo:desktop:fixture`.
+      The fixture target and directory selection are required for demo redaction.
 - [ ] Confirm Portfolio Command Center is pointed at the fixture output directory.
 - [ ] Confirm the visible data is fixture data, not the private live portfolio.
 - [ ] Confirm the boundary panel reads `demo-org/demo-producer` and shows the

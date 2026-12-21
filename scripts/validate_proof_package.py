@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,20 +59,21 @@ def _resolve_artifact_path(
     manifest_path: Path, artifact_path: str, demo_dir: Path | None = None
 ) -> Path:
     candidate = Path(artifact_path)
-    resolved = (
-        candidate if candidate.is_absolute() else manifest_path.parent / candidate
-    )
     if demo_dir is not None:
-        # Match the declared demo output lexically. Other package evidence
-        # remains anchored to the manifest, and missing outputs never fall back.
-        declared = Path(os.path.abspath(resolved))
-        try:
-            relative = declared.relative_to(_PROJECT_ROOT / "output" / "demo")
-        except ValueError:
-            pass
-        else:
-            return demo_dir / relative
-    return resolved
+        if not _run_leaf(artifact_path):
+            raise ValueError("Expected a single demo artifact filename")
+        return demo_dir / candidate
+    return candidate if candidate.is_absolute() else manifest_path.parent / candidate
+
+
+def _run_leaf(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and name not in {"", ".", ".."}
+        and name == Path(name).name
+        and "\x00" not in name
+        and "\\" not in name
+    )
 
 
 def _truth_artifacts(
@@ -195,6 +195,9 @@ def validate_manifest(path: Path, demo_dir: Path | None = None) -> list[str]:
         ):
             return ["select a generated directory, not the reference snapshot"]
 
+    elif demo_dir is not None:
+        return ["--demo-dir requires a dedicated demo run manifest"]
+
     missing = sorted(REQUIRED_TOP_LEVEL - set(manifest))
     if missing:
         errors.append(f"missing top-level fields: {', '.join(missing)}")
@@ -222,19 +225,21 @@ def validate_manifest(path: Path, demo_dir: Path | None = None) -> list[str]:
                     errors.append(f"duplicate artifact id: {artifact_id}")
                 artifact_ids.add(artifact_id)
             artifact_path = artifact.get("path")
+            if demo_dir is not None and (
+                not _run_leaf(artifact_path)
+                or artifact.get("external", False) is not False
+                or artifact.get("required") is not True
+            ):
+                return [f"artifacts[{index}] must name one required local demo file"]
             if (
                 isinstance(artifact_path, str)
                 and not artifact.get("external", False)
                 and artifact.get("required", False)
             ):
                 resolved = _resolve_artifact_path(path, artifact_path, demo_dir)
-                if (
-                    demo_dir is not None
-                    and resolved.parent == demo_dir
-                    and (
-                        resolved.is_symlink()
-                        or (resolved.exists() and not resolved.is_file())
-                    )
+                if demo_dir is not None and (
+                    resolved.is_symlink()
+                    or (resolved.exists() and not resolved.is_file())
                 ):
                     return [f"expected a regular demo file: {artifact_path}"]
                 if not resolved.exists():

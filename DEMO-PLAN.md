@@ -100,7 +100,8 @@ Run:
 
 ```sh
 make demo
-python scripts/validate_proof_package.py docs/demo-proof/public-fixture/proof-package.json
+DEMO_DIR="<absolute directory printed by make demo>"
+python scripts/validate_proof_package.py docs/demo-proof/public-fixture/demo-run.json --demo-dir "$DEMO_DIR"
 ```
 
 For the desktop shell:

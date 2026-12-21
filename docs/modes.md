@@ -19,11 +19,12 @@ safe fixture demo first:
 
 ```bash
 make demo
+DEMO_DIR="<directory printed by make demo>"
 ```
 
 That writes sample JSON, workbook, HTML, control-center, portfolio-truth, and warehouse
-artifacts to `output/demo/` without a GitHub token. If the `[serve]` extra is installed,
-you can browse the fixture with `audit serve --output-dir output/demo`.
+artifacts to a new folder under `output/demo-runs/` without a GitHub token. If the `[serve]` extra is installed,
+you can browse the fixture with `audit serve --output-dir "$DEMO_DIR"`.
 
 Recommended path:
 

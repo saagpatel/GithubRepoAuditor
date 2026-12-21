@@ -36,7 +36,6 @@ def _load_demo_tools() -> tuple[object, object, object, object, object, object, 
 
 
 FIXTURE_PATH = ROOT / "fixtures" / "demo" / "sample-report.json"
-RUNS_DIR = ROOT / "output" / "demo-runs"
 
 WEEKLY_DIGEST_FILENAME = "weekly-command-center-demo.json"
 SECURITY_BURNDOWN_FILENAME = "security-burndown-demo.json"
@@ -133,9 +132,13 @@ def main() -> None:
         export_html_dashboard,
         export_excel,
     ) = _load_demo_tools()
-    RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    output_dir = Path(tempfile.mkdtemp(prefix="run-", dir=RUNS_DIR))
+    runs_dir = ROOT / "output" / "demo-runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = Path(tempfile.mkdtemp(prefix="run-", dir=runs_dir))
     report_data = json.loads(FIXTURE_PATH.read_text())
+    report_data["operator_summary"]["control_center_reference"] = (
+        "operator-control-center-demo.json"
+    )
     diff_data = _demo_diff_data()
 
     for audit in report_data.get("audits", []):
@@ -320,7 +323,7 @@ def _write_demo_warehouse(
         run_change_summary=report_data.get("run_change_summary", ""),
         run_change_counts=dict(report_data.get("run_change_counts", {})),
     )
-    write_warehouse_snapshot(report, output_dir, report_path)
+    write_warehouse_snapshot(report, output_dir, Path(report_path.name))
 
 
 if __name__ == "__main__":

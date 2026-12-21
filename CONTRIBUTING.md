@@ -39,14 +39,15 @@ The scorer tests use synthetic metadata and block live scorecard lookup. Replace
 the test path with the focused fixture tests for your changed module after
 checking their prerequisites. CLI help is not a live audit.
 
-For report/export changes, generate the committed demo in a disposable checkout:
+For report/export changes, generate a fresh demo in a disposable checkout.
 
 ```bash
 uv run --locked --extra config python scripts/build_demo_artifacts.py
 ```
 
-This uses `fixtures/demo/sample-report.json` and regenerates only `output/demo/`,
-including replacement of older demo artifacts. It does not audit the workstation
+Set `DEMO_DIR` to the printed directory under `output/demo-runs/`. Each run
+uses `fixtures/demo/sample-report.json` and preserves earlier runs and the
+committed reference snapshot. It does not audit the workstation
 or contact provider accounts. Live `audit run`, portfolio-truth regeneration,
 seam identity-resolution, writeback, and deployment commands belong to explicit
 operator tasks, not a fixture verification pass.
@@ -88,10 +89,10 @@ Python 3.13 requirement.
 ## Conditional UI and report verification
 
 When HTML/report presentation changes, open the generated
-`output/demo/dashboard-*.html` and inspect the changed views with synthetic data.
+`$DEMO_DIR/dashboard-*.html` and inspect the changed views with synthetic data.
 For serve changes, run the fixture route tests in `tests/test_serve.py` with the
 `serve` extra and follow [the web UI guide](docs/audit-serve.md) using
-`output/demo/`. Do not start a live audit or submit provider/writeback actions to
+the same generated directory. Do not start a live audit or submit provider/writeback actions to
 check a UI change. Browser checks are conditional on changed presentation or
 interaction; a documentation-only PR does not require them. Synthetic output
 and route tests do not establish production or human acceptance.
