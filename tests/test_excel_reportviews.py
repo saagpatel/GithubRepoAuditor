@@ -7,7 +7,7 @@ from io import BytesIO
 import pytest
 
 from github_repo_auditor.excel_all_repos_helpers import ALL_REPOS_HEADERS
-from github_repo_auditor.excel_export import export_excel
+from github_repo_auditor import excel_export as exporter
 from github_repo_auditor.excel_template import load_workbook_allowing_native_sparklines
 from github_repo_auditor.report_display import report_display_date
 
@@ -37,7 +37,7 @@ def report(name="Example", clock="2026-03-29T10:00:00Z", description=""):
 def render(tmp_path, mode, data, **kwargs):
     output = tmp_path / "result.xlsx"
     emitted = []
-    result = export_excel(
+    result = exporter.export_excel(
         tmp_path / "report.json",
         output,
         excel_mode=mode,
@@ -53,8 +53,6 @@ def render(tmp_path, mode, data, **kwargs):
 @pytest.mark.parametrize("mode", ["standard", "template"])
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
 def test_output_cannot_alias_protected_files(tmp_path, monkeypatch, mode, alias):
-    import github_repo_auditor.excel_export as exporter
-
     source = tmp_path / "report.json"
     template = tmp_path / "bundled.xlsx"
     source.write_bytes(b"source evidence")
@@ -69,9 +67,9 @@ def test_output_cannot_alias_protected_files(tmp_path, monkeypatch, mode, alias)
         elif alias == "hardlink":
             os.link(protected, output)
         with pytest.raises(ValueError, match="separate"):
-            export_excel(source, output, excel_mode=mode)
+            exporter.export_excel(source, output, excel_mode=mode)
         with pytest.raises(ValueError, match="separate"):
-            export_excel(
+            exporter.export_excel(
                 source,
                 output,
                 excel_mode=mode,
@@ -153,7 +151,7 @@ def test_invalid_offset_never_becomes_a_known_date(tmp_path, mode):
 
 def test_sink_selected_destination_is_returned(tmp_path):
     selected = tmp_path / "selected.xlsx"
-    result = export_excel(
+    result = exporter.export_excel(
         tmp_path / "report.json",
         tmp_path / "requested.xlsx",
         report_json=json.dumps(report()).encode(),
@@ -183,7 +181,7 @@ def test_dated_collision_with_link_preserves_both_inputs(
         if explicit
         else {}
     )
-    result = export_excel(source, output, excel_mode=mode, **kwargs)
+    result = exporter.export_excel(source, output, excel_mode=mode, **kwargs)
     assert result != output and result.name.startswith(output.stem + "-")
     assert source.read_bytes() == output.read_bytes() == evidence
     assert output.samefile(source)
