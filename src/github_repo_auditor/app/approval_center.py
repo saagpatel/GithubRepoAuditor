@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from github_repo_auditor.cli_output import print_info
+from github_repo_auditor.report_exports import saved_export_directory
 from github_repo_auditor.control_center_report_state import refresh_latest_report_state
 from github_repo_auditor.operator_approval_artifacts import (
     write_approval_center_artifacts,
@@ -61,9 +62,15 @@ def run_approval_center_mode(args: Any, parser: Any) -> None:
         )
     except FileNotFoundError:
         parser.error("No existing audit report found in output directory")
-    approval_json, approval_md, payload = write_approval_center_artifacts(
-        report, report_output_dir, approval_view=args.approval_view
-    )
+    with saved_export_directory(
+        report_output_dir, report.username, report.serialized_generated_at
+    ) as private:
+        approval_json, approval_md, payload = write_approval_center_artifacts(
+            report,
+            report_output_dir,
+            approval_view=args.approval_view,
+            private=private,
+        )
     print_info(
         payload.get("approval_workflow_summary", {}).get(
             "summary", "No current approval needs review yet."
@@ -143,12 +150,11 @@ def run_approval_capture_mode(args: Any, parser: Any) -> None:
     _report_path, diff_dict, report = refresh_latest_report_state(
         report_output_dir, args
     )
-    refresh_shared_artifacts_from_report(
-        report, report_output_dir, args, diff_dict=diff_dict
+    refreshed = refresh_shared_artifacts_from_report(
+        report, report_output_dir, args, diff_dict=diff_dict, approval_view="all"
     )
-    approval_json, approval_md, _payload = write_approval_center_artifacts(
-        report, report_output_dir, approval_view="all"
-    )
+    approval_json = refreshed["approval_center_json"]
+    approval_md = refreshed["approval_center_md"]
     updated_bundle = load_approval_ledger_bundle(
         report_output_dir,
         report.to_dict(),

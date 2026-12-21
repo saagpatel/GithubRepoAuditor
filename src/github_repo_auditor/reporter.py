@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from github_repo_auditor.report_exports import PrivateExport, write_export_text
 
 from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.report_enrichment import (
@@ -101,9 +102,12 @@ def _has_preflight_issues(preflight_summary: dict) -> bool:
 # ── JSON Report ──────────────────────────────────────────────────────
 
 
-def write_json_report(report: AuditReport, output_dir: Path) -> Path:
+def write_json_report(
+    report: AuditReport, output_dir: Path, *, private: PrivateExport | None = None
+) -> Path:
     """Write the full audit report as JSON."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if private is None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
@@ -121,8 +125,12 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
         for field in ("name", "full_name", "html_url", "clone_url"):
             if field in original["metadata"]:
                 audit["metadata"][field] = original["metadata"][field]
-    with open(path, "w") as f:
-        json.dump(payload, f, indent=2)
+    if private is not None:
+        private.report_json = json.dumps(payload, indent=2).encode("utf-8")
+        private.write_bytes(path, private.report_json)
+    else:
+        with open(path, "w") as f:
+            json.dump(payload, f, indent=2)
 
     return path
 
@@ -130,9 +138,12 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
 # ── Raw metadata (backwards compat) ─────────────────────────────────
 
 
-def write_raw_metadata(report: AuditReport, output_dir: Path) -> Path:
+def write_raw_metadata(
+    report: AuditReport, output_dir: Path, *, private: PrivateExport | None = None
+) -> Path:
     """Write raw_metadata.json for backwards compatibility."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if private is None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "raw_metadata.json"
 
     data = {
@@ -205,8 +216,11 @@ def write_raw_metadata(report: AuditReport, output_dir: Path) -> Path:
     if report.preflight_summary:
         data["preflight_summary"] = report.preflight_summary
 
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
+    if private is not None:
+        private.write_text(path, json.dumps(data, indent=2))
+    else:
+        with open(path, "w") as f:
+            json.dump(data, f, indent=2)
 
     return path
 
@@ -214,9 +228,12 @@ def write_raw_metadata(report: AuditReport, output_dir: Path) -> Path:
 # ── PCC Export ───────────────────────────────────────────────────────
 
 
-def write_pcc_export(report: AuditReport, output_dir: Path) -> Path:
+def write_pcc_export(
+    report: AuditReport, output_dir: Path, *, private: PrivateExport | None = None
+) -> Path:
     """Write PCC-compatible flat JSON array."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if private is None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "pcc-import", report.username, report.generated_at, "json"
     )
@@ -240,8 +257,11 @@ def write_pcc_export(report: AuditReport, output_dir: Path) -> Path:
             }
         )
 
-    with open(path, "w") as f:
-        json.dump(records, f, indent=2)
+    if private is not None:
+        private.write_text(path, json.dumps(records, indent=2))
+    else:
+        with open(path, "w") as f:
+            json.dump(records, f, indent=2)
 
     return path
 
@@ -255,9 +275,11 @@ def write_markdown_report(
     diff_data: dict | None = None,
     *,
     source_dir: Path | None = None,
+    private: PrivateExport | None = None,
 ) -> Path:
     """Write human-readable Markdown audit report."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if private is None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "md"
     )
@@ -2311,8 +2333,7 @@ def write_markdown_report(
         _write_reconciliation_section(lines, report)
 
     content = "\n".join(lines)
-    with open(path, "w") as f:
-        f.write(content)
+    write_export_text(path, content, private)
 
     return path
 

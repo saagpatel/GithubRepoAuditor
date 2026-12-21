@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from github_repo_auditor.report_exports import PrivateExport, write_export_text
 
 from github_repo_auditor.analyst_views import build_analyst_context
 from github_repo_auditor.report_enrichment import build_weekly_review_pack
@@ -42,6 +43,7 @@ def export_review_pack(
     output_dir: Path,
     *,
     source_dir: Path | None = None,
+    private: PrivateExport | None = None,
     diff_data: dict | None = None,
     portfolio_profile: str = "default",
     collection: str | None = None,
@@ -52,7 +54,8 @@ def export_review_pack(
         profile_name=portfolio_profile,
         collection_name=collection,
     )
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if private is None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     date = report_display_date(report_data.get("generated_at"))
     username = report_data.get("username", "unknown")
     review_pack_path = output_dir / f"review-pack-{username}-{date}.md"
@@ -642,5 +645,5 @@ def export_review_pack(
         for item in (risk_posture.get("top_elevated") or [])[:3]:
             _w(f"- **{item['repo']}**: {item['risk_summary']}")
 
-    review_pack_path.write_text("\n".join(lines))
+    write_export_text(review_pack_path, "\n".join(lines), private)
     return {"review_pack_path": review_pack_path}

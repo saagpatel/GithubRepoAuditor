@@ -4,6 +4,7 @@ import json
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from github_repo_auditor.report_exports import PrivateExport, write_export_text
 from typing import Any
 
 from github_repo_auditor.portfolio_automation import select_automation_candidates
@@ -541,13 +542,14 @@ def write_weekly_command_center_artifacts(
     username: str,
     generated_at: datetime,
     digest: dict[str, Any],
+    private: PrivateExport | None = None,
 ) -> tuple[Path, Path]:
     stamp = generated_at.date().isoformat()
     json_path = output_dir / f"weekly-command-center-{username}-{stamp}.json"
     markdown_path = output_dir / f"weekly-command-center-{username}-{stamp}.md"
     persisted_digest = _PERSISTED_WEEKLY_DIGEST
-    json_path.write_text(json.dumps(persisted_digest, indent=2))
-    markdown_path.write_text(_PERSISTED_WEEKLY_MARKDOWN)
+    write_export_text(json_path, json.dumps(persisted_digest, indent=2), private)
+    write_export_text(markdown_path, _PERSISTED_WEEKLY_MARKDOWN, private)
     return json_path, markdown_path
 
 

@@ -66,21 +66,22 @@ def run_control_center_mode(args: Any, parser: Any) -> None:
         report_path, normalized.get("generated_at")
     )
     username = normalized.get("username", args.username)
-    destination = saved_export_directory(
+    with saved_export_directory(
         output_dir, username, normalized.get("generated_at")
-    )
-    json_artifact, md_artifact, weekly_json, weekly_md, payload = (
-        write_control_center_artifacts(
-            normalized,
-            snapshot,
-            destination,
-            source_dir=output_dir,
-            username=username,
-            generated_at=artifact_generated_at,
-            report_reference=str(report_path),
-            diff_dict=diff_dict,
+    ) as private:
+        json_artifact, md_artifact, weekly_json, weekly_md, payload = (
+            write_control_center_artifacts(
+                normalized,
+                snapshot,
+                private.path if private else output_dir,
+                private=private,
+                source_dir=output_dir,
+                username=username,
+                generated_at=artifact_generated_at,
+                report_reference=str(report_path),
+                diff_dict=diff_dict,
+            )
         )
-    )
     weekly_digest = payload.get("weekly_command_center_digest_v1", {})
     source_freshness = weekly_digest.get("source_freshness", {})
     if source_freshness.get("status") and source_freshness.get("status") != "current":

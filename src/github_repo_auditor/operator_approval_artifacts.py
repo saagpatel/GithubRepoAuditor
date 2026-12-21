@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
+from github_repo_auditor.report_exports import PrivateExport, write_export_text
 
 from github_repo_auditor.approval_ledger import (
     load_approval_ledger_bundle,
     render_approval_center_markdown,
 )
 from github_repo_auditor.models import AuditReport
-from github_repo_auditor.report_exports import saved_export_directory
 from github_repo_auditor.operator_artifact_paths import (
     approval_center_paths,
     approval_receipt_paths,
@@ -24,6 +24,7 @@ def write_approval_center_artifacts(
     output_dir: Path,
     *,
     approval_view: str,
+    private: PrivateExport | None = None,
 ) -> tuple[Path, Path, dict]:
     report_data = report.to_dict()
     bundle = load_approval_ledger_bundle(
@@ -50,9 +51,7 @@ def write_approval_center_artifacts(
     }
     generated_at = report.generated_at
     username = report.username
-    destination = saved_export_directory(
-        output_dir, username, report_data.get("generated_at")
-    )
+    destination = private.path if private else output_dir
     json_path, md_path = approval_center_paths(destination, username, generated_at)
     payload = {
         "username": username,
@@ -69,8 +68,8 @@ def write_approval_center_artifacts(
         "top_blocked_approvals": bundle["top_blocked_approvals"],
         "operator_summary": report.operator_summary,
     }
-    json_path.write_text(json.dumps(payload, indent=2))
-    md_path.write_text(render_approval_center_markdown(payload))
+    write_export_text(json_path, json.dumps(payload, indent=2), private)
+    write_export_text(md_path, render_approval_center_markdown(payload), private)
     return json_path, md_path, payload
 
 

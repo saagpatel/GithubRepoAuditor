@@ -6,6 +6,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from github_repo_auditor.report_exports import PrivateExport, write_export_text
 
 from github_repo_auditor.cache import contains_sensitive_data
 from github_repo_auditor.cli_output import redact_sensitive_text
@@ -249,6 +250,7 @@ def write_control_center_artifacts(
     generated_at: datetime,
     report_reference: str,
     source_dir: Path | None = None,
+    private: PrivateExport | None = None,
     diff_dict: dict | None = None,
 ) -> tuple[Path, Path, Path, Path, dict]:
     if contains_sensitive_data(report_data) or contains_sensitive_data(snapshot):
@@ -311,6 +313,7 @@ def write_control_center_artifacts(
         username=username,
         generated_at=generated_at,
         digest=sanitized_weekly_digest,
+        private=private,
     )
     payload["weekly_command_center_reference"] = {
         "json_path": str(weekly_json),
@@ -323,7 +326,9 @@ def write_control_center_artifacts(
         username=username,
         generated_at=generated_at,
     )
-    json_path.write_text(json.dumps(persisted_payload, indent=2, sort_keys=True))
+    write_export_text(
+        json_path, json.dumps(persisted_payload, indent=2, sort_keys=True), private
+    )
     # The exact rendered value is redacted and rechecked immediately before persistence.
-    md_path.write_text(safe_rendered_markdown)
+    write_export_text(md_path, safe_rendered_markdown, private)
     return json_path, md_path, weekly_json, weekly_md, payload

@@ -15,6 +15,7 @@ from github_repo_auditor.operator_control_center_artifacts import (
     write_control_center_artifacts,
 )
 from github_repo_auditor.report_state import report_artifact_datetime
+from github_repo_auditor.report_exports import PrivateExport, saved_export_directory
 from github_repo_auditor.reporter import (
     write_json_report,
     write_markdown_report,
@@ -32,20 +33,36 @@ def refresh_shared_artifacts_from_report(
     args: Any,
     *,
     diff_dict: dict | None = None,
+    approval_view: str | None = None,
 ) -> dict[str, Path]:
+    with saved_export_directory(
+        output_dir, report.username, report.serialized_generated_at
+    ) as private:
+        return _refresh(report, output_dir, args, diff_dict, approval_view, private)
+
+
+def _refresh(
+    report: AuditReport,
+    source_dir: Path,
+    args: Any,
+    diff_dict: dict | None,
+    approval_view: str | None,
+    private: PrivateExport | None,
+) -> dict[str, Path]:
+    # All writes share one destination. Evidence stays in the original directory.
+    output_dir = private.path if private else source_dir
     approval_json, approval_md, _payload = write_approval_center_artifacts(
-        report, output_dir, approval_view=getattr(args, "approval_view", "all")
+        report,
+        source_dir,
+        approval_view=approval_view or getattr(args, "approval_view", "all"),
+        private=private,
     )
-    # The approval artifact selects the destination for the entire refresh.
-    # Always read portfolio evidence from the original directory.
-    source_dir = output_dir
-    output_dir = approval_json.parent
-    json_path = write_json_report(report, output_dir)
+    json_path = write_json_report(report, output_dir, private=private)
     write_markdown_report(
-        report, output_dir, diff_data=diff_dict, source_dir=source_dir
+        report, output_dir, diff_data=diff_dict, source_dir=source_dir, private=private
     )
-    write_pcc_export(report, output_dir)
-    write_raw_metadata(report, output_dir)
+    write_pcc_export(report, output_dir, private=private)
+    write_raw_metadata(report, output_dir, private=private)
     trend_data = load_trend_data()
     score_history = load_repo_score_history()
     export_excel(
@@ -60,11 +77,14 @@ def refresh_shared_artifacts_from_report(
         excel_mode=args.excel_mode,
         truth_dir=source_dir,
         reckoning_overlay=getattr(args, "reckoning_overlay", None),
+        report_json=private.report_json if private else None,
+        emit_workbook=private.write_bytes if private else None,
     )
     export_review_pack(
         report.to_dict(),
         output_dir,
         source_dir=source_dir,
+        private=private,
         diff_data=diff_dict,
         portfolio_profile=args.portfolio_profile,
         collection=args.collection,
@@ -75,6 +95,7 @@ def refresh_shared_artifacts_from_report(
         trend_data,
         score_history,
         source_dir=source_dir,
+        private=private,
         diff_data=diff_dict,
         portfolio_profile=args.portfolio_profile,
         collection=args.collection,
@@ -93,11 +114,12 @@ def refresh_shared_artifacts_from_report(
             generated_at=artifact_generated_at,
             report_reference=str(json_path),
             source_dir=source_dir,
+            private=private,
             diff_dict=diff_dict,
         )
     )
     report.operator_summary["control_center_reference"] = str(control_json)
-    if output_dir == source_dir:
+    if private is None:
         write_warehouse_snapshot(report, output_dir, json_path)
     return {
         "json_path": json_path,

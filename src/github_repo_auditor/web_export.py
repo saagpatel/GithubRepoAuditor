@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from html import escape
 from pathlib import Path
+from github_repo_auditor.report_exports import PrivateExport, write_export_text
 from urllib.parse import urlparse
 
 from github_repo_auditor.analyst_views import build_analyst_context
@@ -100,6 +101,7 @@ def export_html_dashboard(
     collection: str | None = None,
     *,
     source_dir: Path | None = None,
+    private: PrivateExport | None = None,
 ) -> dict:
     """Generate interactive HTML dashboard. Returns {html_path}."""
     # build_risk_lookup is the single source of truth for per-repo risk data; the
@@ -136,11 +138,12 @@ def export_html_dashboard(
         risk_posture=_risk_posture,
         risk_lookup=_risk_lookup,
     )
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if private is None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     date = report_display_date(report_data.get("generated_at"))
     username = report_data.get("username", "unknown")
     html_path = output_dir / f"dashboard-{username}-{date}.html"
-    html_path.write_text(html)
+    write_export_text(html_path, html, private)
     return {"html_path": html_path}
 
 

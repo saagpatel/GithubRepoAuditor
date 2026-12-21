@@ -7,6 +7,8 @@ import re
 import secrets
 import stat
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -46,12 +48,86 @@ def _trusted_directory(fd: int, path: Path, *, parent: bool) -> None:
         require_private_access(fd, directory=True, parent=parent)
 
 
+class PrivateExport:
+    """One checked output directory. Its descriptor belongs to the enclosing refresh."""
+
+    def __init__(self, path: Path, parent: int, directory: int):
+        self.path = path
+        self._parent = parent
+        self._directory = directory
+        self.report_json: bytes | None = None
+
+    def verify(self) -> None:
+        _trusted_directory(self._parent, self.path.parent, parent=True)
+        _trusted_directory(self._directory, self.path, parent=False)
+
+    def close(self) -> None:
+        self._directory = self._parent = -1
+
+    def write_bytes(self, path: Path, content: bytes) -> None:
+        if path.parent != self.path or path.name in {"", ".", ".."}:
+            raise ValueError("Expected one file in the selected export directory.")
+        self.verify()
+        fd = os.open(
+            path.name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=self._directory,
+        )
+        try:
+
+            def verify_file() -> None:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or info.st_nlink != 1
+                    or info.st_mode & 0o077
+                    or not os.path.samestat(
+                        info,
+                        os.stat(
+                            path.name, dir_fd=self._directory, follow_symlinks=False
+                        ),
+                    )
+                ):
+                    raise OSError(
+                        "Private export file identity or permissions changed."
+                    )
+                if sys.platform == "darwin":
+                    require_private_access(fd, directory=False)
+
+            verify_file()
+            pending = memoryview(content)
+            while pending:
+                written = os.write(fd, pending)
+                if written <= 0:
+                    raise OSError("Incomplete private export.")
+                pending = pending[written:]
+            os.fsync(fd)
+            verify_file()
+            self.verify()
+        finally:
+            os.close(fd)
+
+    def write_text(self, path: Path, text: str) -> None:
+        self.write_bytes(path, text.encode("utf-8"))
+
+
+def write_export_text(path: Path, text: str, private: PrivateExport | None) -> None:
+    if private is None:
+        path.write_text(text)
+    else:
+        private.write_text(path, text)
+
+
+@contextmanager
 def saved_export_directory(
     output_dir: Path, username: str, source_clock: object
-) -> Path:
+) -> Iterator[PrivateExport | None]:
     """Use a new owner-only folder per undated refresh. Never reuse a fallback date."""
     if source_datetime(source_clock) is not None:
-        return output_dir
+        yield None
+        return
     if sys.platform not in {"darwin", "linux"}:
         raise OSError("Unsupported private report export filesystem.")
     if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
@@ -65,9 +141,13 @@ def saved_export_directory(
         os.mkdir(name, mode=0o700, dir_fd=parent)
         child = os.open(name, flags, dir_fd=parent)
         try:
-            _trusted_directory(child, path, parent=False)
-            _trusted_directory(parent, output_dir, parent=True)
-            return path
+            private = PrivateExport(path, parent, child)
+            try:
+                private.verify()
+                yield private
+                private.verify()
+            finally:
+                private.close()
         finally:
             os.close(child)
     finally:

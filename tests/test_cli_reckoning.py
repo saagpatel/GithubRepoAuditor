@@ -130,6 +130,7 @@ def test_shared_artifact_refresh_passes_overlay_to_workbook(
     report = SimpleNamespace(
         username="fixture-user",
         generated_at=datetime(2026, 10, 12, tzinfo=timezone.utc),
+        serialized_generated_at="2026-10-12T00:00:00+00:00",
         operator_summary={},
         operator_queue=[],
         to_dict=lambda: {},

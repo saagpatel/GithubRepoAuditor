@@ -772,7 +772,10 @@ def test_main_approval_center_writes_artifacts_without_apply(
     approval_json = tmp_path / "approval-center-testuser-2026-03-29.json"
     approval_md = tmp_path / "approval-center-testuser-2026-03-29.md"
 
-    def _write_approval_center_artifacts(report_arg, output_dir, *, approval_view):
+    def _write_approval_center_artifacts(
+        report_arg, output_dir, *, approval_view, private=None
+    ):
+        assert private is None
         assert report_arg.username == "testuser"
         assert output_dir == tmp_path
         assert approval_view == "all"
@@ -1273,24 +1276,16 @@ def test_main_approve_governance_captures_local_approval(
     def _save_approval_record(_output_dir, record):
         saved["record"] = record
 
-    def _write_approval_center_artifacts(report_arg, output_dir, *, approval_view):
+    def _refresh_shared(report_arg, output_dir, _args, *, diff_dict, approval_view):
         assert report_arg.username == "testuser"
         assert output_dir == tmp_path
         assert approval_view == "all"
         approval_json.write_text("{}")
         approval_md.write_text("# approval\n")
-        return (
-            approval_json,
-            approval_md,
-            {
-                "approval_workflow_summary": {
-                    "summary": "Approval workflow refreshed."
-                },
-                "next_approval_review": {
-                    "summary": "No urgent follow-up review is due."
-                },
-            },
-        )
+        return {
+            "approval_center_json": approval_json,
+            "approval_center_md": approval_md,
+        }
 
     monkeypatch.setattr(cli, "build_parser", lambda: FakeParser(args))
     monkeypatch.setattr(
@@ -1307,11 +1302,11 @@ def test_main_approve_governance_captures_local_approval(
     )
     monkeypatch.setattr(
         "github_repo_auditor.app.approval_center.refresh_shared_artifacts_from_report",
-        lambda *_a, **_k: {},
+        _refresh_shared,
     )
     monkeypatch.setattr(
         "github_repo_auditor.app.approval_center.write_approval_center_artifacts",
-        _write_approval_center_artifacts,
+        lambda *_a, **_kw: pytest.fail("Approval artifacts must be written only once"),
     )
     monkeypatch.setattr(
         "github_repo_auditor.app.approval_center.load_approval_ledger_bundle",
