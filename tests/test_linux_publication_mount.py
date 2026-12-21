@@ -63,6 +63,28 @@ def test_abi_parsers_require_complete_identity():
             mount._parse_statmount(data)
 
 
+def _simulate_pointer_width(monkeypatch, width):
+    # Keep the real ctypes module intact for pytest and the synthetic buffers.
+    proxy = SimpleNamespace(**vars(ctypes))
+
+    def sizeof(value):
+        return width if value is ctypes.c_void_p else ctypes.sizeof(value)
+
+    proxy.sizeof = sizeof
+    monkeypatch.setattr(mount, "ctypes", proxy)
+
+
+@pytest.mark.parametrize("mountpoint", [b"/carriage\rreturn", b"/vertical\vtab"])
+def test_mountinfo_preserves_literal_control_bytes_in_mountpoints(mountpoint):
+    row = b"72 1 8:1 / " + mountpoint + b" rw - ext4 fixture rw\n"
+    assert mount._mount_is_local(
+        b"mnt_id: 72\n", row, b"8:1", filesystem_type=b"ext4", writable=True
+    )
+    assert not mount._mount_is_local(
+        b"mnt_id: 73\n", row, b"8:1", filesystem_type=b"ext4", writable=True
+    )
+
+
 class SyntheticCall:
     def __init__(self, implementation):
         self.implementation = implementation
@@ -72,6 +94,7 @@ class SyntheticCall:
 
 
 def test_query_uses_held_fd_and_checks_returned_identity(monkeypatch):
+    _simulate_pointer_width(monkeypatch, 8)
     calls = []
 
     def statx(fd, path, flags, mask, output):
@@ -126,6 +149,7 @@ def test_query_uses_held_fd_and_checks_returned_identity(monkeypatch):
 
 
 def test_query_fails_closed_on_unsupported_abi_or_syscall(monkeypatch):
+    _simulate_pointer_width(monkeypatch, 8)
     monkeypatch.setattr(mount, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(
         mount, "platform", SimpleNamespace(machine=lambda: "unsupported")
@@ -140,6 +164,15 @@ def test_query_fails_closed_on_unsupported_abi_or_syscall(monkeypatch):
     monkeypatch.setattr(mount.ctypes, "CDLL", lambda *args, **kwargs: libc)
     with pytest.raises(OSError, match="unique mount identity"):
         mount._query_mount(42)
+
+
+def test_query_rejects_32_bit_pointer_width(monkeypatch):
+    _simulate_pointer_width(monkeypatch, 4)
+    monkeypatch.setattr(mount, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(mount, "platform", SimpleNamespace(machine=lambda: "x86_64"))
+    with pytest.raises(OSError) as error:
+        mount._query_mount(42)
+    assert error.value.errno == errno.ENOTSUP
 
 
 def _native_mount_or_skip(fd):
