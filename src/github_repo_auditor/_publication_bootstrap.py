@@ -19,29 +19,8 @@ def _metadata_read(event_args, caller):
         or options.get("shell") is not False
     ):
         return False
-    executable, command, _, _ = event_args
-    if executable != "git" or type(command) is not list or command[:1] != ["git"]:
-        return False
-    i = 2 if command[1:2] == ["--no-optional-locks"] else 1
-    if command[i : i + 1] != ["-C"] or len(command) < i + 3 or not command[i + 1]:
-        return False
-    query = tuple(command[i + 2 :])
-    if query[:2] == ("rev-parse", "--verify") and len(query) == 3:
-        return type(query[2]) is str and bool(query[2]) and not query[2].startswith("-")
-    return query in (
-        ("rev-parse", "--is-bare-repository", "--absolute-git-dir"),
-        ("rev-parse", "--is-bare-repository"),
-        ("rev-parse", "--path-format=absolute", "--git-common-dir"),
-        ("rev-parse", "HEAD"),
-        ("symbolic-ref", "--short", "HEAD"),
-        ("symbolic-ref", "--short", "refs/remotes/origin/HEAD"),
-        ("branch", "--show-current"),
-        ("worktree", "list", "--porcelain"),
-        ("log", "-1", "--format=%cI"),
-        ("status", "--porcelain", "--untracked-files=all"),
-        ("remote", "-v"),
-        ("remote", "get-url", "origin"),
-    )
+    metadata = sys.modules.get("github_repo_auditor.publication_git")
+    return metadata is not None and metadata.authorized_probe(event_args)
 
 
 def _deny_process_creation(event, args):

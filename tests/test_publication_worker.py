@@ -21,6 +21,7 @@ def package(tmp_path):
     (package / "__init__.py").write_text("")
     for name in (
         "publication_worker.py",
+        "publication_git.py",
         "_publication_bootstrap.py",
         "publication_directories.py",
     ):
@@ -142,6 +143,9 @@ def test_process_launch_denied_while_directory_locked(package, tmp_path):
     directory = tmp_path / "output"
     directory.mkdir()
     marker = tmp_path / "child-ran"
+    wrapper = tmp_path / "git"
+    wrapper.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 0\n')
+    wrapper.chmod(0o700)
     (package / "publication_transaction.py").write_text(
         textwrap.dedent(f"""
             from pathlib import Path
@@ -153,7 +157,10 @@ def test_process_launch_denied_while_directory_locked(package, tmp_path):
                 directory = Path({str(directory)!r})
                 with locked_publication_directories([directory], recovery_directory=directory):
                     query = ["git", "-C", str(directory), "rev-parse", "--is-bare-repository"]
+                    from .publication_git import run_metadata, _system_git
                     for command, options in [
+                        (query, {{}}),
+                        ([_system_git(), *query[1:]], {{}}),
                         ([sys.executable, "-c", "pass"], {{}}),
                         (query, {{"preexec_fn": lambda: Path({str(marker)!r}).touch()}}),
                         (query, {{"close_fds": False}}),
@@ -167,7 +174,7 @@ def test_process_launch_denied_while_directory_locked(package, tmp_path):
                             raise AssertionError("process launch allowed")
                     # This synthetic directory is not a repository. The probe
                     # must be allowed to finish normally and report that fact.
-                    result = subprocess.run(query, capture_output=True, timeout=5, check=False)
+                    result = run_metadata(query, capture_output=True, timeout=5, check=False)
                     assert result.returncode != 0
                 return b"denied"
         """)
@@ -178,6 +185,7 @@ def test_process_launch_denied_while_directory_locked(package, tmp_path):
         from github_repo_auditor.publication_worker import invoke
         assert invoke(b"test") == b"denied"
         """,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
     )
     assert not marker.exists()
 
