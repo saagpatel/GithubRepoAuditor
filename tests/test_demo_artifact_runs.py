@@ -328,3 +328,24 @@ def test_detected_junction_is_refused_before_creating_a_run(tmp_path, monkeypatc
         with pytest.raises(ValueError, match="redirected"):
             demo.main()
         assert not list(target.iterdir())
+
+
+def test_dashboard_displays_only_verified_numeric_alert_totals():
+    from github_repo_auditor.web_export import _security_overview_section
+
+    def render(alerts):
+        return _security_overview_section({"security_posture": {"open_alerts": alerts}})
+
+    assert 'class="lens-score">5</div>' in render(
+        {"code_scanning": 2, "secret_scanning": 3}
+    )
+    for invalid in (
+        {"code_scanning": "example-", "secret_scanning": "private-text"},
+        {"code_scanning": 1, "secret_scanning": True},
+        {"code_scanning": -1, "secret_scanning": 3},
+        {"code_scanning": 2},
+        None,
+    ):
+        html = render(invalid)
+        assert "private-text" not in html
+        assert 'class="lens-score">Unknown</div>' in html

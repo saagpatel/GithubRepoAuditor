@@ -912,6 +912,19 @@ def _lens_summary_section(report_data: dict) -> str:
     </div>"""
 
 
+def _combined_open_alerts(alerts: object) -> str:
+    """Display only the total of two known counts, never raw provider values."""
+    if not isinstance(alerts, dict):
+        return "Unknown"
+    counts = []
+    for provider in ("code_scanning", "secret_scanning"):
+        value = alerts.get(provider)
+        if type(value) is not int or value < 0:
+            return "Unknown"
+        counts.append(value)
+    return str(sum(counts))
+
+
 def _security_overview_section(report_data: dict) -> str:
     posture = report_data.get("security_posture", {})
     coverage = posture.get("provider_coverage", {})
@@ -939,7 +952,7 @@ def _security_overview_section(report_data: dict) -> str:
         </div>
         <div class="lens-card">
           <div class="kpi-label">Open Alerts</div>
-          <div class="lens-score">{alerts.get("code_scanning", 0) + alerts.get("secret_scanning", 0)}</div>
+          <div class="lens-score">{_combined_open_alerts(alerts)}</div>
           <div class="lens-text">Combined code and secret scanning alerts.</div>
         </div>
       </div>
