@@ -247,6 +247,8 @@ class SecurityFields:
     code_scanning_critical: int | None = None
     code_scanning_high: int | None = None
     secret_scanning_open: int | None = None
+    # A snapshot-only discriminator. It never supplies receipt authority.
+    unattested_normalized: bool = False
 
     @property
     def open_high_critical(self) -> int:
@@ -260,6 +262,8 @@ class SecurityFields:
 
     def to_dict(self) -> dict[str, Any]:
         data = dataclasses.asdict(self)
+        if self.unattested_normalized is False:
+            data.pop("unattested_normalized")
         data["open_high_critical"] = self.open_high_critical
         return data
 

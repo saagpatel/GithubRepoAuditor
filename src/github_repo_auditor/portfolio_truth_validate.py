@@ -986,27 +986,16 @@ def _validate_security_fields(
         or security.source_produced_at
         or security.receipt_state in {"fresh", "stale"}
     )
+    # Never reinterpret a malformed legacy envelope as a normalized overlay.
+    if type(security.unattested_normalized) is not bool or (
+        has_receipt_evidence and security.unattested_normalized
+    ):
+        raise ValueError(f"Invalid security overlay discriminator for {project_key}.")
     if not has_receipt_evidence:
-        if providers:
-            legacy_keys = {
-                "state",
-                "observed_at",
-                "http_status",
-                "reason",
-                "etag",
-                "last_modified",
-                "pagination_complete",
-                "counts",
-            }
-            if all(
-                isinstance(entry, Mapping)
-                and set(entry) == legacy_keys
-                and entry.get("reason") == "legacy_ghas_entry"
-                for entry in providers.values()
-            ):
-                _validate_legacy_security_fields(security, project_key)
-            else:
-                _validate_unattested_normalized_security_fields(security, project_key)
+        if security.unattested_normalized:
+            _validate_unattested_normalized_security_fields(security, project_key)
+        elif providers:
+            _validate_legacy_security_fields(security, project_key)
         else:
             _validate_unattested_security_fields(security, project_key)
         return
@@ -1145,7 +1134,8 @@ def _validate_unattested_normalized_security_fields(
                 if states[name] == "observed"
                 else None
             )
-            if getattr(security, f"{name}_{key}") != expected:
+            actual = getattr(security, f"{name}_{key}")
+            if type(actual) is not type(expected) or actual != expected:
                 raise ValueError(
                     f"Unattested normalized security count for {project_key}/{name}/{key} differs."
                 )

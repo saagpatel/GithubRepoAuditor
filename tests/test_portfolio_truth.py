@@ -3022,7 +3022,22 @@ def test_unattested_normalized_snapshot_rejects_count_mismatch(
     project = next(
         p for p in payload["projects"] if p["identity"]["display_name"] == "Alpha"
     )
-    project["security"]["secret_scanning_open"] = 0
+    security = project["security"]
+    assert security.pop("unattested_normalized") is True
+    with pytest.raises(ValueError, match="Legacy security provider"):
+        validate_truth_snapshot(_snapshot_from_payload(payload))
+    for invalid in (1, "true", None):
+        security["unattested_normalized"] = invalid
+        with pytest.raises(
+            ValueError, match="unattested_normalized has an invalid runtime type"
+        ):
+            validate_truth_snapshot(_snapshot_from_payload(payload))
+    security["unattested_normalized"] = True
+    security["receipt_state"] = "fresh"
+    with pytest.raises(ValueError, match="discriminator"):
+        validate_truth_snapshot(_snapshot_from_payload(payload))
+    security["receipt_state"] = "unknown"
+    security["secret_scanning_open"] = 0
     with pytest.raises(ValueError, match="count.*differs"):
         validate_truth_snapshot(_snapshot_from_payload(payload))
 

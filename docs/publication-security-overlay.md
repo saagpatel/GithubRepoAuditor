@@ -34,7 +34,9 @@ loader remains responsible for authorization and freshness.
 Partial normalized overlays retain their supplied provider evidence in the
 snapshot. Omitted providers remain unknown and do not imply zero findings.
 Without receipt provenance, these overlays cannot establish fresh coverage
-for security admission.
+for security admission. Only serialized snapshots use the
+`unattested_normalized` flag to identify this format. The worker rejects
+that flag in input rows. Receipt-backed and legacy snapshots omit it.
 
 The worker accepts only the following fields in a normalized provider.
 

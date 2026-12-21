@@ -1421,6 +1421,12 @@ def _build_security_fields(ghas_entry: dict[str, Any] | None) -> SecurityFields:
         code_scanning_critical=_count("code_scanning", "critical"),
         code_scanning_high=_count("code_scanning", "high"),
         secret_scanning_open=_count("secret_scanning", "open"),
+        unattested_normalized=(
+            isinstance(raw_providers, dict)
+            and receipt_state == "unknown"
+            and not ghas_entry.get("receipt_schema_version")
+            and not ghas_entry.get("source_produced_at")
+        ),
     )
 
 
