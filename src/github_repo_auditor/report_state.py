@@ -87,8 +87,11 @@ def report_from_dict(data: dict) -> AuditReport:
         else None
     )
     summary = data.get("summary", {})
+    source_clock = data.get("generated_at")
     try:
-        presentation_time = parse_iso_datetime(data.get("generated_at"))
+        presentation_time = (
+            parse_iso_datetime(source_clock) if isinstance(source_clock, str) else None
+        )
     except (TypeError, ValueError, OverflowError):
         presentation_time = None
     return AuditReport(
@@ -96,7 +99,7 @@ def report_from_dict(data: dict) -> AuditReport:
         # This fallback is for the datetime-typed presentation model only.
         # The original value remains the serialized source clock.
         generated_at=presentation_time or datetime(1970, 1, 1, tzinfo=timezone.utc),
-        _source_clock=(data.get("generated_at"),),
+        _source_clock=(source_clock,),
         total_repos=data.get("total_repos", 0),
         repos_audited=data.get("repos_audited", 0),
         tier_distribution=data.get("tier_distribution", {}),

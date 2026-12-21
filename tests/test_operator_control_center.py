@@ -9845,7 +9845,7 @@ def test_acknowledgment_filter_drops_review_target_when_repo_fully_acknowledged(
     assert [t["repo"] for t in data["review_targets"]] == ["RepoB"]
 
 
-@pytest.mark.parametrize("clock_kind", ["valid", "unknown-offset", "invalid"])
+@pytest.mark.parametrize("clock_kind", ["valid", "unknown-offset", "invalid", "non-string"])
 def test_reopened_report_preserves_security_clock_and_renders_artifacts(
     tmp_path, receipt_backed_truth, monkeypatch, clock_kind
 ):
@@ -9862,10 +9862,14 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
         clock = clock.replace("+00:00", "-00:00")
     elif clock_kind == "invalid":
         clock = "invalid"
+    elif clock_kind == "non-string":
+        clock = 1
 
     metadata = {
         "name": "RepoC",
         "full_name": "user/RepoC",
+        "html_url": "https://github.com/user/RepoC",
+        "clone_url": "https://github.com/user/RepoC.git",
         "private": False,
         "fork": False,
         "archived": False,
@@ -9887,7 +9891,12 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
             }
         ],
         review_targets=[
-            {"repo": "RepoC", "reason": "security_posture changed.", "severity": 1.0}
+            {
+                "repo": "RepoC",
+                "reason": "Security changed.",
+                "severity": 1.0,
+                "recommended_next_step": "Review security.",
+            }
         ],
     )
     report_path = tmp_path / "audit-report-2026-08-04.json"

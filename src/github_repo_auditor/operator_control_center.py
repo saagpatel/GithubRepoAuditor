@@ -235,6 +235,10 @@ def build_operator_snapshot(
     evaluation_time: datetime | None = None,
 ) -> dict:
     queue: list[dict] = []
+    # Presentation and history expect a string. An empty timestamp grants
+    # no clearance and leaves the original report untouched.
+    if not isinstance(report_data.get("generated_at"), str):
+        report_data = {**report_data, "generated_at": ""}
     age_reference = _parse_report_datetime(
         report_data.get("generated_at")
     ) or datetime.now(timezone.utc)
