@@ -54,7 +54,7 @@ def authorized_probe(args: tuple) -> bool:
     if expected is None:
         return False
     executable, command, cwd, env = args
-    if type(command) is not list or type(env) is not dict or cwd is not None:
+    if type(command) is not list or type(env) is not dict or cwd != "/":
         return False
     if (executable, tuple(command), tuple(sorted(env.items()))) != expected:
         return False
@@ -156,6 +156,10 @@ def _invoke(
     try:
         return subprocess.run(
             command,
+            # Git receives the absolute checkout via -C. Pin the initial
+            # directory too. This keeps CPython on its single audited Popen
+            # path even where close_fds is supported by posix_spawn.
+            cwd="/",
             env=env,
             capture_output=True,
             text=True,

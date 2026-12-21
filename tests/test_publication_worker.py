@@ -161,6 +161,7 @@ def test_process_launch_denied_while_directory_locked(package, tmp_path):
                     for command, options in [
                         (query, {{}}),
                         ([_system_git(), *query[1:]], {{}}),
+                        ([_system_git(), *query[1:]], {{"cwd": "/"}}),
                         ([sys.executable, "-c", "pass"], {{}}),
                         (query, {{"preexec_fn": lambda: Path({str(marker)!r}).touch()}}),
                         (query, {{"close_fds": False}}),
@@ -174,6 +175,13 @@ def test_process_launch_denied_while_directory_locked(package, tmp_path):
                             raise AssertionError("process launch allowed")
                     # This synthetic directory is not a repository. The probe
                     # must be allowed to finish normally and report that fact.
+                    # Exercise platforms where close_fds still allows
+                    # posix_spawn, which remains forbidden in this worker.
+                    def unexpected_spawn(*args, **kwargs):
+                        raise AssertionError("unexpected secondary spawn")
+                    subprocess.Popen._posix_spawn = unexpected_spawn
+                    subprocess._USE_POSIX_SPAWN = True
+                    subprocess._HAVE_POSIX_SPAWN_CLOSEFROM = True
                     result = run_metadata(query, capture_output=True, timeout=5, check=False)
                     assert result.returncode != 0
                 return b"denied"
