@@ -78,9 +78,16 @@ def _legacy(provider: str, entry: object) -> None:
     _require(type(entry) is dict, "legacy provider")
     if "available" in entry:
         _require(type(entry["available"]) is bool, "legacy availability")
-    for key in _COUNT_KEYS[provider]:
-        if key in entry:
-            _count(entry[key])
+    # Reconciliation also copies additional integer-valued buckets.
+    for key, value in entry.items():
+        if key == "available":
+            continue
+        if key in _COUNT_KEYS[provider] or type(value) is int or type(value) is bool:
+            _count(value)
+            _require(
+                value == 0 or entry.get("available") is True,
+                "positive count without availability",
+            )
 
 
 def _normalized(provider: str, entry: object) -> None:
@@ -99,8 +106,8 @@ def _normalized(provider: str, entry: object) -> None:
     if "pagination_complete" in entry:
         complete = entry["pagination_complete"]
         _require(type(complete) is bool, "pagination flag")
-        if state == "observed":
-            _require(complete is True, "observed pagination")
+    if state == "observed":
+        _require(entry.get("pagination_complete") is True, "observed pagination")
     if "completed" in entry:
         _require(
             type(entry["completed"]) is bool
@@ -129,6 +136,7 @@ def validate_security_overlay(row: object) -> None:
     _require(type(row) is dict, "row")
     _json_native(row, 0, set(), set())
     if "providers" in row:
+        _require(_COUNT_KEYS.keys().isdisjoint(row), "mixed provider formats")
         providers = row["providers"]
         _require(type(providers) is dict, "providers")
         for provider, entry in providers.items():

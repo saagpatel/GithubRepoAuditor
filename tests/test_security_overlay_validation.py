@@ -177,3 +177,38 @@ def test_receipt_generated_providers_preserve_reconciled_counts():
         assert fields.dependabot_high == 3
         assert fields.code_scanning_high == 2
         assert fields.secret_scanning_open == 1
+
+
+def test_observed_provider_requires_explicit_complete_pagination():
+    provider = observed()
+    del provider["pagination_complete"]
+    with pytest.raises(ValueError, match="pagination"):
+        validate_security_overlay({"providers": {"dependabot": provider}})
+
+
+def test_legacy_secret_count_cannot_be_hidden_by_normalized_provider():
+    normalized = {
+        "state": "observed",
+        "counts": {"open": 0},
+        "pagination_complete": True,
+    }
+    row = {
+        "providers": {"secret_scanning": normalized},
+        "secret_scanning": {"available": True, "open": 4},
+    }
+    with pytest.raises(ValueError, match="mixed"):
+        validate_security_overlay(row)
+
+
+@pytest.mark.parametrize("availability", [{}, {"available": False}])
+@pytest.mark.parametrize("key", ["open", "total"])
+def test_legacy_positive_count_requires_availability(availability, key):
+    with pytest.raises(ValueError, match="availability"):
+        validate_security_overlay({"secret_scanning": {**availability, key: 2}})
+    validate_security_overlay({"secret_scanning": {**availability, key: 0}})
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_legacy_additional_bucket_cannot_be_boolean(value):
+    with pytest.raises(ValueError, match="count"):
+        validate_security_overlay({"dependabot": {"available": True, "total": value}})
