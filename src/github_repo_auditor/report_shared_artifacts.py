@@ -15,7 +15,6 @@ from github_repo_auditor.operator_control_center_artifacts import (
     write_control_center_artifacts,
 )
 from github_repo_auditor.report_state import report_artifact_datetime
-from github_repo_auditor.report_display import report_display_date
 from github_repo_auditor.reporter import (
     write_json_report,
     write_markdown_report,
@@ -46,7 +45,7 @@ def refresh_shared_artifacts_from_report(
     export_excel(
         json_path,
         output_dir
-        / f"audit-dashboard-{report.username}-{report_display_date(report.serialized_generated_at)}.xlsx",
+        / f"audit-dashboard-{report.username}-{report.generated_at.strftime('%Y-%m-%d')}.xlsx",
         trend_data=trend_data,
         diff_data=diff_dict,
         score_history=score_history,
