@@ -36,9 +36,13 @@ def _security_overview(projects: list[PortfolioTruthProject]) -> dict[str, int]:
     total_critical = total_high = total_secrets = 0
     for project in projects:
         security = project.security
-        if not (security.cohort_member or security.alerts_available):
-            continue
         admission = derive_security_admission(security.to_dict())
+        if not (
+            security.cohort_member
+            or security.alerts_available
+            or admission.has_findings
+        ):
+            continue
         scanned += int(admission.evidence_complete)
         unadmitted += int(not admission.evidence_complete)
         total_critical += admission.total_open_critical
@@ -63,8 +67,6 @@ def _security_attention_items(
     """Repos carrying admitted blocking findings, critical/secrets first."""
     flagged = []
     for project in projects:
-        if not (project.security.cohort_member or project.security.alerts_available):
-            continue
         admission = derive_security_admission(project.security.to_dict())
         if admission.has_findings:
             flagged.append((project, admission))
@@ -496,10 +498,7 @@ def _default_section_note(marker: str, projects: list[PortfolioTruthProject]) ->
 def _security_note_flag(project: PortfolioTruthProject) -> str:
     """Pipe-free marker for one repo with admitted blocking findings."""
     admission = derive_security_admission(project.security.to_dict())
-    if (
-        not (project.security.cohort_member or project.security.alerts_available)
-        or not admission.has_findings
-    ):
+    if not admission.has_findings:
         return ""
     return (
         f"[security: {admission.total_open_critical} critical / "

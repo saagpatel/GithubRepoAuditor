@@ -169,7 +169,9 @@ def test_receipt_generated_providers_preserve_reconciled_counts():
         )
         for name, values in counts.items()
     }
-    normalized = {"receipt_state": "fresh", "providers": providers}
+    normalized = {"providers": providers}
+    with pytest.raises(ValueError, match="incomplete receipt"):
+        validate_security_overlay({**normalized, "receipt_state": "fresh"})
     legacy = {name: {"available": True, **values} for name, values in counts.items()}
     for row in (normalized, legacy):
         validate_security_overlay(row)
@@ -636,7 +638,9 @@ def test_stale_receipt_cannot_claim_current_repository_state(state):
     else:
         with pytest.raises(ValueError, match="stale receipt"):
             validate_security_overlay(row)
-        validate_security_overlay({**row, "receipt_state": "fresh"})
+        with pytest.raises(ValueError, match="incomplete receipt"):
+            validate_security_overlay({**row, "receipt_state": "fresh"})
+        validate_security_overlay({"repository": repository})
 
 
 @pytest.mark.parametrize("state", ["observed", "partial"])

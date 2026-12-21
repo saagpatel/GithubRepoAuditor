@@ -3470,7 +3470,7 @@ def test_receipt_partial_provider_coverage_emits_explicit_denominators(
         "source": "github-graphql-default-branch-head-v1",
         "state": "transient_error",
         "reason_code": "transient_error",
-        "reason": "GitHub GraphQL request failed",
+        "reason": "network_error",
         "observed_at": now.isoformat(),
         "default_branch": None,
         "head_sha": None,

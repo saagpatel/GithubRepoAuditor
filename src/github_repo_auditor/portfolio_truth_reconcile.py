@@ -956,6 +956,35 @@ def build_materialization_context(
     )
 
 
+def _prior_overlay(entry: dict) -> dict:
+    """Prior validated snapshots include projections absent from worker input."""
+    derived = {
+        "alerts_available",
+        "coverage_state",
+        "open_high_critical",
+        "dependabot_high",
+        "dependabot_critical",
+        "dependabot_medium",
+        "dependabot_low",
+        "secret_scanning_open",
+        "code_scanning_critical",
+        "code_scanning_high",
+    }
+    if not derived.intersection(entry):
+        return entry
+    row = {key: value for key, value in entry.items() if key not in derived}
+    validate_security_overlay(row)
+    expected = _build_security_fields(row).to_dict()
+    if not has_receipt(row) or any(
+        key not in entry
+        or type(entry[key]) is not type(expected[key])
+        or entry[key] != expected[key]
+        for key in derived
+    ):
+        raise ValueError("Prior security projection differs from its receipt.")
+    return row
+
+
 def derive_candidate_cohort(
     context: MaterializationContext,
     *,
@@ -979,7 +1008,10 @@ def derive_candidate_cohort(
         if status.get("source") == "github_api" and status.get("archived") is False
     }
     projects = context.materialize_projects(
-        prior_security_alerts_by_name,
+        {
+            name: _prior_overlay(entry)
+            for name, entry in (prior_security_alerts_by_name or {}).items()
+        },
         repo_status_lookup=candidate_repo_status_by_name,
         retain_prior_members=frozenset(prior_security_cohort_repositories or ()),
     )
