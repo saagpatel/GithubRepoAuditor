@@ -59,26 +59,18 @@ class PublicationDirectories:
 
 
 @contextmanager
-def _open_directory(path: Path | str, *, dir_fd: int | None = None) -> Iterator[int]:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)
-    try:
-        yield fd
-    finally:
-        os.close(fd)
-
-
-@contextmanager
 def locked_publication_directories(
     paths: Iterable[Path], *, recovery_directory: Path
 ) -> Iterator[PublicationDirectories]:
     """Bind each spelling and lock each directory identity once, in order."""
-    with ExitStack() as resources:
+    cwd_fd = None
+    opened = []
+    try:
         # Capture before consuming paths. Absolute inputs do not require a cwd.
-        cwd_fd = None
         cwd = None
         cwd_error = None
         try:
-            cwd_fd = resources.enter_context(_open_directory("."))
+            cwd_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
             cwd = Path.cwd()
             if not os.path.samestat(os.fstat(cwd_fd), cwd.stat()):
                 raise OSError("Working directory changed while binding.")
@@ -93,7 +85,8 @@ def locked_publication_directories(
             try:
                 if not path.is_absolute() and cwd_error is not None:
                     raise cwd_error
-                fd = resources.enter_context(_open_directory(path, dir_fd=cwd_fd))
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY, dir_fd=cwd_fd)
+                opened.append(fd)
                 info = os.fstat(fd)
                 identity = (info.st_dev, info.st_ino)
                 label = path if path.is_absolute() else cwd / path
@@ -108,15 +101,30 @@ def locked_publication_directories(
                 by_identity.setdefault(identity, bound)
             except OSError as exc:
                 raise PublicationDirectoryError(path, exc) from exc
-        for identity in sorted(by_identity):
-            bound = by_identity[identity]
+        with ExitStack() as locks:
+            for identity in sorted(by_identity):
+                bound = by_identity[identity]
+                try:
+                    fcntl.flock(bound.fd, fcntl.LOCK_EX)
+                except OSError as exc:
+                    raise PublicationDirectoryError(bound.path, exc) from exc
+                locks.callback(fcntl.flock, bound.fd, fcntl.LOCK_UN)
+            directories = PublicationDirectories(bindings, recovery_directory)
             try:
-                fcntl.flock(bound.fd, fcntl.LOCK_EX)
-            except OSError as exc:
-                raise PublicationDirectoryError(bound.path, exc) from exc
-            resources.callback(fcntl.flock, bound.fd, fcntl.LOCK_UN)
-        directories = PublicationDirectories(bindings, recovery_directory)
+                yield directories
+            finally:
+                directories._active = False
+    finally:
         try:
-            yield directories
+            close_error = None
+            for fd in reversed(opened):
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    if close_error is None:
+                        close_error = exc
+            if close_error is not None:
+                raise close_error
         finally:
-            directories._active = False
+            if cwd_fd is not None:
+                os.close(cwd_fd)
