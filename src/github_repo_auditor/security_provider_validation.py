@@ -147,8 +147,16 @@ def _status_domain(state: str, entry: dict):
             yield code, f"{prefix}{code}", "failed"
 
 
+def _has_response_headers(entry: dict) -> bool:
+    return entry.get("etag") is not None or entry.get("last_modified") is not None
+
+
 def _matches_response(provider: str, state: str, entry: dict) -> bool:
+    # A partial row can omit the status. All supplied evidence must still
+    # belong to one possible response, including either cache header.
     for code, reason, result in _status_domain(state, entry):
+        if code is None and _has_response_headers(entry):
+            continue
         if (
             entry.get("http_status", code) != code
             or entry.get("reason", reason) != reason
@@ -235,6 +243,10 @@ def _response(provider: str, state: str, entry: dict) -> None:
         )
         return
     if entry.keys() == _NORMALIZED_FIELDS:
+        _require(
+            entry["http_status"] is not None or not _has_response_headers(entry),
+            "HTTP response headers",
+        )
         receipt.validate_normalized_security_provider(provider, entry)
         return
     _require(_matches_response(provider, state, entry), "HTTP evidence")

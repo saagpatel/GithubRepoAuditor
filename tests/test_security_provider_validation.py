@@ -362,3 +362,57 @@ def test_observed_response_preserves_cache_headers():
     validate_security_provider("secret_scanning", entry)
     assert entry["etag"] == "v1"
     assert entry["last_modified"] == "Mon, 06 Apr 2026 01:02:03 GMT"
+
+
+@pytest.mark.parametrize("header", ["etag", "last_modified"])
+@pytest.mark.parametrize(
+    "state, reason, result",
+    [
+        ("transient_error", "network_error", "failed"),
+        ("not_requested", "base_request_limit", "incomplete"),
+        ("credential_unavailable", "github_authentication_missing", "not_used"),
+    ],
+)
+def test_headers_require_actual_response_even_when_status_is_inferred(
+    header, state, reason, result
+):
+    from github_repo_auditor.github_security_coverage import _provider_result
+
+    full = _provider_result(
+        "dependabot",
+        state=state,
+        observed_at=None if state == "not_requested" else "2026-12-15T12:00:00Z",
+        reason=reason,
+        conditional_result=result,
+    )
+    validate_security_provider("dependabot", full)
+    partial = {"state": state, "reason": reason, "conditional": full["conditional"]}
+    for entry in (full, partial, {**partial, "http_status": None}):
+        validate_security_provider("dependabot", {**entry, header: None})
+        for value in ("v1", ""):
+            with pytest.raises(ValueError):
+                validate_security_provider("dependabot", {**entry, header: value})
+
+
+@pytest.mark.parametrize("header", ["etag", "last_modified"])
+def test_network_failure_and_http_error_with_omitted_status(header):
+    from github_repo_auditor.github_security_coverage import _provider_result
+
+    with pytest.raises(ValueError):
+        validate_security_provider(
+            "dependabot",
+            {"state": "transient_error", "reason": "network_error", header: "v1"},
+        )
+    response = _provider_result(
+        "dependabot",
+        state="transient_error",
+        observed_at="2026-12-15T12:00:00Z",
+        http_status=503,
+        reason="github_http_503",
+        conditional_result="failed",
+        **{header: "v1"},
+    )
+    validate_security_provider("dependabot", response)
+    del response["http_status"]
+    validate_security_provider("dependabot", response)
+    validate_security_provider("dependabot", {"state": "transient_error", header: "v1"})
