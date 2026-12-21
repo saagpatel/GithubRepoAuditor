@@ -1,0 +1,109 @@
+"""Validate one publication overlay before interpreting its coverage.
+
+Accept exactly one of two shapes: flat legacy entries or the receipt's
+providers map. Omission of an entire provider remains supported. The worker
+does not infer the meaning of unknown fields. See the publication guide for
+the supported metadata. Receipt authorization and freshness are separate.
+"""
+
+from __future__ import annotations
+
+from . import github_security_coverage as receipt
+from .security_provider_validation import (
+    _COUNT_KEYS,
+    _count,
+    _json_native,
+    _require,
+    validate_security_provider,
+)
+
+_TEXT_FIELDS = frozenset({"repo_full_name", "cohort_policy", "receipt_schema_version"})
+_METADATA = _TEXT_FIELDS | {
+    "issues",
+    "code_quality",
+    "repository",
+    "receipt_state",
+    "cohort_member",
+    "source_produced_at",
+}
+_ROW_FIELDS = _METADATA | {"providers"} | set(_COUNT_KEYS)
+
+
+def _counters(entry: object, buckets: frozenset[str], *, legacy: bool) -> None:
+    _require(type(entry) is dict, "legacy provider" if legacy else "counters")
+    if "available" in entry:
+        _require(
+            type(entry["available"]) is bool,
+            "legacy availability" if legacy else "availability",
+        )
+    for key, value in entry.items():
+        if key == "available":
+            continue
+        _require(key in buckets, "mixed or unsupported count fields")
+        _count(value)
+        if legacy:
+            _require(
+                value == 0 or entry.get("available") is True,
+                "positive count without availability",
+            )
+
+
+def _metadata(row: dict) -> None:
+    for name in _TEXT_FIELDS.intersection(row):
+        _require(type(row[name]) is str and bool(row[name].strip()), "text metadata")
+    if "cohort_member" in row:
+        _require(type(row["cohort_member"]) is bool, "cohort membership")
+    if "receipt_state" in row:
+        _require(row["receipt_state"] in ("fresh", "stale", "unknown"), "receipt state")
+    if "source_produced_at" in row:
+        receipt._parse_datetime(
+            row["source_produced_at"], field_name="source_produced_at"
+        )
+    if "issues" in row:
+        _counters(row["issues"], frozenset({"open", "closed", "total"}), legacy=False)
+    if "code_quality" in row:
+        _counters(row["code_quality"], frozenset({"warning", "note"}), legacy=False)
+    if "repository" in row:
+        repo = row["repository"]
+        _require(type(repo) is dict, "repository metadata")
+        if repo.keys() <= {"id", "name"}:
+            if "id" in repo:
+                _count(repo["id"])
+            if "name" in repo:
+                _require(
+                    type(repo["name"]) is str and bool(repo["name"].strip()),
+                    "repository name",
+                )
+        else:
+            receipt._validate_normalized_remote_repository(repo)
+
+
+def validate_security_overlay(row: object) -> None:
+    """Reject unsupported rows without changing the supplied data."""
+    _require(type(row) is dict, "row")
+    _json_native(row, 0, set(), set())
+    _require(row.keys() <= _ROW_FIELDS, "provider name or unsupported metadata")
+    try:
+        _metadata(row)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError("Invalid security overlay metadata.") from exc
+    if "providers" in row:
+        _require(_COUNT_KEYS.keys().isdisjoint(row), "mixed provider formats")
+        providers = row["providers"]
+        _require(type(providers) is dict, "providers")
+        for provider, entry in providers.items():
+            validate_security_provider(provider, entry)
+            if row.get("receipt_state") == "stale":
+                _require(
+                    entry.get("state") != "observed",
+                    "stale receipt with observed counts",
+                )
+        return
+    for provider, buckets in _COUNT_KEYS.items():
+        if provider in row:
+            _counters(row[provider], buckets | {"total"}, legacy=True)
+            if row.get("receipt_state") == "stale":
+                _require(
+                    row[provider].get("available") is not True,
+                    "stale receipt with available counts",
+                )
