@@ -2934,6 +2934,8 @@ def test_documented_security_examples_survive_serialized_snapshot(
     examples = re.findall(r"```json\n(.*?)\n```", guide, flags=re.DOTALL)
     row = json.loads(examples[example])
     if extra_metadata:
+        if example == 0:
+            row["providers"]["secret_scanning"]["counts"]["open"] = 2
         row["issues"] = {"available": True, "open": 4}
         row["code_quality"] = {"available": True, "warning": 3, "note": 1}
     validate_security_overlay(row)
@@ -2949,7 +2951,9 @@ def test_documented_security_examples_survive_serialized_snapshot(
     project = next(
         p for p in payload["projects"] if p["identity"]["display_name"] == "Alpha"
     )
-    assert project["security"]["secret_scanning_open"] == (1 if example == 0 else 2)
+    assert project["security"]["secret_scanning_open"] == (
+        1 if example == 0 and not extra_metadata else 2
+    )
     assert project["security"]["dependabot_high"] is None
     assert project["security"]["code_scanning_high"] is None
     assert project.get("issues", {}) == row.get("issues", {})
