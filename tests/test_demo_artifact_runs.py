@@ -264,15 +264,18 @@ def test_blocked_current_and_catalog_entries_allow_an_older_report(
     catalog = [{"report_path": str(previous)}]
     monkeypatch.setattr(analyst_views, "load_run_catalog", lambda *_: catalog)
 
-    def blocked_stat(path, *args, **kwargs):
-        if path == blocked:
-            raise reason
-        return stat_path(path, *args, **kwargs)
+    def failing_stat(error):
+        def inspect_path(path, *args, **kwargs):
+            if path == blocked:
+                raise error
+            return stat_path(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "stat", blocked_stat)
+        return inspect_path
+
     loop = OSError(errno.EINVAL, "unresolvable")
     loop.winerror = 1921
     for reason in (PermissionError(), loop):
+        monkeypatch.setattr(Path, "stat", failing_stat(reason))
         assert (
             analyst_views.load_previous_report_path(tmp_path, "user", blocked)
             == previous
@@ -280,7 +283,9 @@ def test_blocked_current_and_catalog_entries_allow_an_older_report(
         catalog.insert(0, {"report_path": str(blocked)})
         assert analyst_views.load_previous_report_path(tmp_path, "user") == previous
         catalog.pop(0)
-    reason = OSError(errno.EIO, "storage failure")
+    monkeypatch.setattr(
+        Path, "stat", failing_stat(OSError(errno.EIO, "storage failure"))
+    )
     with pytest.raises(OSError, match="storage failure"):
         analyst_views.load_previous_report_path(tmp_path, "user", blocked)
     catalog.insert(0, {"report_path": str(blocked)})
