@@ -276,3 +276,20 @@ def test_failed_stage_preserves_substituted_file(tmp_path, monkeypatch):
     assert (tmp_path / substituted[0]).read_bytes() == b"other file"
     assert (tmp_path / "target").read_bytes() == b"original"
     assert (tmp_path / "displaced").exists()
+
+
+def test_disappeared_stage_reports_cleanup_uncertainty(tmp_path, monkeypatch):
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+
+        def move_then_fail(fd):
+            (name,) = os.listdir(folder.fd)
+            os.rename(name, "moved", src_dir_fd=folder.fd, dst_dir_fd=folder.fd)
+            raise OSError("interrupted")
+
+        monkeypatch.setattr(os, "fsync", move_then_fail)
+        with pytest.raises(OSError, match="interrupted") as error:
+            (folder / "target").stage(b"interrupted content", "tmp")
+        assert any("stage name disappeared" in note for note in error.value.__notes__)
+        assert os.listdir(folder.fd) == ["moved"]
+    assert (tmp_path / "moved").read_bytes() == b"interrupted content"

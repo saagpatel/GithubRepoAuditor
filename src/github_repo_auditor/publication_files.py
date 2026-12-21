@@ -338,7 +338,10 @@ class PublicationFile:
                             raise OSError("Publication stage identity changed.")
                         candidate.unlink()
                     except FileNotFoundError:
-                        pass
+                        error.add_note(
+                            "The stage name disappeared. Preserve any displaced file "
+                            "for manual reconciliation."
+                        )
                     except OSError:
                         error.add_note(
                             "Stage cleanup could not be verified; preserve for reconciliation."
