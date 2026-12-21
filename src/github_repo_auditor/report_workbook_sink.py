@@ -112,7 +112,6 @@ class DatedWorkbookSink:
             try:
 
                 def verify(size: int) -> os.stat_result:
-                    require_linux_mount(fd, writable=True)
                     _require_private(fd)
                     info = os.fstat(fd)
                     named = os.stat(name, dir_fd=directory, follow_symlinks=False)
