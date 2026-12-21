@@ -254,6 +254,9 @@ def test_selected_demo_directory_is_used_for_presence_and_currency(
     (tmp_path / truth.name).rename(truth)
     selected = tmp_path / "output" / "demo-runs" / "run-test"
     selected.mkdir(parents=True)
+    from github_repo_auditor.demo_run import complete_demo_run
+
+    complete_demo_run(selected)
 
     assert validate_manifest(manifest_path) == []
     assert validate_manifest(manifest_path, selected)

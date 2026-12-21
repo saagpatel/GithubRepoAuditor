@@ -21,6 +21,7 @@ _SOURCE_ROOT = _PROJECT_ROOT / "src"
 if str(_SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(_SOURCE_ROOT))
 
+from github_repo_auditor.demo_run import is_completed_demo_run  # noqa: E402
 from github_repo_auditor.portfolio_truth_types import (  # noqa: E402
     SCHEMA_VERSION as PRODUCER_TRUTH_SCHEMA_VERSION,
 )
@@ -211,7 +212,9 @@ def validate_manifest(path: Path, demo_dir: Path | None = None) -> list[str]:
         if demo_dir is None:
             return ["this manifest requires --demo-dir for one generated run"]
         try:
-            is_reference = _references_archive(path, demo_dir)
+            is_reference = _references_archive(
+                path, demo_dir
+            ) or not is_completed_demo_run(demo_dir)
         except (OSError, RuntimeError):
             return ["could not verify the selected demo directory identity"]
         if is_reference:

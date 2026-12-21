@@ -35,8 +35,16 @@ Expected artifacts inside the selected directory follow. The committed
 The truth artifacts are regenerated on every run: the schema version comes from
 the producer constant and the timestamp is computed at generation time, so the
 demo always reflects the current contract. `validate_proof_package.py` fails the
-package if either drifts. The run manifest checks the 19 expected files in the selected folder. It does
-not certify desktop captures. The archived `proof-package.json` still declares schema
+package if either drifts. The run manifest checks the 19 expected files in the selected folder.
+The generator writes a separate local marker, `.demo-complete-v1`, after the
+exports finish. Validate the original run directory. A copied directory or
+an incomplete run needs a fresh `make demo`. The marker distinguishes local
+runs from copies. It does not authenticate the files or certify desktop captures.
+
+New demo warehouse rows explicitly resolve `demo-report.json` beside the
+database. Older relative paths keep their working-directory interpretation.
+
+The archived `proof-package.json` still declares schema
 `0.11.0`, while the producer emits `0.12.0`; `make demo` does not update that
 manifest. Its original schema and freshness checks continue to apply.
 

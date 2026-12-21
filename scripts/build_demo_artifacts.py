@@ -172,6 +172,9 @@ def main() -> None:
         )
     )
 
+    from github_repo_auditor.demo_run import complete_demo_run
+
+    complete_demo_run(output_dir)
     print(f"Demo artifacts written to {output_dir}")
     print(f"Workbook: {workbook_path}")
     for artifact in sorted(output_dir.iterdir()):
@@ -323,7 +326,9 @@ def _write_demo_warehouse(
         run_change_summary=report_data.get("run_change_summary", ""),
         run_change_counts=dict(report_data.get("run_change_counts", {})),
     )
-    write_warehouse_snapshot(report, output_dir, Path(report_path.name))
+    write_warehouse_snapshot(
+        report, output_dir, Path(report_path.name), demo_relative=True
+    )
 
 
 if __name__ == "__main__":

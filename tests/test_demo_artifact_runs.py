@@ -110,6 +110,20 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
     assert validate_manifest(target, third_archive) == [
         "select a generated directory, not the reference snapshot"
     ]
+    assert validate_manifest(target, relocated_output / "demo") == [
+        "select a generated directory, not the reference snapshot"
+    ]
+    copied = tmp_path / "copy" / "demo-runs" / first.name
+    shutil.copytree(first, copied)
+    assert validate_manifest(target, copied)
+    marker = first / ".demo-complete-v1"
+    original_marker = marker.rename(first / "preserved-marker")
+    assert validate_manifest(target, first)
+    marker.symlink_to(original_marker)
+    assert validate_manifest(target, first)
+    marker.unlink()
+    original_marker.rename(marker)
+    assert validate_manifest(target, first) == []
     # Keep the manifest checkout reference bound after a directory relocation.
     relocated = foreign.parents[2] / "preserved"
     archive.rename(relocated)

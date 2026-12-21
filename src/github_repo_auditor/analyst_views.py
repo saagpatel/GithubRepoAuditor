@@ -5,7 +5,11 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
-from github_repo_auditor.warehouse import WAREHOUSE_FILENAME, warehouse_report_path
+from github_repo_auditor.warehouse import (
+    WAREHOUSE_FILENAME,
+    has_demo_report_base,
+    warehouse_report_path,
+)
 
 
 def _normalize_profile_name(report_data: dict, profile_name: str | None) -> str:
@@ -255,7 +259,14 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
     try:
         rows = conn.execute(
             """
-            SELECT generated_at, report_path, run_mode, scoring_profile
+            SELECT generated_at, report_path, run_mode, scoring_profile, demo_report_base
+            FROM audit_runs
+            WHERE username = ? AND report_path IS NOT NULL
+            ORDER BY generated_at DESC
+            """
+            if has_demo_report_base(conn)
+            else """
+            SELECT generated_at, report_path, run_mode, scoring_profile, NULL
             FROM audit_runs
             WHERE username = ? AND report_path IS NOT NULL
             ORDER BY generated_at DESC
@@ -269,6 +280,7 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
         {
             "generated_at": row[0],
             "report_path": row[1],
+            **({"demo_report_base": row[4]} if row[4] is not None else {}),
             "run_mode": row[2],
             "scoring_profile": row[3],
         }
@@ -282,16 +294,16 @@ def load_previous_report_path(
     catalog = load_run_catalog(output_dir, username)
     if not catalog:
         return None
-    current = (
-        warehouse_report_path(output_dir, str(current_report_path)).absolute()
-        if current_report_path
-        else None
-    )
+    current = current_report_path.absolute() if current_report_path else None
     for entry in catalog:
         report_path = entry.get("report_path")
         if not report_path:
             continue
-        path = warehouse_report_path(output_dir, report_path)
+        path = warehouse_report_path(
+            output_dir, report_path, entry.get("demo_report_base")
+        )
+        if current_report_path == Path(report_path):
+            continue
         if current is not None and path.absolute() == current:
             continue
         if path.is_file():

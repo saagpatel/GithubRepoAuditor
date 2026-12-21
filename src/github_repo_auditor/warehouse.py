@@ -15,14 +15,26 @@ def write_warehouse_snapshot(
     report: AuditReport,
     output_dir: Path,
     report_path: Path | None = None,
+    *,
+    demo_relative: bool = False,
 ) -> Path:
     """Persist a warehouse-friendly snapshot for downstream analytics."""
+    if demo_relative and report_path != Path("demo-report.json"):
+        raise ValueError("Expected a portable demo filename.")
     output_dir.mkdir(parents=True, exist_ok=True)
     db_path = output_dir / WAREHOUSE_FILENAME
     conn = sqlite3.connect(db_path)
     try:
         _ensure_schema(conn)
         _insert_run(conn, report, report_path)
+        if demo_relative:
+            # Only generated databases need this opt-in. INSERT OR REPLACE
+            # clears it automatically when an ordinary run reuses this ID.
+            _ensure_column(conn, "audit_runs", "demo_report_base", "TEXT")
+            conn.execute(
+                "UPDATE audit_runs SET demo_report_base = 'warehouse-v1' WHERE run_id = ?",
+                (f"{report.username}:{report.generated_at.isoformat()}",),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -1789,12 +1801,22 @@ def _connect(output_dir: Path) -> sqlite3.Connection | None:
     return conn
 
 
-def warehouse_report_path(output_dir: Path, stored: str) -> Path:
-    """Resolve a portable demo reference without reinterpreting legacy paths."""
-    path = Path(stored)
-    if path == Path("demo-report.json"):
-        return output_dir / path
-    return path
+def has_demo_report_base(conn: sqlite3.Connection) -> bool:
+    return any(
+        column[1] == "demo_report_base"
+        for column in conn.execute("PRAGMA table_info(audit_runs)")
+    )
+
+
+def warehouse_report_path(
+    output_dir: Path, stored: str, base: str | None = None
+) -> Path:
+    """Only explicitly marked demo rows are relative to the warehouse."""
+    if base is None:
+        return Path(stored)
+    if base != "warehouse-v1" or stored != "demo-report.json":
+        raise ValueError("Unsupported demo report reference.")
+    return output_dir / stored
 
 
 def load_audit_report_path(output_dir: Path, run_id: str) -> Path | None:
@@ -1803,14 +1825,16 @@ def load_audit_report_path(output_dir: Path, run_id: str) -> Path | None:
         return None
     try:
         row = conn.execute(
-            "SELECT report_path FROM audit_runs WHERE run_id = ?",
+            "SELECT report_path, demo_report_base FROM audit_runs WHERE run_id = ?"
+            if has_demo_report_base(conn)
+            else "SELECT report_path, NULL FROM audit_runs WHERE run_id = ?",
             (run_id,),
         ).fetchone()
     finally:
         conn.close()
     if not row or not row["report_path"]:
         return None
-    return warehouse_report_path(output_dir, row["report_path"])
+    return warehouse_report_path(output_dir, row["report_path"], row[1])
 
 
 def load_campaign_run(output_dir: Path, run_id: str) -> dict | None:

@@ -231,7 +231,8 @@ pip install "github-repo-auditor[serve]"
 The demo uses committed fixture data and creates a fresh directory under
 `output/demo-runs/`. Use the directory printed by `make demo` for public
 recordings and screenshots. The committed `output/demo/` snapshot remains
-available as a reference. The live local portfolio
+available as a reference. Validate the original run in place. Its local
+`.demo-complete-v1` marker is specific to that directory. The live local portfolio
 output is private operator evidence unless it has been intentionally sanitized.
 
 ```bash
