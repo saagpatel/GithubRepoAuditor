@@ -364,3 +364,74 @@ def test_successful_sync_must_still_match_the_stage_name(tmp_path, monkeypatch):
     assert (tmp_path / names[0]).read_bytes() == b"substitute"
     assert (tmp_path / "prior").read_bytes() == b"payload"
     assert not (tmp_path / "target").exists()
+
+
+@pytest.mark.parametrize("kind", [b"ext4", b"xfs", b"btrfs", b"tmpfs"])
+def test_linux_mount_requires_exact_descriptor_and_writable_volume(kind):
+    check = publication_files._mount_is_local
+    info = b"pos:\t0\nmnt_id:\t72\n"
+    mount = b"72 1 8:1 / / rw shared:1 - " + kind + b" /dev/example rw\n"
+    assert check(info, mount, b"8:1", writable=True)
+    for bad in (b"", info * 2, b"mnt_id: 7\n", b"mnt_id: invalid\n"):
+        assert not check(bad, mount, b"8:1", writable=True)
+    for bad in (b"", mount * 2, mount[:14], mount.replace(b"8:1", b"8:2")):
+        assert not check(info, bad, b"8:1", writable=True)
+    for readonly in (mount.replace(b"rw", b"ro", 1), mount[:-3] + b"ro\n"):
+        assert check(info, readonly, b"8:1", writable=False)
+        assert not check(info, readonly, b"8:1", writable=True)
+
+
+@pytest.mark.parametrize(
+    "kind", [b"overlay", b"cifs", b"nfs", b"fuse", b"unknown", None]
+)
+@pytest.mark.parametrize("block_directory", [True, False])
+def test_linux_untrusted_mount_rejects_payload_and_cli_read(
+    tmp_path, monkeypatch, kind, block_directory
+):
+    (tmp_path / "output").write_bytes(b"existing")
+    (tmp_path / "output").chmod(0o600)
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope, cli_trusted=True).folder(tmp_path)
+        target = folder / "output"
+        device = os.fstat(folder.fd).st_dev
+        number = f"{os.major(device)}:{os.minor(device)}".encode()
+        sizes = []
+
+        def proc_read(path):
+            if str(path).startswith("/proc/self/fdinfo/"):
+                fd = int(path.name)
+                if fd != folder.fd:
+                    info = os.fstat(fd)
+                    assert info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0
+                    sizes.append(info.st_size)
+                if block_directory or fd != folder.fd:
+                    if kind is None:
+                        raise PermissionError()
+                    return b"mnt_id: 2\n"
+                return b"mnt_id: 1\n"
+            assert str(path) == "/proc/self/mountinfo"
+            row = b" 1 " + number + b" / / rw - "
+            return (
+                b"1"
+                + row
+                + b"ext4 /dev/example rw\n2"
+                + row
+                + (kind or b"unknown")
+                + b" example rw\n"
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(publication_files, "sys", SimpleNamespace(platform="linux"))
+            patch.setattr(publication_files.Path, "read_bytes", proc_read)
+            patch.setattr(
+                publication_files,
+                "observe_regular_file",
+                lambda *a, **kw: pytest.fail("read report on unverified mount"),
+            )
+            with pytest.raises(OSError, match="local publication filesystem"):
+                target.stage(b"payload", "tmp")
+            with pytest.raises(OSError, match="local publication filesystem"):
+                target.read_bytes()
+        assert sizes == ([] if block_directory else [0, 8])
+        assert os.listdir(folder.fd) == ["output"]
+        assert (tmp_path / "output").read_bytes() == b"existing"

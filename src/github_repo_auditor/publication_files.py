@@ -51,8 +51,52 @@ def _fingerprint(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
+def _mount_is_local(
+    fdinfo: bytes, mounts: bytes, device: bytes, *, writable: bool
+) -> bool:
+    """Match the held Linux object's mount, never a path prefix or device alone."""
+    ids = [
+        line[7:].strip() for line in fdinfo.splitlines() if line.startswith(b"mnt_id:")
+    ]
+    if len(ids) != 1 or not ids[0].isdigit():
+        return False
+    rows = [line for line in mounts.splitlines() if line.startswith(ids[0] + b" ")]
+    if len(rows) != 1:
+        return False
+    fields, _, tail = rows[0].partition(b" - ")
+    mount = fields.split()
+    volume = tail.split()
+    if len(mount) < 6 or mount[2] != device or len(volume) != 3:
+        return False
+    # Limit trusted access to local filesystems enforcing Unix permissions.
+    # In particular, a network, FUSE or overlay mount is never inferred safe
+    # from a plausible owner/mode or an apparently local source name.
+    if volume[0] not in {b"ext4", b"xfs", b"btrfs", b"tmpfs"}:
+        return False
+    for options in (mount[5], volume[2]):
+        flags = options.split(b",")
+        if (b"rw" in flags) == (b"ro" in flags) or (writable and b"ro" in flags):
+            return False
+    return True
+
+
+def _require_linux_mount(fd: int, *, writable: bool = False) -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    device = os.fstat(fd).st_dev
+    number = f"{os.major(device)}:{os.minor(device)}".encode("ascii")
+    try:
+        info = Path(f"/proc/self/fdinfo/{fd}").read_bytes()
+        mounts = Path("/proc/self/mountinfo").read_bytes()
+    except OSError as error:
+        raise OSError("Cannot verify local publication filesystem.") from error
+    if not _mount_is_local(info, mounts, number, writable=writable):
+        raise OSError("Unverified local publication filesystem.")
+
+
 def _require_private(fd: int) -> None:
     """Reject staged files whose access cannot be established as private."""
+    _require_linux_mount(fd, writable=True)
     require_ownership_mount(fd, writable=True)
     info = os.fstat(fd)
     if (
@@ -137,6 +181,7 @@ class PublicationFolder:
 
 def _require_stage_directory(folder: PublicationFolder) -> None:
     """Require a source directory without other writers before staging or rename."""
+    _require_linux_mount(folder.fd, writable=True)
     info = os.fstat(folder.fd)
     if (
         (info.st_dev, info.st_ino) != folder.identity
@@ -213,6 +258,7 @@ class PublicationFile:
     def _require_cli_directory(self) -> None:
         if not self.parent.cli_trusted:
             raise OSError("Ordinary CLI reads are not enabled for this directory.")
+        _require_linux_mount(self.parent.fd)
         directory = os.fstat(self.parent.fd)
         if (
             (directory.st_dev, directory.st_ino) != self.parent.identity
@@ -240,7 +286,9 @@ class PublicationFile:
             dir_fd=self.parent.fd,
         )
         try:
+            _require_linux_mount(fd)
             data = self._read_handle(fd, before)
+            _require_linux_mount(fd)
             self._require_cli_directory()
             return data
         finally:
