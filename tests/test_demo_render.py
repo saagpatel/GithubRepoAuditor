@@ -210,3 +210,14 @@ def test_repository_reference_collision_in_report_queue():
             None,
             None,
         )
+
+
+def test_governance_reference_cannot_collapse_into_audit_owner():
+    from github_repo_auditor.report_display import validate_repo_display_identities
+
+    data = {
+        "audits": [{"metadata": {"name": "service", "full_name": "ow\x01ner/service"}}],
+        "governance_drift": [{"repo_full_name": "ow\ufffdner/service"}],
+    }
+    with pytest.raises(ValueError, match="identities collide"):
+        validate_repo_display_identities(data, None, None)

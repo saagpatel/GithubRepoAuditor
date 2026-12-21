@@ -205,17 +205,41 @@ def build_risk_lookup(output_dir: Path | None) -> dict[str, RiskLookupEntry]:
 
 def risk_lookup_from_snapshot(truth: dict) -> dict[str, RiskLookupEntry]:
     """Index only aliases belonging to exactly one project."""
-    lookup: dict[str, RiskLookupEntry] = {}
+    aliases: dict[str, RiskLookupEntry] = {}
+    originals: dict[str, str] = {}
     ambiguous: set[str] = set()
     for name, full_name, entry in _risk_projects(truth):
-        for alias in dict.fromkeys((name, full_name, full_name.rsplit("/", 1)[-1])):
+        for alias in (name, full_name, full_name.rsplit("/", 1)[-1]):
             if not alias or ("/" in alias and alias != full_name):
                 continue
-            if alias in lookup:
-                ambiguous.add(alias)
-            else:
-                lookup[alias] = entry
-    return {key: value for key, value in lookup.items() if key not in ambiguous}
+            key = alias.casefold()
+            if key in aliases and aliases[key] is not entry:
+                ambiguous.add(key)
+            aliases[key] = entry
+            originals[alias] = key
+    return {
+        alias: aliases[key] for alias, key in originals.items() if key not in ambiguous
+    }
+
+
+def report_risk_lookup(
+    lookup: dict[str, RiskLookupEntry], audits: list
+) -> dict[str, RiskLookupEntry]:
+    """Keep qualified matches and remove names that can denote multiple audits.
+
+    Build this index for the complete report before applying any view filter.
+    """
+    counts: Counter[str] = Counter()
+    for audit in audits:
+        metadata = _metadata(audit)
+        name = str(metadata.get("name") or "").casefold()
+        slug = str(metadata.get("full_name") or "").rsplit("/", 1)[-1].casefold()
+        counts.update({name, slug} - {""})
+    return {
+        key.casefold(): entry
+        for key, entry in lookup.items()
+        if "/" in key or counts[key.casefold()] == 1
+    }
 
 
 def risk_for_repository(
@@ -223,10 +247,13 @@ def risk_for_repository(
 ) -> RiskLookupEntry | None:
     """Use a unique qualified identity, permitting unqualified legacy snapshots."""
     if full_name:
-        qualified = lookup.get(full_name)
-        if qualified is not None and qualified.get("repo_full_name") == full_name:
+        qualified = lookup.get(full_name.casefold())
+        if (
+            qualified is not None
+            and qualified.get("repo_full_name", "").casefold() == full_name.casefold()
+        ):
             return qualified
-    entry = lookup.get(name)
+    entry = lookup.get(name.casefold())
     if full_name and entry and entry.get("repo_full_name"):
         return None
     return entry
@@ -237,12 +264,14 @@ def risk_posture_from_snapshot(truth: dict) -> RiskPosture | dict[str, Any]:
     tier_counts: dict[str, int] = {}
     top_elevated: list[TopElevatedEntry] = []
     projects = list(_risk_projects(truth))
-    display_counts = Counter(name for name, _, _ in projects)
+    display_counts = Counter(name.casefold() for name, _, _ in projects)
     for name, full_name, entry in projects:
         tier = entry["risk_tier"]
         tier_counts[tier] = tier_counts.get(tier, 0) + 1
         if tier == "elevated":
-            label = full_name if full_name and display_counts[name] > 1 else name
+            label = (
+                full_name if full_name and display_counts[name.casefold()] > 1 else name
+            )
             top_elevated.append({"repo": label, "risk_summary": entry["risk_summary"]})
     if not tier_counts:
         return {}

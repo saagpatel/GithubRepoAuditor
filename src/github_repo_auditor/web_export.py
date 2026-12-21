@@ -52,6 +52,7 @@ from github_repo_auditor.report_enrichment import (
     load_risk_snapshot,
     risk_lookup_from_snapshot,
     risk_for_repository,
+    report_risk_lookup,
     risk_posture_from_snapshot,
     build_run_change_counts,
     build_run_change_summary,
@@ -211,7 +212,12 @@ def _render_html(
         '<canvas id="scatter" width="800" height="500"></canvas>',
         '<div id="tooltip" class="tooltip"></div>',
         "</div>",
-        _repo_table(analyst_context, score_history, risk_lookup),
+        _repo_table(
+            analyst_context,
+            score_history,
+            risk_lookup,
+            all_audits=report_data.get("audits", []),
+        ),
         _repo_drilldown_section(report_data, diff_data),
         _portfolio_trends_section(trend_data or []),
         _run_changes_section(report_data, diff_data),
@@ -943,7 +949,12 @@ def _repo_table(
     analyst_context: dict,
     score_history: dict[str, list[float]] | None = None,
     risk_lookup: dict[str, RiskLookupEntry] | None = None,
+    *,
+    all_audits: list | None = None,
 ) -> str:
+    if all_audits is None:
+        all_audits = [entry["audit"] for entry in analyst_context["ranked_audits"]]
+    risk_index = report_risk_lookup(risk_lookup or {}, all_audits)
     rows = []
     for entry in analyst_context["ranked_audits"]:
         a = entry["audit"]
@@ -989,7 +1000,7 @@ def _repo_table(
             "anchor", f"repo-{escape(name.lower(), quote=True)}"
         )
         link = f'<a href="#{escape(repo_anchor, quote=True)}">{safe_name}</a>'
-        risk = risk_for_repository(risk_lookup or {}, name, m.get("full_name"))
+        risk = risk_for_repository(risk_index, name, m.get("full_name"))
         risk_tier = risk["risk_tier"] if risk else ""
         risk_color = {
             "elevated": "#dc2626",

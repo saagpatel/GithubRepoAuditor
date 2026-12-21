@@ -61,7 +61,9 @@ def validate_repo_display_identities(
 ) -> None:
     """Reject distinct repository identifiers that would become the same label."""
     names = [
-        audit.get("metadata", {}).get("name", "") for audit in data.get("audits", [])
+        audit.get("metadata", {}).get(field, "")
+        for audit in data.get("audits", [])
+        for field in ("name", "full_name")
     ]
     for collection in data.get("collections", {}).values():
         for member in collection.get("repos", []):
@@ -86,9 +88,12 @@ def validate_repo_display_identities(
     def repository_references(value: object) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
-                if key in {"repo", "repo_name", "repo_full_name"} and isinstance(
-                    item, str
-                ):
+                if key in {
+                    "repo",
+                    "repo_name",
+                    "repo_full_name",
+                    "full_name",
+                } and isinstance(item, str):
                     names.append(item)
                 elif isinstance(item, (dict, list, tuple)):
                     repository_references(item)

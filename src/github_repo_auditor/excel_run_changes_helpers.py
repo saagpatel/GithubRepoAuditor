@@ -20,7 +20,7 @@ def build_run_changes_content(
     summary = data.get("run_change_summary") or build_run_change_summary(diff_data)
     comparison_window = (
         f"{report_display_date((diff_data or {}).get('previous_date'))} -> "
-        f"{report_display_date((diff_data or {}).get('current_date', data.get('generated_at')))}"
+        f"{report_display_date((diff_data or {}).get('current_date'))}"
         if diff_data
         else no_baseline_summary()
     )

@@ -184,3 +184,55 @@ def test_card_keeps_legacy_name_when_snapshot_has_no_full_name():
     assert ">elevated</td>" in _repo_table(
         context, risk_lookup=risk_lookup_from_snapshot(snapshot)
     )
+
+
+def test_legacy_risk_is_not_shared_by_two_report_owners(tmp_path):
+    report = {
+        "username": "example",
+        "generated_at": "2026-04-12T12:00:00Z",
+        "audits": [
+            {"metadata": {"name": name, "full_name": f"{owner}/{name}"}}
+            for owner, name in (("alpha", "service"), ("beta", "Service"))
+        ],
+        "repos_audited": 2,
+    }
+    snapshot = {
+        "projects": [
+            {"identity": {"display_name": "service"}, "risk": {"risk_tier": "elevated"}}
+        ]
+    }
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(snapshot))
+    for page in (
+        render_demo_dashboard(report, {}, snapshot),
+        export_html_dashboard(report, tmp_path, diff_data={})["html_path"].read_bytes(),
+    ):
+        assert b">elevated</td>" not in page
+
+
+def test_qualified_repository_matching_is_case_insensitive_but_unambiguous():
+    from github_repo_auditor.web_export import _repo_table
+
+    project = {
+        "identity": {"display_name": "Service", "repo_full_name": "Acme/Service"},
+        "risk": {"risk_tier": "elevated"},
+    }
+    audit = {"metadata": {"name": "service", "full_name": "ACME/service"}}
+    context = build_analyst_context({"audits": [audit]})
+    lookup = risk_lookup_from_snapshot({"projects": [project]})
+    assert ">elevated</td>" in _repo_table(context, risk_lookup=lookup)
+    ambiguous = risk_lookup_from_snapshot(
+        {
+            "projects": [
+                project,
+                {
+                    "identity": {
+                        "display_name": "Other",
+                        "repo_full_name": "ACME/service",
+                    },
+                    "risk": {"risk_tier": "baseline"},
+                },
+            ]
+        }
+    )
+    card = _repo_table(context, risk_lookup=ambiguous)
+    assert ">elevated</td>" not in card and ">baseline</td>" not in card

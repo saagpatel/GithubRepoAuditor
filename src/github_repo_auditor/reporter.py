@@ -43,6 +43,7 @@ from github_repo_auditor.report_enrichment import (
     build_repo_briefing,
     load_risk_snapshot,
     risk_for_repository,
+    report_risk_lookup,
     risk_lookup_from_snapshot,
     risk_posture_from_snapshot,
     build_run_change_counts,
@@ -296,7 +297,9 @@ def write_markdown_report(
     trust_actionability_summary = build_trust_actionability_summary(report_dict)
     weekly_pack = build_weekly_review_pack(report_dict, diff_data)
     risk_snapshot = load_risk_snapshot(output_dir)
-    risk_lookup = risk_lookup_from_snapshot(risk_snapshot)
+    risk_lookup = report_risk_lookup(
+        risk_lookup_from_snapshot(risk_snapshot), report.audits
+    )
     risk_posture = risk_posture_from_snapshot(risk_snapshot)
     weekly_reason = resolve_weekly_story_value(
         weekly_pack,

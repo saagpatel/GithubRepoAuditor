@@ -1387,3 +1387,35 @@ def test_markdown_uses_project_counts_and_qualified_risk(tmp_path):
     assert "Elevated: 1 | Moderate: 1 | Baseline: 1" in content
     assert "**Risk Tier:** elevated — First finding" in content
     assert "Other repository" not in content
+
+
+def test_legacy_risk_requires_unique_report_name(tmp_path):
+    from dataclasses import replace
+
+    report = _make_report()
+    first = report.audits[0]
+    second = replace(
+        first, metadata=replace(first.metadata, full_name="other/test-repo")
+    )
+    snapshot = {
+        "projects": [
+            {
+                "identity": {"display_name": first.metadata.name},
+                "risk": {"risk_tier": "elevated"},
+            }
+        ]
+    }
+    report = AuditReport.from_audits("user", [first, second], [], 2)
+    truth = tmp_path / "portfolio-truth-latest.json"
+    truth.write_text(json.dumps(snapshot))
+    out = write_markdown_report(report, tmp_path).read_text()
+    assert "Elevated: 1" in out
+    assert "**Risk Tier:** elevated" not in out
+    snapshot["projects"][0]["identity"]["repo_full_name"] = "USER/Test-Repo"
+    truth.write_text(json.dumps(snapshot))
+    assert (
+        write_markdown_report(report, tmp_path)
+        .read_text()
+        .count("**Risk Tier:** elevated")
+        == 1
+    )

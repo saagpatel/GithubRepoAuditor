@@ -44,3 +44,21 @@ def test_demo_workbook_clocks(value, display):
         )
     finally:
         book.close()
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        {"previous_date": "2026-03-01"},
+        {"previous_date": "2026-03-01", "current_date": None},
+    ],
+)
+def test_missing_diff_clock_does_not_use_report_date(diff):
+    fixture = Path(__file__).resolve().parents[1] / "fixtures/demo/sample-report.json"
+    report = json.loads(fixture.read_text(encoding="utf-8"))
+    book = load_workbook(BytesIO(render_demo_workbook(report, diff)))
+    try:
+        assert book["Compare"]["A3"].value == "Current: unknown-date"
+        assert book["Run Changes"]["B5"].value == "2026-03-01 -> unknown-date"
+    finally:
+        book.close()
