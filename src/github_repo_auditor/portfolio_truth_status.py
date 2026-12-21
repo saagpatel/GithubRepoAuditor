@@ -16,6 +16,7 @@ from github_repo_auditor.github_security_coverage import (
     SecurityCoverageError,
     load_security_coverage_receipt,
 )
+from github_repo_auditor.strict_json import load_unique_json
 
 
 def load_release_count_by_name(
@@ -31,8 +32,7 @@ def load_release_count_by_name(
         )
         return None
     try:
-        with audit_path.open() as fh:
-            data = json.load(fh)
+        data = load_unique_json(audit_path.read_text())
     except Exception as exc:  # noqa: BLE001
         logging.getLogger(__name__).warning(
             "--portfolio-truth-include-release-count: could not read %s: %s — skipping",
@@ -69,8 +69,7 @@ def load_degraded_dimensions_by_name(
         )
         return None
     try:
-        with audit_path.open() as fh:
-            data = json.load(fh)
+        data = load_unique_json(audit_path.read_text())
     except Exception as exc:  # noqa: BLE001
         logging.getLogger(__name__).warning(
             "--portfolio-truth-include-degraded-dimensions: could not read %s: %s — skipping",
@@ -142,8 +141,7 @@ def load_repo_status_from_audit_by_name(
     if audit_path is None:
         return None
     try:
-        with audit_path.open() as fh:
-            data = json.load(fh)
+        data = load_unique_json(audit_path.read_text())
     except Exception as exc:  # noqa: BLE001
         logging.getLogger(__name__).warning(
             "--portfolio-truth: could not read repo status overlay from %s: %s — skipping",

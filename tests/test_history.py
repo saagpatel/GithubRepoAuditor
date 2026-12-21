@@ -8,7 +8,34 @@ from github_repo_auditor.history import (
     find_previous,
     load_complexity_trends,
     load_history_index,
+    load_language_trends,
+    load_repo_score_history,
+    load_trend_data,
 )
+
+
+def test_ambiguous_archives_do_not_contribute_baseline_scores(tmp_path):
+    history = tmp_path / "history"
+    history.mkdir()
+    valid = {
+        "generated_at": "2026-03-20T00:00:00+00:00",
+        "average_score": 0.8,
+        "audits": [
+            {
+                "metadata": {"name": "Example", "language": "Python"},
+                "overall_score": 0.8,
+            }
+        ],
+    }
+    (history / "audit-report-user-2026-03-20.json").write_text(json.dumps(valid))
+    (history / "audit-report-user-2026-03-21.json").write_text(
+        '{"generated_at":"2026-03-21","average_score":0.2,"audits":'
+        '[{"metadata":{"name":"Example","language":"Rust"},'
+        '"overall_score":0.8,"overall_score":0.2}]}'
+    )
+    assert load_repo_score_history(history) == {"Example": [0.8]}
+    assert len(load_trend_data(history)) == 1
+    assert [row["language"] for row in load_language_trends(history)] == ["Python"]
 
 
 class TestArchive:

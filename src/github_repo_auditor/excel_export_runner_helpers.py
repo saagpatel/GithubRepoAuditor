@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Callable
 
@@ -9,6 +8,7 @@ from openpyxl.utils import get_column_letter
 
 from github_repo_auditor.excel_export_truth_helpers import load_reckoning_truth
 from github_repo_auditor.reckoning_overlay import ReckoningOverlay
+from github_repo_auditor.strict_json import load_unique_json
 
 
 def build_excel_workbook(
@@ -214,7 +214,7 @@ def export_excel_workbook(
     build_template_sparkline_specs,
     reckoning_overlay: ReckoningOverlay | None = None,
 ) -> Path:
-    data = json.loads(report_path.read_text())
+    data = load_unique_json(report_path.read_text())
 
     portfolio_truth = None
     if reckoning_overlay is not None:
