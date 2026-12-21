@@ -141,6 +141,12 @@ def test_operator_snapshot_assigns_expected_lanes(tmp_path: Path):
 @pytest.fixture
 def receipt_backed_truth(tmp_path: Path, monkeypatch, request):
     """Produce real receipt and truth envelopes using a synthetic local repository."""
+    # Exercise the evidence contract on a synthetic local mount even in
+    # container CI. The real Linux mount gate has dedicated kernel tests.
+    if operator_control_center.sys.platform == "linux":
+        monkeypatch.setattr(
+            operator_control_center, "require_linux_mount", lambda fd: None
+        )
     for key in tuple(os.environ):
         if key.startswith("GIT_"):
             monkeypatch.delenv(key)
@@ -343,6 +349,46 @@ def test_security_clearance_expires_provider_before_receipt(
         check(tmp_path, evaluation_time=now + timedelta(hours=22, seconds=1)) == set()
     )
     assert check(tmp_path, evaluation_time=now, security_max_age_hours=1) == set()
+
+
+def test_security_clearance_requires_a_verified_filesystem(
+    tmp_path, receipt_backed_truth, monkeypatch
+):
+    _, now = receipt_backed_truth
+
+    def unsupported(fd):
+        raise OSError("unsupported local mount")
+
+    monkeypatch.setattr(operator_control_center, "require_linux_mount", unsupported)
+    assert not operator_control_center._latest_truth_cleared_security_repos(
+        tmp_path, evaluation_time=now
+    )
+
+
+@pytest.mark.parametrize("which", ["truth", "receipt"])
+def test_security_clearance_rechecks_pinned_files(
+    tmp_path, receipt_backed_truth, monkeypatch, which
+):
+    path, now = receipt_backed_truth
+    target = path if which == "truth" else tmp_path / GITHUB_SECURITY_RECEIPT_FILENAME
+    verify = operator_control_center.validate_security_coverage_receipt
+    replaced = []
+
+    def swap(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        replacement = tmp_path / "replacement.json"
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
+        replaced.append(True)
+        return result
+
+    monkeypatch.setattr(
+        operator_control_center, "validate_security_coverage_receipt", swap
+    )
+    assert not operator_control_center._latest_truth_cleared_security_repos(
+        tmp_path, evaluation_time=now
+    )
+    assert replaced == [True]
 
 
 def test_security_clearance_rejects_duplicate_json_and_symlink(

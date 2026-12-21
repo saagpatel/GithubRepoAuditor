@@ -117,3 +117,27 @@ Supplied counters are preserved separately in the project’s `issues` and
   "secret_scanning": {"available": true, "open": 2}
 }
 ```
+
+## Reading prior evidence and evaluating clearance
+
+Prior publication and cohort planning check the serialized Dependabot
+high and critical total before rebuilding the project. For a complete
+legacy row written by an earlier producer, the prior reader checks the
+entire legacy provider envelope and supported counts. It can then set
+the old compatibility flag to false in memory. The file and its digest
+stay unchanged. New snapshots must already follow the current format.
+
+The operator report keeps an item visible unless the current truth
+snapshot and its exact security receipt agree. It checks the receipt
+identifier, digest, producer, cohort, project identity and provider
+observations. Receipt production and each provider observation must be
+within the configured window at the report time, including its boundary.
+The default is 24 hours. Future observations cannot clear an item.
+
+This ordinary CLI read uses only the two standard filenames in a pinned,
+trusted local output directory. Each must be a regular, single-link file
+owned by the current user, at most 32 MiB, without group or public write
+access. The reader rechecks file and directory identities before returning.
+An unsupported mount, a changed file, a custom receipt location or invalid
+evidence leaves the warning visible. Investigate the original evidence
+before changing any files.
