@@ -253,6 +253,8 @@ def write_markdown_report(
     report: AuditReport,
     output_dir: Path,
     diff_data: dict | None = None,
+    *,
+    source_dir: Path | None = None,
 ) -> Path:
     """Write human-readable Markdown audit report."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -305,7 +307,9 @@ def write_markdown_report(
     top_recommendation_summary = build_top_recommendation_summary(report_dict)
     trust_actionability_summary = build_trust_actionability_summary(report_dict)
     weekly_pack = build_weekly_review_pack(report_dict, diff_data)
-    risk_lookup = build_risk_lookup(output_dir)
+    risk_lookup = build_risk_lookup(
+        source_dir if source_dir is not None else output_dir
+    )
     weekly_reason = resolve_weekly_story_value(
         weekly_pack,
         "why_this_week",

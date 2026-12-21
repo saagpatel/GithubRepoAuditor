@@ -41,7 +41,9 @@ def refresh_shared_artifacts_from_report(
     source_dir = output_dir
     output_dir = approval_json.parent
     json_path = write_json_report(report, output_dir)
-    write_markdown_report(report, output_dir, diff_data=diff_dict)
+    write_markdown_report(
+        report, output_dir, diff_data=diff_dict, source_dir=source_dir
+    )
     write_pcc_export(report, output_dir)
     write_raw_metadata(report, output_dir)
     trend_data = load_trend_data()

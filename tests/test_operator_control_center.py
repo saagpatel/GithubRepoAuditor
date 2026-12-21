@@ -10500,3 +10500,75 @@ def test_workbook_display_copy_preserves_evidence_and_distinct_keys():
     assert source["Repo\0C"] == "\0=1+1"
     with pytest.raises(ValueError, match="keys collide"):
         workbook_display_copy({"Repo\0C": 1, "Repo�C": 2})
+
+
+def test_undated_shared_refresh_preserves_source_risk_and_handles_archived_clocks(
+    tmp_path, monkeypatch, receipt_backed_truth
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor import history
+    from github_repo_auditor import report_shared_artifacts as artifacts
+
+    truth_path, now = receipt_backed_truth
+    truth = json.loads(truth_path.read_text())
+    truth["projects"][0]["risk"] = {
+        "risk_tier": "elevated",
+        "risk_summary": "Synthetic elevated risk",
+    }
+    truth_path.write_text(json.dumps(truth))
+    audit = {
+        "metadata": {
+            "name": "RepoC",
+            "full_name": "user/RepoC",
+            "private": False,
+            "fork": False,
+            "archived": False,
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+        },
+        "overall_score": 0.5,
+        "completeness_tier": "functional",
+    }
+    current = _make_report(generated_at=None, audits=[audit])
+    (tmp_path / "audit-report-current.json").write_text(json.dumps(current))
+    monkeypatch.chdir(tmp_path)
+    history_dir = tmp_path / "output" / "history"
+    history_dir.mkdir(parents=True)
+    for name, clock in (("integer", 42), ("null", None)):
+        archived = _make_report(generated_at=clock, audits=[audit])
+        (history_dir / f"audit-report-{name}.json").write_text(json.dumps(archived))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(operator_control_center, "datetime", Clock)
+    catalog, scorecards = tmp_path / "empty-catalog.yaml", tmp_path / "scorecards.yaml"
+    catalog.write_text("repos: {}\n")
+    scorecards.write_text("scorecards: {}\n")
+    args = SimpleNamespace(
+        portfolio_profile="default",
+        collection=None,
+        triage_view="all",
+        portfolio_truth_security_max_age_hours=24,
+        catalog=catalog,
+        scorecards=scorecards,
+        excel_mode="standard",
+    )
+    assert [entry["date"] for entry in history.load_trend_data()] == [
+        "unknown-date",
+        "unknown-date",
+    ]
+    _, diff, reopened = report_state.refresh_latest_report_state(tmp_path, args)
+    paths = artifacts.refresh_shared_artifacts_from_report(
+        reopened, tmp_path, args, diff_dict=diff
+    )
+    report_dir = paths["json_path"].parent
+    assert report_dir != tmp_path
+    markdown = paths["json_path"].with_suffix(".md").read_text()
+    assert "### Risk Posture" in markdown
+    assert "- Elevated repos: RepoC" in markdown
+    assert "**Risk Tier:** elevated — Synthetic elevated risk" in markdown
+    assert json.loads(paths["json_path"].read_text())["generated_at"] is None
