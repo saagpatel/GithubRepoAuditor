@@ -40,6 +40,7 @@ from github_repo_auditor.portfolio_truth_sources import (
     checkout_collision_paths,
     workspace_exclusion_reason,
 )
+from github_repo_auditor.security_overlay_validation import receipt_rows
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 from github_repo_auditor.portfolio_truth_validate import (
     canonicalize_prior_security_truth_payload,
@@ -866,9 +867,10 @@ def _publish_portfolio_truth_locked(
         if producer_evidence is not None and producer_repo_root is not None:
             verify_evidence_still_current(producer_repo_root, producer_evidence)
         with publication_guard as live_security:
-            if (
-                live_security is not None
-                and live_security.entries_by_full_name != security_alerts_by_name
+            if live_security is not None and (
+                security_alerts_by_name is None
+                or live_security.entries_by_full_name
+                != receipt_rows(security_alerts_by_name)
             ):
                 raise PortfolioTruthPublishError(
                     "Security receipt normalized evidence changed after it was loaded."

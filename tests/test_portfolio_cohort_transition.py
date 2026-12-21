@@ -1501,8 +1501,94 @@ def test_departed_repository_still_requires_current_bound_evidence(
         transition_workspace, rows, outgoing=(absent,), security_max_age_hours=25
     )
     assert result.cohort_transition.departed == (absent,)
+    from github_repo_auditor.portfolio_truth_validate import validate_truth_snapshot
+
+    validate_truth_snapshot(result.snapshot, security_max_age_hours=25)
+    assert result.snapshot.inputs["github_security"]["absent_outgoing"] == {absent: row}
     row["source_produced_at"] = (NOW + timedelta(minutes=1)).isoformat()
     with pytest.raises(ValueError, match="batch source"):
         _build_test_batch(
             transition_workspace, rows, outgoing=(absent,), security_max_age_hours=25
         )
+
+
+def test_absent_outgoing_publication_preserves_collection_not_current_membership(
+    transition_workspace,
+):
+    import hashlib
+    from github_repo_auditor.github_security_coverage import _provider_result
+    from github_repo_auditor.portfolio_truth_publish import load_prior_security_evidence
+
+    workspace, catalog, output = transition_workspace
+    _publish(workspace, catalog, output, now=NOW - timedelta(hours=2))
+    latest = output / "portfolio-truth-latest.json"
+    prior = hashlib.sha256(latest.read_bytes()).hexdigest()
+    absent = "d/Departed"
+    rows = validate_security_coverage_receipt(
+        _sign(_legacy_receipt_payload(("d/Alpha", absent))),
+        max_age_hours=24,
+        expected_cohort_count=2,
+        now=NOW,
+    ).entries_by_full_name
+    rows[absent]["providers"]["dependabot"] = _provider_result(
+        "dependabot",
+        state="observed",
+        observed_at=NOW.isoformat(),
+        http_status=200,
+        pagination_complete=True,
+        counts={"critical": 0, "high": 0, "medium": 0, "low": 0},
+    )
+    metadata = {**_metadata(NOW), "cohort_repository_count": 2}
+    _publish(
+        workspace,
+        catalog,
+        output,
+        security_alerts_by_name=rows,
+        security_coverage_metadata=metadata,
+        security_cohort_required=("d/Alpha",),
+        security_cohort_outgoing=(absent,),
+        security_cohort_transition=_transition(
+            kind="shrink", prior_truth_sha256=prior, outgoing=(absent,)
+        ),
+        now=NOW,
+    )
+    assert "absent_outgoing" not in metadata
+    payload = json.loads(latest.read_bytes())
+    assert payload["inputs"]["github_security"]["cohort_repository_count"] == 2
+    assert payload["rollups"]["security"]["cohort_repository_count"] == 1
+    assert payload["inputs"]["github_security"]["absent_outgoing"] == {
+        absent: rows[absent]
+    }
+    evidence = load_prior_security_evidence(latest, security_max_age_hours=24)
+    assert set(evidence.alerts_by_full_name) == {"d/Alpha"}
+    assert set(evidence.final_cohort_repositories) == {"d/Alpha"}
+    for change in (
+        "missing",
+        "mismatched",
+        "duplicate",
+        "positive",
+        "standalone",
+        "old",
+    ):
+        modified = json.loads(latest.read_bytes())
+        batch = modified["inputs"]["github_security"]
+        departed = batch["absent_outgoing"]
+        if change == "missing":
+            del batch["absent_outgoing"]
+        elif change == "mismatched":
+            batch["cohort_repository_count"] = 1
+        elif change == "duplicate":
+            departed["d/ALPHA"] = departed.pop(absent)
+            departed["d/ALPHA"]["repo_full_name"] = "d/ALPHA"
+        elif change == "positive":
+            departed[absent]["providers"]["dependabot"]["counts"]["high"] = 1
+        elif change == "standalone":
+            departed[absent] = {"issues": {"open": 2}}
+        else:
+            departed[absent]["providers"]["dependabot"]["observed_at"] = (
+                NOW - timedelta(hours=25)
+            ).isoformat()
+        altered = output / f"altered-{change}.json"
+        altered.write_text(json.dumps(modified))
+        with pytest.raises(PortfolioTruthPublishError):
+            load_prior_security_evidence(altered, security_max_age_hours=24)

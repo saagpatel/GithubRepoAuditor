@@ -15,6 +15,7 @@ from github_repo_auditor.github_security_coverage import (
 )
 from github_repo_auditor.security_overlay_validation import (
     has_receipt,
+    receipt_rows,
     unattested_metadata,
     validate_receipt_batch,
     validate_security_lookup,
@@ -1065,14 +1066,20 @@ def build_portfolio_truth_snapshot(
     reconcile_receipt = (
         security_coverage_metadata is not None and security_alerts_by_name is not None
     )
-    if security_alerts_by_name is not None:
-        validate_security_lookup(security_alerts_by_name)
-        if security_coverage_metadata is None and any(
-            has_receipt(row) for row in security_alerts_by_name.values()
-        ):
-            raise ValueError(
-                "PortfolioTruth GitHub security input is required for receipt-backed rows."
-            )
+    if (
+        security_coverage_metadata is not None
+        and "absent_outgoing" in security_coverage_metadata
+    ):
+        raise ValueError("Absent outgoing evidence is derived from the collection.")
+    collected = (
+        receipt_rows(security_alerts_by_name)
+        if security_alerts_by_name is not None
+        else {}
+    )
+    if security_coverage_metadata is None and collected:
+        raise ValueError(
+            "PortfolioTruth GitHub security input is required for receipt-backed rows."
+        )
     if not reconcile_receipt and (
         require_cohort_transition
         or security_cohort_required is not None
@@ -1101,9 +1108,6 @@ def build_portfolio_truth_snapshot(
         assert candidate is not None
         assert security_coverage_metadata is not None
         assert security_alerts_by_name is not None
-        collected = {
-            key: row for key, row in security_alerts_by_name.items() if has_receipt(row)
-        }
         receipt_time_value = security_coverage_metadata.get("produced_at")
         try:
             receipt_time = datetime.fromisoformat(
@@ -1156,7 +1160,14 @@ def build_portfolio_truth_snapshot(
             now=now,
             receipt_final_projects=_projects_at_clock(projects, now=receipt_time),
             security_alerts_by_name=collected,
-            prior_security_alerts_by_name=prior_security_alerts,
+            # Descriptive prior risks contribute to candidate selection, but
+            # resolution requires a validated prior receipt for the same key.
+            prior_security_alerts_by_name=receipt_rows(
+                {
+                    name: _prior_overlay(entry)
+                    for name, entry in prior_security_alerts.items()
+                }
+            ),
             required_repositories=security_cohort_required,
             outgoing_repositories=security_cohort_outgoing,
             transition=security_cohort_transition,
@@ -1167,6 +1178,19 @@ def build_portfolio_truth_snapshot(
             raise ValueError(
                 "Receipt metadata count differs from collected repositories."
             )
+        # Absent departures have no workspace project. Retain their original
+        # evidence separately without adding them to the next planning cohort.
+        present = {p.identity.repo_full_name for p in projects}
+        absent = set(collected) - present
+        if absent:
+            if not absent <= set(cohort_transition.outgoing) & set(
+                cohort_transition.departed
+            ):
+                raise ValueError("Only verified outgoing repositories can be absent.")
+            security_coverage_metadata = {
+                **security_coverage_metadata,
+                "absent_outgoing": {name: collected[name] for name in sorted(absent)},
+            }
         # Pending attention is deliberately uncollected, never synthetic coverage.
         projects = [
             replace(

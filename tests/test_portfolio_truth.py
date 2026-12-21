@@ -5877,10 +5877,12 @@ def test_portfolio_report_security_posture_lists_open_alerts(
     validate_portfolio_report_markdown(markdown)
 
 
+@pytest.mark.parametrize("state", ["observed", "forbidden", "transient_error", "stale"])
 def test_nonmember_observations_are_visible_without_receipt_admission(
     portfolio_workspace,
     portfolio_catalog,
     legacy_registry,
+    state,
 ):
     from github_repo_auditor.portfolio_truth_reconcile import _build_security_fields
 
@@ -5898,6 +5900,10 @@ def test_nonmember_observations_are_visible_without_receipt_admission(
         }
     )
     assert security.coverage_state == "complete"
+    if state != "observed":
+        security = _build_security_fields(
+            {"providers": {"secret_scanning": {"state": state}}}
+        )
     assert not security.cohort_member and not security.alerts_available
     single = replace(
         snapshot, projects=[replace(snapshot.projects[0], security=security)]

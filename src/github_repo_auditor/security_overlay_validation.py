@@ -232,6 +232,12 @@ def validate_security_lookup(lookup: dict[str, dict]) -> None:
         identities.add(name.casefold())
 
 
+def receipt_rows(lookup: dict[str, dict]) -> dict[str, dict]:
+    """Validate the whole input before separating collection from descriptions."""
+    validate_security_lookup(lookup)
+    return {key: row for key, row in lookup.items() if has_receipt(row)}
+
+
 def validate_receipt_batch(
     rows: dict[str, dict],
     *,

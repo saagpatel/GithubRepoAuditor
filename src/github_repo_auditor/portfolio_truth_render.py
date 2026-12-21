@@ -42,7 +42,7 @@ def _security_overview(projects: list[PortfolioTruthProject]) -> dict[str, int]:
             or security.alerts_available
             or admission.has_findings
             or any(
-                provider.get("state") == "observed"
+                provider.get("state") not in {None, "unknown", "not_requested"}
                 for provider in security.providers.values()
             )
         ):

@@ -172,3 +172,21 @@ supported buckets, count ranges and totals. Only a complete row written
 by an earlier producer can have its old compatibility flag set to false
 in memory. The file and its digest stay unchanged. New snapshots must
 already follow the current format.
+
+### Collection and workspace membership
+
+The input count records all repositories covered by the receipt. Coverage and
+rollup counts describe projects present in the workspace. A declared outgoing
+repository that has left the workspace has no project to attach its evidence
+to. In this case the producer adds an `absent_outgoing` map to
+`inputs.github_security`, keyed by the exact repository identity. It retains
+the normalized receipt observations under the same receipt ID and content
+digest. Readers verify the distinct identities, batch, observation window,
+and fresh zero high and critical Dependabot counts before including the rows
+in the input count. They never reintroduce those rows as current projects or
+as prior findings. Without this map the input count must still match the
+workspace membership count exactly.
+
+Only receipt rows can establish collection or resolution. Standalone
+observations may surface risk, including in a mixed owner-qualified lookup.
+They cannot stand in for a missing receipt row or clear a prior warning.

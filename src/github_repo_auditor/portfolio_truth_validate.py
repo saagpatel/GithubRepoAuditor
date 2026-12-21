@@ -76,6 +76,8 @@ from github_repo_auditor.producer_preflight import ProducerEvidence
 from github_repo_auditor.registry_parser import _normalize, parse_registry_markdown
 from github_repo_auditor.security_admission import derive_security_admission
 from github_repo_auditor.security_overlay_validation import (
+    receipt_rows,
+    validate_receipt_batch,
     unattested_metadata,
     validate_security_overlay,
 )
@@ -840,6 +842,42 @@ def _validate_snapshot_inputs(
         )
 
 
+def _validate_absent_outgoing(
+    metadata: dict,
+    snapshot: PortfolioTruthSnapshot,
+    produced_at: datetime,
+    max_age_hours: int,
+) -> int:
+    """Only fresh, positively resolved departures extend the collected count."""
+    rows = metadata["absent_outgoing"]
+    if not rows or not metadata.get("receipt_id") or not metadata.get("content_sha256"):
+        raise ValueError("Missing bound outgoing security evidence.")
+    collected = receipt_rows(rows)
+    if len(collected) != len(rows):
+        raise ValueError("Outgoing security evidence requires receipt rows.")
+    validate_receipt_batch(
+        collected,
+        produced_at=produced_at,
+        current=snapshot.generated_at,
+        max_age_hours=max_age_hours,
+        metadata=metadata,
+    )
+    present = {p.identity.repo_full_name.casefold() for p in snapshot.projects}
+    for name, row in collected.items():
+        provider = row["providers"]["dependabot"]
+        counts = provider.get("counts") or {}
+        if (
+            name.casefold() in present
+            or row["receipt_state"] != "fresh"
+            or row["repository"]["state"] in {"not_found", "gone"}
+            or provider["state"] != "observed"
+            or counts.get("critical") != 0
+            or counts.get("high") != 0
+        ):
+            raise ValueError("Invalid absent outgoing security evidence.")
+    return len(collected)
+
+
 def _validate_github_security_input(
     value: Any,
     *,
@@ -861,6 +899,7 @@ def _validate_github_security_input(
         "content_sha256",
     }
     required = allowed - {"receipt_id", "content_sha256"}
+    allowed.add("absent_outgoing")
     if (
         not isinstance(value, dict)
         or not required.issubset(value)
@@ -921,6 +960,10 @@ def _validate_github_security_input(
         for project in snapshot.projects
         if not project.identity.project_key.startswith("supp:")
     )
+    if "absent_outgoing" in value:
+        expected_cohort_count += _validate_absent_outgoing(
+            value, snapshot, produced_at, security_max_age_hours
+        )
     if (
         not isinstance(cohort_count, int)
         or isinstance(cohort_count, bool)
