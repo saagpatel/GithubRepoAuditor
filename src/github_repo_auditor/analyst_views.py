@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 from collections import defaultdict
 from pathlib import Path
 
@@ -287,18 +289,24 @@ def load_previous_report_path(
     catalog = load_run_catalog(output_dir, username)
     if not catalog:
         return None
-    current = current_report_path.absolute() if current_report_path else None
+    try:
+        current = current_report_path.stat() if current_report_path else None
+    except (FileNotFoundError, NotADirectoryError):
+        current = None
     for entry in catalog:
         report_path = entry.get("report_path")
         if not report_path:
             continue
         path = Path(report_path)
-        if current is not None and path.absolute() == current:
+        try:
+            candidate = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
             continue
-        if path.is_file():
-            if current is not None and current.is_file() and path.samefile(current):
-                continue
-            return path
+        if not stat.S_ISREG(candidate.st_mode):
+            continue
+        if current is not None and os.path.samestat(candidate, current):
+            continue
+        return path
     return None
 
 

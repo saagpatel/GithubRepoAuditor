@@ -27,29 +27,28 @@ From this repo:
 make demo
 ```
 
-Expected outputs:
+The command prints a fresh directory under `output/demo-runs/` containing
 
-- `output/demo/demo-report.json`
-- `output/demo/demo-workbook.xlsx`
-- `output/demo/dashboard-*.html`
-- `output/demo/operator-control-center-demo.json`
-- `output/demo/operator-control-center-demo.md`
-- `output/demo/portfolio-truth-latest.json`
-- `output/demo/portfolio-warehouse.db`
+- `demo-report.json`
+- `demo-workbook.xlsx`
+- `dashboard-*.html`
+- `operator-control-center-demo.json`
+- `operator-control-center-demo.md`
+- `portfolio-truth-latest.json`
+- `portfolio-warehouse.db`
 
 Then launch the desktop shell from the sibling app:
 
 ```sh
+DEMO_DIR="<absolute directory printed by make demo>"
 cd ../PortfolioCommandCenter
 pnpm install
-pnpm demo:desktop
+PCC_OUTPUT_DIR="$DEMO_DIR" VITE_DEMO_OUTPUT_DIR="$DEMO_DIR" pnpm demo:desktop:fixture
 ```
 
-In the app header, set the output directory to:
-
-```text
-../GithubRepoAuditor/output/demo
-```
+Set `DEMO_DIR` to the absolute directory printed by `make demo` before
+launching. The fixture launcher defaults to the committed `output/demo`
+reference snapshot when no directory is supplied.
 
 If the recording needs live-shaped data, create a sanitized output directory first. Do not point a public recording at the private live `output/` directory.
 
@@ -88,7 +87,7 @@ If the recording needs live-shaped data, create a sanitized output directory fir
 
 Before publishing:
 
-- [ ] Confirm the app is using `output/demo` or another sanitized output directory.
+- [ ] Confirm the app is using the generated demo directory or the committed `output/demo` reference.
 - [ ] Confirm no private repo names are readable.
 - [ ] Confirm no terminal panes or local paths are visible.
 - [ ] Confirm no account names, tokens, hostnames, or private URLs are visible.
@@ -101,7 +100,8 @@ Run:
 
 ```sh
 make demo
-python scripts/validate_proof_package.py docs/demo-proof/public-fixture/proof-package.json
+DEMO_DIR="<absolute directory printed by make demo>"
+python scripts/validate_proof_package.py docs/demo-proof/public-fixture/demo-run.json --demo-dir "$DEMO_DIR"
 ```
 
 For the desktop shell:

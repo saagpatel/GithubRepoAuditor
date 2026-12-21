@@ -4,7 +4,7 @@ This proof package covers the public-safe Portfolio Command Center demo path.
 
 Unlike the private local proof package in `../2026-06-07/`, this package is
 designed for external sharing. It uses committed fixture data and generated demo
-artifacts under `output/demo/`, so it does not require private repo state,
+artifacts in a new directory under `output/demo-runs/`, so it does not require private repo state,
 tokens, Notion, bridge-db, personal-ops, SecondBrain, or notification-hub.
 
 ## Generate The Evidence
@@ -13,30 +13,40 @@ From the GitHub Repo Auditor repo:
 
 ```sh
 make demo
-python scripts/validate_proof_package.py docs/demo-proof/public-fixture/proof-package.json
+DEMO_DIR="<directory printed by make demo>"
+python scripts/validate_proof_package.py docs/demo-proof/public-fixture/demo-run.json --demo-dir "$DEMO_DIR"
 ```
 
-Expected generated artifacts:
+Expected artifacts inside the selected directory follow. The committed
+`output/demo/` snapshot remains available for reference.
 
-- `output/demo/demo-report.json`
-- `output/demo/demo-workbook.xlsx`
-- `output/demo/dashboard-sample-user-2026-04-12.html`
-- `output/demo/operator-control-center-demo.json`
-- `output/demo/operator-control-center-demo.md`
-- `output/demo/portfolio-truth-latest.json`
-- `output/demo/portfolio-truth-history-01.json` through `-09.json`
-- `output/demo/weekly-command-center-demo.json`
-- `output/demo/security-burndown-demo.json`
-- `output/demo/pending-proposals.json`
-- `output/demo/portfolio-warehouse.db`
+- `demo-report.json`
+- `demo-workbook.xlsx`
+- `dashboard-sample-user-2026-04-12.html`
+- `operator-control-center-demo.json`
+- `operator-control-center-demo.md`
+- `portfolio-truth-latest.json`
+- `portfolio-truth-history-01.json` through `-09.json`
+- `weekly-command-center-demo.json`
+- `security-burndown-demo.json`
+- `pending-proposals.json`
+- `portfolio-warehouse.db`
 
 The truth artifacts are regenerated on every run: the schema version comes from
 the producer constant and the timestamp is computed at generation time, so the
 demo always reflects the current contract. `validate_proof_package.py` fails the
-package if either drifts. The committed proof manifest still declares schema
+package if either drifts. The run manifest checks the 19 expected files in the selected folder.
+The generator writes a separate local marker, `.demo-complete-v1`, after the
+exports finish. Validate the original run directory. A copied directory or
+an incomplete run needs a fresh `make demo`. The marker distinguishes local
+runs from copies. It does not authenticate the files or certify desktop captures.
+
+New demo warehouse rows explicitly resolve `demo-report.json` beside the
+database. Older relative paths keep their working-directory interpretation.
+
+The archived `proof-package.json` still declares schema
 `0.11.0`, while the producer emits `0.12.0`; `make demo` does not update that
-manifest. Validation requires its schema metadata to be reconciled with the
-current producer as well as fresh generated artifacts.
+manifest. Its original schema and freshness checks continue to apply.
 
 ## Desktop Demo
 
@@ -44,11 +54,11 @@ From the sibling Portfolio Command Center repo:
 
 ```sh
 pnpm install
-pnpm demo:desktop:fixture
+PCC_OUTPUT_DIR="$DEMO_DIR" VITE_DEMO_OUTPUT_DIR="$DEMO_DIR" pnpm demo:desktop:fixture
 ```
 
-The fixture launch script preloads the public-safe fixture output directory in
-the app header.
+Set `DEMO_DIR` to the generated directory first. The fixture launcher defaults
+to the committed reference snapshot when no directory is supplied.
 
 Use `pnpm demo:desktop` only for manual live or custom-output review. Do not use
 the live local default output directory for public recording.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,15 +36,7 @@ def _load_demo_tools() -> tuple[object, object, object, object, object, object, 
 
 
 FIXTURE_PATH = ROOT / "fixtures" / "demo" / "sample-report.json"
-OUTPUT_DIR = ROOT / "output" / "demo"
 
-# Portfolio Command Center discovers these artifacts by filename prefix, so a
-# superseded file from an earlier generation would still be picked up.
-PCC_ARTIFACT_PREFIXES = (
-    "portfolio-truth-",
-    "weekly-command-center-",
-    "security-burndown-",
-)
 WEEKLY_DIGEST_FILENAME = "weekly-command-center-demo.json"
 SECURITY_BURNDOWN_FILENAME = "security-burndown-demo.json"
 PROPOSALS_FILENAME = "pending-proposals.json"
@@ -139,8 +132,13 @@ def main() -> None:
         export_html_dashboard,
         export_excel,
     ) = _load_demo_tools()
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    runs_dir = ROOT / "output" / "demo-runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = Path(tempfile.mkdtemp(prefix="run-", dir=runs_dir))
     report_data = json.loads(FIXTURE_PATH.read_text())
+    report_data["operator_summary"]["control_center_reference"] = (
+        "operator-control-center-demo.json"
+    )
     diff_data = _demo_diff_data()
 
     for audit in report_data.get("audits", []):
@@ -149,21 +147,22 @@ def main() -> None:
     report_data["run_change_summary"] = build_run_change_summary(diff_data)
     report_data["language_trends"] = _demo_language_trends(report_data)
 
-    report_path = OUTPUT_DIR / "demo-report.json"
+    report_path = output_dir / "demo-report.json"
     report_path.write_text(json.dumps(report_data, indent=2))
 
-    export_html_dashboard(report_data, OUTPUT_DIR, diff_data=diff_data)
-    export_excel(
+    # The dashboard reads this run's truth when rendering the risk summary.
+    _write_demo_command_center_artifacts(output_dir)
+    export_html_dashboard(report_data, output_dir, diff_data=diff_data)
+    workbook_path = export_excel(
         report_path,
-        OUTPUT_DIR / "demo-workbook.xlsx",
+        output_dir / "demo-workbook.xlsx",
         diff_data=diff_data,
         excel_mode="standard",
     )
-    _write_demo_command_center_artifacts()
-    _write_demo_warehouse(report_data, report_path)
+    _write_demo_warehouse(report_data, report_path, output_dir)
 
-    control_center_json = OUTPUT_DIR / "operator-control-center-demo.json"
-    control_center_md = OUTPUT_DIR / "operator-control-center-demo.md"
+    control_center_json = output_dir / "operator-control-center-demo.json"
+    control_center_md = output_dir / "operator-control-center-demo.md"
     artifact_payload = control_center_artifact_payload(report_data, report_data)
     control_center_json.write_text(json.dumps(artifact_payload, indent=2))
     control_center_md.write_text(
@@ -174,7 +173,13 @@ def main() -> None:
         )
     )
 
-    print(f"Demo artifacts written to {OUTPUT_DIR}")
+    from github_repo_auditor.demo_run import complete_demo_run
+
+    complete_demo_run(output_dir)
+    print(f"Demo artifacts written to {output_dir}")
+    print(f"Workbook: {workbook_path}")
+    for artifact in sorted(output_dir.iterdir()):
+        print(f"  {artifact}")
 
 
 def _parse_generated_at(value: str | None) -> datetime:
@@ -188,7 +193,7 @@ def _write_json(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload, indent=2))
 
 
-def _write_demo_command_center_artifacts() -> None:
+def _write_demo_command_center_artifacts(output_dir: Path) -> None:
     """Regenerate every Portfolio Command Center artifact from the synthetic fixture.
 
     The demo truth is intentionally independent of the sample audit report: the
@@ -205,32 +210,30 @@ def _write_demo_command_center_artifacts() -> None:
     )
     from github_repo_auditor.portfolio_truth_types import TRUTH_LATEST_FILENAME
 
-    # Prefix-discovered artifacts from an earlier generation would still be
-    # picked up by the consumer, so clear them before writing the new set.
-    for existing in OUTPUT_DIR.glob("*.json"):
-        if existing.name.startswith(PCC_ARTIFACT_PREFIXES):
-            existing.unlink()
-
     generated_at = fixture_generated_at()
     snapshot = build_snapshot(generated_at)
-    _write_json(OUTPUT_DIR / TRUTH_LATEST_FILENAME, snapshot)
+    _write_json(output_dir / TRUTH_LATEST_FILENAME, snapshot)
     for name, history in history_snapshots(generated_at):
-        _write_json(OUTPUT_DIR / name, history)
-    _write_json(OUTPUT_DIR / WEEKLY_DIGEST_FILENAME, build_weekly_digest(snapshot))
+        _write_json(output_dir / name, history)
+    _write_json(output_dir / WEEKLY_DIGEST_FILENAME, build_weekly_digest(snapshot))
     _write_json(
-        OUTPUT_DIR / SECURITY_BURNDOWN_FILENAME, build_security_burndown(snapshot)
+        output_dir / SECURITY_BURNDOWN_FILENAME, build_security_burndown(snapshot)
     )
-    _write_json(OUTPUT_DIR / PROPOSALS_FILENAME, build_proposals(generated_at))
+    _write_json(output_dir / PROPOSALS_FILENAME, build_proposals(generated_at))
 
 
-def _write_demo_warehouse(report_data: dict[str, Any], report_path) -> None:
-    from github_repo_auditor.models import AnalyzerResult, AuditReport, RepoAudit, RepoMetadata
-    from github_repo_auditor.warehouse import WAREHOUSE_FILENAME, write_warehouse_snapshot
+def _write_demo_warehouse(
+    report_data: dict[str, Any], report_path: Path, output_dir: Path
+) -> None:
+    from github_repo_auditor.models import (
+        AnalyzerResult,
+        AuditReport,
+        RepoAudit,
+        RepoMetadata,
+    )
+    from github_repo_auditor.warehouse import write_warehouse_snapshot
 
     generated_at = _parse_generated_at(report_data.get("generated_at"))
-    warehouse_path = OUTPUT_DIR / WAREHOUSE_FILENAME
-    if warehouse_path.exists():
-        warehouse_path.unlink()
     audits: list[RepoAudit] = []
     for item in report_data.get("audits", []):
         metadata = item.get("metadata", {})
@@ -324,7 +327,9 @@ def _write_demo_warehouse(report_data: dict[str, Any], report_path) -> None:
         run_change_summary=report_data.get("run_change_summary", ""),
         run_change_counts=dict(report_data.get("run_change_counts", {})),
     )
-    write_warehouse_snapshot(report, OUTPUT_DIR, report_path)
+    write_warehouse_snapshot(
+        report, output_dir, Path(report_path.name), demo_relative=True
+    )
 
 
 if __name__ == "__main__":

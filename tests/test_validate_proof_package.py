@@ -231,3 +231,67 @@ def test_manifest_without_a_truth_artifact_is_unaffected(tmp_path: Path) -> None
     manifest = {"source_state": {}, "artifacts": [{"path": "SUMMARY.md"}]}
 
     assert validate_truth_currency(manifest, tmp_path / "proof-package.json") == []
+
+
+def test_selected_demo_directory_is_used_for_presence_and_currency(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from scripts import validate_proof_package as validator
+
+    monkeypatch.setattr(validator, "_PROJECT_ROOT", tmp_path)
+    manifest_path = _truth_manifest(
+        tmp_path,
+        declared_schema=PRODUCER_TRUTH_SCHEMA_VERSION,
+        truth_schema=PRODUCER_TRUTH_SCHEMA_VERSION,
+        age_hours=1,
+    )
+    manifest = json.loads(manifest_path.read_text())
+    manifest["artifacts"][0]["path"] = "output/demo/portfolio-truth-latest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    reference = tmp_path / "output" / "demo"
+    reference.mkdir(parents=True)
+    truth = reference / "portfolio-truth-latest.json"
+    (tmp_path / truth.name).rename(truth)
+    selected = tmp_path / "output" / "demo-runs" / "run-test"
+    selected.mkdir(parents=True)
+    from github_repo_auditor.demo_run import complete_demo_run
+
+    complete_demo_run(selected)
+
+    assert validate_manifest(manifest_path) == []
+    assert validate_manifest(manifest_path, selected)
+    manifest["source_state"]["require_demo_dir"] = True
+    for invalid in ("", "..", "../outside.json", "/outside.json", "dir/other.json"):
+        manifest["artifacts"][0]["path"] = invalid
+        manifest_path.write_text(json.dumps(manifest))
+        assert (
+            "required local demo file" in validate_manifest(manifest_path, selected)[0]
+        )
+    manifest["artifacts"][0]["path"] = truth.name
+    manifest_path.write_text(json.dumps(manifest))
+    assert any(
+        "required artifact missing" in e
+        for e in validate_manifest(manifest_path, selected)
+    )
+    selected_truth = selected / truth.name
+    selected_truth.write_text(
+        json.dumps({"schema_version": "old", "generated_at": "2020-01-01T00:00:00Z"})
+    )
+    errors = validate_manifest(manifest_path, selected)
+    assert any("declares schema_version 'old'" in e for e in errors)
+    assert any("outside the 48h freshness window" in e for e in errors)
+    selected_truth.write_bytes(truth.read_bytes())
+    assert validate_manifest(manifest_path, selected) == []
+    assert truth.exists()
+    manifest["source_state"]["source_truth_schema"] = "obsolete-schema"
+    manifest_path.write_text(json.dumps(manifest))
+    assert any(
+        "source_truth_schema" in error
+        for error in validate_manifest(manifest_path, selected)
+    )
+
+
+def test_missing_selected_demo_directory_is_rejected(tmp_path: Path) -> None:
+    assert validate_manifest(tmp_path / "unused.json", tmp_path / "missing") == [
+        f"selected demo directory does not exist: {tmp_path / 'missing'}"
+    ]

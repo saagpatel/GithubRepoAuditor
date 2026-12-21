@@ -106,7 +106,13 @@ def export_html_dashboard(
     _risk_lookup = build_risk_lookup(output_dir)
     _tier_counts: dict[str, int] = {}
     _top_elevated: list[dict] = []
+    # Display names and repository aliases share one lookup entry per project.
+    # Keep both names for individual cards and count each entry once here.
+    seen_entries: set[int] = set()
     for _name, _entry in _risk_lookup.items():
+        if id(_entry) in seen_entries:
+            continue
+        seen_entries.add(id(_entry))
         _tier_counts[_entry["risk_tier"]] = _tier_counts.get(_entry["risk_tier"], 0) + 1
         if _entry["risk_tier"] == "elevated":
             _top_elevated.append(
