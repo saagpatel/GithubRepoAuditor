@@ -1,7 +1,12 @@
 """Strict, bounded JSON transport for ordinary portfolio truth publication.
 
-Only the publisher's data arguments cross this boundary. No environment,
-credentials, executable objects, or error envelopes are read or serialized.
+Requests carry the publisher's data arguments and results carry its immutable
+publication result. Failure envelopes carry a publication, validation, or
+cohort message. Only cohort failures may include JSON-native diagnostic
+objects, subject to the same nesting and byte limits as requests.
+
+No environment, credentials, executable objects, or tracebacks are read or
+serialized by this codec.
 """
 
 from __future__ import annotations
@@ -163,14 +168,16 @@ def _offset_us(value: timedelta) -> int:
 
 def _clock(value: object, *, decoding: bool) -> datetime | dict:
     if not decoding:
-        _require(type(value) is datetime and value.utcoffset() is not None, "clock")
+        _require(type(value) is datetime, "clock")
         tz = value.tzinfo
+        _require(type(tz) in (timezone, ZoneInfo), "timezone")
         if type(tz) is timezone:
             zone = {"kind": "fixed", "name": _text(value.tzname(), "zone name")}
         elif type(tz) is ZoneInfo and tz.key is not None:
             zone = {"kind": "zoneinfo", "key": _text(tz.key, "zone key", nonempty=True)}
         else:
             raise ValueError("Unsupported publication wire timezone.")
+        _require(value.utcoffset() is not None, "clock")
         return {
             "local": value.replace(tzinfo=None).isoformat(),
             "fold": value.fold,
@@ -235,6 +242,9 @@ def _producer(value: object, *, decoding: bool) -> object:
         _text(obj._verified_at_text, "producer clock text", nonempty=True)
     _count(obj.dirty_path_count, "producer dirty count")
     _require(type(obj.worktree_clean) is bool, "producer clean flag")
+    # Validate the exact clock type and timezone before invoking to_dict(),
+    # which may otherwise call methods on an unsupported value.
+    clock = _clock(obj.verified_at, decoding=False)
     # The publisher verifies this receipt again before using it.
     verified = ProducerEvidence.from_dict(obj.to_dict())
     _require(
@@ -242,7 +252,6 @@ def _producer(value: object, *, decoding: bool) -> object:
         and obj.verified_at.astimezone(UTC) == verified.verified_at.astimezone(UTC),
         "producer clock",
     )
-    clock = _clock(obj.verified_at, decoding=False)
     if decoding:
         return obj
     return {
@@ -525,9 +534,15 @@ def _failure(value: object) -> dict:
 
 
 def encode_failure(kind: str, message: str, diagnostics: dict | None = None) -> bytes:
-    """Encode CLI diagnostics without transporting an exception or traceback."""
-    failure = _failure({"kind": kind, "message": message, "diagnostics": diagnostics})
-    return _dump({"schema": "PublicationFailureV1", "failure": failure})
+    """Encode a message and optional cohort diagnostics without a traceback."""
+    envelope = {
+        "schema": "PublicationFailureV1",
+        "failure": {"kind": kind, "message": message, "diagnostics": diagnostics},
+    }
+    # Count shared containers before _failure recursively validates them.
+    _measure(envelope, _Budget())
+    _failure(envelope["failure"])
+    return _dump(envelope)
 
 
 def decode_failure(raw: bytes) -> dict:

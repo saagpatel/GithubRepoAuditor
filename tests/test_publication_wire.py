@@ -354,3 +354,79 @@ def test_encoder_rejects_invalid_fixed_zone_name():
     clock = datetime(2026, 1, 1, tzinfo=timezone(timedelta(0), "bad\0name"))
     with pytest.raises(ValueError, match="zone name"):
         wire.encode_request({**paths(), "now": clock})
+
+
+def test_failure_encoder_bounds_shared_diagnostics_before_validation(monkeypatch):
+    shared = ["diagnostic"]
+    for _ in range(40):
+        shared = [shared, shared]
+    monkeypatch.setattr(wire, "MAX_WIRE_BYTES", 1024)
+
+    def should_not_validate(*args, **kwargs):
+        pytest.fail("Oversized diagnostics reached unbounded validation")
+
+    monkeypatch.setattr(wire, "_failure", should_not_validate)
+    with pytest.raises(ValueError, match="size"):
+        wire.encode_failure("cohort", "refused", {"shared": shared})
+
+
+def test_failure_envelopes_roundtrip_and_reject_noncohort_diagnostics():
+    for kind in ("publication", "validation"):
+        assert wire.decode_failure(wire.encode_failure(kind, "refused")) == {
+            "kind": kind,
+            "message": "refused",
+            "diagnostics": None,
+        }
+        with pytest.raises(ValueError):
+            wire.encode_failure(kind, "refused", {"detail": "unexpected"})
+    diagnostics = {"rows": [{"repository": "example/repo"}]}
+    assert wire.decode_failure(
+        wire.encode_failure("cohort", "refused", diagnostics)
+    ) == {"kind": "cohort", "message": "refused", "diagnostics": diagnostics}
+
+
+def test_unsupported_timezone_is_never_invoked_by_clock_encoders():
+    from dataclasses import replace
+    from datetime import tzinfo
+
+    class UnsupportedZone(tzinfo):
+        def utcoffset(self, dt):
+            pytest.fail("Unsupported timezone was invoked")
+
+        def dst(self, dt):
+            pytest.fail("Unsupported timezone was invoked")
+
+        def tzname(self, dt):
+            pytest.fail("Unsupported timezone was invoked")
+
+    clock = datetime(2026, 1, 1, tzinfo=UnsupportedZone())
+    with pytest.raises(ValueError, match="timezone"):
+        wire.encode_request({**paths(), "now": clock})
+    evidence = replace(producer(), verified_at=clock, _verified_at_text=None)
+    with pytest.raises(ValueError, match="timezone"):
+        wire.encode_request({**paths(), "producer_evidence": evidence})
+
+
+def test_producer_rejects_non_datetime_before_calling_its_methods():
+    from dataclasses import replace
+
+    class InvalidClock:
+        def isoformat(self):
+            pytest.fail("Invalid producer clock was invoked")
+
+    evidence = replace(producer(), verified_at=InvalidClock(), _verified_at_text=None)
+    with pytest.raises(ValueError, match="clock"):
+        wire.encode_request({**paths(), "producer_evidence": evidence})
+
+
+def test_datetime_subclasses_are_rejected_before_method_dispatch():
+    class InvalidDatetime(datetime):
+        def utcoffset(self):
+            pytest.fail("Datetime subclass was invoked")
+
+        def isoformat(self, *args, **kwargs):
+            pytest.fail("Datetime subclass was invoked")
+
+    clock = InvalidDatetime(2026, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match="clock"):
+        wire.encode_request({**paths(), "now": clock})
