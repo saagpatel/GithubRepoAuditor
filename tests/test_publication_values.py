@@ -271,3 +271,70 @@ def test_node_budget_charges_keys_and_skips_quoted_syntax(monkeypatch):
         values._dump_json(item, 256)
     with pytest.raises(ValueError, match="node count"):
         values._load_json(raw, 256)
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_native_path_rejects_lazy_string_subclass_before_parsing(joined):
+    class UnsafeText(str):
+        def unexpected(self, *args, **kwargs):
+            pytest.fail("Retained path string was invoked")
+
+        __str__ = __bool__ = __len__ = __getitem__ = unexpected
+        startswith = split = encode = unexpected
+
+    part = UnsafeText("example")
+    path = Path("reports", part) if joined else Path(part)
+    assert type(path) is type(Path())
+    with pytest.raises(ValueError, match="path"):
+        values._path(path, decoding=False)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        Path(),
+        Path("//share/root"),
+        Path("../reports/./current"),
+        Path("one/two").parent,
+        Path("a").with_name("b"),
+        Path("one", "", "two"),
+        Path("é" * 2048),
+        Path(*(["x"] * 1024)),
+    ],
+)
+def test_supported_native_paths_roundtrip(path):
+    expected = str(path)
+    assert values._path(path, decoding=False) == expected
+    assert values._path(expected, decoding=True) == path
+
+
+@pytest.mark.parametrize("text", ["é" * 2049, "/".join(["x"] * 1025)])
+def test_paths_are_bounded_before_interpretation(text):
+    with pytest.raises(ValueError, match="path"):
+        values._path(text, decoding=True)
+    with pytest.raises(ValueError, match="path"):
+        values._path(Path(text), decoding=False)
+
+
+@pytest.mark.parametrize(
+    "key", ["x" * 256, "/".join(["x"] * 17), "A/../B", "A//B", "/absolute"]
+)
+def test_out_of_domain_zone_keys_never_reach_resolver(key, monkeypatch):
+    zone = zoneinfo.ZoneInfo.from_file(io.BytesIO(_fixture_zone(0, 0)), key=key)
+    with pytest.raises(ValueError, match="zone key"):
+        values._clock(datetime(2026, 1, 1, tzinfo=zone), decoding=False)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Out-of-domain key reached ZoneInfo")
+
+    row = values._clock(datetime(2026, 1, 1, tzinfo=UTC), decoding=False)
+    row["zone"] = {"kind": "zoneinfo", "key": key}
+    monkeypatch.setattr(values, "ZoneInfo", unexpected)
+    with pytest.raises(ValueError, match="zone key"):
+        values._clock(row, decoding=True)
+
+
+def test_zone_key_limits_are_inclusive():
+    key = "/".join(["a" * 15] * 16)
+    assert len(key) == 255
+    assert values._zone_key(key) == key

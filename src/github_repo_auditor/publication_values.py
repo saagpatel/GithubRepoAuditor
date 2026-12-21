@@ -14,6 +14,10 @@ MAX_WIRE_BYTES = 64 * 1024 * 1024
 MAX_WIRE_NODES = 512 * 1024
 _MAX_DEPTH = 70
 _PATH_TYPE = type(Path())
+_MAX_PATH_BYTES = 4096
+_MAX_PATH_COMPONENTS = 1024
+_MAX_ZONE_BYTES = 255
+_MAX_ZONE_COMPONENTS = 16
 
 
 def _require(condition: bool, label: str) -> None:
@@ -55,11 +59,56 @@ def _json_value(value: object, *, limit: int = MAX_WIRE_BYTES) -> object:
     return value
 
 
+def _path_text(value: object) -> str:
+    _require(type(value) is str and len(value) <= _MAX_PATH_BYTES, "path")
+    text = _text(value, "path", nonempty=True)
+    _require(len(text.encode()) <= _MAX_PATH_BYTES, "path bytes")
+    _require(
+        sum(bool(part) for part in text.split("/")) <= _MAX_PATH_COMPONENTS,
+        "path components",
+    )
+    return text
+
+
 def _path(value: object, *, decoding: bool) -> Path | str:
     if decoding:
-        return Path(_text(value, "path", nonempty=True))
+        return Path(_path_text(value))
     _require(type(value) is _PATH_TYPE, "path")
-    return _text(str(value), "path", nonempty=True)
+    # CPython 3.12+ retains constructor arguments and parses lazily. Never
+    # ask the supplied instance to format or parse them. Rebuild from a
+    # bounded snapshot of exact strings; reject unfamiliar representations.
+    raw = getattr(value, "_raw_paths", None)
+    _require(type(raw) is list and len(raw) <= _MAX_PATH_COMPONENTS, "path")
+    parts = tuple(raw)
+    remaining = _MAX_PATH_BYTES
+    for part in parts:
+        _require(type(part) is str and len(part) <= remaining, "path")
+        remaining -= len(_text(part, "path").encode())
+        _require(remaining >= 0, "path bytes")
+    text = _path_text(str(Path(*parts)))
+    cached = getattr(value, "_str", text)
+    _require(type(cached) is str and cached == text, "path cache")
+    return text
+
+
+def _zone_key(value: object) -> str:
+    # Bound both the filename and the fallback resource package lookup
+    # before resolving a named zone, even for a file-backed sender.
+    _require(
+        type(value) is str and 0 < len(value) <= _MAX_ZONE_BYTES and value.isascii(),
+        "zone key",
+    )
+    parts = value.split("/")
+    _require(
+        len(parts) <= _MAX_ZONE_COMPONENTS
+        and all(
+            part not in ("", ".", "..")
+            and all(c.isalnum() or c in "_+-." for c in part)
+            for part in parts
+        ),
+        "zone key",
+    )
+    return value
 
 
 def _offset_us(value: timedelta) -> int:
@@ -82,7 +131,7 @@ def _clock(value: object, *, decoding: bool) -> datetime | dict:
         if type(tz) is timezone:
             zone = {"kind": "fixed", "name": _text(value.tzname(), "zone name")}
         elif type(tz) is ZoneInfo and tz.key is not None:
-            zone = {"kind": "zoneinfo", "key": _text(tz.key, "zone key", nonempty=True)}
+            zone = {"kind": "zoneinfo", "key": _zone_key(tz.key)}
         else:
             raise ValueError("Unsupported publication wire timezone.")
         encoded = {
@@ -119,7 +168,7 @@ def _clock(value: object, *, decoding: bool) -> datetime | dict:
             )
         elif kind == "zoneinfo":
             _object(zone, {"kind", "key"}, "clock zone")
-            tz = ZoneInfo(_text(zone["key"], "zone key", nonempty=True))
+            tz = ZoneInfo(_zone_key(zone["key"]))
         else:
             raise ValueError("Invalid publication wire timezone.")
         result = local.replace(tzinfo=tz, fold=row["fold"])
