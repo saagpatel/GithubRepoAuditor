@@ -286,3 +286,29 @@ def test_candidate_name_changes_after_open(tmp_path, monkeypatch, change):
     monkeypatch.setattr(Path, "stat", named_after_open)
     assert analyst_views.load_previous_report_path(tmp_path, "user") == older
     assert calls == 2
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory symlink")
+def test_catalog_path_through_link_parent_can_reach_an_older_report(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor import analyst_views
+
+    archive = tmp_path / "archive"
+    child = archive / "child"
+    child.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(child, target_is_directory=True)
+    current = tmp_path / "latest.json"
+    current.write_bytes(b"current")
+    prior = archive / "latest.json"
+    prior.write_bytes(b"previous")
+    catalog_path = link / ".." / "latest.json"
+    monkeypatch.setattr(
+        analyst_views,
+        "load_run_catalog",
+        lambda *_: [{"report_path": str(catalog_path)}],
+    )
+    selected = analyst_views.load_previous_report_path(tmp_path, "user", current)
+    assert selected == catalog_path
+    assert selected.samefile(prior)
