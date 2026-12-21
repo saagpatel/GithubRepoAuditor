@@ -960,35 +960,43 @@ def _latest_truth_cleared_security_repos(output_dir: Path) -> set[str]:
         return set()
     try:
         truth = json.loads(truth_path.read_text())
-    except Exception:
+        repos: set[str] = set()
+        for project in truth.get("projects") or []:
+            if not isinstance(project, dict):
+                continue
+            security = project.get("security") or {}
+            if not security.get("alerts_available"):
+                continue
+            if any(
+                int(security.get(key) or 0) > 0
+                for key in (
+                    "dependabot_critical",
+                    "dependabot_high",
+                    "code_scanning_critical",
+                    "code_scanning_high",
+                    "secret_scanning_open",
+                )
+            ):
+                continue
+            identity = project.get("identity") or {}
+            for name in (
+                identity.get("display_name"),
+                identity.get("project_key"),
+                str(identity.get("repo_full_name") or "").rsplit("/", 1)[-1],
+            ):
+                if name:
+                    repos.add(str(name))
+        return repos
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ):
+        # Malformed truth cannot clear an operator warning.
         return set()
-    repos: set[str] = set()
-    for project in truth.get("projects") or []:
-        if not isinstance(project, dict):
-            continue
-        security = project.get("security") or {}
-        if not security.get("alerts_available"):
-            continue
-        if any(
-            int(security.get(key) or 0) > 0
-            for key in (
-                "dependabot_critical",
-                "dependabot_high",
-                "code_scanning_critical",
-                "code_scanning_high",
-                "secret_scanning_open",
-            )
-        ):
-            continue
-        identity = project.get("identity") or {}
-        for name in (
-            identity.get("display_name"),
-            identity.get("project_key"),
-            str(identity.get("repo_full_name") or "").rsplit("/", 1)[-1],
-        ):
-            if name:
-                repos.add(str(name))
-    return repos
 
 
 def _is_cleared_security_posture_item(

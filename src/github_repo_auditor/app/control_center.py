@@ -22,6 +22,7 @@ from github_repo_auditor.operator_control_center import (
     normalize_review_state,
 )
 from github_repo_auditor.operator_control_center_artifacts import (
+    _sanitized_snapshot_for_rendering,
     write_control_center_artifacts,
 )
 from github_repo_auditor.report_state import (
@@ -87,6 +88,17 @@ def run_control_center_mode(args: Any, parser: Any) -> None:
         print_info(
             weekly_digest.get("decision") or "Refresh the audit report, then rerun."
         )
+        if source_freshness.get("status") == "unknown":
+            review_items = [
+                item
+                for item in snapshot.get("operator_queue") or []
+                if isinstance(item, dict) and item.get("kind") == "review"
+            ]
+            safe_queue = _sanitized_snapshot_for_rendering(
+                {"operator_queue": review_items}
+            )["operator_queue"]
+            if safe_queue:
+                print_info(f"Retained review items: {len(safe_queue)}")
     else:
         _print_control_center_summary(snapshot)
     print_info(f"Control center JSON: {json_artifact}")

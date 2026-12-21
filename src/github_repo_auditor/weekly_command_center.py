@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.linux_publication_mount import require_linux_mount
 from github_repo_auditor.portfolio_automation import select_automation_candidates
 from github_repo_auditor.portfolio_decision_queue import build_decision_digest
 from github_repo_auditor.portfolio_truth_types import (
@@ -17,6 +20,7 @@ from github_repo_auditor.portfolio_truth_trends import (
     render_movement_summary,
 )
 from github_repo_auditor.report_enrichment import build_weekly_review_pack
+from github_repo_auditor.replacement_metadata import require_ownership_mount
 from github_repo_auditor.security_admission import derive_security_admission
 from github_repo_auditor.timestamps import parse_utc_timestamp
 
@@ -151,7 +155,13 @@ def _source_freshness(
     truth_generated_at = _parse_datetime(portfolio_truth.get("generated_at"))
     status = "current"
     summary = "Control-center source report and portfolio truth are aligned enough to read together."
-    if (
+    if truth_generated_at is None:
+        status = "unknown"
+        summary = (
+            "Portfolio truth freshness is unknown; refresh portfolio truth before "
+            "treating queue pressure as current."
+        )
+    elif (
         truth_generated_at
         and report_generated_at
         and truth_generated_at > report_generated_at
@@ -219,10 +229,102 @@ def latest_portfolio_truth_path(output_dir: Path) -> Path | None:
 
 
 def load_latest_portfolio_truth(output_dir: Path) -> tuple[Path | None, dict[str, Any]]:
-    path = latest_portfolio_truth_path(output_dir)
-    if not path:
+    """Read one local regular truth file, or return unavailable evidence."""
+    path = truth_latest_path(output_dir)
+    directory = fd = None
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        directory = os.open(output_dir, flags | os.O_DIRECTORY)
+        require_linux_mount(directory)
+        require_ownership_mount(directory)
+        directory_stat = os.fstat(directory)
+        if directory_stat.st_uid != os.getuid() or directory_stat.st_mode & 0o022:
+            return None, {}
+        fd = os.open(path.name, flags, dir_fd=directory)
+        require_linux_mount(fd)
+        require_ownership_mount(fd)
+
+        def identity(info: os.stat_result) -> tuple:
+            return (
+                info.st_dev,
+                info.st_ino,
+                info.st_mode,
+                info.st_nlink,
+                info.st_uid,
+                info.st_gid,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            )
+
+        initial = os.fstat(fd)
+        if (
+            not stat.S_ISREG(initial.st_mode)
+            or initial.st_nlink != 1
+            or initial.st_uid != os.getuid()
+            or initial.st_mode & 0o022
+            or not 0 < initial.st_size <= 64 * 1024 * 1024
+        ):
+            return None, {}
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(initial.st_size + 1)
+        current_directory = os.stat(output_dir, follow_symlinks=False)
+        if (
+            len(raw) != initial.st_size
+            or identity(os.fstat(fd)) != identity(initial)
+            or identity(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
+            != identity(initial)
+            or (current_directory.st_dev, current_directory.st_ino)
+            != (directory_stat.st_dev, directory_stat.st_ino)
+        ):
+            return None, {}
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("projects"), list
+        ):
+            return None, {}
+        if any(not isinstance(project, dict) for project in payload["projects"]):
+            return None, {}
+        if _parse_datetime(payload.get("generated_at")) is None:
+            return None, {}
+        # Validate the read-only consumers' security envelopes before using this
+        # data in a digest. Malformed nested evidence is unavailable as a whole.
+        for project in payload["projects"]:
+            security = project.get("security", {})
+            if not isinstance(security, dict):
+                return None, {}
+            for field in (
+                "dependabot_critical",
+                "dependabot_high",
+                "code_scanning_critical",
+                "code_scanning_high",
+                "secret_scanning_open",
+            ):
+                count = security.get(field)
+                if count is not None and (type(count) is not int or count < 0):
+                    return None, {}
+            derive_security_admission(security)
+        build_decision_digest(payload)
+        _build_security_summary(payload)
+        select_automation_candidates(
+            payload, decision_quality_status="insufficient-data"
+        )
+        return path, payload
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ):
         return None, {}
-    return path, json.loads(path.read_text())
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if directory is not None:
+            os.close(directory)
 
 
 def build_weekly_command_center_digest(
