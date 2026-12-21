@@ -156,7 +156,7 @@ def _native_mount_or_skip(fd):
             errno.EACCES,
         }:
             raise
-        pytest.skip(f"Linux mount query unavailable: errno {error.errno}")
+        return pytest.skip(f"Linux mount query unavailable: errno {error.errno}")
 
 
 def test_native_mount_query_matches_kernel_descriptor_or_blocks(tmp_path):
