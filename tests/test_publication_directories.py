@@ -290,7 +290,7 @@ def test_absolute_only_works_when_cwd_cannot_be_opened(tmp_path, monkeypatch):
     original = os.open
 
     def open_without_cwd(path, *args, **kwargs):
-        if path == ".":
+        if path == "." and kwargs.get("dir_fd") is None:
             raise PermissionError(errno.EACCES, "cwd unavailable")
         return original(path, *args, **kwargs)
 
@@ -388,6 +388,63 @@ def test_retained_bindings_expire_before_first_unlock(tmp_path, monkeypatch):
     assert len(observed) == 2
 
 
+def test_lock_uses_private_description_and_releases_it(tmp_path, monkeypatch):
+    original = fcntl.flock
+    acquired = []
+
+    def observe(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            acquired.append(fd)
+        return original(fd, operation)
+
+    monkeypatch.setattr(locking.fcntl, "flock", observe)
+    with locking.locked_publication_directories(
+        [], recovery_directory=tmp_path
+    ) as scope:
+        (lock_fd,) = acquired
+        assert lock_fd != scope.recovery.fd
+        assert os.path.samestat(os.fstat(lock_fd), os.fstat(scope.recovery.fd))
+        duplicate = os.dup(scope.recovery.fd)
+        try:
+            with pytest.raises(BlockingIOError):
+                original(duplicate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(duplicate)
+    with pytest.raises(OSError) as error:
+        os.fstat(lock_fd)
+    assert error.value.errno == errno.EBADF
+
+
+def test_private_lock_identity_mismatch_closes_handle(tmp_path, monkeypatch):
+    original_open, original_fstat = os.open, os.fstat
+    private = []
+
+    def track_open(path, *args, **kwargs):
+        fd = original_open(path, *args, **kwargs)
+        if path == "." and kwargs.get("dir_fd") is not None:
+            private.append(fd)
+        return fd
+
+    def mismatched_identity(fd):
+        info = original_fstat(fd)
+        if fd in private:
+            return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1)
+        return info
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "fstat", mismatched_identity)
+    with pytest.raises(
+        locking.PublicationDirectoryError, match="lock directory changed"
+    ) as error:
+        with locking.locked_publication_directories([], recovery_directory=tmp_path):
+            pytest.fail("a different lock directory must not be used")
+    assert error.value.path == tmp_path.resolve()
+    (fd,) = private
+    with pytest.raises(OSError) as error:
+        original_fstat(fd)
+    assert error.value.errno == errno.EBADF
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is unavailable")
 def test_forked_child_cannot_use_or_unlock_parent_scope(tmp_path):
     script = textwrap.dedent(
@@ -464,10 +521,12 @@ def test_surviving_child_cannot_hold_abruptly_exited_owner_lock(tmp_path):
             signal.alarm(5)
             os.close(ready_r)
             os.close(release_w)
-            with locked_publication_directories([], recovery_directory=path):
+            with locked_publication_directories([], recovery_directory=path) as scope:
+                duplicate = os.dup(scope.recovery.fd)
                 child = os.fork()
                 if child == 0:
                     signal.alarm(5)
+                    os.fstat(duplicate)  # Borrowed duplicates survive in the child.
                     os.write(ready_w, b'R')
                     os.read(release_r, 1)
                     os._exit(0)

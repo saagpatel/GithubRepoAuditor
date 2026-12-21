@@ -241,8 +241,15 @@ def locked_publication_directories(
                 try:
                     for identity in sorted(by_identity):
                         bound = by_identity[identity]
-                        fd = bound.fd
                         try:
+                            # An independent open file description keeps borrowed
+                            # directory duplicates from retaining the lock.
+                            lock_handle = _open_owned(".", dir_fd=bound.fd)
+                            locks.callback(lock_handle.close)
+                            fd = lock_handle.fd
+                            info = os.fstat(fd)
+                            if (info.st_dev, info.st_ino) != identity:
+                                raise OSError("Publication lock directory changed.")
                             fcntl.flock(fd, fcntl.LOCK_EX)
                         except OSError as exc:
                             raise PublicationDirectoryError(bound.path, exc) from exc
