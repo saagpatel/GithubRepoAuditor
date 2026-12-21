@@ -58,6 +58,11 @@ def test_demo_directory_handles_close_on_success_and_failure(
     from scripts import build_demo_artifacts as demo
     from github_repo_auditor import report_exports
 
+    from github_repo_auditor import linux_publication_mount
+
+    monkeypatch.setattr(
+        linux_publication_mount, "_query_mount", lambda fd: SimpleNamespace(unique_id=1)
+    )
     seen = []
 
     def verify(fd, path, *, parent):
@@ -78,3 +83,31 @@ def test_demo_directory_handles_close_on_success_and_failure(
         with pytest.raises(OSError) as caught:
             os.fstat(fd)
         assert caught.value.errno == errno.EBADF
+
+
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="supported hosts")
+@pytest.mark.parametrize("boundary", ["output", "output/demo-runs"])
+def test_demo_refuses_a_same_device_bind_mount(tmp_path, monkeypatch, boundary):
+    import os
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from scripts import build_demo_artifacts as demo
+    from github_repo_auditor import linux_publication_mount, report_exports
+
+    destination = tmp_path / boundary
+    destination.mkdir(parents=True)
+    assert destination.stat().st_dev == destination.parent.stat().st_dev
+
+    def mount_for(fd):
+        on_bind = os.path.samestat(os.fstat(fd), destination.stat())
+        return SimpleNamespace(unique_id=200 if on_bind else 100)
+
+    monkeypatch.setattr(demo, "ROOT", tmp_path)
+    monkeypatch.setattr(demo, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(linux_publication_mount, "_query_mount", mount_for)
+    monkeypatch.setattr(
+        report_exports, "require_linux_mount", lambda fd, *, writable: None
+    )
+    with pytest.raises(OSError, match="mount"):
+        demo._create_run_directory()
+    assert not list(destination.iterdir())

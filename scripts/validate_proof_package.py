@@ -186,7 +186,14 @@ def _references_archive(manifest: Path, directory: Path) -> bool:
         return True
     selected = directory.resolve(strict=True)
     location = manifest.resolve(strict=True)
-    roots = {_PROJECT_ROOT, selected.parent.parent, directory.absolute().parent.parent}
+    roots = {_PROJECT_ROOT}
+    for candidate in (selected, directory.absolute()):
+        # Identify the checkout for a run (output/demo-runs/run-*) as
+        # well as a direct archive selection (output/demo).
+        parent = candidate.parent
+        if parent.name.casefold() == "demo-runs":
+            parent = parent.parent
+        roots.add(parent.parent)
     layout = tuple(part.casefold() for part in location.parent.parts[-3:])
     if layout == ("docs", "demo-proof", "public-fixture"):
         roots.add(location.parents[3])

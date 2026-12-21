@@ -21,7 +21,12 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
     from github_repo_auditor.governance_activation import load_report_data_for_run
 
     if sys.platform == "linux":
-        from github_repo_auditor import report_exports
+        from github_repo_auditor import (
+            report_exports,
+            linux_publication_mount,
+            report_workbook_sink,
+        )
+        from types import SimpleNamespace
 
         def synthetic_mount(fd, *, writable):
             assert writable
@@ -30,6 +35,14 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
             )
 
         monkeypatch.setattr(report_exports, "require_linux_mount", synthetic_mount)
+        monkeypatch.setattr(
+            report_workbook_sink, "require_linux_mount", synthetic_mount
+        )
+        monkeypatch.setattr(
+            linux_publication_mount,
+            "_query_mount",
+            lambda fd: SimpleNamespace(unique_id=1),
+        )
     checkout = tmp_path / "checkout"
     monkeypatch.setattr(demo, "ROOT", checkout)
     runs = checkout / "output/demo-runs"
@@ -115,6 +128,16 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
     target = proof / "demo-run.json"
     assert validate_manifest(target, first) == []
     assert validate_manifest(target, second) == []
+    # A complete run cannot double as its own checkout's reference, even
+    # when the manifest and validator belong to an unrelated checkout.
+    preserved = committed.rename(checkout / "saved-reference")
+    committed.symlink_to(first, target_is_directory=True)
+    assert validate_manifest(target, first) == [
+        "select a generated directory, not the reference snapshot"
+    ]
+    committed.unlink()
+    preserved.rename(committed)
+    assert validate_manifest(target, first) == []
     foreign = tmp_path / "other-checkout" / "docs/demo-proof/public-fixture"
     foreign.mkdir(parents=True)
     copy = foreign / target.name
@@ -247,7 +270,9 @@ def test_looping_current_or_catalog_path_does_not_hide_older_reports(
     assert analyst_views.load_previous_report_path(tmp_path, "user", cycle) == previous
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX fixture")
+@pytest.mark.skipif(
+    sys.platform not in {"darwin", "linux"}, reason="supported generator"
+)
 def test_redirected_demo_roots_are_refused_before_generation(
     tmp_path, monkeypatch, capsys
 ):
@@ -313,7 +338,9 @@ def test_blocked_current_and_catalog_entries_allow_an_older_report(
         analyst_views.load_previous_report_path(tmp_path, "user")
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX fixture")
+@pytest.mark.skipif(
+    sys.platform not in {"darwin", "linux"}, reason="supported generator"
+)
 def test_detected_junction_is_refused_before_creating_a_run(tmp_path, monkeypatch):
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -349,3 +376,42 @@ def test_dashboard_displays_only_verified_numeric_alert_totals():
         html = render(invalid)
         assert "private-text" not in html
         assert 'class="lens-score">Unknown</div>' in html
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"darwin", "linux"}, reason="supported generator"
+)
+def test_demo_dashboard_is_utf8_with_ascii_text_defaults(tmp_path):
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    script = """
+import codecs
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("scripts").resolve()))
+from build_demo_artifacts import FIXTURE_PATH, _demo_diff_data
+from github_repo_auditor.web_export import export_html_dashboard
+
+with open(FIXTURE_PATH) as probe:
+    assert codecs.lookup(probe.encoding).name == "ascii", probe.encoding
+data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+output = export_html_dashboard(data, Path(sys.argv[1]), diff_data=_demo_diff_data())
+assert chr(0x2192) in output["html_path"].read_bytes().decode("utf-8")
+"""
+    subprocess.run(
+        [sys.executable, "-B", "-c", script, str(tmp_path)],
+        cwd=root,
+        env={
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(tmp_path),
+            "TMPDIR": str(tmp_path),
+            "LC_ALL": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+        },
+        check=True,
+        timeout=45,
+    )

@@ -136,6 +136,17 @@ def _directory_handle(path: Path, parent: int | None = None, *, create: bool = F
             pass
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
+        if parent is not None:
+            if sys.platform == "linux":
+                from github_repo_auditor.linux_publication_mount import _query_mount
+
+                same_mount = (
+                    _query_mount(parent).unique_id == _query_mount(fd).unique_id
+                )
+            else:
+                same_mount = os.fstat(parent).st_dev == os.fstat(fd).st_dev
+            if not same_mount:
+                raise OSError("Demo output crosses a mount boundary.")
         yield fd
     finally:
         os.close(fd)

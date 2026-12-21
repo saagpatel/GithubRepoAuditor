@@ -27,7 +27,10 @@ def is_completed_demo_run(directory: Path) -> bool:
     if directory.is_symlink() or directory.is_junction():
         return False
     resolved = directory.resolve(strict=True)
-    if resolved.parent.name != "demo-runs" or not resolved.name.startswith("run-"):
+    if resolved.parent.parts[-2:] != (
+        "output",
+        "demo-runs",
+    ) or not resolved.name.startswith("run-"):
         return False
     marker = resolved / _MARKER
     try:
