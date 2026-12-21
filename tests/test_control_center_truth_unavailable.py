@@ -134,3 +134,26 @@ def test_unknown_clock_never_reports_alignment(tmp_path, local_weekly_truth, clo
         json.dumps(local_weekly_truth)
     )
     assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
+
+
+def test_weekly_reader_forwards_explicit_freshness_policy(
+    tmp_path, monkeypatch, local_weekly_truth
+):
+    from github_repo_auditor import portfolio_truth_validate
+
+    path = tmp_path / "portfolio-truth-latest.json"
+    path.write_text(json.dumps(local_weekly_truth))
+    seen = []
+    validate = portfolio_truth_validate.canonicalize_prior_security_truth_payload
+
+    def check(payload, *, security_max_age_hours):
+        seen.append(security_max_age_hours)
+        return validate(payload, security_max_age_hours=security_max_age_hours)
+
+    monkeypatch.setattr(
+        portfolio_truth_validate, "canonicalize_prior_security_truth_payload", check
+    )
+    assert weekly_command_center.load_latest_portfolio_truth(
+        tmp_path, security_max_age_hours=8
+    ) == (path, local_weekly_truth)
+    assert seen == [8]

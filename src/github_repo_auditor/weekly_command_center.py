@@ -227,7 +227,9 @@ def latest_portfolio_truth_path(output_dir: Path) -> Path | None:
     return latest if latest.is_file() else None
 
 
-def load_latest_portfolio_truth(output_dir: Path) -> tuple[Path | None, dict[str, Any]]:
+def load_latest_portfolio_truth(
+    output_dir: Path, *, security_max_age_hours: int = 24
+) -> tuple[Path | None, dict[str, Any]]:
     """Read one local regular truth file, or return unavailable evidence."""
     if sys.platform not in {"linux", "darwin"}:
         return None, {}
@@ -299,7 +301,9 @@ def load_latest_portfolio_truth(output_dir: Path) -> tuple[Path | None, dict[str
             canonicalize_prior_security_truth_payload,
         )
 
-        payload = canonicalize_prior_security_truth_payload(payload)
+        payload = canonicalize_prior_security_truth_payload(
+            payload, security_max_age_hours=security_max_age_hours
+        )
         return path, payload
     except (
         OSError,

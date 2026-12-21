@@ -71,6 +71,9 @@ def run_control_center_mode(args: Any, parser: Any) -> None:
             output_dir,
             username=normalized.get("username", args.username),
             generated_at=artifact_generated_at,
+            security_max_age_hours=getattr(
+                args, "portfolio_truth_security_max_age_hours", 24
+            ),
             report_reference=str(report_path),
             diff_dict=diff_dict,
         )
