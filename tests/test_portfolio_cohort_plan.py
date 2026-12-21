@@ -328,7 +328,11 @@ def test_plan_reads_complete_legacy_security_without_granting_receipt_authority(
 ) -> None:
     import hashlib
 
-    from github_repo_auditor.portfolio_truth_publish import load_prior_security_evidence
+    from github_repo_auditor.portfolio_truth_publish import (
+        PortfolioTruthPublishError,
+        _load_prior_security_alerts,
+        load_prior_security_evidence,
+    )
     from github_repo_auditor.portfolio_truth_reconcile import (
         build_portfolio_truth_snapshot,
     )
@@ -367,6 +371,32 @@ def test_plan_reads_complete_legacy_security_without_granting_receipt_authority(
     plan = _plan_for(planner_workspace, monkeypatch=monkeypatch)
     assert plan["source"]["prior_truth_sha256"] == hashlib.sha256(original).hexdigest()
     assert truth.read_bytes() == original
+
+    for old_flag in (True, False):
+        unsupported = json.loads(original)
+        row = next(
+            p["security"]
+            for p in unsupported["projects"]
+            if p["identity"]["repo_full_name"] == "d/Alpha"
+        )
+        row.update(
+            cohort_member=True,
+            cohort_policy="legacy-import-v1",
+            alerts_available=old_flag,
+        )
+        preserved = json.dumps(unsupported).encode()
+        truth.write_bytes(preserved)
+        with pytest.raises(PortfolioTruthPublishError, match="Manual review required"):
+            load_prior_security_evidence(truth, security_max_age_hours=24)
+        with pytest.raises(PortfolioTruthPublishError, match="Manual review required"):
+            _load_prior_security_alerts(
+                truth,
+                current_security_metadata={"produced_at": NOW.isoformat()},
+                security_max_age_hours=24,
+            )
+        with pytest.raises(CohortPlanDerivationError, match="Manual review required"):
+            _plan_for(planner_workspace, monkeypatch=monkeypatch)
+        assert truth.read_bytes() == preserved
 
     for mutation in ("reason", "state", "extra", "unknown_count", "total", "available"):
         invalid = json.loads(original)

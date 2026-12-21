@@ -44,6 +44,16 @@ to the intended repository. Repository and provider observation times
 must not follow the production time of a claimed receipt, including on
 unmatched rows. The same provider count bounds apply to saved snapshots.
 
+## Membership in saved snapshots
+
+Every member must use the production policy `portfolio-default-attention-v1`.
+Nonmembers must have an empty policy. This applies to normalized, legacy
+and empty observations. An older policy such as `legacy-import-v1` blocks
+automatic reuse, including planning and publication that rely on that
+snapshot. Preserve the original for manual review. Verify the membership
+against its source before generating new evidence. Changing the label
+alone does not establish membership.
+
 ## Legacy rows
 
 A row can contain any subset of the following providers. The optional

@@ -1014,16 +1014,16 @@ def _validate_security_fields(
     ):
         raise ValueError(f"Invalid security overlay discriminator for {project_key}.")
     if not has_receipt_evidence:
-        if providers and not security.unattested_normalized:
-            _validate_legacy_security_fields(security, project_key)
-            return
         expected_policy = DEFAULT_COHORT_POLICY if security.cohort_member else ""
         if security.cohort_policy != expected_policy:
             raise ValueError(
-                f"Unattested security cohort metadata for {project_key} is inconsistent."
+                f"Unattested security cohort metadata for {project_key} is inconsistent. "
+                "Manual review required before reuse."
             )
         if security.unattested_normalized:
             _validate_unattested_normalized_security_fields(security, project_key)
+        elif providers:
+            _validate_legacy_security_fields(security, project_key)
         else:
             _validate_unattested_security_fields(security, project_key)
         return
