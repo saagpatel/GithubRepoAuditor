@@ -1006,13 +1006,25 @@ def _check_evidence_file(fd: int, initial: os.stat_result) -> None:
 
 
 @contextmanager
+def _pinned_input(path, flags: int, *, directory: int | None = None):
+    fd = os.open(path, flags, dir_fd=directory)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def _clearance_inputs(output_dir: Path):
     """Keep both standard files pinned in the same trusted local CLI directory."""
     if sys.platform not in {"linux", "darwin"}:
         raise OSError("Unsupported local evidence filesystem.")
-    with ExitStack() as stack:
-        directory = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        stack.callback(os.close, directory)
+    with (
+        _pinned_input(
+            output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        ) as directory,
+        ExitStack() as stack,
+    ):
 
         def check_directory():
             require_linux_mount(directory)
@@ -1041,10 +1053,13 @@ def _clearance_inputs(output_dir: Path):
                 or initial.st_size > 32 * 1024 * 1024
             ):
                 raise ValueError("Invalid clearance evidence file.")
-            fd = os.open(
-                name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory
+            fd = stack.enter_context(
+                _pinned_input(
+                    name,
+                    os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                    directory=directory,
+                )
             )
-            stack.callback(os.close, fd)
             _check_evidence_file(fd, initial)
             records.append((name, fd, initial))
         yield tuple(

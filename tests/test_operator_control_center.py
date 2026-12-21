@@ -351,6 +351,40 @@ def test_security_clearance_expires_provider_before_receipt(
     assert check(tmp_path, evaluation_time=now, security_max_age_hours=1) == set()
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_clearance_inputs_release_directory_and_both_files(
+    tmp_path, receipt_backed_truth, monkeypatch, interrupt
+):
+    import errno
+
+    _, now = receipt_backed_truth
+    original = os.open
+    tracked = []
+
+    def track(path, flags, **kwargs):
+        fd = original(path, flags, **kwargs)
+        if path == tmp_path or (tracked and kwargs.get("dir_fd") == tracked[0]):
+            tracked.append(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", track)
+    if interrupt:
+
+        def fail(fd, size):
+            raise OSError("reading interrupted")
+
+        monkeypatch.setattr(operator_control_center, "_read_clearance_json", fail)
+    cleared = operator_control_center._latest_truth_cleared_security_repos(
+        tmp_path, evaluation_time=now
+    )
+    assert ("RepoC" in cleared) is not interrupt
+    assert len(set(tracked)) == 3
+    for fd in tracked:
+        with pytest.raises(OSError) as exc:
+            os.fstat(fd)
+        assert exc.value.errno == errno.EBADF
+
+
 def test_security_clearance_requires_a_verified_filesystem(
     tmp_path, receipt_backed_truth, monkeypatch
 ):
