@@ -9,6 +9,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_WIRE_BYTES = 64 * 1024 * 1024
+# Bound decoded allocations separately from bytes. Count containers,
+# scalar values and object keys, including every expanded occurrence.
+MAX_WIRE_NODES = 512 * 1024
+_MAX_DEPTH = 70
 _PATH_TYPE = type(Path())
 
 
@@ -140,6 +144,11 @@ class _Budget:
 
     def __init__(self, limit: int = MAX_WIRE_BYTES) -> None:
         self.remaining = limit
+        self.nodes_left = MAX_WIRE_NODES
+
+    def charge_nodes(self, count: int = 1) -> None:
+        _require(count <= self.nodes_left, "node count")
+        self.nodes_left -= count
 
     def add(self, count: int) -> None:
         _require(count <= self.remaining, "size")
@@ -153,9 +162,9 @@ def _measure(
     *,
     typed: bool = False,
     metadata: bool = False,
-    _sizes: dict[tuple[int, int], int] | None = None,
+    _sizes: dict[tuple[int, int], tuple[int, int]] | None = None,
 ) -> None:
-    _require(depth <= (64 if metadata else 70), "metadata nesting")
+    _require(depth <= (64 if metadata else _MAX_DEPTH), "metadata nesting")
     # Memoize only within a single traversal. Depth is part of the key so a
     # second, deeper occurrence cannot skip nesting checks. Repeated values
     # still consume their full serialized size.
@@ -167,9 +176,13 @@ def _measure(
             _sizes = {}
         identity = (id(value), depth)
         if identity in _sizes:
-            budget.add(_sizes[identity])
+            size, nodes = _sizes[identity]
+            budget.add(size)
+            budget.charge_nodes(nodes)
             return
         before = budget.remaining
+        before_nodes = budget.nodes_left
+    budget.charge_nodes()
     if type(value) is str:
         # Even unescaped UTF-8 needs at least one byte per character.
         _require(len(value) + 2 <= budget.remaining, "size")
@@ -212,7 +225,7 @@ def _measure(
     elif not typed:
         raise ValueError("Invalid publication wire metadata type.")
     if container and len(_sizes) < 4096:
-        _sizes[identity] = before - budget.remaining
+        _sizes[identity] = (before - budget.remaining, before_nodes - budget.nodes_left)
     # Typed publisher values are validated and expanded by the field codecs.
     # They are counted again as JSON before serialization.
 
@@ -230,8 +243,50 @@ def _dump_json(value: object, limit: int) -> bytes:
     return bytes(output)
 
 
+def _check_structure(raw: bytes) -> None:
+    """Charge JSON tokens before allocating the decoded string or parse tree.
+
+    JSON punctuation is ASCII and cannot occur inside UTF-8 continuation
+    bytes. Skip quoted content and count each run of unquoted scalar bytes
+    once. The standard decoder still validates the full syntax.
+    """
+    budget = _Budget()
+    quoted = escaped = scalar = False
+    depth = 0
+    for byte in raw:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif byte == 92:  # backslash
+                escaped = True
+            elif byte == 34:  # closing quote
+                quoted = False
+            continue
+        if byte in b" \t\n\r,:":
+            scalar = False
+            continue
+        if byte in b"]}":
+            _require(depth > 0, "nesting")
+            depth -= 1
+            scalar = False
+            continue
+        if byte == 34:
+            quoted = True
+            scalar = False
+        elif byte in b"[{":
+            depth += 1
+            _require(depth <= _MAX_DEPTH + 1, "nesting")
+            scalar = False
+        elif scalar:
+            continue
+        else:
+            scalar = True
+        budget.charge_nodes()
+
+
 def _load_json(raw: bytes, limit: int) -> object:
     _require(type(raw) is bytes and len(raw) <= limit, "size")
+    _check_structure(raw)
     try:
         value = json.loads(
             raw.decode("utf-8"),

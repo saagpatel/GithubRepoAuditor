@@ -1,5 +1,8 @@
 """Synthetic checks for bounded publication values and clock conversion."""
 
+import io
+import struct
+import zoneinfo
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -43,7 +46,6 @@ def test_budget_counts_escaping_and_shared_containers():
     [
         datetime(2026, 1, 2, tzinfo=UTC),
         datetime(2026, 1, 2, tzinfo=timezone(timedelta(hours=5), "fixture")),
-        datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=1),
     ],
 )
 def test_clock_roundtrip(clock):
@@ -164,19 +166,47 @@ def test_clock_requires_native_keys_and_kind_before_comparison():
             values._clock({**clock, "zone": zone}, decoding=True)
 
 
-@pytest.mark.parametrize("key", ["Synthetic/Missing", "America/New_York"])
-def test_file_backed_zone_requires_resolvable_matching_offset(key):
-    from zoneinfo import TZPATH
-
-    utc = next(
-        (Path(root) / "UTC" for root in TZPATH if (Path(root) / "UTC").is_file()), None
+def _fixture_zone(before, after):
+    # Minimal TZif v1. One transition at 06:00 UTC creates a repeated
+    # local hour when the offset changes from -04 to -05.
+    transition = int(datetime(2025, 11, 2, 6, tzinfo=UTC).timestamp())
+    return (
+        b"TZif"
+        + bytes(16)
+        + struct.pack(">6I", 0, 0, 0, 1, 2, 8)
+        + struct.pack(">iB", transition, 1)
+        + struct.pack(">iBBiBB", before, 0, 0, after, 0, 4)
+        + b"ONE\0TWO\0"
     )
-    if utc is None:
-        from importlib.resources import files
 
-        utc = files("tzdata.zoneinfo").joinpath("UTC")
-    with utc.open("rb") as source:
-        zone = ZoneInfo.from_file(source, key=key)
+
+@pytest.fixture
+def named_zone(tmp_path):
+    key = "Fixture/Repeated"
+    path = tmp_path / key
+    path.parent.mkdir()
+    path.write_bytes(_fixture_zone(-4 * 3600, -5 * 3600))
+    original = zoneinfo.TZPATH
+    zoneinfo.reset_tzpath([str(tmp_path)])
+    try:
+        yield key
+    finally:
+        ZoneInfo.clear_cache(only_keys=[key])
+        zoneinfo.reset_tzpath(original)
+
+
+@pytest.mark.parametrize("fold", [0, 1])
+def test_named_clock_roundtrip(named_zone, fold):
+    clock = datetime(2025, 11, 2, 1, 30, tzinfo=ZoneInfo(named_zone), fold=fold)
+    decoded = values._clock(values._clock(clock, decoding=False), decoding=True)
+    assert decoded.fold == fold
+    assert decoded.astimezone(UTC) == datetime(2025, 11, 2, 5 + fold, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_file_backed_zone_requires_resolvable_matching_offset(named_zone, missing):
+    key = "Fixture/Missing" if missing else named_zone
+    zone = ZoneInfo.from_file(io.BytesIO(_fixture_zone(0, 0)), key=key)
     with pytest.raises(ValueError):
         values._clock(datetime(2026, 1, 1, tzinfo=zone), decoding=False)
 
@@ -212,3 +242,31 @@ def test_clock_requires_representable_utc_in_both_directions(limit, sign):
     assert values._clock(row, decoding=True).astimezone(UTC) == limit.replace(
         tzinfo=UTC
     )
+
+
+def test_node_budget_precedes_json_construction_and_counts_shared_nodes(monkeypatch):
+    shared = {}
+    monkeypatch.setattr(values, "MAX_WIRE_NODES", 3)
+    assert values._dump_json([shared, shared], 128) == b"[{},{}]"
+    assert values._load_json(b"[{},{}]", 128) == [{}, {}]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("JSON decoder ran before enforcing the node budget")
+
+    monkeypatch.setattr(values.json, "loads", unexpected)
+    with pytest.raises(ValueError, match="node count"):
+        values._load_json(b"[{},{},{}]", 128)
+    with pytest.raises(ValueError, match="node count"):
+        values._dump_json([shared] * 3, 128)
+
+
+def test_node_budget_charges_keys_and_skips_quoted_syntax(monkeypatch):
+    item = {'雪"\\': ['[]{}":,\\', True, None, -2.3e-10, 7]}
+    monkeypatch.setattr(values, "MAX_WIRE_NODES", 8)
+    raw = values._dump_json(item, 256)
+    assert values._load_json(raw, 256) == item
+    monkeypatch.setattr(values, "MAX_WIRE_NODES", 7)
+    with pytest.raises(ValueError, match="node count"):
+        values._dump_json(item, 256)
+    with pytest.raises(ValueError, match="node count"):
+        values._load_json(raw, 256)
