@@ -7,6 +7,8 @@ No external dependencies — works offline, shareable as one file.
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
@@ -154,6 +156,11 @@ def _render_html(
     collection_names = sorted(report_data.get("collections", {}).keys())
 
     # Prepare minimal data payload for JS
+    source_audits = report_data.get("audits", []) or []
+    fragments, labels = _repo_fragments(source_audits)
+    display_names = {
+        id(audit): label for audit, label in zip(source_audits, labels, strict=True)
+    }
     js_data = {
         "username": username,
         "date": date,
@@ -167,7 +174,7 @@ def _render_html(
         "collection_names": collection_names,
         "audits": [
             {
-                "name": entry["name"],
+                "name": display_names.get(id(a), entry["name"]),
                 "grade": a.get("grade", "F"),
                 "scored_dimensions": a.get("scored_dimensions", []),
                 "scored_weight_sum": a.get("scored_weight_sum", 0),
@@ -203,7 +210,7 @@ def _render_html(
         _risk_posture_section(risk_posture or {}),
         _preflight_section(report_data),
         _operator_section(report_data),
-        _weekly_review_pack_section(report_data, diff_data),
+        _weekly_review_pack_section(report_data, diff_data, fragments=fragments),
         _top_attention_section(report_data),
         _analyst_summary_section(analyst_context),
         _lens_summary_section(report_data),
@@ -217,8 +224,12 @@ def _render_html(
             score_history,
             risk_lookup,
             all_audits=report_data.get("audits", []),
+            fragments=fragments,
+            labels=labels,
         ),
-        _repo_drilldown_section(report_data, diff_data),
+        _repo_drilldown_section(
+            report_data, diff_data, fragments=fragments, labels=labels
+        ),
         _portfolio_trends_section(trend_data or []),
         _run_changes_section(report_data, diff_data),
         _compare_section(diff_data),
@@ -714,7 +725,18 @@ def _operator_focus_blocks(weekly_pack: dict) -> str:
     return "".join(blocks)
 
 
-def _weekly_review_pack_section(report_data: dict, diff_data: dict | None) -> str:
+def _weekly_review_pack_section(
+    report_data: dict, diff_data: dict | None, *, fragments: list[str] | None = None
+) -> str:
+    audits = report_data.get("audits", []) or []
+    if fragments is None:
+        fragments, _ = _repo_fragments(audits)
+    aliases: dict[str, set[str]] = defaultdict(set)
+    for audit, fragment in zip(audits, fragments, strict=True):
+        metadata = audit.get("metadata", {})
+        for alias in (metadata.get("name"), metadata.get("full_name")):
+            if alias:
+                aliases[str(alias).casefold()].add(fragment)
     weekly_pack = build_weekly_review_pack(report_data, diff_data)
     story_blocks = _weekly_story_blocks(weekly_pack)
     operator_focus_blocks = _operator_focus_blocks(weekly_pack)
@@ -751,10 +773,14 @@ def _weekly_review_pack_section(report_data: dict, diff_data: dict | None) -> st
 
     repo_cards = []
     for briefing in weekly_pack.get("repo_briefings", [])[:3]:
+        matches = aliases.get(str(briefing.get("repo") or "").casefold(), set())
+        if len(matches) != 1:
+            continue
+        fragment = next(iter(matches))
         repo_cards.append(
             f"""
             <div class="panel">
-              <h3><a href="#{escape(briefing.get("anchor", "repo"), quote=True)}">{escape(briefing.get("headline", briefing.get("repo", "Repo briefing")))}</a></h3>
+              <h3><a href="#{escape(fragment, quote=True)}">{escape(briefing.get("headline", briefing.get("repo", "Repo briefing")))}</a></h3>
               <div class="meta-line"><strong>Current State:</strong> {escape(briefing.get("current_state_line", "No current-state summary is recorded yet."))}</div>
               <div class="meta-line"><strong>What Changed:</strong> {escape(briefing.get("what_changed_line", "No change summary is recorded yet."))}</div>
               <div class="meta-line"><strong>Why It Matters:</strong> {escape(briefing.get("why_it_won", briefing.get("why_it_matters_line", "No explanation summary is recorded yet.")))}</div>
@@ -945,16 +971,67 @@ def _security_overview_section(report_data: dict) -> str:
 
 
 # ── Repo table (sorted by score, with sparklines) ─────────────────────
+def _repo_fragments(audits: list) -> tuple[list[str], list[str]]:
+    """Allocate one fragment per audit, preserving unambiguous existing links."""
+    names = [str(a.get("metadata", {}).get("name") or "") for a in audits]
+    full = [str(a.get("metadata", {}).get("full_name") or "") for a in audits]
+
+    def slug(value: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-") or "repo"
+
+    bases = ["repo-" + slug(name) for name in names]
+    counts = Counter(bases)
+    name_counts = Counter(name.casefold() for name in names)
+    used = {base for base in bases if counts[base] == 1}
+    fragments = []
+    labels = []
+    qualified_counts = Counter(
+        (qualified or name).casefold()
+        for name, qualified in zip(names, full, strict=True)
+    )
+    occurrences: Counter[str] = Counter()
+    for name, qualified, base in zip(names, full, bases, strict=True):
+        if counts[base] == 1:
+            fragment = base
+        else:
+            stem = "repo-" + slug(qualified or name)
+            fragment = stem
+            index = 2
+            while fragment in used:
+                fragment = f"{stem}-{index}"
+                index += 1
+            used.add(fragment)
+        fragments.append(fragment)
+        label = qualified or name if name_counts[name.casefold()] > 1 else name
+        if name_counts[name.casefold()] > 1:
+            key = (qualified or name).casefold()
+            if qualified_counts[key] > 1:
+                occurrences[key] += 1
+                label = f"{label} ({occurrences[key]})"
+        labels.append(label)
+    return fragments, labels
+
+
 def _repo_table(
     analyst_context: dict,
     score_history: dict[str, list[float]] | None = None,
     risk_lookup: dict[str, RiskLookupEntry] | None = None,
     *,
     all_audits: list | None = None,
+    fragments: list[str] | None = None,
+    labels: list[str] | None = None,
 ) -> str:
     if all_audits is None:
         all_audits = [entry["audit"] for entry in analyst_context["ranked_audits"]]
+    if fragments is None or labels is None:
+        fragments, labels = _repo_fragments(all_audits)
+    positions: dict[int, deque] = defaultdict(deque)
+    for index, audit in enumerate(all_audits):
+        positions[id(audit)].append(index)
     risk_index = report_risk_lookup(risk_lookup or {}, all_audits)
+    name_counts = Counter(
+        str(a.get("metadata", {}).get("name") or "").casefold() for a in all_audits
+    )
     rows = []
     for entry in analyst_context["ranked_audits"]:
         a = entry["audit"]
@@ -975,15 +1052,21 @@ def _repo_table(
         tc = TIER_COLORS_CSS.get(tier, "#6B7280")
 
         spark = ""
-        if score_history:
+        position = positions[id(a)].popleft()
+        if score_history and labels[position] == name:
             scores = score_history.get(name, [])
             spark = render_sparkline(scores)
+        elif labels[position] != name and score_history:
+            spark = render_sparkline(score_history.get(m.get("full_name", ""), []))
 
-        safe_name = escape(name)
+        if name_counts[name.casefold()] > 1:
+            collections = ""
+
+        safe_collections = escape(collections)
+        safe_name = escape(labels[position])
         safe_lang = escape(lang)
         safe_desc = escape(desc)
         safe_tier = escape(tier)
-        safe_collections = escape(collections)
         next_action = escape(explanation.get("next_best_action", "") or "")
         score_note = escape(explanation.get("next_tier_gap_summary", "") or "")
         next_action_markup = (
@@ -996,9 +1079,7 @@ def _repo_table(
             if score_note
             else ""
         )
-        repo_anchor = build_repo_briefing(a, {"audits": [a]}, None).get(
-            "anchor", f"repo-{escape(name.lower(), quote=True)}"
-        )
+        repo_anchor = fragments[position]
         link = f'<a href="#{escape(repo_anchor, quote=True)}">{safe_name}</a>'
         risk = risk_for_repository(risk_index, name, m.get("full_name"))
         risk_tier = risk["risk_tier"] if risk else ""
@@ -1017,7 +1098,7 @@ def _repo_table(
             f'<tr data-tier="{escape(tier, quote=True)}" '
             f'data-risk="{escape(risk_tier, quote=True)}" '
             f'data-grade="{escape(grade_letter, quote=True)}" '
-            f'data-name="{escape(name, quote=True)}" '
+            f'data-name="{escape(labels[position], quote=True)}" '
             f'data-collections="{escape(collections.lower(), quote=True)}" '
             f'data-overall="{score:.3f}" '
             f'data-profile="{profile_score:.3f}">'
@@ -1084,23 +1165,41 @@ def _repo_table(
     </div>"""
 
 
-def _repo_drilldown_section(report_data: dict, diff_data: dict | None) -> str:
+def _repo_drilldown_section(
+    report_data: dict,
+    diff_data: dict | None,
+    *,
+    fragments: list[str] | None = None,
+    labels: list[str] | None = None,
+) -> str:
+    source = report_data.get("audits", []) or []
+    if fragments is None or labels is None:
+        fragments, labels = _repo_fragments(source)
     audits = sorted(
-        report_data.get("audits", []) or [],
-        key=lambda audit: audit.get("overall_score", 0.0),
+        enumerate(source),
+        key=lambda pair: pair[1].get("overall_score", 0.0),
         reverse=True,
     )
+    names = Counter(
+        str(a.get("metadata", {}).get("name") or "").casefold() for a in source
+    )
     cards = []
-    for audit in audits:
-        briefing = build_repo_briefing(audit, report_data, diff_data)
+    for position, audit in audits:
+        name = str(audit.get("metadata", {}).get("name") or "")
+        ambiguous = names[name.casefold()] > 1
+        briefing = build_repo_briefing(
+            audit,
+            {"audits": [audit]} if ambiguous else report_data,
+            None if ambiguous else diff_data,
+        )
         current_state = briefing.get("current_state", {})
         why = briefing.get("why_this_repo_looks_this_way", {})
         changed = briefing.get("what_changed", {})
         next_steps = briefing.get("what_to_do_next", {})
         cards.append(
             f"""
-            <div class="panel" id="{escape(briefing.get("anchor", "repo"), quote=True)}">
-              <h3>{escape(briefing.get("headline", briefing.get("repo", "Repo briefing")))}</h3>
+            <div class="panel" id="{escape(fragments[position], quote=True)}">
+              <h3>{escape(labels[position]) if ambiguous else escape(briefing.get("headline", briefing.get("repo", "Repo briefing")))}</h3>
               <div class="meta-line"><strong>Current State:</strong> {escape(briefing.get("current_state_line", "No current-state summary is recorded yet."))}</div>
               <div class="meta-line"><strong>Description:</strong> {escape(current_state.get("description", "No description recorded yet."))}</div>
               <div class="meta-line"><strong>Why This Repo Looks This Way:</strong> Strongest drivers: {escape(why.get("strongest_drivers", "No strong positive drivers recorded yet."))}. Biggest drags: {escape(why.get("biggest_drags", "No major drag factors recorded yet."))}. Next tier gap: {escape(why.get("next_tier_gap", "No next-tier gap is recorded yet."))}</div>

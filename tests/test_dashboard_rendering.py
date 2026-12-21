@@ -236,3 +236,94 @@ def test_qualified_repository_matching_is_case_insensitive_but_unambiguous():
     )
     card = _repo_table(context, risk_lookup=ambiguous)
     assert ">elevated</td>" not in card and ">baseline</td>" not in card
+
+
+def test_dashboard_links_and_panels_distinguish_repository_owners():
+    from html.parser import HTMLParser
+
+    from github_repo_auditor.web_export import _render_html
+    from github_repo_auditor.report_enrichment import (
+        risk_lookup_from_snapshot,
+        risk_posture_from_snapshot,
+    )
+
+    class Links(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.links = []
+            self.panels = []
+            self.risks = {}
+            self.active_link = None
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "tr" and "data-name" in attrs:
+                self.risks[attrs["data-name"]] = attrs["data-risk"]
+            if tag == "a" and attrs.get("href", "").startswith("#repo-"):
+                self.active_link = [attrs["href"][1:], ""]
+                self.links.append(self.active_link)
+            if tag == "div" and attrs.get("id", "").startswith("repo-"):
+                self.panels.append(attrs["id"])
+
+        def handle_data(self, data):
+            if self.active_link:
+                self.active_link[1] += data
+
+        def handle_endtag(self, tag):
+            if tag == "a":
+                self.active_link = None
+
+    audits = [
+        {
+            "metadata": {"name": name, "full_name": qualified},
+            "overall_score": score,
+            "grade": "B",
+            "completeness_tier": "functional",
+            "analyzer_results": [],
+        }
+        for name, qualified, score in (
+            ("service", "alpha/service", 0.8),
+            ("service", "beta/service", 0.7),
+            ("a.b", "alpha/a.b", 0.6),
+            ("a-b", "beta/a-b", 0.5),
+            ("Unique", "alpha/Unique", 0.4),
+        )
+    ]
+    snapshot = {
+        "projects": [
+            {
+                "identity": {
+                    "display_name": "service",
+                    "repo_full_name": f"{owner}/service",
+                },
+                "risk": {"risk_tier": tier, "risk_summary": owner},
+            }
+            for owner, tier in (("alpha", "elevated"), ("beta", "baseline"))
+        ]
+    }
+    html = _render_html(
+        {"username": "example", "generated_at": "2026-03-29", "audits": audits},
+        trend_data=[],
+        risk_lookup=risk_lookup_from_snapshot(snapshot),
+        risk_posture=risk_posture_from_snapshot(snapshot),
+    )
+    parser = Links()
+    parser.feed(html)
+    assert len(parser.panels) == len(set(parser.panels)) == len(audits)
+    for label in ("alpha/service", "beta/service", "a.b", "a-b", "Unique"):
+        targets = [target for target, text in parser.links if text == label]
+        assert len(targets) == 1
+        assert parser.panels.count(targets[0]) == 1
+    assert parser.risks["alpha/service"] == "elevated"
+    assert parser.risks["beta/service"] == "baseline"
+    assert ["repo-unique", "Unique"] in parser.links
+    assert 'data-name="alpha/service"' in html
+    assert 'data-name="beta/service"' in html
+
+
+def test_duplicate_identity_fragments_are_unique():
+    from github_repo_auditor.web_export import _repo_fragments
+
+    audit = {"metadata": {"name": "service", "full_name": "alpha/service"}}
+    fragments, labels = _repo_fragments([audit, audit])
+    assert len(set(fragments)) == len(set(labels)) == 2
