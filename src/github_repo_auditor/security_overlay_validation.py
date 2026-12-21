@@ -101,6 +101,36 @@ def _metadata(row: dict) -> None:
                 )
 
 
+def has_receipt(row: dict) -> bool:
+    """Require the complete loaded receipt identity for any authority claim."""
+    if "receipt_schema_version" not in row and row.get("receipt_state") != "fresh":
+        return False
+    _require(
+        row.get("receipt_schema_version")
+        == receipt.GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION
+        and row.get("receipt_state") in ("fresh", "stale")
+        and row.get("cohort_member") is True
+        and row.get("cohort_policy") == receipt.DEFAULT_COHORT_POLICY
+        and "source_produced_at" in row
+        and "repo_full_name" in row
+        and type(row.get("providers")) is dict
+        and row["providers"].keys() == _COUNT_KEYS.keys()
+        and type(row.get("repository")) is dict
+        and "state" in row["repository"],
+        "incomplete receipt metadata",
+    )
+    return True
+
+
+def unattested_metadata(row: dict) -> dict:
+    """Keep descriptive information separate from an attested observation."""
+    if has_receipt(row):
+        return {}
+    return {
+        k: row[k] for k in sorted(_METADATA - {"issues", "code_quality"}) if k in row
+    }
+
+
 def validate_security_overlay(row: object) -> None:
     """Reject unsupported rows without changing the supplied data."""
     _require(type(row) is dict, "row")
@@ -110,6 +140,7 @@ def validate_security_overlay(row: object) -> None:
         _metadata(row)
     except (TypeError, OverflowError) as exc:
         raise ValueError("Invalid security overlay metadata.") from exc
+    has_receipt(row)
     if "providers" in row:
         _require(_COUNT_KEYS.keys().isdisjoint(row), "mixed provider formats")
         providers = row["providers"]

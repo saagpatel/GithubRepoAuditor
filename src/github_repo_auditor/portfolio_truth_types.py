@@ -279,6 +279,7 @@ class PortfolioTruthProject:
     repository_state: dict[str, Any] = field(default_factory=dict)
     provenance: dict[str, dict[str, str]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    unattested_metadata: dict[str, Any] = field(default_factory=dict)
     issues: dict[str, Any] = field(default_factory=dict)
     code_quality: dict[str, Any] = field(default_factory=dict)
 
@@ -293,6 +294,11 @@ class PortfolioTruthProject:
             "repository_state": dict(self.repository_state),
             "provenance": self.provenance,
             "warnings": list(self.warnings),
+            **(
+                {"unattested_metadata": dict(self.unattested_metadata)}
+                if self.unattested_metadata
+                else {}
+            ),
             **({"issues": dict(self.issues)} if self.issues else {}),
             **({"code_quality": dict(self.code_quality)} if self.code_quality else {}),
         }

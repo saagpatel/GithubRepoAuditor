@@ -146,7 +146,8 @@ def derive_security_admission(security_value: Any) -> SecurityAdmissionV1:
 
     alerts_available = security.get("alerts_available")
     if alerts_available is not None and (
-        (coverage_state == "complete") is not (alerts_available is True)
+        (coverage_state == "complete" and receipt_state == "fresh")
+        is not (alerts_available is True)
     ):
         _append_once(
             evidence_reasons,

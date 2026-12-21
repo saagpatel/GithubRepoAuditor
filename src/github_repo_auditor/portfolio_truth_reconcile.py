@@ -13,6 +13,11 @@ from github_repo_auditor.github_security_coverage import (
     SecurityCoverageError,
     derive_default_attention_cohort,
 )
+from github_repo_auditor.security_overlay_validation import (
+    has_receipt,
+    unattested_metadata,
+    validate_security_overlay,
+)
 from github_repo_auditor.portfolio_cohort_plan_contract import (
     COHORT_TRANSITION_PROTOCOL,
     derive_transition_kind,
@@ -780,29 +785,6 @@ def _is_verified_security_cohort_departure(
     return observed_resolution or observed_archive or declared_source_departure
 
 
-def _candidate_prior_security_alerts(
-    prior_security_alerts_by_name: dict[str, dict],
-    prior_security_cohort_repositories: tuple[str, ...] | None,
-) -> dict[str, dict]:
-    """Keep prior final members from being removed by contradicted archive evidence."""
-    if prior_security_cohort_repositories is None:
-        return prior_security_alerts_by_name
-
-    prior_final_members = set(prior_security_cohort_repositories)
-    candidate_alerts: dict[str, dict] = {}
-    for repository, entry in prior_security_alerts_by_name.items():
-        candidate_entry = dict(entry)
-        remote_repository = dict(candidate_entry.get("repository") or {})
-        if (
-            repository in prior_final_members
-            and remote_repository.get("archived") is True
-        ):
-            remote_repository.pop("archived")
-            candidate_entry["repository"] = remote_repository
-        candidate_alerts[repository] = candidate_entry
-    return candidate_alerts
-
-
 @dataclass(frozen=True)
 class MaterializationContext:
     """Source materialization shared by the producer and the cohort planner.
@@ -830,7 +812,16 @@ class MaterializationContext:
         security_lookup: dict[str, dict] | None,
         *,
         repo_status_lookup: dict[str, dict] | None,
+        retain_prior_members: frozenset[str] = frozenset(),
     ) -> list[PortfolioTruthProject]:
+        # Check the original evidence before any lookup, filtering, or projection.
+        if security_lookup is not None:
+            for name, entry in security_lookup.items():
+                validate_security_overlay(entry)
+                if has_receipt(entry) and entry["repo_full_name"] != name:
+                    raise ValueError(
+                        "Receipt repository identity differs from its lookup key."
+                    )
         return [
             _build_truth_project(
                 raw_project,
@@ -843,6 +834,7 @@ class MaterializationContext:
                 degraded_dimensions_by_name=self.degraded_dimensions_by_name,
                 security_alerts_by_name=security_lookup,
                 repo_status_by_name=repo_status_lookup,
+                retain_prior_members=retain_prior_members,
             )
             for raw_project in self.workspace_projects
         ]
@@ -977,10 +969,6 @@ def derive_candidate_cohort(
     and `portfolio_cohort_plan` both call it, so the producer's reconcile and the
     collector's plan can never disagree by construction.
     """
-    candidate_prior_security_alerts = _candidate_prior_security_alerts(
-        prior_security_alerts_by_name or {},
-        prior_security_cohort_repositories,
-    )
     # Current status may only expand candidate membership. A fresh GitHub
     # unarchive therefore forces receipt coverage, while archive status is
     # applied only to the final projects and must be corroborated by the
@@ -991,8 +979,9 @@ def derive_candidate_cohort(
         if status.get("source") == "github_api" and status.get("archived") is False
     }
     projects = context.materialize_projects(
-        candidate_prior_security_alerts,
+        prior_security_alerts_by_name,
         repo_status_lookup=candidate_repo_status_by_name,
+        retain_prior_members=frozenset(prior_security_cohort_repositories or ()),
     )
     return CandidateCohort(
         projects=projects,
@@ -1385,7 +1374,8 @@ def _build_security_fields(ghas_entry: dict[str, Any] | None) -> SecurityFields:
         for name in providers
     }
     observed_count = sum(state == "observed" for state in states.values())
-    receipt_state = str(ghas_entry.get("receipt_state") or "unknown")
+    attested = has_receipt(ghas_entry)
+    receipt_state = ghas_entry["receipt_state"] if attested else "unknown"
     if receipt_state == "stale":
         coverage_state = "stale"
     elif observed_count == 3:
@@ -1406,13 +1396,15 @@ def _build_security_fields(ghas_entry: dict[str, Any] | None) -> SecurityFields:
         return value if isinstance(value, int) and value >= 0 else 0
 
     return SecurityFields(
-        alerts_available=coverage_state == "complete",
+        alerts_available=attested
+        and receipt_state == "fresh"
+        and coverage_state == "complete",
         coverage_state=coverage_state,
-        cohort_member=bool(ghas_entry.get("cohort_member", False)),
-        cohort_policy=str(ghas_entry.get("cohort_policy") or ""),
+        cohort_member=attested,
+        cohort_policy=ghas_entry["cohort_policy"] if attested else "",
         receipt_schema_version=str(ghas_entry.get("receipt_schema_version") or ""),
         receipt_state=receipt_state,
-        source_produced_at=str(ghas_entry.get("source_produced_at") or ""),
+        source_produced_at=ghas_entry["source_produced_at"] if attested else "",
         providers=providers,
         dependabot_critical=_count("dependabot", "critical"),
         dependabot_high=_count("dependabot", "high"),
@@ -1421,12 +1413,7 @@ def _build_security_fields(ghas_entry: dict[str, Any] | None) -> SecurityFields:
         code_scanning_critical=_count("code_scanning", "critical"),
         code_scanning_high=_count("code_scanning", "high"),
         secret_scanning_open=_count("secret_scanning", "open"),
-        unattested_normalized=(
-            isinstance(raw_providers, dict)
-            and receipt_state == "unknown"
-            and not ghas_entry.get("receipt_schema_version")
-            and not ghas_entry.get("source_produced_at")
-        ),
+        unattested_normalized=isinstance(raw_providers, dict) and not attested,
     )
 
 
@@ -1466,6 +1453,7 @@ def _build_truth_project(
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
     security_alerts_by_name: dict[str, dict] | None = None,
     repo_status_by_name: dict[str, dict] | None = None,
+    retain_prior_members: frozenset[str] = frozenset(),
 ) -> PortfolioTruthProject:
     relative_path = raw_project["path"]
     group_entry = group_entry_for_path(relative_path, catalog_data)
@@ -1583,7 +1571,7 @@ def _build_truth_project(
     # A simple id/name identifies a repository without observing its remote
     # default branch or archive state.
     remote_repository = (
-        dict(repository_metadata) if "state" in repository_metadata else {}
+        dict(repository_metadata) if has_receipt(security_entry or {}) else {}
     )
     status_entry = _select_repo_status_entry(
         repo_status_by_name or {},
@@ -1603,7 +1591,10 @@ def _build_truth_project(
             "source": "github_api",
             "detail": str(github_archived).lower(),
         }
-    elif remote_status_available:
+    elif remote_status_available and not (
+        raw_project.get("repo_full_name") in retain_prior_members
+        and remote_repository["archived"] is True
+    ):
         github_archived = remote_repository["archived"] is True
         provenance["github.archived"] = {
             "source": str(remote_repository.get("source") or "github_security"),
@@ -1878,6 +1869,7 @@ def _build_truth_project(
         repository_state=repository_state,
         provenance=provenance,
         warnings=warnings,
+        unattested_metadata=unattested_metadata(security_entry or {}),
         issues=dict((security_entry or {}).get("issues") or {}),
         code_quality=dict((security_entry or {}).get("code_quality") or {}),
     )

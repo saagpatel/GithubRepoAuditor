@@ -6,6 +6,24 @@ fields or converts an unavailable observation to zero. An unsupported row
 blocks the request. Preserve the source file and check it against the
 producer before submitting corrected evidence.
 
+## Receipt authority
+
+The snapshot builder validates current and prior rows before choosing any
+providers. A fresh claim or a receipt schema requires the supported receipt
+version, a fresh or stale state, production cohort membership and policy,
+the exact repository name, a source timestamp, a normalized repository
+observation and all three providers. Existing receipt loading and snapshot
+validation still check normalization, timestamps and cohort identity.
+
+A source timestamp or stale label alone cannot supply that proof. The
+snapshot preserves standalone descriptive fields under the project's
+`unattested_metadata`. The worker rejects that output-only field on input.
+A standalone repository observation cannot establish branch or archive
+state. Even three observed providers with zero counts cannot clear security
+items without a fresh receipt. The compatibility flag `alerts_available`
+stays false for standalone and legacy rows. Individual observations and
+reported alerts remain visible.
+
 ## Legacy rows
 
 A row can contain any subset of the following providers. The optional

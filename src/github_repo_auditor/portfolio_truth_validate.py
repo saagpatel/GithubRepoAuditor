@@ -75,7 +75,10 @@ from github_repo_auditor.portfolio_truth_types import (
 from github_repo_auditor.producer_preflight import ProducerEvidence
 from github_repo_auditor.registry_parser import _normalize, parse_registry_markdown
 from github_repo_auditor.security_admission import derive_security_admission
-from github_repo_auditor.security_overlay_validation import validate_security_overlay
+from github_repo_auditor.security_overlay_validation import (
+    unattested_metadata,
+    validate_security_overlay,
+)
 from github_repo_auditor.security_provider_validation import validate_security_provider
 
 
@@ -257,11 +260,28 @@ def validate_truth_snapshot(
             snapshot.generated_at,
             security_max_age_hours,
         )
+        metadata = project.unattested_metadata
+        if metadata:
+            validate_security_overlay(metadata)
+            if (
+                project.security.receipt_schema_version
+                or unattested_metadata(metadata) != metadata
+            ):
+                raise ValueError("Conflicting unattested security metadata.")
+            if metadata.get("receipt_state") == "stale" and any(
+                entry.get("state") == "observed"
+                for entry in project.security.providers.values()
+            ):
+                raise ValueError("Stale overlay cannot contain observed providers.")
+        stale = (
+            project.security.receipt_state == "stale"
+            or metadata.get("receipt_state") == "stale"
+        )
         validate_security_overlay(
             {
                 "issues": project.issues,
                 "code_quality": project.code_quality,
-                "receipt_state": project.security.receipt_state,
+                "receipt_state": "stale" if stale else "unknown",
             }
         )
         _validate_repository_state(
@@ -1149,9 +1169,7 @@ def _validate_unattested_normalized_security_fields(
         if "stale" in states.values()
         else "unknown"
     )
-    if security.coverage_state != coverage or security.alerts_available is not (
-        coverage == "complete"
-    ):
+    if security.coverage_state != coverage or security.alerts_available is not False:
         raise ValueError(
             f"Unattested normalized security coverage for {project_key} differs."
         )
@@ -1249,7 +1267,7 @@ def _validate_legacy_security_fields(
     )
     if (
         security.coverage_state != expected_coverage
-        or security.alerts_available is not (expected_coverage == "complete")
+        or security.alerts_available is not False
     ):
         raise ValueError(f"Legacy security coverage for {project_key} is inconsistent.")
 
@@ -2380,6 +2398,7 @@ def _project_from_payload(payload: object) -> PortfolioTruthProject:
             repository_state=dict(payload.get("repository_state", {})),
             provenance=dict(payload.get("provenance", {})),
             warnings=list(payload.get("warnings", [])),
+            unattested_metadata=payload.get("unattested_metadata", {}),
             issues=payload.get("issues", {}),
             code_quality=payload.get("code_quality", {}),
         )
