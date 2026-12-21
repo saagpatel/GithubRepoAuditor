@@ -9,7 +9,6 @@ from github_repo_auditor.excel_styles import (
     style_header_row,
 )
 from github_repo_auditor.excel_workbook_helpers import add_table, sheet_location
-from github_repo_auditor.excel_formula_safety import workbook_formula
 
 REVIEW_QUEUE_LANE_FILLS = {
     "blocked": "FEE2E2",
@@ -63,8 +62,8 @@ def repo_detail_lookup_formula(
     escaped_fallback = fallback.replace('"', '""')
     lookup = f"VLOOKUP($B$4,Data_RepoDetail!$A:$BZ,{column_index},FALSE)"
     if allow_blank:
-        return workbook_formula(f'=IFERROR({lookup},"{escaped_fallback}")')
-    return workbook_formula(
+        return f'=IFERROR({lookup},"{escaped_fallback}")'
+    return (
         f'=IFERROR(IF({lookup}="","{escaped_fallback}",{lookup}),"{escaped_fallback}")'
     )
 

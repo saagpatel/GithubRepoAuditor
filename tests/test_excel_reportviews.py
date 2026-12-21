@@ -126,6 +126,19 @@ def test_report_formula_is_literal_and_generated_formula_remains_formula(
 
 
 @pytest.mark.parametrize("mode", ["standard", "template"])
+def test_report_text_equal_to_a_generated_formula_is_literal(tmp_path, mode):
+    formula = "=AVERAGE(C2:C2)"
+    wb = render(tmp_path, mode, report(description=formula))
+    try:
+        sheet = wb["All Repos"]
+        description = sheet.cell(2, ALL_REPOS_HEADERS.index("Description") + 1)
+        assert description.value == formula and description.data_type == "s"
+        assert sheet["C3"].value == formula and sheet["C3"].data_type == "f"
+    finally:
+        wb.close()
+
+
+@pytest.mark.parametrize("mode", ["standard", "template"])
 def test_invalid_offset_never_becomes_a_known_date(tmp_path, mode):
     clock = "2026-03-29T12:30:00+01:75"
     assert report_display_date(clock) == "unknown-date"
