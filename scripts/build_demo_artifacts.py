@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -122,6 +124,22 @@ def _demo_language_trends(report_data: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _create_run_directory() -> Path:
+    """Only generate in the checkout's ordinary demo output directories."""
+    runs_dir = ROOT / "output" / "demo-runs"
+    for component in (runs_dir.parent, runs_dir):
+        if component.is_symlink() or component.is_junction():
+            raise ValueError(
+                "Cannot generate demos through redirected output directories."
+            )
+    if os.name == "nt" and sys.version_info < (3, 12, 4):
+        raise OSError(
+            "Private Windows demo directories require Python 3.12.4 or later."
+        )
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="run-", dir=runs_dir))
+
+
 def main() -> None:
     (
         control_center_artifact_payload,
@@ -132,11 +150,7 @@ def main() -> None:
         export_html_dashboard,
         export_excel,
     ) = _load_demo_tools()
-    runs_dir = ROOT / "output" / "demo-runs"
-    if runs_dir.parent.is_symlink() or runs_dir.is_symlink():
-        raise ValueError("Cannot generate demos through redirected output directories.")
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    output_dir = Path(tempfile.mkdtemp(prefix="run-", dir=runs_dir))
+    output_dir = _create_run_directory()
     report_data = json.loads(FIXTURE_PATH.read_text())
     report_data["operator_summary"]["control_center_reference"] = (
         "operator-control-center-demo.json"

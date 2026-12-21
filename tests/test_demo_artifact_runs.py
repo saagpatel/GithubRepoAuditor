@@ -1,6 +1,7 @@
 """Synthetic demo runs keep their outputs isolated from the committed snapshot."""
 
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -31,8 +32,9 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
     second_output = capsys.readouterr().out
     second = next(p for p in runs.iterdir() if p != first)
     assert first != second
-    assert first.stat().st_mode & 0o077 == 0
-    assert second.stat().st_mode & 0o077 == 0
+    if os.name == "posix":
+        assert first.stat().st_mode & 0o077 == 0
+        assert second.stat().st_mode & 0o077 == 0
     assert snapshot.read_bytes() == b"committed snapshot"
     assert original == {p.name: p.read_bytes() for p in first.iterdir() if p.is_file()}
     elsewhere = tmp_path / "unrelated"
@@ -246,3 +248,58 @@ def test_redirected_demo_roots_are_refused_before_generation(
             demo.main()
         assert not list(scratch.iterdir())
         assert "Demo artifacts written" not in capsys.readouterr().out
+
+
+def test_blocked_current_and_catalog_entries_allow_an_older_report(
+    tmp_path, monkeypatch
+):
+    import errno
+    import pytest
+    from github_repo_auditor import analyst_views
+
+    blocked = tmp_path / "blocked"
+    previous = tmp_path / "previous"
+    previous.write_text("prior")
+    stat_path = Path.stat
+    catalog = [{"report_path": str(previous)}]
+    monkeypatch.setattr(analyst_views, "load_run_catalog", lambda *_: catalog)
+
+    def blocked_stat(path, *args, **kwargs):
+        if path == blocked:
+            raise reason
+        return stat_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", blocked_stat)
+    loop = OSError(errno.EINVAL, "unresolvable")
+    loop.winerror = 1921
+    for reason in (PermissionError(), loop):
+        assert (
+            analyst_views.load_previous_report_path(tmp_path, "user", blocked)
+            == previous
+        )
+        catalog.insert(0, {"report_path": str(blocked)})
+        assert analyst_views.load_previous_report_path(tmp_path, "user") == previous
+        catalog.pop(0)
+    reason = OSError(errno.EIO, "storage failure")
+    with pytest.raises(OSError, match="storage failure"):
+        analyst_views.load_previous_report_path(tmp_path, "user", blocked)
+    catalog.insert(0, {"report_path": str(blocked)})
+    with pytest.raises(OSError, match="storage failure"):
+        analyst_views.load_previous_report_path(tmp_path, "user")
+
+
+def test_detected_junction_is_refused_before_creating_a_run(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from scripts import build_demo_artifacts as demo
+
+    monkeypatch.setattr(demo, "ROOT", tmp_path)
+    for target in (tmp_path / "output", tmp_path / "output/demo-runs"):
+        target.mkdir(exist_ok=True)
+        monkeypatch.setattr(
+            Path, "is_junction", lambda p, junction=target: p == junction
+        )
+        with pytest.raises(ValueError, match="redirected"):
+            demo.main()
+        assert not list(target.iterdir())

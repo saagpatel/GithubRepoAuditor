@@ -24,7 +24,7 @@ def complete_demo_run(directory: Path) -> None:
 
 def is_completed_demo_run(directory: Path) -> bool:
     """Recognize the original run folder, without certifying artifact contents."""
-    if directory.is_symlink():
+    if directory.is_symlink() or directory.is_junction():
         return False
     resolved = directory.resolve(strict=True)
     if resolved.parent.name != "demo-runs" or not resolved.name.startswith("run-"):
