@@ -96,7 +96,11 @@ Both formats permit these additional fields.
   `cohort_member` is a boolean.
 - `source_produced_at` is a timestamp with a time zone. When present, it must
   be at least as recent as every supplied repository and provider observation,
-  including observations outside a complete receipt.
+  including observations outside a complete receipt. Source and observation
+  times use `YYYY-MM-DDTHH:MM:SS` with an optional decimal point and one to
+  six fractional digits, followed by `Z` or a signed `HH:MM` offset. Unknown
+  offsets (`-00:00`) and finer precision require manual review. The validator
+  never rounds timestamps to establish ordering.
 - `receipt_state` accepts `fresh`, `stale` or `unknown`. Stale rows cannot
   report available or observed counts, including positive issue or code-quality
   counters, or observed or partial repository state. A normalized stale

@@ -12,6 +12,7 @@ import re
 from datetime import datetime
 
 from . import github_security_coverage as receipt
+from .timestamps import source_datetime
 from .security_provider_validation import (
     _COUNT_KEYS,
     _count,
@@ -71,9 +72,8 @@ def _metadata(row: dict) -> datetime | None:
         _require(row["receipt_state"] in ("fresh", "stale", "unknown"), "receipt state")
     produced_at = None
     if "source_produced_at" in row:
-        produced_at = receipt._parse_datetime(
-            row["source_produced_at"], field_name="source_produced_at"
-        )
+        produced_at = source_datetime(row["source_produced_at"])
+        _require(produced_at is not None, "source_produced_at")
     if "issues" in row:
         _counters(row["issues"], frozenset({"open", "closed", "total"}), legacy=False)
     if "code_quality" in row:
@@ -123,10 +123,12 @@ def _check_observation_time(
     entry: dict, produced_at: datetime | None, kind: str
 ) -> None:
     observation = entry.get("observed_at")
-    if produced_at is not None and observation is not None:
-        observed_at = receipt._parse_datetime(
-            observation, field_name=f"{kind}.observed_at"
-        )
+    if observation is None:
+        return
+    observed_at = source_datetime(observation)
+    if observed_at is None:
+        raise ValueError(f"Invalid security overlay {kind}.observed_at.")
+    if produced_at is not None:
         _require(
             observed_at <= produced_at,
             f"{kind} observation later than source production",

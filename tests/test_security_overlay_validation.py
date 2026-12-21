@@ -794,3 +794,49 @@ def test_standalone_observation_cannot_postdate_its_source(kind, when, valid):
     else:
         with pytest.raises(ValueError, match="later than"):
             validate_security_overlay(row)
+
+
+@pytest.mark.parametrize("kind", ["repository", "secret_scanning"])
+@pytest.mark.parametrize(
+    "source,observation",
+    [
+        ("12:00:00.123456000Z", "12:00:00.123456999Z"),
+        ("12:00:00.123456Z", "12:00:00.123456001Z"),
+        ("12:00:00.123456999Z", "12:00:00.123456Z"),
+        (None, "12:00:00.0000001Z"),
+        ("12:00:00Z", "12:00:00.1234567+01:00"),
+        ("12:00:00Z", "12:00:00+01:75"),
+        ("12:00:00-00:00", "12:00:00Z"),
+    ],
+)
+def test_reject_unrepresentable_overlay_clock(kind, source, observation):
+    from github_repo_auditor import github_security_coverage as receipt
+
+    stamp = "2026-12-15T" + observation
+    if kind == "repository":
+        row = {
+            "repository": receipt._remote_repository_result(
+                state="observed",
+                observed_at=stamp,
+                default_branch="main",
+                head_sha="a" * 40,
+                archived=False,
+            )
+        }
+    else:
+        row = {
+            "providers": {
+                kind: receipt._provider_result(
+                    kind,
+                    state="observed",
+                    observed_at=stamp,
+                    http_status=200,
+                    pagination_complete=True,
+                    counts={"open": 0},
+                )
+            }
+        }
+    if source is not None:
+        row["source_produced_at"] = "2026-12-15T" + source
+    with pytest.raises(ValueError):
+        validate_security_overlay(row)
