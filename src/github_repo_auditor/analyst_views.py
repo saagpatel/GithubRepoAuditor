@@ -5,7 +5,11 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
-from github_repo_auditor.warehouse import WAREHOUSE_FILENAME
+from github_repo_auditor.warehouse import (
+    WAREHOUSE_FILENAME,
+    published_report_path,
+    report_base_column,
+)
 
 
 def _normalize_profile_name(report_data: dict, profile_name: str | None) -> str:
@@ -252,10 +256,11 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
         return []
 
     conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
-            """
-            SELECT generated_at, report_path, run_mode, scoring_profile
+            f"""
+            SELECT generated_at, report_path, run_mode, scoring_profile, {report_base_column(conn)}
             FROM audit_runs
             WHERE username = ? AND report_path IS NOT NULL
             ORDER BY generated_at DESC
@@ -267,10 +272,10 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
 
     return [
         {
-            "generated_at": row[0],
-            "report_path": row[1],
-            "run_mode": row[2],
-            "scoring_profile": row[3],
+            "generated_at": row["generated_at"],
+            "report_path": published_report_path(output_dir, row),
+            "run_mode": row["run_mode"],
+            "scoring_profile": row["scoring_profile"],
         }
         for row in rows
     ]
@@ -282,15 +287,17 @@ def load_previous_report_path(
     catalog = load_run_catalog(output_dir, username)
     if not catalog:
         return None
-    current_str = str(current_report_path) if current_report_path else None
+    current = current_report_path.absolute() if current_report_path else None
     for entry in catalog:
         report_path = entry.get("report_path")
         if not report_path:
             continue
-        if current_str and report_path == current_str:
-            continue
         path = Path(report_path)
+        if current is not None and path.absolute() == current:
+            continue
         if path.is_file():
+            if current is not None and current.is_file() and path.samefile(current):
+                continue
             return path
     return None
 
