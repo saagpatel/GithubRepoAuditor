@@ -1157,10 +1157,8 @@ def _latest_truth_cleared_security_repos(
                 != receipt_path.resolve(strict=True)
             ):
                 return set()
-            generated_at = datetime.fromisoformat(
-                truth["generated_at"].replace("Z", "+00:00")
-            )
-            if generated_at.tzinfo is None or generated_at > evaluation_time:
+            generated_at = _security_report_datetime(truth["generated_at"])
+            if generated_at is None or generated_at > evaluation_time:
                 return set()
             loaded = validate_security_coverage_receipt(
                 receipt,
@@ -1183,8 +1181,12 @@ def _latest_truth_cleared_security_repos(
             ):
                 return set()
             window = timedelta(hours=security_max_age_hours)
-            produced = datetime.fromisoformat(loaded.produced_at)
-            if not timedelta(0) <= evaluation_time - produced <= window:
+            # Validate original text before normalization can replace an unknown offset.
+            produced = _security_report_datetime(receipt["produced_at"])
+            if (
+                produced is None
+                or not timedelta(0) <= evaluation_time - produced <= window
+            ):
                 return set()
             if report_time is not None and (
                 report_time.tzinfo is None or produced < report_time
@@ -1236,13 +1238,13 @@ def _latest_truth_cleared_security_repos(
                 ):
                     continue
                 clocks = [
-                    datetime.fromisoformat(
-                        provider["observed_at"].replace("Z", "+00:00")
-                    )
-                    for provider in security["providers"].values()
+                    _security_report_datetime(provider["observed_at"])
+                    for provider in receipt["repositories"][identity["repo_full_name"]][
+                        "providers"
+                    ].values()
                 ]
                 if any(
-                    clock.tzinfo is None
+                    clock is None
                     or not timedelta(0) <= evaluation_time - clock <= window
                     or (report_time is not None and clock < report_time)
                     for clock in clocks

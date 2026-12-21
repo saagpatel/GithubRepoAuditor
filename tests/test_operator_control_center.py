@@ -252,6 +252,15 @@ repos:
                     archived=False if state == "partial" else None,
                 )
             )
+        if ambiguous := options.get("unknown_offset"):
+            source = receipt["repositories"]["user/RepoC"]
+            unknown = now.isoformat().replace("+00:00", "-00:00")
+            if ambiguous == "receipt":
+                receipt["produced_at"] = unknown
+            elif ambiguous == "repository":
+                source["repository"]["observed_at"] = unknown
+            else:
+                source["providers"][ambiguous]["observed_at"] = unknown
     if provider_lag:
         receipt["repositories"]["user/RepoC"]["providers"]["secret_scanning"][
             "observed_at"
@@ -604,6 +613,9 @@ def test_security_clearance_expires_provider_before_receipt(
 @pytest.mark.parametrize(
     "receipt_backed_truth",
     [
+        {"unknown_offset": "receipt"},
+        {"unknown_offset": "repository"},
+        {"unknown_offset": "secret_scanning"},
         {"repository_state": "not_requested"},
         {"repository_state": "partial"},
         {"repository_state": "stale"},
@@ -9854,9 +9866,7 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
     from types import SimpleNamespace
 
     from github_repo_auditor.app import control_center
-    from github_repo_auditor.control_center_report_state import (
-        refresh_latest_report_state,
-    )
+    import github_repo_auditor.control_center_report_state as report_state
 
     _, now = receipt_backed_truth
     clock = (now - timedelta(hours=1)).isoformat()
@@ -9915,8 +9925,6 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
 
     monkeypatch.setattr(operator_control_center, "datetime", Clock)
     monkeypatch.setattr(control_center, "find_previous", lambda _: None)
-    import github_repo_auditor.control_center_report_state as report_state
-
     monkeypatch.setattr(report_state, "find_previous", lambda _: None)
     monkeypatch.setattr(control_center, "print_info", lambda _: None)
     monkeypatch.setattr(control_center, "_print_control_center_summary", lambda _: None)
@@ -9930,7 +9938,7 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
         catalog=catalog,
         scorecards=scorecards,
     )
-    _, _, reopened = refresh_latest_report_state(tmp_path, args)
+    _, _, reopened = report_state.refresh_latest_report_state(tmp_path, args)
     assert reopened.to_dict()["generated_at"] == clock
     assert "_source_clock" not in reopened.to_dict()
     from github_repo_auditor.report_state import report_from_dict
