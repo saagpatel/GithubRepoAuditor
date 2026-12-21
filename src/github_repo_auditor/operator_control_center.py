@@ -10,6 +10,7 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from github_repo_auditor.baseline_context import build_watch_guidance
 from github_repo_auditor.governance_activation import build_governance_summary
@@ -263,6 +264,21 @@ def build_operator_snapshot(
         if report_time is not None
         else set()
     )
+    report_repositories = _report_repository_identities(report_data.get("audits"))
+    target_sources: dict[tuple[str, str, str], list[bool]] = {}
+    for change in report_data.get("material_changes") or []:
+        key = (
+            change.get("repo_name"),
+            change.get("summary"),
+            change.get("recommended_next_step"),
+        )
+        if all(isinstance(value, str) for value in key):
+            target_sources.setdefault(key, []).append(
+                _is_security_change(change)
+                and _is_cleared_security_posture_item(
+                    change, cleared_security_repos, report_repositories
+                )
+            )
 
     for check in preflight.get("checks") or []:
         status = check.get("status", check.get("severity", "warning"))
@@ -352,7 +368,9 @@ def build_operator_snapshot(
     for change in report_data.get("material_changes") or []:
         if change.get("severity", 0.0) < 0.8:
             continue
-        if _is_cleared_security_posture_item(change, cleared_security_repos):
+        if _is_cleared_security_posture_item(
+            change, cleared_security_repos, report_repositories
+        ) and _is_security_change(change):
             continue
         queue.append(
             _queue_item(
@@ -374,7 +392,18 @@ def build_operator_snapshot(
         )
 
     for target in review_targets:
-        if _is_cleared_security_posture_item(target, cleared_security_repos):
+        target_key = (
+            target.get("repo"),
+            target.get("reason"),
+            target.get("recommended_next_step"),
+        )
+        if (
+            all(isinstance(value, str) for value in target_key)
+            and target_sources.get(target_key) == [True]
+            and _is_cleared_security_posture_item(
+                target, cleared_security_repos, report_repositories
+            )
+        ):
             continue
         recommended = target.get("recommended_next_step", "")
         safe_to_defer = "safe to defer" in recommended.lower()
@@ -1167,19 +1196,6 @@ def _latest_truth_cleared_security_repos(
                 loaded.cohort_repositories
             ):
                 return set()
-            aliases: dict[str, int] = {}
-            for project in projects:
-                identity = project["identity"]
-                for folded in {
-                    name.casefold()
-                    for name in (
-                        identity["display_name"],
-                        identity["project_key"],
-                        identity["repo_full_name"].rsplit("/", 1)[-1],
-                    )
-                    if name
-                }:
-                    aliases[folded] = aliases.get(folded, 0) + 1
             cleared: set[str] = set()
             for project in projects:
                 identity, security = project["identity"], project["security"]
@@ -1228,13 +1244,7 @@ def _latest_truth_cleared_security_repos(
                     for clock in clocks
                 ):
                     continue
-                for name in {
-                    identity["display_name"],
-                    identity["project_key"],
-                    identity["repo_full_name"].rsplit("/", 1)[-1],
-                } - {""}:
-                    if aliases[name.casefold()] == 1:
-                        cleared.add(name)
+                cleared.add(identity["repo_full_name"])
             return cleared
     except (
         ValueError,
@@ -1267,28 +1277,80 @@ def _security_report_datetime(value: object) -> datetime | None:
         return None
 
 
-def _is_cleared_security_posture_item(
-    item: dict, cleared_security_repos: set[str]
-) -> bool:
-    repo = str(item.get("repo_name") or item.get("repo") or "")
-    if not repo or repo not in cleared_security_repos:
-        return False
-    details = item.get("details") or {}
-    text = " ".join(
-        str(value or "")
-        for value in (
-            item.get("change_type"),
-            item.get("title"),
-            item.get("summary"),
-            item.get("reason"),
-            item.get("recommended_next_step"),
-            details.get("lens") if isinstance(details, dict) else "",
+def _report_repository_identities(audits: object) -> dict[str, str]:
+    """Resolve audit names only when their owner-qualified metadata is unique."""
+    if not isinstance(audits, list):
+        return {}
+    candidates: dict[str, list[str | None]] = {}
+    for audit in audits:
+        metadata = audit.get("metadata") if isinstance(audit, dict) else None
+        if not isinstance(metadata, dict):
+            continue
+        name, full = metadata.get("name"), metadata.get("full_name")
+        valid = (
+            isinstance(name, str)
+            and isinstance(full, str)
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full) is not None
+            and full.rsplit("/", 1)[-1] == name
         )
-    ).lower()
+        if valid:
+            for field in ("html_url", "clone_url"):
+                if field not in metadata:
+                    continue
+                url = metadata[field]
+                if not isinstance(url, str):
+                    valid = False
+                    break
+                try:
+                    parsed = urlsplit(url)
+                    path = parsed.path.removeprefix("/").removesuffix(".git")
+                    valid = (
+                        parsed.scheme == "https"
+                        and parsed.netloc.casefold() == "github.com"
+                        and not parsed.query
+                        and not parsed.fragment
+                        and path.casefold() == full.casefold()
+                    )
+                except ValueError:
+                    valid = False
+                if not valid:
+                    break
+        for alias in {v.casefold() for v in (name, full) if isinstance(v, str) and v}:
+            candidates.setdefault(alias, []).append(full if valid else None)
+    return {
+        alias: values[0]
+        for alias, values in candidates.items()
+        if len(values) == 1 and values[0] is not None
+    }
+
+
+def _is_security_change(item: dict) -> bool:
+    details = item.get("details")
+    return item.get("change_type") == "security-change" or (
+        item.get("change_type") == "lens-delta"
+        and isinstance(details, dict)
+        and details.get("lens") == "security_posture"
+    )
+
+
+def _is_cleared_security_posture_item(
+    item: dict, cleared_security_repos: set[str], report_repositories: dict[str, str]
+) -> bool:
+    names = [
+        item[key] for key in ("repo_name", "repo", "repo_full_name") if key in item
+    ]
+    details = item.get("details")
+    if isinstance(details, dict):
+        names.extend(
+            details[key] for key in ("name", "repo", "repo_full_name") if key in details
+        )
+    if not names or any(not isinstance(name, str) or not name for name in names):
+        return False
+    resolved = [report_repositories.get(name.casefold()) for name in names]
     return (
-        "security-change" in text
-        or "security_posture" in text
-        or "security posture" in text
+        resolved[0] is not None
+        and all(name == resolved[0] for name in resolved)
+        and resolved[0] in cleared_security_repos
     )
 
 

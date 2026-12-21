@@ -129,6 +129,10 @@ def _make_report(**overrides) -> dict:
     return data
 
 
+def _repo_audit(full_name="user/RepoC"):
+    return {"metadata": {"name": full_name.rsplit("/", 1)[-1], "full_name": full_name}}
+
+
 def test_operator_snapshot_assigns_expected_lanes(tmp_path: Path):
     snapshot = build_operator_snapshot(_make_report(), output_dir=tmp_path)
     lanes = {item["title"]: item["lane"] for item in snapshot["operator_queue"]}
@@ -325,6 +329,7 @@ def test_operator_snapshot_suppresses_cleared_security_posture_from_latest_truth
     _, now = receipt_backed_truth
     report = _make_report(
         generated_at=now.isoformat(),
+        audits=[_repo_audit()],
         preflight_summary={
             "status": "ok",
             "blocking_errors": 0,
@@ -382,6 +387,115 @@ def test_operator_snapshot_suppresses_cleared_security_posture_from_latest_truth
 
 
 @pytest.mark.parametrize(
+    "audits,visible",
+    [
+        ([_repo_audit()], False),
+        ([_repo_audit("bob/RepoC")], True),
+        ([], True),
+        ([{"metadata": {"name": "RepoC"}}], True),
+        ([_repo_audit(), _repo_audit("bob/RepoC")], True),
+        ([_repo_audit(), _repo_audit()], True),
+        ([{"metadata": {"name": "RepoC", "full_name": "user/Other"}}], True),
+        (
+            [
+                {
+                    "metadata": {
+                        "name": "RepoC",
+                        "full_name": "user/RepoC",
+                        "html_url": "https://github.com/bob/RepoC",
+                    }
+                }
+            ],
+            True,
+        ),
+    ],
+)
+def test_operator_clearance_requires_unique_report_repository_identity(
+    tmp_path, receipt_backed_truth, audits, visible
+):
+    _, now = receipt_backed_truth
+    report = _make_report(
+        generated_at=now.isoformat(),
+        audits=audits,
+        material_changes=[
+            {
+                "change_key": "security-1",
+                "change_type": "security-change",
+                "repo_name": "RepoC",
+                "severity": 1.0,
+                "title": "RepoC security posture changed",
+                "summary": "critical -> watch",
+                "recommended_next_step": "Review security.",
+            }
+        ],
+        review_targets=[
+            {
+                "repo": "RepoC",
+                "reason": "critical -> watch",
+                "severity": 1.0,
+                "recommended_next_step": "Review security.",
+            }
+        ],
+    )
+    snapshot = build_operator_snapshot(report, output_dir=tmp_path, evaluation_time=now)
+    titles = {item["title"] for item in snapshot["operator_queue"]}
+    assert ("RepoC security posture changed" in titles) is visible
+    assert ("Review RepoC" in titles) is visible
+
+
+def test_security_clearance_does_not_hide_unrelated_text_or_conflicting_identity(
+    tmp_path, receipt_backed_truth
+):
+    _, now = receipt_backed_truth
+    report = _make_report(
+        generated_at=now.isoformat(),
+        audits=[_repo_audit()],
+        material_changes=[
+            {
+                "change_key": "unrelated",
+                "change_type": "score-delta",
+                "repo_name": "RepoC",
+                "severity": 1.0,
+                "title": "Security posture documentation changed",
+                "summary": "Review security posture.",
+                "recommended_next_step": "Review.",
+            },
+            {
+                "change_key": "conflict",
+                "change_type": "security-change",
+                "repo_name": "RepoC",
+                "repo_full_name": "bob/RepoC",
+                "severity": 1.0,
+                "title": "Conflicting identity",
+                "summary": "Conflict.",
+                "recommended_next_step": "Review.",
+            },
+        ],
+        review_targets=[
+            {
+                "repo": "RepoC",
+                "reason": reason,
+                "recommended_next_step": "Review.",
+                "severity": 1.0,
+            }
+            for reason in ("Review security posture.", "Conflict.")
+        ],
+    )
+    snapshot = build_operator_snapshot(report, output_dir=tmp_path, evaluation_time=now)
+    titles = {item["title"] for item in snapshot["operator_queue"]}
+    assert {
+        "Security posture documentation changed",
+        "Conflicting identity",
+        "Review RepoC",
+    } <= titles
+    assert {"Review security posture.", "Conflict."} <= {
+        item["summary"]
+        for item in snapshot["operator_queue"]
+        if item["title"] == "Review RepoC"
+    }
+
+
+@pytest.mark.parametrize(
     "offset,cleared",
     [
         (timedelta(hours=23, minutes=59), True),
@@ -396,7 +510,7 @@ def test_security_clearance_uses_operator_clock(
     repos = operator_control_center._latest_truth_cleared_security_repos(
         tmp_path, evaluation_time=now + offset
     )
-    assert ("RepoC" in repos) is cleared
+    assert ("user/RepoC" in repos) is cleared
 
 
 @pytest.mark.parametrize(
@@ -423,6 +537,7 @@ def test_operator_keeps_warnings_without_new_enough_source_evidence(
     }
     report = _make_report(
         generated_at=times.get(source, source),
+        audits=[_repo_audit()],
         material_changes=[
             {
                 "change_key": "security-1",
@@ -430,12 +545,15 @@ def test_operator_keeps_warnings_without_new_enough_source_evidence(
                 "repo_name": "RepoC",
                 "severity": 1.0,
                 "title": "RepoC security posture changed",
+                "summary": "security_posture changed.",
+                "recommended_next_step": "Review security.",
             }
         ],
         review_targets=[
             {
                 "repo": "RepoC",
                 "reason": "security_posture changed.",
+                "recommended_next_step": "Review security.",
                 "severity": 1.0,
             }
         ],
@@ -453,6 +571,7 @@ def test_operator_keeps_warning_when_any_provider_predates_source(
     _, now = receipt_backed_truth
     report = _make_report(
         generated_at=(now - timedelta(hours=1)).isoformat(),
+        audits=[_repo_audit()],
         material_changes=[
             {
                 "change_key": "security-1",
@@ -475,7 +594,7 @@ def test_security_clearance_expires_provider_before_receipt(
 ):
     _, now = receipt_backed_truth
     check = operator_control_center._latest_truth_cleared_security_repos
-    assert "RepoC" in check(tmp_path, evaluation_time=now + timedelta(hours=22))
+    assert "user/RepoC" in check(tmp_path, evaluation_time=now + timedelta(hours=22))
     assert (
         check(tmp_path, evaluation_time=now + timedelta(hours=22, seconds=1)) == set()
     )
@@ -524,6 +643,7 @@ def test_saved_control_center_uses_current_clock_and_configured_window(
     _, now = receipt_backed_truth
     report = _make_report(
         generated_at=now.isoformat(),
+        audits=[_repo_audit()],
         material_changes=[
             {
                 "change_key": "security-1",
@@ -600,8 +720,8 @@ def test_receipt_clearance_checks_remote_identity_and_path_spelling(
     check = operator_control_center._latest_truth_cleared_security_repos
     monkeypatch.chdir(tmp_path.parent)
     relative = Path(tmp_path.name)
-    assert "RepoC" in check(relative, evaluation_time=now)
-    assert "RepoC" in check(tmp_path, evaluation_time=now)
+    assert "user/RepoC" in check(relative, evaluation_time=now)
+    assert "user/RepoC" in check(tmp_path, evaluation_time=now)
     truth = json.loads(path.read_text())
     truth["projects"][0]["repository_state"]["remote_default_branch"]["head_sha"] = (
         "c" * 40
@@ -639,7 +759,7 @@ def test_clearance_inputs_release_directory_and_both_files(
     cleared = operator_control_center._latest_truth_cleared_security_repos(
         tmp_path, evaluation_time=now
     )
-    assert ("RepoC" in cleared) is not interrupt
+    assert ("user/RepoC" in cleared) is not interrupt
     assert len(set(tracked)) == 3
     for fd in tracked:
         with pytest.raises(OSError) as exc:
