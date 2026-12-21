@@ -2,8 +2,8 @@
 
 Each repository row uses one provider format. Provider names and field names
 are case-sensitive. The validator never repairs spelling, discards unknown
-fields or converts an unavailable observation to zero. The row validator rejects unsupported input. Preserve the source file and check it against the
-producer before submitting corrected evidence.
+fields or converts an unavailable observation to zero. Preserve rejected input
+and check it against the producer before submitting corrected evidence.
 
 This contract applies to the standalone row validator. Checking a row
 does not establish its owner, authorize publication, verify receipt bytes,
@@ -89,8 +89,11 @@ Both formats permit these additional fields.
   `source`, `state`, `reason_code`, `reason`, `observed_at`, `default_branch`,
   `head_sha` and `archived`, validated together by the receipt loader.
   Simple identity metadata does not establish remote branch or archive state.
-- `repo_full_name`, `cohort_policy` and `receipt_schema_version` are nonempty
-  strings. `cohort_member` is a boolean.
+- `repo_full_name` must be `owner/repository`. Each part contains one or more
+  ASCII letters, digits, underscores, periods or hyphens. Neither part can be
+  `.` or `..`.
+- `cohort_policy` and `receipt_schema_version` are nonempty strings.
+  `cohort_member` is a boolean.
 - `source_produced_at` is a timestamp with a time zone.
 - `receipt_state` accepts `fresh`, `stale` or `unknown`. Stale rows cannot
   report available or observed counts, including positive issue or code-quality
