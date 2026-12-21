@@ -12,6 +12,8 @@ from openpyxl.chart.series import Series as BubbleSeries
 from openpyxl.drawing.line import LineProperties
 from openpyxl.styles import Font
 
+from github_repo_auditor.report_display import report_display_date
+
 X_MID = 0.55
 Y_MID = 0.45
 
@@ -44,7 +46,7 @@ def write_dashboard_header(
 
     ws.merge_cells("A2:L2")
     subtitle_cell = ws["A2"]
-    subtitle_cell.value = f"Generated: {data['generated_at'][:10]} | {data['repos_audited']} repos audited"
+    subtitle_cell.value = f"Generated: {report_display_date(data.get('generated_at'))} | {data['repos_audited']} repos audited"
     subtitle_cell.font = subtitle_font
     subtitle_cell.alignment = center_alignment
 
