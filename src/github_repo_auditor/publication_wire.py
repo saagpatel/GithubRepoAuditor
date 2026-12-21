@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 MAX_WIRE_BYTES = 64 * 1024 * 1024
 _REQUEST_SCHEMA = "PortfolioTruthPublishRequestV1"
 _RESULT_SCHEMA = "PortfolioTruthPublishResultV1"
+_PATH_TYPE = type(Path())
+_LEGACY_SECURITY_PROVIDERS = ("dependabot", "code_scanning", "secret_scanning")
 _HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _REQUIRED_PATHS = frozenset(
@@ -158,7 +160,7 @@ def _json_value(value: object, depth: int = 0) -> object:
 def _path(value: object, *, decoding: bool) -> Path | str:
     if decoding:
         return Path(_text(value, "path", nonempty=True))
-    _require(isinstance(value, Path), "path")
+    _require(type(value) is _PATH_TYPE, "path")
     return _text(str(value), "path", nonempty=True)
 
 
@@ -178,6 +180,10 @@ def _clock(value: object, *, decoding: bool) -> datetime | dict:
         else:
             raise ValueError("Unsupported publication wire timezone.")
         _require(value.utcoffset() is not None, "clock")
+        try:
+            value.astimezone(UTC)
+        except OverflowError as exc:
+            raise ValueError("Invalid publication wire UTC clock range.") from exc
         return {
             "local": value.replace(tzinfo=None).isoformat(),
             "fold": value.fold,
@@ -212,6 +218,7 @@ def _clock(value: object, *, decoding: bool) -> datetime | dict:
             raise ValueError("Invalid publication wire timezone.")
         result = local.replace(tzinfo=tz, fold=row["fold"])
         _require(_offset_us(result.utcoffset()) == row["offset_us"], "clock offset")
+        result.astimezone(UTC)
         return result
     except (OverflowError, ZoneInfoNotFoundError, TypeError) as exc:
         raise ValueError("Invalid publication wire clock.") from exc
@@ -313,6 +320,17 @@ def _mapping(value: object, field: str) -> dict:
             _require(type(item) is dict, field)
             if field == "repo_status_by_name" and item.get("source") == "github_api":
                 _require(type(item.get("archived")) is bool, "live archived status")
+            if field == "security_alerts_by_name":
+                for provider in _LEGACY_SECURITY_PROVIDERS:
+                    if provider not in item:
+                        continue
+                    entry = item[provider]
+                    _require(type(entry) is dict, "legacy security provider")
+                    if "available" in entry:
+                        _require(
+                            type(entry["available"]) is bool,
+                            "legacy provider availability",
+                        )
             result[name] = _json_value(item)
     return result
 

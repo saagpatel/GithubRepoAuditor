@@ -430,3 +430,83 @@ def test_datetime_subclasses_are_rejected_before_method_dispatch():
     clock = InvalidDatetime(2026, 1, 1, tzinfo=UTC)
     with pytest.raises(ValueError, match="clock"):
         wire.encode_request({**paths(), "now": clock})
+
+
+@pytest.mark.parametrize("provider", ["dependabot", "code_scanning", "secret_scanning"])
+@pytest.mark.parametrize(
+    "entry", ["false", None, {"available": "false"}, {"available": 0}]
+)
+def test_legacy_provider_entries_require_objects_and_boolean_availability(
+    provider, entry
+):
+    alerts = {"example/repo": {provider: entry}}
+    with pytest.raises(ValueError, match="legacy"):
+        wire.encode_request({**paths(), "security_alerts_by_name": alerts})
+    payload = json.loads(wire.encode_request(paths()))
+    payload["kwargs"]["security_alerts_by_name"] = alerts
+    with pytest.raises(ValueError, match="legacy"):
+        wire.decode_request(json.dumps(payload).encode())
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_legacy_provider_boolean_availability_roundtrips(available):
+    alerts = {
+        "example/repo": {
+            provider: {"available": available}
+            for provider in ("dependabot", "code_scanning", "secret_scanning")
+        }
+    }
+    decoded = wire.decode_request(
+        wire.encode_request({**paths(), "security_alerts_by_name": alerts})
+    )
+    assert decoded["security_alerts_by_name"] == alerts
+
+
+def test_custom_path_subclasses_are_rejected_without_string_dispatch():
+    class CustomPath(type(Path())):
+        def __str__(self):
+            pytest.fail("Custom path was invoked")
+
+    custom = CustomPath("untrusted")
+    with pytest.raises(ValueError, match="path"):
+        wire.encode_request({**paths(), "output_dir": custom})
+    result = PortfolioTruthPublishResult(
+        snapshot_path=custom,
+        latest_path=Path("latest"),
+        registry_output=Path("registry"),
+        portfolio_report_output=Path("report"),
+        project_count=0,
+        registry_changed=False,
+        report_changed=False,
+    )
+    with pytest.raises(ValueError, match="path"):
+        wire.encode_result(result)
+
+
+@pytest.mark.parametrize(
+    "local,offset",
+    [
+        (datetime.min, timedelta(hours=1)),
+        (datetime.max, -timedelta(hours=1)),
+    ],
+)
+def test_clocks_outside_utc_range_are_rejected_on_both_sides(local, offset):
+    clock = local.replace(tzinfo=timezone(offset))
+    with pytest.raises(ValueError, match="clock"):
+        wire.encode_request({**paths(), "now": clock})
+    payload = json.loads(
+        wire.encode_request({**paths(), "now": datetime(2026, 1, 1, tzinfo=UTC)})
+    )
+    payload["kwargs"]["now"]["local"] = local.isoformat()
+    payload["kwargs"]["now"]["offset_us"] = int(offset.total_seconds() * 1000000)
+    with pytest.raises(ValueError, match="clock"):
+        wire.decode_request(json.dumps(payload).encode())
+
+
+@pytest.mark.parametrize("local", [datetime.min, datetime.max])
+def test_utc_range_endpoints_remain_supported(local):
+    clock = local.replace(tzinfo=UTC)
+    assert (
+        wire.decode_request(wire.encode_request({**paths(), "now": clock}))["now"]
+        == clock
+    )
