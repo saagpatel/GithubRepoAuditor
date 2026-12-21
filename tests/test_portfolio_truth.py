@@ -225,6 +225,22 @@ def test_isolated_cli_providers_ignore_inherited_sources(
     )
 
 
+def _single_receipt_metadata(observed_at: str) -> dict:
+    return {
+        "source_id": "github-security-coverage-receipt",
+        "schema_version": "GitHubSecurityCoverageReceiptV1",
+        "produced_at": observed_at,
+        "state": "fresh",
+        "age_hours": 0.0,
+        "producer_commit": "a" * 40,
+        "cohort_policy": "portfolio-default-attention-v1",
+        "cohort_repository_count": 1,
+        "path": "/evidence/github-security-coverage-latest.json",
+        "receipt_id": "sha256:" + "c" * 64,
+        "content_sha256": "d" * 64,
+    }
+
+
 def _complete_receipt_rows(rows: dict | None) -> dict | None:
     """Supply canonical unavailable evidence for omitted synthetic receipt fields."""
     if rows is None:
@@ -3338,7 +3354,16 @@ def test_receipt_provider_fields_checked_before_project_lookup(
                 build_mixed(key, legacy)
         with pytest.raises(ValueError, match="owner-qualified"):
             build_mixed("d/Alpha", {**legacy, "repo_full_name": "other/Alpha"})
-        payload = build_mixed("d/Alpha", legacy).snapshot.to_dict()
+        with pytest.raises(ValueError, match="input is required for receipt-backed"):
+            build_mixed("d/Alpha", legacy)
+        payload = build_portfolio_truth_snapshot(
+            workspace_root=portfolio_workspace,
+            catalog_path=portfolio_catalog,
+            legacy_registry_path=legacy_registry,
+            include_notion=False,
+            now=now,
+            security_alerts_by_name={"d/Alpha": legacy},
+        ).snapshot.to_dict()
         project = next(
             p
             for p in payload["projects"]
@@ -3587,19 +3612,39 @@ def test_receipt_archived_state_is_fallback_when_live_status_is_unavailable(
         }
     }
 
-    result = build_portfolio_truth_snapshot(
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_materialization_context,
+    )
+
+    inputs = dict(
         workspace_root=portfolio_workspace,
         catalog_path=portfolio_catalog,
         legacy_registry_path=legacy_registry,
         include_notion=False,
         now=now,
-        security_alerts_by_name=_complete_receipt_rows(security),
-        repo_status_by_name=stale_status,
     )
+    rows = _complete_receipt_rows(security)
+
+    def build_archived():
+        return build_portfolio_truth_snapshot(
+            **inputs,
+            security_alerts_by_name=rows,
+            security_coverage_metadata=_single_receipt_metadata(now.isoformat()),
+            repo_status_by_name=stale_status,
+        )
+
+    if remote_state == "partial":
+        # A partial observation can inform presentation but cannot authorize
+        # departure from the security cohort.
+        with pytest.raises(ValueError, match="left default attention"):
+            build_archived()
+        projects = build_materialization_context(**inputs).materialize_projects(
+            rows, repo_status_lookup=stale_status
+        )
+    else:
+        projects = build_archived().snapshot.projects
     alpha = next(
-        project
-        for project in result.snapshot.projects
-        if project.identity.display_name == "Alpha"
+        project for project in projects if project.identity.display_name == "Alpha"
     )
 
     assert alpha.derived.archived is True
@@ -3616,6 +3661,7 @@ def test_receipt_archived_state_is_fallback_when_live_status_is_unavailable(
         include_notion=False,
         now=now,
         security_alerts_by_name=_complete_receipt_rows(security),
+        security_coverage_metadata=_single_receipt_metadata(now.isoformat()),
         repo_status_by_name={
             "Alpha": {
                 "full_name": "d/Alpha",
@@ -3765,6 +3811,7 @@ def test_receipt_partial_provider_coverage_emits_explicit_denominators(
         include_notion=False,
         now=now,
         security_alerts_by_name=_complete_receipt_rows(security),
+        security_coverage_metadata=_single_receipt_metadata(now.isoformat()),
     )
     repeated = build_portfolio_truth_snapshot(
         workspace_root=portfolio_workspace,
@@ -3773,6 +3820,7 @@ def test_receipt_partial_provider_coverage_emits_explicit_denominators(
         include_notion=False,
         now=now,
         security_alerts_by_name=_complete_receipt_rows(security),
+        security_coverage_metadata=_single_receipt_metadata(now.isoformat()),
     )
     assert repeated.snapshot.to_dict() == result.snapshot.to_dict()
     alpha = next(
@@ -3823,6 +3871,7 @@ def test_receipt_partial_provider_coverage_emits_explicit_denominators(
         include_notion=False,
         now=now,
         security_alerts_by_name=_complete_receipt_rows(security),
+        security_coverage_metadata=_single_receipt_metadata(now.isoformat()),
     )
     github_coverage = next(
         item
@@ -4012,19 +4061,7 @@ def test_bound_security_identity_and_high_findings_reach_decision_queue(
             },
         }
     }
-    metadata = {
-        "source_id": "github-security-coverage-receipt",
-        "schema_version": "GitHubSecurityCoverageReceiptV1",
-        "produced_at": observed_at,
-        "state": "fresh",
-        "age_hours": 0.0,
-        "producer_commit": "a" * 40,
-        "cohort_policy": "portfolio-default-attention-v1",
-        "cohort_repository_count": 1,
-        "path": "/evidence/github-security-coverage-latest.json",
-        "receipt_id": "sha256:" + "c" * 64,
-        "content_sha256": "d" * 64,
-    }
+    metadata = _single_receipt_metadata(observed_at)
 
     result = build_portfolio_truth_snapshot(
         workspace_root=portfolio_workspace,

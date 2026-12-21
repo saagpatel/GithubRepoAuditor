@@ -1065,6 +1065,14 @@ def build_portfolio_truth_snapshot(
     reconcile_receipt = (
         security_coverage_metadata is not None and security_alerts_by_name is not None
     )
+    if security_alerts_by_name is not None:
+        validate_security_lookup(security_alerts_by_name)
+        if security_coverage_metadata is None and any(
+            has_receipt(row) for row in security_alerts_by_name.values()
+        ):
+            raise ValueError(
+                "PortfolioTruth GitHub security input is required for receipt-backed rows."
+            )
     if not reconcile_receipt and (
         require_cohort_transition
         or security_cohort_required is not None
@@ -1093,7 +1101,6 @@ def build_portfolio_truth_snapshot(
         assert candidate is not None
         assert security_coverage_metadata is not None
         assert security_alerts_by_name is not None
-        validate_security_lookup(security_alerts_by_name)
         collected = {
             key: row for key, row in security_alerts_by_name.items() if has_receipt(row)
         }
