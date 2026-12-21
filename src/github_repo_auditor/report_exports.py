@@ -127,11 +127,19 @@ def saved_export_directory(
         name = "undated-report-" + secrets.token_hex(16)
         path = output_dir / name
         os.mkdir(name, mode=0o700, dir_fd=parent)
+        # mkdir does not return a descriptor. Bind the first observation in
+        # the trusted parent to the handle and reject any existing contents.
+        created = os.stat(name, dir_fd=parent, follow_symlinks=False)
         child = os.open(name, flags, dir_fd=parent)
         try:
+            if not os.path.samestat(created, os.fstat(child)):
+                raise OSError("Private export directory changed before opening.")
             private = PrivateExport(path, parent, child)
             try:
                 private.verify()
+                with os.scandir(child) as entries:
+                    if next(entries, None) is not None:
+                        raise OSError("Private export directory is not empty.")
                 yield private
                 private.verify()
             finally:

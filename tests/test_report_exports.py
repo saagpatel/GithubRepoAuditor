@@ -163,3 +163,34 @@ def test_private_export_rejects_unproven_directory_access(tmp_path, monkeypatch)
         with report_exports.saved_export_directory(tmp_path, "example", None):
             pytest.fail("Unverified access controls accepted")
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("change", ["replace", "populate"])
+def test_export_requires_empty_observed_directory(tmp_path, monkeypatch, change):
+    monkeypatch.setattr(
+        report_exports, "require_linux_mount", lambda fd, *, writable: None
+    )
+    name = "undated-report-" + "b" * 32
+    monkeypatch.setattr(report_exports.secrets, "token_hex", lambda _: "b" * 32)
+    original_open = os.open
+    destination = tmp_path / name
+    preserved = tmp_path / "preserved"
+
+    def changed_before_open(path, *args, **kwargs):
+        if path == name:
+            if change == "replace":
+                destination.rename(preserved)
+                destination.mkdir(mode=0o700)
+            else:
+                (destination / "existing").write_bytes(b"preserve this")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(report_exports.os, "open", changed_before_open)
+    with pytest.raises(OSError, match="changed before opening|not empty"):
+        with report_exports.saved_export_directory(tmp_path, "example", None):
+            pytest.fail("A changed or populated directory was accepted")
+    if change == "replace":
+        assert not list(destination.iterdir())
+        assert not list(preserved.iterdir())
+    else:
+        assert (destination / "existing").read_bytes() == b"preserve this"
