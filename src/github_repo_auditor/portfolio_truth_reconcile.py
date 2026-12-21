@@ -1370,6 +1370,9 @@ def _build_security_fields(ghas_entry: dict[str, Any] | None) -> SecurityFields:
     """
     if not ghas_entry:
         return SecurityFields()
+    attested = has_receipt(ghas_entry)
+    if attested:
+        validate_security_overlay(ghas_entry)
     raw_providers = ghas_entry.get("providers")
     if isinstance(raw_providers, dict):
         providers = {
@@ -1406,7 +1409,6 @@ def _build_security_fields(ghas_entry: dict[str, Any] | None) -> SecurityFields:
         for name in providers
     }
     observed_count = sum(state == "observed" for state in states.values())
-    attested = has_receipt(ghas_entry)
     receipt_state = ghas_entry["receipt_state"] if attested else "unknown"
     if receipt_state == "stale":
         coverage_state = "stale"

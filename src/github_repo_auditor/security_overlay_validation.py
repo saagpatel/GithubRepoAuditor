@@ -140,13 +140,29 @@ def validate_security_overlay(row: object) -> None:
         _metadata(row)
     except (TypeError, OverflowError) as exc:
         raise ValueError("Invalid security overlay metadata.") from exc
-    has_receipt(row)
+    receipt_claimed = has_receipt(row)
     if "providers" in row:
         _require(_COUNT_KEYS.keys().isdisjoint(row), "mixed provider formats")
         providers = row["providers"]
         _require(type(providers) is dict, "providers")
+        produced_at = (
+            receipt._parse_datetime(
+                row["source_produced_at"], field_name="source_produced_at"
+            )
+            if receipt_claimed
+            else None
+        )
         for provider, entry in providers.items():
             validate_security_provider(provider, entry)
+            if receipt_claimed:
+                # Standalone overlays may be partial. Receipt claims must retain
+                # the complete normalized envelope, even for unselected rows.
+                receipt.validate_normalized_security_provider(
+                    provider,
+                    entry,
+                    produced_at=produced_at,
+                    receipt_is_stale=row["receipt_state"] == "stale",
+                )
             if row.get("receipt_state") == "stale":
                 _require(
                     entry.get("state") != "observed",

@@ -3193,6 +3193,73 @@ def test_standalone_overlay_metadata_roundtrips_without_receipt_authority(
     validate_truth_snapshot(_snapshot_from_payload(payload))
 
 
+@pytest.mark.parametrize("repository", ["d/Alpha", "d/Unmatched"])
+def test_receipt_provider_fields_checked_before_project_lookup(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    repository: str,
+) -> None:
+    from github_repo_auditor.security_overlay_validation import (
+        validate_security_overlay,
+    )
+
+    now = datetime(2026, 8, 4, 12, tzinfo=timezone.utc)
+    alpha = portfolio_workspace / "Alpha"
+    subprocess.run(["git", "init"], cwd=alpha, capture_output=True, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/d/Alpha.git"],
+        cwd=alpha,
+        capture_output=True,
+        check=True,
+    )
+    receipt = collect_security_coverage(
+        {
+            "projects": [
+                {
+                    "identity": {"repo_full_name": repository},
+                    "derived": {"attention_state": "active-product"},
+                }
+            ]
+        },
+        token=None,
+        expected_cohort_count=1,
+        now=now,
+        producer_commit="a" * 40,
+    )
+    write_security_coverage_receipt(
+        receipt,
+        portfolio_workspace.parent / "security-receipt.json",
+        expected_cohort_count=1,
+    )
+    loaded = load_security_coverage_receipt(
+        portfolio_workspace.parent / "security-receipt.json",
+        expected_cohort_count=1,
+        expected_producer_commit="a" * 40,
+        now=now,
+    )
+    row = loaded.entries_by_full_name[repository]
+    validate_security_overlay(row)
+    stale = load_security_coverage_receipt(
+        portfolio_workspace.parent / "security-receipt.json",
+        expected_cohort_count=1,
+        expected_producer_commit="a" * 40,
+        now=now + timedelta(hours=25),
+    )
+    assert stale.receipt_state == "stale"
+    validate_security_overlay(stale.entries_by_full_name[repository])
+    del row["providers"]["secret_scanning"]["observed_at"]
+    with pytest.raises(ValueError, match="missing fields"):
+        build_portfolio_truth_snapshot(
+            workspace_root=portfolio_workspace,
+            catalog_path=portfolio_catalog,
+            legacy_registry_path=legacy_registry,
+            include_notion=False,
+            now=now,
+            security_alerts_by_name={repository: row},
+        )
+
+
 @pytest.mark.parametrize("example", [0, 1])
 @pytest.mark.parametrize("extra_metadata", [False, True])
 def test_documented_security_examples_survive_serialized_snapshot(

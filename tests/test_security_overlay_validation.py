@@ -182,6 +182,50 @@ def test_receipt_generated_providers_preserve_reconciled_counts():
         assert fields.secret_scanning_open == 1
 
 
+@pytest.mark.parametrize("missing", ["observed_at", "http_status", "conditional"])
+@pytest.mark.parametrize("provider", ["dependabot", "code_scanning", "secret_scanning"])
+def test_receipt_claim_requires_complete_provider_envelopes(provider, missing):
+    from github_repo_auditor import github_security_coverage as receipt
+    from github_repo_auditor.portfolio_truth_reconcile import _build_security_fields
+
+    now = "2026-12-15T12:00:00+00:00"
+    providers = {
+        name: receipt._provider_result(
+            name,
+            state="observed",
+            observed_at=now,
+            http_status=200,
+            pagination_complete=True,
+            counts={key: 0 for key in keys},
+        )
+        for name, keys in receipt._COUNT_KEYS.items()
+    }
+    row = {
+        "repo_full_name": "owner/example",
+        "cohort_member": True,
+        "cohort_policy": receipt.DEFAULT_COHORT_POLICY,
+        "receipt_schema_version": receipt.GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+        "receipt_state": "fresh",
+        "source_produced_at": now,
+        "repository": receipt._remote_repository_result(
+            state="observed",
+            observed_at=now,
+            default_branch="main",
+            head_sha="a" * 40,
+            archived=False,
+        ),
+        "providers": providers,
+    }
+    validate_security_overlay(row)
+    assert _build_security_fields(row).alerts_available is True
+    del providers[provider][missing]
+    with pytest.raises(ValueError, match="missing fields"):
+        validate_security_overlay(row)
+    with pytest.raises(ValueError, match="missing fields"):
+        _build_security_fields(row)
+    validate_security_overlay({"providers": providers})  # Standalone remains partial.
+
+
 def test_observed_provider_requires_explicit_complete_pagination():
     provider = observed()
     del provider["pagination_complete"]
