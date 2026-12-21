@@ -207,8 +207,34 @@ def test_paths_are_bounded_before_interpretation(text):
         native._path(Path(text), decoding=False)
 
 
+@pytest.mark.parametrize("split", [True, False])
+def test_path_components_are_bounded_before_reconstruction(split, monkeypatch):
+    prefix = "/".join(["."] * 1024)
+    raw = prefix + "/x"
+    path = Path(prefix, "x") if split else Path(raw)
+    assert native._path(Path(prefix), decoding=False) == "."
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Over-limit raw components reached pathlib")
+
+    monkeypatch.setattr(native, "Path", unexpected)
+    with pytest.raises(ValueError, match="path components"):
+        native._path(path, decoding=False)
+    with pytest.raises(ValueError, match="path components"):
+        native._path(raw, decoding=True)
+
+
 @pytest.mark.parametrize(
-    "key", ["x" * 256, "/".join(["x"] * 17), "A/../B", "A//B", "/absolute"]
+    "key",
+    [
+        "x" * 256,
+        "/".join(["x"] * 17),
+        "A/../B",
+        "A//B",
+        "/absolute",
+        "America.Indiana/Indianapolis",
+        "America/Indiana.Subregion/Indianapolis",
+    ],
 )
 def test_out_of_domain_zone_keys_never_reach_resolver(key, monkeypatch):
     zone = zoneinfo.ZoneInfo.from_file(io.BytesIO(_fixture_zone(0, 0)), key=key)

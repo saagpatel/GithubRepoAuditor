@@ -16,16 +16,17 @@ _MAX_ZONE_BYTES = 255
 _MAX_ZONE_COMPONENTS = 16
 
 
+def _component_count(text: str, *, windows: bool = os.name == "nt") -> int:
+    native = text.replace("\\", "/") if windows else text
+    return sum(bool(part) for part in native.split("/"))
+
+
 def _path_text(value: object, *, windows: bool = os.name == "nt") -> str:
     _require(type(value) is str and len(value) <= _MAX_PATH_BYTES, "path")
     text = _text(value, "path", nonempty=True)
     _require(len(text.encode()) <= _MAX_PATH_BYTES, "path bytes")
     _require(
-        sum(
-            bool(part)
-            for part in (text.replace("\\", "/") if windows else text).split("/")
-        )
-        <= _MAX_PATH_COMPONENTS,
+        _component_count(text, windows=windows) <= _MAX_PATH_COMPONENTS,
         "path components",
     )
     return text
@@ -41,11 +42,16 @@ def _path(value: object, *, decoding: bool) -> Path | str:
     raw = getattr(value, "_raw_paths", None)
     _require(type(raw) is list and len(raw) <= _MAX_PATH_COMPONENTS, "path")
     parts = tuple(raw)
+    _require(len(parts) <= _MAX_PATH_COMPONENTS, "path")
     remaining = _MAX_PATH_BYTES
+    components = 0
     for part in parts:
         _require(type(part) is str and len(part) <= remaining, "path")
         remaining -= len(_text(part, "path").encode())
         _require(remaining >= 0, "path bytes")
+        # Count before pathlib discards dot segments or an earlier root.
+        components += _component_count(part)
+        _require(components <= _MAX_PATH_COMPONENTS, "path components")
     text = _path_text(str(Path(*parts)))
     cached = getattr(value, "_str", text)
     _require(type(cached) is str and cached == text, "path cache")
@@ -62,6 +68,8 @@ def _zone_key(value: object) -> str:
     parts = value.split("/")
     _require(
         len(parts) <= _MAX_ZONE_COMPONENTS
+        # The tzdata fallback treats parent directories as package names.
+        and all("." not in part for part in parts[:-1])
         and all(
             part not in ("", ".", "..")
             and all(c.isalnum() or c in "_+-." for c in part)
