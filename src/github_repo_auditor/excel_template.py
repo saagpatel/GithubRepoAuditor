@@ -4,6 +4,7 @@ import shutil
 import warnings
 import zipfile
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from xml.etree import ElementTree as ET
@@ -119,6 +120,38 @@ def inject_native_sparklines(workbook_path: Path, specs: list[SparklineSpec]) ->
                 target_zip.writestr(item, data)
 
     temp_path.replace(workbook_path)
+
+
+def inject_native_sparklines_bytes(
+    workbook: bytes, specs: list[SparklineSpec]
+) -> bytes:
+    """Add sparklines to a workbook without creating or reopening a file."""
+    if not specs:
+        return workbook
+    specs_by_sheet: dict[str, list[SparklineSpec]] = {}
+    for spec in specs:
+        specs_by_sheet.setdefault(spec.sheet_name, []).append(spec)
+    with zipfile.ZipFile(BytesIO(workbook)) as source:
+        sheet_map = _map_sheet_paths(source)
+        updated = {
+            sheet_map[name]: _inject_sparklines_into_sheet_xml(
+                source.read(sheet_map[name]), sheet_specs
+            )
+            for name, sheet_specs in specs_by_sheet.items()
+            if name in sheet_map
+        }
+        if not updated:
+            return workbook
+        output = BytesIO()
+        with zipfile.ZipFile(output, "w") as target:
+            for item in source.infolist():
+                target.writestr(
+                    item,
+                    updated[item.filename]
+                    if item.filename in updated
+                    else source.read(item.filename),
+                )
+    return output.getvalue()
 
 
 def _map_sheet_paths(source_zip: zipfile.ZipFile) -> dict[str, str]:

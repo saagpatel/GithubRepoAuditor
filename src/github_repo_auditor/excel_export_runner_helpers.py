@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 
@@ -212,12 +214,23 @@ def export_excel_workbook(
     build_excel_workbook,
     build_risk_summary_sheet,
     inject_native_sparklines,
+    inject_native_sparklines_bytes,
     build_template_sparkline_specs,
     reckoning_overlay: ReckoningOverlay | None = None,
+    report_json: bytes | None = None,
+    emit_workbook: Callable[[Path, bytes], None] | None = None,
 ) -> Path:
+    if (report_json is None) != (emit_workbook is None):
+        raise ValueError("report_json and emit_workbook must be supplied together")
+    if report_json is not None and not isinstance(report_json, bytes):
+        raise TypeError("report_json must be bytes")
+    if emit_workbook is not None and not callable(emit_workbook):
+        raise TypeError("emit_workbook must be callable")
     # Workbook cells have XML constraints that do not apply to the saved
     # evidence. Work exclusively on presentation copies from this point.
-    data = workbook_display_copy(json.loads(report_path.read_text()))
+    data = workbook_display_copy(
+        json.loads(report_json if report_json is not None else report_path.read_text())
+    )
     diff_data = workbook_display_copy(diff_data)
     trend_data = workbook_display_copy(trend_data)
     score_history = workbook_display_copy(score_history)
@@ -236,9 +249,20 @@ def export_excel_workbook(
         raise ValueError(f"Unsupported excel mode: {excel_mode}")
 
     if excel_mode == "template":
-        template = resolve_template_path(template_path or default_template_path)
-        copy_template_to_output(output_path, template)
-        wb = load_workbook_allowing_native_sparklines(output_path)
+        template_source = template_path or default_template_path
+        if emit_workbook is not None and os.path.abspath(template_source) in {
+            os.path.abspath(report_path),
+            os.path.abspath(output_path),
+        }:
+            raise ValueError("Template must be separate from report and output paths")
+        template = resolve_template_path(template_source)
+        if emit_workbook is None:
+            copy_template_to_output(output_path, template)
+            wb = load_workbook_allowing_native_sparklines(output_path)
+        else:
+            wb = load_workbook_allowing_native_sparklines(
+                BytesIO(template.read_bytes())
+            )
     else:
         wb = Workbook()
 
@@ -264,16 +288,24 @@ def export_excel_workbook(
     if risk_posture:
         build_risk_summary_sheet(wb, risk_posture)
 
-    wb.save(str(output_path))
-    if excel_mode == "template":
-        inject_native_sparklines(
-            output_path,
-            build_template_sparkline_specs(
-                data,
-                trend_data=trend_data,
-                score_history=score_history,
-            ),
+    specs = (
+        build_template_sparkline_specs(
+            data, trend_data=trend_data, score_history=score_history
         )
+        if excel_mode == "template"
+        else []
+    )
+    if emit_workbook is not None:
+        buffer = BytesIO()
+        wb.save(buffer)
+        content = buffer.getvalue()
+        if excel_mode == "template":
+            content = inject_native_sparklines_bytes(content, specs)
+        emit_workbook(output_path, content)
+    else:
+        wb.save(str(output_path))
+        if excel_mode == "template":
+            inject_native_sparklines(output_path, specs)
     return output_path
 
 

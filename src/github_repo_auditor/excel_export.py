@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Callable
 
 from github_repo_auditor.reckoning_overlay import (
     ReckoningOverlay,
@@ -552,6 +553,7 @@ from github_repo_auditor.excel_template import (
     SparklineSpec,
     copy_template_to_output,
     inject_native_sparklines,
+    inject_native_sparklines_bytes,
     load_workbook_allowing_native_sparklines,
     resolve_template_path,
 )
@@ -1940,8 +1942,13 @@ def export_excel(
     template_path: Path | None = None,
     truth_dir: Path | None = None,
     reckoning_overlay: Path | ReckoningOverlay | None = None,
+    *,
+    report_json: bytes | None = None,
+    emit_workbook: Callable[[Path, bytes], None] | None = None,
 ) -> Path:
     """Generate the flagship Excel dashboard."""
+    if (report_json is None) != (emit_workbook is None):
+        raise ValueError("report_json and emit_workbook must be supplied together")
     overlay = (
         reckoning_overlay
         if isinstance(reckoning_overlay, ReckoningOverlay)
@@ -1959,6 +1966,8 @@ def export_excel(
         template_path=template_path,
         truth_dir=truth_dir,
         reckoning_overlay=overlay,
+        report_json=report_json,
+        emit_workbook=emit_workbook,
         load_risk_truth=_load_risk_truth,
         default_template_path=DEFAULT_TEMPLATE_PATH,
         resolve_template_path=resolve_template_path,
@@ -1967,5 +1976,6 @@ def export_excel(
         build_excel_workbook=_build_excel_workbook,
         build_risk_summary_sheet=_build_risk_summary_sheet,
         inject_native_sparklines=inject_native_sparklines,
+        inject_native_sparklines_bytes=inject_native_sparklines_bytes,
         build_template_sparkline_specs=_build_template_sparkline_specs,
     )
