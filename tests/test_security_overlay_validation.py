@@ -1,0 +1,179 @@
+"""Offline checks for provider evidence in a single overlay row."""
+
+import pytest
+
+from github_repo_auditor.security_overlay_validation import validate_security_overlay
+
+
+def observed():
+    return {
+        "state": "observed",
+        "pagination_complete": True,
+        "completed": True,
+        "zero_findings": False,
+        "counts": {"critical": 0, "high": 3, "medium": 0, "low": 0},
+    }
+
+
+@pytest.mark.parametrize("value", ["3", True, -1, 1.5, None, 2**63])
+@pytest.mark.parametrize("provider", ["dependabot", "code_scanning", "secret_scanning"])
+def test_legacy_supplied_counts_must_be_nonnegative_integers(provider, value):
+    key = "open" if provider == "secret_scanning" else "high"
+    with pytest.raises(ValueError, match="count|integer"):
+        validate_security_overlay({provider: {"available": False, key: value}})
+
+
+def test_legacy_partial_and_positive_counts_remain_valid():
+    row = {
+        "dependabot": {"available": True, "critical": 0, "high": 3},
+        "secret_scanning": {"available": False, "open": 0},
+    }
+    before = repr(row)
+    assert validate_security_overlay(row) is None
+    assert repr(row) == before
+    validate_security_overlay({"dependabot": {"available": True}})
+
+
+@pytest.mark.parametrize("value", [None, False, "false", [], 3])
+def test_legacy_provider_must_be_an_object(value):
+    with pytest.raises(ValueError, match="provider"):
+        validate_security_overlay({"dependabot": value})
+
+
+@pytest.mark.parametrize("value", [None, "false", 0, 1])
+def test_legacy_availability_must_be_boolean_when_supplied(value):
+    with pytest.raises(ValueError, match="availability"):
+        validate_security_overlay({"dependabot": {"available": value}})
+
+
+@pytest.mark.parametrize("counts", [None, 3, ["bad"], {}, {"high": 3}])
+def test_observed_normalized_counts_require_complete_object(counts):
+    with pytest.raises(ValueError, match="counts|buckets"):
+        validate_security_overlay(
+            {"providers": {"dependabot": {"state": "observed", "counts": counts}}}
+        )
+
+
+@pytest.mark.parametrize("value", ["3", True, -1, 1.5, None])
+def test_normalized_count_values_are_strict(value):
+    provider = observed()
+    provider["counts"]["high"] = value
+    with pytest.raises(ValueError, match="count"):
+        validate_security_overlay({"providers": {"dependabot": provider}})
+
+
+def test_normalized_observed_and_unknown_results_are_valid():
+    validate_security_overlay(
+        {
+            "providers": {
+                "dependabot": observed(),
+                "code_scanning": {
+                    "state": "forbidden",
+                    "counts": None,
+                    "pagination_complete": False,
+                },
+                "secret_scanning": {"state": "not_requested", "counts": None},
+            }
+        }
+    )
+    validate_security_overlay({"providers": {}})
+    validate_security_overlay({"providers": {"dependabot": {}}})
+    validate_security_overlay(
+        {
+            "providers": {
+                "dependabot": {
+                    "state": "stale",
+                    "counts": None,
+                    "pagination_complete": True,
+                }
+            }
+        }
+    )
+    validate_security_overlay({})
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"providers": None},
+        {"providers": {"dependabot": 3}},
+        {"providers": {"dependabot": {"state": "forbidden", "counts": {"high": 1}}}},
+        {"providers": {"dependabot": {"state": "bogus", "counts": None}}},
+        {"providers": {"dependabot": {**observed(), "pagination_complete": False}}},
+        {"providers": {"dependabot": {**observed(), "completed": False}}},
+        {"providers": {"dependabot": {**observed(), "zero_findings": True}}},
+    ],
+)
+def test_malformed_normalized_provider_status_is_rejected(row):
+    with pytest.raises(ValueError):
+        validate_security_overlay(row)
+
+
+def test_unsupported_objects_are_rejected_without_comparison():
+    class Unsupported:
+        def __eq__(self, other):
+            pytest.fail("Unsupported value was compared")
+
+        def __bool__(self):
+            pytest.fail("Unsupported value was evaluated")
+
+    for row in (
+        {"source": Unsupported()},
+        {"providers": {"dependabot": {"state": Unsupported()}}},
+        {"dependabot": {"available": Unsupported()}},
+        {"providers": {"dependabot": {"counts": {"high": Unsupported()}}}},
+    ):
+        with pytest.raises(ValueError):
+            validate_security_overlay(row)
+
+
+def test_cycles_rejected_and_shared_json_validated():
+    cycle = []
+    cycle.append(cycle)
+    with pytest.raises(ValueError, match="cycle"):
+        validate_security_overlay({"extra": cycle})
+    shared = ["metadata"]
+    for _ in range(30):
+        shared = [shared, shared]
+    validate_security_overlay({"extra": shared})
+
+
+def test_provider_contract_matches_receipt_buckets_and_states():
+    from github_repo_auditor import github_security_coverage as receipt
+    from github_repo_auditor import security_overlay_validation as overlay
+
+    assert overlay._STATES - {"unknown"} == receipt.PROVIDER_STATES
+    assert overlay._COUNT_KEYS == {
+        name: frozenset(counts) for name, counts in receipt._COUNT_KEYS.items()
+    }
+
+
+def test_receipt_generated_providers_preserve_reconciled_counts():
+    from github_repo_auditor.github_security_coverage import _provider_result
+    from github_repo_auditor.portfolio_truth_reconcile import _build_security_fields
+
+    counts = {
+        "dependabot": {"critical": 0, "high": 3, "medium": 0, "low": 0},
+        "code_scanning": {"critical": 0, "high": 2, "warning": 0, "note": 0},
+        "secret_scanning": {"open": 1},
+    }
+    providers = {
+        name: _provider_result(
+            name,
+            state="observed",
+            observed_at="2026-12-15T12:00:00+00:00",
+            http_status=200,
+            pagination_complete=True,
+            counts=values,
+        )
+        for name, values in counts.items()
+    }
+    normalized = {"receipt_state": "fresh", "providers": providers}
+    legacy = {name: {"available": True, **values} for name, values in counts.items()}
+    for row in (normalized, legacy):
+        validate_security_overlay(row)
+        fields = _build_security_fields(row)
+        assert fields.alerts_available is True
+        assert fields.dependabot_high == 3
+        assert fields.code_scanning_high == 2
+        assert fields.secret_scanning_open == 1
