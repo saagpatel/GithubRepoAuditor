@@ -139,8 +139,8 @@ def test_parent_early_fork_callbacks_do_not_own_worker_lock(package, tmp_path):
 
         # This callback exists before a transaction begins. It may replace an
         # ordinary descriptor in the fork child without affecting the worker.
-        original = os.open({str(tmp_path / 'original')!r}, os.O_CREAT | os.O_RDWR, 0o600)
-        replacement = os.open({str(tmp_path / 'replacement')!r}, os.O_CREAT | os.O_RDWR, 0o600)
+        original = os.open({str(tmp_path / "original")!r}, os.O_CREAT | os.O_RDWR, 0o600)
+        replacement = os.open({str(tmp_path / "replacement")!r}, os.O_CREAT | os.O_RDWR, 0o600)
         os.register_at_fork(after_in_child=lambda: os.dup2(replacement, original))
         result = []
         thread = threading.Thread(target=lambda: result.append(invoke(b"request")))
