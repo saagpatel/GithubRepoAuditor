@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +12,7 @@ from github_repo_auditor.models import (
     RepoMetadata,
 )
 from github_repo_auditor.registry_parser import RegistryReconciliation
+from github_repo_auditor.strict_json import load_unique_json
 
 
 def parse_iso_datetime(value: str | None) -> datetime | None:
@@ -191,7 +191,7 @@ def load_latest_report(output_dir: Path) -> tuple[Path | None, dict | None]:
     if not reports:
         return None, None
     latest = reports[0]
-    return latest, json.loads(latest.read_text())
+    return latest, load_unique_json(latest.read_text())
 
 
 def report_artifact_datetime(report_path: Path | None, fallback: datetime) -> datetime:
