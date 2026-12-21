@@ -11,13 +11,36 @@ from github_repo_auditor.publication_files import PublicationFiles
 from github_repo_auditor import publication_files
 
 
-def test_stage_rejects_permission_change_before_replace(tmp_path):
+def test_stage_rejects_permission_change_before_replace(tmp_path, monkeypatch):
     with locked_publication_directories([], recovery_directory=tmp_path) as scope:
         folder = PublicationFiles(scope).folder(tmp_path)
         target = folder / "target"
         (tmp_path / "target").write_bytes(b"original")
         stage = target.stage(b"new", "tmp")
-        os.chmod(stage.name, 0o644, dir_fd=folder.fd)
+        original_stat = publication_files.PublicationFile._stat
+
+        def changed_stat(file):
+            info = original_stat(file)
+            if file.name != stage.name:
+                return info
+            fields = (
+                "st_dev",
+                "st_ino",
+                "st_mode",
+                "st_uid",
+                "st_gid",
+                "st_nlink",
+                "st_size",
+                "st_mtime_ns",
+                "st_ctime_ns",
+                "st_flags",
+                "st_gen",
+            )
+            values = {name: getattr(info, name, 0) for name in fields}
+            values["st_mode"] |= 0o044
+            return SimpleNamespace(**values)
+
+        monkeypatch.setattr(publication_files.PublicationFile, "_stat", changed_stat)
         with pytest.raises(OSError, match="private|changed"):
             stage.replace(target)
         assert (tmp_path / "target").read_bytes() == b"original"
@@ -73,7 +96,7 @@ def test_macos_path_only_read_is_blocked(tmp_path, monkeypatch):
             os.close(fd)
 
 
-def test_cli_read_requires_explicit_opt_in_and_trusted_directory(tmp_path):
+def test_cli_read_requires_explicit_opt_in_and_trusted_directory(tmp_path, monkeypatch):
     (tmp_path / "file").write_bytes(b"content")
     with locked_publication_directories([], recovery_directory=tmp_path) as scope:
         strict = PublicationFiles(scope).folder(tmp_path) / "file"
@@ -81,12 +104,22 @@ def test_cli_read_requires_explicit_opt_in_and_trusted_directory(tmp_path):
             strict.read_cli_bytes()
         cli = PublicationFiles(scope, cli_trusted=True).folder(tmp_path) / "file"
         assert cli.read_bytes() == b"content"
-        os.chmod(tmp_path, 0o777)
-        try:
-            with pytest.raises(OSError, match="trusted output directory"):
-                cli.read_bytes()
-        finally:
-            os.chmod(tmp_path, 0o700)
+        original_fstat = os.fstat
+
+        def untrusted_directory(fd):
+            info = original_fstat(fd)
+            if fd != cli.parent.fd:
+                return info
+            return SimpleNamespace(
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+                st_uid=info.st_uid,
+                st_mode=info.st_mode | 0o022,
+            )
+
+        monkeypatch.setattr(os, "fstat", untrusted_directory)
+        with pytest.raises(OSError, match="trusted output directory"):
+            cli.read_bytes()
 
 
 def test_borrowed_handle_must_match_bound_name(tmp_path):

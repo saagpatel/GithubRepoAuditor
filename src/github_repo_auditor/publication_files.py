@@ -146,9 +146,6 @@ class PublicationFile:
     def __str__(self) -> str:
         return str(self.resolve())
 
-    def __lt__(self, other: PublicationFile) -> bool:
-        return self.resolve() < other.resolve()
-
     def _stat(self) -> os.stat_result:
         info = os.stat(self.name, dir_fd=self.parent.fd, follow_symlinks=False)
         if not stat.S_ISREG(info.st_mode):

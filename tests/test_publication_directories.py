@@ -225,6 +225,39 @@ def test_entry_descriptor_closes_if_input_iteration_fails(tmp_path, monkeypatch)
     assert error.value.errno == errno.EBADF
 
 
+def test_binding_failure_closes_each_descriptor_once(tmp_path, monkeypatch):
+    original_open, original_close, original_fstat = os.open, os.close, os.fstat
+    opened, closed = [], []
+
+    def track_open(path, *args, **kwargs):
+        fd = original_open(path, *args, **kwargs)
+        opened.append((path, fd))
+        return fd
+
+    def fail_binding(fd):
+        if opened and opened[-1] == (tmp_path, fd):
+            raise OSError(errno.EIO, "simulated binding failure")
+        return original_fstat(fd)
+
+    def track_close(fd):
+        closed.append(fd)
+        original_close(fd)
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(os, "fstat", fail_binding)
+    with pytest.raises(locking.PublicationDirectoryError) as error:
+        with locking.locked_publication_directories([], recovery_directory=tmp_path):
+            pytest.fail("binding must fail")
+    assert error.value.path == tmp_path
+    assert closed == [fd for _, fd in reversed(opened)]
+    assert len(closed) == len(set(closed)) == 2
+    for fd in closed:
+        with pytest.raises(OSError) as error:
+            original_fstat(fd)
+        assert error.value.errno == errno.EBADF
+
+
 def test_alias_keeps_its_own_descriptor_and_single_lock(tmp_path, monkeypatch):
     # Symlink aliases model distinct spellings. A mount may apply different
     # permissions to two descriptors for the same inode.

@@ -59,6 +59,15 @@ class PublicationDirectories:
 
 
 @contextmanager
+def _open_directory(path: Path | str, *, dir_fd: int | None = None) -> Iterator[int]:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def locked_publication_directories(
     paths: Iterable[Path], *, recovery_directory: Path
 ) -> Iterator[PublicationDirectories]:
@@ -69,8 +78,7 @@ def locked_publication_directories(
         cwd = None
         cwd_error = None
         try:
-            cwd_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
-            resources.callback(os.close, cwd_fd)
+            cwd_fd = resources.enter_context(_open_directory("."))
             cwd = Path.cwd()
             if not os.path.samestat(os.fstat(cwd_fd), cwd.stat()):
                 raise OSError("Working directory changed while binding.")
@@ -85,8 +93,7 @@ def locked_publication_directories(
             try:
                 if not path.is_absolute() and cwd_error is not None:
                     raise cwd_error
-                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY, dir_fd=cwd_fd)
-                resources.callback(os.close, fd)
+                fd = resources.enter_context(_open_directory(path, dir_fd=cwd_fd))
                 info = os.fstat(fd)
                 identity = (info.st_dev, info.st_ino)
                 label = path if path.is_absolute() else cwd / path
