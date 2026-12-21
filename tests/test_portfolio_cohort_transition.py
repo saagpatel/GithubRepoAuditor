@@ -1562,8 +1562,16 @@ def test_absent_outgoing_publication_preserves_collection_not_current_membership
     evidence = load_prior_security_evidence(latest, security_max_age_hours=24)
     assert set(evidence.alerts_by_full_name) == {"d/Alpha"}
     assert set(evidence.final_cohort_repositories) == {"d/Alpha"}
+    assert payload["inputs"]["github_security"]["collection_partition"] == {
+        "protocol": COHORT_TRANSITION_PROTOCOL,
+        "required": ["d/Alpha"],
+        "outgoing": [absent],
+    }
     for change in (
         "missing",
+        "undeclared",
+        "relabelled",
+        "incomplete",
         "mismatched",
         "duplicate",
         "positive",
@@ -1575,6 +1583,13 @@ def test_absent_outgoing_publication_preserves_collection_not_current_membership
         departed = batch["absent_outgoing"]
         if change == "missing":
             del batch["absent_outgoing"]
+        elif change == "undeclared":
+            del batch["collection_partition"]
+        elif change == "relabelled":
+            departed["d/Other"] = departed.pop(absent)
+            departed["d/Other"]["repo_full_name"] = "d/Other"
+        elif change == "incomplete":
+            batch["collection_partition"]["required"] = []
         elif change == "mismatched":
             batch["cohort_repository_count"] = 1
         elif change == "duplicate":

@@ -1066,9 +1066,9 @@ def build_portfolio_truth_snapshot(
     reconcile_receipt = (
         security_coverage_metadata is not None and security_alerts_by_name is not None
     )
-    if (
-        security_coverage_metadata is not None
-        and "absent_outgoing" in security_coverage_metadata
+    if security_coverage_metadata is not None and (
+        "absent_outgoing" in security_coverage_metadata
+        or "collection_partition" in security_coverage_metadata
     ):
         raise ValueError("Absent outgoing evidence is derived from the collection.")
     collected = (
@@ -1189,6 +1189,11 @@ def build_portfolio_truth_snapshot(
                 raise ValueError("Only verified outgoing repositories can be absent.")
             security_coverage_metadata = {
                 **security_coverage_metadata,
+                "collection_partition": {
+                    "protocol": cohort_transition.protocol,
+                    "required": list(cohort_transition.required),
+                    "outgoing": list(cohort_transition.outgoing),
+                },
                 "absent_outgoing": {name: collected[name] for name in sorted(absent)},
             }
         # Pending attention is deliberately uncollected, never synthetic coverage.

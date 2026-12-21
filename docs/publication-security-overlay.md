@@ -179,7 +179,8 @@ The input count records all repositories covered by the receipt. Coverage and
 rollup counts describe projects present in the workspace. A declared outgoing
 repository that has left the workspace has no project to attach its evidence
 to. In this case the producer adds an `absent_outgoing` map to
-`inputs.github_security`, keyed by the exact repository identity. It retains
+`inputs.github_security`, keyed by the exact repository identity. A matching `collection_partition` records the
+transition protocol and the declared required and outgoing identities. It retains
 the normalized receipt observations under the same receipt ID and content
 digest. Readers verify the distinct identities, batch, observation window,
 and fresh zero high and critical Dependabot counts before including the rows

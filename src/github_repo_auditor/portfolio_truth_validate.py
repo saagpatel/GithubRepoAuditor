@@ -21,6 +21,9 @@ from github_repo_auditor.github_security_coverage import (
     _validate_remote_repository,
     validate_normalized_security_provider,
 )
+from github_repo_auditor.portfolio_cohort_plan_contract import (
+    COHORT_TRANSITION_PROTOCOL,
+)
 from github_repo_auditor.portfolio_checkout_authority import (
     validate_checkout_authority_envelope,
 )
@@ -855,6 +858,41 @@ def _validate_absent_outgoing(
     collected = receipt_rows(rows)
     if len(collected) != len(rows):
         raise ValueError("Outgoing security evidence requires receipt rows.")
+    partition = metadata["collection_partition"]
+    if (
+        type(partition) is not dict
+        or partition.keys() != {"protocol", "required", "outgoing"}
+        or partition["protocol"] != COHORT_TRANSITION_PROTOCOL
+    ):
+        raise ValueError("Missing outgoing security partition.")
+    required, outgoing = partition["required"], partition["outgoing"]
+    for group in (required, outgoing):
+        if (
+            type(group) is not list
+            or not all(type(item) is str and item for item in group)
+            or group != sorted(set(group), key=str.lower)
+        ):
+            raise ValueError("Invalid outgoing security partition identities.")
+    materialized = [
+        p.identity.repo_full_name
+        for p in snapshot.projects
+        if p.security.cohort_member and not p.identity.project_key.startswith("supp:")
+    ]
+    identities = [*materialized, *collected]
+    if (
+        len(identities) != len({name.casefold() for name in identities})
+        or set(required) & set(outgoing)
+        or not set(collected) <= set(outgoing)
+        or set(required) | set(outgoing) != set(identities)
+        or any(
+            p.security.cohort_member and not p.security.receipt_schema_version
+            for p in snapshot.projects
+            if not p.identity.project_key.startswith("supp:")
+        )
+    ):
+        raise ValueError(
+            "Outgoing partition differs from collected receipt membership."
+        )
     validate_receipt_batch(
         collected,
         produced_at=produced_at,
@@ -899,7 +937,11 @@ def _validate_github_security_input(
         "content_sha256",
     }
     required = allowed - {"receipt_id", "content_sha256"}
-    allowed.add("absent_outgoing")
+    allowed.update({"absent_outgoing", "collection_partition"})
+    if isinstance(value, dict) and ("absent_outgoing" in value) != (
+        "collection_partition" in value
+    ):
+        raise ValueError("Incomplete outgoing security evidence.")
     if (
         not isinstance(value, dict)
         or not required.issubset(value)
