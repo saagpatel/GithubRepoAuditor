@@ -12,12 +12,18 @@ from github_repo_auditor.app import control_center
 @pytest.mark.parametrize(
     "truth",
     [
+        '{"generated_at":20260804,"projects":[]}',
+        '{"generated_at":"2026-08-04T12:00:00-00:00","projects":[]}',
+        '{"generated_at":"2026-08-04T12:00:00","projects":[]}',
+        '{"generated_at":"0001-01-01T00:00:00+01:00","projects":[]}',
+        '{"generated_at":"2026-08-04T12:00:00Z","projects":[{}]}',
+        '{"generated_at":"2026-08-04T12:00:00Z","projects":[null],"projects":[]}',
         '{"generated_at":',
         "null",
         "[]",
         '{"generated_at":"2026-08-04T12:00:00Z","projects":[null]}',
-        '{"generated_at":"2026-08-04T12:00:00Z","projects":[{"security":{"alerts_available":true,"dependabot_high":"invalid"}}]}',
-        '{"generated_at":"2026-08-04T12:00:00Z","projects":[{"security":{"cohort_member":true,"providers":{"dependabot":{"state":"observed","reason_code":[]}}}}]}',
+        '{"generated_at":"2026-08-04T12:00:00Z","projects":[{"identity":{"project_key":"valid"},"security":{"alerts_available":true,"dependabot_high":"invalid"}}]}',
+        '{"generated_at":"2026-08-04T12:00:00Z","projects":[{"identity":{"project_key":"valid"},"security":{"cohort_member":true,"providers":{"dependabot":{"state":"observed","reason_code":[]}}}}]}',
     ],
 )
 def test_cli_preserves_warning_when_truth_is_unavailable(
@@ -27,9 +33,6 @@ def test_cli_preserves_warning_when_truth_is_unavailable(
     monkeypatch.setenv("GITHUB_TOKEN", "synthetic-offline-token")
     # The fixture is private synthetic storage even when CI uses an overlay mount.
     monkeypatch.setattr(weekly_command_center, "require_linux_mount", lambda fd: None)
-    monkeypatch.setattr(
-        weekly_command_center, "require_ownership_mount", lambda fd: None
-    )
     (tmp_path / "portfolio-truth-latest.json").write_text(truth)
     report = {
         "username": "testuser",
@@ -87,14 +90,10 @@ def test_cli_preserves_warning_when_truth_is_unavailable(
 
 
 def test_truth_reader_accepts_local_valid_input_and_rejects_links(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, local_weekly_truth
 ):
-    monkeypatch.setattr(weekly_command_center, "require_linux_mount", lambda fd: None)
-    monkeypatch.setattr(
-        weekly_command_center, "require_ownership_mount", lambda fd: None
-    )
     path = tmp_path / "portfolio-truth-latest.json"
-    payload = {"generated_at": "2026-08-04T12:00:00Z", "projects": []}
+    payload = local_weekly_truth
     path.write_text(json.dumps(payload))
     assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (
         path,
@@ -104,4 +103,34 @@ def test_truth_reader_accepts_local_valid_input_and_rejects_links(
     other = tmp_path / "other.json"
     other.write_text(json.dumps(payload))
     path.symlink_to(other)
+    assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
+
+
+def test_truth_reader_rejects_unverified_mount(
+    tmp_path, monkeypatch, local_weekly_truth
+):
+    def reject(fd):
+        raise OSError("Cannot verify local mount")
+
+    (tmp_path / "portfolio-truth-latest.json").write_text(
+        json.dumps(local_weekly_truth)
+    )
+    monkeypatch.setattr(weekly_command_center, "require_linux_mount", reject)
+    assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
+
+
+@pytest.mark.parametrize(
+    "clock", [20260804, None, "2026-08-04T12:00:00-00:00", "2026-08-04T12:00:00"]
+)
+def test_unknown_clock_never_reports_alignment(tmp_path, local_weekly_truth, clock):
+    assert local_weekly_truth["projects"]
+    report = {"generated_at": clock}
+    assert (
+        weekly_command_center._source_freshness(report, local_weekly_truth)["status"]
+        == "unknown-report-age"
+    )
+    local_weekly_truth["generated_at"] = clock
+    (tmp_path / "portfolio-truth-latest.json").write_text(
+        json.dumps(local_weekly_truth)
+    )
     assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
