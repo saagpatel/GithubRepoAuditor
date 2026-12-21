@@ -90,7 +90,9 @@ def _after_fork_child() -> None:
             try:
                 os.close(fd)
             except OSError:
-                pass
+                # Close may already have released this number. Retrying could
+                # close a reused fd. Still release every other inherited copy.
+                continue
         _descriptors.clear()
     finally:
         _fork_gate.release()

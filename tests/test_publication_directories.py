@@ -630,3 +630,21 @@ def test_fork_serializes_descriptor_registration_and_close(tmp_path):
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_child_does_not_retry_uncertain_close_or_skip_remaining_handles(monkeypatch):
+    inherited = {10: object(), 11: object()}
+    calls = []
+
+    def close(fd):
+        calls.append(fd)
+        if fd == 10:
+            raise OSError(errno.EINTR, "close outcome uncertain")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(locking, "_descriptors", inherited)
+        patch.setattr(locking, "os", SimpleNamespace(close=close))
+        locking._before_fork()
+        locking._after_fork_child()
+    assert calls == [10, 11]
+    assert not inherited
