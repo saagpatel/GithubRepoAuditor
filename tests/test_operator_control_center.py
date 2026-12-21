@@ -10294,6 +10294,7 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
         report["generated_at"] = "invalid"
         second_source = tmp_path / "audit-report-2026-08-05.json"
         second_source.write_text(json.dumps(report))
+        os.utime(second_source, (2_000_000_000, 2_000_000_000))
         chosen, _, second = report_state.refresh_latest_report_state(tmp_path, args)
         assert chosen == second_source
         again = artifacts.refresh_shared_artifacts_from_report(second, output, args)
@@ -10305,3 +10306,149 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
             p: p.read_bytes() for p in destination.iterdir() if p.is_file()
         } == before
         assert not list(output.rglob(WAREHOUSE_FILENAME))
+
+
+@pytest.mark.parametrize(
+    "previous_kind,current_kind",
+    [
+        ("missing", "integer"),
+        ("integer", "missing"),
+        ("valid", "control"),
+        ("integer", "valid"),
+    ],
+)
+def test_shared_refresh_with_archived_baseline_uses_safe_workbook_view(
+    tmp_path, receipt_backed_truth, monkeypatch, previous_kind, current_kind
+):
+    from types import SimpleNamespace
+
+    from openpyxl import load_workbook
+
+    import github_repo_auditor.report_shared_artifacts as artifacts
+    from github_repo_auditor.history import find_previous
+
+    _, now = receipt_backed_truth
+    valid = (now - timedelta(hours=1)).isoformat()
+    clocks = {
+        "valid": valid,
+        "missing": None,
+        "integer": 42,
+        "control": valid.replace("T", "\0T"),
+    }
+    audit = {
+        "metadata": {
+            **_repo_audit()["metadata"],
+            "html_url": "https://github.com/user/RepoC",
+            "clone_url": "https://github.com/user/RepoC.git",
+            "private": False,
+            "fork": False,
+            "archived": False,
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+        },
+        "overall_score": 0.5,
+        "completeness_tier": "functional",
+    }
+    change = {
+        "change_key": "security-1",
+        "change_type": "security-\0change",
+        "repo_name": "RepoC",
+        "severity": 1.0,
+        "title": "RepoC security\0 posture changed",
+        "summary": "Security changed.",
+        "recommended_next_step": "Review security.",
+    }
+    current = _make_report(
+        generated_at=clocks[current_kind],
+        audits=[audit],
+        material_changes=[
+            change,
+            {**change, "change_key": "security-2", "title": "\0=1+1"},
+        ],
+        review_targets=[
+            {"repo": "RepoC", "reason": "security_posture changed.", "severity": 1.0}
+        ],
+    )
+    if current_kind == "missing":
+        current.pop("generated_at")
+    previous = _make_report(generated_at=clocks[previous_kind], audits=[audit])
+    if previous_kind == "missing":
+        previous.pop("generated_at")
+    current_path = tmp_path / "audit-report-current.json"
+    current_path.write_text(json.dumps(current))
+    history = tmp_path / "history"
+    history.mkdir()
+    (history / "audit-report-previous.json").write_text(json.dumps(previous))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(operator_control_center, "datetime", Clock)
+    monkeypatch.setattr(
+        report_state, "find_previous", lambda name: find_previous(name, history)
+    )
+    monkeypatch.setattr(artifacts, "load_trend_data", lambda: [])
+    monkeypatch.setattr(artifacts, "load_repo_score_history", lambda: {})
+    catalog, scorecards = tmp_path / "catalog.yaml", tmp_path / "scorecards.yaml"
+    catalog.write_text("repos: {}\n")
+    scorecards.write_text("scorecards: {}\n")
+    args = SimpleNamespace(
+        portfolio_profile="default",
+        collection=None,
+        triage_view="all",
+        portfolio_truth_security_max_age_hours=24,
+        catalog=catalog,
+        scorecards=scorecards,
+        excel_mode="standard",
+    )
+    _, diff, reopened = report_state.refresh_latest_report_state(tmp_path, args)
+    assert diff["previous_date"] == (
+        clocks[previous_kind] if previous_kind != "missing" else "unknown"
+    )
+    output = tmp_path / "shared"
+    output.mkdir()
+    paths = artifacts.refresh_shared_artifacts_from_report(
+        reopened, output, args, diff_dict=diff
+    )
+    assert all(path.exists() for path in paths.values())
+    saved = json.loads(paths["json_path"].read_text())
+    assert saved["generated_at"] == clocks[current_kind]
+    assert saved["material_changes"][0]["change_type"] == change["change_type"]
+    assert saved["material_changes"][0]["title"] == change["title"]
+    queue = {item["title"] for item in reopened.operator_queue}
+    # A malformed change type must stay visible even with a valid clock.
+    assert change["title"] in queue
+
+    workbook_path = next(paths["json_path"].parent.glob("audit-dashboard-*.xlsx"))
+    workbook = load_workbook(workbook_path, read_only=True)
+    try:
+        assert workbook["Compare"]["A2"].value == (
+            "Previous: "
+            + (now.date().isoformat() if previous_kind == "valid" else "unknown-date")
+        )
+        assert workbook["Compare"]["A3"].value == (
+            "Current: "
+            + (now.date().isoformat() if current_kind == "valid" else "unknown-date")
+        )
+        cells = {cell.value for row in workbook["Changes"] for cell in row}
+        assert "security-�change" in cells
+        assert "RepoC security� posture changed" in cells
+        formula_like = [
+            cell for row in workbook["Changes"] for cell in row if cell.value == "�=1+1"
+        ]
+        assert formula_like and all(cell.data_type == "s" for cell in formula_like)
+    finally:
+        workbook.close()
+
+
+def test_workbook_display_copy_preserves_evidence_and_distinct_keys():
+    from github_repo_auditor.report_display import workbook_display_copy
+
+    source = {"Repo\0C": "\0=1+1", "generated_at": "2026-08-04\0T12:00:00Z"}
+    view = workbook_display_copy(source)
+    assert view == {"Repo�C": "�=1+1", "generated_at": "unknown-date"}
+    assert source["Repo\0C"] == "\0=1+1"
+    with pytest.raises(ValueError, match="keys collide"):
+        workbook_display_copy({"Repo\0C": 1, "Repo�C": 2})

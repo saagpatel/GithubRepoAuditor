@@ -9,6 +9,7 @@ from openpyxl.utils import get_column_letter
 
 from github_repo_auditor.excel_export_truth_helpers import load_reckoning_truth
 from github_repo_auditor.reckoning_overlay import ReckoningOverlay
+from github_repo_auditor.report_display import workbook_display_copy
 
 
 def build_excel_workbook(
@@ -214,13 +215,22 @@ def export_excel_workbook(
     build_template_sparkline_specs,
     reckoning_overlay: ReckoningOverlay | None = None,
 ) -> Path:
-    data = json.loads(report_path.read_text())
+    # Workbook cells have XML constraints that do not apply to the saved
+    # evidence. Work exclusively on presentation copies from this point.
+    data = workbook_display_copy(json.loads(report_path.read_text()))
+    diff_data = workbook_display_copy(diff_data)
+    trend_data = workbook_display_copy(trend_data)
+    score_history = workbook_display_copy(score_history)
 
     portfolio_truth = None
     if reckoning_overlay is not None:
-        portfolio_truth = load_reckoning_truth(truth_dir or report_path.parent)
+        portfolio_truth = workbook_display_copy(
+            load_reckoning_truth(truth_dir or report_path.parent)
+        )
 
     risk_lookup, risk_posture = load_risk_truth(truth_dir)
+    risk_lookup = workbook_display_copy(risk_lookup)
+    risk_posture = workbook_display_copy(risk_posture)
 
     if excel_mode not in {"template", "standard"}:
         raise ValueError(f"Unsupported excel mode: {excel_mode}")
