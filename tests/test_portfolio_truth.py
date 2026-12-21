@@ -954,6 +954,29 @@ def test_prior_loader_rejects_invalid_partial_legacy_counts(
     latest = tmp_path / "portfolio-truth-latest.json"
     latest.write_text(json.dumps(snapshot))
     load_prior_security_evidence(latest, security_max_age_hours=24)
+    for mutation in (
+        "missing_total",
+        "extra_field",
+        "missing_count",
+        "false_discriminator",
+    ):
+        malformed = deepcopy(snapshot)
+        security = next(
+            p["security"]
+            for p in malformed["projects"]
+            if p["identity"]["project_key"] == "Alpha"
+        )
+        if mutation == "missing_total":
+            security.pop("open_high_critical")
+        elif mutation == "extra_field":
+            security["unsupported"] = True
+        elif mutation == "missing_count":
+            security.pop("secret_scanning_open")
+        else:
+            security["unattested_normalized"] = False
+        latest.write_text(json.dumps(malformed))
+        with pytest.raises(PortfolioTruthPublishError, match="security envelope"):
+            load_prior_security_evidence(latest, security_max_age_hours=24)
     for counts in (
         {"total": 4},
         {"open": 0, "unknown": 1},
@@ -965,6 +988,38 @@ def test_prior_loader_rejects_invalid_partial_legacy_counts(
         latest.write_text(json.dumps(snapshot))
         with pytest.raises(PortfolioTruthPublishError):
             load_prior_security_evidence(latest, security_max_age_hours=24)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["missing_total", "extra_field", "missing_security"]
+)
+def test_prior_loader_rejects_receipt_security_shape_before_reconstruction(
+    tmp_path: Path,
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    mutation: str,
+) -> None:
+    from github_repo_auditor.portfolio_truth_publish import load_prior_security_evidence
+
+    _, _, payload = _legacy_prior_security_payload(
+        portfolio_workspace=portfolio_workspace,
+        portfolio_catalog=portfolio_catalog,
+        legacy_registry=legacy_registry,
+    )
+    project = next(
+        p for p in payload["projects"] if p["identity"]["project_key"] == "Alpha"
+    )
+    if mutation == "missing_total":
+        project["security"].pop("open_high_critical")
+    elif mutation == "extra_field":
+        project["security"]["unsupported"] = True
+    else:
+        project.pop("security")
+    latest = tmp_path / "portfolio-truth-latest.json"
+    latest.write_text(json.dumps(payload))
+    with pytest.raises(PortfolioTruthPublishError, match="security envelope"):
+        load_prior_security_evidence(latest, security_max_age_hours=24)
 
 
 def test_prior_security_loader_allows_same_receipt_truth_generated_after_receipt(

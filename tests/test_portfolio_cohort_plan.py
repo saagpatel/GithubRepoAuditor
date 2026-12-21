@@ -385,7 +385,7 @@ def test_plan_reads_complete_legacy_security_without_granting_receipt_authority(
         truth.write_text(json.dumps(invalid))
         with pytest.raises(
             CohortPlanDerivationError,
-            match="legacy security|Legacy security|security overlay",
+            match="legacy security|Legacy security|security overlay|security envelope",
         ):
             _plan_for(planner_workspace, monkeypatch=monkeypatch)
 
@@ -415,6 +415,22 @@ def test_plan_rejects_partial_legacy_total_without_open_bucket(
     truth = output_dir / "portfolio-truth-latest.json"
     truth.write_text(json.dumps(snapshot))
     _plan_for(planner_workspace, monkeypatch=monkeypatch)
+    from copy import deepcopy
+
+    for mutation in ("missing_total", "extra_field"):
+        malformed = deepcopy(snapshot)
+        security = next(
+            p["security"]
+            for p in malformed["projects"]
+            if p["identity"]["repo_full_name"] == "d/Alpha"
+        )
+        if mutation == "missing_total":
+            security.pop("open_high_critical")
+        else:
+            security["unsupported"] = True
+        truth.write_text(json.dumps(malformed))
+        with pytest.raises(CohortPlanDerivationError, match="security envelope"):
+            _plan_for(planner_workspace, monkeypatch=monkeypatch)
     alpha["security"]["providers"]["secret_scanning"]["counts"] = {"total": 4}
     truth.write_text(json.dumps(snapshot))
     with pytest.raises(CohortPlanDerivationError, match="ambiguous legacy total"):

@@ -2318,23 +2318,36 @@ def _prepare_prior_security_projections(
     if not isinstance(projects, list):
         return payload
     migrated = None
+    required_keys = {field.name for field in fields(SecurityFields)} - {
+        "unattested_normalized"
+    }
+    required_keys.add("open_high_critical")
     for index, project in enumerate(projects):
         if not isinstance(project, Mapping):
-            continue
+            raise ValueError("Prior security project envelope is invalid.")
         raw = project.get("security")
         if not isinstance(raw, Mapping):
-            continue
-        if "open_high_critical" in raw:
-            high = raw.get("dependabot_high")
-            critical = raw.get("dependabot_critical")
-            if any(
-                value is not None and (type(value) is not int or value < 0)
-                for value in (high, critical)
-            ) or (
-                type(raw["open_high_critical"]) is not int
-                or raw["open_high_critical"] != (high or 0) + (critical or 0)
-            ):
-                raise ValueError("Prior security projection differs from its counts.")
+            raise ValueError("Prior security envelope is invalid.")
+        # SecurityFields.to_dict omits the discriminator unless it is true.
+        # Check the serialized shape before _model_kwargs can discard fields
+        # or fill missing values with dataclass defaults.
+        expected_keys = required_keys | (
+            {"unattested_normalized"}
+            if raw.get("unattested_normalized") is True
+            else set()
+        )
+        if set(raw) != expected_keys:
+            raise ValueError("Prior security envelope has invalid fields.")
+        high = raw["dependabot_high"]
+        critical = raw["dependabot_critical"]
+        if any(
+            value is not None and (type(value) is not int or value < 0)
+            for value in (high, critical)
+        ) or (
+            type(raw["open_high_critical"]) is not int
+            or raw["open_high_critical"] != (high or 0) + (critical or 0)
+        ):
+            raise ValueError("Prior security projection differs from its counts.")
         if not (
             raw.get("alerts_available") is True
             and raw.get("coverage_state") == "complete"
@@ -2351,12 +2364,6 @@ def _prepare_prior_security_projections(
             and raw.get("unattested_normalized", False) is False
         ):
             continue
-        expected_keys = {field.name for field in fields(SecurityFields)} - {
-            "unattested_normalized"
-        }
-        expected_keys.add("open_high_critical")
-        if set(raw) not in (expected_keys, expected_keys | {"unattested_normalized"}):
-            raise ValueError("Prior legacy security envelope has invalid fields.")
         security = SecurityFields(**_model_kwargs(SecurityFields, raw))
         _validate_runtime_dataclass(security, f"prior.projects[{index}].security")
         _validate_legacy_security_fields(
