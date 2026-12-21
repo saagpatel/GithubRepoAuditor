@@ -27,6 +27,7 @@ From this repo:
 make demo
 ```
 
+New runs require a verified local macOS or Linux filesystem.
 The command prints a fresh directory under `output/demo-runs/` containing
 
 - `demo-report.json`

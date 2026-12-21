@@ -228,7 +228,9 @@ pip install "github-repo-auditor[serve]"
 
 ### Try the safe demo
 
-The demo uses committed fixture data and creates a fresh directory under
+Generate a new demo on a verified local macOS or Linux filesystem in a checkout
+you own. Existing Windows reports remain readable. The demo uses committed
+fixture data and creates a fresh directory under
 `output/demo-runs/`. Use the directory printed by `make demo` for public
 recordings and screenshots. The committed `output/demo/` snapshot remains
 available as a reference. Validate the original run in place. Its local

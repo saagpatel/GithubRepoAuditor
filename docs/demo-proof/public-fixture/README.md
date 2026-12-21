@@ -38,9 +38,11 @@ demo always reflects the current contract. `validate_proof_package.py` fails the
 package if either drifts. The run manifest checks the 19 expected files in the selected folder.
 The generator writes a separate local marker, `.demo-complete-v1`, after the
 exports finish. Use ordinary directories for `output` and `output/demo-runs`.
-The generator rejects symlinks and Windows junctions at either location before
-creating a run. Private run directory creation on Windows requires Python 3.12.4
-or later.
+Generate only on verified local macOS or Linux filesystems. The checkout and
+output parents must belong to you and must deny writes to other users. The
+generator rejects redirected directories, overlay mounts and unsupported hosts
+before exporting. Windows readers can still inspect existing files.
+
 Validate the original run directory. A copied directory or
 an incomplete run needs a fresh `make demo`. The marker distinguishes local
 runs from copies. It does not authenticate the files or certify desktop captures.

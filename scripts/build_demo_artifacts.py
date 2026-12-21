@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
-import tempfile
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -125,22 +126,43 @@ def _demo_language_trends(report_data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _create_run_directory() -> Path:
-    """Only generate in the checkout's ordinary demo output directories."""
+    """Create one new private leaf beneath verified local output directories."""
+    if sys.platform not in {"darwin", "linux"}:
+        raise OSError("Synthetic demo generation requires macOS or Linux.")
+    from github_repo_auditor.report_exports import _trusted_directory
+
     runs_dir = ROOT / "output" / "demo-runs"
     for component in (runs_dir.parent, runs_dir):
         if component.is_symlink() or component.is_junction():
             raise ValueError(
                 "Cannot generate demos through redirected output directories."
             )
-    if os.name == "nt" and sys.version_info < (3, 12, 4):
-        raise OSError(
-            "Private Windows demo directories require Python 3.12.4 or later."
-        )
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix="run-", dir=runs_dir))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as handles:
+        directory = os.open(ROOT, flags)
+        handles.callback(os.close, directory)
+        _trusted_directory(directory, ROOT, parent=True)
+        for component in (runs_dir.parent, runs_dir):
+            try:
+                os.mkdir(component.name, 0o700, dir_fd=directory)
+            except FileExistsError:
+                pass
+            directory = os.open(component.name, flags, dir_fd=directory)
+            handles.callback(os.close, directory)
+            _trusted_directory(directory, component, parent=True)
+        run = runs_dir / ("run-" + secrets.token_hex(16))
+        os.mkdir(run.name, 0o700, dir_fd=directory)
+        created = os.stat(run.name, dir_fd=directory, follow_symlinks=False)
+        child = os.open(run.name, flags, dir_fd=directory)
+        handles.callback(os.close, child)
+        _trusted_directory(child, run, parent=False)
+        if not os.path.samestat(created, os.fstat(child)) or os.listdir(child):
+            raise OSError("Unexpected demo directory contents or identity.")
+        return run
 
 
 def main() -> None:
+    output_dir = _create_run_directory()
     (
         control_center_artifact_payload,
         render_control_center_markdown,
@@ -150,8 +172,7 @@ def main() -> None:
         export_html_dashboard,
         export_excel,
     ) = _load_demo_tools()
-    output_dir = _create_run_directory()
-    report_data = json.loads(FIXTURE_PATH.read_text())
+    report_data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     report_data["operator_summary"]["control_center_reference"] = (
         "operator-control-center-demo.json"
     )
@@ -164,7 +185,7 @@ def main() -> None:
     report_data["language_trends"] = _demo_language_trends(report_data)
 
     report_path = output_dir / "demo-report.json"
-    report_path.write_text(json.dumps(report_data, indent=2))
+    report_path.write_text(json.dumps(report_data, indent=2), encoding="utf-8")
 
     # The dashboard reads this run's truth when rendering the risk summary.
     _write_demo_command_center_artifacts(output_dir)
@@ -180,13 +201,16 @@ def main() -> None:
     control_center_json = output_dir / "operator-control-center-demo.json"
     control_center_md = output_dir / "operator-control-center-demo.md"
     artifact_payload = control_center_artifact_payload(report_data, report_data)
-    control_center_json.write_text(json.dumps(artifact_payload, indent=2))
+    control_center_json.write_text(
+        json.dumps(artifact_payload, indent=2), encoding="utf-8"
+    )
     control_center_md.write_text(
         render_control_center_markdown(
             artifact_payload,
             username=report_data.get("username", "sample-user"),
             generated_at=report_data.get("generated_at", ""),
-        )
+        ),
+        encoding="utf-8",
     )
 
     from github_repo_auditor.demo_run import complete_demo_run
@@ -206,7 +230,7 @@ def _parse_generated_at(value: str | None) -> datetime:
 
 
 def _write_json(path: Path, payload: object) -> None:
-    path.write_text(json.dumps(payload, indent=2))
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def _write_demo_command_center_artifacts(output_dir: Path) -> None:

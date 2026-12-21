@@ -291,10 +291,9 @@ def _report_stat(path: Path) -> os.stat_result | None:
     except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError):
         return None
     except OSError as exc:
-        if (
-            exc.errno in {errno.ELOOP, errno.ENAMETOOLONG}
-            or getattr(exc, "winerror", None) == 1921
-        ):  # ERROR_CANT_RESOLVE_FILENAME
+        if exc.errno in {errno.ELOOP, errno.ENAMETOOLONG} or getattr(
+            exc, "winerror", None
+        ) in {123, 1921}:  # ERROR_INVALID_NAME or ERROR_CANT_RESOLVE_FILENAME
             return None
         raise
 

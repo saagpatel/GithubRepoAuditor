@@ -5,15 +5,31 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 from pathlib import Path
 
+import pytest
 
+
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"}, reason="supported generator"
+)
 def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from scripts import build_demo_artifacts as demo
     from github_repo_auditor.analyst_views import load_previous_report_path
     from github_repo_auditor.governance_activation import load_report_data_for_run
 
+    if sys.platform == "linux":
+        from github_repo_auditor import report_exports
+
+        def synthetic_mount(fd, *, writable):
+            assert writable
+            assert (
+                Path(f"/proc/self/fd/{fd}").resolve().is_relative_to(tmp_path.resolve())
+            )
+
+        monkeypatch.setattr(report_exports, "require_linux_mount", synthetic_mount)
     checkout = tmp_path / "checkout"
     monkeypatch.setattr(demo, "ROOT", checkout)
     runs = checkout / "output/demo-runs"
@@ -51,8 +67,10 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
             if path.is_file():
                 assert b"output/demo/" not in path.read_bytes()
                 assert str(checkout).encode() not in path.read_bytes()
-        truth = json.loads((folder / "portfolio-truth-latest.json").read_text())
-        html = next(folder.glob("dashboard-*.html")).read_text()
+        truth = json.loads(
+            (folder / "portfolio-truth-latest.json").read_text(encoding="utf-8")
+        )
+        html = next(folder.glob("dashboard-*.html")).read_text(encoding="utf-8")
         assert "<h2>Risk Posture</h2>" in html
         section = html.split("<h2>Risk Posture</h2>", 1)[1].split("<h2>", 1)[0]
         for tier in ("Elevated", "Moderate", "Baseline", "Deferred"):
@@ -79,7 +97,7 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
             conn.close()
         assert str(checkout).encode() not in database.read_bytes()
         actual = folder / "demo-report.json"
-        expected = json.loads(actual.read_text())
+        expected = json.loads(actual.read_text(encoding="utf-8"))
         assert expected["audits"]
         assert load_report_data_for_run(folder, run_id) == expected
         assert load_previous_report_path(folder, username) == actual
@@ -212,6 +230,7 @@ def test_previous_demo_compares_file_identity_once(tmp_path, monkeypatch):
         assert calls == [name, "gone", "alias"] + (["run"] if name == "Run" else [])
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX fixture")
 def test_looping_current_or_catalog_path_does_not_hide_older_reports(
     tmp_path, monkeypatch
 ):
@@ -228,10 +247,10 @@ def test_looping_current_or_catalog_path_does_not_hide_older_reports(
     assert analyst_views.load_previous_report_path(tmp_path, "user", cycle) == previous
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX fixture")
 def test_redirected_demo_roots_are_refused_before_generation(
     tmp_path, monkeypatch, capsys
 ):
-    import pytest
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from scripts import build_demo_artifacts as demo
@@ -254,7 +273,6 @@ def test_blocked_current_and_catalog_entries_allow_an_older_report(
     tmp_path, monkeypatch
 ):
     import errno
-    import pytest
     from github_repo_auditor import analyst_views
 
     blocked = tmp_path / "blocked"
@@ -274,7 +292,9 @@ def test_blocked_current_and_catalog_entries_allow_an_older_report(
 
     loop = OSError(errno.EINVAL, "unresolvable")
     loop.winerror = 1921
-    for reason in (PermissionError(), loop):
+    invalid = OSError(errno.EINVAL, "invalid filename")
+    invalid.winerror = 123
+    for reason in (PermissionError(), loop, invalid):
         monkeypatch.setattr(Path, "stat", failing_stat(reason))
         assert (
             analyst_views.load_previous_report_path(tmp_path, "user", blocked)
@@ -293,8 +313,8 @@ def test_blocked_current_and_catalog_entries_allow_an_older_report(
         analyst_views.load_previous_report_path(tmp_path, "user")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX fixture")
 def test_detected_junction_is_refused_before_creating_a_run(tmp_path, monkeypatch):
-    import pytest
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from scripts import build_demo_artifacts as demo

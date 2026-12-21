@@ -45,6 +45,7 @@ For report/export changes, generate a fresh demo in a disposable checkout.
 uv run --locked --extra config python scripts/build_demo_artifacts.py
 ```
 
+New runs require a verified local macOS or Linux filesystem.
 Set `DEMO_DIR` to the printed directory under `output/demo-runs/`. Each run
 uses `fixtures/demo/sample-report.json` and preserves earlier runs and the
 committed reference snapshot. It does not audit the workstation

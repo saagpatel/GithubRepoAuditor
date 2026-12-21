@@ -146,7 +146,7 @@ def export_html_dashboard(
     ).strftime("%Y-%m-%d")
     username = report_data.get("username", "unknown")
     html_path = output_dir / f"dashboard-{username}-{date}.html"
-    html_path.write_text(html)
+    html_path.write_text(html, encoding="utf-8")
     return {"html_path": html_path}
 
 
