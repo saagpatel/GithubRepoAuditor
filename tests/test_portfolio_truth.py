@@ -4557,8 +4557,10 @@ repos:
         )
 
 
-def test_security_cohort_identity_accepts_observed_resolution_from_prior_risk(
+@pytest.mark.parametrize("prior_has_receipt", [False, True])
+def test_security_cohort_identity_requires_receipt_for_observed_resolution_from_prior_risk(
     tmp_path: Path,
+    prior_has_receipt: bool,
 ) -> None:
     workspace = tmp_path / "workspace"
     project = workspace / "Manual"
@@ -4611,7 +4613,28 @@ repos:
             },
         }
 
-    prior_security = {"d/Manual": receipt_entry(high=1)}
+    prior_receipt = collect_security_coverage(
+        {
+            "projects": [
+                {
+                    "identity": {"repo_full_name": "d/Manual"},
+                    "derived": {"attention_state": "decision-needed"},
+                }
+            ]
+        },
+        token=None,
+        expected_cohort_count=1,
+        now=now,
+        producer_commit="a" * 40,
+    )
+    prior_receipt["repositories"]["d/Manual"]["providers"]["dependabot"] = (
+        receipt_entry(high=1)["providers"]["dependabot"]
+    )
+    prior_path = tmp_path / "prior-security.json"
+    write_security_coverage_receipt(prior_receipt, prior_path, expected_cohort_count=1)
+    prior_security = load_security_coverage_receipt(
+        prior_path, expected_cohort_count=1, expected_producer_commit="a" * 40, now=now
+    ).entries_by_full_name
     current_security = {"d/Manual": receipt_entry(high=0)}
     metadata = {
         "source_id": "github-security-coverage-receipt",
@@ -4625,6 +4648,22 @@ repos:
         "path": "/evidence/github-security-coverage-latest.json",
     }
 
+    prior_rows = prior_security
+    if not prior_has_receipt:
+        # Preserve the observation for candidate derivation, without a receipt claim.
+        prior_rows = {"d/Manual": {"providers": prior_rows["d/Manual"]["providers"]}}
+        with pytest.raises(ValueError, match="without fresh observed Dependabot"):
+            build_portfolio_truth_snapshot(
+                workspace_root=workspace,
+                catalog_path=catalog_path,
+                include_notion=False,
+                now=now,
+                security_alerts_by_name=_complete_receipt_rows(current_security),
+                security_coverage_metadata=metadata,
+                prior_security_alerts_by_name=prior_rows,
+            )
+        return
+
     result = build_portfolio_truth_snapshot(
         workspace_root=workspace,
         catalog_path=catalog_path,
@@ -4632,7 +4671,7 @@ repos:
         now=now,
         security_alerts_by_name=_complete_receipt_rows(current_security),
         security_coverage_metadata=metadata,
-        prior_security_alerts_by_name=_complete_receipt_rows(prior_security),
+        prior_security_alerts_by_name=prior_rows,
     )
     manual = result.snapshot.projects[0]
 

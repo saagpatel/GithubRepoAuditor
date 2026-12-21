@@ -1592,3 +1592,83 @@ def test_absent_outgoing_publication_preserves_collection_not_current_membership
         altered.write_text(json.dumps(modified))
         with pytest.raises(PortfolioTruthPublishError):
             load_prior_security_evidence(altered, security_max_age_hours=24)
+
+
+@pytest.mark.parametrize("include_standalone", [False, True])
+def test_bound_publication_accepts_descriptive_rows_but_rejects_receipt_changes(
+    transition_workspace, tmp_path: Path, include_standalone: bool
+) -> None:
+    from copy import deepcopy
+
+    from github_repo_auditor.github_security_coverage import (
+        _provider_result,
+        load_security_coverage_receipt,
+        write_security_coverage_receipt,
+    )
+    from github_repo_auditor.portfolio_truth_publish import load_prior_security_evidence
+
+    workspace, catalog, output_dir = transition_workspace
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    receipt_path = tmp_path / "github-security-coverage-latest.json"
+    receipt = _legacy_receipt_payload(("d/Alpha",), now=now)
+    write_security_coverage_receipt(receipt, receipt_path, expected_cohort_count=1)
+    loaded = load_security_coverage_receipt(
+        receipt_path,
+        expected_cohort_count=1,
+        expected_producer_commit="a" * 40,
+        now=now,
+    )
+    metadata = {
+        **_metadata(now),
+        "schema_version": loaded.schema_version,
+        "produced_at": loaded.produced_at,
+        "state": loaded.receipt_state,
+        "age_hours": loaded.age_hours,
+        "path": loaded.source_path,
+        "receipt_id": loaded.receipt_id,
+        "content_sha256": loaded.content_sha256,
+    }
+    rows = dict(loaded.entries_by_full_name)
+    if include_standalone:
+        rows["d/Other"] = {"issues": {"open": 4}}
+    registry = workspace / "project-registry.md"
+    report = workspace / "PORTFOLIO-AUDIT-REPORT.md"
+
+    def publish(values):
+        return publish_portfolio_truth(
+            workspace_root=workspace,
+            output_dir=output_dir,
+            registry_output=registry,
+            portfolio_report_output=report,
+            catalog_path=catalog,
+            legacy_registry_path=workspace / "project-registry.md",
+            include_notion=False,
+            security_alerts_by_name=values,
+            security_coverage_metadata=metadata,
+            security_receipt_binding=loaded.binding(),
+            now=now,
+        )
+
+    result = publish(rows)
+    saved = json.loads(result.latest_path.read_text())
+    assert saved["inputs"]["github_security"]["cohort_repository_count"] == 1
+    prior = load_prior_security_evidence(result.latest_path, security_max_age_hours=24)
+    assert set(prior.alerts_by_full_name) == {"d/Alpha"}
+
+    def outputs():
+        paths = [registry, report, *output_dir.glob("*.json")]
+        return {path: path.read_bytes() for path in paths}
+
+    before = outputs()
+    tampered = deepcopy(rows)
+    tampered["d/Alpha"]["providers"]["dependabot"] = _provider_result(
+        "dependabot",
+        state="observed",
+        observed_at=now.isoformat(),
+        http_status=200,
+        pagination_complete=True,
+        counts={"critical": 0, "high": 0, "medium": 0, "low": 0},
+    )
+    with pytest.raises(PortfolioTruthPublishError, match="normalized evidence changed"):
+        publish(tampered)
+    assert outputs() == before
