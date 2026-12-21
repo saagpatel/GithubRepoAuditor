@@ -57,6 +57,7 @@ def validate_repo_display_identities(
     data: dict[str, Any],
     score_history: dict[str, list[float]] | None,
     risk_lookup: dict[str, str] | None,
+    diff: dict[str, Any] | None = None,
 ) -> None:
     """Reject distinct repository identifiers that would become the same label."""
     names = [
@@ -65,6 +66,38 @@ def validate_repo_display_identities(
     for collection in data.get("collections", {}).values():
         for member in collection.get("repos", []):
             names.append(member["name"] if isinstance(member, dict) else str(member))
+    # Change tables use name for repository identities, while report queues
+    # and governance rows use repo, repo_name or repo_full_name.
+    for key in (
+        "repo_changes",
+        "tier_changes",
+        "score_changes",
+        "security_changes",
+        "collection_changes",
+        "hotspot_changes",
+    ):
+        for change in (diff or {}).get(key, []) or []:
+            if isinstance(change, dict):
+                names.append(change.get("name", ""))
+    for key in ("new_repos", "removed_repos"):
+        for member in (diff or {}).get(key, []) or []:
+            names.append(member.get("name", "") if isinstance(member, dict) else member)
+
+    def repository_references(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in {"repo", "repo_name", "repo_full_name"} and isinstance(
+                    item, str
+                ):
+                    names.append(item)
+                elif isinstance(item, (dict, list, tuple)):
+                    repository_references(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                repository_references(item)
+
+    repository_references(data)
+    repository_references(diff)
     names.extend((score_history or {}).keys())
     names.extend((risk_lookup or {}).keys())
     originals: dict[str, str] = {}

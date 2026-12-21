@@ -168,3 +168,47 @@ def test_workbook_preserves_literal_report_text_and_summary_formulas(text):
         assert report["audits"][0]["metadata"]["description"] == text
     finally:
         workbook.close()
+
+
+def test_demo_workbook_rejects_cross_input_repository_collision():
+    import pytest
+
+    report = {
+        "username": "example",
+        "generated_at": "2026-03-29T00:00:00+00:00",
+        "audits": [{"metadata": {"name": "Repo�A"}}],
+    }
+    for key in ("repo_changes", "tier_changes", "score_changes", "security_changes"):
+        with pytest.raises(ValueError, match="identities collide"):
+            render_demo_workbook(report, {key: [{"name": "Repo\x01A"}]})
+
+
+def test_repository_identity_validation_accepts_same_original():
+    from github_repo_auditor.report_display import validate_repo_display_identities
+
+    report = {
+        "audits": [{"metadata": {"name": "Repo\x01A"}}],
+        "operator_queue": [{"repo": "Repo\x01A"}],
+        "collections": {"example": {"repos": [{"name": "Repo\x01A"}]}},
+    }
+    validate_repo_display_identities(
+        report,
+        {"Repo\x01A": [0.5]},
+        None,
+        {"repo_changes": [{"name": "Repo\x01A"}]},
+    )
+
+
+def test_repository_reference_collision_in_report_queue():
+    import pytest
+    from github_repo_auditor.report_display import validate_repo_display_identities
+
+    with pytest.raises(ValueError, match="identities collide"):
+        validate_repo_display_identities(
+            {
+                "audits": [{"metadata": {"name": "Repo�A"}}],
+                "operator_queue": [{"repo": "Repo\x01A"}],
+            },
+            None,
+            None,
+        )

@@ -46,7 +46,7 @@ def render_demo_warehouse(report: AuditReport) -> bytes:
 def render_demo_workbook(report: dict, diff: dict) -> bytes:
     """Render the standard workbook without worksheet temporary files."""
 
-    validate_repo_display_identities(report, None, None)
+    validate_repo_display_identities(report, None, None, diff)
     data = workbook_display_copy(report)
     changes = workbook_display_copy(diff)
 
