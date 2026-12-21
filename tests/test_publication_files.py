@@ -343,3 +343,24 @@ def test_cli_read_rechecks_directory_after_read(tmp_path, monkeypatch):
                 (folder / "report").read_bytes()
         finally:
             os.fchmod(folder.fd, 0o700)
+
+
+def test_successful_sync_must_still_match_the_stage_name(tmp_path, monkeypatch):
+    sync = os.fsync
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+        names = []
+
+        def move_during_sync(fd):
+            (name,) = os.listdir(folder.fd)
+            os.rename(name, "prior", src_dir_fd=folder.fd, dst_dir_fd=folder.fd)
+            (tmp_path / name).write_bytes(b"substitute")
+            names.append(name)
+            sync(fd)
+
+        monkeypatch.setattr(os, "fsync", move_during_sync)
+        with pytest.raises(OSError, match="changed"):
+            (folder / "target").stage(b"payload", "tmp")
+    assert (tmp_path / names[0]).read_bytes() == b"substitute"
+    assert (tmp_path / "prior").read_bytes() == b"payload"
+    assert not (tmp_path / "target").exists()

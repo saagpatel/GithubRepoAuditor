@@ -333,7 +333,11 @@ class PublicationFile:
                 _require_private(fd)
                 if _fingerprint(os.fstat(fd)) != fingerprint:
                     raise OSError("Stage changed during final privacy verification.")
-                return PublicationFile(self.parent, candidate.name, fingerprint)
+                stage = PublicationFile(self.parent, candidate.name, fingerprint)
+                # The held file and its current name must still describe one
+                # verified stage before it can be recorded for recovery.
+                stage.check_stage()
+                return stage
             except BaseException as error:
                 if identity is None:
                     error.add_note(
