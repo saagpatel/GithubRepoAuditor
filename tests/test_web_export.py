@@ -1418,3 +1418,25 @@ def test_render_html_includes_risk_posture_section() -> None:
     html = _render_html(report, risk_posture=risk_posture)
     assert "Risk Posture" in html
     assert "RiskyRepo" in html
+
+
+def test_dashboard_only_persists_validated_alert_totals(tmp_path):
+    for alerts, expected in [
+        ({"code_scanning": 2, "secret_scanning": 1}, "3"),
+        ({"code_scanning": 0, "secret_scanning": 0}, "0"),
+        (
+            {"code_scanning": "unexpected-text", "secret_scanning": "extra-text"},
+            "Unknown",
+        ),
+        ({"code_scanning": 2, "secret_scanning": True}, "Unknown"),
+        ({"code_scanning": -1, "secret_scanning": 1}, "Unknown"),
+        ({"code_scanning": 0}, "Unknown"),
+        (None, "Unknown"),
+    ]:
+        report = _make_report()
+        report["security_posture"]["open_alerts"] = alerts
+        output = export_html_dashboard(report, tmp_path)
+        html = output["html_path"].read_text()
+        assert "unexpected-text" not in html and "extra-text" not in html
+        card = html.split(">Open Alerts</div>", 1)[1]
+        assert card.strip().startswith(f'<div class="lens-score">{expected}</div>')

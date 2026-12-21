@@ -909,34 +909,57 @@ def _lens_summary_section(report_data: dict) -> str:
     </div>"""
 
 
+def _display_security_count(record: object, *fields: str) -> str:
+    """Only render validated counters, never raw provider values from a saved report."""
+    if type(record) is not dict:
+        return "Unknown"
+    total = 0
+    for field in fields:
+        count = record.get(field)
+        if type(count) is not int or not 0 <= count <= 2**63 - 1:
+            return "Unknown"
+        total += count
+    return f"{total:d}"
+
+
 def _security_overview_section(report_data: dict) -> str:
-    posture = report_data.get("security_posture", {})
-    coverage = posture.get("provider_coverage", {})
-    alerts = posture.get("open_alerts", {})
-    if not posture:
+    posture = report_data.get("security_posture")
+    if type(posture) is not dict or not posture:
         return ""
+    coverage = posture.get("provider_coverage")
+    if type(coverage) is not dict:
+        coverage = {}
+    alerts = _display_security_count(
+        posture.get("open_alerts"), "code_scanning", "secret_scanning"
+    )
+    github = _display_security_count(coverage.get("github"), "available_repos")
+    scorecard = _display_security_count(coverage.get("scorecard"), "available_repos")
+    score = posture.get("average_score")
+    average = (
+        f"{score:.2f}" if type(score) in (float, int) and 0 <= score <= 1 else "Unknown"
+    )
     return f"""
     <div class="section">
       <h2>Security Overview</h2>
       <div class="lens-grid">
         <div class="lens-card">
           <div class="kpi-label">Avg Security Score</div>
-          <div class="lens-score">{posture.get("average_score", 0):.2f}</div>
+          <div class="lens-score">{average}</div>
           <div class="lens-text">Portfolio-wide merged security posture.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">GitHub Coverage</div>
-          <div class="lens-score">{coverage.get("github", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{github}</div>
           <div class="lens-text">Repos with GitHub-native security evidence available.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">Scorecard Coverage</div>
-          <div class="lens-score">{coverage.get("scorecard", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{scorecard}</div>
           <div class="lens-text">Repos with external Scorecard evidence loaded.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">Open Alerts</div>
-          <div class="lens-score">{alerts.get("code_scanning", 0) + alerts.get("secret_scanning", 0)}</div>
+          <div class="lens-score">{alerts}</div>
           <div class="lens-text">Combined code and secret scanning alerts.</div>
         </div>
       </div>
