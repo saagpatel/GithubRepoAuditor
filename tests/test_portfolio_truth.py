@@ -3099,9 +3099,17 @@ def test_unattested_zero_counts_cannot_clear_operator_security_posture(
     normalized: bool,
 ) -> None:
     from github_repo_auditor.operator_control_center import (
-        _latest_truth_cleared_security_repos,
+        build_operator_snapshot,
     )
 
+    alpha = portfolio_workspace / "Alpha"
+    subprocess.run(["git", "init"], cwd=alpha, capture_output=True, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/d/Alpha.git"],
+        cwd=alpha,
+        capture_output=True,
+        check=True,
+    )
     counts = {
         "dependabot": {"critical": 0, "high": 0, "medium": 0, "low": 0},
         "code_scanning": {"critical": 0, "high": 0, "warning": 0, "note": 0},
@@ -3127,7 +3135,7 @@ def test_unattested_zero_counts_cannot_clear_operator_security_posture(
         legacy_registry_path=legacy_registry,
         include_notion=False,
         now=datetime.fromtimestamp(1_700_200_000, tz=timezone.utc),
-        security_alerts_by_name={"Alpha": row},
+        security_alerts_by_name={"d/Alpha": row},
     )
     payload = json.loads(json.dumps(result.snapshot.to_dict()))
     project = next(
@@ -3137,7 +3145,28 @@ def test_unattested_zero_counts_cannot_clear_operator_security_posture(
     assert project["security"]["secret_scanning_open"] == 0
     validate_truth_snapshot(_snapshot_from_payload(payload))
     (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(payload))
-    assert "Alpha" not in _latest_truth_cleared_security_repos(tmp_path)
+    assert project["identity"]["repo_full_name"] == "d/Alpha"
+    report = {
+        "username": "d",
+        "generated_at": payload["generated_at"],
+        "audits": [{"metadata": {"name": "Alpha", "full_name": "d/Alpha"}}],
+        "material_changes": [
+            {
+                "change_key": "security-1",
+                "change_type": "security-change",
+                "repo_name": "Alpha",
+                "severity": 1.0,
+                "title": "Alpha security posture changed",
+            }
+        ],
+        "review_targets": [
+            {"repo": "Alpha", "reason": "security_posture changed", "severity": 1.0}
+        ],
+    }
+    queue = build_operator_snapshot(report, output_dir=tmp_path)["operator_queue"]
+    assert {"Alpha security posture changed", "Review Alpha"} <= {
+        item["title"] for item in queue
+    }
 
 
 @pytest.mark.parametrize("git_repository", [False, True])

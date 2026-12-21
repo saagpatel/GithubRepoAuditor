@@ -29,8 +29,9 @@ reported alerts remain visible.
 
 Coverage counts what was observed. A repository with complete observations
 counts once as scanned, even if its evidence cannot authorize clearance.
-The operator checks [the receipt and source report](operator-security-clearance.md)
-independently before removing any warning, including on older snapshots.
+During the evidence migration, the operator keeps security review items
+visible when building the queue, even if a fresh receipt shows zero alerts.
+Publishing evidence never authorizes the removal of a warning on its own.
 
 A standalone map may use short repository names. If any row claims a
 receipt, every key must be a unique `owner/repository` and agree with any
