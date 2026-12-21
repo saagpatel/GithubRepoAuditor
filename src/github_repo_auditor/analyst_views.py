@@ -284,18 +284,43 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
     ]
 
 
+def _unavailable_report(exc: OSError) -> bool:
+    return (
+        isinstance(
+            exc,
+            (FileNotFoundError, NotADirectoryError, IsADirectoryError, PermissionError),
+        )
+        or exc.errno in {errno.ELOOP, errno.ENAMETOOLONG}
+        or getattr(exc, "winerror", None) in {123, 1921}
+    )
+
+
 def _report_stat(path: Path) -> os.stat_result | None:
     """Inspect a catalog path once. Unresolvable entries have no identity."""
     try:
         return path.stat()
-    except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError):
+    except ValueError:
         return None
     except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.ENAMETOOLONG} or getattr(
-            exc, "winerror", None
-        ) in {123, 1921}:  # ERROR_INVALID_NAME or ERROR_CANT_RESOLVE_FILENAME
+        if _unavailable_report(exc):
             return None
         raise
+
+
+def _readable_report(path: Path, expected: os.stat_result) -> bool:
+    """Probe ordinary read access without trusting a stat-only permission check."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if _unavailable_report(exc):
+            return False
+        raise
+    try:
+        actual = os.fstat(fd)
+        return stat.S_ISREG(actual.st_mode) and os.path.samestat(actual, expected)
+    finally:
+        os.close(fd)
 
 
 def load_previous_report_path(
@@ -315,7 +340,8 @@ def load_previous_report_path(
             continue
         if current is not None and os.path.samestat(candidate, current):
             continue
-        return path
+        if _readable_report(path, candidate):
+            return path
     return None
 
 

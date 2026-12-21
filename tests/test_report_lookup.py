@@ -36,6 +36,10 @@ def test_previous_demo_compares_file_identity_once(tmp_path, monkeypatch):
     calls = []
 
     class CaseSensitiveVolume(PureWindowsPath):
+        def __fspath__(self):
+            # Route the read probe to the real file used for this identity.
+            return os.fspath(second if self.parent.name == "run" else first)
+
         def stat(self):
             name = self.parent.name
             calls.append(name)
@@ -119,3 +123,45 @@ def test_blocked_current_and_catalog_entries_allow_an_older_report(
     catalog.insert(0, {"report_path": str(blocked)})
     with pytest.raises(OSError, match="storage failure"):
         analyst_views.load_previous_report_path(tmp_path, "user")
+
+
+@pytest.mark.parametrize("failure", ["denied", "gone", "directory", "replaced", "io"])
+def test_read_access_is_checked_after_stat(tmp_path, monkeypatch, failure):
+    import errno
+    from github_repo_auditor import analyst_views
+
+    newest = tmp_path / "newest"
+    older = tmp_path / "older"
+    newest.write_text("newer")
+    older.write_text("earlier")
+    rows = [{"report_path": str(item)} for item in (newest, older)]
+    monkeypatch.setattr(analyst_views, "load_run_catalog", lambda *_: rows)
+    original = os.open
+    opened = []
+
+    def checked_open(path, flags, *args, **kwargs):
+        if path == newest:
+            if failure == "io":
+                raise OSError(errno.EIO, "storage failure")
+            if failure != "replaced":
+                raise {
+                    "denied": PermissionError,
+                    "gone": FileNotFoundError,
+                    "directory": IsADirectoryError,
+                }[failure]()
+            path = older
+        fd = original(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", checked_open)
+        if failure == "io":
+            with pytest.raises(OSError, match="storage failure"):
+                analyst_views.load_previous_report_path(tmp_path, "user")
+            return
+        assert analyst_views.load_previous_report_path(tmp_path, "user") == older
+    for fd in opened:
+        with pytest.raises(OSError) as closed:
+            os.fstat(fd)
+        assert closed.value.errno == errno.EBADF
