@@ -1219,8 +1219,13 @@ def _latest_truth_cleared_security_repos(
                     allow_nan=False,
                 ):
                     return set()
+                raw = receipt["repositories"][identity["repo_full_name"]]
                 repository = entry["repository"]
-                if repository.get("state") != "observed":
+                if (
+                    repository.get("state") != "observed"
+                    or raw["repository"].get("state") != "observed"
+                    or not raw["repository"].keys() <= repository.keys()
+                ):
                     continue
                 repository_clock = _security_report_datetime(
                     repository.get("observed_at")
@@ -1236,30 +1241,20 @@ def _latest_truth_cleared_security_repos(
                     or derive_security_admission(security).status != "pass"
                 ):
                     continue
-                raw_providers = receipt["repositories"][identity["repo_full_name"]][
-                    "providers"
-                ]
+                raw_providers = raw["providers"]
+                if raw_providers.keys() != entry["providers"].keys():
+                    continue
                 # Receipt loading normalizes some legacy values. Clearance must
                 # also establish the original JSON types before trusting them.
                 if any(
-                    provider.get("state") != "observed"
+                    not provider.keys() <= entry["providers"][name].keys()
+                    or provider.get("state") != "observed"
                     or provider.get("pagination_complete") is not True
-                    or (
-                        provider.get("completed") is not None
-                        and type(provider["completed"]) is not bool
-                    )
-                    or (
-                        provider.get("zero_findings") is not None
-                        and type(provider["zero_findings"]) is not bool
-                    )
-                    or type(provider.get("http_status")) is not int
-                    or type(provider.get("counts")) is not dict
                     or any(
                         type(count) is not int for count in provider["counts"].values()
                     )
-                    or type(provider.get("conditional")) is not dict
-                    or type(provider["conditional"].get("requested")) is not bool
-                    for provider in raw_providers.values()
+                    or provider["conditional"].keys() != {"requested", "result"}
+                    for name, provider in raw_providers.items()
                 ):
                     continue
                 clocks = [

@@ -748,6 +748,8 @@ def test_saved_control_center_uses_current_clock_and_configured_window(
         {"string_pagination": "dependabot"},
         {"string_pagination": "code_scanning"},
         {"string_pagination": "secret_scanning"},
+        {"raw_provider_mutation": ("pagination_complete", 1)},
+        {"raw_provider_mutation": ("unexpected_alerts", 2)},
     ],
     indirect=True,
 )

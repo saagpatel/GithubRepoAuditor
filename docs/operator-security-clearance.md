@@ -23,3 +23,11 @@ access. The reader rechecks file and directory identities before returning.
 An unsupported mount, a changed file, a custom receipt location or invalid
 evidence leaves the warning visible. Investigate the original evidence
 before changing any files.
+
+The reader checks the original observation before accepting its normalized
+projection. Pagination must be the JSON boolean `true` for every provider.
+A text or numeric substitute, unsupported provider fields or an ambiguous
+clock keeps the item visible. When a report is written again, JSON escaping
+preserves the source clock, repository identity, changes and linked review
+targets. A display label never supplies evidence. A new write cannot restore
+information that an older writer already stripped.
