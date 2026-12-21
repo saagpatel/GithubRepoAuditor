@@ -1236,11 +1236,35 @@ def _latest_truth_cleared_security_repos(
                     or derive_security_admission(security).status != "pass"
                 ):
                     continue
+                raw_providers = receipt["repositories"][identity["repo_full_name"]][
+                    "providers"
+                ]
+                # Receipt loading normalizes some legacy values. Clearance must
+                # also establish the original JSON types before trusting them.
+                if any(
+                    provider.get("state") != "observed"
+                    or provider.get("pagination_complete") is not True
+                    or (
+                        provider.get("completed") is not None
+                        and type(provider["completed"]) is not bool
+                    )
+                    or (
+                        provider.get("zero_findings") is not None
+                        and type(provider["zero_findings"]) is not bool
+                    )
+                    or type(provider.get("http_status")) is not int
+                    or type(provider.get("counts")) is not dict
+                    or any(
+                        type(count) is not int for count in provider["counts"].values()
+                    )
+                    or type(provider.get("conditional")) is not dict
+                    or type(provider["conditional"].get("requested")) is not bool
+                    for provider in raw_providers.values()
+                ):
+                    continue
                 clocks = [
                     _security_report_datetime(provider["observed_at"])
-                    for provider in receipt["repositories"][identity["repo_full_name"]][
-                        "providers"
-                    ].values()
+                    for provider in raw_providers.values()
                 ]
                 if any(
                     clock is None

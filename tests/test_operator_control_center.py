@@ -253,6 +253,16 @@ repos:
                     archived=False if state == "partial" else None,
                 )
             )
+        if invalid_provider := options.get("string_pagination"):
+            receipt["repositories"]["user/RepoC"]["providers"][invalid_provider][
+                "pagination_complete"
+            ] = "false"
+        if mutation := options.get("raw_provider_mutation"):
+            provider = receipt["repositories"]["user/RepoC"]["providers"][
+                "secret_scanning"
+            ]
+            field, value = mutation
+            provider[field] = value
         if ambiguous := options.get("unknown_offset"):
             source = receipt["repositories"]["user/RepoC"]
             unknown = now.isoformat().replace("+00:00", "-00:00")
@@ -729,6 +739,67 @@ def test_saved_control_center_uses_current_clock_and_configured_window(
     assert not has_warning()
     Clock.current = now + timedelta(days=4)
     assert has_warning()
+
+
+@pytest.mark.parametrize(
+    "receipt_backed_truth",
+    [
+        {},
+        {"string_pagination": "dependabot"},
+        {"string_pagination": "code_scanning"},
+        {"string_pagination": "secret_scanning"},
+    ],
+    indirect=True,
+)
+def test_security_clearance_requires_raw_boolean_pagination(
+    tmp_path, receipt_backed_truth, request
+):
+    _, now = receipt_backed_truth
+    options = request.node.callspec.params["receipt_backed_truth"]
+    report = _make_report(
+        generated_at=now.isoformat(),
+        audits=[_repo_audit()],
+        material_changes=[
+            {
+                "change_key": "security-1",
+                "change_type": "security-change",
+                "repo_name": "RepoC",
+                "severity": 1.0,
+                "title": "RepoC security posture changed",
+                "summary": "Security changed.",
+                "recommended_next_step": "Review security.",
+            }
+        ],
+        review_targets=[
+            {
+                "repo": "RepoC",
+                "reason": "Security changed.",
+                "recommended_next_step": "Review security.",
+                "severity": 1.0,
+            }
+        ],
+    )
+    snapshot = build_operator_snapshot(report, output_dir=tmp_path, evaluation_time=now)
+    titles = {item["title"] for item in snapshot["operator_queue"]}
+    assert ("RepoC security posture changed" in titles) is bool(options)
+    assert ("Review RepoC" in titles) is bool(options)
+
+
+@pytest.mark.parametrize(
+    "receipt_backed_truth",
+    [
+        {"raw_provider_mutation": ("completed", None)},
+        {"raw_provider_mutation": ("zero_findings", None)},
+    ],
+    indirect=True,
+)
+def test_security_clearance_accepts_optional_null_derived_provider_fields(
+    tmp_path, receipt_backed_truth
+):
+    _, now = receipt_backed_truth
+    assert "user/RepoC" in operator_control_center._latest_truth_cleared_security_repos(
+        tmp_path, evaluation_time=now, report_time=now
+    )
 
 
 def test_receipt_clearance_checks_remote_identity_and_path_spelling(
