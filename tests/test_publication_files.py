@@ -293,3 +293,53 @@ def test_disappeared_stage_reports_cleanup_uncertainty(tmp_path, monkeypatch):
         assert any("stage name disappeared" in note for note in error.value.__notes__)
         assert os.listdir(folder.fd) == ["moved"]
     assert (tmp_path / "moved").read_bytes() == b"interrupted content"
+
+
+def test_stage_cleanup_preserves_a_substitute(tmp_path):
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+        stage = (folder / "target").stage(b"payload", "tmp")
+        os.rename(stage.name, "prior", src_dir_fd=folder.fd, dst_dir_fd=folder.fd)
+        (tmp_path / stage.name).write_bytes(b"payload")
+        with pytest.raises(OSError, match="changed"):
+            stage.unlink(missing_ok=True)
+        assert (tmp_path / stage.name).read_bytes() == b"payload"
+        assert (tmp_path / "prior").read_bytes() == b"payload"
+
+
+def test_stage_rejects_access_change_during_final_check(tmp_path, monkeypatch):
+    check = publication_files._require_private
+
+    def change_after_check(fd):
+        check(fd)
+        if os.fstat(fd).st_size:
+            os.fchmod(fd, 0o644)
+
+    monkeypatch.setattr(publication_files, "_require_private", change_after_check)
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope).folder(tmp_path)
+        with pytest.raises(OSError, match="changed during final privacy"):
+            (folder / "target").stage(b"payload", "tmp")
+        assert os.listdir(folder.fd) == []
+
+
+def test_cli_read_rechecks_directory_after_read(tmp_path, monkeypatch):
+    read = publication_files.PublicationFile._read_handle
+
+    def change_directory_after_read(file, fd, before):
+        content = read(file, fd, before)
+        os.fchmod(file.parent.fd, 0o770)
+        return content
+
+    monkeypatch.setattr(
+        publication_files.PublicationFile, "_read_handle", change_directory_after_read
+    )
+    (tmp_path / "report").write_bytes(b"ordinary")
+    (tmp_path / "report").chmod(0o600)
+    with locked_publication_directories([], recovery_directory=tmp_path) as scope:
+        folder = PublicationFiles(scope, cli_trusted=True).folder(tmp_path)
+        try:
+            with pytest.raises(OSError, match="trusted output"):
+                (folder / "report").read_bytes()
+        finally:
+            os.fchmod(folder.fd, 0o700)

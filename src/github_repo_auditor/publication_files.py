@@ -210,12 +210,7 @@ class PublicationFile:
         finally:
             os.close(pinned)
 
-    def read_cli_bytes(self) -> bytes:
-        """Ordinary CLI compatibility read in a trusted local output directory.
-
-        This path-based open is deliberately unavailable to desktop publication.
-        It verifies the bound directory and file identity before and after reading.
-        """
+    def _require_cli_directory(self) -> None:
         if not self.parent.cli_trusted:
             raise OSError("Ordinary CLI reads are not enabled for this directory.")
         directory = os.fstat(self.parent.fd)
@@ -230,6 +225,14 @@ class PublicationFile:
             require_private_access(self.parent.fd, directory=True, parent=True)
         elif not sys.platform.startswith("linux"):
             raise OSError("Ordinary CLI reads are unsupported on this platform.")
+
+    def read_cli_bytes(self) -> bytes:
+        """Ordinary CLI compatibility read in a trusted local output directory.
+
+        This path-based open is deliberately unavailable to desktop publication.
+        It verifies the bound directory and file identity before and after reading.
+        """
+        self._require_cli_directory()
         before = self._stat()
         fd = os.open(
             self.name,
@@ -237,7 +240,9 @@ class PublicationFile:
             dir_fd=self.parent.fd,
         )
         try:
-            return self._read_handle(fd, before)
+            data = self._read_handle(fd, before)
+            self._require_cli_directory()
+            return data
         finally:
             os.close(fd)
 
@@ -296,6 +301,8 @@ class PublicationFile:
 
     def unlink(self, missing_ok: bool = False) -> None:
         try:
+            if self._staged_fingerprint is not None:
+                self.check_stage()
             os.unlink(self.name, dir_fd=self.parent.fd)
         except FileNotFoundError:
             if not missing_ok:
@@ -322,8 +329,10 @@ class PublicationFile:
                     stream.write(content)
                     stream.flush()
                     os.fsync(fd)
-                _require_private(fd)
                 fingerprint = _fingerprint(os.fstat(fd))
+                _require_private(fd)
+                if _fingerprint(os.fstat(fd)) != fingerprint:
+                    raise OSError("Stage changed during final privacy verification.")
                 return PublicationFile(self.parent, candidate.name, fingerprint)
             except BaseException as error:
                 if identity is None:
