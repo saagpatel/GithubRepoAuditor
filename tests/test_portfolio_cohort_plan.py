@@ -397,3 +397,47 @@ def test_unsupported_legacy_membership_requires_manual_review(
         with pytest.raises(CohortPlanDerivationError, match="Manual review required"):
             _plan_for(planner_workspace, monkeypatch=monkeypatch)
         assert truth.read_bytes() == preserved
+
+
+@pytest.mark.parametrize("incompatible_first", [True, False])
+def test_plan_digest_identifies_only_the_snapshot_that_passed_validation(
+    planner_workspace, monkeypatch, incompatible_first
+):
+    import hashlib
+
+    truth = planner_workspace[2] / "portfolio-truth-latest.json"
+    original = truth.read_bytes()
+    initial = json.loads(original)
+    if incompatible_first:
+        row = next(
+            p["security"]
+            for p in initial["projects"]
+            if p["identity"]["repo_full_name"] == "d/Alpha"
+        )
+        row.update(cohort_member=True, cohort_policy="legacy-import-v1")
+    first = json.dumps(initial, separators=(",", ":")).encode()
+    replacement = original + b"\n"
+    assert first != replacement
+    truth.write_bytes(first)
+    read_bytes = Path.read_bytes
+    reads = []
+
+    def replace_after_read(path):
+        content = read_bytes(path)
+        if path == truth:
+            reads.append(content)
+            if len(reads) == 1:
+                corrected = truth.with_suffix(".corrected")
+                corrected.write_bytes(replacement)
+                corrected.replace(truth)
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    if incompatible_first:
+        with pytest.raises(CohortPlanDerivationError, match="Manual review required"):
+            _plan_for(planner_workspace, monkeypatch=monkeypatch)
+    else:
+        plan = _plan_for(planner_workspace, monkeypatch=monkeypatch)
+        assert plan["source"]["prior_truth_sha256"] == hashlib.sha256(first).hexdigest()
+    assert reads == [first]
+    assert read_bytes(truth) == replacement
