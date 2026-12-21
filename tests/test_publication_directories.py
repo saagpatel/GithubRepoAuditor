@@ -348,6 +348,21 @@ def test_public_values_cannot_reconstruct_a_binding(tmp_path):
             locking.BoundDirectory(bound.fd, bound.identity, bound.path)
 
 
+def test_dataclass_conversion_never_exposes_descriptor(tmp_path):
+    from dataclasses import asdict, astuple
+
+    with locking.locked_publication_directories(
+        [], recovery_directory=tmp_path
+    ) as scope:
+        binding = scope.recovery
+        for convert in (asdict, astuple):
+            with pytest.raises(TypeError, match="cannot be copied"):
+                convert(binding)
+    for convert in (asdict, astuple):
+        with pytest.raises(TypeError, match="cannot be copied"):
+            convert(binding)
+
+
 def test_retained_bindings_expire_before_first_unlock(tmp_path, monkeypatch):
     original = fcntl.flock
     observed = []
@@ -385,9 +400,14 @@ def test_forked_child_cannot_use_or_unlock_parent_scope(tmp_path):
         path = Path(sys.argv[1])
         with locked_publication_directories([], recovery_directory=path) as scope:
             binding = scope.recovery
+            original_fd = binding.fd
             pid = os.fork()
             if pid == 0:
                 signal.alarm(5)
+                replacement = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                os.dup2(replacement, original_fd)
+                if replacement != original_fd:
+                    os.close(replacement)
                 for access in (lambda: scope.recovery, lambda: scope.all,
                                lambda: binding.fd, lambda: binding.identity,
                                lambda: binding.path):
@@ -407,10 +427,197 @@ def test_forked_child_cannot_use_or_unlock_parent_scope(tmp_path):
                 else:
                     raise AssertionError('child released parent lock')
         if pid == 0:
+            os.fstat(original_fd)  # Unwinding must not close the reused number.
+            os.close(original_fd)
             os._exit(0)
         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(contender, fcntl.LOCK_UN)
         os.close(contender)
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(locking.__file__).resolve().parents[1])
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is unavailable")
+def test_surviving_child_cannot_hold_abruptly_exited_owner_lock(tmp_path):
+    script = textwrap.dedent(
+        """
+        import fcntl, os, select, signal, sys
+        from pathlib import Path
+        from github_repo_auditor.publication_directories import locked_publication_directories
+
+        signal.alarm(6)
+        path = Path(sys.argv[1])
+        ready_r, ready_w = os.pipe()
+        release_r, release_w = os.pipe()
+        owner = os.fork()
+        if owner == 0:
+            signal.alarm(5)
+            os.close(ready_r)
+            os.close(release_w)
+            with locked_publication_directories([], recovery_directory=path):
+                child = os.fork()
+                if child == 0:
+                    signal.alarm(5)
+                    os.write(ready_w, b'R')
+                    os.read(release_r, 1)
+                    os._exit(0)
+                os._exit(0)  # Simulate a crash without running scope cleanup.
+        os.close(ready_w)
+        os.close(release_r)
+        try:
+            _, status = os.waitpid(owner, 0)
+            assert os.waitstatus_to_exitcode(status) == 0, status
+            assert select.select([ready_r], [], [], 3)[0], 'child did not start'
+            assert os.read(ready_r, 1) == b'R'
+            contender = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                # The surviving child is waiting for release throughout this check.
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(contender, fcntl.LOCK_UN)
+            finally:
+                os.close(contender)
+        finally:
+            os.close(release_w)
+            os.close(ready_r)
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(locking.__file__).resolve().parents[1])
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is unavailable")
+def test_fork_serializes_descriptor_registration_and_close(tmp_path):
+    script = textwrap.dedent(
+        """
+        import errno, fcntl, os, signal, sys, threading, time
+        from pathlib import Path
+        from github_repo_auditor import publication_directories as locking
+
+        signal.alarm(7)
+        path = Path(sys.argv[1])
+        original_open, original_close = os.open, os.close
+        started, release = threading.Event(), threading.Event()
+        result = {}
+
+        def paused_open(*args, **kwargs):
+            fd = original_open(*args, **kwargs)
+            result['fd'] = fd
+            started.set()
+            assert release.wait(3)
+            return fd
+
+        def start_release():
+            time.sleep(.1)
+            release.set()
+
+        def assert_closed(fd):
+            try:
+                os.fstat(fd)
+            except OSError as error:
+                assert error.errno == errno.EBADF
+            else:
+                raise AssertionError('descriptor survived fork')
+
+        os.open = paused_open
+        worker = threading.Thread(target=lambda: result.update(owned=locking._open_owned(path)))
+        worker.start()
+        assert started.wait(3)
+        releaser = threading.Thread(target=start_release)
+        releaser.start()
+        child = os.fork()
+        if child == 0:
+            signal.alarm(3)
+            assert_closed(result['fd'])
+            os._exit(0)
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0, status
+        worker.join(3)
+        releaser.join(3)
+        assert not worker.is_alive()
+        os.open = original_open
+
+        started.clear()
+        release.clear()
+        owned = result['owned']
+        fd = owned.fd
+        def paused_close(number):
+            if number == fd:
+                started.set()
+                assert release.wait(3)
+            original_close(number)
+
+        os.close = paused_close
+        worker = threading.Thread(target=owned.close)
+        worker.start()
+        assert started.wait(3)
+        releaser = threading.Thread(target=start_release)
+        releaser.start()
+        child = os.fork()
+        if child == 0:
+            signal.alarm(3)
+            assert_closed(fd)
+            replacement = original_open(path, os.O_RDONLY | os.O_DIRECTORY)
+            os.dup2(replacement, fd)
+            if replacement != fd:
+                original_close(replacement)
+            owned.close()
+            os.fstat(fd)
+            original_close(fd)
+            os._exit(0)
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0, status
+        worker.join(3)
+        releaser.join(3)
+        assert not worker.is_alive()
+        os.close = original_close
+
+        # Fork must not wait for a thread blocked on a publication flock.
+        blocker = original_open(path, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(blocker, fcntl.LOCK_EX)
+        original_flock = fcntl.flock
+        waiting = threading.Event()
+        finished = threading.Event()
+        def observed_flock(fd, operation):
+            if operation == fcntl.LOCK_EX:
+                waiting.set()
+            return original_flock(fd, operation)
+        fcntl.flock = observed_flock
+        def wait_for_publication():
+            with locking.locked_publication_directories([], recovery_directory=path):
+                pass
+            finished.set()
+        worker = threading.Thread(target=wait_for_publication)
+        worker.start()
+        assert waiting.wait(3)
+        child = os.fork()
+        if child == 0:
+            signal.alarm(3)
+            os._exit(0)
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0, status
+        original_flock(blocker, fcntl.LOCK_UN)
+        original_close(blocker)
+        worker.join(3)
+        assert not worker.is_alive() and finished.is_set()
+        fcntl.flock = original_flock
         """
     )
     env = os.environ.copy()

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import fcntl
 import os
 from pathlib import Path
+import threading
 
 
 class PublicationDirectoryError(OSError):
@@ -35,10 +36,10 @@ class _Scoped:
         raise TypeError("Publication scopes cannot be serialized.")
 
 
-@dataclass
 class _Lifetime(_Scoped):
-    owner_pid: int
-    active: bool = True
+    def __init__(self, owner_pid: int):
+        self.owner_pid = owner_pid
+        self.active = True
 
     def require_active(self) -> None:
         if not self.active or self.owner_pid != os.getpid():
@@ -47,11 +48,80 @@ class _Lifetime(_Scoped):
             )
 
 
+class _OwnedDescriptor(_Scoped):
+    """An owned descriptor whose cleanup cannot close a reused child fd."""
+
+    def __init__(self, fd: int):
+        self._fd = fd
+        self._pid = os.getpid()
+
+    @property
+    def fd(self) -> int:
+        if self._pid != os.getpid() or _descriptors.get(self._fd) is not self:
+            raise ValueError("Publication descriptor has ended.")
+        return self._fd
+
+    def close(self) -> None:
+        if self._pid != os.getpid():
+            return
+        with _fork_gate:
+            if _descriptors.get(self._fd) is self:
+                del _descriptors[self._fd]
+                os.close(self._fd)
+
+
+# The gate protects only descriptor creation/registration and removal/close.
+# In particular, it is never held while waiting for a publication flock.
+_fork_gate = threading.RLock()
+_descriptors: dict[int, _OwnedDescriptor] = {}
+
+
+def _before_fork() -> None:
+    _fork_gate.acquire()
+
+
+def _after_fork_parent() -> None:
+    _fork_gate.release()
+
+
+def _after_fork_child() -> None:
+    try:
+        for fd in _descriptors:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _descriptors.clear()
+    finally:
+        _fork_gate.release()
+
+
+os.register_at_fork(
+    before=_before_fork,
+    after_in_parent=_after_fork_parent,
+    after_in_child=_after_fork_child,
+)
+
+
+def _open_owned(path: Path | str, *, dir_fd: int | None = None) -> _OwnedDescriptor:
+    with _fork_gate:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)
+        try:
+            owned = _OwnedDescriptor(fd)
+            _descriptors[fd] = owned
+            return owned
+        except BaseException:
+            os.close(fd)
+            raise
+
+
 @dataclass(frozen=True)
 class BoundDirectory(_Scoped):
     """An open directory, usable only inside its owning lock scope."""
 
-    _fd: int = field(repr=False)
+    # The non-dataclass descriptor rejects deepcopy, including the conversion
+    # performed by dataclasses.asdict/astuple.
+    _descriptor: _OwnedDescriptor = field(repr=False)
     _identity: tuple[int, int]
     _path: Path
     _lifetime: _Lifetime = field(repr=False, compare=False)
@@ -59,7 +129,7 @@ class BoundDirectory(_Scoped):
     @property
     def fd(self) -> int:
         self._lifetime.require_active()
-        return self._fd
+        return self._descriptor.fd
 
     @property
     def identity(self) -> tuple[int, int]:
@@ -112,8 +182,9 @@ def _bind_directory(
         if cwd is None:
             raise OSError("Relative publication path has no working directory.")
         label = cwd / path
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY, dir_fd=cwd_fd)
+    owned = _open_owned(path, dir_fd=cwd_fd)
     try:
+        fd = owned.fd
         info = os.fstat(fd)
         identity = (info.st_dev, info.st_ino)
         resolved = Path(os.path.realpath(label, strict=True))
@@ -121,9 +192,9 @@ def _bind_directory(
         if (named.st_dev, named.st_ino) != identity:
             raise OSError("Publication directory changed while binding.")
         # A bind mount may share an inode but have distinct permissions.
-        yield BoundDirectory(fd, identity, resolved, lifetime)
+        yield BoundDirectory(owned, identity, resolved, lifetime)
     finally:
-        os.close(fd)
+        owned.close()
 
 
 @contextmanager
@@ -132,18 +203,21 @@ def locked_publication_directories(
 ) -> Iterator[PublicationDirectories]:
     """Bind each spelling and lock each directory identity once, in order."""
     lifetime = _Lifetime(os.getpid())
-    cwd_fd = None
+    cwd = None
+    cwd_handle = None
     try:
         # Capture before consuming paths. Absolute inputs do not require a cwd.
-        cwd = None
         cwd_error = None
         try:
-            cwd_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+            cwd_handle = _open_owned(".")
+            cwd_fd = cwd_handle.fd
             cwd = Path.cwd()
             if not os.path.samestat(os.fstat(cwd_fd), cwd.stat()):
                 raise OSError("Working directory changed while binding.")
         except OSError as exc:
             cwd_error = exc
+
+        cwd_fd = cwd_handle.fd if cwd_handle is not None else None
 
         keys = set(paths)
         keys.add(recovery_directory)
@@ -180,8 +254,8 @@ def locked_publication_directories(
                     lifetime.active = False
     finally:
         lifetime.active = False
-        if cwd_fd is not None:
-            os.close(cwd_fd)
+        if cwd_handle is not None:
+            cwd_handle.close()
 
 
 def _unlock_in_owner(fd: int, owner_pid: int) -> None:
