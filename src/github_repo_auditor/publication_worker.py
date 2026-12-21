@@ -15,6 +15,7 @@ import time
 _LIMIT = 64 * 1024 * 1024
 _HEADER = struct.Struct(">8sQ")
 _MAGIC = b"PUBTXN01"
+_EXCHANGE_TIMEOUT = 120.0
 
 
 def _trusted(path: Path, *, directory: bool = False) -> Path:
@@ -61,6 +62,7 @@ def require_worker() -> None:
 
 def _exchange(process: subprocess.Popen, payload: bytes) -> bytes:
     """Exchange one bounded frame without relying on pipe EOF after a fork."""
+    deadline = time.monotonic() + _EXCHANGE_TIMEOUT
     assert process.stdin is not None and process.stdout is not None
     incoming = process.stdout.fileno()
     outgoing = process.stdin.fileno()
@@ -77,6 +79,11 @@ def _exchange(process: subprocess.Popen, payload: bytes) -> bytes:
     size = None
     complete_at = None
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (
+            complete_at is not None and time.monotonic() - complete_at > 5
+        ):
+            raise RuntimeError("Publication worker outcome is unknown.")
         while part < len(parts) and not parts[part]:
             part += 1
         if part == len(parts) and not process.stdin.closed:
@@ -84,13 +91,9 @@ def _exchange(process: subprocess.Popen, payload: bytes) -> bytes:
             process.stdin.close()
 
         status = process.poll()
-        if (
-            status is None
-            and complete_at is not None
-            and time.monotonic() - complete_at > 5
-        ):
-            raise RuntimeError("Publication worker outcome is unknown.")
-        events = poller.poll(0 if status is not None else 100)
+        events = poller.poll(
+            0 if status is not None else max(1, int(min(0.1, remaining) * 1000))
+        )
         readable = any(fd == incoming for fd, _ in events)
         writable = any(fd == outgoing for fd, _ in events)
         if status is not None:
@@ -128,7 +131,9 @@ def _exchange(process: subprocess.Popen, payload: bytes) -> bytes:
                 if size is None or len(body) != size or part != len(parts):
                     raise RuntimeError("Publication worker outcome is unknown.")
                 try:
-                    status = process.wait(timeout=5)
+                    status = process.wait(
+                        timeout=max(0, min(5, deadline - time.monotonic()))
+                    )
                 except subprocess.TimeoutExpired as exc:
                     raise RuntimeError(
                         "Publication worker outcome is unknown."

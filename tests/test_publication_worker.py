@@ -255,6 +255,95 @@ def test_multihop_interpreter_uses_canonical_file_and_venv_dependencies(
     )
 
 
+def test_timeout_reaps_worker_and_releases_directory_lock(package, tmp_path):
+    directory = tmp_path / "output"
+    directory.mkdir()
+    marker = tmp_path / "locked"
+    (package / "publication_transaction.py").write_text(
+        textwrap.dedent(f"""
+            from pathlib import Path
+            import time
+            from .publication_directories import locked_publication_directories
+
+            def transact(payload):
+                directory = Path({str(directory)!r})
+                with locked_publication_directories([directory], recovery_directory=directory):
+                    with Path({str(marker)!r}).open("ab") as f:
+                        f.write(b"x")
+                    time.sleep(30)
+                return b"unexpected"
+        """)
+    )
+    _run(
+        package,
+        f"""
+        import fcntl
+        import os
+        from pathlib import Path
+        import threading
+        import time
+        from github_repo_auditor import publication_worker as worker
+
+        worker._EXCHANGE_TIMEOUT = 3
+        errors = []
+        def invoke():
+            try:
+                worker.invoke(b"private")
+            except RuntimeError as error:
+                errors.append(str(error))
+
+        thread = threading.Thread(target=invoke)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 2.5
+            while not Path({str(marker)!r}).exists():
+                assert time.monotonic() < deadline, "worker did not acquire lock"
+                time.sleep(0.01)
+            fd = os.open({str(directory)!r}, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("worker did not hold lock")
+                thread.join(6)
+                assert not thread.is_alive()
+                assert errors == ["Publication worker outcome is unknown."]
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        finally:
+            thread.join(6)
+        """,
+    )
+    assert marker.read_bytes() == b"x"
+
+
+@pytest.mark.parametrize("partial_reply", [False, True])
+def test_timeout_covers_blocked_request_and_partial_reply(monkeypatch, partial_reply):
+    from github_repo_auditor import publication_worker as worker
+
+    real_popen = subprocess.Popen
+    processes = []
+
+    def stalled_worker(*args, **kwargs):
+        script = "import os, struct, time; "
+        if partial_reply:
+            script += "os.write(1, struct.pack('>8sQ', b'PUBTXN01', 10) + b'x'); "
+        script += "time.sleep(30)"
+        process = real_popen([sys.executable, "-I", "-S", "-c", script], **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(worker, "_EXCHANGE_TIMEOUT", 0.5)
+    monkeypatch.setattr(worker.subprocess, "Popen", stalled_worker)
+    with pytest.raises(RuntimeError, match="outcome is unknown"):
+        worker.invoke(b"x" * (1024 * 1024))
+    assert len(processes) == 1
+    assert processes[0].poll() is not None
+
+
 def test_lost_response_is_unknown_and_never_retried(package, tmp_path):
     count = tmp_path / "calls"
     directory = tmp_path / "output"
