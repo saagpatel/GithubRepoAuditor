@@ -238,6 +238,9 @@ class AuditReport:
     run_change_counts: dict = field(default_factory=dict)
     runtime_breakdown: dict = field(default_factory=dict)
     reconciliation: object | None = None  # RegistryReconciliation when --registry used
+    # Preserve the original clock when reopening a saved report. The datetime
+    # above is also used for presentation and cannot represent an unknown offset.
+    _source_clock: tuple[object] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_audits(
@@ -446,11 +449,17 @@ class AuditReport:
             runtime_breakdown={},
         )
 
+    @property
+    def serialized_generated_at(self) -> object:
+        if self._source_clock is not None:
+            return self._source_clock[0]
+        return self.generated_at.isoformat()
+
     def to_dict(self) -> dict:
         return {
             "schema_version": self.schema_version,
             "username": self.username,
-            "generated_at": self.generated_at.isoformat(),
+            "generated_at": self.serialized_generated_at,
             "total_repos": self.total_repos,
             "repos_audited": self.repos_audited,
             "average_score": self.average_score,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,28 @@ from github_repo_auditor.models import AuditReport
 from github_repo_auditor.operator_control_center import normalize_review_state
 from github_repo_auditor.report_operator_state import enrich_report_with_operator_state
 from github_repo_auditor.report_portfolio_catalog import apply_portfolio_catalog
-from github_repo_auditor.report_state import load_latest_report, report_from_dict
+from github_repo_auditor.report_state import (
+    load_latest_report,
+    parse_iso_datetime,
+    report_artifact_datetime,
+    report_from_dict,
+)
+
+
+def saved_report_artifact_datetime(report_path: Path, source_clock: object) -> datetime:
+    """Choose a display date without changing the source clock used for clearance."""
+    try:
+        fallback = (
+            parse_iso_datetime(source_clock) if isinstance(source_clock, str) else None
+        )
+    except (TypeError, ValueError, OverflowError):
+        fallback = None
+    if fallback is None:
+        fallback = datetime.now(timezone.utc)
+    try:
+        return report_artifact_datetime(report_path, fallback)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
 
 
 def refresh_latest_report_state(

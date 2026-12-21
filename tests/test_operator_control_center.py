@@ -9723,3 +9723,122 @@ def test_acknowledgment_filter_drops_review_target_when_repo_fully_acknowledged(
 
     assert data["material_changes"] == []
     assert [t["repo"] for t in data["review_targets"]] == ["RepoB"]
+
+
+@pytest.mark.parametrize("clock_kind", ["valid", "unknown-offset", "invalid"])
+def test_reopened_report_preserves_security_clock_and_renders_artifacts(
+    tmp_path, receipt_backed_truth, monkeypatch, clock_kind
+):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import control_center
+    from github_repo_auditor.control_center_report_state import (
+        refresh_latest_report_state,
+    )
+
+    _, now = receipt_backed_truth
+    clock = (now - timedelta(hours=1)).isoformat()
+    if clock_kind == "unknown-offset":
+        clock = clock.replace("+00:00", "-00:00")
+    elif clock_kind == "invalid":
+        clock = "invalid"
+
+    metadata = {
+        "name": "RepoC",
+        "full_name": "user/RepoC",
+        "private": False,
+        "fork": False,
+        "archived": False,
+        "created_at": now.isoformat(),
+        "updated_at": now.isoformat(),
+    }
+    report = _make_report(
+        generated_at=clock,
+        audits=[{"metadata": metadata}],
+        material_changes=[
+            {
+                "change_key": "security-1",
+                "change_type": "security-change",
+                "repo_name": "RepoC",
+                "severity": 1.0,
+                "title": "RepoC security posture changed",
+                "summary": "Security changed.",
+                "recommended_next_step": "Review security.",
+            }
+        ],
+        review_targets=[
+            {"repo": "RepoC", "reason": "security_posture changed.", "severity": 1.0}
+        ],
+    )
+    report_path = tmp_path / "audit-report-2026-08-04.json"
+    report_path.write_text(json.dumps(report))
+    catalog = tmp_path / "catalog.yaml"
+    scorecards = tmp_path / "scorecards.yaml"
+    catalog.write_text("repos: {}\n")
+    scorecards.write_text("scorecards: {}\n")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(operator_control_center, "datetime", Clock)
+    monkeypatch.setattr(control_center, "find_previous", lambda _: None)
+    import github_repo_auditor.control_center_report_state as report_state
+
+    monkeypatch.setattr(report_state, "find_previous", lambda _: None)
+    monkeypatch.setattr(control_center, "print_info", lambda _: None)
+    monkeypatch.setattr(control_center, "_print_control_center_summary", lambda _: None)
+    args = SimpleNamespace(
+        output_dir=str(tmp_path),
+        portfolio_profile="default",
+        collection=None,
+        triage_view="all",
+        username="testuser",
+        portfolio_truth_security_max_age_hours=24,
+        catalog=catalog,
+        scorecards=scorecards,
+    )
+    _, _, reopened = refresh_latest_report_state(tmp_path, args)
+    assert reopened.to_dict()["generated_at"] == clock
+    assert "_source_clock" not in reopened.to_dict()
+    from github_repo_auditor.report_state import report_from_dict
+    from github_repo_auditor.reporter import write_json_report, write_raw_metadata
+
+    assert report_from_dict(reopened.to_dict()).to_dict()["generated_at"] == clock
+    saved = tmp_path / "reserialized"
+    written_report = write_json_report(reopened, saved)
+    written_metadata = write_raw_metadata(reopened, saved)
+    assert json.loads(written_report.read_text())["generated_at"] == clock
+    assert json.loads(written_metadata.read_text())["generated_at"] == clock
+    titles = {item["title"] for item in reopened.operator_queue}
+    assert ("RepoC security posture changed" in titles) is (clock_kind != "valid")
+    assert ("Review RepoC" in titles) is (clock_kind != "valid")
+
+    written = []
+    write_artifacts = control_center.write_control_center_artifacts
+
+    def capture(*args, **kwargs):
+        result = write_artifacts(*args, **kwargs)
+        written.append((args[1], kwargs["generated_at"], result))
+        return result
+
+    monkeypatch.setattr(control_center, "write_control_center_artifacts", capture)
+    control_center.run_control_center_mode(args, None)
+    snapshot, artifact_time, artifacts = written[0]
+    titles = {item["title"] for item in snapshot["operator_queue"]}
+    assert ("RepoC security posture changed" in titles) is (clock_kind != "valid")
+    assert ("Review RepoC" in titles) is (clock_kind != "valid")
+    assert artifact_time.date() == now.date()
+    assert all(path.exists() for path in artifacts[:4])
+
+
+def test_saved_artifact_time_handles_invalid_clock_and_filename():
+    from github_repo_auditor.control_center_report_state import (
+        saved_report_artifact_datetime,
+    )
+
+    display = saved_report_artifact_datetime(
+        Path("audit-report-zzzzzzzzzz.json"), "invalid"
+    )
+    assert display.tzinfo is not None

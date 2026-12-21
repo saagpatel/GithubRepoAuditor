@@ -125,7 +125,7 @@ def write_raw_metadata(report: AuditReport, output_dir: Path) -> Path:
     data = {
         "schema_version": report.schema_version,
         "username": report.username,
-        "generated_at": report.generated_at.isoformat(),
+        "generated_at": report.serialized_generated_at,
         "total_repos": report.total_repos,
         "repos_audited": report.repos_audited,
         "average_score": report.average_score,

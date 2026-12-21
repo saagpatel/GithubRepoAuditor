@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +13,9 @@ from github_repo_auditor.control_center_presentation import (
 from github_repo_auditor.control_center_snapshot import (
     enrich_control_center_snapshot_from_report,
 )
+from github_repo_auditor.control_center_report_state import (
+    saved_report_artifact_datetime,
+)
 from github_repo_auditor.diff import diff_reports
 from github_repo_auditor.governance_activation import build_governance_summary
 from github_repo_auditor.history import find_previous
@@ -24,11 +26,7 @@ from github_repo_auditor.operator_control_center import (
 from github_repo_auditor.operator_control_center_artifacts import (
     write_control_center_artifacts,
 )
-from github_repo_auditor.report_state import (
-    load_latest_report,
-    parse_iso_datetime,
-    report_artifact_datetime,
-)
+from github_repo_auditor.report_state import load_latest_report
 
 
 def run_control_center_mode(args: Any, parser: Any) -> None:
@@ -63,10 +61,8 @@ def run_control_center_mode(args: Any, parser: Any) -> None:
         ),
     )
     snapshot = enrich_control_center_snapshot_from_report(normalized, snapshot, args)
-    artifact_generated_at = report_artifact_datetime(
-        report_path,
-        parse_iso_datetime(normalized.get("generated_at"))
-        or datetime.now(timezone.utc),
+    artifact_generated_at = saved_report_artifact_datetime(
+        report_path, normalized.get("generated_at")
     )
     json_artifact, md_artifact, weekly_json, weekly_md, payload = (
         write_control_center_artifacts(
