@@ -93,14 +93,8 @@ def build_cohort_plan(
 ) -> dict:
     """Return a signed `PortfolioCohortPlanV1` payload for the next collection."""
     generated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    try:
-        truth_bytes = truth_path.read_bytes()
-    except OSError as exc:
-        raise CohortPlanDerivationError(
-            f"prior PortfolioTruth is unreadable: {truth_path}: {exc}"
-        ) from exc
-    prior_truth_sha256 = hashlib.sha256(truth_bytes).hexdigest()
-
+    # The loader computes the digest over the exact bytes it validates.
+    # A separate path read could observe a different publication.
     try:
         prior_evidence = load_prior_security_evidence(
             truth_path,
@@ -110,6 +104,10 @@ def build_cohort_plan(
         raise CohortPlanDerivationError(
             f"prior PortfolioTruth cannot authorize cohort planning: {exc}"
         ) from exc
+    if prior_evidence.content_sha256 is None:
+        raise CohortPlanDerivationError(
+            f"prior PortfolioTruth is unreadable: {truth_path}"
+        )
     if prior_evidence.final_cohort_repositories is None:
         raise CohortPlanDerivationError(
             "prior PortfolioTruth carries no published default-attention cohort"
@@ -161,7 +159,7 @@ def build_cohort_plan(
         catalog_sha256=hashlib.sha256(catalog_bytes).hexdigest(),
         workspace_root=workspace_root.as_posix(),
         prior_truth_path=str(truth_path),
-        prior_truth_sha256=prior_truth_sha256,
+        prior_truth_sha256=prior_evidence.content_sha256,
         prior_truth_generated_at=prior_evidence.generated_at.isoformat(),
         policy=DEFAULT_COHORT_POLICY,
         prospective_repositories=candidate.repositories,
