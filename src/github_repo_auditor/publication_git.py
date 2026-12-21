@@ -65,7 +65,12 @@ def authorized_probe(args: tuple) -> bool:
 
 
 def _invoke(
-    root: Path, query: tuple[str, ...], timeout: float, scratch: Path | None = None
+    root: Path,
+    query: tuple[str, ...],
+    timeout: float,
+    scratch: Path | None = None,
+    *,
+    core: dict[str, bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if scratch is not None:
         if query != _STATUS:
@@ -77,6 +82,12 @@ def _invoke(
             or info.st_uid != os.geteuid()
             or info.st_mode & 0o077
             or folder == (root / ".git").resolve()
+            or any(
+                not stat.S_ISREG((folder / name).lstat().st_mode)
+                for name in ("HEAD", "index")
+            )
+            or (folder / "objects").resolve(strict=True)
+            != (root / ".git" / "objects").resolve(strict=True)
             or any(
                 os.path.lexists(folder / name)
                 for name in ("config", "commondir", "config.worktree")
@@ -102,10 +113,27 @@ def _invoke(
         "core.untrackedCache=false",
         "-c",
         "protocol.allow=never",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
+        "log.showSignature=false",
         "-C",
         str(root.resolve(strict=True)),
     ]
     if scratch is not None:
+        for name, enabled in (core or {}).items():
+            if (
+                name
+                not in {
+                    "core.ignorecase",
+                    "core.filemode",
+                    "core.precomposeunicode",
+                    "core.symlinks",
+                }
+                or type(enabled) is not bool
+            ):
+                raise OSError("Unsupported Git status configuration.")
+            command.extend(["-c", f"{name}={str(enabled).lower()}"])
         command.extend(
             [f"--git-dir={folder}", f"--work-tree={root.resolve(strict=True)}"]
         )
@@ -113,6 +141,8 @@ def _invoke(
     # No ambient Git configuration, caller executables, credentials, or helper environment.
     env = {
         "PATH": "/usr/bin:/bin",
+        "HOME": os.devnull,
+        "XDG_CONFIG_HOME": os.devnull,
         "LC_ALL": "C",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -146,9 +176,9 @@ def _probe(
 
 
 def _isolated_status(
-    root: Path, git_dir: Path, *, timeout: float
+    root: Path, git_dir: Path, *, timeout: float, core: dict[str, bool] | None = None
 ) -> subprocess.CompletedProcess[str]:
-    return _invoke(root, _STATUS, timeout, git_dir)
+    return _invoke(root, _STATUS, timeout, git_dir, core=core)
 
 
 def run_metadata(command: list[str], **options) -> subprocess.CompletedProcess[str]:
