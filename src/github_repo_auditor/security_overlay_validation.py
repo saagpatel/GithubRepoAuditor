@@ -8,6 +8,8 @@ the supported metadata. Receipt authorization and freshness are separate.
 
 from __future__ import annotations
 
+import re
+
 from . import github_security_coverage as receipt
 from .security_provider_validation import (
     _COUNT_KEYS,
@@ -183,3 +185,27 @@ def validate_security_overlay(row: object) -> None:
                     row[provider].get("available") is not True,
                     "stale receipt with available counts",
                 )
+
+
+def validate_security_lookup(lookup: dict[str, dict]) -> None:
+    """One receipt switches the entire lookup to exact repository identities."""
+    _require(type(lookup) is dict, "repository lookup")
+    exact = False
+    for name, row in lookup.items():
+        _require(type(name) is str and bool(name.strip()), "repository key")
+        validate_security_overlay(row)
+        if has_receipt(row):
+            exact = True
+            _require(row["repo_full_name"] == name, "receipt repository identity")
+    if not exact:
+        return
+    identities: set[str] = set()
+    for name, row in lookup.items():
+        _require(
+            re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) is not None
+            and not set(name.split("/")).intersection({".", ".."})
+            and row.get("repo_full_name", name) == name
+            and name.casefold() not in identities,
+            "unique owner-qualified repository key required alongside a receipt",
+        )
+        identities.add(name.casefold())

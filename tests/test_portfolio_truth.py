@@ -3248,6 +3248,37 @@ def test_receipt_provider_fields_checked_before_project_lookup(
     )
     assert stale.receipt_state == "stale"
     validate_security_overlay(stale.entries_by_full_name[repository])
+    if repository == "d/Unmatched":
+        legacy = {
+            "issues": {"available": True, "open": 4},
+            "secret_scanning": {"available": True, "open": 2},
+        }
+
+        def build_mixed(key, other):
+            return build_portfolio_truth_snapshot(
+                workspace_root=portfolio_workspace,
+                catalog_path=portfolio_catalog,
+                legacy_registry_path=legacy_registry,
+                include_notion=False,
+                now=now,
+                security_alerts_by_name={repository: row, key: other},
+            )
+
+        for key in ("Alpha", "d/", "d/../Alpha", "D/Unmatched"):
+            with pytest.raises(ValueError, match="owner-qualified"):
+                build_mixed(key, legacy)
+        with pytest.raises(ValueError, match="owner-qualified"):
+            build_mixed("d/Alpha", {**legacy, "repo_full_name": "other/Alpha"})
+        payload = build_mixed("d/Alpha", legacy).snapshot.to_dict()
+        project = next(
+            p
+            for p in payload["projects"]
+            if p["identity"]["repo_full_name"] == "d/Alpha"
+        )
+        assert project["issues"] == legacy["issues"]
+        assert project["security"]["secret_scanning_open"] == 2
+        assert not project["security"]["alerts_available"]
+        validate_truth_snapshot(_snapshot_from_payload(payload))
     del row["providers"]["secret_scanning"]["observed_at"]
     with pytest.raises(ValueError, match="missing fields"):
         build_portfolio_truth_snapshot(
@@ -3258,6 +3289,34 @@ def test_receipt_provider_fields_checked_before_project_lookup(
             now=now,
             security_alerts_by_name={repository: row},
         )
+
+
+def test_short_name_legacy_partial_counts_preserve_observation_and_projection(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+) -> None:
+    result = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+        now=datetime(2026, 8, 4, 12, tzinfo=timezone.utc),
+        security_alerts_by_name={
+            "Alpha": {"dependabot": {"available": True, "high": 3}}
+        },
+    )
+    payload = json.loads(json.dumps(result.snapshot.to_dict()))
+    project = next(
+        p for p in payload["projects"] if p["identity"]["display_name"] == "Alpha"
+    )
+    security = project["security"]
+    assert security["providers"]["dependabot"]["counts"] == {"high": 3}
+    assert security["dependabot_critical"] == 0
+    assert security["dependabot_high"] == 3
+    assert security["secret_scanning_open"] is None
+    assert not security["alerts_available"]
+    validate_truth_snapshot(_snapshot_from_payload(payload))
 
 
 @pytest.mark.parametrize("example", [0, 1])

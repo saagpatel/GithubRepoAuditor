@@ -32,12 +32,22 @@ counts once as scanned, even if its evidence cannot authorize clearance.
 The operator checks [the receipt and source report](operator-security-clearance.md)
 independently before removing any warning, including on older snapshots.
 
+A standalone map may use short repository names. If any row claims a
+receipt, every key must be a unique `owner/repository` and agree with any
+supplied full name. Mixed maps use exact matching for every row. Qualify
+short keys before retrying so issue and security counts remain attached
+to the intended repository.
+
 ## Legacy rows
 
 A row can contain any subset of the following providers. The optional
 `available` flag is a boolean. Counts are nonnegative integers up to
 9,223,372,036,854,775,807. A positive count requires `available` to be true.
 Partial legacy counts and unavailable zero placeholders are supported.
+A legacy provider marked available retains its supplied count keys. For
+compatibility its separate summary fields show zero for omitted buckets.
+This does not prove that the provider checked those buckets or authorize
+clearance.
 The optional `total` must equal the sum of the supplied individual buckets.
 An ambiguous positive total requires manual review. In particular, a positive
 secret-scanning total requires an explicit, matching `open` count.

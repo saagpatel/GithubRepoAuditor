@@ -16,6 +16,7 @@ from github_repo_auditor.github_security_coverage import (
 from github_repo_auditor.security_overlay_validation import (
     has_receipt,
     unattested_metadata,
+    validate_security_lookup,
     validate_security_overlay,
 )
 from github_repo_auditor.portfolio_cohort_plan_contract import (
@@ -816,12 +817,7 @@ class MaterializationContext:
     ) -> list[PortfolioTruthProject]:
         # Check the original evidence before any lookup, filtering, or projection.
         if security_lookup is not None:
-            for name, entry in security_lookup.items():
-                validate_security_overlay(entry)
-                if has_receipt(entry) and entry["repo_full_name"] != name:
-                    raise ValueError(
-                        "Receipt repository identity differs from its lookup key."
-                    )
+            validate_security_lookup(security_lookup)
         return [
             _build_truth_project(
                 raw_project,
