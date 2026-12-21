@@ -44,6 +44,7 @@ class WeeklyStoryV1(TypedDict):
 
 
 class RiskLookupEntry(TypedDict):
+    repo_full_name: NotRequired[str]
     risk_tier: str
     risk_summary: str
 

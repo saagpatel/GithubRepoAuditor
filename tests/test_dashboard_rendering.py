@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from github_repo_auditor.analyst_views import build_analyst_context
 from github_repo_auditor.demo_render import render_demo_dashboard
 from github_repo_auditor.report_enrichment import (
     _extract_risk_posture,
@@ -107,7 +108,7 @@ def test_snapshot_counts_projects_before_aliasing(tmp_path):
     posture = risk_posture_from_snapshot(snapshot)
     assert posture["elevated_count"] == posture["baseline_count"] == 1
     assert posture["top_elevated"] == [
-        {"repo": "service", "risk_summary": "Alpha risk"}
+        {"repo": "alpha/service", "risk_summary": "Alpha risk"}
     ]
     assert _extract_risk_posture(tmp_path) == posture
     lookup = risk_lookup_from_snapshot(snapshot)
@@ -137,3 +138,49 @@ def test_one_project_with_multiple_aliases_counts_once():
     lookup = risk_lookup_from_snapshot(snapshot)
     assert lookup["Human name"] is lookup["slug"] is lookup["owner/slug"]
     assert risk_posture_from_snapshot(snapshot)["elevated_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("full_name", "expected"),
+    [
+        ("alpha/service", "elevated"),
+        ("beta/service", "baseline"),
+        ("other/service", None),
+        ("", None),
+    ],
+)
+def test_card_uses_qualified_identity_across_duplicate_names(full_name, expected):
+    from github_repo_auditor.web_export import _repo_table
+
+    snapshot = {
+        "projects": [
+            {
+                "identity": {
+                    "display_name": "service",
+                    "repo_full_name": f"{owner}/service",
+                },
+                "risk": {"risk_tier": tier},
+            }
+            for owner, tier in (("alpha", "elevated"), ("beta", "baseline"))
+        ]
+    }
+    audit = {"metadata": {"name": "service", "full_name": full_name}}
+    context = build_analyst_context({"audits": [audit]})
+    card = _repo_table(context, risk_lookup=risk_lookup_from_snapshot(snapshot))
+    for tier in ("elevated", "baseline"):
+        assert (f">{tier}</td>" in card) == (expected == tier)
+
+
+def test_card_keeps_legacy_name_when_snapshot_has_no_full_name():
+    from github_repo_auditor.web_export import _repo_table
+
+    snapshot = {
+        "projects": [
+            {"identity": {"display_name": "service"}, "risk": {"risk_tier": "elevated"}}
+        ]
+    }
+    audit = {"metadata": {"name": "service", "full_name": "owner/service"}}
+    context = build_analyst_context({"audits": [audit]})
+    assert ">elevated</td>" in _repo_table(
+        context, risk_lookup=risk_lookup_from_snapshot(snapshot)
+    )

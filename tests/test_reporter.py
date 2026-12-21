@@ -1353,3 +1353,37 @@ class TestPccExport:
         assert data[0]["name"] == "test-repo"
         assert data[0]["tier"] == "functional"
         assert data[0]["score"] == 0.7
+
+
+def test_markdown_uses_project_counts_and_qualified_risk(tmp_path):
+    report = _make_report()
+    snapshot = {
+        "projects": [
+            {
+                "identity": {
+                    "display_name": "service",
+                    "repo_full_name": "user/test-repo",
+                },
+                "risk": {"risk_tier": "elevated", "risk_summary": "First finding"},
+            },
+            {
+                "identity": {
+                    "display_name": "service",
+                    "repo_full_name": "other/test-repo",
+                },
+                "risk": {"risk_tier": "baseline", "risk_summary": "Other repository"},
+            },
+            {
+                "identity": {
+                    "display_name": "Console",
+                    "repo_full_name": "owner/console",
+                },
+                "risk": {"risk_tier": "moderate"},
+            },
+        ]
+    }
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(snapshot))
+    content = write_markdown_report(report, tmp_path).read_text()
+    assert "Elevated: 1 | Moderate: 1 | Baseline: 1" in content
+    assert "**Risk Tier:** elevated — First finding" in content
+    assert "Other repository" not in content

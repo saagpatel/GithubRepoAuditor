@@ -41,7 +41,10 @@ from github_repo_auditor.report_enrichment import (
     build_next_tie_break_candidate_line,
     build_queue_pressure_summary,
     build_repo_briefing,
-    build_risk_lookup,
+    load_risk_snapshot,
+    risk_for_repository,
+    risk_lookup_from_snapshot,
+    risk_posture_from_snapshot,
     build_run_change_counts,
     build_run_change_summary,
     build_top_recommendation_summary,
@@ -292,7 +295,9 @@ def write_markdown_report(
     top_recommendation_summary = build_top_recommendation_summary(report_dict)
     trust_actionability_summary = build_trust_actionability_summary(report_dict)
     weekly_pack = build_weekly_review_pack(report_dict, diff_data)
-    risk_lookup = build_risk_lookup(output_dir)
+    risk_snapshot = load_risk_snapshot(output_dir)
+    risk_lookup = risk_lookup_from_snapshot(risk_snapshot)
+    risk_posture = risk_posture_from_snapshot(risk_snapshot)
     weekly_reason = resolve_weekly_story_value(
         weekly_pack,
         "why_this_week",
@@ -1824,15 +1829,9 @@ def write_markdown_report(
             )
         _w("")
 
-    if risk_lookup:
-        tier_counts: dict[str, int] = {}
-        for entry in risk_lookup.values():
-            tier_counts[entry["risk_tier"]] = tier_counts.get(entry["risk_tier"], 0) + 1
-        elevated_repos = sorted(
-            name
-            for name, entry in risk_lookup.items()
-            if entry["risk_tier"] == "elevated"
-        )
+    if risk_posture:
+        tier_counts = risk_posture["tier_counts"]
+        elevated_repos = [entry["repo"] for entry in risk_posture["top_elevated"]]
         _w("### Risk Posture")
         _w("")
         _w(
@@ -2254,7 +2253,7 @@ def write_markdown_report(
             _w(
                 f"- What Would Count As Progress: {briefing.get('checkpoint_line', 'Use the next run or linked artifact to confirm whether the recommendation moved.')}"
             )
-        risk_entry = risk_lookup.get(m.name)
+        risk_entry = risk_for_repository(risk_lookup, m.name, m.full_name)
         if risk_entry and risk_entry.get("risk_tier"):
             _w("")
             risk_line = f"**Risk Tier:** {risk_entry['risk_tier']}"

@@ -171,7 +171,6 @@ def test_workbook_preserves_literal_report_text_and_summary_formulas(text):
 
 
 def test_demo_workbook_rejects_cross_input_repository_collision():
-    import pytest
 
     report = {
         "username": "example",
@@ -200,7 +199,6 @@ def test_repository_identity_validation_accepts_same_original():
 
 
 def test_repository_reference_collision_in_report_queue():
-    import pytest
     from github_repo_auditor.report_display import validate_repo_display_identities
 
     with pytest.raises(ValueError, match="identities collide"):

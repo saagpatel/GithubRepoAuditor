@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from collections import Counter
 from typing import Any
 
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
@@ -191,7 +192,10 @@ def _risk_projects(truth: dict):
             "risk_tier": str(risk.get("risk_tier") or "baseline"),
             "risk_summary": str(risk.get("risk_summary") or ""),
         }
-        yield name, str(identity.get("repo_full_name") or ""), entry
+        full_name = str(identity.get("repo_full_name") or "")
+        if full_name:
+            entry["repo_full_name"] = full_name
+        yield name, full_name, entry
 
 
 def build_risk_lookup(output_dir: Path | None) -> dict[str, RiskLookupEntry]:
@@ -204,7 +208,9 @@ def risk_lookup_from_snapshot(truth: dict) -> dict[str, RiskLookupEntry]:
     lookup: dict[str, RiskLookupEntry] = {}
     ambiguous: set[str] = set()
     for name, full_name, entry in _risk_projects(truth):
-        for alias in {name, full_name, full_name.rsplit("/", 1)[-1]} - {""}:
+        for alias in dict.fromkeys((name, full_name, full_name.rsplit("/", 1)[-1])):
+            if not alias or ("/" in alias and alias != full_name):
+                continue
             if alias in lookup:
                 ambiguous.add(alias)
             else:
@@ -212,15 +218,32 @@ def risk_lookup_from_snapshot(truth: dict) -> dict[str, RiskLookupEntry]:
     return {key: value for key, value in lookup.items() if key not in ambiguous}
 
 
+def risk_for_repository(
+    lookup: dict[str, RiskLookupEntry], name: str, full_name: str | None
+) -> RiskLookupEntry | None:
+    """Use a unique qualified identity, permitting unqualified legacy snapshots."""
+    if full_name:
+        qualified = lookup.get(full_name)
+        if qualified is not None and qualified.get("repo_full_name") == full_name:
+            return qualified
+    entry = lookup.get(name)
+    if full_name and entry and entry.get("repo_full_name"):
+        return None
+    return entry
+
+
 def risk_posture_from_snapshot(truth: dict) -> RiskPosture | dict[str, Any]:
     """Aggregate project records before indexing their potentially shared aliases."""
     tier_counts: dict[str, int] = {}
     top_elevated: list[TopElevatedEntry] = []
-    for name, _, entry in _risk_projects(truth):
+    projects = list(_risk_projects(truth))
+    display_counts = Counter(name for name, _, _ in projects)
+    for name, full_name, entry in projects:
         tier = entry["risk_tier"]
         tier_counts[tier] = tier_counts.get(tier, 0) + 1
         if tier == "elevated":
-            top_elevated.append({"repo": name, "risk_summary": entry["risk_summary"]})
+            label = full_name if full_name and display_counts[name] > 1 else name
+            top_elevated.append({"repo": label, "risk_summary": entry["risk_summary"]})
     if not tier_counts:
         return {}
     return {

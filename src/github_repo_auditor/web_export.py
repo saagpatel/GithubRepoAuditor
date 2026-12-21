@@ -12,6 +12,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
 
+from github_repo_auditor.report_contracts import RiskLookupEntry
 from github_repo_auditor.analyst_views import build_analyst_context
 from github_repo_auditor.report_enrichment import (
     build_follow_through_checkpoint,
@@ -50,6 +51,7 @@ from github_repo_auditor.report_enrichment import (
     build_repo_briefing,
     load_risk_snapshot,
     risk_lookup_from_snapshot,
+    risk_for_repository,
     risk_posture_from_snapshot,
     build_run_change_counts,
     build_run_change_summary,
@@ -102,9 +104,7 @@ def export_html_dashboard(
     collection: str | None = None,
 ) -> dict:
     """Generate interactive HTML dashboard. Returns {html_path}."""
-    # build_risk_lookup is the single source of truth for per-repo risk data; the
-    # aggregate posture is derived from it so the HTML export does not re-parse the
-    # truth snapshot itself.
+    # Read once, then count project records independently of display aliases.
     snapshot = load_risk_snapshot(output_dir)
     _risk_lookup = risk_lookup_from_snapshot(snapshot)
     _risk_posture = risk_posture_from_snapshot(snapshot)
@@ -138,7 +138,7 @@ def _render_html(
     portfolio_profile: str = "default",
     collection: str | None = None,
     risk_posture: dict | None = None,
-    risk_lookup: dict[str, dict[str, str]] | None = None,
+    risk_lookup: dict[str, RiskLookupEntry] | None = None,
 ) -> str:
     """Build the complete HTML string."""
     username = report_data.get("username", "unknown")
@@ -942,7 +942,7 @@ def _security_overview_section(report_data: dict) -> str:
 def _repo_table(
     analyst_context: dict,
     score_history: dict[str, list[float]] | None = None,
-    risk_lookup: dict[str, dict[str, str]] | None = None,
+    risk_lookup: dict[str, RiskLookupEntry] | None = None,
 ) -> str:
     rows = []
     for entry in analyst_context["ranked_audits"]:
@@ -989,8 +989,8 @@ def _repo_table(
             "anchor", f"repo-{escape(name.lower(), quote=True)}"
         )
         link = f'<a href="#{escape(repo_anchor, quote=True)}">{safe_name}</a>'
-        risk_key = m.get("full_name") or name
-        risk_tier = (risk_lookup or {}).get(risk_key, {}).get("risk_tier", "")
+        risk = risk_for_repository(risk_lookup or {}, name, m.get("full_name"))
+        risk_tier = risk["risk_tier"] if risk else ""
         risk_color = {
             "elevated": "#dc2626",
             "moderate": "#d97706",
