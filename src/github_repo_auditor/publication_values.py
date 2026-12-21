@@ -67,21 +67,24 @@ def _clock(value: object, *, decoding: bool) -> datetime | dict:
         _require(type(value) is datetime, "clock")
         tz = value.tzinfo
         _require(type(tz) is timezone or type(tz) is ZoneInfo, "timezone")
+        offset = value.utcoffset()
+        _require(type(offset) is timedelta, "clock offset")
+        local = value.replace(tzinfo=None)
+        try:
+            # Check the UTC range using only the validated native offset.
+            _ = local - offset
+        except OverflowError as exc:
+            raise ValueError("Invalid publication wire UTC clock range.") from exc
         if type(tz) is timezone:
             zone = {"kind": "fixed", "name": _text(value.tzname(), "zone name")}
         elif type(tz) is ZoneInfo and tz.key is not None:
             zone = {"kind": "zoneinfo", "key": _text(tz.key, "zone key", nonempty=True)}
         else:
             raise ValueError("Unsupported publication wire timezone.")
-        _require(value.utcoffset() is not None, "clock")
-        try:
-            value.astimezone(UTC)
-        except OverflowError as exc:
-            raise ValueError("Invalid publication wire UTC clock range.") from exc
         encoded = {
-            "local": value.replace(tzinfo=None).isoformat(),
+            "local": local.isoformat(),
             "fold": value.fold,
-            "offset_us": _offset_us(value.utcoffset()),
+            "offset_us": _offset_us(offset),
             "zone": zone,
         }
         # File-backed zones can carry arbitrary keys. Only emit a clock

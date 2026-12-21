@@ -179,3 +179,36 @@ def test_file_backed_zone_requires_resolvable_matching_offset(key):
         zone = ZoneInfo.from_file(source, key=key)
     with pytest.raises(ValueError):
         values._clock(datetime(2026, 1, 1, tzinfo=zone), decoding=False)
+
+
+def test_clock_rejects_offset_subclass_before_reading_components():
+    class UnsupportedOffset(timedelta):
+        @property
+        def seconds(self):
+            pytest.fail("Unsupported offset component was invoked")
+
+    zone = timezone(UnsupportedOffset(hours=1), "fixture")
+    with pytest.raises(ValueError, match="clock offset"):
+        values._clock(datetime(2026, 1, 1, tzinfo=zone), decoding=False)
+
+
+@pytest.mark.parametrize("limit, sign", [(datetime.min, 1), (datetime.max, -1)])
+def test_clock_requires_representable_utc_in_both_directions(limit, sign):
+    offset = timedelta(microseconds=sign)
+    zone = timezone(offset, "fixture")
+    with pytest.raises(ValueError, match="UTC clock range"):
+        values._clock(limit.replace(tzinfo=zone), decoding=False)
+    row = {
+        "local": limit.isoformat(),
+        "fold": 0,
+        "offset_us": sign,
+        "zone": {"kind": "fixed", "name": "fixture"},
+    }
+    with pytest.raises(ValueError, match="wire clock"):
+        values._clock(row, decoding=True)
+    valid = (limit + offset).replace(tzinfo=zone)
+    row["local"] = (limit + offset).isoformat()
+    assert values._clock(valid, decoding=False) == row
+    assert values._clock(row, decoding=True).astimezone(UTC) == limit.replace(
+        tzinfo=UTC
+    )
