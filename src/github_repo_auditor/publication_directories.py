@@ -37,7 +37,14 @@ class _Scoped:
 
 @dataclass
 class _Lifetime(_Scoped):
+    owner_pid: int
     active: bool = True
+
+    def require_active(self) -> None:
+        if not self.active or self.owner_pid != os.getpid():
+            raise ValueError(
+                "Publication directory scope has ended or belongs to another process."
+            )
 
 
 @dataclass(frozen=True)
@@ -45,28 +52,41 @@ class BoundDirectory(_Scoped):
     """An open directory, usable only inside its owning lock scope."""
 
     _fd: int = field(repr=False)
-    identity: tuple[int, int]
-    path: Path
-    _lifetime: _Lifetime = field(default_factory=_Lifetime, repr=False, compare=False)
+    _identity: tuple[int, int]
+    _path: Path
+    _lifetime: _Lifetime = field(repr=False, compare=False)
 
     @property
     def fd(self) -> int:
-        if not self._lifetime.active:
-            raise ValueError("Publication directory scope has ended.")
+        self._lifetime.require_active()
         return self._fd
+
+    @property
+    def identity(self) -> tuple[int, int]:
+        self._lifetime.require_active()
+        return self._identity
+
+    @property
+    def path(self) -> Path:
+        self._lifetime.require_active()
+        return self._path
 
 
 class PublicationDirectories(_Scoped):
     """Resolve previously bound path spellings without reopening them."""
 
-    def __init__(self, bindings: dict[Path, BoundDirectory], recovery: Path):
+    def __init__(
+        self, bindings: dict[Path, BoundDirectory], recovery: Path, lifetime: _Lifetime
+    ):
+        lifetime.require_active()
+        if any(bound._lifetime is not lifetime for bound in bindings.values()):
+            raise ValueError("Publication bindings belong to a different scope.")
         self._bindings = bindings
         self._recovery = recovery
-        self._active = True
+        self._lifetime = lifetime
 
     def directory(self, path: Path) -> BoundDirectory:
-        if not self._active:
-            raise ValueError("Publication directory scope has ended.")
+        self._lifetime.require_active()
         try:
             return self._bindings[path]
         except KeyError:
@@ -74,8 +94,7 @@ class PublicationDirectories(_Scoped):
 
     @property
     def all(self) -> tuple[BoundDirectory, ...]:
-        if not self._active:
-            raise ValueError("Publication directory scope has ended.")
+        self._lifetime.require_active()
         return tuple(self._bindings.values())
 
     @property
@@ -85,7 +104,7 @@ class PublicationDirectories(_Scoped):
 
 @contextmanager
 def _bind_directory(
-    path: Path, cwd_fd: int | None, cwd: Path | None
+    path: Path, cwd_fd: int | None, cwd: Path | None, lifetime: _Lifetime
 ) -> Iterator[BoundDirectory]:
     """Own one spelling, including cleanup when identity verification fails."""
     label = path
@@ -102,11 +121,7 @@ def _bind_directory(
         if (named.st_dev, named.st_ino) != identity:
             raise OSError("Publication directory changed while binding.")
         # A bind mount may share an inode but have distinct permissions.
-        bound = BoundDirectory(fd, identity, resolved)
-        try:
-            yield bound
-        finally:
-            bound._lifetime.active = False
+        yield BoundDirectory(fd, identity, resolved, lifetime)
     finally:
         os.close(fd)
 
@@ -116,6 +131,7 @@ def locked_publication_directories(
     paths: Iterable[Path], *, recovery_directory: Path
 ) -> Iterator[PublicationDirectories]:
     """Bind each spelling and lock each directory identity once, in order."""
+    lifetime = _Lifetime(os.getpid())
     cwd_fd = None
     try:
         # Capture before consuming paths. Absolute inputs do not require a cwd.
@@ -138,24 +154,37 @@ def locked_publication_directories(
                 try:
                     if not path.is_absolute() and cwd_error is not None:
                         raise cwd_error
-                    bound = opened.enter_context(_bind_directory(path, cwd_fd, cwd))
+                    bound = opened.enter_context(
+                        _bind_directory(path, cwd_fd, cwd, lifetime)
+                    )
                     bindings[path] = bound
                     by_identity.setdefault(bound.identity, bound)
                 except OSError as exc:
                     raise PublicationDirectoryError(path, exc) from exc
             with ExitStack() as locks:
-                for identity in sorted(by_identity):
-                    bound = by_identity[identity]
-                    try:
-                        fcntl.flock(bound.fd, fcntl.LOCK_EX)
-                    except OSError as exc:
-                        raise PublicationDirectoryError(bound.path, exc) from exc
-                    locks.callback(fcntl.flock, bound.fd, fcntl.LOCK_UN)
-                directories = PublicationDirectories(bindings, recovery_directory)
                 try:
+                    for identity in sorted(by_identity):
+                        bound = by_identity[identity]
+                        fd = bound.fd
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX)
+                        except OSError as exc:
+                            raise PublicationDirectoryError(bound.path, exc) from exc
+                        locks.callback(_unlock_in_owner, fd, lifetime.owner_pid)
+                    directories = PublicationDirectories(
+                        bindings, recovery_directory, lifetime
+                    )
                     yield directories
                 finally:
-                    directories._active = False
+                    # Borrowed bindings expire before the first unlock callback.
+                    lifetime.active = False
     finally:
+        lifetime.active = False
         if cwd_fd is not None:
             os.close(cwd_fd)
+
+
+def _unlock_in_owner(fd: int, owner_pid: int) -> None:
+    """A forked child must not unlock the parent's open file description."""
+    if os.getpid() == owner_pid:
+        fcntl.flock(fd, fcntl.LOCK_UN)

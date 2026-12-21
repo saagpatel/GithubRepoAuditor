@@ -3,6 +3,9 @@
 import fcntl
 import errno
 import os
+import subprocess
+import sys
+import textwrap
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -334,3 +337,89 @@ def test_borrowed_directory_lifetime_cannot_be_copied(tmp_path):
                 _ = expired.fd
         with pytest.raises(ValueError, match="scope has ended"):
             _ = scope.all
+
+
+def test_public_values_cannot_reconstruct_a_binding(tmp_path):
+    with locking.locked_publication_directories(
+        [], recovery_directory=tmp_path
+    ) as scope:
+        bound = scope.recovery
+        with pytest.raises(TypeError):
+            locking.BoundDirectory(bound.fd, bound.identity, bound.path)
+
+
+def test_retained_bindings_expire_before_first_unlock(tmp_path, monkeypatch):
+    original = fcntl.flock
+    observed = []
+
+    def check_unlock(fd, operation):
+        if operation == fcntl.LOCK_UN:
+            observed.append(fd)
+            for binding in bindings:
+                for attribute in ("fd", "identity", "path"):
+                    with pytest.raises(ValueError, match="scope has ended"):
+                        getattr(binding, attribute)
+            with pytest.raises(ValueError, match="scope has ended"):
+                _ = scope.all
+        return original(fd, operation)
+
+    monkeypatch.setattr(locking.fcntl, "flock", check_unlock)
+    child = tmp_path / "child"
+    child.mkdir()
+    with locking.locked_publication_directories(
+        [child], recovery_directory=tmp_path
+    ) as scope:
+        bindings = scope.all
+    assert len(observed) == 2
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is unavailable")
+def test_forked_child_cannot_use_or_unlock_parent_scope(tmp_path):
+    script = textwrap.dedent(
+        """
+        import fcntl, os, signal, sys
+        from pathlib import Path
+        from github_repo_auditor.publication_directories import locked_publication_directories
+
+        signal.alarm(6)
+        path = Path(sys.argv[1])
+        with locked_publication_directories([], recovery_directory=path) as scope:
+            binding = scope.recovery
+            pid = os.fork()
+            if pid == 0:
+                signal.alarm(5)
+                for access in (lambda: scope.recovery, lambda: scope.all,
+                               lambda: binding.fd, lambda: binding.identity,
+                               lambda: binding.path):
+                    try:
+                        access()
+                    except ValueError:
+                        continue
+                    raise AssertionError('inherited binding was usable')
+            else:
+                _, status = os.waitpid(pid, 0)
+                assert os.waitstatus_to_exitcode(status) == 0, status
+                contender = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError('child released parent lock')
+        if pid == 0:
+            os._exit(0)
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(contender, fcntl.LOCK_UN)
+        os.close(contender)
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(locking.__file__).resolve().parents[1])
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
