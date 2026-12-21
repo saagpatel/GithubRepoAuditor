@@ -296,7 +296,7 @@ def _unavailable_report(exc: OSError) -> bool:
 
 
 def _report_stat(path: Path) -> os.stat_result | None:
-    """Inspect a catalog path once. Unresolvable entries have no identity."""
+    """Capture a path identity, treating unresolvable entries as unavailable."""
     try:
         return path.stat()
     except ValueError:
@@ -307,18 +307,40 @@ def _report_stat(path: Path) -> os.stat_result | None:
         raise
 
 
-def _readable_report(path: Path, expected: os.stat_result) -> bool:
+def _readable_report(
+    path: Path, expected: os.stat_result, current_path: Path | None
+) -> bool:
     """Probe ordinary read access without trusting a stat-only permission check."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
-        if _unavailable_report(exc):
+        if _unavailable_report(exc) or exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}:
             return False
+        if exc.errno == errno.ENXIO:
+            # A different kind of entry can replace the file before open.
+            # Preserve the error when it belongs to the original regular file.
+            named = _report_stat(path)
+            if (
+                named is None
+                or not stat.S_ISREG(named.st_mode)
+                or not os.path.samestat(named, expected)
+            ):
+                return False
         raise
     try:
         actual = os.fstat(fd)
-        return stat.S_ISREG(actual.st_mode) and os.path.samestat(actual, expected)
+        if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(actual, expected):
+            return False
+        # Recheck both names with the candidate still open. A symlink or a
+        # path through ".." can follow a new current file after replacement.
+        # Lexically collapsing ".." could conflate unrelated symlink targets.
+        if current_path is not None:
+            latest = _report_stat(current_path)
+            if latest is not None and os.path.samestat(actual, latest):
+                return False
+        named = _report_stat(path)
+        return named is not None and os.path.samestat(actual, named)
     finally:
         os.close(fd)
 
@@ -329,18 +351,23 @@ def load_previous_report_path(
     catalog = load_run_catalog(output_dir, username)
     if not catalog:
         return None
+    # File identity excludes aliases. The spelling also excludes the current
+    # location if its file is replaced, without folding distinct Windows names.
+    current_name = str(current_report_path.absolute()) if current_report_path else None
     current = _report_stat(current_report_path) if current_report_path else None
     for entry in catalog:
         report_path = entry.get("report_path")
         if not report_path:
             continue
         path = Path(report_path)
+        if current_name is not None and str(path.absolute()) == current_name:
+            continue
         candidate = _report_stat(path)
         if candidate is None or not stat.S_ISREG(candidate.st_mode):
             continue
         if current is not None and os.path.samestat(candidate, current):
             continue
-        if _readable_report(path, candidate):
+        if _readable_report(path, candidate, current_report_path):
             return path
     return None
 

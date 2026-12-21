@@ -17,7 +17,7 @@ def test_existing_warehouse_paths_keep_their_original_base(tmp_path):
         assert warehouse_report_path(tmp_path, str(path)) == path
 
 
-def test_previous_demo_compares_file_identity_once(tmp_path, monkeypatch):
+def test_previous_demo_verifies_case_sensitive_file_identity(tmp_path, monkeypatch):
     from pathlib import PureWindowsPath
 
     from github_repo_auditor import analyst_views
@@ -36,6 +36,9 @@ def test_previous_demo_compares_file_identity_once(tmp_path, monkeypatch):
     calls = []
 
     class CaseSensitiveVolume(PureWindowsPath):
+        def absolute(self):
+            return PureWindowsPath("C:/fixtures") / self
+
         def __fspath__(self):
             # Route the read probe to the real file used for this identity.
             return os.fspath(second if self.parent.name == "run" else first)
@@ -61,7 +64,8 @@ def test_previous_demo_compares_file_identity_once(tmp_path, monkeypatch):
         current = CaseSensitiveVolume(name, "demo-report.json")
         previous = analyst_views.load_previous_report_path(tmp_path, "user", current)
         assert previous is not None and previous.parent.name == expected
-        assert calls == [name, "gone", "alias"] + (["run"] if name == "Run" else [])
+        probes = [name, "gone", "alias"] + (["run"] if name == "Run" else [])
+        assert calls == probes + [name, expected]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX fixture")
@@ -165,3 +169,79 @@ def test_read_access_is_checked_after_stat(tmp_path, monkeypatch, failure):
         with pytest.raises(OSError) as closed:
             os.fstat(fd)
         assert closed.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize("spelling", ["exact", "parent", "symlink"])
+def test_current_path_is_excluded_even_when_the_file_changes(
+    tmp_path, monkeypatch, spelling
+):
+    from github_repo_auditor import analyst_views
+
+    current = tmp_path / "latest.json"
+    pending = tmp_path / "pending.json"
+    older = tmp_path / "older.json"
+    for path in (current, pending, older):
+        path.write_text(path.name)
+    monkeypatch.chdir(tmp_path)
+    alias = Path("latest.json")
+    if spelling == "parent":
+        (tmp_path / "nested").mkdir()
+        alias = Path("nested/../latest.json")
+    elif spelling == "symlink":
+        if os.name != "posix":
+            pytest.skip("POSIX symlink fixture")
+        alias = Path("linked.json")
+        alias.symlink_to(current)
+    rows = [{"report_path": str(alias)}, {"report_path": str(older)}]
+    monkeypatch.setattr(analyst_views, "load_run_catalog", lambda *_: rows)
+    initial_stat = Path.stat
+    replaced = False
+
+    def replace_after_stat(path, *args, **kwargs):
+        nonlocal replaced
+        info = initial_stat(path, *args, **kwargs)
+        if not replaced and path == current:
+            replaced = True
+            pending.replace(current)
+        return info
+
+    monkeypatch.setattr(Path, "stat", replace_after_stat)
+    assert analyst_views.load_previous_report_path(tmp_path, "user", current) == older
+    assert replaced
+
+
+@pytest.mark.parametrize(
+    "condition", ["busy", "gone", "changed", "directory", "unchanged"]
+)
+def test_blocked_or_changed_report_open(tmp_path, monkeypatch, condition):
+    import errno
+    from github_repo_auditor import analyst_views
+
+    first = tmp_path / "first"
+    older = tmp_path / "older"
+    first.write_bytes(b"report")
+    older.write_bytes(b"prior")
+    rows = [{"report_path": str(item)} for item in (first, older)]
+    monkeypatch.setattr(analyst_views, "load_run_catalog", lambda *_: rows)
+    original = os.open
+
+    def cannot_open(path, flags, *args, **kwargs):
+        if path != first:
+            return original(path, flags, *args, **kwargs)
+        if condition == "busy":
+            raise BlockingIOError(errno.EWOULDBLOCK, "busy")
+        if condition != "unchanged":
+            first.rename(tmp_path / "saved")
+            if condition == "changed":
+                first.write_bytes(b"substitute")
+            if condition == "directory":
+                first.mkdir()
+        raise OSError(errno.ENXIO, "cannot open")
+
+    monkeypatch.setattr(os, "open", cannot_open)
+    if condition == "unchanged":
+        with pytest.raises(OSError) as caught:
+            analyst_views.load_previous_report_path(tmp_path, "user")
+        assert caught.value.errno == errno.ENXIO
+    else:
+        assert analyst_views.load_previous_report_path(tmp_path, "user") == older
