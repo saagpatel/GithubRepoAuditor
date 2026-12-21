@@ -49,8 +49,6 @@ def _main():
     if magic != _MAGIC or size > _LIMIT:
         raise RuntimeError("Invalid publication request.")
     payload = read_exact(size)
-    if os.read(0, 1):
-        raise RuntimeError("Invalid publication request.")
 
     # require_worker checks this attribute on the active entry module.
     sys.modules[__name__]._PUBLICATION_OWNER_PID = os.getpid()

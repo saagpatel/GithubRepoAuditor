@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import select
 import stat
 import struct
 import subprocess
 import sys
 import sysconfig
+import time
 
 _LIMIT = 64 * 1024 * 1024
 _HEADER = struct.Struct(">8sQ")
@@ -57,6 +59,107 @@ def require_worker() -> None:
         raise RuntimeError("Publication requires its isolated worker.")
 
 
+def _exchange(process: subprocess.Popen, payload: bytes) -> bytes:
+    """Exchange one bounded frame without relying on pipe EOF after a fork."""
+    assert process.stdin is not None and process.stdout is not None
+    incoming = process.stdout.fileno()
+    outgoing = process.stdin.fileno()
+    os.set_blocking(incoming, False)
+    os.set_blocking(outgoing, False)
+    parts = [memoryview(_HEADER.pack(_MAGIC, len(payload))), memoryview(payload)]
+    part = 0
+    header = bytearray()
+    body = bytearray()
+    size = None
+    complete_at = None
+    while True:
+        while part < len(parts) and not parts[part]:
+            part += 1
+        if part == len(parts) and not process.stdin.closed:
+            process.stdin.close()
+
+        status = process.poll()
+        if status is not None:
+            # Pipes can remain open in an unrelated fork child. Consume only
+            # currently available bytes, then decide using the worker status.
+            readable, writable, _ = select.select(
+                [incoming], [] if process.stdin.closed else [outgoing], [], 0
+            )
+            if not readable:
+                if (
+                    status != 0
+                    or size is None
+                    or len(body) != size
+                    or part != len(parts)
+                ):
+                    raise RuntimeError("Publication worker outcome is unknown.")
+                return bytes(body)
+        else:
+            if complete_at is not None and time.monotonic() - complete_at > 5:
+                raise RuntimeError("Publication worker outcome is unknown.")
+            readable, writable, _ = select.select(
+                [incoming], [] if process.stdin.closed else [outgoing], [], 0.1
+            )
+
+        if writable:
+            try:
+                count = os.write(outgoing, parts[part][: 1024 * 1024])
+            except BlockingIOError:
+                count = 0
+            if count:
+                parts[part] = parts[part][count:]
+        if readable:
+            if len(header) < _HEADER.size:
+                amount = _HEADER.size - len(header)
+            elif size is not None and len(body) < size:
+                amount = min(size - len(body), 1024 * 1024)
+            else:
+                amount = 1
+            try:
+                chunk = os.read(incoming, amount)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                if size is None or len(body) != size or part != len(parts):
+                    raise RuntimeError("Publication worker outcome is unknown.")
+                try:
+                    status = process.wait(timeout=5)
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(
+                        "Publication worker outcome is unknown."
+                    ) from exc
+                if status != 0:
+                    raise RuntimeError("Publication worker outcome is unknown.")
+                return bytes(body)
+            if len(header) < _HEADER.size:
+                header.extend(chunk)
+                if len(header) == _HEADER.size:
+                    magic, size = _HEADER.unpack(header)
+                    if magic != _MAGIC or size > _LIMIT:
+                        raise RuntimeError("Publication worker outcome is unknown.")
+            elif size is not None and len(body) < size:
+                body.extend(chunk)
+            else:
+                raise RuntimeError("Publication worker outcome is unknown.")
+            if size is not None and len(body) == size and complete_at is None:
+                complete_at = time.monotonic()
+
+
+def _reap(process: subprocess.Popen) -> None:
+    """Close our pipes and ensure the worker cannot outlive a failed exchange."""
+    if process.stdin is not None:
+        process.stdin.close()
+    if process.stdout is not None:
+        process.stdout.close()
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
 def invoke(payload: bytes) -> bytes:
     """Run one transaction. Any transport failure leaves its outcome unknown."""
     if not isinstance(payload, bytes) or len(payload) > _LIMIT:
@@ -91,13 +194,11 @@ def invoke(payload: bytes) -> bytes:
             stderr=subprocess.DEVNULL,
             close_fds=True,
             env=env,
+            bufsize=0,
         )
-        response, _ = process.communicate(_HEADER.pack(_MAGIC, len(payload)) + payload)
-        if process.returncode != 0 or len(response) < _HEADER.size:
-            raise RuntimeError("Publication worker outcome is unknown.")
-        magic, size = _HEADER.unpack_from(response)
-        if magic != _MAGIC or size > _LIMIT or len(response) != _HEADER.size + size:
-            raise RuntimeError("Publication worker outcome is unknown.")
-        return response[_HEADER.size :]
+        try:
+            return _exchange(process, payload)
+        finally:
+            _reap(process)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise RuntimeError("Publication worker outcome is unknown.") from exc

@@ -18,7 +18,11 @@ def package(tmp_path):
     package = tmp_path / "src" / "github_repo_auditor"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("")
-    for name in ("publication_worker.py", "_publication_bootstrap.py"):
+    for name in (
+        "publication_worker.py",
+        "_publication_bootstrap.py",
+        "publication_directories.py",
+    ):
         shutil.copyfile(source / name, package / name)
     return package
 
@@ -82,15 +86,22 @@ def test_isolation_and_fork_guard(package, tmp_path):
 
 def test_lost_response_is_unknown_and_never_retried(package, tmp_path):
     count = tmp_path / "calls"
+    directory = tmp_path / "output"
+    directory.mkdir()
     (package / "publication_transaction.py").write_text(
         "import os\nfrom pathlib import Path\n"
+        "from .publication_directories import locked_publication_directories\n"
         "def transact(payload):\n"
-        f"    with Path({str(count)!r}).open('ab') as f: f.write(b'x')\n"
-        "    os._exit(3)\n"
+        f"    with locked_publication_directories([Path({str(directory)!r})], "
+        f"recovery_directory=Path({str(directory)!r})):\n"
+        f"        with Path({str(count)!r}).open('ab') as f: f.write(b'x')\n"
+        "        os._exit(3)\n"
     )
     _run(
         package,
-        """
+        f"""
+        import fcntl
+        import os
         from github_repo_auditor.publication_worker import invoke
         try:
             invoke(b"private")
@@ -99,9 +110,82 @@ def test_lost_response_is_unknown_and_never_retried(package, tmp_path):
             assert "private" not in str(error)
         else:
             raise AssertionError("expected unknown")
+        fd = os.open({str(directory)!r}, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
         """,
     )
     assert count.read_bytes() == b"x"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "struct.pack('>8sQ', b'PUBTXN01', 64 * 1024 * 1024 + 1)",
+        "struct.pack('>8sQ', b'BADMAGIC', 0)",
+        "struct.pack('>8sQ', b'PUBTXN01', 1) + b'xextra'",
+    ],
+)
+def test_invalid_response_is_bounded_and_worker_reaped(monkeypatch, response):
+    from github_repo_auditor import publication_worker as worker
+
+    real_popen = subprocess.Popen
+    processes = []
+
+    def fake_worker(*args, **kwargs):
+        script = f"import os, struct, time; os.write(1, {response}); time.sleep(30)"
+        process = real_popen([sys.executable, "-I", "-S", "-c", script], **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(worker.subprocess, "Popen", fake_worker)
+    with pytest.raises(RuntimeError, match="outcome is unknown"):
+        worker.invoke(b"x" * (1024 * 1024))
+    assert len(processes) == 1
+    assert processes[0].poll() is not None
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_complete_request_does_not_wait_for_inherited_writer(package):
+    (package / "publication_transaction.py").write_text(
+        "def transact(payload): return payload[::-1]\n"
+    )
+    _run(
+        package,
+        """
+        import os
+        import signal
+        from github_repo_auditor import publication_worker as worker
+
+        real_popen = worker.subprocess.Popen
+        read_end, write_end = os.pipe()
+        children = []
+
+        def spawn_and_fork(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            child = os.fork()
+            if child == 0:
+                signal.alarm(10)
+                os.close(write_end)
+                os.read(read_end, 1)
+                os._exit(0)
+            children.append(child)
+            return process
+
+        worker.subprocess.Popen = spawn_and_fork
+        try:
+            assert worker.invoke(b"request" * 100000) == b"tseuqer" * 100000
+            assert os.waitpid(children[0], os.WNOHANG) == (0, 0)
+        finally:
+            os.write(write_end, b"x")
+            os.close(write_end)
+            os.close(read_end)
+            for child in children:
+                os.waitpid(child, 0)
+        """,
+    )
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
