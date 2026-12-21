@@ -15,6 +15,7 @@ from github_repo_auditor.operator_control_center_artifacts import (
     write_control_center_artifacts,
 )
 from github_repo_auditor.report_state import report_artifact_datetime
+from github_repo_auditor.report_display import report_display_date
 from github_repo_auditor.reporter import (
     write_json_report,
     write_markdown_report,
@@ -33,6 +34,7 @@ def refresh_shared_artifacts_from_report(
     *,
     diff_dict: dict | None = None,
 ) -> dict[str, Path]:
+    output_dir.mkdir(parents=True, exist_ok=True)
     approval_json, approval_md, _payload = write_approval_center_artifacts(
         report, output_dir, approval_view=getattr(args, "approval_view", "all")
     )
@@ -45,7 +47,7 @@ def refresh_shared_artifacts_from_report(
     export_excel(
         json_path,
         output_dir
-        / f"audit-dashboard-{report.username}-{report.generated_at.strftime('%Y-%m-%d')}.xlsx",
+        / f"audit-dashboard-{report.username}-{report_display_date(report.serialized_generated_at)}.xlsx",
         trend_data=trend_data,
         diff_data=diff_dict,
         score_history=score_history,

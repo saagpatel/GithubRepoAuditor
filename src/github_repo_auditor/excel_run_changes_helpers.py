@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from github_repo_auditor.report_display import report_display_date
 from github_repo_auditor.report_enrichment import (
     build_run_change_counts,
     build_run_change_summary,
@@ -18,8 +19,8 @@ def build_run_changes_content(
     counts = build_run_change_counts(diff_data)
     summary = data.get("run_change_summary") or build_run_change_summary(diff_data)
     comparison_window = (
-        f"{(diff_data or {}).get('previous_date', '')[:10]} -> "
-        f"{(diff_data or {}).get('current_date', data.get('generated_at', ''))[:10]}"
+        f"{report_display_date((diff_data or {}).get('previous_date'))} -> "
+        f"{report_display_date((diff_data or {}).get('current_date', data.get('generated_at')))}"
         if diff_data
         else no_baseline_summary()
     )

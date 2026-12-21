@@ -10082,3 +10082,107 @@ def test_saved_artifact_time_handles_invalid_clock_and_filename():
         Path("audit-report-zzzzzzzzzz.json"), "invalid"
     )
     assert display.tzinfo is not None
+
+
+@pytest.mark.parametrize("clock_kind", ["missing", "integer", "control-character"])
+def test_shared_refresh_keeps_untrusted_clock_and_warnings(
+    tmp_path, receipt_backed_truth, monkeypatch, clock_kind
+):
+    from types import SimpleNamespace
+
+    from openpyxl import load_workbook
+
+    import github_repo_auditor.control_center_report_state as report_state
+    import github_repo_auditor.report_shared_artifacts as artifacts
+
+    _, now = receipt_backed_truth
+    clock = (now - timedelta(hours=1)).isoformat()
+    if clock_kind == "integer":
+        clock = 42
+    elif clock_kind == "control-character":
+        clock = clock.replace("T", "\0T")
+    report = _make_report(
+        generated_at=clock,
+        audits=[
+            {
+                "metadata": {
+                    **_repo_audit()["metadata"],
+                    "private": False,
+                    "fork": False,
+                    "archived": False,
+                    "created_at": now.isoformat(),
+                    "updated_at": now.isoformat(),
+                }
+            }
+        ],
+        material_changes=[
+            {
+                "change_key": "security-1",
+                "change_type": "security-change",
+                "repo_name": "RepoC",
+                "severity": 1.0,
+                "title": "RepoC security posture changed",
+                "summary": "Security changed.",
+                "recommended_next_step": "Review security.",
+            }
+        ],
+        review_targets=[
+            {"repo": "RepoC", "reason": "security_posture changed.", "severity": 1.0}
+        ],
+    )
+    if clock_kind == "missing":
+        report.pop("generated_at")
+        clock = None
+    (tmp_path / "audit-report-2026-08-04.json").write_text(json.dumps(report))
+    catalog, scorecards = tmp_path / "catalog.yaml", tmp_path / "scorecards.yaml"
+    catalog.write_text("repos: {}\n")
+    scorecards.write_text("scorecards: {}\n")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(operator_control_center, "datetime", Clock)
+    monkeypatch.setattr(report_state, "find_previous", lambda _: None)
+    monkeypatch.setattr(artifacts, "load_trend_data", lambda: [])
+    monkeypatch.setattr(artifacts, "load_repo_score_history", lambda: {})
+    args = SimpleNamespace(
+        portfolio_profile="default",
+        collection=None,
+        triage_view="all",
+        portfolio_truth_security_max_age_hours=24,
+        catalog=catalog,
+        scorecards=scorecards,
+        excel_mode="standard",
+    )
+    _, diff, reopened = report_state.refresh_latest_report_state(tmp_path, args)
+    output = tmp_path / "shared"
+    paths = artifacts.refresh_shared_artifacts_from_report(
+        reopened, output, args, diff_dict=diff or None
+    )
+    assert all(path.exists() for path in paths.values())
+    assert json.loads(paths["json_path"].read_text())["generated_at"] == clock
+    assert (
+        json.loads((output / "raw_metadata.json").read_text())["generated_at"] == clock
+    )
+    titles = {item["title"] for item in reopened.operator_queue}
+    assert "RepoC security posture changed" in titles
+    assert "Review RepoC" in titles
+    saved = json.loads(paths["json_path"].read_text())
+    titles = {
+        item["title"]
+        for item in build_operator_snapshot(saved, output_dir=tmp_path)[
+            "operator_queue"
+        ]
+    }
+    assert "RepoC security posture changed" in titles
+    workbook_path = next(output.glob("audit-dashboard-*.xlsx"))
+    workbook = load_workbook(workbook_path, read_only=True)
+    try:
+        assert "unknown-date" in str(workbook["Dashboard"]["A2"].value) or (
+            clock_kind == "control-character"
+            and now.date().isoformat() in str(workbook["Dashboard"]["A2"].value)
+        )
+    finally:
+        workbook.close()

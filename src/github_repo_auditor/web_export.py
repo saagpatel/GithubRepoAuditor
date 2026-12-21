@@ -7,12 +7,12 @@ No external dependencies — works offline, shareable as one file.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
 
 from github_repo_auditor.analyst_views import build_analyst_context
+from github_repo_auditor.report_display import report_display_date
 from github_repo_auditor.report_enrichment import (
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
@@ -135,9 +135,7 @@ def export_html_dashboard(
         risk_lookup=_risk_lookup,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    date = report_data.get("generated_at", "")[:10] or datetime.now(
-        timezone.utc
-    ).strftime("%Y-%m-%d")
+    date = report_display_date(report_data.get("generated_at"))
     username = report_data.get("username", "unknown")
     html_path = output_dir / f"dashboard-{username}-{date}.html"
     html_path.write_text(html)
@@ -157,7 +155,7 @@ def _render_html(
 ) -> str:
     """Build the complete HTML string."""
     username = report_data.get("username", "unknown")
-    date = report_data.get("generated_at", "")[:10]
+    date = report_display_date(report_data.get("generated_at"))
     repos_audited = report_data.get("repos_audited", 0)
     grade = report_data.get("portfolio_grade", "F")
     analyst_context = build_analyst_context(

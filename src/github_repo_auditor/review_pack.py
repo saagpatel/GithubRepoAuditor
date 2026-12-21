@@ -4,6 +4,7 @@ from pathlib import Path
 
 from github_repo_auditor.analyst_views import build_analyst_context
 from github_repo_auditor.report_enrichment import build_weekly_review_pack
+from github_repo_auditor.report_display import report_display_date
 from github_repo_auditor.terminology import ACTION_SYNC_CANONICAL_LABELS
 
 
@@ -51,7 +52,7 @@ def export_review_pack(
         collection_name=collection,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    date = report_data.get("generated_at", "")[:10]
+    date = report_display_date(report_data.get("generated_at"))
     username = report_data.get("username", "unknown")
     review_pack_path = output_dir / f"review-pack-{username}-{date}.md"
 
@@ -65,7 +66,7 @@ def export_review_pack(
     _w("")
     _w(f"*Profile:* {context['profile_name']}  ")
     _w(f"*Collection:* {context['collection_name'] or 'all'}  ")
-    _w(f"*Generated:* {report_data.get('generated_at', '')[:10]}")
+    _w(f"*Generated:* {date}")
     _w("")
 
     _w("## Weekly Review Pack")

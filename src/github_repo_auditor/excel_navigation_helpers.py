@@ -1,6 +1,8 @@
 from openpyxl import Workbook
 from openpyxl.worksheet.hyperlink import Hyperlink
 
+from github_repo_auditor.report_display import report_display_date
+
 from github_repo_auditor.excel_detail_helpers import set_internal_hyperlink
 from github_repo_auditor.excel_operator_follow_through_helpers import (
     operator_follow_through_details,
@@ -99,7 +101,7 @@ def build_navigation(
     ws.merge_cells("A2:G2")
     ws[
         "A2"
-    ].value = f"Last updated: {data['generated_at'][:10]} | {data['repos_audited']} repos | Grade: {data.get('portfolio_grade', '?')}"
+    ].value = f"Last updated: {report_display_date(data.get('generated_at'))} | {data['repos_audited']} repos | Grade: {data.get('portfolio_grade', '?')}"
     ws["A2"].font = SUBTITLE_FONT
     ws["A2"].alignment = CENTER
     write_instruction_banner(

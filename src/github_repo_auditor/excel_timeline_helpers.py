@@ -1,3 +1,5 @@
+from github_repo_auditor.report_display import report_display_date
+
 from github_repo_auditor.excel_template import TREND_HISTORY_WINDOW
 
 
@@ -24,7 +26,7 @@ def extend_portfolio_trend_with_current(
 ) -> list[dict]:
     trends = [dict(item) for item in (trend_data or [])]
     current = {
-        "date": data.get("generated_at", "")[:10],
+        "date": report_display_date(data.get("generated_at")),
         "average_score": data.get("average_score", 0.0),
         "repos_audited": data.get("repos_audited", 0),
         "tier_distribution": data.get("tier_distribution", {}),
