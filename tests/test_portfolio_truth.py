@@ -3039,7 +3039,9 @@ def test_unattested_zero_counts_cannot_clear_operator_security_posture(
     assert project["security"]["secret_scanning_open"] == 0
     validate_truth_snapshot(_snapshot_from_payload(payload))
     (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(payload))
-    assert "Alpha" not in _latest_truth_cleared_security_repos(tmp_path)
+    assert "Alpha" not in _latest_truth_cleared_security_repos(
+        tmp_path, evaluation_time=datetime.fromisoformat(payload["generated_at"])
+    )
 
 
 @pytest.mark.parametrize("git_repository", [False, True])
