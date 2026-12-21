@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,12 +56,29 @@ def _load_manifest(path: Path) -> dict[str, Any]:
     return data
 
 
-def _resolve_artifact_path(manifest_path: Path, artifact_path: str) -> Path:
+def _resolve_artifact_path(
+    manifest_path: Path, artifact_path: str, demo_dir: Path | None = None
+) -> Path:
     candidate = Path(artifact_path)
-    return candidate if candidate.is_absolute() else manifest_path.parent / candidate
+    resolved = (
+        candidate if candidate.is_absolute() else manifest_path.parent / candidate
+    )
+    if demo_dir is not None:
+        # Match the declared demo output lexically. Other package evidence
+        # remains anchored to the manifest, and missing outputs never fall back.
+        declared = Path(os.path.abspath(resolved))
+        try:
+            relative = declared.relative_to(_PROJECT_ROOT / "output" / "demo")
+        except ValueError:
+            pass
+        else:
+            return demo_dir / relative
+    return resolved
 
 
-def _truth_artifacts(manifest_path: Path, artifacts: Any) -> list[tuple[str, Path]]:
+def _truth_artifacts(
+    manifest_path: Path, artifacts: Any, demo_dir: Path | None = None
+) -> list[tuple[str, Path]]:
     """Portfolio-truth snapshots this package publishes as local evidence."""
     found: list[tuple[str, Path]] = []
     if not isinstance(artifacts, list):
@@ -71,7 +89,7 @@ def _truth_artifacts(manifest_path: Path, artifacts: Any) -> list[tuple[str, Pat
         artifact_path = artifact.get("path")
         if not isinstance(artifact_path, str):
             continue
-        resolved = _resolve_artifact_path(manifest_path, artifact_path)
+        resolved = _resolve_artifact_path(manifest_path, artifact_path, demo_dir)
         if (
             resolved.name.startswith(TRUTH_ARTIFACT_PREFIX)
             and resolved.suffix == ".json"
@@ -90,7 +108,9 @@ def _age_hours(generated_at: str, now: datetime) -> float | None:
     return (now - parsed).total_seconds() / 3600
 
 
-def validate_truth_currency(manifest: dict[str, Any], path: Path) -> list[str]:
+def validate_truth_currency(
+    manifest: dict[str, Any], path: Path, demo_dir: Path | None = None
+) -> list[str]:
     """Refuse a proof package whose published truth no longer demonstrates the app.
 
     Structural validity is not enough for a demo lane: a package can be perfectly
@@ -98,7 +118,7 @@ def validate_truth_currency(manifest: dict[str, Any], path: Path) -> list[str]:
     the consumer already renders as stale. Both are silent failures at screenshot
     time, so they are hard errors here.
     """
-    truth_artifacts = _truth_artifacts(path, manifest.get("artifacts"))
+    truth_artifacts = _truth_artifacts(path, manifest.get("artifacts"), demo_dir)
     if not truth_artifacts:
         return []
 
@@ -159,8 +179,10 @@ def validate_truth_currency(manifest: dict[str, Any], path: Path) -> list[str]:
     return errors
 
 
-def validate_manifest(path: Path) -> list[str]:
+def validate_manifest(path: Path, demo_dir: Path | None = None) -> list[str]:
     errors: list[str] = []
+    if demo_dir is not None and not demo_dir.is_dir():
+        return [f"selected demo directory does not exist: {demo_dir}"]
     manifest = _load_manifest(path)
 
     missing = sorted(REQUIRED_TOP_LEVEL - set(manifest))
@@ -195,7 +217,7 @@ def validate_manifest(path: Path) -> list[str]:
                 and not artifact.get("external", False)
                 and artifact.get("required", False)
             ):
-                if not _resolve_artifact_path(path, artifact_path).exists():
+                if not _resolve_artifact_path(path, artifact_path, demo_dir).exists():
                     errors.append(f"required artifact missing: {artifact_path}")
 
     claims = manifest.get("claims")
@@ -235,7 +257,7 @@ def validate_manifest(path: Path) -> list[str]:
     elif "verification" in manifest:
         errors.append("verification must be an object")
 
-    errors.extend(validate_truth_currency(manifest, path))
+    errors.extend(validate_truth_currency(manifest, path, demo_dir))
 
     return errors
 
@@ -243,9 +265,14 @@ def validate_manifest(path: Path) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
+    parser.add_argument(
+        "--demo-dir",
+        type=Path,
+        help="Validate demo outputs in this generated directory instead of the committed snapshot",
+    )
     args = parser.parse_args()
 
-    errors = validate_manifest(args.manifest)
+    errors = validate_manifest(args.manifest, args.demo_dir)
     if errors:
         for error in errors:
             print(f"proof package invalid: {error}")

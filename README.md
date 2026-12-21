@@ -228,8 +228,10 @@ pip install "github-repo-auditor[serve]"
 
 ### Try the safe demo
 
-The demo uses committed fixture data and writes only to `output/demo/`.
-Use this path for public recordings and screenshots. The live local portfolio
+The demo uses committed fixture data and creates a fresh directory under
+`output/demo-runs/`. Use the directory printed by `make demo` for public
+recordings and screenshots. The committed `output/demo/` snapshot remains
+available as a reference. The live local portfolio
 output is private operator evidence unless it has been intentionally sanitized.
 
 ```bash
@@ -239,24 +241,23 @@ uv sync --locked --extra config   # requires uv 0.13.9 or any later 0.13.x, see 
 make demo
 ```
 
-Expected outputs include `output/demo/demo-report.json`,
-`output/demo/demo-workbook.xlsx`, `output/demo/dashboard-*.html`,
-`output/demo/operator-control-center-demo.json`,
-`output/demo/operator-control-center-demo.md`,
-`output/demo/portfolio-truth-latest.json`,
-`output/demo/weekly-command-center-demo.json`,
-`output/demo/security-burndown-demo.json`,
-`output/demo/pending-proposals.json`, and `output/demo/portfolio-warehouse.db`.
+The printed directory contains `demo-report.json`, `demo-workbook.xlsx`,
+`dashboard-*.html`, `operator-control-center-demo.json`,
+`operator-control-center-demo.md`, `portfolio-truth-latest.json`,
+`weekly-command-center-demo.json`, `security-burndown-demo.json`,
+`pending-proposals.json`, and `portfolio-warehouse.db`.
 
 To browse the same fixture in the local web UI:
 
 ```bash
 pip install -e ".[serve]"
-audit serve --output-dir output/demo
+audit serve --output-dir "$DEMO_DIR"
 ```
 
+Set `DEMO_DIR` to the directory printed by `make demo`.
+
 To record the Portfolio Command Center wedge from the same fixture, follow
-[DEMO-PLAN.md](DEMO-PLAN.md) and point the desktop app at `output/demo/`.
+[DEMO-PLAN.md](DEMO-PLAN.md) and select the printed demo directory.
 
 The smaller PCC compatibility fixture is fixed-clock and deterministic. GHRA
 owns its manifest, schema identity, generator, and digest; PCC pins the exact
