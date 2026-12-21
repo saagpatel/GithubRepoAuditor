@@ -11,6 +11,8 @@ from github_repo_auditor.excel_detail_helpers import (
     set_internal_hyperlink,
 )
 
+from github_repo_auditor.excel_formula_safety import workbook_formula
+
 REPO_DETAIL_DIMENSION_HEADERS = ["Rank", "Dimension", "Score", "Summary"]
 
 
@@ -131,13 +133,19 @@ def build_repo_detail_sheet_content(
                 "row": 21 + rank,
                 "rank": rank,
                 "dimension_formula": (
-                    f'=IFERROR(VLOOKUP($B$4&"::{rank}",Data_RepoDimensionRollups!$A:$F,4,FALSE),"")'
+                    workbook_formula(
+                        f'=IFERROR(VLOOKUP($B$4&"::{rank}",Data_RepoDimensionRollups!$A:$F,4,FALSE),"")'
+                    )
                 ),
                 "score_formula": (
-                    f'=IFERROR(VLOOKUP($B$4&"::{rank}",Data_RepoDimensionRollups!$A:$F,5,FALSE),"")'
+                    workbook_formula(
+                        f'=IFERROR(VLOOKUP($B$4&"::{rank}",Data_RepoDimensionRollups!$A:$F,5,FALSE),"")'
+                    )
                 ),
                 "summary_formula": (
-                    f'=IFERROR(VLOOKUP($B$4&"::{rank}",Data_RepoDimensionRollups!$A:$F,6,FALSE),"")'
+                    workbook_formula(
+                        f'=IFERROR(VLOOKUP($B$4&"::{rank}",Data_RepoDimensionRollups!$A:$F,6,FALSE),"")'
+                    )
                 ),
             }
             for rank in range(1, 7)
@@ -520,7 +528,7 @@ def build_repo_detail_sheet(
         ws.add_data_validation(dv)
     ws["D4"] = "GitHub"
     ws["D4"].font = subheader_font
-    ws["E4"] = (
+    ws["E4"] = workbook_formula(
         '=IFERROR(IF(VLOOKUP($B$4,Data_RepoDetail!$A:$BZ,2,FALSE)="","Repo URL unavailable",HYPERLINK(VLOOKUP($B$4,Data_RepoDetail!$A:$BZ,2,FALSE),"Open Repo")),"Repo URL unavailable")'
     )
     ws["E4"].font = Font("Calibri", 10, bold=True, color=teal, underline="single")

@@ -91,44 +91,22 @@ def test_private_workbook_callback_requires_report_bytes(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["standard", "template"])
-def test_private_report_bytes_can_write_output_directly(tmp_path, mode, monkeypatch):
-    data = json.dumps(
-        {
-            "username": "example",
-            "generated_at": "2026-03-29T10:00:00+00:00",
-            "audits": [
-                {
-                    "metadata": {"name": "Example", "full_name": "example/Example"},
-                    "overall_score": 0.7,
-                    "grade": "B",
-                    "completeness_tier": "functional",
-                    "analyzer_results": [],
-                }
-            ],
-            "repos_audited": 1,
-            "average_score": 0.7,
-        }
-    ).encode()
-    monkeypatch.setattr(
-        worksheet_writer,
-        "create_temporary_file",
-        lambda *args, **kwargs: pytest.fail("private worksheet used a temporary file"),
-    )
-    source, output = tmp_path / "missing.json", tmp_path / "result.xlsx"
-    assert export_excel(source, output, excel_mode=mode, report_json=data) == output
-    assert not source.exists()
-    workbook = load_workbook_allowing_native_sparklines(output)
-    try:
-        assert "Dashboard" in workbook.sheetnames
-    finally:
-        workbook.close()
+def test_private_report_bytes_require_explicit_sink(tmp_path, mode):
+    with pytest.raises(ValueError, match="explicit emit_workbook sink"):
+        export_excel(
+            tmp_path / "missing.json",
+            tmp_path / "result.xlsx",
+            excel_mode=mode,
+            report_json=b"{}",
+        )
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("alias", ["report", "output"])
 def test_private_template_cannot_be_the_report_or_output(tmp_path, alias):
     report = tmp_path / "report.json"
     output = tmp_path / "output.xlsx"
-    with pytest.raises(ValueError, match="Template must be separate"):
+    with pytest.raises(ValueError, match="separate"):
         export_excel(
             report,
             output,

@@ -1944,11 +1944,13 @@ def export_excel(
     reckoning_overlay: Path | ReckoningOverlay | None = None,
     *,
     report_json: bytes | None = None,
-    emit_workbook: Callable[[Path, bytes], None] | None = None,
+    emit_workbook: Callable[[Path, bytes], Path | None] | None = None,
 ) -> Path:
     """Generate the flagship Excel dashboard."""
     if emit_workbook is not None and report_json is None:
         raise ValueError("emit_workbook requires report_json")
+    if report_json is not None and emit_workbook is None:
+        raise ValueError("report_json requires an explicit emit_workbook sink")
     overlay = (
         reckoning_overlay
         if isinstance(reckoning_overlay, ReckoningOverlay)

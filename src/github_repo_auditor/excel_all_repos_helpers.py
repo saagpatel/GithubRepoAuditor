@@ -9,6 +9,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
+from github_repo_auditor.excel_formula_safety import workbook_formula
+
 from github_repo_auditor.scoring_dimensions import display_dimension
 from github_repo_auditor.scorer import PARTIAL_RUN_BASIS_THRESHOLD, WEIGHTS
 
@@ -442,12 +444,12 @@ def apply_all_repos_postprocessing(
     ws.cell(
         row=summary_row,
         column=ALL_REPOS_SCORE_COLUMN,
-        value=f"=AVERAGE(C2:C{max_row})",
+        value=workbook_formula(f"=AVERAGE(C2:C{max_row})"),
     ).font = subheader_font
     ws.cell(
         row=summary_row,
         column=ALL_REPOS_INTEREST_COLUMN,
-        value=f"=AVERAGE(D2:D{max_row})",
+        value=workbook_formula(f"=AVERAGE(D2:D{max_row})"),
     ).font = subheader_font
 
 

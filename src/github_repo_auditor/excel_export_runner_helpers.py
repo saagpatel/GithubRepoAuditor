@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -10,7 +9,11 @@ from openpyxl.utils import get_column_letter
 from github_repo_auditor.excel_export_truth_helpers import load_reckoning_truth
 from github_repo_auditor.excel_memory_writer import render_private_workbook
 from github_repo_auditor.reckoning_overlay import ReckoningOverlay
-from github_repo_auditor.report_display import workbook_display_copy
+from github_repo_auditor.excel_formula_safety import track_workbook_formulas
+from github_repo_auditor.report_display import (
+    validate_repo_display_identities,
+    workbook_display_copy,
+)
 from github_repo_auditor.strict_json import load_unique_json
 
 
@@ -194,6 +197,18 @@ def build_excel_workbook(
     )
 
 
+def _reject_output_alias(output: Path, protected: Path) -> None:
+    """Reject lexical, symlink and hard-link aliases of protected evidence."""
+    if output.resolve() == protected.resolve():
+        raise ValueError("Workbook output must be separate from report and template")
+    try:
+        same = output.samefile(protected)
+    except FileNotFoundError:
+        same = False
+    if same:
+        raise ValueError("Workbook output must be separate from report and template")
+
+
 def export_excel_workbook(
     report_path: Path,
     output_path: Path,
@@ -218,21 +233,28 @@ def export_excel_workbook(
     build_template_sparkline_specs,
     reckoning_overlay: ReckoningOverlay | None = None,
     report_json: bytes | None = None,
-    emit_workbook: Callable[[Path, bytes], None] | None = None,
+    emit_workbook: Callable[[Path, bytes], Path | None] | None = None,
 ) -> Path:
     if emit_workbook is not None and report_json is None:
         raise ValueError("emit_workbook requires report_json")
+    if report_json is not None and emit_workbook is None:
+        raise ValueError("report_json requires an explicit emit_workbook sink")
     if report_json is not None and not isinstance(report_json, bytes):
         raise TypeError("report_json must be bytes")
     if emit_workbook is not None and not callable(emit_workbook):
         raise TypeError("emit_workbook must be callable")
+    _reject_output_alias(output_path, report_path)
+    _reject_output_alias(output_path, default_template_path)
+    if template_path is not None:
+        _reject_output_alias(output_path, template_path)
     # Workbook cells have XML constraints that do not apply to the saved
     # evidence. Work exclusively on presentation copies from this point.
-    data = workbook_display_copy(
-        load_unique_json(
-            report_json if report_json is not None else report_path.read_text()
-        )
+    raw_data = load_unique_json(
+        report_json if report_json is not None else report_path.read_text()
     )
+    risk_lookup, risk_posture = load_risk_truth(truth_dir)
+    validate_repo_display_identities(raw_data, score_history, risk_lookup)
+    data = workbook_display_copy(raw_data)
     diff_data = workbook_display_copy(diff_data)
     trend_data = workbook_display_copy(trend_data)
     score_history = workbook_display_copy(score_history)
@@ -243,7 +265,6 @@ def export_excel_workbook(
             load_reckoning_truth(truth_dir or report_path.parent)
         )
 
-    risk_lookup, risk_posture = load_risk_truth(truth_dir)
     risk_lookup = workbook_display_copy(risk_lookup)
     risk_posture = workbook_display_copy(risk_posture)
 
@@ -252,10 +273,7 @@ def export_excel_workbook(
 
     template_source = template_path or default_template_path
     if report_json is not None and excel_mode == "template":
-        if os.path.abspath(template_source) in {
-            os.path.abspath(report_path),
-            os.path.abspath(output_path),
-        }:
+        if template_source.resolve() == report_path.resolve():
             raise ValueError("Template must be separate from report and output paths")
         if template_source != default_template_path:
             raise ValueError("Private reports require the bundled workbook template")
@@ -268,21 +286,21 @@ def export_excel_workbook(
         }
 
     def populate(wb: Workbook) -> None:
-        build_excel_workbook(
-            wb,
-            data,
-            trend_data=trend_data,
-            diff_data=diff_data,
-            score_history=score_history,
-            portfolio_profile=portfolio_profile,
-            collection=collection,
-            excel_mode=excel_mode,
-            risk_lookup=risk_lookup,
-            **reckoning_kwargs,
-        )
-
-        if risk_posture:
-            build_risk_summary_sheet(wb, risk_posture)
+        with track_workbook_formulas(wb):
+            build_excel_workbook(
+                wb,
+                data,
+                trend_data=trend_data,
+                diff_data=diff_data,
+                score_history=score_history,
+                portfolio_profile=portfolio_profile,
+                collection=collection,
+                excel_mode=excel_mode,
+                risk_lookup=risk_lookup,
+                **reckoning_kwargs,
+            )
+            if risk_posture:
+                build_risk_summary_sheet(wb, risk_posture)
 
     specs = (
         build_template_sparkline_specs(
@@ -297,10 +315,10 @@ def export_excel_workbook(
         )
         if excel_mode == "template":
             content = inject_native_sparklines_bytes(content, specs)
-        if emit_workbook is not None:
-            emit_workbook(output_path, content)
-        else:
-            output_path.write_bytes(content)
+        assert emit_workbook is not None
+        selected = emit_workbook(output_path, content)
+        if selected is not None:
+            return selected
     else:
         if excel_mode == "template":
             template = resolve_template_path(template_source)

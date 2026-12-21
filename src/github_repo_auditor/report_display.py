@@ -1,8 +1,10 @@
 """Display-only helpers for saved report values."""
 
-from datetime import datetime
+from datetime import date
 import re
 from typing import Any
+
+from github_repo_auditor.timestamps import source_datetime
 
 _XML_ILLEGAL = re.compile(
     r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]"
@@ -40,15 +42,33 @@ def workbook_display_copy(value: object, *, field: str = "") -> Any:
 
 def report_display_date(value: object) -> str:
     """Return a safe date label without changing the source evidence."""
-    if (
-        type(value) is str
-        and value.isprintable()
-        and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value[:10])
-    ):
+    if type(value) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
         try:
-            if len(value) > 10 and value[10] not in {"T", " "}:
-                return "unknown-date"
-            return datetime.fromisoformat(value).date().isoformat()
+            return date.fromisoformat(value).isoformat()
         except ValueError:
             pass
+    parsed = source_datetime(value)
+    if parsed is not None:
+        return parsed.date().isoformat()
     return "unknown-date"
+
+
+def validate_repo_display_identities(
+    data: dict[str, Any],
+    score_history: dict[str, list[float]] | None,
+    risk_lookup: dict[str, str] | None,
+) -> None:
+    """Reject distinct repository identifiers that would become the same label."""
+    names = [
+        audit.get("metadata", {}).get("name", "") for audit in data.get("audits", [])
+    ]
+    names.extend((score_history or {}).keys())
+    names.extend((risk_lookup or {}).keys())
+    originals: dict[str, str] = {}
+    for name in names:
+        if not isinstance(name, str):
+            continue
+        display = _XML_ILLEGAL.sub("�", name)
+        if display in originals and originals[display] != name:
+            raise ValueError("Repository identities collide after XML sanitation.")
+        originals[display] = name

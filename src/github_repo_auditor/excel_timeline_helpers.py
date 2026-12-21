@@ -24,7 +24,10 @@ def extend_portfolio_trend_with_current(
     data: dict,
     trend_data: list[dict] | None,
 ) -> list[dict]:
-    trends = [dict(item) for item in (trend_data or [])]
+    trends = [
+        {**item, "date": report_display_date(item.get("date"))}
+        for item in (trend_data or [])
+    ]
     current = {
         "date": report_display_date(data.get("generated_at")),
         "average_score": data.get("average_score", 0.0),
@@ -34,7 +37,11 @@ def extend_portfolio_trend_with_current(
         "campaign_drift_count": len(data.get("managed_state_drift", []) or []),
         "governance_drift_count": len(data.get("governance_drift", []) or []),
     }
-    if not trends or trends[-1].get("date") != current["date"]:
+    if (
+        not trends
+        or current["date"] == "unknown-date"
+        or report_display_date(trends[-1].get("date")) != current["date"]
+    ):
         trends.append(current)
     else:
         trends[-1] = current
