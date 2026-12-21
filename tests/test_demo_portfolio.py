@@ -48,7 +48,10 @@ from github_repo_auditor.portfolio_truth_types import (
     VALID_CATEGORY_TAGS,
     VALID_CONTEXT_QUALITY,
 )
-from github_repo_auditor.portfolio_truth_reconcile import _build_security_fields
+from github_repo_auditor.portfolio_truth_reconcile import (
+    _build_security_fields,
+    _prior_overlay,
+)
 from github_repo_auditor.portfolio_truth_validate import validate_truth_snapshot_payload
 
 # Portfolio Command Center reads anything older than this as no longer fresh.
@@ -292,7 +295,16 @@ def test_stale_rows_are_older_than_the_receipt_freshness_window() -> None:
                 conditional_result="modified",
                 http_classification="success",
             )
-        assert _build_security_fields(security).to_dict() == security
+        # The demo stores the receipt identity and observation alongside the
+        # derived security projection, as in a prior portfolio snapshot.
+        row = _prior_overlay(
+            {
+                **security,
+                "repo_full_name": project["identity"]["repo_full_name"],
+                "repository": project["repository_state"]["remote_default_branch"],
+            }
+        )
+        assert _build_security_fields(row).to_dict() == security
 
 
 def test_unknown_rows_carry_no_receipt_evidence() -> None:
