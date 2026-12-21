@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 
@@ -88,7 +89,6 @@ def test_looping_current_or_catalog_path_does_not_hide_older_reports(
 def test_blocked_current_and_catalog_entries_allow_an_older_report(
     tmp_path, monkeypatch
 ):
-    import errno
     from github_repo_auditor import analyst_views
 
     blocked = tmp_path / "blocked"
@@ -131,7 +131,6 @@ def test_blocked_current_and_catalog_entries_allow_an_older_report(
 
 @pytest.mark.parametrize("failure", ["denied", "gone", "directory", "replaced", "io"])
 def test_read_access_is_checked_after_stat(tmp_path, monkeypatch, failure):
-    import errno
     from github_repo_auditor import analyst_views
 
     newest = tmp_path / "newest"
@@ -213,8 +212,8 @@ def test_current_path_is_excluded_even_when_the_file_changes(
 @pytest.mark.parametrize(
     "condition", ["busy", "gone", "changed", "directory", "unchanged"]
 )
-def test_blocked_or_changed_report_open(tmp_path, monkeypatch, condition):
-    import errno
+@pytest.mark.parametrize("error", [errno.ENXIO, errno.EIO, errno.ENODEV])
+def test_blocked_or_changed_report_open(tmp_path, monkeypatch, condition, error):
     from github_repo_auditor import analyst_views
 
     first = tmp_path / "first"
@@ -236,12 +235,54 @@ def test_blocked_or_changed_report_open(tmp_path, monkeypatch, condition):
                 first.write_bytes(b"substitute")
             if condition == "directory":
                 first.mkdir()
-        raise OSError(errno.ENXIO, "cannot open")
+        raise OSError(error, "cannot open")
 
     monkeypatch.setattr(os, "open", cannot_open)
     if condition == "unchanged":
         with pytest.raises(OSError) as caught:
             analyst_views.load_previous_report_path(tmp_path, "user")
-        assert caught.value.errno == errno.ENXIO
+        assert caught.value.errno == error
     else:
         assert analyst_views.load_previous_report_path(tmp_path, "user") == older
+
+
+@pytest.mark.parametrize("change", ["gone", "replaced", "directory"])
+def test_candidate_name_changes_after_open(tmp_path, monkeypatch, change):
+    from github_repo_auditor import analyst_views
+
+    first = tmp_path / "first"
+    older = tmp_path / "older"
+    first.write_bytes(b"selected")
+    older.write_bytes(b"previous")
+    observed = first.stat()
+    rows = [{"report_path": str(item)} for item in (first, older)]
+    monkeypatch.setattr(analyst_views, "load_run_catalog", lambda *_: rows)
+    original = Path.stat
+    calls = 0
+    first_opened = False
+
+    def named_after_open(path, *args, **kwargs):
+        nonlocal calls
+        if path == first:
+            calls += 1
+            if calls == 2:
+                assert first_opened
+                if change == "gone":
+                    raise FileNotFoundError()
+                return original(older if change == "replaced" else tmp_path)
+        return original(path, *args, **kwargs)
+
+    original_open = os.open
+
+    def open_selected(path, flags, *args, **kwargs):
+        nonlocal first_opened
+        fd = original_open(path, flags, *args, **kwargs)
+        if path == first:
+            first_opened = True
+            assert os.path.samestat(os.fstat(fd), observed)
+        return fd
+
+    monkeypatch.setattr(os, "open", open_selected)
+    monkeypatch.setattr(Path, "stat", named_after_open)
+    assert analyst_views.load_previous_report_path(tmp_path, "user") == older
+    assert calls == 2

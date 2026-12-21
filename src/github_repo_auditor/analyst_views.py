@@ -307,6 +307,15 @@ def _report_stat(path: Path) -> os.stat_result | None:
         raise
 
 
+def _still_named_report(path: Path, expected: os.stat_result) -> bool:
+    named = _report_stat(path)
+    return (
+        named is not None
+        and stat.S_ISREG(named.st_mode)
+        and os.path.samestat(expected, named)
+    )
+
+
 def _readable_report(
     path: Path, expected: os.stat_result, current_path: Path | None
 ) -> bool:
@@ -317,16 +326,10 @@ def _readable_report(
     except OSError as exc:
         if _unavailable_report(exc) or exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK}:
             return False
-        if exc.errno == errno.ENXIO:
-            # A different kind of entry can replace the file before open.
-            # Preserve the error when it belongs to the original regular file.
-            named = _report_stat(path)
-            if (
-                named is None
-                or not stat.S_ISREG(named.st_mode)
-                or not os.path.samestat(named, expected)
-            ):
-                return False
+        # An open error from a replacement does not describe our candidate.
+        # Preserve the storage error when the same regular file remains.
+        if not _still_named_report(path, expected):
+            return False
         raise
     try:
         actual = os.fstat(fd)
@@ -339,8 +342,7 @@ def _readable_report(
             latest = _report_stat(current_path)
             if latest is not None and os.path.samestat(actual, latest):
                 return False
-        named = _report_stat(path)
-        return named is not None and os.path.samestat(actual, named)
+        return _still_named_report(path, actual)
     finally:
         os.close(fd)
 
