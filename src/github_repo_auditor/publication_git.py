@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from contextvars import ContextVar
 import os
 from pathlib import Path
@@ -71,17 +72,15 @@ def authorized_probe(args: tuple) -> bool:
 def _stop(process: subprocess.Popen) -> None:
     """Reap the direct child, including when a bounded exchange fails."""
     if process.poll() is None:
-        try:
+        # The child can exit between poll, signal and escalation. Still
+        # wait for it in every case. Other signal errors must propagate.
+        with suppress(ProcessLookupError):
             process.terminate()
-        except ProcessLookupError:
-            pass
         try:
             process.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            try:
+            with suppress(ProcessLookupError):
                 process.kill()
-            except ProcessLookupError:
-                pass
             process.wait()
     else:
         process.wait()
