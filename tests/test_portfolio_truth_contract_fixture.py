@@ -475,6 +475,47 @@ def _complete_project(fixture: dict[str, object]) -> dict[str, object]:
     )
 
 
+def test_serialized_receipt_bounds_unprojected_provider_counts():
+    fixture = build_contract_fixture()
+    counts = _complete_project(fixture)["security"]["providers"]["code_scanning"][
+        "counts"
+    ]
+    _complete_project(fixture)["security"]["providers"]["code_scanning"][
+        "zero_findings"
+    ] = False
+    fixture["rollups"]["security"]["code_scanning_zero_finding_count"] -= 1
+    counts["warning"] = 2**63 - 1
+    fixture["coverage"] = build_coverage_envelope(
+        projects=fixture["projects"],
+        notion_context_carried_forward=False,
+        notion_context_rows=0,
+    )
+    validate_truth_snapshot_payload(fixture)
+    counts["warning"] += 1
+    with pytest.raises(ValueError, match="Invalid security overlay integer"):
+        validate_truth_snapshot_payload(fixture)
+
+
+@pytest.mark.parametrize("member", [True, False])
+def test_serialized_normalized_cohort_must_match_membership(member):
+    fixture = build_contract_fixture()
+    security = next(
+        p["security"]
+        for p in fixture["projects"]
+        if p["security"]["receipt_state"] == "unknown"
+    )
+    security["unattested_normalized"] = True
+    security["providers"] = {
+        name: {"state": "unknown"}
+        for name in ("code_scanning", "dependabot", "secret_scanning")
+    }
+    validate_truth_snapshot_payload(fixture)
+    security["cohort_member"] = member
+    security["cohort_policy"] = "typo" if member else "portfolio-default-attention-v1"
+    with pytest.raises(ValueError, match="cohort metadata"):
+        validate_truth_snapshot_payload(fixture)
+
+
 def test_generic_snapshot_validation_rejects_synthetic_mixed_receipt_batch() -> None:
     fixture = build_contract_fixture()
 

@@ -1022,6 +1022,42 @@ def test_prior_loader_rejects_receipt_security_shape_before_reconstruction(
         load_prior_security_evidence(latest, security_max_age_hours=24)
 
 
+def test_prior_loader_enforces_unprojected_receipt_count_bound(
+    tmp_path, portfolio_workspace, portfolio_catalog, legacy_registry
+):
+    from github_repo_auditor.portfolio_truth_coverage import build_coverage_envelope
+    from github_repo_auditor.portfolio_truth_publish import load_prior_security_evidence
+
+    _, _, payload = _legacy_prior_security_payload(
+        portfolio_workspace=portfolio_workspace,
+        portfolio_catalog=portfolio_catalog,
+        legacy_registry=legacy_registry,
+    )
+    row = next(
+        p for p in payload["projects"] if p["identity"]["project_key"] == "Alpha"
+    )
+    counts = row["security"]["providers"]["code_scanning"]["counts"]
+    latest = tmp_path / "portfolio-truth-latest.json"
+    row["security"]["providers"]["code_scanning"]["zero_findings"] = False
+    payload["rollups"]["security"]["code_scanning_zero_finding_count"] -= 1
+    counts["warning"] = 2**63 - 1
+    payload["coverage"] = build_coverage_envelope(
+        projects=payload["projects"],
+        notion_context_carried_forward=False,
+        notion_context_rows=0,
+    )
+    latest.write_text(json.dumps(payload))
+    load_prior_security_evidence(latest, security_max_age_hours=24)
+    counts["warning"] += 1
+    latest.write_text(json.dumps(payload))
+    unchanged = latest.read_bytes()
+    with pytest.raises(
+        PortfolioTruthPublishError, match="Invalid security overlay integer"
+    ):
+        load_prior_security_evidence(latest, security_max_age_hours=24)
+    assert latest.read_bytes() == unchanged
+
+
 def test_prior_security_loader_allows_same_receipt_truth_generated_after_receipt(
     tmp_path: Path,
     portfolio_workspace: Path,
@@ -3146,6 +3182,10 @@ def test_unattested_zero_counts_cannot_clear_operator_security_posture(
     validate_truth_snapshot(_snapshot_from_payload(payload))
     (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(payload))
     assert project["identity"]["repo_full_name"] == "d/Alpha"
+    project["unattested_metadata"] = {"repo_full_name": "other/Alpha"}
+    with pytest.raises(ValueError, match="Conflicting unattested security metadata"):
+        validate_truth_snapshot(_snapshot_from_payload(payload))
+    project.pop("unattested_metadata")
     report = {
         "username": "d",
         "generated_at": payload["generated_at"],
@@ -3308,6 +3348,24 @@ def test_receipt_provider_fields_checked_before_project_lookup(
         assert project["security"]["secret_scanning_open"] == 2
         assert not project["security"]["alerts_available"]
         validate_truth_snapshot(_snapshot_from_payload(payload))
+    from github_repo_auditor.security_overlay_validation import validate_security_lookup
+
+    for clock in (now.isoformat(), "2026-08-04T05:00:00-07:00"):
+        observation = {**row["repository"], "observed_at": clock}
+        validate_security_lookup({repository: {**row, "repository": observation}})
+    observation = {
+        **row["repository"],
+        "observed_at": (now + timedelta(days=2)).isoformat(),
+    }
+    with pytest.raises(ValueError, match="repository observation later"):
+        build_portfolio_truth_snapshot(
+            workspace_root=portfolio_workspace,
+            catalog_path=portfolio_catalog,
+            legacy_registry_path=legacy_registry,
+            include_notion=False,
+            now=now,
+            security_alerts_by_name={repository: {**row, "repository": observation}},
+        )
     del row["providers"]["secret_scanning"]["observed_at"]
     with pytest.raises(ValueError, match="missing fields"):
         build_portfolio_truth_snapshot(
@@ -5269,6 +5327,37 @@ def test_select_security_entry_prefers_repo_name_over_display() -> None:
     by_display = {"dependabot": {"high": 5, "available": True}}
     lookup = {"the-repo": by_repo, "DisplayName": by_display}
     assert _select_security_entry(lookup, "owner/the-repo", "DisplayName") is by_repo
+
+
+def test_standalone_alias_cannot_transfer_observations_between_owners():
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        _check_security_aliases,
+        _select_security_entry,
+    )
+    from github_repo_auditor.security_overlay_validation import validate_security_lookup
+
+    owners = [
+        {"name": "First", "repo_full_name": "owner/repo"},
+        {"name": "Second", "repo_full_name": "other/repo"},
+    ]
+    counts = {"secret_scanning": {"available": True, "open": 2}, "issues": {"open": 3}}
+    row = {**counts, "repo_full_name": "other/repo"}
+    for entry in (counts, row):
+        with pytest.raises(ValueError, match="Ambiguous security alias"):
+            _check_security_aliases({"repo": entry}, owners)
+    with pytest.raises(ValueError, match="owner-qualified"):
+        validate_security_lookup({"owner/repo": row})
+    with pytest.raises(ValueError, match="owner-qualified"):
+        validate_security_lookup({"unused/repo": row})
+    for target in ("owner/repo", None):
+        with pytest.raises(ValueError, match="identity differs"):
+            _select_security_entry({"repo": row}, target, "repo")
+    assert _select_security_entry({"repo": row}, "other/repo", "Second") is row
+    lookup = {"owner/repo": counts, "other/repo": row}
+    validate_security_lookup(lookup)
+    _check_security_aliases(lookup, owners)
+    assert _select_security_entry(lookup, "owner/repo", "First") is counts
+    assert _select_security_entry(lookup, "other/repo", "Second") is row
 
 
 def test_select_security_entry_returns_none_when_unmatched() -> None:

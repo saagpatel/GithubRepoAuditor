@@ -33,11 +33,16 @@ During the evidence migration, the operator keeps security review items
 visible when building the queue, even if a fresh receipt shows zero alerts.
 Publishing evidence never authorizes the removal of a warning on its own.
 
-A standalone map may use short repository names. If any row claims a
+A standalone map may use short names that identify one workspace project.
+An explicit full name must agree with the selected project, even when the
+map key is a display name. Qualified keys must agree with any declared name
+before project selection. If any row claims a
 receipt, every key must be a unique `owner/repository` and agree with any
 supplied full name. Mixed maps use exact matching for every row. Qualify
 short keys before retrying so issue and security counts remain attached
-to the intended repository.
+to the intended repository. Repository and provider observation times
+must not follow the production time of a claimed receipt, including on
+unmatched rows. The same provider count bounds apply to saved snapshots.
 
 ## Legacy rows
 

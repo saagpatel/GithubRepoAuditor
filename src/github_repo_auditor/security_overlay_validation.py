@@ -50,9 +50,20 @@ def _counters(entry: object, buckets: frozenset[str], *, legacy: bool) -> None:
             )
 
 
+def _qualified_name(name: str) -> bool:
+    return re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name
+    ) is not None and not set(name.split("/")).intersection({".", ".."})
+
+
 def _metadata(row: dict) -> None:
     for name in _TEXT_FIELDS.intersection(row):
         _require(type(row[name]) is str and bool(row[name].strip()), "text metadata")
+    if "repo_full_name" in row:
+        _require(
+            _qualified_name(row["repo_full_name"]),
+            "owner-qualified repository identity",
+        )
     if "cohort_member" in row:
         _require(type(row["cohort_member"]) is bool, "cohort membership")
     if "receipt_state" in row:
@@ -154,6 +165,16 @@ def validate_security_overlay(row: object) -> None:
             if receipt_claimed
             else None
         )
+        if produced_at is not None:
+            observation = row["repository"]["observed_at"]
+            if observation is not None:
+                observed_at = receipt._parse_datetime(
+                    observation, field_name="repository.observed_at"
+                )
+                _require(
+                    observed_at <= produced_at,
+                    "repository observation later than receipt production",
+                )
         for provider, entry in providers.items():
             validate_security_provider(provider, entry)
             if receipt_claimed:
@@ -197,15 +218,14 @@ def validate_security_lookup(lookup: dict[str, dict]) -> None:
         if has_receipt(row):
             exact = True
             _require(row["repo_full_name"] == name, "receipt repository identity")
-    if not exact:
-        return
     identities: set[str] = set()
     for name, row in lookup.items():
+        if not exact and "/" not in name:
+            continue
         _require(
-            re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) is not None
-            and not set(name.split("/")).intersection({".", ".."})
+            _qualified_name(name)
             and row.get("repo_full_name", name) == name
             and name.casefold() not in identities,
-            "unique owner-qualified repository key required alongside a receipt",
+            "unique owner-qualified repository key must agree with the row",
         )
         identities.add(name.casefold())

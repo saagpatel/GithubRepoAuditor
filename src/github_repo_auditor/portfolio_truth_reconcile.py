@@ -818,6 +818,7 @@ class MaterializationContext:
         # Check the original evidence before any lookup, filtering, or projection.
         if security_lookup is not None:
             validate_security_lookup(security_lookup)
+            _check_security_aliases(security_lookup, self.workspace_projects)
         return [
             _build_truth_project(
                 raw_project,
@@ -1447,20 +1448,46 @@ def _build_security_fields(ghas_entry: dict[str, Any] | None) -> SecurityFields:
     )
 
 
+def _check_security_aliases(lookup: dict[str, dict], projects: list[dict]) -> None:
+    """Do not fan one unqualified observation out to unrelated checkouts."""
+    if not lookup or any(
+        entry.get("receipt_schema_version") for entry in lookup.values()
+    ):
+        return
+    aliases: set[str] = set()
+    for project in projects:
+        full_name = project.get("repo_full_name") or ""
+        for alias in {full_name.rsplit("/", 1)[-1], project["name"]}:
+            if not alias or "/" in alias or alias not in lookup:
+                continue
+            if alias in aliases:
+                raise ValueError(
+                    "Ambiguous security alias. Use owner-qualified repository keys."
+                )
+            aliases.add(alias)
+
+
 def _select_security_entry(
     lookup: dict[str, dict], repo_full_name: str | None, display_name: str
 ) -> dict | None:
-    """Join a project to its GHAS overlay entry. The overlay is keyed by GitHub repo
-    name, but the local dir display_name often differs (e.g. "Signal & Noise" vs
-    "signal-noise"), so match on the repo name from repo_full_name first and fall back
-    to display_name only when repo_full_name is absent or unmatched."""
-    exact = lookup.get(repo_full_name or "")
-    if exact is not None:
-        return exact
-    if any(entry.get("receipt_schema_version") for entry in lookup.values()):
-        return None
-    repo_name = (repo_full_name or "").rsplit("/", 1)[-1]
-    return lookup.get(repo_name) or lookup.get(display_name)
+    """Prefer the qualified key. Legacy aliases never override a declared owner."""
+    entry = lookup.get(repo_full_name or "")
+    if entry is None and not any(
+        row.get("receipt_schema_version") for row in lookup.values()
+    ):
+        for key in ((repo_full_name or "").rsplit("/", 1)[-1], display_name):
+            if key and "/" not in key and key in lookup:
+                entry = lookup[key]
+                break
+    if (
+        entry is not None
+        and "repo_full_name" in entry
+        and entry["repo_full_name"] != repo_full_name
+    ):
+        raise ValueError(
+            "Security overlay repository identity differs from the selected project."
+        )
+    return entry
 
 
 def _select_repo_status_entry(

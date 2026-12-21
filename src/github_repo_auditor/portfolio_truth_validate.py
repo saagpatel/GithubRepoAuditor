@@ -266,6 +266,8 @@ def validate_truth_snapshot(
             if (
                 project.security.receipt_schema_version
                 or unattested_metadata(metadata) != metadata
+                or metadata.get("repo_full_name", project.identity.repo_full_name)
+                != project.identity.repo_full_name
             ):
                 raise ValueError("Conflicting unattested security metadata.")
             if metadata.get("receipt_state") == "stale" and any(
@@ -1012,10 +1014,16 @@ def _validate_security_fields(
     ):
         raise ValueError(f"Invalid security overlay discriminator for {project_key}.")
     if not has_receipt_evidence:
+        if providers and not security.unattested_normalized:
+            _validate_legacy_security_fields(security, project_key)
+            return
+        expected_policy = DEFAULT_COHORT_POLICY if security.cohort_member else ""
+        if security.cohort_policy != expected_policy:
+            raise ValueError(
+                f"Unattested security cohort metadata for {project_key} is inconsistent."
+            )
         if security.unattested_normalized:
             _validate_unattested_normalized_security_fields(security, project_key)
-        elif providers:
-            _validate_legacy_security_fields(security, project_key)
         else:
             _validate_unattested_security_fields(security, project_key)
         return
@@ -1087,6 +1095,9 @@ def _validate_security_fields(
             raise ValueError(
                 f"Invalid security provider for {project_key}/{name}: {exc}"
             ) from exc
+        # Preserve receipt-specific diagnostics, then enforce the same bucket
+        # bounds as ingestion, including fields omitted from project summaries.
+        validate_security_provider(name, provider)
         state = str(provider["state"])
         states[name] = state
         counts = provider["counts"]
@@ -1300,14 +1311,6 @@ def _validate_unattested_security_fields(
     ):
         raise ValueError(
             f"Unattested security evidence for {project_key} is inconsistent."
-        )
-    valid_cohort = (
-        security.cohort_member is True
-        and security.cohort_policy == "portfolio-default-attention-v1"
-    ) or (security.cohort_member is False and not security.cohort_policy)
-    if not valid_cohort:
-        raise ValueError(
-            f"Unattested security cohort metadata for {project_key} is inconsistent."
         )
 
 
