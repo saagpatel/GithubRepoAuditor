@@ -9845,7 +9845,9 @@ def test_acknowledgment_filter_drops_review_target_when_repo_fully_acknowledged(
     assert [t["repo"] for t in data["review_targets"]] == ["RepoB"]
 
 
-@pytest.mark.parametrize("clock_kind", ["valid", "unknown-offset", "invalid", "non-string"])
+@pytest.mark.parametrize(
+    "clock_kind", ["valid", "unknown-offset", "invalid", "non-string"]
+)
 def test_reopened_report_preserves_security_clock_and_renders_artifacts(
     tmp_path, receipt_backed_truth, monkeypatch, clock_kind
 ):
