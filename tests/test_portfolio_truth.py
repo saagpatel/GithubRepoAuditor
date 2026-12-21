@@ -899,6 +899,31 @@ def test_prior_security_loader_accepts_bounded_legacy_truth(
     assert evidence.content_sha256 == hashlib.sha256(latest.read_bytes()).hexdigest()
 
 
+@pytest.mark.parametrize("value", [99, True, "1"])
+def test_prior_loader_rejects_raw_security_projection_before_reconstruction(
+    tmp_path: Path,
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    value: object,
+) -> None:
+    from github_repo_auditor.portfolio_truth_publish import load_prior_security_evidence
+
+    _, _, payload = _legacy_prior_security_payload(
+        portfolio_workspace=portfolio_workspace,
+        portfolio_catalog=portfolio_catalog,
+        legacy_registry=legacy_registry,
+    )
+    alpha = next(
+        p for p in payload["projects"] if p["identity"]["project_key"] == "Alpha"
+    )
+    alpha["security"]["open_high_critical"] = value
+    latest = tmp_path / "portfolio-truth-latest.json"
+    latest.write_text(json.dumps(payload))
+    with pytest.raises(PortfolioTruthPublishError, match="projection"):
+        load_prior_security_evidence(latest, security_max_age_hours=24)
+
+
 def test_prior_security_loader_allows_same_receipt_truth_generated_after_receipt(
     tmp_path: Path,
     portfolio_workspace: Path,

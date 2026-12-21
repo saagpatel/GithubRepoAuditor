@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from types import UnionType
@@ -1217,7 +1217,7 @@ def _validate_legacy_security_fields(
                 f"Legacy security provider for {project_key}/{name} is invalid."
             )
         state = provider.get("state")
-        if state not in {"observed", "not_requested"}:
+        if not isinstance(state, str) or state not in {"observed", "not_requested"}:
             raise ValueError(
                 f"Legacy security provider state for {project_key}/{name} is invalid."
             )
@@ -2126,6 +2126,7 @@ def canonicalize_prior_security_truth_payload(
     reconstructs only its named metadata in memory before running the complete
     current validator.
     """
+    payload = _prepare_prior_security_projections(payload)
     try:
         return canonicalize_truth_snapshot_payload(
             payload,
@@ -2297,6 +2298,76 @@ def canonicalize_prior_security_truth_payload(
             ) from legacy_error
         except ValueError as legacy_error:
             raise legacy_error from strict_error
+
+
+def _prepare_prior_security_projections(
+    payload: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Check serialized values before model reconstruction and migrate old flags only.
+
+    The former complete legacy flag described coverage, not receipt authority.
+    Recognize only the exact legacy provider envelope accepted by the current
+    validator. The full snapshot is still validated after this in-memory change.
+    """
+    projects = payload.get("projects")
+    if not isinstance(projects, list):
+        return payload
+    migrated = None
+    for index, project in enumerate(projects):
+        if not isinstance(project, Mapping):
+            continue
+        raw = project.get("security")
+        if not isinstance(raw, Mapping):
+            continue
+        if "open_high_critical" in raw:
+            high = raw.get("dependabot_high")
+            critical = raw.get("dependabot_critical")
+            if any(
+                value is not None and (type(value) is not int or value < 0)
+                for value in (high, critical)
+            ) or (
+                type(raw["open_high_critical"]) is not int
+                or raw["open_high_critical"] != (high or 0) + (critical or 0)
+            ):
+                raise ValueError("Prior security projection differs from its counts.")
+        if not (
+            raw.get("alerts_available") is True
+            and raw.get("coverage_state") == "complete"
+            and raw.get("receipt_state") == "unknown"
+            and raw.get("receipt_schema_version") == ""
+            and raw.get("source_produced_at") == ""
+            and (
+                (raw.get("cohort_member") is False and raw.get("cohort_policy") == "")
+                or (
+                    raw.get("cohort_member") is True
+                    and raw.get("cohort_policy") == DEFAULT_COHORT_POLICY
+                )
+            )
+            and raw.get("unattested_normalized", False) is False
+        ):
+            continue
+        expected_keys = {field.name for field in fields(SecurityFields)} - {
+            "unattested_normalized"
+        }
+        expected_keys.add("open_high_critical")
+        if set(raw) not in (expected_keys, expected_keys | {"unattested_normalized"}):
+            raise ValueError("Prior legacy security envelope has invalid fields.")
+        security = SecurityFields(**_model_kwargs(SecurityFields, raw))
+        _validate_runtime_dataclass(security, f"prior.projects[{index}].security")
+        _validate_legacy_security_fields(
+            replace(security, alerts_available=False), f"prior.projects[{index}]"
+        )
+        legacy_row = {}
+        for name in PROVIDER_NAMES:
+            counts = security.providers[name]["counts"]
+            if not isinstance(counts, Mapping) or "available" in counts:
+                raise ValueError("Prior legacy security counts are invalid.")
+            legacy_row[name] = {**counts, "available": True}
+        validate_security_overlay(legacy_row)
+        if migrated is None:
+            migrated = deepcopy(dict(payload))
+        migrated["projects"][index]["security"]["alerts_available"] = False
+    return migrated if migrated is not None else payload
 
 
 def _without_documented_contract_canaries(
