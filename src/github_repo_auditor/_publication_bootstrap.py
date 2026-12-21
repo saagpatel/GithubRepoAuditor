@@ -3,9 +3,52 @@
 import sys
 
 
+def _metadata_read(event_args, caller):
+    # Popen's audit event does not include preexec_fn. Accept only the known
+    # CPython call site with explicit safe launch parameters. Missing context
+    # or any other spawn implementation fails closed.
+    import subprocess
+
+    if caller.f_code is not subprocess.Popen._execute_child.__code__:
+        return False
+    options = caller.f_locals
+    if (
+        options.get("preexec_fn", False) is not None
+        or options.get("close_fds") is not True
+        or options.get("pass_fds") != ()
+        or options.get("shell") is not False
+    ):
+        return False
+    executable, command, _, _ = event_args
+    if executable != "git" or type(command) is not list or command[:1] != ["git"]:
+        return False
+    i = 2 if command[1:2] == ["--no-optional-locks"] else 1
+    if command[i : i + 1] != ["-C"] or len(command) < i + 3 or not command[i + 1]:
+        return False
+    query = tuple(command[i + 2 :])
+    if query[:2] == ("rev-parse", "--verify") and len(query) == 3:
+        return type(query[2]) is str and bool(query[2]) and not query[2].startswith("-")
+    return query in (
+        ("rev-parse", "--is-bare-repository", "--absolute-git-dir"),
+        ("rev-parse", "--is-bare-repository"),
+        ("rev-parse", "--path-format=absolute", "--git-common-dir"),
+        ("rev-parse", "HEAD"),
+        ("symbolic-ref", "--short", "HEAD"),
+        ("symbolic-ref", "--short", "refs/remotes/origin/HEAD"),
+        ("branch", "--show-current"),
+        ("worktree", "list", "--porcelain"),
+        ("log", "-1", "--format=%cI"),
+        ("status", "--porcelain", "--untracked-files=all"),
+        ("remote", "-v"),
+        ("remote", "get-url", "origin"),
+    )
+
+
 def _deny_process_creation(event, args):
     # A subprocess can run pre-exec code in a forked child without emitting
     # os.fork. Such a child could retain the worker's directory locks.
+    if event == "subprocess.Popen" and _metadata_read(args, sys._getframe(1)):
+        return
     if event in (
         "os.fork",
         "os.forkpty",

@@ -152,15 +152,23 @@ def test_process_launch_denied_while_directory_locked(package, tmp_path):
             def transact(payload):
                 directory = Path({str(directory)!r})
                 with locked_publication_directories([directory], recovery_directory=directory):
-                    try:
-                        subprocess.Popen(
-                            [sys.executable, "-c", "pass"],
-                            preexec_fn=lambda: Path({str(marker)!r}).touch(),
-                        )
-                    except RuntimeError as error:
-                        assert "cannot launch processes" in str(error)
-                    else:
-                        raise AssertionError("process launch allowed")
+                    query = ["git", "-C", str(directory), "rev-parse", "--is-bare-repository"]
+                    for command, options in [
+                        ([sys.executable, "-c", "pass"], {{}}),
+                        (query, {{"preexec_fn": lambda: Path({str(marker)!r}).touch()}}),
+                        (query, {{"close_fds": False}}),
+                        (["git", "-C", str(directory), "version"], {{}}),
+                    ]:
+                        try:
+                            subprocess.Popen(command, **options)
+                        except RuntimeError as error:
+                            assert "cannot launch processes" in str(error)
+                        else:
+                            raise AssertionError("process launch allowed")
+                    # This synthetic directory is not a repository. The probe
+                    # must be allowed to finish normally and report that fact.
+                    result = subprocess.run(query, capture_output=True, timeout=5, check=False)
+                    assert result.returncode != 0
                 return b"denied"
         """)
     )
