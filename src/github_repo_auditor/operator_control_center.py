@@ -20,6 +20,7 @@ from github_repo_auditor.github_security_coverage import (
 from github_repo_auditor.intervention_ledger import load_intervention_ledger_bundle
 from github_repo_auditor.linux_publication_mount import require_linux_mount
 from github_repo_auditor.replacement_metadata import require_private_access
+from github_repo_auditor.report_exports import source_datetime
 from github_repo_auditor.operator_acknowledgments import (
     is_change_acknowledged,
     load_acknowledgments,
@@ -256,7 +257,7 @@ def build_operator_snapshot(
     if evaluation_time is None:
         evaluation_time = datetime.now(timezone.utc)
     # A missing or ambiguous source clock cannot establish that clearance is newer.
-    report_time = _security_report_datetime(report_data.get("generated_at"))
+    report_time = source_datetime(report_data.get("generated_at"))
     cleared_security_repos = (
         _latest_truth_cleared_security_repos(
             output_dir,
@@ -1156,7 +1157,7 @@ def _latest_truth_cleared_security_repos(
                 != receipt_path.resolve(strict=True)
             ):
                 return set()
-            generated_at = _security_report_datetime(truth["generated_at"])
+            generated_at = source_datetime(truth["generated_at"])
             if generated_at is None or generated_at > evaluation_time:
                 return set()
             loaded = validate_security_coverage_receipt(
@@ -1181,7 +1182,7 @@ def _latest_truth_cleared_security_repos(
                 return set()
             window = timedelta(hours=security_max_age_hours)
             # Validate original text before normalization can replace an unknown offset.
-            produced = _security_report_datetime(receipt["produced_at"])
+            produced = source_datetime(receipt["produced_at"])
             if (
                 produced is None
                 or not timedelta(0) <= evaluation_time - produced <= window
@@ -1227,9 +1228,7 @@ def _latest_truth_cleared_security_repos(
                     or not raw["repository"].keys() <= repository.keys()
                 ):
                     continue
-                repository_clock = _security_report_datetime(
-                    repository.get("observed_at")
-                )
+                repository_clock = source_datetime(repository.get("observed_at"))
                 if (
                     repository_clock is None
                     or not timedelta(0) <= evaluation_time - repository_clock <= window
@@ -1258,7 +1257,7 @@ def _latest_truth_cleared_security_repos(
                 ):
                     continue
                 clocks = [
-                    _security_report_datetime(provider["observed_at"])
+                    source_datetime(provider["observed_at"])
                     for provider in raw_providers.values()
                 ]
                 if any(
@@ -1282,23 +1281,6 @@ def _latest_truth_cleared_security_repos(
     ):
         # Invalid or unavailable evidence cannot remove an operator item.
         return set()
-
-
-def _security_report_datetime(value: object) -> datetime | None:
-    """Accept only an explicit, unambiguous source timestamp for clearance."""
-    if (
-        not isinstance(value, str)
-        or not re.fullmatch(
-            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
-            value,
-        )
-        or value.endswith("-00:00")
-    ):
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 def _report_repository_identities(audits: object) -> dict[str, str]:

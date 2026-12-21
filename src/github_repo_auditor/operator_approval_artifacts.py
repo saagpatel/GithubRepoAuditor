@@ -11,6 +11,7 @@ from github_repo_auditor.approval_ledger import (
     render_approval_center_markdown,
 )
 from github_repo_auditor.models import AuditReport
+from github_repo_auditor.report_exports import saved_export_directory
 from github_repo_auditor.operator_artifact_paths import (
     approval_center_paths,
     approval_receipt_paths,
@@ -49,7 +50,10 @@ def write_approval_center_artifacts(
     }
     generated_at = report.generated_at
     username = report.username
-    json_path, md_path = approval_center_paths(output_dir, username, generated_at)
+    destination = saved_export_directory(
+        output_dir, username, report_data.get("generated_at")
+    )
+    json_path, md_path = approval_center_paths(destination, username, generated_at)
     payload = {
         "username": username,
         "generated_at": generated_at.isoformat(),

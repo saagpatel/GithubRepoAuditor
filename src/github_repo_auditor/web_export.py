@@ -98,12 +98,14 @@ def export_html_dashboard(
     diff_data: dict | None = None,
     portfolio_profile: str = "default",
     collection: str | None = None,
+    *,
+    source_dir: Path | None = None,
 ) -> dict:
     """Generate interactive HTML dashboard. Returns {html_path}."""
     # build_risk_lookup is the single source of truth for per-repo risk data; the
     # aggregate posture is derived from it so the HTML export does not re-parse the
     # truth snapshot itself.
-    _risk_lookup = build_risk_lookup(output_dir)
+    _risk_lookup = build_risk_lookup(source_dir or output_dir)
     _tier_counts: dict[str, int] = {}
     _top_elevated: list[dict] = []
     for _name, _entry in _risk_lookup.items():

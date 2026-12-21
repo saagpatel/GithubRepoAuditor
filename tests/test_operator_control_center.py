@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import github_repo_auditor.control_center_report_state as report_state
+import github_repo_auditor.report_exports as report_exports
 import github_repo_auditor.operator_control_center as operator_control_center
 import github_repo_auditor.operator_follow_through as operator_follow_through
 import github_repo_auditor.operator_resolution_trend as operator_resolution_trend
@@ -152,6 +153,9 @@ def receipt_backed_truth(tmp_path: Path, monkeypatch, request):
     if operator_control_center.sys.platform == "linux":
         monkeypatch.setattr(
             operator_control_center, "require_linux_mount", lambda fd: None
+        )
+        monkeypatch.setattr(
+            report_exports, "require_linux_mount", lambda fd, *, writable: None
         )
     for key in tuple(os.environ):
         if key.startswith("GIT_"):
@@ -10152,6 +10156,11 @@ def test_reopened_report_preserves_security_evidence_and_renders_artifacts(
     assert ("Review RepoC" in titles) is (source_case != "valid")
     assert artifact_time.date() == now.date()
     assert all(path.exists() for path in artifacts[:4])
+    if source_case in {"invalid", "control", "unknown-offset", "non-string"}:
+        assert artifacts[0].parent.parent == tmp_path
+        assert artifacts[0].parent.stat().st_mode & 0o777 == 0o700
+    else:
+        assert artifacts[0].parent == tmp_path
 
 
 def test_saved_artifact_time_handles_invalid_clock_and_filename():
@@ -10172,6 +10181,7 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
     from openpyxl import load_workbook
 
     import github_repo_auditor.report_shared_artifacts as artifacts
+    from github_repo_auditor.warehouse import WAREHOUSE_FILENAME
 
     _, now = receipt_backed_truth
     clock = (now - timedelta(hours=1)).isoformat()
@@ -10185,8 +10195,6 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
             {
                 "metadata": {
                     **_repo_audit()["metadata"],
-                    "html_url": "https://github.com/user/RepoC",
-                    "clone_url": "https://github.com/user/RepoC.git",
                     "private": False,
                     "fork": False,
                     "archived": False,
@@ -10247,10 +10255,19 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
     paths = artifacts.refresh_shared_artifacts_from_report(
         reopened, output, args, diff_dict=diff or None
     )
-    assert all(path.exists() for path in paths.values())
+    destination = paths["json_path"].parent
+    assert all(path.exists() and path.parent == destination for path in paths.values())
+    if clock_kind == "valid":
+        assert destination == output
+        assert (output / WAREHOUSE_FILENAME).is_file()
+    else:
+        assert destination.parent == output
+        assert destination.stat().st_mode & 0o777 == 0o700
+        assert not list(output.rglob(WAREHOUSE_FILENAME))
     assert json.loads(paths["json_path"].read_text())["generated_at"] == clock
     assert (
-        json.loads((output / "raw_metadata.json").read_text())["generated_at"] == clock
+        json.loads((destination / "raw_metadata.json").read_text())["generated_at"]
+        == clock
     )
     titles = {item["title"] for item in reopened.operator_queue}
     assert ("RepoC security posture changed" in titles) is (clock_kind != "valid")
@@ -10264,10 +10281,27 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
     }
     assert ("RepoC security posture changed" in titles) is (clock_kind != "valid")
     assert ("Review RepoC" in titles) is (clock_kind != "valid")
-    workbook_path = next(output.glob("audit-dashboard-*.xlsx"))
+    workbook_path = next(destination.glob("audit-dashboard-*.xlsx"))
     workbook = load_workbook(workbook_path, read_only=True)
     try:
         label = now.date().isoformat() if clock_kind == "valid" else "unknown-date"
         assert label in str(workbook["Dashboard"]["A2"].value)
     finally:
         workbook.close()
+
+    if clock_kind == "missing":
+        before = {p: p.read_bytes() for p in destination.iterdir() if p.is_file()}
+        report["generated_at"] = "invalid"
+        second_source = tmp_path / "audit-report-2026-08-05.json"
+        second_source.write_text(json.dumps(report))
+        chosen, _, second = report_state.refresh_latest_report_state(tmp_path, args)
+        assert chosen == second_source
+        again = artifacts.refresh_shared_artifacts_from_report(second, output, args)
+        other = again["json_path"].parent
+        assert other.parent == output and other != destination
+        assert other.stat().st_mode & 0o777 == 0o700
+        assert json.loads(again["json_path"].read_text())["generated_at"] == "invalid"
+        assert {
+            p: p.read_bytes() for p in destination.iterdir() if p.is_file()
+        } == before
+        assert not list(output.rglob(WAREHOUSE_FILENAME))

@@ -41,6 +41,7 @@ def export_review_pack(
     report_data: dict,
     output_dir: Path,
     *,
+    source_dir: Path | None = None,
     diff_data: dict | None = None,
     portfolio_profile: str = "default",
     collection: str | None = None,
@@ -59,7 +60,7 @@ def export_review_pack(
     lines: list[str] = []
     _w = lines.append
     weekly_pack = build_weekly_review_pack(
-        report_data, diff_data, output_dir=output_dir
+        report_data, diff_data, output_dir=source_dir or output_dir
     )
 
     _w(f"# Review Pack: {username}")

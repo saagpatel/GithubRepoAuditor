@@ -31,3 +31,18 @@ clock keeps the item visible. When a report is written again, JSON escaping
 preserves the source clock, repository identity, changes and linked review
 targets. A display label never supplies evidence. A new write cannot restore
 information that an older writer already stripped.
+
+## Reports without a reliable timestamp
+
+Refreshing an undated report keeps the warnings visible. Each export goes
+into a new owner-only `undated-report-<random suffix>` folder under the
+requested output directory. The report, workbook and related views share
+that folder. Approval and portfolio inputs still come from the original
+location. The refresh does not insert a warehouse run. Filenames inside
+the folder may use a display date, including the placeholder 1970-01-01.
+That date is not evidence of when the audit ran.
+
+Use only a verified local output directory owned by the current user.
+An unsupported filesystem, unsafe permissions or a folder collision stops
+the private export. Preserve any incomplete files for manual inspection.
+Existing reports with a reliable timestamp retain their normal destinations.

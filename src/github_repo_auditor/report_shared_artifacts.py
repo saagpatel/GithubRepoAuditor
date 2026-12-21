@@ -36,6 +36,10 @@ def refresh_shared_artifacts_from_report(
     approval_json, approval_md, _payload = write_approval_center_artifacts(
         report, output_dir, approval_view=getattr(args, "approval_view", "all")
     )
+    # The approval artifact selects the destination for the entire refresh.
+    # Always read portfolio evidence from the original directory.
+    source_dir = output_dir
+    output_dir = approval_json.parent
     json_path = write_json_report(report, output_dir)
     write_markdown_report(report, output_dir, diff_data=diff_dict)
     write_pcc_export(report, output_dir)
@@ -52,12 +56,13 @@ def refresh_shared_artifacts_from_report(
         portfolio_profile=args.portfolio_profile,
         collection=args.collection,
         excel_mode=args.excel_mode,
-        truth_dir=output_dir,
+        truth_dir=source_dir,
         reckoning_overlay=getattr(args, "reckoning_overlay", None),
     )
     export_review_pack(
         report.to_dict(),
         output_dir,
+        source_dir=source_dir,
         diff_data=diff_dict,
         portfolio_profile=args.portfolio_profile,
         collection=args.collection,
@@ -67,6 +72,7 @@ def refresh_shared_artifacts_from_report(
         output_dir,
         trend_data,
         score_history,
+        source_dir=source_dir,
         diff_data=diff_dict,
         portfolio_profile=args.portfolio_profile,
         collection=args.collection,
@@ -84,11 +90,13 @@ def refresh_shared_artifacts_from_report(
             username=report.username,
             generated_at=artifact_generated_at,
             report_reference=str(json_path),
+            source_dir=source_dir,
             diff_dict=diff_dict,
         )
     )
     report.operator_summary["control_center_reference"] = str(control_json)
-    write_warehouse_snapshot(report, output_dir, json_path)
+    if output_dir == source_dir:
+        write_warehouse_snapshot(report, output_dir, json_path)
     return {
         "json_path": json_path,
         "control_center_json": control_json,

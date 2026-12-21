@@ -248,6 +248,7 @@ def write_control_center_artifacts(
     username: str,
     generated_at: datetime,
     report_reference: str,
+    source_dir: Path | None = None,
     diff_dict: dict | None = None,
 ) -> tuple[Path, Path, Path, Path, dict]:
     if contains_sensitive_data(report_data) or contains_sensitive_data(snapshot):
@@ -257,7 +258,9 @@ def write_control_center_artifacts(
     snapshot.setdefault("operator_summary", {})["control_center_reference"] = str(
         json_path
     )
-    portfolio_truth_path, portfolio_truth = load_latest_portfolio_truth(output_dir)
+    portfolio_truth_path, portfolio_truth = load_latest_portfolio_truth(
+        source_dir or output_dir
+    )
     weekly_digest = build_weekly_command_center_digest(
         report_data,
         snapshot,

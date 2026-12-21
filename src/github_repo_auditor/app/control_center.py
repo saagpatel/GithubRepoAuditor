@@ -27,6 +27,7 @@ from github_repo_auditor.operator_control_center_artifacts import (
     write_control_center_artifacts,
 )
 from github_repo_auditor.report_state import load_latest_report
+from github_repo_auditor.report_exports import saved_export_directory
 
 
 def run_control_center_mode(args: Any, parser: Any) -> None:
@@ -64,12 +65,17 @@ def run_control_center_mode(args: Any, parser: Any) -> None:
     artifact_generated_at = saved_report_artifact_datetime(
         report_path, normalized.get("generated_at")
     )
+    username = normalized.get("username", args.username)
+    destination = saved_export_directory(
+        output_dir, username, normalized.get("generated_at")
+    )
     json_artifact, md_artifact, weekly_json, weekly_md, payload = (
         write_control_center_artifacts(
             normalized,
             snapshot,
-            output_dir,
-            username=normalized.get("username", args.username),
+            destination,
+            source_dir=output_dir,
+            username=username,
             generated_at=artifact_generated_at,
             report_reference=str(report_path),
             diff_dict=diff_dict,
