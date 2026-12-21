@@ -11,10 +11,6 @@ from openpyxl.comments import Comment
 from openpyxl.worksheet.table import Table, TableColumn, XMLColumnProps
 
 import github_repo_auditor.excel_memory_writer as memory_writer
-from github_repo_auditor.excel_memory_writer import (
-    _serialize_workbook,
-    render_private_workbook,
-)
 
 
 def test_memory_writer_preserves_sheets_charts_and_relationships(monkeypatch):
@@ -38,7 +34,7 @@ def test_memory_writer_preserves_sheets_charts_and_relationships(monkeypatch):
     monkeypatch.setattr(
         worksheet_writer, "create_temporary_file", reject_temporary_file
     )
-    content = _serialize_workbook(workbook)
+    content = memory_writer._serialize_workbook(workbook)
     result = load_workbook(BytesIO(content))
     try:
         assert result.sheetnames == ["Data", "Other"]
@@ -47,7 +43,7 @@ def test_memory_writer_preserves_sheets_charts_and_relationships(monkeypatch):
         assert "DataTable" in result["Data"].tables
         assert len(result["Data"]._charts) == 1
         assert result["Other"]["A1"].value == "Second sheet"
-        second = load_workbook(BytesIO(_serialize_workbook(result)))
+        second = load_workbook(BytesIO(memory_writer._serialize_workbook(result)))
         try:
             assert list(second["Data"].values) == [("Name", "Value"), ("Example", 3)]
             assert second["Data"]["A2"].comment.text == "Evidence"
@@ -71,11 +67,11 @@ def test_memory_writer_preserves_sheets_charts_and_relationships(monkeypatch):
 
 def test_memory_writer_rejects_streaming_and_chartsheet_layouts():
     with pytest.raises(ValueError, match="Unsupported layout"):
-        _serialize_workbook(Workbook(write_only=True))
+        memory_writer._serialize_workbook(Workbook(write_only=True))
     workbook = Workbook()
     workbook.create_chartsheet("Chart")
     with pytest.raises(ValueError, match="Unsupported layout"):
-        _serialize_workbook(workbook)
+        memory_writer._serialize_workbook(workbook)
 
 
 def test_memory_writer_drops_drawing_after_last_comment_removed():
@@ -83,10 +79,10 @@ def test_memory_writer_drops_drawing_after_last_comment_removed():
     cell = workbook.active["A1"]
     cell.value = "Retained"
     cell.comment = Comment("First save", "Reviewer")
-    with ZipFile(BytesIO(_serialize_workbook(workbook))) as archive:
+    with ZipFile(BytesIO(memory_writer._serialize_workbook(workbook))) as archive:
         assert "xl/drawings/commentsDrawing1.vml" in archive.namelist()
     cell.comment = None
-    content = _serialize_workbook(workbook)
+    content = memory_writer._serialize_workbook(workbook)
     with ZipFile(BytesIO(content)) as archive:
         assert b"legacyDrawing" not in archive.read("xl/worksheets/sheet1.xml")
         for name in archive.namelist():
@@ -129,7 +125,7 @@ def test_memory_writer_rejects_tables_with_nonlocal_data(options):
     workbook.active.append([3])
     workbook.active.add_table(Table(displayName="DataTable", ref="A1:A2", **options))
     with pytest.raises(ValueError, match="Unsupported layout"):
-        _serialize_workbook(workbook)
+        memory_writer._serialize_workbook(workbook)
 
 
 @pytest.mark.parametrize("bundled", [False, True])
@@ -139,7 +135,7 @@ def test_private_renderer_uses_known_layouts_without_sheet_files(monkeypatch, bu
         "create_temporary_file",
         lambda *args, **kwargs: pytest.fail("worksheet used a temporary file"),
     )
-    content = render_private_workbook(
+    content = memory_writer.render_private_workbook(
         lambda workbook: setattr(workbook.active["A1"], "value", "Report"),
         bundled_template=bundled,
     )
@@ -155,7 +151,7 @@ def test_private_renderer_uses_known_layouts_without_sheet_files(monkeypatch, bu
 def test_private_renderer_rejects_connection_only_template_before_loading(
     tmp_path, monkeypatch
 ):
-    original = render_private_workbook(lambda workbook: None)
+    original = memory_writer.render_private_workbook(lambda workbook: None)
     candidate = tmp_path / "template.xlsx"
     with ZipFile(BytesIO(original)) as source, ZipFile(candidate, "w") as target:
         for item in source.infolist():
@@ -174,11 +170,13 @@ def test_private_renderer_rejects_connection_only_template_before_loading(
         lambda *_: pytest.fail("unverified template was loaded"),
     )
     with pytest.raises(ValueError, match="template identity"):
-        render_private_workbook(lambda workbook: None, bundled_template=True)
+        memory_writer.render_private_workbook(
+            lambda workbook: None, bundled_template=True
+        )
 
 
 def test_private_renderer_rejects_loaded_background_relationship():
-    original = render_private_workbook(lambda workbook: None)
+    original = memory_writer.render_private_workbook(lambda workbook: None)
     altered = BytesIO()
     with ZipFile(BytesIO(original)) as source, ZipFile(altered, "w") as target:
         for item in source.infolist():
@@ -200,6 +198,6 @@ def test_private_renderer_rejects_loaded_background_relationship():
     try:
         assert loaded.active._rels
         with pytest.raises(ValueError, match="Unsupported layout"):
-            _serialize_workbook(loaded)
+            memory_writer._serialize_workbook(loaded)
     finally:
         loaded.close()
