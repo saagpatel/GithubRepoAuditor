@@ -143,7 +143,7 @@ def run_approval_capture_mode(args: Any, parser: Any) -> None:
     _report_path, diff_dict, report = refresh_latest_report_state(
         report_output_dir, args
     )
-    refresh_shared_artifacts_from_report(
+    refreshed = refresh_shared_artifacts_from_report(
         report, report_output_dir, args, diff_dict=diff_dict
     )
     approval_json, approval_md, _payload = write_approval_center_artifacts(
@@ -187,3 +187,4 @@ def run_approval_capture_mode(args: Any, parser: Any) -> None:
         print_info(f"Approval follow-up receipt Markdown: {receipt_md}")
     print_info(f"Approval center JSON: {approval_json}")
     print_info(f"Approval center Markdown: {approval_md}")
+    print_info(f"Workbook: {refreshed['excel_path']}")

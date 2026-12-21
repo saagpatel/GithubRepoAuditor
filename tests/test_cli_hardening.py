@@ -1307,7 +1307,10 @@ def test_main_approve_governance_captures_local_approval(
     )
     monkeypatch.setattr(
         "github_repo_auditor.app.approval_center.refresh_shared_artifacts_from_report",
-        lambda *_a, **_k: {},
+        lambda *_a, **_k: {
+            "excel_path": tmp_path
+            / "audit-dashboard-testuser-2026-03-29-0123456789abcdef0123456789abcdef.xlsx"
+        },
     )
     monkeypatch.setattr(
         "github_repo_auditor.app.approval_center.write_approval_center_artifacts",
@@ -1349,6 +1352,10 @@ def test_main_approve_governance_captures_local_approval(
     combined = captured.out + captured.err
     assert "Governance approval captured locally." in combined
     assert "Approval receipt JSON" in combined
+    assert (
+        "audit-dashboard-testuser-2026-03-29-0123456789abcdef0123456789abcdef.xlsx"
+        in "".join(combined.splitlines())
+    )
 
 
 def test_main_generate_manifest_writes_artifact(

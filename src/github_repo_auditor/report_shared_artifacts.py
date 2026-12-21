@@ -42,7 +42,7 @@ def refresh_shared_artifacts_from_report(
     write_raw_metadata(report, output_dir)
     trend_data = load_trend_data()
     score_history = load_repo_score_history()
-    export_excel(
+    excel_path = export_excel(
         json_path,
         output_dir
         / f"audit-dashboard-{report.username}-{report.generated_at.strftime('%Y-%m-%d')}.xlsx",
@@ -91,6 +91,7 @@ def refresh_shared_artifacts_from_report(
     write_warehouse_snapshot(report, output_dir, json_path)
     return {
         "json_path": json_path,
+        "excel_path": excel_path,
         "control_center_json": control_json,
         "control_center_md": control_md,
         "weekly_command_center_json": weekly_json,
