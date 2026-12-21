@@ -179,6 +179,27 @@ def validate_truth_currency(
     return errors
 
 
+def _references_archive(manifest: Path, directory: Path) -> bool:
+    """Reject the reference by identity, including case aliases on macOS."""
+    if directory.is_symlink():
+        return True
+    selected = directory.resolve(strict=True)
+    location = manifest.resolve(strict=True)
+    roots = {_PROJECT_ROOT, selected.parent.parent, directory.absolute().parent.parent}
+    layout = tuple(part.casefold() for part in location.parent.parts[-3:])
+    if layout == ("docs", "demo-proof", "public-fixture"):
+        roots.add(location.parents[3])
+    for root in roots:
+        reference = root / "output/demo"
+        try:
+            if reference.samefile(selected):
+                return True
+        except FileNotFoundError:
+            # A checkout containing only the run manifest may have no archive.
+            continue
+    return not selected.samefile(directory)
+
+
 def validate_manifest(path: Path, demo_dir: Path | None = None) -> list[str]:
     errors: list[str] = []
     if demo_dir is not None and not demo_dir.is_dir():
@@ -189,16 +210,11 @@ def validate_manifest(path: Path, demo_dir: Path | None = None) -> list[str]:
     if isinstance(source_state, dict) and source_state.get("require_demo_dir") is True:
         if demo_dir is None:
             return ["this manifest requires --demo-dir for one generated run"]
-        selected = demo_dir.resolve()
-        references = {(_PROJECT_ROOT / "output/demo").resolve()}
-        location = path.resolve()
-        if location.parent.parts[-3:] == ("docs", "demo-proof", "public-fixture"):
-            references.add((location.parents[3] / "output/demo").resolve())
-        if (
-            demo_dir.is_symlink()
-            or selected.parts[-2:] == ("output", "demo")
-            or selected in references
-        ):
+        try:
+            is_reference = _references_archive(path, demo_dir)
+        except (OSError, RuntimeError):
+            return ["could not verify the selected demo directory identity"]
+        if is_reference:
             return ["select a generated directory, not the reference snapshot"]
 
     elif demo_dir is not None:

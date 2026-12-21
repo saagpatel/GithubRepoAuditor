@@ -94,6 +94,29 @@ def test_demo_runs_are_distinct_and_report_actual_paths(tmp_path, monkeypatch, c
     for manifest in (copy, via_link):
         errors = validate_manifest(manifest, archive)
         assert errors == ["select a generated directory, not the reference snapshot"]
+    third_root = tmp_path / "third-checkout"
+    third_archive = third_root / "output/demo"
+    shutil.copytree(first, third_archive)
+    uppercase = third_root / "OUTPUT/DEMO"
+    if uppercase.exists():
+        assert uppercase.samefile(third_archive)
+        assert validate_manifest(target, uppercase) == [
+            "select a generated directory, not the reference snapshot"
+        ]
+    relocated_output = tmp_path / "relocated" / "assets"
+    relocated_output.parent.mkdir()
+    third_archive.parent.rename(relocated_output)
+    third_archive.parent.symlink_to(relocated_output, target_is_directory=True)
+    assert validate_manifest(target, third_archive) == [
+        "select a generated directory, not the reference snapshot"
+    ]
+    # Keep the manifest checkout reference bound after a directory relocation.
+    relocated = foreign.parents[2] / "preserved"
+    archive.rename(relocated)
+    archive.symlink_to(relocated, target_is_directory=True)
+    assert validate_manifest(via_link, relocated) == [
+        "select a generated directory, not the reference snapshot"
+    ]
     old = second / "demo-workbook.xlsx"
     old.rename(second / "preserved.xlsx")
     assert any(
