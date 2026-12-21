@@ -172,12 +172,12 @@ def _mount_is_local(
     ]
     if len(ids) != 1 or not ids[0].isdigit():
         return False
-    rows = [line for line in mounts.splitlines() if line.startswith(ids[0] + b" ")]
+    rows = [line for line in mounts.split(b"\n") if line.startswith(ids[0] + b" ")]
     if len(rows) != 1:
         return False
     fields, _, tail = rows[0].partition(b" - ")
-    mount = fields.split()
-    volume = tail.split()
+    mount = fields.split(b" ")
+    volume = tail.split(b" ")
     if len(mount) < 6 or mount[2] != device or len(volume) != 3:
         return False
     # Limit trusted access to local filesystems enforcing Unix permissions.
