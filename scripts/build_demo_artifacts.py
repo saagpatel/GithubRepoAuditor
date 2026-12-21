@@ -4,7 +4,7 @@ import json
 import os
 import secrets
 import sys
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -126,8 +126,15 @@ def _demo_language_trends(report_data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 @contextmanager
-def _directory_handle(path: Path, parent: int | None = None):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+def _directory_handle(path: Path, parent: int | None = None, *, create: bool = False):
+    name = path if parent is None else path.name
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            # Existing parents are checked using the same descriptor as new ones.
+            pass
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         yield fd
     finally:
@@ -146,27 +153,22 @@ def _create_run_directory() -> Path:
             raise ValueError(
                 "Cannot generate demos through redirected output directories."
             )
-    with ExitStack() as handles:
-        directory = handles.enter_context(_directory_handle(ROOT))
-        _trusted_directory(directory, ROOT, parent=True)
-        for component in (runs_dir.parent, runs_dir):
-            try:
-                os.mkdir(component.name, 0o700, dir_fd=directory)
-            except FileExistsError:
-                # An existing parent is reusable only after the checks below.
-                pass
-            directory = handles.enter_context(
-                _directory_handle(Path(component.name), directory)
-            )
-            _trusted_directory(directory, component, parent=True)
-        run = runs_dir / ("run-" + secrets.token_hex(16))
-        os.mkdir(run.name, 0o700, dir_fd=directory)
-        created = os.stat(run.name, dir_fd=directory, follow_symlinks=False)
-        child = handles.enter_context(_directory_handle(Path(run.name), directory))
-        _trusted_directory(child, run, parent=False)
-        if not os.path.samestat(created, os.fstat(child)) or os.listdir(child):
-            raise OSError("Unexpected demo directory contents or identity.")
-        return run
+    with _directory_handle(ROOT) as root:
+        _trusted_directory(root, ROOT, parent=True)
+        with _directory_handle(runs_dir.parent, root, create=True) as output:
+            _trusted_directory(output, runs_dir.parent, parent=True)
+            with _directory_handle(runs_dir, output, create=True) as directory:
+                _trusted_directory(directory, runs_dir, parent=True)
+                run = runs_dir / ("run-" + secrets.token_hex(16))
+                os.mkdir(run.name, 0o700, dir_fd=directory)
+                created = os.stat(run.name, dir_fd=directory, follow_symlinks=False)
+                with _directory_handle(run, directory) as child:
+                    _trusted_directory(child, run, parent=False)
+                    if not os.path.samestat(created, os.fstat(child)) or os.listdir(
+                        child
+                    ):
+                        raise OSError("Unexpected demo directory contents or identity.")
+                    return run
 
 
 def main() -> None:

@@ -44,3 +44,37 @@ def test_unsupported_mount_is_rejected_before_creating_output(tmp_path, monkeypa
     with pytest.raises(OSError, match="unsupported test mount"):
         demo.main()
     assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="supported hosts")
+@pytest.mark.parametrize("stop", [1, 2, 3, 4, None])
+def test_demo_directory_handles_close_on_success_and_failure(
+    tmp_path, monkeypatch, stop
+):
+    import errno
+    import os
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from scripts import build_demo_artifacts as demo
+    from github_repo_auditor import report_exports
+
+    seen = []
+
+    def verify(fd, path, *, parent):
+        assert os.path.samestat(os.fstat(fd), path.lstat())
+        seen.append(fd)
+        if len(seen) == stop:
+            raise OSError("validation stopped")
+
+    monkeypatch.setattr(demo, "ROOT", tmp_path)
+    monkeypatch.setattr(report_exports, "_trusted_directory", verify)
+    if stop:
+        with pytest.raises(OSError, match="validation stopped"):
+            demo._create_run_directory()
+    else:
+        assert demo._create_run_directory().is_dir()
+    assert len(seen) == (stop or 4)
+    for fd in seen:
+        with pytest.raises(OSError) as caught:
+            os.fstat(fd)
+        assert caught.value.errno == errno.EBADF
