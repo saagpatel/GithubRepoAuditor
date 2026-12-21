@@ -6,7 +6,7 @@ import logging
 import os
 import stat
 import sys
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1019,12 +1019,9 @@ def _clearance_inputs(output_dir: Path):
     """Keep both standard files pinned in the same trusted local CLI directory."""
     if sys.platform not in {"linux", "darwin"}:
         raise OSError("Unsupported local evidence filesystem.")
-    with (
-        _pinned_input(
-            output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        ) as directory,
-        ExitStack() as stack,
-    ):
+    with _pinned_input(
+        output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    ) as directory:
 
         def check_directory():
             require_linux_mount(directory)
@@ -1038,12 +1035,8 @@ def _clearance_inputs(output_dir: Path):
             if sys.platform == "darwin":
                 require_private_access(directory, directory=True, parent=True)
 
-        check_directory()
-        records = []
-        for name in (
-            truth_latest_path(output_dir).name,
-            GITHUB_SECURITY_RECEIPT_FILENAME,
-        ):
+        @contextmanager
+        def evidence(name: str):
             initial = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if (
                 not stat.S_ISREG(initial.st_mode)
@@ -1053,24 +1046,22 @@ def _clearance_inputs(output_dir: Path):
                 or initial.st_size > 32 * 1024 * 1024
             ):
                 raise ValueError("Invalid clearance evidence file.")
-            fd = stack.enter_context(
-                _pinned_input(
-                    name,
-                    os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
-                    directory=directory,
-                )
-            )
-            _check_evidence_file(fd, initial)
-            records.append((name, fd, initial))
-        yield tuple(
-            _read_clearance_json(fd, initial.st_size) for _, fd, initial in records
-        )
-        for name, fd, initial in records:
-            _check_evidence_file(fd, initial)
-            if _evidence_identity(
-                os.stat(name, dir_fd=directory, follow_symlinks=False)
-            ) != _evidence_identity(initial):
-                raise ValueError("Clearance evidence was replaced.")
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+            with _pinned_input(name, flags, directory=directory) as fd:
+                _check_evidence_file(fd, initial)
+                yield _read_clearance_json(fd, initial.st_size)
+                _check_evidence_file(fd, initial)
+                if _evidence_identity(
+                    os.stat(name, dir_fd=directory, follow_symlinks=False)
+                ) != _evidence_identity(initial):
+                    raise ValueError("Clearance evidence was replaced.")
+
+        check_directory()
+        with (
+            evidence(truth_latest_path(output_dir).name) as truth,
+            evidence(GITHUB_SECURITY_RECEIPT_FILENAME) as receipt,
+        ):
+            yield truth, receipt
         check_directory()
 
 

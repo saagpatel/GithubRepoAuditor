@@ -369,9 +369,12 @@ def test_clearance_inputs_release_directory_and_both_files(
 
     monkeypatch.setattr(os, "open", track)
     if interrupt:
+        read = operator_control_center._read_clearance_json
 
         def fail(fd, size):
-            raise OSError("reading interrupted")
+            if len(tracked) == 3:
+                raise OSError("reading interrupted")
+            return read(fd, size)
 
         monkeypatch.setattr(operator_control_center, "_read_clearance_json", fail)
     cleared = operator_control_center._latest_truth_cleared_security_repos(
