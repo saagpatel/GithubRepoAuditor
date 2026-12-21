@@ -246,3 +246,111 @@ def test_preserves_typed_cli_rejections_and_rejects_unknown_failure_kinds():
         encode_failure("validation", "fixture", {})
     with pytest.raises(ValueError):
         encode_failure("cohort", "fixture")
+
+
+@pytest.mark.parametrize("archived", [True, False])
+def test_live_github_status_requires_boolean_on_roundtrip(archived):
+    kwargs = {
+        **paths(),
+        "repo_status_by_name": {
+            "example/repo": {
+                "source": "github_api",
+                "archived": archived,
+                "full_name": "example/repo",
+            }
+        },
+    }
+    assert (
+        wire.decode_request(wire.encode_request(kwargs))["repo_status_by_name"]
+        == kwargs["repo_status_by_name"]
+    )
+
+
+@pytest.mark.parametrize(
+    "status", [{"source": "github_api"}, {"source": "github_api", "archived": "true"}]
+)
+def test_live_github_status_rejects_missing_or_string_archived(status):
+    with pytest.raises(ValueError, match="live archived status"):
+        wire.encode_request(
+            {**paths(), "repo_status_by_name": {"example/repo": status}}
+        )
+    payload = json.loads(wire.encode_request(paths()))
+    payload["kwargs"]["repo_status_by_name"] = {"example/repo": status}
+    with pytest.raises(ValueError, match="live archived status"):
+        wire.decode_request(json.dumps(payload).encode())
+
+
+def test_nonlive_status_preserves_compatible_shape():
+    status = {"source": "audit_report", "full_name": "example/repo"}
+    kwargs = {**paths(), "repo_status_by_name": {"example/repo": status}}
+    assert (
+        wire.decode_request(wire.encode_request(kwargs))["repo_status_by_name"]
+        == kwargs["repo_status_by_name"]
+    )
+
+
+@pytest.mark.parametrize("fold", [0, 1])
+def test_producer_evidence_repeated_hour_uses_instant_comparison(fold):
+    clock = datetime(
+        2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/Los_Angeles"), fold=fold
+    )
+    fields = {
+        "repository": "example/producer",
+        "expected_repository": "example/producer",
+        "commit": "a" * 40,
+        "ref": "refs/remotes/origin/main",
+        "checkout_role": "canonical",
+        "checkout_path": "/workspace/producer",
+    }
+    text = clock.isoformat()
+    evidence = ProducerEvidence(
+        **fields,
+        worktree_clean=True,
+        dirty_path_count=0,
+        verified_at=clock,
+        receipt_id=producer_evidence_receipt_id(**fields, verified_at=text),
+        _verified_at_text=text,
+    )
+    decoded = wire.decode_request(
+        wire.encode_request({**paths(), "producer_evidence": evidence})
+    )["producer_evidence"]
+    assert decoded.verified_at.astimezone(UTC) == clock.astimezone(UTC)
+    assert decoded.verified_at.tzinfo.key == clock.tzinfo.key
+    assert decoded.verified_at.fold == fold
+    assert decoded._verified_at_text == text
+
+
+def test_shared_metadata_is_rejected_before_expansion(monkeypatch):
+    shared = ["value"]
+    for _ in range(40):
+        shared = [shared, shared]
+    monkeypatch.setattr(wire, "MAX_WIRE_BYTES", 1024)
+
+    def should_not_expand(*args, **kwargs):
+        pytest.fail("Oversized input reached request conversion")
+
+    monkeypatch.setattr(wire, "_request", should_not_expand)
+    with pytest.raises(ValueError, match="size"):
+        wire.encode_request(
+            {**paths(), "security_coverage_metadata": {"shared": shared}}
+        )
+
+
+def test_exact_json_byte_limit_includes_escaping_and_unicode(monkeypatch):
+    kwargs = {**paths(), "security_coverage_metadata": {"text": 'é\\n"東京'}}
+    raw = wire.encode_request(kwargs)
+    monkeypatch.setattr(wire, "MAX_WIRE_BYTES", len(raw))
+    assert wire.encode_request(kwargs) == raw
+    assert (
+        wire.decode_request(raw)["security_coverage_metadata"]
+        == kwargs["security_coverage_metadata"]
+    )
+    monkeypatch.setattr(wire, "MAX_WIRE_BYTES", len(raw) - 1)
+    with pytest.raises(ValueError, match="size"):
+        wire.encode_request(kwargs)
+
+
+def test_encoder_rejects_invalid_fixed_zone_name():
+    clock = datetime(2026, 1, 1, tzinfo=timezone(timedelta(0), "bad\0name"))
+    with pytest.raises(ValueError, match="zone name"):
+        wire.encode_request({**paths(), "now": clock})

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -110,8 +110,10 @@ def _object(value: object, fields: set | frozenset, label: str) -> dict:
 
 def _text(value: object, label: str, *, nonempty: bool = False) -> str:
     _require(type(value) is str and "\0" not in value, label)
+    _require(len(value) <= MAX_WIRE_BYTES, "size")
     try:
-        value.encode("utf-8")
+        for start in range(0, len(value), 4096):
+            value[start : start + 4096].encode("utf-8")
     except UnicodeError as exc:
         raise ValueError(f"Invalid publication wire {label}.") from exc
     if nonempty:
@@ -137,12 +139,14 @@ def _json_value(value: object, depth: int = 0) -> object:
         _require(math.isfinite(value), "metadata number")
         return value
     if type(value) is list:
-        return [_json_value(item, depth + 1) for item in value]
+        for item in value:
+            _json_value(item, depth + 1)
+        return value
     if type(value) is dict:
-        return {
-            _text(key, "metadata key"): _json_value(item, depth + 1)
-            for key, item in value.items()
-        }
+        for key, item in value.items():
+            _text(key, "metadata key")
+            _json_value(item, depth + 1)
+        return value
     raise ValueError("Invalid publication wire metadata type.")
 
 
@@ -162,9 +166,9 @@ def _clock(value: object, *, decoding: bool) -> datetime | dict:
         _require(type(value) is datetime and value.utcoffset() is not None, "clock")
         tz = value.tzinfo
         if type(tz) is timezone:
-            zone = {"kind": "fixed", "name": value.tzname()}
+            zone = {"kind": "fixed", "name": _text(value.tzname(), "zone name")}
         elif type(tz) is ZoneInfo and tz.key is not None:
-            zone = {"kind": "zoneinfo", "key": tz.key}
+            zone = {"kind": "zoneinfo", "key": _text(tz.key, "zone key", nonempty=True)}
         else:
             raise ValueError("Unsupported publication wire timezone.")
         return {
@@ -235,7 +239,7 @@ def _producer(value: object, *, decoding: bool) -> object:
     verified = ProducerEvidence.from_dict(obj.to_dict())
     _require(
         obj.verified_at.utcoffset() is not None
-        and obj.verified_at == verified.verified_at,
+        and obj.verified_at.astimezone(UTC) == verified.verified_at.astimezone(UTC),
         "producer clock",
     )
     clock = _clock(obj.verified_at, decoding=False)
@@ -298,6 +302,8 @@ def _mapping(value: object, field: str) -> dict:
             result[name] = [_text(part, field, nonempty=True) for part in item]
         else:
             _require(type(item) is dict, field)
+            if field == "repo_status_by_name" and item.get("source") == "github_api":
+                _require(type(item.get("archived")) is bool, "live archived status")
             result[name] = _json_value(item)
     return result
 
@@ -352,16 +358,94 @@ def _pairs(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+class _Budget:
+    """Count encoded bytes without materializing a JSON string or copied tree."""
+
+    def __init__(self) -> None:
+        self.remaining = MAX_WIRE_BYTES
+
+    def add(self, count: int) -> None:
+        _require(count <= self.remaining, "size")
+        self.remaining -= count
+
+
+def _measure(
+    value: object, budget: _Budget, depth: int = 0, *, typed: bool = False
+) -> None:
+    _require(depth <= 70, "metadata nesting")
+    if type(value) is str:
+        # Even unescaped UTF-8 needs at least one byte per character.
+        _require(len(value) + 2 <= budget.remaining, "size")
+        budget.add(2)
+        try:
+            for start in range(0, len(value), 4096):
+                part = json.dumps(value[start : start + 4096], ensure_ascii=False)
+                budget.add(len(part[1:-1].encode("utf-8")))
+        except UnicodeError as exc:
+            raise ValueError("Invalid publication wire text.") from exc
+    elif value is None or type(value) is bool:
+        budget.add(len(json.dumps(value)))
+    elif type(value) is int:
+        _require(-(2**63) <= value < 2**63, "metadata integer")
+        budget.add(len(str(value)))
+    elif type(value) is float:
+        _require(math.isfinite(value), "metadata number")
+        budget.add(len(json.dumps(value, allow_nan=False)))
+    elif type(value) in (list, tuple) and (typed or type(value) is list):
+        budget.add(2)
+        for index, item in enumerate(value):
+            if index:
+                budget.add(1)
+            _measure(item, budget, depth + 1, typed=typed)
+    elif type(value) is dict:
+        budget.add(2)
+        for index, (key, item) in enumerate(value.items()):
+            _require(type(key) is str, "metadata key")
+            budget.add(1 + bool(index))
+            _measure(key, budget, depth + 1, typed=typed)
+            _measure(item, budget, depth + 1, typed=typed)
+    elif not typed:
+        raise ValueError("Invalid publication wire metadata type.")
+    # Typed publisher values are validated and expanded by the field codecs.
+    # They are counted again as JSON before serialization.
+
+
+def _preflight_request(kwargs: object) -> None:
+    _require(type(kwargs) is dict, "kwargs")
+    budget = _Budget()
+    _measure(kwargs, budget, typed=True)
+    for field, names in (
+        ("producer_evidence", _PRODUCER_FIELDS),
+        ("security_receipt_binding", _BINDING_FIELDS),
+    ):
+        value = kwargs.get(field)
+        if value is None:
+            continue
+        from github_repo_auditor.producer_preflight import ProducerEvidence
+        from github_repo_auditor.github_security_coverage import (
+            SecurityCoverageReceiptBinding,
+        )
+
+        expected = (
+            ProducerEvidence
+            if field == "producer_evidence"
+            else SecurityCoverageReceiptBinding
+        )
+        _require(type(value) is expected, field)
+        _measure({name: getattr(value, name) for name in names}, budget, typed=True)
+
+
 def _dump(value: dict) -> bytes:
-    raw = json.dumps(
-        value,
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    _require(len(raw) <= MAX_WIRE_BYTES, "size")
-    return raw
+    _measure(value, _Budget())
+    encoder = json.JSONEncoder(
+        ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    output = bytearray()
+    for part in encoder.iterencode(value):
+        chunk = part.encode("utf-8")
+        _require(len(chunk) <= MAX_WIRE_BYTES - len(output), "size")
+        output.extend(chunk)
+    return bytes(output)
 
 
 def _load(raw: bytes, schema: str, field: str) -> dict:
@@ -383,6 +467,7 @@ def _load(raw: bytes, schema: str, field: str) -> dict:
 
 def encode_request(kwargs: dict[str, object]) -> bytes:
     """Encode validated publisher arguments, including the publisher defaults."""
+    _preflight_request(kwargs)
     return _dump(
         {"schema": _REQUEST_SCHEMA, "kwargs": _request(kwargs, decoding=False)}
     )
