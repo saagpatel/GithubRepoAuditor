@@ -316,3 +316,26 @@ def test_cycles_rejected_and_unknown_accepted():
         validate_security_provider("dependabot", {"etag": cycle})
     assert validate_security_provider("dependabot", {}) is None
     assert validate_security_provider("dependabot", {"state": "unknown"}) is None
+
+
+@pytest.mark.parametrize("field", ["reason", "http_classification"])
+@pytest.mark.parametrize(
+    "state, prefix, endpoint, outside",
+    [
+        ("transient_error", "github_http_", 2**63 - 1, 2**63),
+        ("malformed", "unexpected_http_", -(2**63), -(2**63) - 1),
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_inferred_and_explicit_status_share_integer_bounds(
+    field, state, prefix, endpoint, outside, explicit
+):
+    def entry(code):
+        result = {"state": state, field: f"{prefix}{code}"}
+        if explicit:
+            result["http_status"] = code
+        return result
+
+    validate_security_provider("dependabot", entry(endpoint))
+    with pytest.raises(ValueError, match="integer"):
+        validate_security_provider("dependabot", entry(outside))

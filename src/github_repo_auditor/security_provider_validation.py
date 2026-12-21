@@ -54,6 +54,10 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(f"Invalid security overlay {message}.")
 
 
+def _signed_integer(value: int) -> None:
+    _require(-(2**63) <= value < 2**63, "integer")
+
+
 def _json_native(
     value: object, depth: int, active: set[int], visited: set[tuple[int, int]]
 ) -> None:
@@ -63,7 +67,7 @@ def _json_native(
     if value is None or kind is str or kind is bool:
         return
     if kind is int:
-        _require(-(2**63) <= value < 2**63, "integer")
+        _signed_integer(value)
         return
     if kind is float:
         _require(math.isfinite(value), "number")
@@ -138,6 +142,7 @@ def _status_domain(state: str, entry: dict):
                     and digits.removeprefix("-").isdecimal()
                 ):
                     code = int(digits)
+                    _signed_integer(code)
         if code is not None:
             yield code, f"{prefix}{code}", "failed"
 
