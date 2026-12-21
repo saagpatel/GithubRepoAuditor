@@ -37,7 +37,9 @@ the producer constant and the timestamp is computed at generation time, so the
 demo always reflects the current contract. `validate_proof_package.py` fails the
 package if either drifts. The run manifest checks the 19 expected files in the selected folder.
 The generator writes a separate local marker, `.demo-complete-v1`, after the
-exports finish. Validate the original run directory. A copied directory or
+exports finish. Use ordinary directories for `output` and `output/demo-runs`.
+The generator rejects symlinks at either location before creating a run.
+Validate the original run directory. A copied directory or
 an incomplete run needs a fresh `make demo`. The marker distinguishes local
 runs from copies. It does not authenticate the files or certify desktop captures.
 

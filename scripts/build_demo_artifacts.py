@@ -133,6 +133,8 @@ def main() -> None:
         export_excel,
     ) = _load_demo_tools()
     runs_dir = ROOT / "output" / "demo-runs"
+    if runs_dir.parent.is_symlink() or runs_dir.is_symlink():
+        raise ValueError("Cannot generate demos through redirected output directories.")
     runs_dir.mkdir(parents=True, exist_ok=True)
     output_dir = Path(tempfile.mkdtemp(prefix="run-", dir=runs_dir))
     report_data = json.loads(FIXTURE_PATH.read_text())

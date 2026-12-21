@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -283,26 +284,32 @@ def load_run_catalog(output_dir: Path, username: str) -> list[dict]:
     ]
 
 
+def _report_stat(path: Path) -> os.stat_result | None:
+    """Inspect a catalog path once. Unresolvable entries have no identity."""
+    try:
+        return path.stat()
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return None
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENAMETOOLONG}:
+            return None
+        raise
+
+
 def load_previous_report_path(
     output_dir: Path, username: str, current_report_path: Path | None = None
 ) -> Path | None:
     catalog = load_run_catalog(output_dir, username)
     if not catalog:
         return None
-    try:
-        current = current_report_path.stat() if current_report_path else None
-    except (FileNotFoundError, NotADirectoryError):
-        current = None
+    current = _report_stat(current_report_path) if current_report_path else None
     for entry in catalog:
         report_path = entry.get("report_path")
         if not report_path:
             continue
         path = Path(report_path)
-        try:
-            candidate = path.stat()
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        if not stat.S_ISREG(candidate.st_mode):
+        candidate = _report_stat(path)
+        if candidate is None or not stat.S_ISREG(candidate.st_mode):
             continue
         if current is not None and os.path.samestat(candidate, current):
             continue

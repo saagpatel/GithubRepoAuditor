@@ -208,3 +208,41 @@ def test_previous_demo_compares_file_identity_once(tmp_path, monkeypatch):
         previous = analyst_views.load_previous_report_path(tmp_path, "user", current)
         assert previous is not None and previous.parent.name == expected
         assert calls == [name, "gone", "alias"] + (["run"] if name == "Run" else [])
+
+
+def test_looping_current_or_catalog_path_does_not_hide_older_reports(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor import analyst_views
+
+    cycle = tmp_path / "cycle"
+    cycle.symlink_to(cycle)
+    previous = tmp_path / "previous"
+    previous.write_text("earlier")
+    catalog = [{"report_path": str(cycle)}, {"report_path": str(previous)}]
+    monkeypatch.setattr(analyst_views, "load_run_catalog", lambda *_: catalog)
+    assert analyst_views.load_previous_report_path(tmp_path, "user") == previous
+    catalog.pop(0)
+    assert analyst_views.load_previous_report_path(tmp_path, "user", cycle) == previous
+
+
+def test_redirected_demo_roots_are_refused_before_generation(
+    tmp_path, monkeypatch, capsys
+):
+    import pytest
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from scripts import build_demo_artifacts as demo
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    for name in ("output", "output/demo-runs"):
+        checkout = tmp_path / Path(name).name
+        target = checkout / name
+        target.parent.mkdir(parents=True)
+        target.symlink_to(scratch, target_is_directory=True)
+        monkeypatch.setattr(demo, "ROOT", checkout)
+        with pytest.raises(ValueError, match="redirected"):
+            demo.main()
+        assert not list(scratch.iterdir())
+        assert "Demo artifacts written" not in capsys.readouterr().out
