@@ -16,6 +16,7 @@ import github_repo_auditor.operator_trend_closure_forecast_reset_controls as res
 from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
 from github_repo_auditor.github_security_coverage import (
     GITHUB_SECURITY_RECEIPT_FILENAME,
+    _remote_repository_result,
     collect_security_coverage,
     write_security_coverage_receipt,
 )
@@ -223,7 +224,30 @@ repos:
         producer_commit="a" * 40,
         api_base_url="https://api.example.test",
     )
-    provider_lag = getattr(request, "param", 0)
+    options = getattr(request, "param", 0)
+    provider_lag = options if isinstance(options, (int, float)) else 0
+    if isinstance(options, dict):
+        state = options.get("repository_state", "observed")
+        lag = options.get("repository_lag", 0)
+        remote = receipt["repositories"]["user/RepoC"]["repository"]
+        if state == "observed":
+            remote["observed_at"] = (now - timedelta(hours=lag)).isoformat()
+        else:
+            reason = {
+                "not_requested": "remote_observation_not_in_receipt",
+                "partial": "default_branch_head_unavailable",
+                "stale": "receipt_stale",
+            }[state]
+            receipt["repositories"]["user/RepoC"]["repository"] = (
+                _remote_repository_result(
+                    state=state,
+                    reason=reason,
+                    observed_at=(now - timedelta(hours=lag)).isoformat()
+                    if state != "not_requested"
+                    else None,
+                    archived=False if state == "partial" else None,
+                )
+            )
     if provider_lag:
         receipt["repositories"]["user/RepoC"]["providers"]["secret_scanning"][
             "observed_at"
@@ -456,6 +480,38 @@ def test_security_clearance_expires_provider_before_receipt(
         check(tmp_path, evaluation_time=now + timedelta(hours=22, seconds=1)) == set()
     )
     assert check(tmp_path, evaluation_time=now, security_max_age_hours=1) == set()
+
+
+@pytest.mark.parametrize(
+    "receipt_backed_truth",
+    [
+        {"repository_state": "not_requested"},
+        {"repository_state": "partial"},
+        {"repository_state": "stale"},
+    ],
+    indirect=True,
+)
+def test_security_clearance_requires_observed_repository(
+    tmp_path, receipt_backed_truth
+):
+    _, now = receipt_backed_truth
+    assert not operator_control_center._latest_truth_cleared_security_repos(
+        tmp_path, evaluation_time=now, report_time=now
+    )
+
+
+@pytest.mark.parametrize("receipt_backed_truth", [{"repository_lag": 2}], indirect=True)
+def test_security_clearance_uses_repository_clock(tmp_path, receipt_backed_truth):
+    _, now = receipt_backed_truth
+    check = operator_control_center._latest_truth_cleared_security_repos
+    assert check(tmp_path, evaluation_time=now, report_time=now - timedelta(hours=2))
+    assert not check(
+        tmp_path,
+        evaluation_time=now,
+        report_time=now - timedelta(hours=2) + timedelta(seconds=1),
+    )
+    assert check(tmp_path, evaluation_time=now + timedelta(hours=22))
+    assert not check(tmp_path, evaluation_time=now + timedelta(hours=22, seconds=1))
 
 
 def test_saved_control_center_uses_current_clock_and_configured_window(

@@ -1198,6 +1198,18 @@ def _latest_truth_cleared_security_repos(
                     allow_nan=False,
                 ):
                     return set()
+                repository = entry["repository"]
+                if repository.get("state") != "observed":
+                    continue
+                repository_clock = _security_report_datetime(
+                    repository.get("observed_at")
+                )
+                if (
+                    repository_clock is None
+                    or not timedelta(0) <= evaluation_time - repository_clock <= window
+                    or (report_time is not None and repository_clock < report_time)
+                ):
+                    continue
                 if (
                     not security["alerts_available"]
                     or derive_security_admission(security).status != "pass"
