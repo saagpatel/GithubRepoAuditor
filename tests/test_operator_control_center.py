@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import github_repo_auditor.control_center_report_state as report_state
 import github_repo_auditor.operator_control_center as operator_control_center
 import github_repo_auditor.operator_follow_through as operator_follow_through
 import github_repo_auditor.operator_resolution_trend as operator_resolution_trend
@@ -9866,7 +9867,6 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
     from types import SimpleNamespace
 
     from github_repo_auditor.app import control_center
-    import github_repo_auditor.control_center_report_state as report_state
 
     _, now = receipt_backed_truth
     clock = (now - timedelta(hours=1)).isoformat()
@@ -9973,11 +9973,7 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
 
 
 def test_saved_artifact_time_handles_invalid_clock_and_filename():
-    from github_repo_auditor.control_center_report_state import (
-        saved_report_artifact_datetime,
-    )
-
-    display = saved_report_artifact_datetime(
+    display = report_state.saved_report_artifact_datetime(
         Path("audit-report-zzzzzzzzzz.json"), "invalid"
     )
     assert display.tzinfo is not None
