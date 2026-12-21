@@ -121,10 +121,10 @@ def _normalized(provider: str, entry: object) -> None:
 def validate_security_overlay(row: object) -> None:
     """Validate one repository's security evidence without modifying it.
 
-    Missing providers and absent legacy counts remain unknown. Supplied
+    Preserve the legacy format, including omitted count buckets. Supplied
     legacy counts must be nonnegative integers. Observed normalized providers
     require the receipt's complete count buckets. Unobserved providers cannot
-    carry counts. This is a shape check, not receipt authorization.
+    carry counts. Receipt authorization is checked separately.
     """
     _require(type(row) is dict, "row")
     _json_native(row, 0, set(), set())
