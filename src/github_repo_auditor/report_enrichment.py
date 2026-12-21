@@ -188,6 +188,11 @@ def build_risk_lookup(output_dir: Path | None) -> dict[str, RiskLookupEntry]:
             exc,
         )
         return {}
+    return risk_lookup_from_snapshot(truth)
+
+
+def risk_lookup_from_snapshot(truth: dict) -> dict[str, RiskLookupEntry]:
+    """Build the same risk lookup from an already supplied snapshot."""
     lookup: dict[str, RiskLookupEntry] = {}
     for project in truth.get("projects") or []:
         identity = project.get("identity") or {}

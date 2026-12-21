@@ -104,25 +104,7 @@ def export_html_dashboard(
     # aggregate posture is derived from it so the HTML export does not re-parse the
     # truth snapshot itself.
     _risk_lookup = build_risk_lookup(output_dir)
-    _tier_counts: dict[str, int] = {}
-    _top_elevated: list[dict] = []
-    for _name, _entry in _risk_lookup.items():
-        _tier_counts[_entry["risk_tier"]] = _tier_counts.get(_entry["risk_tier"], 0) + 1
-        if _entry["risk_tier"] == "elevated":
-            _top_elevated.append(
-                {"repo": _name, "risk_summary": _entry["risk_summary"]}
-            )
-    _risk_posture: dict = (
-        {
-            "elevated_count": _tier_counts.get("elevated", 0),
-            "moderate_count": _tier_counts.get("moderate", 0),
-            "baseline_count": _tier_counts.get("baseline", 0),
-            "deferred_count": _tier_counts.get("deferred", 0),
-            "top_elevated": _top_elevated[:5],
-        }
-        if _risk_lookup
-        else {}
-    )
+    _risk_posture = risk_posture_from_lookup(_risk_lookup)
 
     html = _render_html(
         report_data,
@@ -140,8 +122,39 @@ def export_html_dashboard(
     ).strftime("%Y-%m-%d")
     username = report_data.get("username", "unknown")
     html_path = output_dir / f"dashboard-{username}-{date}.html"
-    html_path.write_text(html)
+    html_path.write_text(html, encoding="utf-8")
     return {"html_path": html_path}
+
+
+def risk_posture_from_lookup(_risk_lookup: dict) -> dict:
+    """Aggregate each project once, including entries with slug aliases."""
+    _tier_counts: dict[str, int] = {}
+    _top_elevated: list[dict] = []
+    # Display names and repository aliases share one lookup entry per project.
+    # Keep both names for individual cards and count each entry once here.
+    seen_entries: set[int] = set()
+    for _name, _entry in _risk_lookup.items():
+        if id(_entry) in seen_entries:
+            continue
+        seen_entries.add(id(_entry))
+        _tier_counts[_entry["risk_tier"]] = _tier_counts.get(_entry["risk_tier"], 0) + 1
+        if _entry["risk_tier"] == "elevated":
+            _top_elevated.append(
+                {"repo": _name, "risk_summary": _entry["risk_summary"]}
+            )
+    _risk_posture: dict = (
+        {
+            "elevated_count": _tier_counts.get("elevated", 0),
+            "moderate_count": _tier_counts.get("moderate", 0),
+            "baseline_count": _tier_counts.get("baseline", 0),
+            "deferred_count": _tier_counts.get("deferred", 0),
+            "top_elevated": _top_elevated[:5],
+        }
+        if _risk_lookup
+        else {}
+    )
+
+    return _risk_posture
 
 
 # ── HTML rendering ────────────────────────────────────────────────────
@@ -906,6 +919,19 @@ def _lens_summary_section(report_data: dict) -> str:
     </div>"""
 
 
+def _combined_open_alerts(alerts: object) -> str:
+    """Display only the total of two known counts, never raw provider values."""
+    if not isinstance(alerts, dict):
+        return "Unknown"
+    counts = []
+    for provider in ("code_scanning", "secret_scanning"):
+        value = alerts.get(provider)
+        if type(value) is not int or value < 0:
+            return "Unknown"
+        counts.append(value)
+    return str(sum(counts))
+
+
 def _security_overview_section(report_data: dict) -> str:
     posture = report_data.get("security_posture", {})
     coverage = posture.get("provider_coverage", {})
@@ -933,7 +959,7 @@ def _security_overview_section(report_data: dict) -> str:
         </div>
         <div class="lens-card">
           <div class="kpi-label">Open Alerts</div>
-          <div class="lens-score">{alerts.get("code_scanning", 0) + alerts.get("secret_scanning", 0)}</div>
+          <div class="lens-score">{_combined_open_alerts(alerts)}</div>
           <div class="lens-text">Combined code and secret scanning alerts.</div>
         </div>
       </div>
