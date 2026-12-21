@@ -705,6 +705,7 @@ def _publish_portfolio_truth_locked(
             )
     try:
         build_result = build_portfolio_truth_snapshot(
+            security_max_age_hours=security_max_age_hours,
             workspace_root=workspace_root,
             catalog_path=catalog_path,
             legacy_registry_path=legacy_registry_path,

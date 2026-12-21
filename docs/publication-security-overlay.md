@@ -44,6 +44,17 @@ to the intended repository. Repository and provider observation times
 must not follow the production time of a claimed receipt, including on
 unmatched rows. The same provider count bounds apply to saved snapshots.
 
+## Collection and observation
+
+Only rows that satisfy the full receipt contract count toward the collected
+set. The required and outgoing sets together must equal that set. A
+standalone row can describe a repository without satisfying collection or
+proving that a previous finding was resolved. Before evaluating departures,
+the builder checks every collected row against the batch production time,
+run clock and configured freshness window. This includes repositories that
+are absent from the current workspace. Historical evidence keeps its own
+evaluation clock.
+
 ## Membership in saved snapshots
 
 Every member must use the production policy `portfolio-default-attention-v1`.

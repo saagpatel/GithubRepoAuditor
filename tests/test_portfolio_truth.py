@@ -5284,7 +5284,7 @@ def test_security_input_rejects_clock_skew_beyond_tolerance(
         "age_hours": 0.0,
         "producer_commit": "a" * 40,
         "cohort_policy": "portfolio-default-attention-v1",
-        "cohort_repository_count": 1,
+        "cohort_repository_count": 0,  # No collection rows in this clock-only example.
         "path": "/evidence/github-security-coverage-latest.json",
     }
     built = build_portfolio_truth_snapshot(
@@ -5840,6 +5840,41 @@ def test_portfolio_report_security_posture_lists_open_alerts(
     validate_portfolio_report_markdown(markdown)
 
 
+def test_nonmember_observations_are_visible_without_receipt_admission(
+    portfolio_workspace,
+    portfolio_catalog,
+    legacy_registry,
+):
+    from github_repo_auditor.portfolio_truth_reconcile import _build_security_fields
+
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+    ).snapshot
+    security = _build_security_fields(
+        {
+            "dependabot": {"available": True, "high": 0, "critical": 0},
+            "code_scanning": {"available": True, "high": 0, "critical": 0},
+            "secret_scanning": {"available": True, "open": 0},
+        }
+    )
+    assert security.coverage_state == "complete"
+    assert not security.cohort_member and not security.alerts_available
+    single = replace(
+        snapshot, projects=[replace(snapshot.projects[0], security=security)]
+    )
+    markdown = render_portfolio_report_markdown(single, "output/x.json")
+    assert "Security evidence remains UNKNOWN for 1 repo" in markdown
+    assert "Security overlay not run" not in markdown
+    assert "admitted repos are clear" not in markdown
+    assert (
+        "| Repos with unadmitted security evidence | 1 |"
+        in render_registry_markdown(single)
+    )
+
+
 def test_portfolio_report_security_posture_scanned_clear(
     portfolio_workspace: Path,
     portfolio_catalog: Path,
@@ -6146,6 +6181,7 @@ def test_publish_uses_bound_security_max_age_for_remote_evidence(
     }
 
     built = build_portfolio_truth_snapshot(
+        security_max_age_hours=binding.max_age_hours,
         workspace_root=portfolio_workspace,
         catalog_path=portfolio_catalog,
         legacy_registry_path=legacy_registry,

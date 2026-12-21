@@ -9,6 +9,7 @@ the supported metadata. Receipt authorization and freshness are separate.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 
 from . import github_security_coverage as receipt
 from .security_provider_validation import (
@@ -229,3 +230,51 @@ def validate_security_lookup(lookup: dict[str, dict]) -> None:
             "unique owner-qualified repository key must agree with the row",
         )
         identities.add(name.casefold())
+
+
+def validate_receipt_batch(
+    rows: dict[str, dict],
+    *,
+    produced_at: datetime,
+    current: datetime,
+    max_age_hours: int,
+    metadata: dict,
+) -> None:
+    """Check even departed and unmatched rows before they can influence a cohort."""
+    _require(
+        type(max_age_hours) is int and max_age_hours > 0, "receipt freshness window"
+    )
+    stale = (current - produced_at).total_seconds() / 3600 > max_age_hours
+    state = "stale" if stale else "fresh"
+    _require(metadata.get("state") == state, "receipt batch freshness")
+    _require(
+        metadata.get("schema_version") == receipt.GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION
+        and metadata.get("cohort_policy") == receipt.DEFAULT_COHORT_POLICY,
+        "receipt batch contract",
+    )
+    for row in rows.values():
+        _require(
+            receipt._parse_datetime(
+                row["source_produced_at"], field_name="source_produced_at"
+            )
+            == produced_at
+            and row["receipt_state"] == state,
+            "receipt batch source or freshness mismatch",
+        )
+        remote = receipt._validate_remote_repository(
+            row["repository"],
+            receipt_is_stale=stale,
+            produced_at=produced_at,
+            current=current,
+            max_age_hours=max_age_hours,
+        )
+        _require(remote == row["repository"], "repository observation freshness")
+        for name, provider in row["providers"].items():
+            receipt.validate_normalized_security_provider(
+                name,
+                provider,
+                produced_at=produced_at,
+                current=current,
+                max_age_hours=max_age_hours,
+                receipt_is_stale=stale,
+            )

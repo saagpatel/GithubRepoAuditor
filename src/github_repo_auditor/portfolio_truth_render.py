@@ -41,6 +41,10 @@ def _security_overview(projects: list[PortfolioTruthProject]) -> dict[str, int]:
             security.cohort_member
             or security.alerts_available
             or admission.has_findings
+            or any(
+                provider.get("state") == "observed"
+                for provider in security.providers.values()
+            )
         ):
             continue
         scanned += int(admission.evidence_complete)

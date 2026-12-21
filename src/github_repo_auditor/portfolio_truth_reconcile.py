@@ -16,6 +16,7 @@ from github_repo_auditor.github_security_coverage import (
 from github_repo_auditor.security_overlay_validation import (
     has_receipt,
     unattested_metadata,
+    validate_receipt_batch,
     validate_security_lookup,
     validate_security_overlay,
 )
@@ -1032,6 +1033,7 @@ def build_portfolio_truth_snapshot(
     release_count_by_name: dict[str, int] | None = None,
     degraded_dimensions_by_name: dict[str, list[str]] | None = None,
     security_alerts_by_name: dict[str, dict] | None = None,
+    security_max_age_hours: int = 24,
     security_coverage_metadata: dict[str, Any] | None = None,
     prior_security_alerts_by_name: dict[str, dict] | None = None,
     prior_security_cohort_repositories: tuple[str, ...] | None = None,
@@ -1063,6 +1065,19 @@ def build_portfolio_truth_snapshot(
     reconcile_receipt = (
         security_coverage_metadata is not None and security_alerts_by_name is not None
     )
+    if not reconcile_receipt and (
+        require_cohort_transition
+        or security_cohort_required is not None
+        or security_cohort_outgoing is not None
+        or security_cohort_transition is not None
+        or (
+            security_coverage_metadata is not None
+            and security_coverage_metadata.get("cohort_repository_count") != 0
+        )
+    ):
+        raise ValueError(
+            "Receipt metadata and a collection lookup are required for cohort verification."
+        )
     candidate = (
         derive_candidate_cohort(
             context,
@@ -1073,15 +1088,15 @@ def build_portfolio_truth_snapshot(
         if reconcile_receipt
         else None
     )
-    projects = context.materialize_projects(
-        security_alerts_by_name,
-        repo_status_lookup=repo_status_by_name,
-    )
     cohort_transition: CohortTransitionOutcome | None = None
     if reconcile_receipt:
         assert candidate is not None
         assert security_coverage_metadata is not None
         assert security_alerts_by_name is not None
+        validate_security_lookup(security_alerts_by_name)
+        collected = {
+            key: row for key, row in security_alerts_by_name.items() if has_receipt(row)
+        }
         receipt_time_value = security_coverage_metadata.get("produced_at")
         try:
             receipt_time = datetime.fromisoformat(
@@ -1101,13 +1116,27 @@ def build_portfolio_truth_snapshot(
                     current_projects=candidate.projects,
                     required=security_cohort_required
                     if security_cohort_required is not None
-                    else tuple(sorted(security_alerts_by_name)),
-                    receipt=tuple(sorted(security_alerts_by_name)),
+                    else tuple(sorted(collected)),
+                    receipt=tuple(sorted(collected)),
                     metadata=security_coverage_metadata,
                     now=now,
                     observed_at=None,
                 ),
             ) from exc
+        validate_receipt_batch(
+            collected,
+            produced_at=receipt_time,
+            current=now,
+            max_age_hours=security_max_age_hours,
+            metadata=security_coverage_metadata,
+        )
+    projects = context.materialize_projects(
+        security_alerts_by_name,
+        repo_status_lookup=repo_status_by_name,
+    )
+    if reconcile_receipt:
+        assert candidate is not None
+        assert security_coverage_metadata is not None
         receipt_candidate_projects = _projects_at_clock(
             candidate.projects, now=receipt_time
         )
@@ -1119,13 +1148,18 @@ def build_portfolio_truth_snapshot(
             receipt_observed_at=receipt_time,
             now=now,
             receipt_final_projects=_projects_at_clock(projects, now=receipt_time),
-            security_alerts_by_name=security_alerts_by_name,
+            security_alerts_by_name=collected,
             prior_security_alerts_by_name=prior_security_alerts,
             required_repositories=security_cohort_required,
             outgoing_repositories=security_cohort_outgoing,
             transition=security_cohort_transition,
             require_cohort_transition=require_cohort_transition,
         )
+        count = security_coverage_metadata.get("cohort_repository_count")
+        if type(count) is not int or count != len(collected):
+            raise ValueError(
+                "Receipt metadata count differs from collected repositories."
+            )
         # Pending attention is deliberately uncollected, never synthetic coverage.
         projects = [
             replace(

@@ -1418,3 +1418,91 @@ def test_current_security_retention_is_not_reported_as_clock_departure() -> None
     assert outcome.final == (CLOCK_REPO,)
     assert outcome.clock_departed == ()
     assert outcome.departed == ()
+
+
+def _build_test_batch(
+    workspace_fixture, rows, *, outgoing=(), required=("d/Alpha",), **kwargs
+):
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    workspace, catalog, _ = workspace_fixture
+    return build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        legacy_registry_path=workspace / "project-registry.md",
+        include_notion=False,
+        now=NOW,
+        security_alerts_by_name=rows,
+        security_coverage_metadata={
+            **_metadata(NOW),
+            "cohort_repository_count": len(required) + len(outgoing),
+        },
+        security_cohort_required=required,
+        security_cohort_outgoing=outgoing,
+        security_cohort_transition=_transition(
+            kind="shrink" if outgoing else "steady", outgoing=outgoing
+        ),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("standalone", [{}, {"issues": {"open": 4}}])
+def test_standalone_row_cannot_replace_required_collection(
+    transition_workspace, standalone
+):
+    rows = {**_truth_alerts(), "d/Beta": standalone}
+    # A descriptive row outside the workspace does not enlarge a receipt.
+    result = _build_test_batch(transition_workspace, rows)
+    assert result.cohort_transition is not None
+    workspace, catalog, _ = transition_workspace
+    _git_project(workspace, "Beta", "d/Beta")
+    with catalog.open("a") as handle:
+        handle.write(
+            "\n  Beta:\n    lifecycle_state: active\n    operating_path: maintain\n    category: commercial\n"
+        )
+    required = ("d/Alpha", "d/Beta")
+    full = validate_security_coverage_receipt(
+        _sign(_legacy_receipt_payload(required)),
+        expected_cohort_count=2,
+        now=NOW,
+    ).entries_by_full_name
+    control = _build_test_batch(transition_workspace, full, required=required)
+    assert control.cohort_transition.required == required
+    with pytest.raises(ValueError, match=r"uncollected=\['d/Beta'\]"):
+        _build_test_batch(transition_workspace, rows, required=required)
+
+
+def test_departed_repository_still_requires_current_bound_evidence(
+    transition_workspace,
+):
+    from github_repo_auditor.github_security_coverage import _provider_result
+
+    absent = "d/Departed"
+    rows = validate_security_coverage_receipt(
+        _sign(_legacy_receipt_payload(("d/Alpha", absent))),
+        max_age_hours=24,
+        expected_cohort_count=2,
+        now=NOW,
+    ).entries_by_full_name
+    row = rows[absent]
+    row["providers"]["dependabot"] = _provider_result(
+        "dependabot",
+        state="observed",
+        observed_at=(NOW - timedelta(hours=25)).isoformat(),
+        http_status=200,
+        pagination_complete=True,
+        counts={"critical": 0, "high": 0, "medium": 0, "low": 0},
+    )
+    with pytest.raises(ValueError, match="older than the configured freshness window"):
+        _build_test_batch(transition_workspace, rows, outgoing=(absent,))
+    result = _build_test_batch(
+        transition_workspace, rows, outgoing=(absent,), security_max_age_hours=25
+    )
+    assert result.cohort_transition.departed == (absent,)
+    row["source_produced_at"] = (NOW + timedelta(minutes=1)).isoformat()
+    with pytest.raises(ValueError, match="batch source"):
+        _build_test_batch(
+            transition_workspace, rows, outgoing=(absent,), security_max_age_hours=25
+        )
