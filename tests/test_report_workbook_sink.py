@@ -114,3 +114,33 @@ def test_long_collision_keeps_date_and_extension(tmp_path):
     second = dated_workbook_sink(tmp_path)(path, b"second")
     assert "-2026-12-15-" in second.name and second.suffix == ".xlsx"
     assert path.read_bytes() == b"first" and second.read_bytes() == b"second"
+
+
+def test_verify_bytes_after_sync_even_on_coarse_clocks(tmp_path, monkeypatch):
+    target = tmp_path / "coarse.xlsx"
+    sync = os.fsync
+    fingerprint = sink_module._fingerprint
+
+    def rewrite_during_sync(fd):
+        sync(fd)
+        if os.path.samestat(os.fstat(fd), tmp_path.stat()):
+            target.write_bytes(b"later")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sink_module.os, "fsync", rewrite_during_sync)
+        patch.setattr(sink_module, "_fingerprint", lambda info: fingerprint(info)[:-2])
+        with pytest.raises(OSError, match="bytes differ"):
+            dated_workbook_sink(tmp_path)(target, b"first")
+    assert target.read_bytes() == b"later"
+
+
+def test_unreadable_mode_is_rejected_before_writing(tmp_path):
+    target = tmp_path / "unreadable.xlsx"
+    previous = os.umask(0o477)
+    try:
+        with pytest.raises(OSError, match="private"):
+            dated_workbook_sink(tmp_path)(target, b"first")
+    finally:
+        os.umask(previous)
+    assert target.stat().st_size == 0
+    assert not target.stat().st_mode & 0o400

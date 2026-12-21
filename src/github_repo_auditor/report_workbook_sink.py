@@ -36,6 +36,7 @@ def _require_private(fd: int) -> None:
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.getuid()
         or info.st_nlink != 1
+        or not info.st_mode & stat.S_IRUSR
         or info.st_mode & 0o077
     ):
         raise OSError("Dated workbook is not private.")
@@ -132,10 +133,12 @@ class DatedWorkbookSink:
                     pending = pending[count:]
                 os.fsync(fd)
                 fingerprint = _fingerprint(verify(len(content)))
-                _verify_payload(fd, content, fingerprint)
-                verify(len(content))
                 _trusted_directory(directory, output_dir, parent=True)
                 os.fsync(directory)
+                verify(len(content))
+                # A same-length write can be invisible to coarse timestamps.
+                # Compare the actual bytes after both syncs have returned.
+                _verify_payload(fd, content, fingerprint)
                 _trusted_directory(directory, output_dir, parent=True)
                 if _fingerprint(verify(len(content))) != fingerprint:
                     raise OSError("Dated workbook changed during directory sync.")
