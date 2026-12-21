@@ -176,10 +176,9 @@ def invoke(payload: bytes) -> bytes:
         for source in package.rglob("*.py"):
             if not _trusted(source).is_relative_to(package):
                 raise RuntimeError("Publication worker source is outside its package.")
-        # Keep the venv executable spelling so its installed environment is retained.
-        executable = Path(sys.executable).absolute()
-        _trusted(executable.parent, directory=True)
-        _trusted(executable)
+        # Execute the validated file, never the original symlink spelling.
+        # The caller's environment paths below retain venv dependencies.
+        executable = _trusted(Path(sys.executable).absolute())
         dependencies = sorted(
             {
                 str(_trusted(Path(sysconfig.get_path(key)), directory=True))

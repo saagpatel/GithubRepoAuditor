@@ -89,13 +89,38 @@ def _main():
                 origin = trusted(Path(spec.origin))
                 if not in_roots(origin):
                     raise ImportError("Publication import is outside trusted roots.")
+                # PathFinder's original loader may retain a mutable alias.
+                # Recreate it with the verified canonical origin and package path.
+                if not isinstance(
+                    spec.loader,
+                    (
+                        importlib.machinery.SourceFileLoader,
+                        importlib.machinery.SourcelessFileLoader,
+                        importlib.machinery.ExtensionFileLoader,
+                    ),
+                ):
+                    raise ImportError("Unsupported publication module loader.")
+                spec = importlib.util.spec_from_file_location(
+                    fullname,
+                    str(origin),
+                    submodule_search_locations=(
+                        [str(origin.parent)]
+                        if spec.submodule_search_locations is not None
+                        else None
+                    ),
+                )
             else:
                 locations = spec.submodule_search_locations
-                if not locations or not all(
-                    in_roots(trusted(Path(location), directory=True))
-                    for location in locations
-                ):
+                if not locations:
                     raise ImportError("Untrusted publication namespace package.")
+                canonical = [
+                    trusted(Path(location), directory=True) for location in locations
+                ]
+                if not all(in_roots(location) for location in canonical):
+                    raise ImportError("Untrusted publication namespace package.")
+                spec.submodule_search_locations = [
+                    str(location) for location in canonical
+                ]
             return spec
 
     index = sys.meta_path.index(importlib.machinery.PathFinder)

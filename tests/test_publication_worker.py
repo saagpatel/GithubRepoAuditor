@@ -99,8 +99,18 @@ def test_installed_layout_keeps_stdlib_first_and_checks_dependency_files(
         "raise RuntimeError('shadowed stdlib')\n"
     )
     (installed / "struct.py").chmod(0o666)
+    trusted_dir = installed / "trusted"
+    trusted_dir.mkdir()
+    target = trusted_dir / "actual_helper.py"
+    target.write_text(
+        f"VALUE = b'loaded'\nassert __file__ == {str(target.resolve())!r}\n"
+    )
+    hop = tmp_path / "replaceable"
+    hop.mkdir()
+    hop.chmod(0o777)
+    (hop / "link").symlink_to(target)
     helper = installed / "publication_test_helper.py"
-    helper.write_text("VALUE = b'loaded'\n")
+    helper.symlink_to(hop / "link")
     transaction = package / "publication_transaction.py"
     transaction.write_text(
         "import struct\nfrom publication_test_helper import VALUE\n"
@@ -199,6 +209,40 @@ def test_round_trip_with_high_numbered_pipes(package):
 
         worker.subprocess.Popen = high_pipes
         assert worker.invoke(b"high descriptors") == b"srotpircsed hgih"
+        """,
+    )
+
+
+def test_multihop_interpreter_uses_canonical_file_and_venv_dependencies(
+    package, tmp_path
+):
+    (package / "publication_transaction.py").write_text(
+        "import yaml\ndef transact(payload): return yaml.safe_dump({'ok': True}).encode()\n"
+    )
+    hop = tmp_path / "replaceable"
+    hop.mkdir()
+    hop.chmod(0o777)
+    middle = hop / "python"
+    middle.symlink_to(sys.executable)
+    alias = tmp_path / "python-alias"
+    alias.symlink_to(middle)
+    _run(
+        package,
+        f"""
+        import os
+        from pathlib import Path
+        from github_repo_auditor import publication_worker as worker
+        original = sys.executable
+        canonical = str(Path(original).resolve())
+        real_popen = worker.subprocess.Popen
+        sys.executable = {str(alias)!r}
+        def change_alias_before_launch(args, **kwargs):
+            assert args[0] == canonical
+            Path({str(middle)!r}).unlink()
+            Path({str(middle)!r}).symlink_to('/nonexistent-publication-python')
+            return real_popen(args, **kwargs)
+        worker.subprocess.Popen = change_alias_before_launch
+        assert b'ok: true' in worker.invoke(b'request')
         """,
     )
 
