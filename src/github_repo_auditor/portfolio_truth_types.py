@@ -275,6 +275,8 @@ class PortfolioTruthProject:
     repository_state: dict[str, Any] = field(default_factory=dict)
     provenance: dict[str, dict[str, str]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    issues: dict[str, Any] = field(default_factory=dict)
+    code_quality: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -287,6 +289,8 @@ class PortfolioTruthProject:
             "repository_state": dict(self.repository_state),
             "provenance": self.provenance,
             "warnings": list(self.warnings),
+            **({"issues": dict(self.issues)} if self.issues else {}),
+            **({"code_quality": dict(self.code_quality)} if self.code_quality else {}),
         }
 
 

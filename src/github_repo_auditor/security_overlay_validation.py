@@ -63,6 +63,19 @@ def _metadata(row: dict) -> None:
         _counters(row["issues"], frozenset({"open", "closed", "total"}), legacy=False)
     if "code_quality" in row:
         _counters(row["code_quality"], frozenset({"warning", "note"}), legacy=False)
+    if row.get("receipt_state") == "stale":
+        for name in ("issues", "code_quality"):
+            if name in row:
+                counters = row[name]
+                _require(
+                    counters.get("available") is not True
+                    and all(
+                        value == 0
+                        for key, value in counters.items()
+                        if key != "available"
+                    ),
+                    "stale receipt with available counters",
+                )
     if "repository" in row:
         repo = row["repository"]
         _require(type(repo) is dict, "repository metadata")
@@ -75,6 +88,11 @@ def _metadata(row: dict) -> None:
                     "repository name",
                 )
         else:
+            _require(
+                type(repo.get("state")) is str
+                and repo["state"] in receipt.REMOTE_REPOSITORY_STATES,
+                "canonical repository state",
+            )
             receipt._validate_normalized_remote_repository(repo)
             if row.get("receipt_state") == "stale":
                 _require(

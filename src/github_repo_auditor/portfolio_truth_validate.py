@@ -75,6 +75,8 @@ from github_repo_auditor.portfolio_truth_types import (
 from github_repo_auditor.producer_preflight import ProducerEvidence
 from github_repo_auditor.registry_parser import _normalize, parse_registry_markdown
 from github_repo_auditor.security_admission import derive_security_admission
+from github_repo_auditor.security_overlay_validation import validate_security_overlay
+from github_repo_auditor.security_provider_validation import validate_security_provider
 
 
 def validate_truth_snapshot(
@@ -254,6 +256,13 @@ def validate_truth_snapshot(
             key,
             snapshot.generated_at,
             security_max_age_hours,
+        )
+        validate_security_overlay(
+            {
+                "issues": project.issues,
+                "code_quality": project.code_quality,
+                "receipt_state": project.security.receipt_state,
+            }
         )
         _validate_repository_state(
             project.repository_state,
@@ -979,7 +988,25 @@ def _validate_security_fields(
     )
     if not has_receipt_evidence:
         if providers:
-            _validate_legacy_security_fields(security, project_key)
+            legacy_keys = {
+                "state",
+                "observed_at",
+                "http_status",
+                "reason",
+                "etag",
+                "last_modified",
+                "pagination_complete",
+                "counts",
+            }
+            if all(
+                isinstance(entry, Mapping)
+                and set(entry) == legacy_keys
+                and entry.get("reason") == "legacy_ghas_entry"
+                for entry in providers.values()
+            ):
+                _validate_legacy_security_fields(security, project_key)
+            else:
+                _validate_unattested_normalized_security_fields(security, project_key)
         else:
             _validate_unattested_security_fields(security, project_key)
         return
@@ -1086,6 +1113,57 @@ def _validate_security_fields(
     if security.alerts_available is not (expected_coverage == "complete"):
         raise ValueError(
             f"Security alerts_available for {project_key} does not match coverage."
+        )
+
+
+def _validate_unattested_normalized_security_fields(
+    security: SecurityFields, project_key: str
+) -> None:
+    """Validate partial normalized observations without inventing receipt proof."""
+    if (
+        security.receipt_state != "unknown"
+        or security.receipt_schema_version
+        or security.source_produced_at
+        or set(security.providers) != set(PROVIDER_NAMES)
+    ):
+        raise ValueError(
+            f"Unattested normalized security for {project_key} is invalid."
+        )
+    states = {}
+    for name, entry in security.providers.items():
+        validate_security_provider(name, entry)
+        states[name] = entry.get("state", "unknown")
+    count_fields = {
+        "dependabot": ("critical", "high", "medium", "low"),
+        "code_scanning": ("critical", "high"),
+        "secret_scanning": ("open",),
+    }
+    for name, keys in count_fields.items():
+        for key in keys:
+            expected = (
+                security.providers[name]["counts"][key]
+                if states[name] == "observed"
+                else None
+            )
+            if getattr(security, f"{name}_{key}") != expected:
+                raise ValueError(
+                    f"Unattested normalized security count for {project_key}/{name}/{key} differs."
+                )
+    observed = sum(state == "observed" for state in states.values())
+    coverage = (
+        "complete"
+        if observed == len(PROVIDER_NAMES)
+        else "partial"
+        if observed
+        else "stale"
+        if "stale" in states.values()
+        else "unknown"
+    )
+    if security.coverage_state != coverage or security.alerts_available is not (
+        coverage == "complete"
+    ):
+        raise ValueError(
+            f"Unattested normalized security coverage for {project_key} differs."
         )
 
 
@@ -2312,6 +2390,8 @@ def _project_from_payload(payload: object) -> PortfolioTruthProject:
             repository_state=dict(payload.get("repository_state", {})),
             provenance=dict(payload.get("provenance", {})),
             warnings=list(payload.get("warnings", [])),
+            issues=payload.get("issues", {}),
+            code_quality=payload.get("code_quality", {}),
         )
     except KeyError as exc:
         raise ValueError(

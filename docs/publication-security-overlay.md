@@ -31,6 +31,10 @@ no counts. Supplied response fields must agree with one possible observation
 under the security receipt contract. Partial results can omit response
 metadata. The publication layer checks compatibility only. The receipt
 loader remains responsible for authorization and freshness.
+Partial normalized overlays retain their supplied provider evidence in the
+snapshot. Omitted providers remain unknown and do not imply zero findings.
+Without receipt provenance, these overlays cannot establish fresh coverage
+for security admission.
 
 The worker accepts only the following fields in a normalized provider.
 
@@ -77,11 +81,15 @@ Both formats permit these additional fields.
   strings. `cohort_member` is a boolean.
 - `source_produced_at` is a timestamp with a time zone.
 - `receipt_state` accepts `fresh`, `stale` or `unknown`. Stale rows cannot
-  report available or observed counts, or observed or partial repository
-  state. A normalized stale repository observation may be supplied.
+  report available or observed counts, including positive issue or code-quality
+  counters, or observed or partial repository state. A normalized stale
+  repository observation may be supplied. Repository states must use their
+  canonical spelling.
 
 Issue and code quality counters never supply security counts. A valid
 legacy row can report both four open issues and two open security alerts.
+Supplied counters are preserved separately in the project’s `issues` and
+`code_quality` fields. Omitted counters remain omitted.
 
 ```json
 {

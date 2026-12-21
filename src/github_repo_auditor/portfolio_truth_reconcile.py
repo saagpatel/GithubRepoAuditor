@@ -1352,7 +1352,9 @@ def _build_security_fields(ghas_entry: dict[str, Any] | None) -> SecurityFields:
     raw_providers = ghas_entry.get("providers")
     if isinstance(raw_providers, dict):
         providers = {
-            name: dict(raw_providers.get(name) or {})
+            name: dict(raw_providers[name])
+            if name in raw_providers
+            else {"state": "unknown"}
             for name in ("dependabot", "code_scanning", "secret_scanning")
         }
     else:
@@ -1870,6 +1872,8 @@ def _build_truth_project(
         repository_state=repository_state,
         provenance=provenance,
         warnings=warnings,
+        issues=dict((security_entry or {}).get("issues") or {}),
+        code_quality=dict((security_entry or {}).get("code_quality") or {}),
     )
 
 

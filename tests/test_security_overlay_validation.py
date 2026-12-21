@@ -639,6 +639,46 @@ def test_stale_receipt_cannot_claim_current_repository_state(state):
         validate_security_overlay({**row, "receipt_state": "fresh"})
 
 
+@pytest.mark.parametrize("state", ["observed", "partial"])
+def test_padded_repository_state_cannot_bypass_stale_check(state):
+    from github_repo_auditor.github_security_coverage import _remote_repository_result
+
+    repo = _remote_repository_result(
+        state=state,
+        observed_at="2026-12-15T12:00:00Z",
+        reason=None if state == "observed" else "default_branch_head_unavailable",
+        default_branch="main",
+        head_sha="b" * 40,
+        archived=True,
+    )
+    repo["state"] = f" {state} "
+    with pytest.raises(ValueError, match="canonical repository state"):
+        validate_security_overlay({"receipt_state": "stale", "repository": repo})
+
+
+@pytest.mark.parametrize("metadata", ["issues", "code_quality"])
+@pytest.mark.parametrize("normalized", [False, True])
+def test_stale_receipt_cannot_claim_available_metadata(metadata, normalized):
+    counter = "open" if metadata == "issues" else "warning"
+    security = (
+        {"providers": {"secret_scanning": {"state": "stale"}}}
+        if normalized
+        else {"secret_scanning": {"available": False, "open": 0}}
+    )
+    for counters in ({"available": True, counter: 0}, {counter: 4}):
+        with pytest.raises(ValueError, match="stale receipt"):
+            validate_security_overlay(
+                {"receipt_state": "stale", metadata: counters, **security}
+            )
+    validate_security_overlay(
+        {
+            "receipt_state": "stale",
+            metadata: {"available": False, counter: 0},
+            **security,
+        }
+    )
+
+
 @pytest.mark.parametrize(
     "row",
     [

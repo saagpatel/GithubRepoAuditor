@@ -2903,6 +2903,7 @@ def test_simple_repository_identity_does_not_become_remote_observation(
         if project.identity.display_name == "Alpha"
     )
     assert alpha.security.secret_scanning_open == 2
+    assert alpha.issues == {"available": True, "open": 4}
     assert alpha.derived.archived is False
     assert alpha.repository_state["remote_default_branch"] == {
         "state": "unknown",
@@ -2910,6 +2911,116 @@ def test_simple_repository_identity_does_not_become_remote_observation(
         "reason": "no independent live remote read was performed by portfolio generation",
     }
     validate_truth_snapshot(result.snapshot)
+
+
+@pytest.mark.parametrize("example", [0, 1])
+@pytest.mark.parametrize("extra_metadata", [False, True])
+def test_documented_security_examples_survive_serialized_snapshot(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    example: int,
+    extra_metadata: bool,
+) -> None:
+    import re
+
+    from github_repo_auditor.security_overlay_validation import (
+        validate_security_overlay,
+    )
+
+    guide = (
+        Path(__file__).resolve().parents[1] / "docs/publication-security-overlay.md"
+    ).read_text()
+    examples = re.findall(r"```json\n(.*?)\n```", guide, flags=re.DOTALL)
+    row = json.loads(examples[example])
+    if extra_metadata:
+        row["issues"] = {"available": True, "open": 4}
+        row["code_quality"] = {"available": True, "warning": 3, "note": 1}
+    validate_security_overlay(row)
+    result = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+        now=datetime.fromtimestamp(1_700_200_000, tz=timezone.utc),
+        security_alerts_by_name={"Alpha": row},
+    )
+    payload = json.loads(json.dumps(result.snapshot.to_dict()))
+    project = next(
+        p for p in payload["projects"] if p["identity"]["display_name"] == "Alpha"
+    )
+    assert project["security"]["secret_scanning_open"] == (1 if example == 0 else 2)
+    assert project["security"]["dependabot_high"] is None
+    assert project["security"]["code_scanning_high"] is None
+    assert project.get("issues", {}) == row.get("issues", {})
+    assert project.get("code_quality", {}) == row.get("code_quality", {})
+    validate_truth_snapshot(_snapshot_from_payload(payload))
+
+
+@pytest.mark.parametrize(
+    ("state", "coverage"),
+    [("unknown", "unknown"), ("forbidden", "unknown"), ("stale", "stale")],
+)
+def test_unattested_provider_states_survive_snapshot_without_zero_counts(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    state: str,
+    coverage: str,
+) -> None:
+    from github_repo_auditor.security_overlay_validation import (
+        validate_security_overlay,
+    )
+
+    row = {"providers": {"secret_scanning": {"state": state}}}
+    validate_security_overlay(row)
+    result = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+        now=datetime.fromtimestamp(1_700_200_000, tz=timezone.utc),
+        security_alerts_by_name={"Alpha": row},
+    )
+    payload = json.loads(json.dumps(result.snapshot.to_dict()))
+    project = next(
+        p for p in payload["projects"] if p["identity"]["display_name"] == "Alpha"
+    )
+    assert project["security"]["coverage_state"] == coverage
+    assert project["security"]["secret_scanning_open"] is None
+    assert project["security"]["providers"]["dependabot"] == {"state": "unknown"}
+    validate_truth_snapshot(_snapshot_from_payload(payload))
+
+
+def test_unattested_normalized_snapshot_rejects_count_mismatch(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+) -> None:
+    row = {
+        "providers": {
+            "secret_scanning": {
+                "state": "observed",
+                "pagination_complete": True,
+                "counts": {"open": 2},
+            }
+        }
+    }
+    result = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+        now=datetime.fromtimestamp(1_700_200_000, tz=timezone.utc),
+        security_alerts_by_name={"Alpha": row},
+    )
+    payload = json.loads(json.dumps(result.snapshot.to_dict()))
+    project = next(
+        p for p in payload["projects"] if p["identity"]["display_name"] == "Alpha"
+    )
+    project["security"]["secret_scanning_open"] = 0
+    with pytest.raises(ValueError, match="count.*differs"):
+        validate_truth_snapshot(_snapshot_from_payload(payload))
 
 
 @pytest.mark.parametrize("remote_state", ["observed", "partial"])
