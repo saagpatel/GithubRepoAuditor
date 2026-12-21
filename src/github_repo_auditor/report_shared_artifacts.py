@@ -34,7 +34,6 @@ def refresh_shared_artifacts_from_report(
     *,
     diff_dict: dict | None = None,
 ) -> dict[str, Path]:
-    output_dir.mkdir(parents=True, exist_ok=True)
     approval_json, approval_md, _payload = write_approval_center_artifacts(
         report, output_dir, approval_view=getattr(args, "approval_view", "all")
     )

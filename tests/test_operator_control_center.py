@@ -10084,7 +10084,9 @@ def test_saved_artifact_time_handles_invalid_clock_and_filename():
     assert display.tzinfo is not None
 
 
-@pytest.mark.parametrize("clock_kind", ["missing", "integer", "control-character"])
+@pytest.mark.parametrize(
+    "clock_kind", ["valid", "missing", "integer", "control-character"]
+)
 def test_shared_refresh_keeps_untrusted_clock_and_warnings(
     tmp_path, receipt_backed_truth, monkeypatch, clock_kind
 ):
@@ -10092,7 +10094,6 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
 
     from openpyxl import load_workbook
 
-    import github_repo_auditor.control_center_report_state as report_state
     import github_repo_auditor.report_shared_artifacts as artifacts
 
     _, now = receipt_backed_truth
@@ -10107,6 +10108,8 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
             {
                 "metadata": {
                     **_repo_audit()["metadata"],
+                    "html_url": "https://github.com/user/RepoC",
+                    "clone_url": "https://github.com/user/RepoC.git",
                     "private": False,
                     "fork": False,
                     "archived": False,
@@ -10127,7 +10130,12 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
             }
         ],
         review_targets=[
-            {"repo": "RepoC", "reason": "security_posture changed.", "severity": 1.0}
+            {
+                "repo": "RepoC",
+                "reason": "Security changed.",
+                "severity": 1.0,
+                "recommended_next_step": "Review security.",
+            }
         ],
     )
     if clock_kind == "missing":
@@ -10158,6 +10166,7 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
     )
     _, diff, reopened = report_state.refresh_latest_report_state(tmp_path, args)
     output = tmp_path / "shared"
+    output.mkdir()
     paths = artifacts.refresh_shared_artifacts_from_report(
         reopened, output, args, diff_dict=diff or None
     )
@@ -10167,8 +10176,8 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
         json.loads((output / "raw_metadata.json").read_text())["generated_at"] == clock
     )
     titles = {item["title"] for item in reopened.operator_queue}
-    assert "RepoC security posture changed" in titles
-    assert "Review RepoC" in titles
+    assert ("RepoC security posture changed" in titles) is (clock_kind != "valid")
+    assert ("Review RepoC" in titles) is (clock_kind != "valid")
     saved = json.loads(paths["json_path"].read_text())
     titles = {
         item["title"]
@@ -10176,13 +10185,12 @@ def test_shared_refresh_keeps_untrusted_clock_and_warnings(
             "operator_queue"
         ]
     }
-    assert "RepoC security posture changed" in titles
+    assert ("RepoC security posture changed" in titles) is (clock_kind != "valid")
+    assert ("Review RepoC" in titles) is (clock_kind != "valid")
     workbook_path = next(output.glob("audit-dashboard-*.xlsx"))
     workbook = load_workbook(workbook_path, read_only=True)
     try:
-        assert "unknown-date" in str(workbook["Dashboard"]["A2"].value) or (
-            clock_kind == "control-character"
-            and now.date().isoformat() in str(workbook["Dashboard"]["A2"].value)
-        )
+        label = now.date().isoformat() if clock_kind == "valid" else "unknown-date"
+        assert label in str(workbook["Dashboard"]["A2"].value)
     finally:
         workbook.close()
