@@ -10,7 +10,6 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from github_repo_auditor.baseline_context import build_watch_guidance
 from github_repo_auditor.governance_activation import build_governance_summary
@@ -1304,21 +1303,13 @@ def _report_repository_identities(audits: object) -> dict[str, str]:
                 if field not in metadata:
                     continue
                 url = metadata[field]
-                if not isinstance(url, str):
-                    valid = False
-                    break
-                try:
-                    parsed = urlsplit(url)
-                    path = parsed.path.removeprefix("/").removesuffix(".git")
-                    valid = (
-                        parsed.scheme == "https"
-                        and parsed.netloc.casefold() == "github.com"
-                        and not parsed.query
-                        and not parsed.fragment
-                        and path.casefold() == full.casefold()
-                    )
-                except ValueError:
-                    valid = False
+                # URL parsing can silently remove control characters.
+                expected = f"https://github.com/{full}".lower()
+                if field == "clone_url":
+                    expected += ".git"
+                valid = (
+                    isinstance(url, str) and url.isascii() and url.lower() == expected
+                )
                 if not valid:
                     break
         for alias in {v.casefold() for v in (name, full) if isinstance(v, str) and v}:

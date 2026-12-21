@@ -108,12 +108,19 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
 
-    # Stripping a control character can turn a malformed evidence clock
-    # into a valid one. Let the JSON encoder escape the original value.
+    # The JSON encoder escapes control characters. Removing them can turn
+    # an invalid clock, owner, change type or target link into clearance.
+    raw = report.to_dict()
     payload = {
-        key: value if key == "generated_at" else _sanitize_for_json(value)
-        for key, value in report.to_dict().items()
+        key: value
+        if key in {"generated_at", "material_changes", "review_targets"}
+        else _sanitize_for_json(value)
+        for key, value in raw.items()
     }
+    for audit, original in zip(payload["audits"], raw["audits"], strict=True):
+        for field in ("name", "full_name", "html_url", "clone_url"):
+            if field in original["metadata"]:
+                audit["metadata"][field] = original["metadata"][field]
     with open(path, "w") as f:
         json.dump(payload, f, indent=2)
 

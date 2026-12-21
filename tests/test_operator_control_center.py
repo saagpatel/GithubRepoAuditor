@@ -9864,10 +9864,20 @@ def test_acknowledgment_filter_drops_review_target_when_repo_fully_acknowledged(
 
 
 @pytest.mark.parametrize(
-    "clock_kind", ["valid", "unknown-offset", "invalid", "non-string", "control"]
+    "source_case",
+    [
+        "valid",
+        "unknown-offset",
+        "invalid",
+        "non-string",
+        "control",
+        "owner",
+        "url",
+        "link",
+    ],
 )
-def test_reopened_report_preserves_security_clock_and_renders_artifacts(
-    tmp_path, receipt_backed_truth, monkeypatch, clock_kind
+def test_reopened_report_preserves_security_evidence_and_renders_artifacts(
+    tmp_path, receipt_backed_truth, monkeypatch, source_case
 ):
     from types import SimpleNamespace
 
@@ -9875,13 +9885,13 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
 
     _, now = receipt_backed_truth
     clock = (now - timedelta(hours=1)).isoformat()
-    if clock_kind == "unknown-offset":
+    if source_case == "unknown-offset":
         clock = clock.replace("+00:00", "-00:00")
-    elif clock_kind == "invalid":
+    elif source_case == "invalid":
         clock = "invalid"
-    elif clock_kind == "control":
+    elif source_case == "control":
         clock = clock.replace("T", "\x00T")
-    elif clock_kind == "non-string":
+    elif source_case == "non-string":
         clock = 1
 
     metadata = {
@@ -9918,6 +9928,12 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
             }
         ],
     )
+    if source_case == "owner":
+        metadata["full_name"] = "us\x00er/RepoC"
+    elif source_case == "url":
+        metadata["html_url"] = "https://github.com/us\ter/RepoC"
+    elif source_case == "link":
+        report["material_changes"][0]["change_type"] = "security-\x00change"
     report_path = tmp_path / "audit-report-2026-08-04.json"
     report_path.write_text(json.dumps(report))
     catalog = tmp_path / "catalog.yaml"
@@ -9962,13 +9978,13 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
     )
     refreshed_titles = {item["title"] for item in reread["operator_queue"]}
     assert ("RepoC security posture changed" in refreshed_titles) is (
-        clock_kind != "valid"
+        source_case != "valid"
     )
-    assert ("Review RepoC" in refreshed_titles) is (clock_kind != "valid")
+    assert ("Review RepoC" in refreshed_titles) is (source_case != "valid")
     assert json.loads(written_metadata.read_text())["generated_at"] == clock
     titles = {item["title"] for item in reopened.operator_queue}
-    assert ("RepoC security posture changed" in titles) is (clock_kind != "valid")
-    assert ("Review RepoC" in titles) is (clock_kind != "valid")
+    assert ("RepoC security posture changed" in titles) is (source_case != "valid")
+    assert ("Review RepoC" in titles) is (source_case != "valid")
 
     written = []
     write_artifacts = control_center.write_control_center_artifacts
@@ -9982,8 +9998,8 @@ def test_reopened_report_preserves_security_clock_and_renders_artifacts(
     control_center.run_control_center_mode(args, None)
     snapshot, artifact_time, artifacts = written[0]
     titles = {item["title"] for item in snapshot["operator_queue"]}
-    assert ("RepoC security posture changed" in titles) is (clock_kind != "valid")
-    assert ("Review RepoC" in titles) is (clock_kind != "valid")
+    assert ("RepoC security posture changed" in titles) is (source_case != "valid")
+    assert ("Review RepoC" in titles) is (source_case != "valid")
     assert artifact_time.date() == now.date()
     assert all(path.exists() for path in artifacts[:4])
 
