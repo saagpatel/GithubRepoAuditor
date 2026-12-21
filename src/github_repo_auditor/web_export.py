@@ -48,7 +48,9 @@ from github_repo_auditor.report_enrichment import (
     build_operator_focus_line,
     build_queue_pressure_summary,
     build_repo_briefing,
-    build_risk_lookup,
+    load_risk_snapshot,
+    risk_lookup_from_snapshot,
+    risk_posture_from_snapshot,
     build_run_change_counts,
     build_run_change_summary,
     build_score_explanation,
@@ -103,8 +105,9 @@ def export_html_dashboard(
     # build_risk_lookup is the single source of truth for per-repo risk data; the
     # aggregate posture is derived from it so the HTML export does not re-parse the
     # truth snapshot itself.
-    _risk_lookup = build_risk_lookup(output_dir)
-    _risk_posture = risk_posture_from_lookup(_risk_lookup)
+    snapshot = load_risk_snapshot(output_dir)
+    _risk_lookup = risk_lookup_from_snapshot(snapshot)
+    _risk_posture = risk_posture_from_snapshot(snapshot)
 
     html = _render_html(
         report_data,
@@ -124,37 +127,6 @@ def export_html_dashboard(
     html_path = output_dir / f"dashboard-{username}-{date}.html"
     html_path.write_text(html, encoding="utf-8")
     return {"html_path": html_path}
-
-
-def risk_posture_from_lookup(_risk_lookup: dict) -> dict:
-    """Aggregate each project once, including entries with slug aliases."""
-    _tier_counts: dict[str, int] = {}
-    _top_elevated: list[dict] = []
-    # Display names and repository aliases share one lookup entry per project.
-    # Keep both names for individual cards and count each entry once here.
-    seen_entries: set[int] = set()
-    for _name, _entry in _risk_lookup.items():
-        if id(_entry) in seen_entries:
-            continue
-        seen_entries.add(id(_entry))
-        _tier_counts[_entry["risk_tier"]] = _tier_counts.get(_entry["risk_tier"], 0) + 1
-        if _entry["risk_tier"] == "elevated":
-            _top_elevated.append(
-                {"repo": _name, "risk_summary": _entry["risk_summary"]}
-            )
-    _risk_posture: dict = (
-        {
-            "elevated_count": _tier_counts.get("elevated", 0),
-            "moderate_count": _tier_counts.get("moderate", 0),
-            "baseline_count": _tier_counts.get("baseline", 0),
-            "deferred_count": _tier_counts.get("deferred", 0),
-            "top_elevated": _top_elevated[:5],
-        }
-        if _risk_lookup
-        else {}
-    )
-
-    return _risk_posture
 
 
 # ── HTML rendering ────────────────────────────────────────────────────
@@ -1017,7 +989,8 @@ def _repo_table(
             "anchor", f"repo-{escape(name.lower(), quote=True)}"
         )
         link = f'<a href="#{escape(repo_anchor, quote=True)}">{safe_name}</a>'
-        risk_tier = (risk_lookup or {}).get(name, {}).get("risk_tier", "")
+        risk_key = m.get("full_name") or name
+        risk_tier = (risk_lookup or {}).get(risk_key, {}).get("risk_tier", "")
         risk_color = {
             "elevated": "#dc2626",
             "moderate": "#d97706",

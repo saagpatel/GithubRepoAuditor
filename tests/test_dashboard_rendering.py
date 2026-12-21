@@ -1,10 +1,19 @@
 """Offline dashboard encoding and provider count checks."""
 
+import json
 import os
 import sys
 from pathlib import Path
 
 import pytest
+
+from github_repo_auditor.demo_render import render_demo_dashboard
+from github_repo_auditor.report_enrichment import (
+    _extract_risk_posture,
+    risk_lookup_from_snapshot,
+    risk_posture_from_snapshot,
+)
+from github_repo_auditor.web_export import export_html_dashboard
 
 
 def test_dashboard_displays_only_verified_numeric_alert_totals():
@@ -65,3 +74,66 @@ assert chr(0x2192) in output["html_path"].read_bytes().decode("utf-8")
         check=True,
         timeout=45,
     )
+
+
+def test_snapshot_counts_projects_before_aliasing(tmp_path):
+    snapshot = {
+        "projects": [
+            {
+                "identity": {
+                    "display_name": "service",
+                    "repo_full_name": "alpha/service",
+                },
+                "risk": {"risk_tier": "elevated", "risk_summary": "Alpha risk"},
+            },
+            {
+                "identity": {
+                    "display_name": "service",
+                    "repo_full_name": "beta/service",
+                },
+                "risk": {"risk_tier": "baseline", "risk_summary": "Beta risk"},
+            },
+        ]
+    }
+    report = {
+        "username": "example",
+        "generated_at": "2026-03-29T00:00:00+00:00",
+        "audits": [],
+        "repos_audited": 0,
+    }
+    (tmp_path / "portfolio-truth-latest.json").write_text(
+        json.dumps(snapshot), encoding="utf-8"
+    )
+    posture = risk_posture_from_snapshot(snapshot)
+    assert posture["elevated_count"] == posture["baseline_count"] == 1
+    assert posture["top_elevated"] == [
+        {"repo": "service", "risk_summary": "Alpha risk"}
+    ]
+    assert _extract_risk_posture(tmp_path) == posture
+    lookup = risk_lookup_from_snapshot(snapshot)
+    assert "service" not in lookup
+    assert lookup["alpha/service"]["risk_tier"] == "elevated"
+    assert lookup["beta/service"]["risk_tier"] == "baseline"
+    demo = render_demo_dashboard(report, {}, snapshot)
+    ordinary = export_html_dashboard(report, tmp_path, diff_data={})[
+        "html_path"
+    ].read_bytes()
+    assert demo == ordinary
+    assert b"Alpha risk" in demo
+
+
+def test_one_project_with_multiple_aliases_counts_once():
+    snapshot = {
+        "projects": [
+            {
+                "identity": {
+                    "display_name": "Human name",
+                    "repo_full_name": "owner/slug",
+                },
+                "risk": {"risk_tier": "elevated", "risk_summary": "Example"},
+            }
+        ]
+    }
+    lookup = risk_lookup_from_snapshot(snapshot)
+    assert lookup["Human name"] is lookup["slug"] is lookup["owner/slug"]
+    assert risk_posture_from_snapshot(snapshot)["elevated_count"] == 1

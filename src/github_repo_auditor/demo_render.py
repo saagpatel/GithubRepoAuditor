@@ -10,9 +10,12 @@ from github_repo_auditor.report_display import (
 )
 from github_repo_auditor.excel_memory_writer import render_private_workbook
 from github_repo_auditor.models import AuditReport
-from github_repo_auditor.report_enrichment import risk_lookup_from_snapshot
+from github_repo_auditor.report_enrichment import (
+    risk_lookup_from_snapshot,
+    risk_posture_from_snapshot,
+)
 from github_repo_auditor.warehouse import _ensure_column, _ensure_schema, _insert_run
-from github_repo_auditor.web_export import _render_html, risk_posture_from_lookup
+from github_repo_auditor.web_export import _render_html
 
 
 def render_demo_dashboard(report: dict, diff: dict, snapshot: dict) -> bytes:
@@ -22,7 +25,7 @@ def render_demo_dashboard(report: dict, diff: dict, snapshot: dict) -> bytes:
         report,
         diff_data=diff,
         risk_lookup=lookup,
-        risk_posture=risk_posture_from_lookup(lookup),
+        risk_posture=risk_posture_from_snapshot(snapshot),
     ).encode("utf-8")
 
 

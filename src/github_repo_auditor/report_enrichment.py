@@ -160,27 +160,17 @@ def _metadata(audit: Any) -> dict[str, Any]:
     return metadata
 
 
-def build_risk_lookup(output_dir: Path | None) -> dict[str, RiskLookupEntry]:
-    """Canonical per-repo risk reader: display_name -> {risk_tier, risk_summary}.
-
-    Single source of truth for risk data loaded from portfolio-truth-latest.json.
-    Render surfaces that need a per-repo risk tier consume this directly, and
-    _extract_risk_posture derives its aggregate counts from it. Returns {} when the
-    truth snapshot is missing, unreadable, or has no named projects.
-    """
+def load_risk_snapshot(output_dir: Path | None) -> dict:
+    """Read the truth snapshot once for lookup and aggregate views."""
     if not output_dir:
         return {}
     truth_path = truth_latest_path(output_dir)
     if not truth_path.is_file():
         return {}
     try:
-        truth = json.loads(truth_path.read_text())
+        truth = json.loads(truth_path.read_text(encoding="utf-8"))
+        return truth if isinstance(truth, dict) else {}
     except (OSError, ValueError) as exc:
-        # A corrupt/truncated truth snapshot is NOT the same as an absent one. Absence
-        # is a legitimate "risk unavailable" (handled above). Silently swallowing a
-        # parse failure here empties the whole risk lookup, so every elevated repo
-        # renders as clear with no signal that anything went wrong. Surface it loudly.
-        # (json.JSONDecodeError is a ValueError; read_text failures are OSError.)
         logger.error(
             "risk lookup: truth snapshot at %s is unreadable/corrupt (%s); "
             "risk posture will read as unavailable this run",
@@ -188,12 +178,9 @@ def build_risk_lookup(output_dir: Path | None) -> dict[str, RiskLookupEntry]:
             exc,
         )
         return {}
-    return risk_lookup_from_snapshot(truth)
 
 
-def risk_lookup_from_snapshot(truth: dict) -> dict[str, RiskLookupEntry]:
-    """Build the same risk lookup from an already supplied snapshot."""
-    lookup: dict[str, RiskLookupEntry] = {}
+def _risk_projects(truth: dict):
     for project in truth.get("projects") or []:
         identity = project.get("identity") or {}
         name = str(identity.get("display_name") or "")
@@ -204,37 +191,38 @@ def risk_lookup_from_snapshot(truth: dict) -> dict[str, RiskLookupEntry]:
             "risk_tier": str(risk.get("risk_tier") or "baseline"),
             "risk_summary": str(risk.get("risk_summary") or ""),
         }
-        lookup[name] = entry
-        # Alias each project under its GitHub repo name so render consumers that key
-        # by audit metadata.name resolve risk for repos whose local-dir display_name
-        # differs (e.g. "Signal & Noise" vs "signal-noise"). The alias is the SAME
-        # entry object; _extract_risk_posture dedups by identity so it never inflates
-        # the aggregate counts.
-        slug = str(identity.get("repo_full_name") or "").rsplit("/", 1)[-1]
-        if slug and slug not in lookup:
-            lookup[slug] = entry
-    return lookup
+        yield name, str(identity.get("repo_full_name") or ""), entry
 
 
-def _extract_risk_posture(output_dir: Path | None) -> RiskPosture | dict[str, Any]:
-    """Aggregate risk tier summary, derived from build_risk_lookup. Returns {} if unavailable."""
-    lookup = build_risk_lookup(output_dir)
-    if not lookup:
-        return {}
+def build_risk_lookup(output_dir: Path | None) -> dict[str, RiskLookupEntry]:
+    """Return unambiguous display names and repository aliases."""
+    return risk_lookup_from_snapshot(load_risk_snapshot(output_dir))
+
+
+def risk_lookup_from_snapshot(truth: dict) -> dict[str, RiskLookupEntry]:
+    """Index only aliases belonging to exactly one project."""
+    lookup: dict[str, RiskLookupEntry] = {}
+    ambiguous: set[str] = set()
+    for name, full_name, entry in _risk_projects(truth):
+        for alias in {name, full_name, full_name.rsplit("/", 1)[-1]} - {""}:
+            if alias in lookup:
+                ambiguous.add(alias)
+            else:
+                lookup[alias] = entry
+    return {key: value for key, value in lookup.items() if key not in ambiguous}
+
+
+def risk_posture_from_snapshot(truth: dict) -> RiskPosture | dict[str, Any]:
+    """Aggregate project records before indexing their potentially shared aliases."""
     tier_counts: dict[str, int] = {}
     top_elevated: list[TopElevatedEntry] = []
-    seen: set[int] = set()
-    for name, entry in lookup.items():
-        # build_risk_lookup aliases each project under both its display_name and its
-        # GitHub slug (same entry object); count each project exactly once. Insertion
-        # order puts the display_name first, so top_elevated uses the human name.
-        if id(entry) in seen:
-            continue
-        seen.add(id(entry))
+    for name, _, entry in _risk_projects(truth):
         tier = entry["risk_tier"]
         tier_counts[tier] = tier_counts.get(tier, 0) + 1
         if tier == "elevated":
             top_elevated.append({"repo": name, "risk_summary": entry["risk_summary"]})
+    if not tier_counts:
+        return {}
     return {
         "elevated_count": tier_counts.get("elevated", 0),
         "moderate_count": tier_counts.get("moderate", 0),
@@ -243,6 +231,11 @@ def _extract_risk_posture(output_dir: Path | None) -> RiskPosture | dict[str, An
         "tier_counts": tier_counts,
         "top_elevated": top_elevated[:5],
     }
+
+
+def _extract_risk_posture(output_dir: Path | None) -> RiskPosture | dict[str, Any]:
+    """Aggregate the same snapshot used for per-repository risk."""
+    return risk_posture_from_snapshot(load_risk_snapshot(output_dir))
 
 
 def _mapping(value: Any) -> dict[str, Any]:
