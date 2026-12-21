@@ -321,3 +321,101 @@ def test_plan_binds_the_prior_truth_digest(
         == hashlib.sha256(truth.read_bytes()).hexdigest()
     )
     assert payload["producer"]["commit"] == "a" * 40
+
+
+def test_plan_reads_complete_legacy_security_without_granting_receipt_authority(
+    planner_workspace: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from github_repo_auditor.portfolio_truth_publish import load_prior_security_evidence
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+    from github_repo_auditor.portfolio_truth_validate import (
+        canonicalize_truth_snapshot_payload,
+    )
+
+    workspace, catalog, output_dir = planner_workspace
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        legacy_registry_path=workspace / "project-registry.md",
+        include_notion=False,
+        now=NOW - timedelta(hours=2),
+        security_alerts_by_name={
+            "d/Alpha": {
+                "dependabot": {"available": True, "critical": 0, "high": 0},
+                "code_scanning": {"available": True, "critical": 0, "high": 0},
+                "secret_scanning": {"available": True, "open": 0},
+            }
+        },
+    ).snapshot.to_dict()
+    alpha = next(
+        p for p in snapshot["projects"] if p["identity"]["repo_full_name"] == "d/Alpha"
+    )
+    assert alpha["security"]["coverage_state"] == "complete"
+    alpha["security"]["alerts_available"] = True  # Base producer's legacy flag.
+    with pytest.raises(ValueError, match="Legacy security coverage"):
+        canonicalize_truth_snapshot_payload(snapshot)
+    truth = output_dir / "portfolio-truth-latest.json"
+    original = json.dumps(snapshot).encode()
+    truth.write_bytes(original)
+    prior = load_prior_security_evidence(truth, security_max_age_hours=24)
+    assert prior.final_cohort_repositories == ("d/Alpha",)
+    assert not prior.alerts_by_full_name
+    plan = _plan_for(planner_workspace, monkeypatch=monkeypatch)
+    assert plan["source"]["prior_truth_sha256"] == hashlib.sha256(original).hexdigest()
+    assert truth.read_bytes() == original
+
+    for mutation in ("reason", "state", "extra", "unknown_count", "total", "available"):
+        invalid = json.loads(original)
+        security = next(
+            p["security"]
+            for p in invalid["projects"]
+            if p["identity"]["repo_full_name"] == "d/Alpha"
+        )
+        if mutation == "extra":
+            security["unexpected"] = True
+        elif mutation in {"unknown_count", "total", "available"}:
+            counts = security["providers"]["secret_scanning"]["counts"]
+            counts[mutation] = 1
+        else:
+            security["providers"]["secret_scanning"][mutation] = ["invalid"]
+        truth.write_text(json.dumps(invalid))
+        with pytest.raises(
+            CohortPlanDerivationError,
+            match="legacy security|Legacy security|security overlay",
+        ):
+            _plan_for(planner_workspace, monkeypatch=monkeypatch)
+
+
+def test_plan_rejects_partial_legacy_total_without_open_bucket(
+    planner_workspace: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    workspace, catalog, output_dir = planner_workspace
+    snapshot = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        legacy_registry_path=workspace / "project-registry.md",
+        include_notion=False,
+        now=NOW - timedelta(hours=2),
+        security_alerts_by_name={
+            "d/Alpha": {"secret_scanning": {"available": True, "open": 0}}
+        },
+    ).snapshot.to_dict()
+    alpha = next(
+        p for p in snapshot["projects"] if p["identity"]["repo_full_name"] == "d/Alpha"
+    )
+    assert alpha["security"]["coverage_state"] == "partial"
+    truth = output_dir / "portfolio-truth-latest.json"
+    truth.write_text(json.dumps(snapshot))
+    _plan_for(planner_workspace, monkeypatch=monkeypatch)
+    alpha["security"]["providers"]["secret_scanning"]["counts"] = {"total": 4}
+    truth.write_text(json.dumps(snapshot))
+    with pytest.raises(CohortPlanDerivationError, match="ambiguous legacy total"):
+        _plan_for(planner_workspace, monkeypatch=monkeypatch)

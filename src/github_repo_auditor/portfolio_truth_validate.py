@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from types import UnionType
@@ -75,6 +75,11 @@ from github_repo_auditor.portfolio_truth_types import (
 from github_repo_auditor.producer_preflight import ProducerEvidence
 from github_repo_auditor.registry_parser import _normalize, parse_registry_markdown
 from github_repo_auditor.security_admission import derive_security_admission
+from github_repo_auditor.security_overlay_validation import (
+    unattested_metadata,
+    validate_security_overlay,
+)
+from github_repo_auditor.security_provider_validation import validate_security_provider
 
 
 def validate_truth_snapshot(
@@ -254,6 +259,30 @@ def validate_truth_snapshot(
             key,
             snapshot.generated_at,
             security_max_age_hours,
+        )
+        metadata = project.unattested_metadata
+        if metadata:
+            validate_security_overlay(metadata)
+            if (
+                project.security.receipt_schema_version
+                or unattested_metadata(metadata) != metadata
+            ):
+                raise ValueError("Conflicting unattested security metadata.")
+            if metadata.get("receipt_state") == "stale" and any(
+                entry.get("state") == "observed"
+                for entry in project.security.providers.values()
+            ):
+                raise ValueError("Stale overlay cannot contain observed providers.")
+        stale = (
+            project.security.receipt_state == "stale"
+            or metadata.get("receipt_state") == "stale"
+        )
+        validate_security_overlay(
+            {
+                "issues": project.issues,
+                "code_quality": project.code_quality,
+                "receipt_state": "stale" if stale else "unknown",
+            }
         )
         _validate_repository_state(
             project.repository_state,
@@ -977,8 +1006,15 @@ def _validate_security_fields(
         or security.source_produced_at
         or security.receipt_state in {"fresh", "stale"}
     )
+    # Never reinterpret a malformed legacy envelope as a normalized overlay.
+    if type(security.unattested_normalized) is not bool or (
+        has_receipt_evidence and security.unattested_normalized
+    ):
+        raise ValueError(f"Invalid security overlay discriminator for {project_key}.")
     if not has_receipt_evidence:
-        if providers:
+        if security.unattested_normalized:
+            _validate_unattested_normalized_security_fields(security, project_key)
+        elif providers:
             _validate_legacy_security_fields(security, project_key)
         else:
             _validate_unattested_security_fields(security, project_key)
@@ -1089,6 +1125,56 @@ def _validate_security_fields(
         )
 
 
+def _validate_unattested_normalized_security_fields(
+    security: SecurityFields, project_key: str
+) -> None:
+    """Validate partial normalized observations without inventing receipt proof."""
+    if (
+        security.receipt_state != "unknown"
+        or security.receipt_schema_version
+        or security.source_produced_at
+        or set(security.providers) != set(PROVIDER_NAMES)
+    ):
+        raise ValueError(
+            f"Unattested normalized security for {project_key} is invalid."
+        )
+    states = {}
+    for name, entry in security.providers.items():
+        validate_security_provider(name, entry)
+        states[name] = entry.get("state", "unknown")
+    count_fields = {
+        "dependabot": ("critical", "high", "medium", "low"),
+        "code_scanning": ("critical", "high"),
+        "secret_scanning": ("open",),
+    }
+    for name, keys in count_fields.items():
+        for key in keys:
+            expected = (
+                security.providers[name]["counts"][key]
+                if states[name] == "observed"
+                else None
+            )
+            actual = getattr(security, f"{name}_{key}")
+            if type(actual) is not type(expected) or actual != expected:
+                raise ValueError(
+                    f"Unattested normalized security count for {project_key}/{name}/{key} differs."
+                )
+    observed = sum(state == "observed" for state in states.values())
+    coverage = (
+        "complete"
+        if observed == len(PROVIDER_NAMES)
+        else "partial"
+        if observed
+        else "stale"
+        if "stale" in states.values()
+        else "unknown"
+    )
+    if security.coverage_state != coverage or security.alerts_available is not False:
+        raise ValueError(
+            f"Unattested normalized security coverage for {project_key} differs."
+        )
+
+
 def _validate_legacy_security_fields(
     security: SecurityFields,
     project_key: str,
@@ -1131,7 +1217,7 @@ def _validate_legacy_security_fields(
                 f"Legacy security provider for {project_key}/{name} is invalid."
             )
         state = provider.get("state")
-        if state not in {"observed", "not_requested"}:
+        if not isinstance(state, str) or state not in {"observed", "not_requested"}:
             raise ValueError(
                 f"Legacy security provider state for {project_key}/{name} is invalid."
             )
@@ -1159,6 +1245,11 @@ def _validate_legacy_security_fields(
                 raise ValueError(
                     f"Legacy security provider counts for {project_key}/{name} are invalid."
                 )
+            if "available" in counts:
+                raise ValueError(
+                    f"Legacy security provider counts for {project_key}/{name} are invalid."
+                )
+            validate_security_overlay({name: {**counts, "available": True}})
         elif provider.get("pagination_complete") is not False or counts is not None:
             raise ValueError(
                 f"Legacy unobserved provider for {project_key}/{name} is invalid."
@@ -1181,7 +1272,7 @@ def _validate_legacy_security_fields(
     )
     if (
         security.coverage_state != expected_coverage
-        or security.alerts_available is not (expected_coverage == "complete")
+        or security.alerts_available is not False
     ):
         raise ValueError(f"Legacy security coverage for {project_key} is inconsistent.")
 
@@ -2040,6 +2131,7 @@ def canonicalize_prior_security_truth_payload(
     reconstructs only its named metadata in memory before running the complete
     current validator.
     """
+    payload = _prepare_prior_security_projections(payload)
     try:
         return canonicalize_truth_snapshot_payload(
             payload,
@@ -2213,6 +2305,69 @@ def canonicalize_prior_security_truth_payload(
             raise legacy_error from strict_error
 
 
+def _prepare_prior_security_projections(
+    payload: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Check serialized values before model reconstruction and migrate old flags only.
+
+    The former complete legacy flag described coverage, not receipt authority.
+    Recognize only the exact legacy provider envelope accepted by the current
+    validator. The full snapshot is still validated after this in-memory change.
+    """
+    projects = payload.get("projects")
+    if not isinstance(projects, list):
+        return payload
+    migrated = None
+    for index, project in enumerate(projects):
+        if not isinstance(project, Mapping):
+            continue
+        raw = project.get("security")
+        if not isinstance(raw, Mapping):
+            continue
+        if "open_high_critical" in raw:
+            high = raw.get("dependabot_high")
+            critical = raw.get("dependabot_critical")
+            if any(
+                value is not None and (type(value) is not int or value < 0)
+                for value in (high, critical)
+            ) or (
+                type(raw["open_high_critical"]) is not int
+                or raw["open_high_critical"] != (high or 0) + (critical or 0)
+            ):
+                raise ValueError("Prior security projection differs from its counts.")
+        if not (
+            raw.get("alerts_available") is True
+            and raw.get("coverage_state") == "complete"
+            and raw.get("receipt_state") == "unknown"
+            and raw.get("receipt_schema_version") == ""
+            and raw.get("source_produced_at") == ""
+            and (
+                (raw.get("cohort_member") is False and raw.get("cohort_policy") == "")
+                or (
+                    raw.get("cohort_member") is True
+                    and raw.get("cohort_policy") == DEFAULT_COHORT_POLICY
+                )
+            )
+            and raw.get("unattested_normalized", False) is False
+        ):
+            continue
+        expected_keys = {field.name for field in fields(SecurityFields)} - {
+            "unattested_normalized"
+        }
+        expected_keys.add("open_high_critical")
+        if set(raw) not in (expected_keys, expected_keys | {"unattested_normalized"}):
+            raise ValueError("Prior legacy security envelope has invalid fields.")
+        security = SecurityFields(**_model_kwargs(SecurityFields, raw))
+        _validate_runtime_dataclass(security, f"prior.projects[{index}].security")
+        _validate_legacy_security_fields(
+            replace(security, alerts_available=False), f"prior.projects[{index}]"
+        )
+        if migrated is None:
+            migrated = deepcopy(dict(payload))
+        migrated["projects"][index]["security"]["alerts_available"] = False
+    return migrated if migrated is not None else payload
+
+
 def _without_documented_contract_canaries(
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -2312,6 +2467,9 @@ def _project_from_payload(payload: object) -> PortfolioTruthProject:
             repository_state=dict(payload.get("repository_state", {})),
             provenance=dict(payload.get("provenance", {})),
             warnings=list(payload.get("warnings", [])),
+            unattested_metadata=payload.get("unattested_metadata", {}),
+            issues=payload.get("issues", {}),
+            code_quality=payload.get("code_quality", {}),
         )
     except KeyError as exc:
         raise ValueError(

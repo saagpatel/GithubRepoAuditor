@@ -1273,7 +1273,6 @@ def _legacy_security_fields():
             "dependabot": {
                 "critical": 1,
                 "high": 2,
-                "receipt_id": 7,
                 "available": True,
             },
             "code_scanning": {"available": True},
@@ -1312,6 +1311,12 @@ def _legacy_security_fields():
                 pagination_complete=False
             ),
             "counts",
+        ),
+        (
+            lambda fields: fields.providers["dependabot"]["counts"].update(
+                receipt_id=7
+            ),
+            "unsupported count fields",
         ),
         (
             lambda fields: fields.providers["dependabot"]["counts"].update(high=-1),

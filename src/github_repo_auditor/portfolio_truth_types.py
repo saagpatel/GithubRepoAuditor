@@ -247,6 +247,8 @@ class SecurityFields:
     code_scanning_critical: int | None = None
     code_scanning_high: int | None = None
     secret_scanning_open: int | None = None
+    # A snapshot-only discriminator. It never supplies receipt authority.
+    unattested_normalized: bool = False
 
     @property
     def open_high_critical(self) -> int:
@@ -260,6 +262,8 @@ class SecurityFields:
 
     def to_dict(self) -> dict[str, Any]:
         data = dataclasses.asdict(self)
+        if self.unattested_normalized is False:
+            data.pop("unattested_normalized")
         data["open_high_critical"] = self.open_high_critical
         return data
 
@@ -275,6 +279,9 @@ class PortfolioTruthProject:
     repository_state: dict[str, Any] = field(default_factory=dict)
     provenance: dict[str, dict[str, str]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    unattested_metadata: dict[str, Any] = field(default_factory=dict)
+    issues: dict[str, Any] = field(default_factory=dict)
+    code_quality: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -287,6 +294,13 @@ class PortfolioTruthProject:
             "repository_state": dict(self.repository_state),
             "provenance": self.provenance,
             "warnings": list(self.warnings),
+            **(
+                {"unattested_metadata": dict(self.unattested_metadata)}
+                if self.unattested_metadata
+                else {}
+            ),
+            **({"issues": dict(self.issues)} if self.issues else {}),
+            **({"code_quality": dict(self.code_quality)} if self.code_quality else {}),
         }
 
 
