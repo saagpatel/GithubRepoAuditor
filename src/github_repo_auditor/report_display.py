@@ -65,6 +65,16 @@ def validate_repo_display_identities(
         for audit in data.get("audits", [])
         for field in ("name", "full_name")
     ]
+    # Workbook lookups and selectors use short names. Two distinct qualified
+    # repositories cannot safely share one such key.
+    owners: dict[str, str] = {}
+    for audit in data.get("audits", []):
+        metadata = audit.get("metadata") or {}
+        short, full = metadata.get("name"), metadata.get("full_name")
+        if isinstance(short, str) and short and isinstance(full, str) and full:
+            if short in owners and owners[short] != full:
+                raise ValueError("Repository identities have an ambiguous short name.")
+            owners[short] = full
     for collection in data.get("collections", {}).values():
         for member in collection.get("repos", []):
             names.append(member["name"] if isinstance(member, dict) else str(member))
@@ -95,6 +105,20 @@ def validate_repo_display_identities(
                     "full_name",
                 } and isinstance(item, str):
                     names.append(item)
+                elif isinstance(item, (list, tuple)) and (
+                    key in {"repos", "repo_names", "repositories", "top_repos"}
+                    or key.endswith("_repos")
+                ):
+                    for member in item:
+                        if isinstance(member, str):
+                            names.append(member)
+                        else:
+                            repository_references(member)
+                elif key == "leaders" and isinstance(item, (list, tuple)):
+                    for leader in item:
+                        if isinstance(leader, dict):
+                            names.append(leader.get("name", ""))
+                            repository_references(leader)
                 elif isinstance(item, (dict, list, tuple)):
                     repository_references(item)
         elif isinstance(value, (list, tuple)):
