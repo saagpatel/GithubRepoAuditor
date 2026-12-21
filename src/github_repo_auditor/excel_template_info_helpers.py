@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from github_repo_auditor.report_display import report_display_date
+
 from typing import Any
 
 
@@ -24,7 +26,7 @@ def build_named_range_targets(template_info_sheet: str) -> list[tuple[str, str]]
 
 
 def build_dashboard_generated_label(data: dict[str, Any]) -> str:
-    return f"Generated: {data['generated_at'][:10]} | {data['repos_audited']} repos audited"
+    return f"Generated: {report_display_date(data.get('generated_at'))} | {data['repos_audited']} repos audited"
 
 
 def build_template_info_rows(

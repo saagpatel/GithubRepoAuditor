@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -8,7 +8,10 @@ from openpyxl import Workbook
 from openpyxl.utils import get_column_letter
 
 from github_repo_auditor.excel_export_truth_helpers import load_reckoning_truth
+from github_repo_auditor.excel_memory_writer import render_private_workbook
 from github_repo_auditor.reckoning_overlay import ReckoningOverlay
+from github_repo_auditor.report_display import workbook_display_copy
+from github_repo_auditor.strict_json import load_unique_json
 
 
 def build_excel_workbook(
@@ -211,26 +214,51 @@ def export_excel_workbook(
     build_excel_workbook,
     build_risk_summary_sheet,
     inject_native_sparklines,
+    inject_native_sparklines_bytes,
     build_template_sparkline_specs,
     reckoning_overlay: ReckoningOverlay | None = None,
+    report_json: bytes | None = None,
+    emit_workbook: Callable[[Path, bytes], None] | None = None,
 ) -> Path:
-    data = json.loads(report_path.read_text())
+    if emit_workbook is not None and report_json is None:
+        raise ValueError("emit_workbook requires report_json")
+    if report_json is not None and not isinstance(report_json, bytes):
+        raise TypeError("report_json must be bytes")
+    if emit_workbook is not None and not callable(emit_workbook):
+        raise TypeError("emit_workbook must be callable")
+    # Workbook cells have XML constraints that do not apply to the saved
+    # evidence. Work exclusively on presentation copies from this point.
+    data = workbook_display_copy(
+        load_unique_json(
+            report_json if report_json is not None else report_path.read_text()
+        )
+    )
+    diff_data = workbook_display_copy(diff_data)
+    trend_data = workbook_display_copy(trend_data)
+    score_history = workbook_display_copy(score_history)
 
     portfolio_truth = None
     if reckoning_overlay is not None:
-        portfolio_truth = load_reckoning_truth(truth_dir or report_path.parent)
+        portfolio_truth = workbook_display_copy(
+            load_reckoning_truth(truth_dir or report_path.parent)
+        )
 
     risk_lookup, risk_posture = load_risk_truth(truth_dir)
+    risk_lookup = workbook_display_copy(risk_lookup)
+    risk_posture = workbook_display_copy(risk_posture)
 
     if excel_mode not in {"template", "standard"}:
         raise ValueError(f"Unsupported excel mode: {excel_mode}")
 
-    if excel_mode == "template":
-        template = resolve_template_path(template_path or default_template_path)
-        copy_template_to_output(output_path, template)
-        wb = load_workbook_allowing_native_sparklines(output_path)
-    else:
-        wb = Workbook()
+    template_source = template_path or default_template_path
+    if report_json is not None and excel_mode == "template":
+        if os.path.abspath(template_source) in {
+            os.path.abspath(report_path),
+            os.path.abspath(output_path),
+        }:
+            raise ValueError("Template must be separate from report and output paths")
+        if template_source != default_template_path:
+            raise ValueError("Private reports require the bundled workbook template")
 
     reckoning_kwargs = {}
     if reckoning_overlay is not None:
@@ -238,32 +266,52 @@ def export_excel_workbook(
             "reckoning_overlay": reckoning_overlay,
             "portfolio_truth": portfolio_truth,
         }
-    build_excel_workbook(
-        wb,
-        data,
-        trend_data=trend_data,
-        diff_data=diff_data,
-        score_history=score_history,
-        portfolio_profile=portfolio_profile,
-        collection=collection,
-        excel_mode=excel_mode,
-        risk_lookup=risk_lookup,
-        **reckoning_kwargs,
-    )
 
-    if risk_posture:
-        build_risk_summary_sheet(wb, risk_posture)
-
-    wb.save(str(output_path))
-    if excel_mode == "template":
-        inject_native_sparklines(
-            output_path,
-            build_template_sparkline_specs(
-                data,
-                trend_data=trend_data,
-                score_history=score_history,
-            ),
+    def populate(wb: Workbook) -> None:
+        build_excel_workbook(
+            wb,
+            data,
+            trend_data=trend_data,
+            diff_data=diff_data,
+            score_history=score_history,
+            portfolio_profile=portfolio_profile,
+            collection=collection,
+            excel_mode=excel_mode,
+            risk_lookup=risk_lookup,
+            **reckoning_kwargs,
         )
+
+        if risk_posture:
+            build_risk_summary_sheet(wb, risk_posture)
+
+    specs = (
+        build_template_sparkline_specs(
+            data, trend_data=trend_data, score_history=score_history
+        )
+        if excel_mode == "template"
+        else []
+    )
+    if report_json is not None:
+        content = render_private_workbook(
+            populate, bundled_template=excel_mode == "template"
+        )
+        if excel_mode == "template":
+            content = inject_native_sparklines_bytes(content, specs)
+        if emit_workbook is not None:
+            emit_workbook(output_path, content)
+        else:
+            output_path.write_bytes(content)
+    else:
+        if excel_mode == "template":
+            template = resolve_template_path(template_source)
+            copy_template_to_output(output_path, template)
+            wb = load_workbook_allowing_native_sparklines(output_path)
+        else:
+            wb = Workbook()
+        populate(wb)
+        wb.save(str(output_path))
+        if excel_mode == "template":
+            inject_native_sparklines(output_path, specs)
     return output_path
 
 

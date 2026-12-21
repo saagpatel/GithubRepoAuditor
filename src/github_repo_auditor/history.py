@@ -5,6 +5,8 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor.report_display import report_display_date
+
 HISTORY_DIR = Path("output/history")
 
 
@@ -80,7 +82,7 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
 
             trends.append(
                 {
-                    "date": data.get("generated_at", "")[:10],
+                    "date": report_display_date(data.get("generated_at")),
                     "average_score": data.get("average_score", 0),
                     "repos_audited": data.get("repos_audited", 0),
                     "tier_distribution": data.get("tier_distribution", {}),

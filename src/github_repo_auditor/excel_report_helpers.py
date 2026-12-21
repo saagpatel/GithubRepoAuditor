@@ -1,3 +1,6 @@
+from github_repo_auditor.report_display import report_display_date
+
+
 def collection_memberships(data: dict) -> dict[str, list[str]]:
     memberships: dict[str, list[str]] = {}
     for collection_name, collection_data in data.get("collections", {}).items():
@@ -41,7 +44,9 @@ def generate_narrative(data: dict, diff_data: dict | None) -> str:
             f"{tiers.get('shipped', 0)} shipped, avg score {data['average_score']:.2f}."
         )
 
-    parts = [f"Since last audit ({diff_data.get('previous_date', '')[:10]}):"]
+    parts = [
+        f"Since last audit ({report_display_date(diff_data.get('previous_date'))}):"
+    ]
     shipped_d = diff_data.get("tier_distribution_delta", {}).get("shipped", 0)
     avg_d = diff_data.get("average_score_delta", 0)
     promos = len(diff_data.get("tier_changes", []))

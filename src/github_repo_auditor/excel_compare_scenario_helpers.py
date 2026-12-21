@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from github_repo_auditor.report_display import report_display_date
+
 COMPARE_REPO_HEADERS = [
     "Repo",
     "Score Delta",
@@ -127,8 +129,8 @@ def build_compare_sheet(
     configure_sheet_view(ws, zoom=110, show_grid_lines=True)
     ws["A1"] = "Compare Summary"
     ws["A1"].font = title_font
-    ws["A2"] = f"Previous: {diff_data.get('previous_date', '')[:10]}"
-    ws["A3"] = f"Current: {diff_data.get('current_date', '')[:10]}"
+    ws["A2"] = f"Previous: {report_display_date(diff_data.get('previous_date'))}"
+    ws["A3"] = f"Current: {report_display_date(diff_data.get('current_date'))}"
     ws["A4"] = f"Average score delta: {diff_data.get('average_score_delta', 0):+.3f}"
 
     row = 6
