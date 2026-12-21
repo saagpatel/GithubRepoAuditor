@@ -17,6 +17,9 @@ class _MemoryExcelWriter(ExcelWriter):
     """Keep openpyxl's workbook packaging and replace its sheet file step."""
 
     def write_worksheet(self, ws: Worksheet) -> None:
+        # Only comment drawings are supported. Regenerate the VML relationship
+        # from current comments, even when this workbook was already saved.
+        ws.legacy_drawing = None
         ws._drawing = SpreadsheetDrawing()
         ws._drawing.charts = ws._charts
         ws._drawing.images = ws._images
@@ -31,7 +34,8 @@ class _MemoryExcelWriter(ExcelWriter):
 def serialize_workbook_in_memory(workbook: Workbook) -> bytes:
     """Serialize ordinary worksheets and charts without opening sheet files.
 
-    Reject layouts that can refer to external files or use streaming writers.
+    Support ordinary worksheet tables only. The package writer does not
+    preserve data connections, XML mappings or external workbook links.
     The normal openpyxl save path remains available for those layouts.
     """
     if (
@@ -41,7 +45,19 @@ def serialize_workbook_in_memory(workbook: Workbook) -> bytes:
         or workbook.vba_archive is not None
         or workbook._external_links
         or any(
-            type(ws) is not Worksheet or ws._images or ws._pivots
+            type(ws) is not Worksheet
+            or ws._images
+            or ws._pivots
+            or any(
+                table.tableType not in (None, "worksheet")
+                or table.connectionId is not None
+                or any(
+                    column.queryTableFieldId is not None
+                    or column.xmlColumnPr is not None
+                    for column in table.tableColumns
+                )
+                for table in ws.tables.values()
+            )
             for ws in workbook.worksheets
         )
     ):
