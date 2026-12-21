@@ -212,3 +212,61 @@ def test_legacy_positive_count_requires_availability(availability, key):
 def test_legacy_additional_bucket_cannot_be_boolean(value):
     with pytest.raises(ValueError, match="count"):
         validate_security_overlay({"dependabot": {"available": True, "total": value}})
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"available": True, "counts": {"open": 4}},
+        {"available": True, "state": "observed", "open": 4},
+        {"available": True, "pagination_complete": 1},
+        {"available": True, "completed": 1},
+    ],
+)
+def test_legacy_cannot_carry_normalized_evidence(entry):
+    with pytest.raises(ValueError, match="mixed"):
+        validate_security_overlay({"secret_scanning": entry})
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"available": True, "open": 4},
+        {"open": 4},
+        {"available": True},
+        {
+            "state": "observed",
+            "counts": {"open": 0},
+            "pagination_complete": True,
+            "open": 4,
+        },
+        {"state": "unknown", "total": 4},
+    ],
+)
+def test_normalized_cannot_carry_flat_evidence(entry):
+    with pytest.raises(ValueError, match="fields"):
+        validate_security_overlay({"providers": {"secret_scanning": entry}})
+
+
+def test_unknown_normalized_provider_cannot_drop_counts():
+    entry = {"state": "observed", "counts": {"open": 4}, "pagination_complete": True}
+    with pytest.raises(ValueError, match="provider name"):
+        validate_security_overlay({"providers": {"secret_scaning": entry}})
+    validate_security_overlay({"providers": {"secret_scanning": entry}})
+
+
+@pytest.mark.parametrize(
+    ("state", "complete"),
+    [
+        ("forbidden", True),
+        ("stale", False),
+        ("unknown", True),
+        ("forbidden", 0),
+        ("stale", 1),
+        ("not_requested", None),
+    ],
+)
+def test_supplied_pagination_must_agree_with_provider_state(state, complete):
+    entry = {"state": state, "pagination_complete": complete}
+    with pytest.raises(ValueError, match="pagination"):
+        validate_security_overlay({"providers": {"secret_scanning": entry}})

@@ -16,6 +16,25 @@ _COUNT_KEYS = {
     "code_scanning": frozenset({"critical", "high", "warning", "note"}),
     "secret_scanning": frozenset({"open"}),
 }
+# A partial normalized entry may omit receipt metadata, but must never
+# smuggle flat legacy buckets into a shape that reads only nested counts.
+_NORMALIZED_FIELDS = frozenset(
+    {
+        "state",
+        "reason_code",
+        "observed_at",
+        "http_status",
+        "http_classification",
+        "reason",
+        "etag",
+        "last_modified",
+        "conditional",
+        "pagination_complete",
+        "completed",
+        "zero_findings",
+        "counts",
+    }
+)
 _STATES = frozenset(
     {
         "observed",
@@ -74,38 +93,41 @@ def _count(value: object) -> None:
     _require(type(value) is int and 0 <= value <= 2**63 - 1, "count")
 
 
-def _legacy(provider: str, entry: object) -> None:
+def _legacy(entry: object) -> None:
     _require(type(entry) is dict, "legacy provider")
+    _require(_NORMALIZED_FIELDS.isdisjoint(entry), "mixed legacy provider fields")
     if "available" in entry:
         _require(type(entry["available"]) is bool, "legacy availability")
     # Reconciliation also copies additional integer-valued buckets.
     for key, value in entry.items():
         if key == "available":
             continue
-        if key in _COUNT_KEYS[provider] or type(value) is int or type(value) is bool:
-            _count(value)
-            _require(
-                value == 0 or entry.get("available") is True,
-                "positive count without availability",
-            )
+        _count(value)
+        _require(
+            value == 0 or entry.get("available") is True,
+            "positive count without availability",
+        )
 
 
 def _normalized(provider: str, entry: object) -> None:
+    _require(provider in _COUNT_KEYS, "provider name")
     _require(type(entry) is dict, "provider")
+    _require(
+        entry.keys() <= _NORMALIZED_FIELDS, "unexpected normalized provider fields"
+    )
     state = entry.get("state", "unknown")
     _require(type(state) is str and state in _STATES, "provider state")
     counts = entry.get("counts")
     if state == "observed":
         _require(type(counts) is dict, "observed counts")
-        if provider in _COUNT_KEYS:
-            _require(counts.keys() == _COUNT_KEYS[provider], "observed count buckets")
+        _require(counts.keys() == _COUNT_KEYS[provider], "observed count buckets")
         for count in counts.values():
             _count(count)
     else:
         _require(counts is None, "unobserved counts")
     if "pagination_complete" in entry:
         complete = entry["pagination_complete"]
-        _require(type(complete) is bool, "pagination flag")
+        _require(complete is (state in {"observed", "stale"}), "pagination flag")
     if state == "observed":
         _require(entry.get("pagination_complete") is True, "observed pagination")
     if "completed" in entry:
@@ -143,4 +165,4 @@ def validate_security_overlay(row: object) -> None:
             _normalized(provider, entry)
     for provider in _COUNT_KEYS:
         if provider in row:
-            _legacy(provider, row[provider])
+            _legacy(row[provider])
