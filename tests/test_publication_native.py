@@ -234,6 +234,17 @@ def test_path_components_are_bounded_before_reconstruction(split, monkeypatch):
         "/absolute",
         "America.Indiana/Indianapolis",
         "America/Indiana.Subregion/Indianapolis",
+        "CON",
+        "aUx/Zone",
+        "Fixture/nUl.dat",
+        "prn.txt.bak",
+        "Fixture/companion.",
+        "com0",
+        "lpt0",
+        "Fixture/COM1",
+        "Fixture/cOm9.txt",
+        "LPT1/Office",
+        "Fixture/Lpt9.iana",
     ],
 )
 def test_out_of_domain_zone_keys_never_reach_resolver(key, monkeypatch):

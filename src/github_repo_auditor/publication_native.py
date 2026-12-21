@@ -14,6 +14,10 @@ _MAX_PATH_BYTES = 4096
 _MAX_PATH_COMPONENTS = 1024
 _MAX_ZONE_BYTES = 255
 _MAX_ZONE_COMPONENTS = 16
+_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"{prefix}{n}" for prefix in ("COM", "LPT") for n in range(10)}
+)
 
 
 def _component_count(text: str, *, windows: bool = os.name == "nt") -> int:
@@ -71,7 +75,11 @@ def _zone_key(value: object) -> str:
         # The tzdata fallback treats parent directories as package names.
         and all("." not in part for part in parts[:-1])
         and all(
-            part not in ("", ".", "..")
+            part
+            and not part.endswith(".")
+            # ZoneInfo can resolve the name on disk or inside a package.
+            # Keep device stems out of both paths, even with extensions.
+            and part.partition(".")[0].upper() not in _DEVICE_NAMES
             and all(c.isalnum() or c in "_+-." for c in part)
             for part in parts
         ),
