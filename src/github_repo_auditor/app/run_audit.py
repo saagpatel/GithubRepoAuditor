@@ -947,6 +947,9 @@ def _apply_ops_writeback(
             normalized,
             output_dir=output_dir,
             triage_view="all",
+            security_max_age_hours=getattr(
+                args, "portfolio_truth_security_max_age_hours", 24
+            ),
         )
         operator_context = operator_context_by_repo(
             operator_snapshot.get("operator_queue", [])
@@ -1115,6 +1118,9 @@ def _write_report_outputs(
         triage_view=getattr(args, "triage_view", "all"),
         portfolio_profile=args.portfolio_profile,
         collection=args.collection,
+        security_max_age_hours=getattr(
+            args, "portfolio_truth_security_max_age_hours", 24
+        ),
     )
     report = _apply_portfolio_catalog(report, args)
     report = _apply_scorecards(report, args)

@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-from datetime import datetime, timezone
+import os
+import re
+import stat
+import sys
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from github_repo_auditor.baseline_context import build_watch_guidance
 from github_repo_auditor.governance_activation import build_governance_summary
+from github_repo_auditor.github_security_coverage import (
+    GITHUB_SECURITY_RECEIPT_FILENAME,
+    validate_security_coverage_receipt,
+)
 from github_repo_auditor.intervention_ledger import load_intervention_ledger_bundle
+from github_repo_auditor.linux_publication_mount import require_linux_mount
+from github_repo_auditor.replacement_metadata import require_private_access
 from github_repo_auditor.operator_acknowledgments import (
     is_change_acknowledged,
     load_acknowledgments,
@@ -15,8 +27,13 @@ from github_repo_auditor.operator_acknowledgments import (
 from github_repo_auditor.operator_effectiveness import (
     build_operator_effectiveness_bundle,
 )
+from github_repo_auditor.portfolio_truth_reconcile import _build_security_fields
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
+from github_repo_auditor.portfolio_truth_validate import (
+    canonicalize_truth_snapshot_payload,
+)
 from github_repo_auditor.recurring_review import build_review_bundle
+from github_repo_auditor.security_admission import derive_security_admission
 from github_repo_auditor.warehouse import (
     load_operator_calibration_history,
     load_operator_state_history,
@@ -213,6 +230,8 @@ def build_operator_snapshot(
     output_dir: Path,
     triage_view: str = "all",
     semantic_index: object | None = None,
+    security_max_age_hours: int = 24,
+    evaluation_time: datetime | None = None,
 ) -> dict:
     queue: list[dict] = []
     age_reference = _parse_report_datetime(
@@ -230,7 +249,20 @@ def build_operator_snapshot(
     campaign_summary = report_data.get("campaign_summary") or {}
     writeback_preview = report_data.get("writeback_preview") or {}
     rollback_preview = report_data.get("rollback_preview") or {}
-    cleared_security_repos = _latest_truth_cleared_security_repos(output_dir)
+    if evaluation_time is None:
+        evaluation_time = datetime.now(timezone.utc)
+    # A missing or ambiguous source clock cannot establish that clearance is newer.
+    report_time = _security_report_datetime(report_data.get("generated_at"))
+    cleared_security_repos = (
+        _latest_truth_cleared_security_repos(
+            output_dir,
+            evaluation_time=evaluation_time,
+            security_max_age_hours=security_max_age_hours,
+            report_time=report_time,
+        )
+        if report_time is not None
+        else set()
+    )
 
     for check in preflight.get("checks") or []:
         status = check.get("status", check.get("severity", "warning"))
@@ -953,42 +985,274 @@ def _queue_item(
     }
 
 
-def _latest_truth_cleared_security_repos(output_dir: Path) -> set[str]:
-    """Repos whose latest scanned truth overlay has no open high-severity security risk."""
-    truth_path = truth_latest_path(output_dir)
-    if not truth_path.is_file():
+def _evidence_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _check_evidence_file(fd: int, initial: os.stat_result) -> None:
+    require_linux_mount(fd)
+    if sys.platform == "darwin":
+        require_private_access(fd, directory=False, parent=True)
+    if _evidence_identity(os.fstat(fd)) != _evidence_identity(initial):
+        raise ValueError("Clearance evidence changed during verification.")
+
+
+@contextmanager
+def _pinned_input(path, flags: int, *, directory: int | None = None):
+    fd = os.open(path, flags, dir_fd=directory)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _clearance_inputs(output_dir: Path):
+    """Keep both standard files pinned in the same trusted local CLI directory."""
+    if sys.platform not in {"linux", "darwin"}:
+        raise OSError("Unsupported local evidence filesystem.")
+    with _pinned_input(
+        output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    ) as directory:
+
+        def check_directory():
+            require_linux_mount(directory)
+            info = os.fstat(directory)
+            if (
+                info.st_uid != os.getuid()
+                or info.st_mode & 0o022
+                or not os.path.samestat(info, output_dir.lstat())
+            ):
+                raise ValueError("Untrusted operator output directory.")
+            if sys.platform == "darwin":
+                require_private_access(directory, directory=True, parent=True)
+
+        @contextmanager
+        def evidence(name: str):
+            initial = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(initial.st_mode)
+                or initial.st_nlink != 1
+                or initial.st_uid != os.getuid()
+                or initial.st_mode & 0o022
+                or initial.st_size > 32 * 1024 * 1024
+            ):
+                raise ValueError("Invalid clearance evidence file.")
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+            with _pinned_input(name, flags, directory=directory) as fd:
+                _check_evidence_file(fd, initial)
+                yield _read_clearance_json(fd, initial.st_size)
+                _check_evidence_file(fd, initial)
+                if _evidence_identity(
+                    os.stat(name, dir_fd=directory, follow_symlinks=False)
+                ) != _evidence_identity(initial):
+                    raise ValueError("Clearance evidence was replaced.")
+
+        check_directory()
+        with (
+            evidence(truth_latest_path(output_dir).name) as truth,
+            evidence(GITHUB_SECURITY_RECEIPT_FILENAME) as receipt,
+        ):
+            yield truth, receipt
+        check_directory()
+
+
+def _read_clearance_json(fd: int, size: int) -> tuple[object, str]:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate clearance evidence field")
+            result[key] = value
+        return result
+
+    with os.fdopen(fd, "rb", closefd=False) as handle:
+        raw = handle.read(size + 1)
+    if len(raw) != size:
+        raise ValueError("Clearance evidence length changed.")
+    return json.loads(raw, object_pairs_hook=unique_object), hashlib.sha256(
+        raw
+    ).hexdigest()
+
+
+def _latest_truth_cleared_security_repos(
+    output_dir: Path,
+    *,
+    evaluation_time: datetime | None,
+    security_max_age_hours: int = 24,
+    report_time: datetime | None = None,
+) -> set[str]:
+    """Return unambiguous identities backed by current, exact receipt evidence."""
+    if (
+        evaluation_time is None
+        or evaluation_time.tzinfo is None
+        or type(security_max_age_hours) is not int
+        or security_max_age_hours <= 0
+    ):
         return set()
     try:
-        truth = json.loads(truth_path.read_text())
-    except Exception:
-        return set()
-    repos: set[str] = set()
-    for project in truth.get("projects") or []:
-        if not isinstance(project, dict):
-            continue
-        security = project.get("security") or {}
-        if not security.get("alerts_available"):
-            continue
-        if any(
-            int(security.get(key) or 0) > 0
-            for key in (
-                "dependabot_critical",
-                "dependabot_high",
-                "code_scanning_critical",
-                "code_scanning_high",
-                "secret_scanning_open",
+        with _clearance_inputs(output_dir) as ((truth, _), (receipt, digest)):
+            if not isinstance(truth, dict):
+                return set()
+            canonical = canonicalize_truth_snapshot_payload(
+                truth, security_max_age_hours=security_max_age_hours
             )
-        ):
-            continue
-        identity = project.get("identity") or {}
-        for name in (
-            identity.get("display_name"),
-            identity.get("project_key"),
-            str(identity.get("repo_full_name") or "").rsplit("/", 1)[-1],
-        ):
-            if name:
-                repos.add(str(name))
-    return repos
+            # Reject conflicting serialized projections before reconstruction can erase them.
+            if json.dumps(truth, sort_keys=True, allow_nan=False) != json.dumps(
+                canonical, sort_keys=True
+            ):
+                return set()
+            metadata = truth["inputs"]["github_security"]
+            receipt_path = output_dir / GITHUB_SECURITY_RECEIPT_FILENAME
+            if (
+                not isinstance(metadata, dict)
+                or not metadata.get("receipt_id")
+                or not metadata.get("content_sha256")
+                or not isinstance(metadata.get("path"), str)
+                or os.path.abspath(metadata["path"]) != os.path.abspath(receipt_path)
+                or Path(metadata["path"]).resolve(strict=True)
+                != receipt_path.resolve(strict=True)
+            ):
+                return set()
+            generated_at = datetime.fromisoformat(
+                truth["generated_at"].replace("Z", "+00:00")
+            )
+            if generated_at.tzinfo is None or generated_at > evaluation_time:
+                return set()
+            loaded = validate_security_coverage_receipt(
+                receipt,
+                max_age_hours=security_max_age_hours,
+                expected_cohort_count=None,
+                expected_producer_commit=metadata["producer_commit"],
+                now=generated_at,
+                source_path=str(receipt_path),
+                content_sha256=digest,
+            )
+            if (
+                loaded.receipt_id != metadata["receipt_id"]
+                or loaded.content_sha256 != metadata["content_sha256"]
+                or loaded.produced_at != metadata["produced_at"]
+                or loaded.cohort_policy != metadata["cohort_policy"]
+                or len(loaded.cohort_repositories)
+                != metadata["cohort_repository_count"]
+                or loaded.receipt_state != "fresh"
+                or metadata["state"] != "fresh"
+            ):
+                return set()
+            window = timedelta(hours=security_max_age_hours)
+            produced = datetime.fromisoformat(loaded.produced_at)
+            if not timedelta(0) <= evaluation_time - produced <= window:
+                return set()
+            if report_time is not None and (
+                report_time.tzinfo is None or produced < report_time
+            ):
+                return set()
+            projects = truth["projects"]
+            cohort_names = [
+                project["identity"]["repo_full_name"]
+                for project in projects
+                if project["security"]["cohort_member"]
+            ]
+            if len(cohort_names) != len(set(cohort_names)) or set(cohort_names) != set(
+                loaded.cohort_repositories
+            ):
+                return set()
+            aliases: dict[str, int] = {}
+            for project in projects:
+                identity = project["identity"]
+                for folded in {
+                    name.casefold()
+                    for name in (
+                        identity["display_name"],
+                        identity["project_key"],
+                        identity["repo_full_name"].rsplit("/", 1)[-1],
+                    )
+                    if name
+                }:
+                    aliases[folded] = aliases.get(folded, 0) + 1
+            cleared: set[str] = set()
+            for project in projects:
+                identity, security = project["identity"], project["security"]
+                entry = loaded.entries_by_full_name.get(identity["repo_full_name"])
+                if entry is None or not security["cohort_member"]:
+                    continue
+                if json.dumps(
+                    project["repository_state"].get("remote_default_branch"),
+                    sort_keys=True,
+                    allow_nan=False,
+                ) != json.dumps(entry["repository"], sort_keys=True, allow_nan=False):
+                    return set()
+                if json.dumps(security, sort_keys=True, allow_nan=False) != json.dumps(
+                    _build_security_fields(entry).to_dict(),
+                    sort_keys=True,
+                    allow_nan=False,
+                ):
+                    return set()
+                if (
+                    not security["alerts_available"]
+                    or derive_security_admission(security).status != "pass"
+                ):
+                    continue
+                clocks = [
+                    datetime.fromisoformat(
+                        provider["observed_at"].replace("Z", "+00:00")
+                    )
+                    for provider in security["providers"].values()
+                ]
+                if any(
+                    clock.tzinfo is None
+                    or not timedelta(0) <= evaluation_time - clock <= window
+                    or (report_time is not None and clock < report_time)
+                    for clock in clocks
+                ):
+                    continue
+                for name in {
+                    identity["display_name"],
+                    identity["project_key"],
+                    identity["repo_full_name"].rsplit("/", 1)[-1],
+                } - {""}:
+                    if aliases[name.casefold()] == 1:
+                        cleared.add(name)
+            return cleared
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        IndexError,
+        OSError,
+        OverflowError,
+        RecursionError,
+    ):
+        # Invalid or unavailable evidence cannot remove an operator item.
+        return set()
+
+
+def _security_report_datetime(value: object) -> datetime | None:
+    """Accept only an explicit, unambiguous source timestamp for clearance."""
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+            value,
+        )
+        or value.endswith("-00:00")
+    ):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def _is_cleared_security_posture_item(
@@ -1273,7 +1537,10 @@ def _parse_report_datetime(value: object) -> datetime | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        return None
 
 
 def _age_days_from_run_id(

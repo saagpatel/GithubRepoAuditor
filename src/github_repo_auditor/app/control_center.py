@@ -55,7 +55,12 @@ def run_control_center_mode(args: Any, parser: Any) -> None:
     )
     normalized["governance_summary"] = build_governance_summary(normalized)
     snapshot = build_operator_snapshot(
-        normalized, output_dir=output_dir, triage_view=args.triage_view
+        normalized,
+        output_dir=output_dir,
+        triage_view=args.triage_view,
+        security_max_age_hours=getattr(
+            args, "portfolio_truth_security_max_age_hours", 24
+        ),
     )
     snapshot = enrich_control_center_snapshot_from_report(normalized, snapshot, args)
     artifact_generated_at = report_artifact_datetime(

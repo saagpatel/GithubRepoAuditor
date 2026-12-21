@@ -50,5 +50,8 @@ def refresh_latest_report_state(
         triage_view=getattr(args, "triage_view", "all"),
         portfolio_profile=args.portfolio_profile,
         collection=args.collection,
+        security_max_age_hours=getattr(
+            args, "portfolio_truth_security_max_age_hours", 24
+        ),
     )
     return report_path, diff_dict or {}, report

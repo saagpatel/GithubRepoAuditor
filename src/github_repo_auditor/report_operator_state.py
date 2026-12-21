@@ -20,6 +20,7 @@ def enrich_report_with_operator_state(
     triage_view: str,
     portfolio_profile: str,
     collection: str | None,
+    security_max_age_hours: int = 24,
 ) -> AuditReport:
     normalized = normalize_review_state(
         report.to_dict(),
@@ -30,7 +31,10 @@ def enrich_report_with_operator_state(
     )
     normalized["governance_summary"] = build_governance_summary(normalized)
     snapshot = build_operator_snapshot(
-        normalized, output_dir=output_dir, triage_view=triage_view
+        normalized,
+        output_dir=output_dir,
+        triage_view=triage_view,
+        security_max_age_hours=security_max_age_hours,
     )
     report.governance_summary = normalized.get("governance_summary", {})
     report.review_summary = normalized.get("review_summary", {})
