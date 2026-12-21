@@ -3023,7 +3023,8 @@ def test_unattested_normalized_snapshot_rejects_count_mismatch(
         p for p in payload["projects"] if p["identity"]["display_name"] == "Alpha"
     )
     security = project["security"]
-    assert security.pop("unattested_normalized") is True
+    discriminator = security.pop("unattested_normalized")
+    assert discriminator is True
     with pytest.raises(ValueError, match="Legacy security provider"):
         validate_truth_snapshot(_snapshot_from_payload(payload))
     for invalid in (1, "true", None):
