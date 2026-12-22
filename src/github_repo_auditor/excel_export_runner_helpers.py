@@ -196,11 +196,12 @@ def _require_unique_workbook_repo_names(data: dict[str, Any]) -> None:
     names: set[str] = set()
     for audit in data.get("audits", []):
         name = (audit.get("metadata") or {}).get("name")
-        if isinstance(name, str) and name:
-            key = name.casefold()
-            if key in names:
-                raise ValueError("Repository identities have an ambiguous short name.")
-            names.add(key)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Repository selector requires a nonempty short name.")
+        key = name.casefold()
+        if key in names:
+            raise ValueError("Repository identities have an ambiguous short name.")
+        names.add(key)
 
 
 def export_excel_workbook(

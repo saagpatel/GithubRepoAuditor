@@ -43,7 +43,9 @@ def test_ambiguous_names_leave_outputs_untouched(tmp_path, mode, names):
     destination = tmp_path / "result.xlsx"
     destination.write_bytes(b"existing workbook")
     with pytest.raises(ValueError, match="ambiguous short name"):
-        excel_export.export_excel(source, destination, excel_mode=mode, truth_dir=tmp_path)
+        excel_export.export_excel(
+            source, destination, excel_mode=mode, truth_dir=tmp_path
+        )
     assert source.read_bytes() == original
     assert destination.read_bytes() == b"existing workbook"
 
@@ -65,3 +67,21 @@ def test_unique_names_export(tmp_path, mode):
         assert "Data_Repos" in book.sheetnames
     finally:
         book.close()
+
+
+@pytest.mark.parametrize("mode", ["standard", "template"])
+@pytest.mark.parametrize("value", [None, "", "   ", 42])
+def test_missing_selector_does_not_create_a_workbook(tmp_path, mode, value):
+    record = report([(value, "example/repo")])
+    if value is None:
+        del record["audits"][0]["metadata"]["name"]
+    source = tmp_path / "report.json"
+    original = json.dumps(record).encode("utf-8")
+    source.write_bytes(original)
+    destination = tmp_path / "nested" / "result.xlsx"
+    with pytest.raises(ValueError, match="nonempty short name"):
+        excel_export.export_excel(
+            source, destination, excel_mode=mode, truth_dir=tmp_path
+        )
+    assert source.read_bytes() == original
+    assert not destination.parent.exists()
