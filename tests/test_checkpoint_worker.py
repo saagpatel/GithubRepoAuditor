@@ -11,7 +11,8 @@ import pytest
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX")
 requires_supported_worker = pytest.mark.skipif(
     sys.implementation.name != "cpython"
-    or sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)},
+    or sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)}
+    or (hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()),
     reason="requires supported CPython worker",
 )
 
@@ -683,7 +684,7 @@ def test_raw_thread_held_on_lock_rejects_admission(tmp_path):
     result = _run(
         tmp_path,
         """
-        import _thread, os, sys, threading
+        import _thread, os, sys, threading, time
         from github_repo_auditor import checkpoint_worker as worker
         gate = _thread.allocate_lock()
         gate.acquire()
@@ -709,7 +710,11 @@ def test_raw_thread_held_on_lock_rejects_admission(tmp_path):
             raise AssertionError("raw thread admitted")
         finally:
             gate.release()
-            done.acquire(timeout=2)
+            assert done.acquire(timeout=2), "raw thread did not acknowledge shutdown"
+            deadline = time.monotonic() + 2
+            while _thread._count() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert _thread._count() == 0, "raw thread did not terminate"
     """,
     )
     assert result.returncode == 0, result.stderr
@@ -723,26 +728,27 @@ def test_unsupported_interpreter_rejects_admission(tmp_path):
         from types import SimpleNamespace
         from github_repo_auditor import checkpoint_worker as worker
         assert sys.flags.isolated and not sys.flags.no_site
-        # Exercise the range check even when this test runs on a supported
-        # interpreter. On a newer interpreter, first check its actual version.
-        versions = [sys.version_info]
+        # Simulate an unsupported version only on a supported interpreter.
+        # Otherwise exercise the actual runtime without replacing its sys.
         if sys.implementation.name == "cpython" and sys.version_info[:2] in {(3,12),(3,13),(3,14)}:
-            versions = [(3, 15, 0)]
-        for version in versions:
             worker.sys = SimpleNamespace(flags=sys.flags, implementation=sys.implementation,
-                                         version_info=version)
-            try:
-                worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
-            except OSError:
-                pass
-            else:
-                raise AssertionError("unsupported interpreter admitted")
+                                         version_info=(3, 15, 0))
+        try:
+            worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
+        except OSError:
+            assert worker._worker_pid is None
+        else:
+            raise AssertionError("unsupported interpreter admitted")
     """,
     )
     assert result.returncode == 0, result.stderr
 
 
-@requires_supported_worker
+@pytest.mark.skipif(
+    sys.implementation.name != "cpython"
+    or sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)},
+    reason="requires otherwise supported CPython worker",
+)
 def test_worker_rejects_disabled_gil_before_admission(tmp_path):
     result = _run(
         tmp_path,
@@ -751,8 +757,9 @@ def test_worker_rejects_disabled_gil_before_admission(tmp_path):
         from types import SimpleNamespace
         from github_repo_auditor import checkpoint_worker as worker
         assert sys.flags.isolated and not sys.flags.no_site
-        worker.sys = SimpleNamespace(flags=sys.flags, implementation=sys.implementation,
-                                     version_info=sys.version_info, _is_gil_enabled=lambda: False)
+        if not (hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()):
+            worker.sys = SimpleNamespace(flags=sys.flags, implementation=sys.implementation,
+                                         version_info=sys.version_info, _is_gil_enabled=lambda: False)
         try:
             worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
         except OSError:
