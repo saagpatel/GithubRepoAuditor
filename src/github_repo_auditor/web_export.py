@@ -252,7 +252,7 @@ def _is_count(value: object) -> bool:
 
 
 def _display_count(*values: object) -> str:
-    """Do not interpolate saved report fields as markup or assume a missing count."""
+    """Render only observed nonnegative integer counts."""
     if not values or not all(_is_count(value) for value in values):
         return "Unknown"
     total = sum(value for value in values if isinstance(value, int))
@@ -264,7 +264,7 @@ def _header_section(username: str, date: str, repos: int, grade: str) -> str:
     return f"""
     <header>
       <h1>Portfolio Dashboard: {escape(username)}</h1>
-      <p>Generated {escape(date)} | {repos} repos audited | Grade <span style="color:{color};font-weight:bold">{escape(grade)}</span></p>
+      <p>Generated {escape(date)} | {_display_count(repos)} repos audited | Grade <span style="color:{color};font-weight:bold">{escape(grade)}</span></p>
     </header>"""
 
 
@@ -290,12 +290,12 @@ def _kpi_section(data: dict) -> str:
     avg = data.get("average_score", 0)
     shipped = tiers.get("shipped", 0)
     functional = tiers.get("functional", 0)
-    needs_work = tiers.get("skeleton", 0) + tiers.get("abandoned", 0)
+    needs_work = _display_count(tiers.get("skeleton", 0), tiers.get("abandoned", 0))
     return f"""
     <div class="kpi-row">
       <div class="kpi-card"><div class="kpi-label">Avg Score</div><div class="kpi-value">{avg:.2f}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Shipped</div><div class="kpi-value" style="color:#166534">{shipped}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Functional</div><div class="kpi-value" style="color:#1565C0">{functional}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Shipped</div><div class="kpi-value" style="color:#166534">{_display_count(shipped)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Functional</div><div class="kpi-value" style="color:#1565C0">{_display_count(functional)}</div></div>
       <div class="kpi-card"><div class="kpi-label">Needs Work</div><div class="kpi-value" style="color:#C2410C">{needs_work}</div></div>
     </div>"""
 
@@ -321,13 +321,13 @@ def _risk_posture_section(risk_posture: dict) -> str:
       <h2>Risk Posture</h2>
       <div class="kpi-row">
         <div class="kpi-card"><div class="kpi-label">Elevated</div>
-          <div class="kpi-value" style="color:#DC2626">{elevated}</div></div>
+          <div class="kpi-value" style="color:#DC2626">{_display_count(elevated)}</div></div>
         <div class="kpi-card"><div class="kpi-label">Moderate</div>
-          <div class="kpi-value" style="color:#D97706">{moderate}</div></div>
+          <div class="kpi-value" style="color:#D97706">{_display_count(moderate)}</div></div>
         <div class="kpi-card"><div class="kpi-label">Baseline</div>
-          <div class="kpi-value" style="color:#16A34A">{baseline}</div></div>
+          <div class="kpi-value" style="color:#16A34A">{_display_count(baseline)}</div></div>
         <div class="kpi-card"><div class="kpi-label">Deferred</div>
-          <div class="kpi-value" style="color:#6B7280">{deferred}</div></div>
+          <div class="kpi-value" style="color:#6B7280">{_display_count(deferred)}</div></div>
       </div>
       {top_html}
     </div>"""
@@ -350,7 +350,7 @@ def _preflight_section(data: dict) -> str:
       <h2>Preflight Diagnostics</h2>
       <div class="panel">
         <div class="meta-line"><strong>Status:</strong> {escape(summary.get("status", "unknown"))}</div>
-        <div class="meta-line"><strong>Errors:</strong> {errors} | <strong>Warnings:</strong> {warnings}</div>
+        <div class="meta-line"><strong>Errors:</strong> {_display_count(errors)} | <strong>Warnings:</strong> {_display_count(warnings)}</div>
         <ul class="bullet-list">{"".join(rows)}</ul>
       </div>
     </div>"""
@@ -600,7 +600,7 @@ def _operator_section(data: dict) -> str:
         <div class="meta-line"><strong>Recommendation Quality:</strong> {escape(summary.get("recommendation_quality_summary", "No recommendation-quality summary is recorded yet."))}</div>
         <div class="meta-line"><strong>Confidence Validation:</strong> {escape(summary.get("confidence_validation_status", "insufficient-data"))} — {escape(summary.get("confidence_calibration_summary", "No confidence-calibration summary is recorded yet."))}</div>
         <div class="meta-line"><strong>Recent Confidence Outcomes:</strong> {escape(_recent_confidence_outcomes_label(summary.get("recent_validation_outcomes") or []))}</div>
-        <div class="meta-line"><strong>Blocked:</strong> {counts.get("blocked", 0)} | <strong>Urgent:</strong> {counts.get("urgent", 0)} | <strong>Ready:</strong> {counts.get("ready", 0)} | <strong>Deferred:</strong> {counts.get("deferred", 0)}</div>
+        <div class="meta-line"><strong>Blocked:</strong> {_display_count(counts.get("blocked", 0))} | <strong>Urgent:</strong> {_display_count(counts.get("urgent", 0))} | <strong>Ready:</strong> {_display_count(counts.get("ready", 0))} | <strong>Deferred:</strong> {_display_count(counts.get("deferred", 0))}</div>
         <ul class="bullet-list">{"".join(rows) or "<li>No triage items are currently surfaced.</li>"}</ul>
         <div class="meta-line"><strong>Recently Changed:</strong></div>
         <ul class="bullet-list">{recent_markup or "<li>No recent operator changes were loaded.</li>"}</ul>
@@ -875,7 +875,7 @@ def _analyst_summary_section(context: dict) -> str:
             f"<td>{escape(entry['tier'])}</td></tr>"
         )
     collection_bits = [
-        f"<span class='pill'>{escape(item['name'])}: {item['count']}</span>"
+        f"<span class='pill'>{escape(item['name'])}: {_display_count(item['count'])}</span>"
         for item in context["collection_summary"]
     ]
     return f"""
@@ -1219,9 +1219,9 @@ def _run_changes_section(report_data: dict, diff_data: dict | None) -> str:
           <div class="meta-line"><strong>Summary:</strong> {escape(summary)}</div>
           <div class="meta-line"><strong>Why It Matters:</strong> {escape(weekly_reason)}</div>
           <div class="meta-line"><strong>What To Do Next:</strong> {escape(weekly_decision)}</div>
-          <div class="meta-line"><strong>Improving:</strong> {counts.get("score_improvements", 0)} | <strong>Regressing:</strong> {counts.get("score_regressions", 0)}</div>
-          <div class="meta-line"><strong>Promotions:</strong> {counts.get("tier_promotions", 0)} | <strong>Demotions:</strong> {counts.get("tier_demotions", 0)}</div>
-          <div class="meta-line"><strong>Security / Governance:</strong> {counts.get("security_changes", 0)} / {counts.get("collection_changes", 0)}</div>
+          <div class="meta-line"><strong>Improving:</strong> {_display_count(counts.get("score_improvements", 0))} | <strong>Regressing:</strong> {_display_count(counts.get("score_regressions", 0))}</div>
+          <div class="meta-line"><strong>Promotions:</strong> {_display_count(counts.get("tier_promotions", 0))} | <strong>Demotions:</strong> {_display_count(counts.get("tier_demotions", 0))}</div>
+          <div class="meta-line"><strong>Security / Governance:</strong> {_display_count(counts.get("security_changes", 0))} / {_display_count(counts.get("collection_changes", 0))}</div>
         </div>
         <div class="panel">
           <table class="compact-table">
@@ -1285,8 +1285,8 @@ def _campaign_section(report_data: dict) -> str:
             f"<tr><td>{escape(item.get('repo', '—'))}</td>"
             f"<td>{escape(item.get('issue_title', '—') or '—')}</td>"
             f'<td class="num">{topic_count}</td>'
-            f'<td class="num">{item.get("github_project_field_count", 0)}</td>'
-            f'<td class="num">{item.get("notion_action_count", 0)}</td></tr>'
+            f'<td class="num">{_display_count(item.get("github_project_field_count", 0))}</td>'
+            f'<td class="num">{_display_count(item.get("notion_action_count", 0))}</td></tr>'
         )
     return f"""
     <div class="section">
@@ -1294,8 +1294,8 @@ def _campaign_section(report_data: dict) -> str:
       <div class="analyst-grid">
         <div class="panel">
           <div class="meta-line"><strong>Campaign:</strong> {escape(summary.get("label", summary.get("campaign_type", "—")))}</div>
-          <div class="meta-line"><strong>Actions:</strong> {summary.get("action_count", 0)}</div>
-          <div class="meta-line"><strong>Repos:</strong> {summary.get("repo_count", 0)}</div>
+          <div class="meta-line"><strong>Actions:</strong> {_display_count(summary.get("action_count", 0))}</div>
+          <div class="meta-line"><strong>Repos:</strong> {_display_count(summary.get("repo_count", 0))}</div>
           <div class="meta-line"><strong>Sync mode:</strong> {escape(report_data.get("writeback_preview", {}).get("sync_mode", "reconcile"))}</div>
           <div class="meta-line"><strong>Drift:</strong> {len(report_data.get("managed_state_drift", []) or [])}</div>
           <div class="meta-line"><strong>Action Sync:</strong> {escape(report_data.get("next_action_sync_step", (report_data.get("operator_summary", {}).get("next_action_sync_step") or "Stay local for now; no current campaign needs preview or apply.")))}</div>
@@ -1310,7 +1310,7 @@ def _campaign_section(report_data: dict) -> str:
           <div class="meta-line"><strong>{ACTION_SYNC_CANONICAL_LABELS["approval_workflow"]}:</strong> {escape((report_data.get("approval_workflow_summary") or {}).get("summary", (report_data.get("operator_summary", {}).get("approval_workflow_summary", {}) or {}).get("summary", "No current approval needs review yet, so the approval workflow can stay local for now.")))}</div>
           <div class="meta-line"><strong>{ACTION_SYNC_CANONICAL_LABELS["next_approval_review"]}:</strong> {escape((report_data.get("next_approval_review") or {}).get("summary", (report_data.get("operator_summary", {}).get("next_approval_review", {}) or {}).get("summary", "Stay local for now; no current approval needs review.")))}</div>
           <div class="meta-line"><strong>GitHub Projects:</strong> {escape(github_projects.get("status", "disabled"))}
-            ({escape(github_projects.get("project_owner", "—"))} #{github_projects.get("project_number", 0)}, {github_projects.get("item_count", 0)} items)</div>
+            ({escape(github_projects.get("project_owner", "—"))} #{_display_count(github_projects.get("project_number", 0))}, {_display_count(github_projects.get("item_count", 0))} items)</div>
         </div>
         <div class="panel">
           <table class="compact-table">
@@ -1361,7 +1361,7 @@ def _scenario_section(analyst_context: dict) -> str:
         lever_rows.append(
             f"<tr><td>{escape(lever.get('title', ''))}</td>"
             f"<td>{escape(lever.get('lens', ''))}</td>"
-            f"<td class='num'>{lever.get('repo_count', 0)}</td>"
+            f"<td class='num'>{_display_count(lever.get('repo_count', 0))}</td>"
             f"<td class='num'>{lever.get('average_expected_lens_delta', 0):+.3f}</td></tr>"
         )
     return f"""
@@ -1370,8 +1370,8 @@ def _scenario_section(analyst_context: dict) -> str:
       <div class="analyst-grid">
         <div class="panel">
           <div class="meta-line"><strong>Projected average score delta:</strong> {projection.get("projected_average_score_delta", 0):+.3f}</div>
-          <div class="meta-line"><strong>Projected promotions:</strong> {projection.get("projected_tier_promotions", 0)}</div>
-          <div class="meta-line"><strong>Selected repos:</strong> {projection.get("selected_repo_count", 0)}</div>
+          <div class="meta-line"><strong>Projected promotions:</strong> {_display_count(projection.get("projected_tier_promotions", 0))}</div>
+          <div class="meta-line"><strong>Selected repos:</strong> {_display_count(projection.get("selected_repo_count", 0))}</div>
         </div>
         <div class="panel">
           <table class="compact-table">
@@ -1406,7 +1406,7 @@ def _governance_section(report_data: dict) -> str:
         f'<div class="meta-line"><strong>Headline:</strong> {escape(governance_summary.get("headline", "Governance state is being tracked."))}</div>'
         f'<div class="meta-line"><strong>Status:</strong> {escape(governance_summary.get("status", "preview"))}</div>'
         f'<div class="meta-line"><strong>Approved:</strong> {"yes" if report_data.get("governance_approval") else "no"} | <strong>Needs Re-Approval:</strong> {"yes" if governance_summary.get("needs_reapproval") else "no"}</div>'
-        f'<div class="meta-line"><strong>Drift Count:</strong> {governance_summary.get("drift_count", len(governance_drift))} | <strong>Applied Results:</strong> {governance_summary.get("applied_count", len(governance_results))} | <strong>Rollback Available:</strong> {governance_summary.get("rollback_available_count", 0)}</div>'
+        f'<div class="meta-line"><strong>Drift Count:</strong> {_display_count(governance_summary.get("drift_count", len(governance_drift)))} | <strong>Applied Results:</strong> {_display_count(governance_summary.get("applied_count", len(governance_results)))} | <strong>Rollback Available:</strong> {_display_count(governance_summary.get("rollback_available_count", 0))}</div>'
     )
     return f"""
     <div class="section">
@@ -1440,17 +1440,24 @@ def _tech_radar_section(data: dict, trend_data: list[dict] | None) -> str:
                 "repos_per_run": [count],
             }
             for lang, count in sorted(
-                lang_dist.items(), key=lambda x: x[1], reverse=True
+                lang_dist.items(),
+                key=lambda x: x[1] if _is_count(x[1]) else -1,
+                reverse=True,
             )[:15]
         ]
 
     rows = []
     for t in trends[:20]:
-        spark = render_sparkline([float(v) for v in t.get("repos_per_run", [])])
+        history = t.get("repos_per_run")
+        spark = (
+            render_sparkline([float(v) for v in history])
+            if isinstance(history, list) and all(_is_count(v) for v in history)
+            else ""
+        )
         cat = t.get("category", "Hold")
         color = RADAR_COLORS.get(cat, "#6B7280")
         rows.append(
-            f'<tr><td>{escape(t["language"])}</td><td class="num">{t["current_count"]}</td>'
+            f'<tr><td>{escape(t["language"])}</td><td class="num">{_display_count(t.get("current_count"))}</td>'
             f'<td class="sparkline">{escape(spark)}</td>'
             f'<td style="color:{color};font-weight:bold">{escape(cat)}</td></tr>'
         )
@@ -1468,6 +1475,8 @@ def _tech_radar_section(data: dict, trend_data: list[dict] | None) -> str:
 # ── Tier distribution bar chart ───────────────────────────────────────
 def _distribution_section(data: dict) -> str:
     tiers = data.get("tier_distribution", {})
+    if not all(_is_count(value) for value in tiers.values()):
+        return '<div class="section"><h2>Tier Distribution</h2><p>Unknown</p></div>'
     total = sum(tiers.values()) or 1
 
     tier_bars = []
@@ -1516,7 +1525,7 @@ def _portfolio_trends_section(trend_data: list[dict]) -> str:
     )
 
     # Serialize trend points for the canvas script
-    trend_points = json.dumps(
+    trend_points = _json_script_data(
         [
             {"date": t.get("date", ""), "score": round(t.get("average_score", 0), 4)}
             for t in trend_data
@@ -1531,11 +1540,11 @@ def _portfolio_trends_section(trend_data: list[dict]) -> str:
             f"<tr>"
             f"<td>{escape(t.get('date', ''))}</td>"
             f'<td class="num">{t.get("average_score", 0):.3f}</td>'
-            f'<td class="num">{t.get("repos_audited", 0)}</td>'
-            f'<td class="num" style="color:#166534">{dist.get("shipped", 0)}</td>'
-            f'<td class="num" style="color:#1565C0">{dist.get("functional", 0)}</td>'
-            f'<td class="num" style="color:#D97706">{dist.get("wip", 0)}</td>'
-            f'<td class="num" style="color:#C2410C">{dist.get("skeleton", 0)}</td>'
+            f'<td class="num">{_display_count(t.get("repos_audited", 0))}</td>'
+            f'<td class="num" style="color:#166534">{_display_count(dist.get("shipped", 0))}</td>'
+            f'<td class="num" style="color:#1565C0">{_display_count(dist.get("functional", 0))}</td>'
+            f'<td class="num" style="color:#D97706">{_display_count(dist.get("wip", 0))}</td>'
+            f'<td class="num" style="color:#C2410C">{_display_count(dist.get("skeleton", 0))}</td>'
             f"</tr>"
         )
 
@@ -1713,7 +1722,7 @@ def _css() -> str:
 
 
 # ── Data embedding helpers ────────────────────────────────────────────
-def _json_script_data(data: dict) -> str:
+def _json_script_data(data: dict | list) -> str:
     """Serialize JSON safely for embedding inside a non-executable script tag."""
     return json.dumps(data).replace("</", "<\\/")
 
