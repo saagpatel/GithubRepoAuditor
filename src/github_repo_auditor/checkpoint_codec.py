@@ -89,33 +89,35 @@ def decode_json(payload: bytes) -> dict:
     return value
 
 
+def qualified_identity(name: object, full_name: object) -> str:
+    """Check the original GitHub slug and short name before normalizing either."""
+    # Match github_identity._require_slug without importing the HTTP client.
+    if (
+        type(full_name) is not str
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name)
+        or any(part in {".", ".."} for part in full_name.split("/"))
+        or type(name) is not str
+        or not name.isascii()
+        or full_name.split("/")[1].lower() != name.lower()
+    ):
+        raise ValueError("Invalid checkpoint repository identity.")
+    return full_name.lower()
+
+
 def _identity(audit: dict) -> _Identity:
     metadata = audit.get("metadata")
     if type(metadata) is not dict:
         raise ValueError("Checkpoint audit requires repository metadata.")
     name, full = metadata.get("name"), metadata.get("full_name")
-
-    def component(value: object) -> bool:
-        return (
-            type(value) is str
-            and bool(value)
-            and "/" not in value
-            and not any(char.isspace() for char in value)
-        )
-
-    if type(name) is not str or not component(name):
+    if type(name) is not str or not name:
         raise ValueError("Checkpoint audit requires a repository name.")
-    if full is not None:
-        if type(full) is not str:
-            raise ValueError("Invalid checkpoint repository identity.")
-        parts = full.split("/")
-        if (
-            len(parts) != 2
-            or not all(component(part) for part in parts)
-            or parts[1].casefold() != name.casefold()
-        ):
-            raise ValueError("Invalid checkpoint repository identity.")
-    return name.casefold(), full.casefold() if full is not None else None
+    if full is None:
+        # Older unqualified records carry only a short display name.
+        if "/" in name or any(char.isspace() for char in name):
+            raise ValueError("Checkpoint audit requires a repository name.")
+        return name.casefold(), None
+    qualified = qualified_identity(name, full)
+    return name.lower(), qualified
 
 
 def _unique_identity(identity: _Identity, previous: tuple[_Identity, ...]) -> None:

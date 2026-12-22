@@ -178,6 +178,18 @@ def test_qualified_and_unqualified_identity_ambiguity():
     ("name", "full"),
     [
         ("old", "owner/service"),
+        ("service", "../service"),
+        ("service", "./service"),
+        (".", "owner/."),
+        ("..", "owner/.."),
+        ("Kelvin", "owner/\u212aelvin"),
+        ("\u212aelvin", "owner/Kelvin"),
+        ("service", "\u212aelvin/service"),
+        ("street", "owner/\u017ftreet"),
+        ("service", "own\\er/service"),
+        ("service", "ow\x00ner/service"),
+        ("service", "owner%2F/service"),
+        ("service", "owner/service\n"),
         ("service", "owner/other"),
         ("service", ""),
         ("service", "owner"),
@@ -271,3 +283,20 @@ def test_metadata_is_detached_before_envelope_encoding(monkeypatch):
         {"nested": ["original"]},
         advanced,
     )
+
+
+@pytest.mark.parametrize("name", ["service", ".github", "Repo_2.0-rc", "a"])
+def test_qualified_identity_matches_supported_slug_grammar(name):
+    value = audit(name, f"Owner-1/{name.upper()}")
+    _, initial = codec.encode_record(codec.new_state("run-1"), "metadata", {})
+    payload, state = codec.encode_record(initial, "audit", value)
+    assert codec.decode_record(initial, payload)[2] == state
+    assert state.identities == ((name.lower(), f"owner-1/{name.lower()}"),)
+
+
+def test_unqualified_display_name_is_not_a_qualified_slug():
+    _, initial = codec.encode_record(codec.new_state("run-1"), "metadata", {})
+    value = audit("café")
+    payload, state = codec.encode_record(initial, "audit", value)
+    assert codec.decode_record(initial, payload)[1] == value
+    assert state.identities == (("café", None),)
