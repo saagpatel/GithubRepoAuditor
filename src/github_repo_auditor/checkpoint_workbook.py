@@ -81,11 +81,12 @@ def render_checkpoint_workbook(report_json: bytes) -> bytes:
             )
             dashboard = workbook["Dashboard"]
             summary = dashboard["A3"]
-            summary.value = f"{summary.value}\n{CHECKPOINT_SCOPE_NOTICE}"
+            summary.value = f"{CHECKPOINT_SCOPE_NOTICE}\n{summary.value}"
             alignment = copy(summary.alignment)
             alignment.wrap_text = True
+            alignment.vertical = "top"
             summary.alignment = alignment
-            dashboard.row_dimensions[3].height = 36
+            dashboard.row_dimensions[3].height = 90
 
     content = render_private_workbook(populate)
     if len(content) > MAX_CHECKPOINT_BYTES:

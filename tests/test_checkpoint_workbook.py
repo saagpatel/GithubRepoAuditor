@@ -82,7 +82,7 @@ def test_checkpoint_matches_standard_export_without_supplemental_data(
         for name in actual.sheetnames:
             if name == "Dashboard":
                 assert actual[name]["A3"].value == (
-                    f"{expected[name]['A3'].value}\n{CHECKPOINT_SCOPE_NOTICE}"
+                    f"{CHECKPOINT_SCOPE_NOTICE}\n{expected[name]['A3'].value}"
                 )
                 actual[name]["A3"] = expected[name]["A3"].value
             assert list(actual[name].values) == list(expected[name].values), name
@@ -122,3 +122,20 @@ def test_checkpoint_rejects_oversized_workbook(monkeypatch):
 def test_checkpoint_rejects_unsupported_or_ambiguous_input(payload):
     with pytest.raises(ValueError):
         render_checkpoint_workbook(payload)
+
+
+def test_scope_notice_precedes_long_dashboard_narrative(monkeypatch):
+    narrative = "Review the remaining project findings and coverage gaps. " * 12
+    monkeypatch.setattr(excel_export, "_generate_narrative", lambda *_: narrative)
+    data = render_checkpoint_workbook(json.dumps(report()).encode("utf-8"))
+    workbook = load_workbook(io.BytesIO(data))
+    try:
+        sheet = workbook["Dashboard"]
+        cell = sheet["A3"]
+        assert cell.value == CHECKPOINT_SCOPE_NOTICE + "\n" + narrative
+        assert cell.alignment.vertical == "top"
+        assert cell.alignment.wrap_text
+        assert sheet.row_dimensions[3].height >= 90
+        assert "A3:L3" in sheet.merged_cells
+    finally:
+        workbook.close()

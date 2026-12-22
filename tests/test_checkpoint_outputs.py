@@ -74,6 +74,14 @@ def test_prepared_outputs_match_ordinary_renderers(report, tmp_path):
             data = json.loads(prepared[path.name])
             scope = data.pop("checkpoint_scope")
             assert scope["mode"] == "checkpoint_report_only"
+            assert set(scope["excluded_supplemental_inputs"]) == {
+                "local_portfolio_catalog",
+                "local_initiatives",
+                "local_scorecards",
+                "operator_files",
+                "prior_history",
+                "risk_overlays",
+            }
             assert json.dumps(data) == json.dumps(json.loads(path.read_bytes()))
         elif path.suffix == ".md":
             assert (

@@ -23,8 +23,8 @@ from github_repo_auditor.reporter import (
 _SAFE_USERNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 
 CHECKPOINT_SCOPE_NOTICE = (
-    "Checkpoint scope. Report-derived data only. Local initiative, scorecard and "
-    "operator files, prior history, and risk overlays are excluded."
+    "Checkpoint report. Excludes the local portfolio catalog, initiatives, "
+    "scorecards, operator files, prior history and risk overlays."
 )
 
 
@@ -32,6 +32,7 @@ def _checkpoint_scope() -> dict[str, Any]:
     return {
         "mode": "checkpoint_report_only",
         "excluded_supplemental_inputs": [
+            "local_portfolio_catalog",
             "local_initiatives",
             "local_scorecards",
             "operator_files",
