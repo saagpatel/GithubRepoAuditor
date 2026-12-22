@@ -231,7 +231,8 @@ def encode_record(
     """Snapshot a value and prepare its record without changing the input state."""
     if type(value) is not dict:
         raise ValueError("Checkpoint record value must be an object.")
-    # Validate and derive identity from the exact detached bytes to be published.
-    payload = _envelope(state.run_id, kind, value, state.sequence, state.previous)
+    # The checksum and final serialization must use one private snapshot.
+    snapshot = decode_json(encode_json(value))
+    payload = _envelope(state.run_id, kind, snapshot, state.sequence, state.previous)
     _, _, next_state = decode_record(state, payload)
     return payload, next_state

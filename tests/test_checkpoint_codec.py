@@ -192,3 +192,24 @@ def test_exact_terminal_reserve_and_one_byte_short_at_digit_boundaries(
             _, _, recovered = codec.decode_record(recovered, payload)
     with pytest.raises(ValueError, match="64 MiB"):
         codec.encode_record(state, "complete", {"audits": count})
+
+
+def test_metadata_is_detached_before_envelope_encoding(monkeypatch):
+    value = {"nested": ["original"]}
+    encode = codec.encode_json
+
+    def change_after_hash_input(record):
+        data = encode(record)
+        if record.get("kind") == "metadata" and "checksum" not in record:
+            value["nested"][0] = "changed"
+        return data
+
+    monkeypatch.setattr(codec, "encode_json", change_after_hash_input)
+    state = codec.new_state("run-1")
+    payload, advanced = codec.encode_record(state, "metadata", value)
+    assert value["nested"] == ["changed"]
+    assert codec.decode_record(state, payload) == (
+        "metadata",
+        {"nested": ["original"]},
+        advanced,
+    )
