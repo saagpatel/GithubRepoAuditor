@@ -90,3 +90,19 @@ class TestLanguageTrends:
         trends = load_language_trends(tmp_path)
         assert trends[0]["language"] == "Python"
         assert trends[1]["language"] == "Rust"
+
+
+def test_language_only_snapshots_never_authorize_comparisons(tmp_path):
+    from github_repo_auditor.history import find_previous, load_trend_data
+
+    _write_report(tmp_path, "audit-report-test-older.json", [_audit("repo", "Rust")])
+    _write_report(
+        tmp_path,
+        "audit-report-test-invalid.json",
+        [{"metadata": {"name": "repo", "language": []}}],
+    )
+    trends = load_language_trends(tmp_path)
+    assert len(trends) == 1
+    assert trends[0]["repos_per_run"] == [1]
+    assert find_previous("current.json", tmp_path) is None
+    assert load_trend_data(tmp_path) == []

@@ -200,7 +200,31 @@ def _read_history_report(path: Path) -> dict:
         return _decode_history_report(source.read())
 
 
-def _history_reports(history_dir: Path, limit: int | None = None):
+def _read_language_snapshot(path: Path) -> dict:
+    """Allow legacy language-only observations here, never for comparison."""
+    with open_existing_output_file(path) as source:
+        data = json.loads(source.read().decode("utf-8"))
+    if not isinstance(data, dict) or set(data) != {"audits"}:
+        return _validate_history_report(data)
+    rows = data["audits"]
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Missing language observations")
+    for row in rows:
+        meta = row.get("metadata") if isinstance(row, dict) else None
+        if (
+            not isinstance(meta, dict)
+            or not isinstance(meta.get("name"), str)
+            or not meta["name"].strip()
+            or "language" not in meta
+            or not (meta["language"] is None or isinstance(meta["language"], str))
+        ):
+            raise ValueError("Invalid language observation")
+    return data
+
+
+def _history_reports(
+    history_dir: Path, limit: int | None = None, *, language_only: bool = False
+):
     """Yield valid history newest first, reading only as many reports as needed."""
     if limit is not None and limit <= 0:
         return
@@ -216,8 +240,12 @@ def _history_reports(history_dir: Path, limit: int | None = None):
     count = 0
     for _, path in candidates:
         try:
-            data = _read_history_report(path)
-        except (OSError, ValueError, TypeError):
+            data = (
+                _read_language_snapshot(path)
+                if language_only
+                else _read_history_report(path)
+            )
+        except (OSError, ValueError, TypeError, RecursionError):
             continue
         yield path, data
         count += 1
@@ -325,7 +353,9 @@ def load_language_trends(
     """
     all_languages: set[str] = set()
     runs: list[dict[str, int]] = []
-    for _, data in reversed(list(_history_reports(history_dir, max_runs))):
+    for _, data in reversed(
+        list(_history_reports(history_dir, max_runs, language_only=True))
+    ):
         lang_counts: dict[str, int] = {}
         for audit in data.get("audits", []):
             lang = audit["metadata"].get("language")
