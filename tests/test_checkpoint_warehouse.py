@@ -279,3 +279,36 @@ def test_rejects_credentials_before_opening_or_inserting(
         warehouse.prepare_checkpoint_warehouse(report_data, report_path)
     assert value not in str(error.value)
     assert report_data == original
+
+
+@pytest.mark.parametrize("change", ["supplement", "notice", "audit_supplement"])
+def test_rejects_out_of_scope_report_before_opening(
+    report_data, report_path, monkeypatch, change
+):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    changed = copy.deepcopy(report_data)
+    if change == "supplement":
+        changed["operator_queue"] = [{"name": "synthetic"}]
+    elif change == "notice":
+        changed["checkpoint_scope"] = {"mode": "complete"}
+    else:
+        changed["audits"][0]["operator_files"] = [{"name": "synthetic"}]
+    original = copy.deepcopy(changed)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("out-of-scope input reached SQLite")
+
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    with pytest.raises(ValueError, match="supplemental|scope"):
+        prepare_checkpoint_warehouse(changed, report_path)
+    with pytest.raises(ValueError, match="supplemental|scope"):
+        verify_checkpoint_warehouse(data, changed, report_path)
+    assert changed == original
+
+
+def test_accepts_direct_scoped_report(report_data, report_path):
+    from github_repo_auditor.checkpoint_outputs import _checkpoint_scope
+
+    report_data["checkpoint_scope"] = _checkpoint_scope()
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    verify_checkpoint_warehouse(data, report_data, report_path)

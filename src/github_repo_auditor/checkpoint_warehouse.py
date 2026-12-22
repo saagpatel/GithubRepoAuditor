@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from github_repo_auditor.checkpoint_codec import MAX_CHECKPOINT_BYTES, encode_json
+from github_repo_auditor.checkpoint_outputs import require_checkpoint_report_scope
 from github_repo_auditor.checkpoint_privacy import require_checkpoint_credential_free
 from github_repo_auditor.report_state import report_from_dict
 from github_repo_auditor.warehouse import _ensure_schema, _insert_run
@@ -24,6 +25,7 @@ def _expected(report_data: dict, report_path: Path) -> tuple[str, dict[str, tupl
     encode_json(report_data)
     require_checkpoint_credential_free(report_data)
     require_checkpoint_credential_free(str(report_path))
+    require_checkpoint_report_scope(report_data)
     username = report_data.get("username")
     timestamp = report_data.get("generated_at")
     if (
