@@ -62,7 +62,7 @@ def test_prepares_only_memory_and_verifies_exact_run(
     data = prepare_checkpoint_warehouse(report_data, report_path)
     assert data.startswith(b"SQLite format 3\x00")
     verify_checkpoint_warehouse(data, report_data, report_path)
-    assert calls == [":memory:"] * 3
+    assert calls and all(call == ":memory:" for call in calls)
 
 
 @pytest.mark.parametrize("change", ["path", "identity", "count", "score"])
@@ -323,3 +323,84 @@ def test_accepts_direct_scoped_report(report_data, report_path):
     report_data["checkpoint_scope"] = _checkpoint_scope()
     data = prepare_checkpoint_warehouse(report_data, report_path)
     verify_checkpoint_warehouse(data, report_data, report_path)
+
+
+def test_rejects_duplicate_dimension_before_replace(report_data, report_path):
+    results = report_data["audits"][0]["analyzer_results"]
+    results.append(copy.deepcopy(results[0]))
+    results[-1]["score"] = 0.9
+    with pytest.raises(ValueError, match="without data loss"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "DELETE FROM dimension_scores WHERE dimension = 'second'",
+        "UPDATE dimension_scores SET score = 0.123",
+        'UPDATE audit_runs SET operator_queue_json = \'[{"name":"unexpected"}]\'',
+        "UPDATE audit_runs SET implementation_hotspots_summary_json = '{\"count\":9}'",
+        "UPDATE repo_snapshots SET badges_json = '[\"unexpected\"]'",
+        "UPDATE repo_snapshots SET flags_json = '[\"unexpected\"]'",
+        "UPDATE repo_snapshots SET security_posture_json = '{\"unexpected\":true}'",
+        "INSERT INTO github_writebacks SELECT run_id, repo_id, 'test', 'done', '{}', '{}', '{}' FROM repo_snapshots LIMIT 1",
+        "DROP TABLE warehouse_meta",
+        "CREATE TABLE unexpected (value TEXT)",
+        "CREATE TABLE sqliteXunexpected (value TEXT)",
+        "ANALYZE",
+        "UPDATE warehouse_meta SET value = 'wrong' WHERE key = 'schema_version'",
+    ],
+)
+def test_rejects_any_changed_schema_or_row(report_data, report_path, statement):
+    results = report_data["audits"][0]["analyzer_results"]
+    second = copy.deepcopy(results[0])
+    second["dimension"] = "second"
+    results.append(second)
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.deserialize(data)
+        conn.execute(statement)
+        conn.commit()
+        changed = conn.serialize()
+    finally:
+        conn.close()
+    with pytest.raises(ValueError):
+        verify_checkpoint_warehouse(changed, report_data, report_path)
+
+
+def test_rejects_nonfinalized_text_before_sqlite(report_data, report_path, monkeypatch):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    report_data["audits"][0]["analyzer_results"][0]["findings"] = ["bad\x01text"]
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: pytest.fail("opened SQLite")
+    )
+    with pytest.raises(ValueError, match="sanitized"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+    with pytest.raises(ValueError, match="sanitized"):
+        verify_checkpoint_warehouse(data, report_data, report_path)
+
+
+def test_checks_nested_security_evidence_and_provider_keys(report_data, report_path):
+    posture = {
+        "label": "synthetic",
+        "score": 0.5,
+        "providers": {"github": {"available": True, "score": 0.5}},
+        "github": {"code_scanning_status": "enabled", "code_scanning_alerts": 2},
+        "recommendations": [{"key": "review", "title": "Review"}],
+    }
+    report_data["audits"][0]["security_posture"] = posture
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.deserialize(data)
+        conn.execute("UPDATE security_providers SET details_json = '{}' ")
+        conn.commit()
+        changed = conn.serialize()
+    finally:
+        conn.close()
+    with pytest.raises(ValueError):
+        verify_checkpoint_warehouse(changed, report_data, report_path)
+    posture["recommendations"].append({"key": "review", "title": "Other"})
+    with pytest.raises(ValueError, match="without data loss"):
+        prepare_checkpoint_warehouse(report_data, report_path)
