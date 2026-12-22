@@ -61,7 +61,20 @@ TIER_ORDER = ["shipped", "functional", "wip", "skeleton", "abandoned"]
 def _markdown_literal(value: str) -> str:
     """Keep saved diagnostic text inline and prevent Markdown interpretation."""
     line = " ".join(value.splitlines())
-    return "".join(f"\\{char}" if char in string.punctuation else char for char in line)
+    # Leave prose sentence endings readable in plain-text reports. Keep
+    # escaping ordered-list markers, domain separators and other syntax.
+    return "".join(
+        char
+        if char not in string.punctuation
+        or (
+            char == "."
+            and i > 0
+            and line[i - 1].isalpha()
+            and (i + 1 == len(line) or line[i + 1].isspace())
+        )
+        else f"\\{char}"
+        for i, char in enumerate(line)
+    )
 
 
 def _date_str(dt: datetime) -> str:

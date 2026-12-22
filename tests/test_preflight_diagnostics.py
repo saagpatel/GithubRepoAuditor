@@ -255,3 +255,13 @@ def test_nonblank_fields_are_selected_consistently(
         if detail:
             assert detail in output
         assert "Issue detected" not in output
+
+
+def test_markdown_sentence_ends_stay_readable_without_exposing_markup():
+    from github_repo_auditor.reporter import _markdown_literal
+
+    assert (
+        _markdown_literal("Check settings. Try again.") == "Check settings. Try again."
+    )
+    assert _markdown_literal("1. Item") == r"1\. Item"
+    assert _markdown_literal("www.example.invalid") == r"www\.example\.invalid"
