@@ -2,19 +2,54 @@ from __future__ import annotations
 
 import json
 import shutil
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 HISTORY_DIR = Path("output/history")
 
 
-def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
+def paths_alias(first: Path, second: Path) -> bool:
+    """Recognize existing hard links as well as resolved path aliases."""
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
+def archive_conflicts_with_baseline(
+    report_path: Path, baseline: Path, history_dir: Path = HISTORY_DIR
+) -> bool:
+    """Check every archive destination before writing history."""
+    return any(
+        paths_alias(baseline, destination)
+        for destination in (history_dir / report_path.name, history_dir / "index.json")
+    )
+
+
+def archive_report(
+    report_path: Path, history_dir: Path = HISTORY_DIR, *, protected: Path | None = None
+) -> Path:
     """Copy the current audit report to the history directory.
 
     Returns the path of the archived copy.
     """
     history_dir.mkdir(parents=True, exist_ok=True)
     dest = history_dir / report_path.name
+    if protected is not None and archive_conflicts_with_baseline(
+        report_path, protected, history_dir
+    ):
+        # A separate private directory preserves the dated filename and keeps
+        # this copy outside the automatic history search and index.
+        directory = Path(
+            tempfile.mkdtemp(prefix="comparison-archive-", dir=history_dir)
+        )
+        dest = directory / report_path.name
+        with report_path.open("rb") as source, dest.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        return dest
     shutil.copy2(report_path, dest)
 
     # Update the history index

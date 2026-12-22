@@ -1060,18 +1060,123 @@ def _write_report_outputs(
     archive: bool = True,
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
+    implicit_target_baseline: bool = False,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
     from github_repo_auditor.excel_export_runner_helpers import WorkbookSelectorError
     from github_repo_auditor.history import (
         archive_report,
+        archive_conflicts_with_baseline,
+        paths_alias,
         find_previous,
         load_repo_score_history,
         load_trend_data,
         save_fingerprints,
     )
     from github_repo_auditor.warehouse import write_warehouse_snapshot
+
+    # Resolve protected inputs before any output or writeback. Targeted runs
+    # intentionally replace the current report, so snapshot that implicit
+    # baseline before writing the new report.
+    baseline_original = diff_source
+    baseline_snapshot = None
+    if diff_source is not None:
+        import shutil
+        import tempfile
+
+        from github_repo_auditor.reporter import _file_path
+
+        destination = (
+            _file_path(
+                output_dir, "audit-report", report.username, report.generated_at, "json"
+            )
+            if write_json
+            else json_path
+        )
+        if destination is None:
+            raise ValueError("json_path is required when write_json is False")
+        date = _date_str(report.generated_at)
+        username = report.username
+        diff_name = f"audit-diff-{username}-{date}"
+        candidates = [
+            output_dir / f"{diff_name}.json",
+            output_dir / f"{diff_name}.md",
+            output_dir / f"audit-report-{username}-{date}.md",
+            output_dir / f"audit-dashboard-{username}-{date}.xlsx",
+            output_dir / f"pcc-import-{username}-{date}.json",
+            output_dir / "raw_metadata.json",
+            output_dir / "portfolio-warehouse.db",
+        ]
+        candidates.extend(
+            output_dir / f"portfolio-warehouse.db{suffix}"
+            for suffix in ("-journal", "-wal", "-shm")
+        )
+        if save_fingerprint_data:
+            candidates.append(output_dir / ".audit-fingerprints.json")
+        optional_outputs = (
+            ("html", f"dashboard-{username}-{date}.html"),
+            ("pdf", f"audit-report-{username}-{date}.pdf"),
+            ("review_pack", f"review-pack-{username}-{date}.md"),
+            ("portfolio_readme", "PORTFOLIO.md"),
+            ("readme_suggestions", f"readme-suggestions-{date}.md"),
+            ("narrative", f"narrative-{date}.md"),
+            ("briefing", f"briefing-{username}-{date}.md"),
+            ("notion", f"notion-audit-events-{date}.json"),
+            ("ossf_scorecard", f"ossf-scorecard-{username}-{date}.json"),
+            ("vuln_check", f"vuln-report-{username}-{date}.json"),
+            ("ghas_alerts", f"ghas-alerts-{username}-{date}.json"),
+            ("vuln_check", f"ghas-alerts-{username}-{date}.json"),
+        )
+        candidates.extend(
+            output_dir / name
+            for option, name in optional_outputs
+            if getattr(args, option, False)
+        )
+        if getattr(args, "briefing", False) and getattr(args, "briefing_voice", False):
+            candidates.append(output_dir / f"briefing-{username}-{date}.voice.txt")
+        if getattr(args, "auto_archive", False):
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            candidates.append(output_dir / f"archive-candidates-{today}.md")
+        if getattr(args, "narrative", False) or getattr(args, "briefing", False):
+            candidates.append(output_dir / "run-telemetry.jsonl")
+        if getattr(args, "badges", False):
+            badges = output_dir / "badges"
+            candidates.extend(
+                badges / f"portfolio-{name}.json"
+                for name in ("grade", "repos", "shipped", "avg-score")
+            )
+            candidates.append(badges / "badges.md")
+            if getattr(args, "upload_badges", False):
+                safe_username = username.replace("/", "-")
+                candidates.append(output_dir / f".badge-gist-id-{safe_username}")
+            for audit in report.audits:
+                if audit.completeness_tier in {"shipped", "functional"}:
+                    candidates.extend(
+                        badges / "repos" / f"{audit.metadata.name}-{suffix}.json"
+                        for suffix in ("grade", "tier")
+                    )
+        if any(paths_alias(diff_source, candidate) for candidate in candidates):
+            raise ValueError(
+                "Comparison baseline aliases the report output; choose a separate baseline"
+            )
+        if implicit_target_baseline and diff_source.resolve() == destination.resolve():
+            if (
+                destination.is_symlink()
+                or destination.stat().st_nlink != 1
+                or archive_conflicts_with_baseline(destination, diff_source)
+            ):
+                raise ValueError(
+                    "Targeted baseline aliases another file or archive; preserve it for manual review"
+                )
+            baseline_snapshot = tempfile.TemporaryDirectory(prefix="audit-baseline-")
+            snapshot = Path(baseline_snapshot.name) / "baseline.json"
+            shutil.copyfile(diff_source, snapshot)
+            diff_source = snapshot
+        elif paths_alias(diff_source, destination):
+            raise ValueError(
+                "Comparison baseline aliases the report output; choose a separate baseline"
+            )
 
     output_start = perf_counter()
     _apply_ops_writeback(report, args, client, output_dir)
@@ -1093,6 +1198,8 @@ def _write_report_outputs(
             collection_name=args.collection,
         )
         diff_dict = diff.to_dict()
+        if baseline_snapshot is not None:
+            baseline_snapshot.cleanup()
         diff_md_path = (
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.md"
@@ -1159,7 +1266,13 @@ def _write_report_outputs(
         _maybe_run_reindex(report, warehouse_path, args)
 
     if archive and write_json:
-        archive_report(json_path)
+        if baseline_original is not None and archive_conflicts_with_baseline(
+            json_path, baseline_original
+        ):
+            archived_path = archive_report(json_path, protected=baseline_original)
+            print_info(f"Archived report: {archived_path}")
+        else:
+            archive_report(json_path)
     if save_fingerprint_data:
         save_fingerprints(
             report_data["audits"], output_dir / ".audit-fingerprints.json"
@@ -1664,6 +1777,7 @@ def _run_targeted_audit(
         client=client,
         cache=None,
         diff_source=args.diff or existing_report_path,
+        implicit_target_baseline=args.diff is None,
     )
     _print_output_summary(
         f"Targeted audit: {len(new_audits)} new/updated + {len(kept_audits)} existing = {len(merged_audits)} total",
