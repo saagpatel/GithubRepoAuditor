@@ -5,7 +5,7 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from urllib.parse import quote
 
 import requests
@@ -16,6 +16,7 @@ from github_repo_auditor.github_endpoint_evidence import valid_sbom_document
 from github_repo_auditor.github_scanner_evidence import (
     alert_identity,
     next_scanner_page,
+    scanner_link,
 )
 from github_repo_auditor.cache import ResponseCache
 from github_repo_auditor.http_link_header import next_link_from_header
@@ -440,7 +441,8 @@ class GitHubClient:
         response = self.session.get(
             url, params=params, timeout=30, allow_redirects=False
         )
-        self._check_rate_limit(response)
+        if isinstance(getattr(response, "headers", None), Mapping):
+            self._check_rate_limit(response)
         response.raise_for_status()
         return response
 
@@ -503,9 +505,11 @@ class GitHubClient:
                     else:
                         rows[number] = row
                         identities[number] = identity
+                link, valid_headers = scanner_link(getattr(response, "headers", None))
                 next_page, valid_link, last_page = next_scanner_page(
-                    response.headers.get("Link"), endpoint, page
+                    link, endpoint, page
                 )
+                valid_link = valid_link and valid_headers
                 if last_page is not None:
                     if advertised_last is not None and advertised_last != last_page:
                         valid_link = False

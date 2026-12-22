@@ -1,7 +1,26 @@
 """Bounded GitHub scanner pagination and repository attribution checks."""
 
 import re
+from collections.abc import Mapping
 from urllib.parse import parse_qs, urlsplit
+
+
+def scanner_link(headers: object) -> tuple[str | None, bool]:
+    """Read a single case-insensitive Link header from fresh response metadata."""
+    if not isinstance(headers, Mapping) or any(
+        not isinstance(key, str) for key in headers
+    ):
+        return None, False
+    links = [
+        value
+        for key, value in headers.items()
+        if isinstance(key, str) and key.casefold() == "link"
+    ]
+    if not links:
+        return None, True
+    if len(links) != 1 or not isinstance(links[0], str):
+        return None, False
+    return links[0], True
 
 
 def alert_identity(row: dict, owner: str, repo: str, scanner: str) -> bool | None:
