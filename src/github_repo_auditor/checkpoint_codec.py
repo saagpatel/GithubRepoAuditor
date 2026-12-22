@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 from dataclasses import dataclass
 
@@ -29,48 +28,77 @@ def validate_run_id(run_id: str) -> None:
         )
 
 
-def _json_value(value: object) -> None:
-    if value is None or type(value) in (bool, int):
-        return
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise ValueError("Checkpoint numbers must be finite.")
-    elif type(value) is str:
-        value.encode("utf-8", "strict")
-    elif type(value) is list:
-        for item in value:
-            _json_value(item)
-    elif type(value) is dict:
-        for key, item in value.items():
-            if type(key) is not str:
+def _bounded_json(value: dict, limit: int) -> bytes:
+    """Emit canonical bytes, accounting for every occurrence of shared data."""
+    if type(value) is not dict:
+        raise ValueError("Checkpoint data must be an object.")
+    output = bytearray()
+
+    def require(count: int) -> None:
+        if count > limit - len(output):
+            raise ValueError("Checkpoint exceeds the 64 MiB total limit.")
+
+    def emit(chunk: bytes) -> None:
+        require(len(chunk))
+        output.extend(chunk)
+
+    def string(text: str) -> None:
+        # Each code point needs at least one byte. Escape bounded slices so
+        # neither a long string nor control characters allocate a huge token.
+        require(len(text) + 2)
+        emit(b'"')
+        for start in range(0, len(text), 4096):
+            encoded = json.dumps(text[start : start + 4096], ensure_ascii=False)
+            emit(encoded[1:-1].encode("utf-8", "strict"))
+        emit(b'"')
+
+    def write(item: object) -> None:
+        if type(item) is dict:
+            # Even a one-digit value with an empty key needs four bytes.
+            require(2 if not item else 1 + 5 * len(item))
+            if any(type(key) is not str for key in item):
                 raise ValueError("Checkpoint object keys must be strings.")
-            _json_value(key)
-            _json_value(item)
-    else:
-        raise ValueError("Checkpoint data must contain only JSON values.")
+            emit(b"{")
+            for index, key in enumerate(sorted(item)):
+                if index:
+                    emit(b",")
+                string(key)
+                emit(b":")
+                write(item[key])
+            emit(b"}")
+        elif type(item) is list:
+            require(2 if not item else 1 + 2 * len(item))
+            emit(b"[")
+            for index, element in enumerate(item):
+                if index:
+                    emit(b",")
+                write(element)
+            emit(b"]")
+        elif type(item) is str:
+            string(item)
+        elif item is None or type(item) in (bool, int, float):
+            if type(item) is int:
+                require((item.bit_length() + 3) // 4)
+            emit(json.dumps(item, allow_nan=False).encode("ascii"))
+        else:
+            raise ValueError("Checkpoint data must contain only JSON values.")
+
+    try:
+        write(value)
+    except (RuntimeError, KeyError, UnicodeError) as exc:
+        raise ValueError("Invalid checkpoint JSON value.") from exc
+    return bytes(output)
 
 
 def encode_json(value: dict) -> bytes:
-    """Encode a JSON object in the checkpoint's canonical UTF-8 format."""
-    if type(value) is not dict:
-        raise ValueError("Checkpoint data must be an object.")
-    try:
-        _json_value(value)
-        return json.dumps(
-            value,
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8", "strict")
-    except (RecursionError, RuntimeError, UnicodeError) as exc:
-        raise ValueError("Invalid checkpoint JSON value.") from exc
+    """Encode a bounded canonical object for storage or worker transport."""
+    return _bounded_json(value, MAX_CHECKPOINT_BYTES)
 
 
 def decode_json(payload: bytes) -> dict:
     """Decode only canonical objects, rejecting duplicate keys and invalid values."""
-    if type(payload) is not bytes:
-        raise ValueError("Checkpoint payload must be bytes.")
+    if type(payload) is not bytes or len(payload) > MAX_CHECKPOINT_BYTES:
+        raise ValueError("Checkpoint payload must be bytes within the 64 MiB limit.")
 
     def pairs(items):
         result = {}
@@ -151,10 +179,10 @@ def new_state(run_id: str) -> CodecState:
     return CodecState(run_id)
 
 
-def _envelope(run_id: str, kind: str, value: dict, seq: int, previous: str) -> bytes:
+def _fields(run_id: str, kind: str, value: dict, seq: int, previous: str) -> dict:
     if seq > _MAX_SEQUENCE:
         raise ValueError("Too many checkpoint records.")
-    record = {
+    return {
         "version": 1,
         "run_id": run_id,
         "sequence": seq,
@@ -162,6 +190,10 @@ def _envelope(run_id: str, kind: str, value: dict, seq: int, previous: str) -> b
         "kind": kind,
         "value": value,
     }
+
+
+def _envelope(run_id: str, kind: str, value: dict, seq: int, previous: str) -> bytes:
+    record = _fields(run_id, kind, value, seq, previous)
     record["checksum"] = hashlib.sha256(encode_json(record)).hexdigest()
     return encode_json(record)
 
@@ -250,8 +282,23 @@ def encode_record(
     """Snapshot a value and prepare its record without changing the input state."""
     if type(value) is not dict:
         raise ValueError("Checkpoint record value must be an object.")
+    # A checksum always has 64 ASCII digits. Reserve the exact envelope
+    # and completion costs before expanding any caller-owned structure.
+    frame = _fields(state.run_id, kind, {}, state.sequence, state.previous)
+    frame["checksum"] = _ZERO
+    available = state.remaining_bytes - (len(encode_json(frame)) - len(b"{}"))
+    if kind != "complete":
+        terminal = _fields(
+            state.run_id,
+            "complete",
+            {"audits": len(state.identities) + int(kind == "audit")},
+            state.sequence + 1,
+            _ZERO,
+        )
+        terminal["checksum"] = _ZERO
+        available -= len(encode_json(terminal))
     # The checksum and final serialization must use one private snapshot.
-    snapshot = decode_json(encode_json(value))
+    snapshot = decode_json(_bounded_json(value, available))
     payload = _envelope(state.run_id, kind, snapshot, state.sequence, state.previous)
     _, _, next_state = decode_record(state, payload)
     return payload, next_state

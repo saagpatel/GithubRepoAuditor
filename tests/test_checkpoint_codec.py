@@ -300,3 +300,37 @@ def test_unqualified_display_name_is_not_a_qualified_slug():
     payload, state = codec.encode_record(initial, "audit", value)
     assert codec.decode_record(initial, payload)[1] == value
     assert state.identities == (("café", None),)
+
+
+def test_expanding_input_stops_before_decoding_oversized_snapshot(monkeypatch):
+    from dataclasses import replace
+
+    state = replace(codec.new_state("run-1"), size=codec.MAX_CHECKPOINT_BYTES - 1024)
+    repeated = {"rows": [["quoted", "x" * 33]] * 16}
+    value = {"repos": [repeated] * 100}
+
+    def no_snapshot(*args, **kwargs):
+        pytest.fail("oversized snapshot reached decode")
+
+    monkeypatch.setattr(codec, "decode_json", no_snapshot)
+    with pytest.raises(ValueError, match="64 MiB"):
+        codec.encode_record(state, "metadata", value)
+
+
+def test_bound_applies_before_visiting_unreachable_tail(monkeypatch):
+    monkeypatch.setattr(codec, "MAX_CHECKPOINT_BYTES", 2048)
+    repeated = ["abc" * 30] * 10
+    with pytest.raises(ValueError, match="64 MiB"):
+        codec.encode_json({"rows": [repeated] * 32 + [object()]})
+
+
+def test_capacity_counts_escaped_bytes_and_multibyte_characters(monkeypatch):
+    value = {"é": ["😀", "\\", '"', "\n", "\x00", "a" * 4095 + "😀" * 2], "a": {}}
+    expected = json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    monkeypatch.setattr(codec, "MAX_CHECKPOINT_BYTES", len(expected))
+    assert codec.encode_json(value) == expected
+    monkeypatch.setattr(codec, "MAX_CHECKPOINT_BYTES", len(expected) - 1)
+    with pytest.raises(ValueError, match="64 MiB"):
+        codec.encode_json(value)
