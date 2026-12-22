@@ -170,6 +170,7 @@ def reconcile(
     conn: sqlite3.Connection,
     run_analyzers_fn,  # callable(repo_path, metadata, conn=None) -> list[AnalyzerResult]
     commit_sha_map: dict[str, str] | None = None,
+    sbom_source: str = "lockfile",
 ) -> dict:
     """Re-run analyzers without cache and compare against cached results.
 
@@ -237,7 +238,10 @@ def reconcile(
         for analyzer_name, fresh_dict in fresh_by_name.items():
             # Determine inputs_hash for cache lookup.  We re-derive it from
             # the analyzer instance matching by name.
-            from github_repo_auditor.analyzers import ALL_ANALYZERS
+            from github_repo_auditor.analyzers import (
+                ALL_ANALYZERS,
+                analyzer_cache_inputs_hash,
+            )
 
             analyzer_inst: BaseAnalyzer | None = next(
                 (a for a in ALL_ANALYZERS if a.name == analyzer_name), None
@@ -245,7 +249,9 @@ def reconcile(
             inputs_hash: str | None = None
             if analyzer_inst is not None:
                 try:
-                    inputs_hash = analyzer_inst.cache_inputs_hash(repo_path, meta)
+                    inputs_hash = analyzer_cache_inputs_hash(
+                        analyzer_inst, repo_path, meta, sbom_source
+                    )
                 except Exception as exc:
                     logger.warning(
                         "reconcile: cache_inputs_hash failed for %s/%s: %s",

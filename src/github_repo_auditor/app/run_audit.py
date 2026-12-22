@@ -782,6 +782,7 @@ def _analyze_repos(
                 _warehouse_conn,
                 _fresh_run,
                 commit_sha_map=_sha_map,
+                sbom_source=getattr(args, "sbom_source", "lockfile"),
             )
             _checked = _reconcile_report["checked"]
             _matched = _reconcile_report["matched"]

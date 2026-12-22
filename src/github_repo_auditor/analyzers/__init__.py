@@ -86,6 +86,23 @@ def _result_from_dict(d: dict) -> AnalyzerResult:
     )
 
 
+def analyzer_cache_inputs_hash(
+    analyzer: BaseAnalyzer,
+    repo_path: Path,
+    metadata: RepoMetadata,
+    sbom_source: str = "lockfile",
+) -> str | None:
+    """Return the same cache identity for execution and reconciliation."""
+    if isinstance(analyzer, DependenciesAnalyzer) and sbom_source == "github":
+        # External SBOM observations cannot be reconciled against local files.
+        return None
+    inputs_hash = analyzer.cache_inputs_hash(repo_path, metadata)
+    if inputs_hash is not None and isinstance(analyzer, DependenciesAnalyzer):
+        # Legacy unnamespaced entries may contain GitHub-derived results.
+        return f"lockfile-v2:{inputs_hash}"
+    return inputs_hash
+
+
 def run_with_cache(
     analyzer: BaseAnalyzer,
     repo_path: Path,
@@ -108,15 +125,12 @@ def run_with_cache(
     """
     from github_repo_auditor.analyzer_cache import lookup, store
 
-    # GitHub SBOMs are external, opt-in observations. Never reuse or store
-    # dependency cache entries for that source, including fallback results.
-    if isinstance(analyzer, DependenciesAnalyzer) and sbom_source == "github":
-        conn = None
-
     inputs_hash: str | None = None
     if conn is not None:
         try:
-            inputs_hash = analyzer.cache_inputs_hash(repo_path, metadata)
+            inputs_hash = analyzer_cache_inputs_hash(
+                analyzer, repo_path, metadata, sbom_source
+            )
         except Exception as exc:
             logger.warning(
                 "cache_inputs_hash failed for %s on %s: %s",
@@ -124,11 +138,6 @@ def run_with_cache(
                 metadata.name,
                 exc,
             )
-
-    # Old dependency cache entries may contain GitHub results keyed only by
-    # local files. Namespace the local-only cache to prevent their reuse.
-    if inputs_hash is not None and isinstance(analyzer, DependenciesAnalyzer):
-        inputs_hash = f"lockfile-v2:{inputs_hash}"
 
     if inputs_hash is not None and conn is not None:
         cached = lookup(conn, metadata.name, commit_sha, analyzer.name, inputs_hash)
