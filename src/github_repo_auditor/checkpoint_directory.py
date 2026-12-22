@@ -206,8 +206,8 @@ def _lock_run(fd: int) -> Iterator[bool]:
 class _CheckpointDirectory:
     """An exclusively locked directory, usable only within its owning context.
 
-    The fd is borrowed. Call verify() before operations and do not close or
-    retain the descriptor beyond the context. Unsupported permission layouts
+    Borrow the fd only inside borrow_fd() and never close or retain it.
+    Unsupported permission layouts
     are rejected without modifying existing files.
     """
 
@@ -222,6 +222,7 @@ class _CheckpointDirectory:
         self._acquire_unwound = False
         self._disposal_uncertain = False
         self._verification_uncertain = False
+        self._operation_depth = 0
         self._creation_pid = os.getpid()
         self._claim_lock = threading.Lock()
         self._owner = None
@@ -243,20 +244,34 @@ class _CheckpointDirectory:
     def run_id(self) -> str:
         return self._run_id
 
-    @property
-    def fd(self) -> int:
-        self.verify()
-        return self._descriptor
+    @contextmanager
+    def _operation(self) -> Iterator[None]:
+        # Pin the context across verification and the caller's operation.
+        self._operation_depth += 1
+        try:
+            yield
+        finally:
+            self._operation_depth -= 1
+
+    @contextmanager
+    def borrow_fd(self) -> Iterator[int]:
+        """Borrow the descriptor for the duration of a synchronous operation."""
+        with self._operation():
+            self.verify()
+            if self._descriptor is None:
+                raise OSError("Checkpoint directory is closed or belongs to another writer.")
+            yield self._descriptor
 
     def verify(self) -> None:
-        _require_checkpoint_worker()
-        if self._disposal_uncertain or self._verification_uncertain or not self._locked:
-            raise OSError(
-                "Checkpoint directory is closed or belongs to another writer."
-            )
-        if not _same_owner(self._owner, _owner()):
-            raise OSError("Checkpoint directory belongs to another writer.")
-        self._verify_candidate()
+        with self._operation():
+            _require_checkpoint_worker()
+            if self._disposal_uncertain or self._verification_uncertain or not self._locked:
+                raise OSError(
+                    "Checkpoint directory is closed or belongs to another writer."
+                )
+            if not _same_owner(self._owner, _owner()):
+                raise OSError("Checkpoint directory belongs to another writer.")
+            self._verify_candidate()
 
     def _verify_candidate(self) -> None:
         # Once admitted, any failed verification remains fatal, even when
@@ -465,6 +480,8 @@ class _CheckpointDirectory:
             self._state = "closed"
         if self._disposal_uncertain or self._state in ("entering", "closing"):
             raise OSError("Checkpoint context disposal was interrupted.")
+        if self._operation_depth:
+            raise OSError("Checkpoint directory operation is still active.")
         if self._state == "active":
             self._state = "closing"
             self._close(None, None, None)
@@ -482,6 +499,7 @@ class _CheckpointDirectory:
             return False
         if (
             self._state != "active"
+            or self._operation_depth
             or self._disposal_uncertain
             or not _same_owner(self._owner, owner)
             or self._context is None

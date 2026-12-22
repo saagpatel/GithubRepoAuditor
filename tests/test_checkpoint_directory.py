@@ -62,13 +62,26 @@ def test_invalid_id_rejected_before_path_access(tmp_path, run_id):
     assert not list(tmp_path.iterdir())
 
 
+def test_scoped_directory_borrow_lifetime(tmp_path, local_mount):
+    with directories._open_checkpoint_directory(tmp_path, "borrow", resume=False) as directory:
+        with directory.borrow_fd() as outer:
+            with directory.borrow_fd() as inner:
+                assert os.path.samestat(os.fstat(outer), os.fstat(inner))
+                with pytest.raises(OSError):
+                    directory.__exit__(None, None, None)
+            with pytest.raises(OSError):
+                directory.__exit__(None, None, None)
+            assert os.path.samestat(os.fstat(outer), directory.path.stat())
+        directory.verify()
+
+
 def test_directory_lifetime_and_exclusive_resume(tmp_path, local_mount):
     context = directories._open_checkpoint_directory(tmp_path, "run-1", resume=False)
     with context as directory:
         assert directory.path == tmp_path / "checkpoint-run-1"
         assert directory.run_id == "run-1"
-        fd = directory.fd
-        assert os.path.samestat(os.fstat(fd), directory.path.stat())
+        with directory.borrow_fd() as fd:
+            assert os.path.samestat(os.fstat(fd), directory.path.stat())
         with (
             pytest.raises(BlockingIOError),
             directories._open_checkpoint_directory(tmp_path, "run-1", resume=True),
@@ -77,7 +90,8 @@ def test_directory_lifetime_and_exclusive_resume(tmp_path, local_mount):
     with pytest.raises(OSError, match="closed"):
         directory.verify()
     with pytest.raises(OSError, match="closed"):
-        _ = directory.fd
+        with directory.borrow_fd():
+            pass
     with pytest.raises(OSError):
         os.fstat(fd)
     with directories._open_checkpoint_directory(
@@ -363,7 +377,8 @@ def test_fork_context_ownership(tmp_path, local_mount, mode):
                     assert os.waitpid(child, 0)[1] == 0
         else:
             with d._open_checkpoint_directory(root, "one", resume=False) as directory:
-                fd = directory.fd
+                with directory.borrow_fd() as fd:
+                    os.fstat(fd)
                 child = os.fork()
                 if child == 0:
                     try:
@@ -373,7 +388,8 @@ def test_fork_context_ownership(tmp_path, local_mount, mode):
                     else:
                         raise AssertionError("inherited directory accepted")
                     try:
-                        _ = directory.fd
+                        with directory.borrow_fd():
+                            pass
                     except OSError:
                         pass
                     else:
@@ -436,7 +452,8 @@ def test_concurrent_entry_cannot_displace_owner(tmp_path, local_mount, monkeypat
         with context as directory:
             entered.set()
             assert finish.wait(5)
-            os.fstat(directory.fd)
+            with directory.borrow_fd() as fd:
+                os.fstat(fd)
 
     def loser():
         attempted.set()
@@ -558,12 +575,14 @@ def test_descriptor_not_available_before_lock(tmp_path, local_mount, monkeypatch
         if operation & fcntl.LOCK_EX:
             calls.append(operation)
             with pytest.raises(OSError, match="closed"):
-                _ = context.fd
+                with context.borrow_fd():
+                    pass
         return original_flock(fd, operation)
 
     monkeypatch.setattr(fcntl, "flock", flock)
     with context as directory:
-        os.fstat(directory.fd)
+        with directory.borrow_fd() as fd:
+            os.fstat(fd)
     assert calls
 
 
@@ -628,7 +647,8 @@ def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(
                 else:
                     raise AssertionError("worker allowed a process or thread")
             with d._open_checkpoint_directory(Path(os.environ["TEST_ROOT"]), "one", resume=False) as directory:
-                os.fstat(directory.fd)
+                with directory.borrow_fd() as fd:
+                    os.fstat(fd)
                 # A service timeout must not disable parent monitoring.
                 signal.setitimer(signal.ITIMER_REAL, 60)
                 signal.setitimer(signal.ITIMER_REAL, 0)
@@ -836,7 +856,8 @@ def serve():
             if mode.startswith("verify"):
                 directory.verify()
             else:
-                _ = directory.fd
+                with directory.borrow_fd():
+                    pass
         except InterruptedError:
             print("caught", flush=True)
         else:
