@@ -94,10 +94,27 @@ def _identity(audit: dict) -> _Identity:
     if type(metadata) is not dict:
         raise ValueError("Checkpoint audit requires repository metadata.")
     name, full = metadata.get("name"), metadata.get("full_name")
-    if type(name) is not str or not name.strip():
+
+    def component(value: object) -> bool:
+        return (
+            type(value) is str
+            and bool(value)
+            and "/" not in value
+            and not any(char.isspace() for char in value)
+        )
+
+    if type(name) is not str or not component(name):
         raise ValueError("Checkpoint audit requires a repository name.")
-    if full is not None and (type(full) is not str or not full.strip()):
-        raise ValueError("Invalid checkpoint repository identity.")
+    if full is not None:
+        if type(full) is not str:
+            raise ValueError("Invalid checkpoint repository identity.")
+        parts = full.split("/")
+        if (
+            len(parts) != 2
+            or not all(component(part) for part in parts)
+            or parts[1].casefold() != name.casefold()
+        ):
+            raise ValueError("Invalid checkpoint repository identity.")
     return name.casefold(), full.casefold() if full is not None else None
 
 

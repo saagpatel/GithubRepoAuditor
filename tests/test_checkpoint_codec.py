@@ -147,7 +147,6 @@ def test_repository_identity_comes_from_published_snapshot(monkeypatch):
     assert codec.decode_json(payload)["value"]["metadata"]["name"] == "one"
     for duplicate in (
         audit("ONE", "OWNER/ONE"),
-        audit("other", "owner/one"),
         audit("one"),
     ):
         with pytest.raises(ValueError, match="Duplicate"):
@@ -163,6 +162,65 @@ def test_qualified_and_unqualified_identity_ambiguity():
     for bad in ({}, {"metadata": {}}, {"metadata": {"name": ""}}):
         with pytest.raises(ValueError):
             codec.encode_record(state, "audit", bad)
+
+    _, unqualified = codec.encode_record(codec.new_state("run-1"), "metadata", {})
+    _, unqualified = codec.encode_record(unqualified, "audit", audit("Service"))
+    with pytest.raises(ValueError, match="ambiguous"):
+        codec.encode_record(unqualified, "audit", audit("service", "owner/SERVICE"))
+    with pytest.raises(ValueError, match="ambiguous"):
+        codec.decode_record(
+            unqualified,
+            wire("audit", audit("service", "owner/SERVICE"), 2, unqualified.previous),
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "full"),
+    [
+        ("old", "owner/service"),
+        ("service", "owner/other"),
+        ("service", ""),
+        ("service", "owner"),
+        ("service", "/service"),
+        ("service", "owner/"),
+        ("service", "owner/service/extra"),
+        ("service", "owner /service"),
+        ("service", "owner/ service"),
+        ("service", "owner/service "),
+        ("service", "owner/ser\tvice"),
+        ("service", False),
+        ("service", []),
+        (" service", None),
+        ("service ", None),
+        ("ser\u00a0vice", None),
+        ("owner/service", None),
+        ("", None),
+    ],
+)
+def test_contradictory_or_malformed_identity_rejected_on_both_paths(name, full):
+    _, state = codec.encode_record(codec.new_state("run-1"), "metadata", {})
+    value = audit(name, full)
+    with pytest.raises(ValueError):
+        codec.encode_record(state, "audit", value)
+    with pytest.raises(ValueError):
+        codec.decode_record(state, wire("audit", value, 1, state.previous))
+
+
+def test_qualified_case_matching_and_missing_full_name():
+    _, state = codec.encode_record(codec.new_state("run-1"), "metadata", {})
+    value = audit("Service", "Owner/sERVICE")
+    payload, state = codec.encode_record(state, "audit", value)
+    initial = codec.decode_record(
+        codec.new_state("run-1"), wire("metadata", {}, 0, "0" * 64)
+    )[2]
+    assert codec.decode_record(initial, payload)[1] == value
+    with pytest.raises(ValueError, match="ambiguous"):
+        codec.encode_record(state, "audit", {"metadata": {"name": "service"}})
+    _, state = codec.encode_record(state, "audit", audit("service", "other/service"))
+    assert state.identities == (
+        ("service", "owner/service"),
+        ("service", "other/service"),
+    )
 
 
 @pytest.mark.parametrize("count", [0, 8, 9, 98, 99])
