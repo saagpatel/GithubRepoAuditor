@@ -1,0 +1,124 @@
+"""Synthetic, offline checks for checkpoint-only workbook rendering."""
+
+import builtins
+import io
+import json
+from pathlib import Path
+
+import openpyxl.worksheet._writer as worksheet_writer
+import pytest
+from openpyxl import load_workbook
+
+from github_repo_auditor import (
+    checkpoint_workbook,
+    excel_export,
+    excel_initiative_tracker_helpers,
+)
+from github_repo_auditor.checkpoint_workbook import render_checkpoint_workbook
+from github_repo_auditor.checkpoint_outputs import CHECKPOINT_SCOPE_NOTICE
+from github_repo_auditor.excel_export import export_excel
+
+
+def report():
+    return {
+        "username": "example",
+        "generated_at": "2026-03-29T00:00:00Z",
+        "repos_audited": 1,
+        "average_score": 0.7,
+        "audits": [
+            {
+                "metadata": {
+                    "name": "service",
+                    "full_name": "owner/service",
+                    "description": "=1+1",
+                },
+                "overall_score": 0.7,
+                "grade": "B",
+                "completeness_tier": "functional",
+                "analyzer_results": [],
+            }
+        ],
+    }
+
+
+def test_checkpoint_uses_exact_report_without_file_access(monkeypatch):
+    payload = json.dumps(report()).encode("utf-8")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("checkpoint rendering attempted filesystem access")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", forbidden)
+        patch.setattr(io, "open", forbidden)
+        patch.setattr(Path, "open", forbidden)
+        patch.setattr(worksheet_writer, "create_temporary_file", forbidden)
+        patch.setattr(excel_initiative_tracker_helpers, "load_initiatives", forbidden)
+        patch.setattr(excel_export, "load_trend_data", forbidden)
+        content = render_checkpoint_workbook(payload)
+
+    workbook = load_workbook(io.BytesIO(content))
+    try:
+        assert workbook["All Repos"]["C3"].data_type == "f"
+        values = list(workbook["All Repos"].values)
+        assert "=1+1" in values[1]
+        assert workbook["Initiative Tracker"].max_row > 0
+    finally:
+        workbook.close()
+
+
+def test_checkpoint_matches_standard_export_without_supplemental_data(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "report.json"
+    payload = json.dumps(report()).encode("utf-8")
+    source.write_bytes(payload)
+    ordinary = export_excel(source, tmp_path / "ordinary.xlsx", truth_dir=tmp_path)
+    checkpoint = render_checkpoint_workbook(payload)
+    expected = load_workbook(ordinary)
+    actual = load_workbook(io.BytesIO(checkpoint))
+    try:
+        assert actual.sheetnames == expected.sheetnames
+        for name in actual.sheetnames:
+            if name == "Dashboard":
+                assert actual[name]["A3"].value == (
+                    f"{expected[name]['A3'].value}\n{CHECKPOINT_SCOPE_NOTICE}"
+                )
+                actual[name]["A3"] = expected[name]["A3"].value
+            assert list(actual[name].values) == list(expected[name].values), name
+    finally:
+        expected.close()
+        actual.close()
+    assert source.read_bytes() == payload
+
+
+def test_checkpoint_rejects_oversized_workbook(monkeypatch):
+    payload = json.dumps(report()).encode("utf-8")
+    monkeypatch.setattr(checkpoint_workbook, "MAX_CHECKPOINT_BYTES", len(payload))
+    monkeypatch.setattr(
+        checkpoint_workbook,
+        "render_private_workbook",
+        lambda populate: b"x" * (len(payload) + 1),
+    )
+    with pytest.raises(ValueError, match="workbook exceeds"):
+        render_checkpoint_workbook(payload)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"",
+        b"\xff",
+        b"[]",
+        b'{"audits":null}',
+        b'{"audits":[null]}',
+        b'{"audits":[],"audits":[]}',
+        b'{"audits":[],"score":NaN}',
+        b'{"audits":[],"score":1e999}',
+        b'{"audits":[{"metadata":{"name":"service"}},{"metadata":{"name":"Service"}}]}',
+        "not bytes",
+    ],
+)
+def test_checkpoint_rejects_unsupported_or_ambiguous_input(payload):
+    with pytest.raises(ValueError):
+        render_checkpoint_workbook(payload)

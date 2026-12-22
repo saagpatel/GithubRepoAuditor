@@ -122,6 +122,15 @@ def write_raw_metadata(report: AuditReport, output_dir: Path) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "raw_metadata.json"
 
+    data = raw_metadata_data(report)
+
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+
+    return path
+
+
+def raw_metadata_data(report: AuditReport) -> dict:
     data = {
         "schema_version": report.schema_version,
         "username": report.username,
@@ -192,10 +201,7 @@ def write_raw_metadata(report: AuditReport, output_dir: Path) -> Path:
     if report.preflight_summary:
         data["preflight_summary"] = report.preflight_summary
 
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-
-    return path
+    return data
 
 
 # ── PCC Export ───────────────────────────────────────────────────────
@@ -208,6 +214,15 @@ def write_pcc_export(report: AuditReport, output_dir: Path) -> Path:
         output_dir, "pcc-import", report.username, report.generated_at, "json"
     )
 
+    records = pcc_export_data(report)
+
+    with open(path, "w") as f:
+        json.dump(records, f, indent=2)
+
+    return path
+
+
+def pcc_export_data(report: AuditReport) -> list[dict]:
     records = []
     for audit in report.audits:
         m = audit.metadata
@@ -227,10 +242,7 @@ def write_pcc_export(report: AuditReport, output_dir: Path) -> Path:
             }
         )
 
-    with open(path, "w") as f:
-        json.dump(records, f, indent=2)
-
-    return path
+    return records
 
 
 # ── Markdown Report ──────────────────────────────────────────────────
@@ -247,6 +259,22 @@ def write_markdown_report(
         output_dir, "audit-report", report.username, report.generated_at, "md"
     )
 
+    content = render_markdown_report(
+        report, diff_data=diff_data, risk_lookup=build_risk_lookup(output_dir)
+    )
+    with open(path, "w") as f:
+        f.write(content)
+
+    return path
+
+
+def render_markdown_report(
+    report: AuditReport,
+    *,
+    diff_data: dict | None = None,
+    risk_lookup: dict | None = None,
+) -> str:
+    """Render without accessing the output directory or truth snapshot."""
     lines: list[str] = []
     _w = lines.append
 
@@ -292,7 +320,7 @@ def write_markdown_report(
     top_recommendation_summary = build_top_recommendation_summary(report_dict)
     trust_actionability_summary = build_trust_actionability_summary(report_dict)
     weekly_pack = build_weekly_review_pack(report_dict, diff_data)
-    risk_lookup = build_risk_lookup(output_dir)
+    risk_lookup = risk_lookup or {}
     weekly_reason = resolve_weekly_story_value(
         weekly_pack,
         "why_this_week",
@@ -2293,11 +2321,7 @@ def write_markdown_report(
     if report.reconciliation:
         _write_reconciliation_section(lines, report)
 
-    content = "\n".join(lines)
-    with open(path, "w") as f:
-        f.write(content)
-
-    return path
+    return "\n".join(lines)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
