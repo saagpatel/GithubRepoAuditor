@@ -168,6 +168,36 @@ def test_legacy_portfolio_summary_contributes_only_to_trends(tmp_path):
     assert load_language_trends(tmp_path) == []
 
 
+def test_empty_report_without_count_remains_complete(tmp_path):
+    from github_repo_auditor.history import archive_report
+
+    empty = report(0, tier_count=0)
+    empty["audits"] = []
+    del empty["repos_audited"]
+    source = write_run(tmp_path, "empty", empty, 100)
+    directory = tmp_path / "history"
+    archived = archive_report(source, directory)
+    assert find_previous("current.json", directory) == archived
+    assert len(load_trend_data(directory)) == 1
+
+
+@pytest.mark.parametrize("rows", [[], [report()["audits"][0]]])
+def test_incomplete_full_reports_never_downgrade_to_summary(tmp_path, rows):
+    from github_repo_auditor.history import archive_report
+
+    incomplete = report()
+    incomplete.update(repos_audited=2, audits=rows)
+    source = write_run(tmp_path, "incomplete", incomplete, 100)
+    directory = tmp_path / "history"
+    with pytest.raises(ValueError, match="Incomplete"):
+        archive_report(source, directory)
+    assert not (directory / source.name).exists()
+    assert not (directory / "index.json").exists()
+    assert find_previous("current.json", tmp_path) is None
+    assert load_trend_data(tmp_path) == []
+    assert load_language_trends(tmp_path) == []
+
+
 def test_overlapping_archives_preserve_both_index_entries(tmp_path, monkeypatch):
     from github_repo_auditor import history
 

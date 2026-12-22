@@ -23,7 +23,14 @@ def _history_report(count=2):
         "generated_at": "2026-12-15T00:00:00Z",
         "average_score": 0.5,
         "repos_audited": count,
-        "audits": [],
+        "audits": [
+            {
+                "metadata": {"name": f"repo-{i}"},
+                "overall_score": 0.5,
+                "completeness_tier": "functional",
+            }
+            for i in range(count)
+        ],
     }
 
 

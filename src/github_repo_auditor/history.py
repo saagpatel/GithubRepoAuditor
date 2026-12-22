@@ -218,9 +218,9 @@ def _decode_history_report(payload: bytes) -> dict:
 
 def _decode_archive_payload(payload: bytes) -> dict:
     data = json.loads(payload.decode("utf-8"))
-    # Some historical producers saved portfolio measurements with no rows,
-    # including an empty audits list. Archive these as summaries only.
-    if isinstance(data, dict) and ("audits" not in data or data["audits"] == []):
+    # Historical producers also saved portfolio measurements without an audits
+    # field. An explicit audits field must satisfy the full report contract.
+    if isinstance(data, dict) and "audits" not in data:
         return _validate_portfolio_summary(data)
     return _validate_history_report(data)
 
@@ -264,7 +264,7 @@ def _read_trend_snapshot(path: Path) -> dict:
         data = json.loads(source.read().decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("Invalid portfolio summary")
-    if "audits" in data and data["audits"] != []:
+    if "audits" in data:
         return _validate_history_report(data)
     return _validate_portfolio_summary(data)
 

@@ -19,7 +19,6 @@ class TestArchive:
             json.dumps(
                 {
                     "generated_at": "2026-03-25T00:00:00+00:00",
-                    "audits": [],
                     "repos_audited": 10,
                     "average_score": 0.5,
                     "tier_distribution": {"shipped": 5, "wip": 5},
@@ -38,7 +37,6 @@ class TestArchive:
             json.dumps(
                 {
                     "generated_at": "2026-03-25T00:00:00+00:00",
-                    "audits": [],
                     "repos_audited": 10,
                     "average_score": 0.5,
                     "tier_distribution": {},
