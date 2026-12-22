@@ -212,7 +212,11 @@ def load_github_security(
     target_matches = isinstance(repo_data, dict) and same_repository(
         repo_data.get("full_name"), metadata.full_name
     )
-    analysis = _normalize_security_and_analysis(repo_data) if target_matches else {}
+    analysis = (
+        _normalize_security_and_analysis(repo_data)
+        if target_matches and repo_security.get("available") is True
+        else {}
+    )
     config_measured = (
         measured_configuration(analysis) and repo_security.get("available") is True
     )
@@ -230,14 +234,9 @@ def load_github_security(
     if sbom.get("available"):
         dependency_graph_enabled = True
         dependency_graph_status = "enabled"
-    elif sbom.get("http_status") == 404:
-        dependency_graph_enabled = False
-        dependency_graph_status = "not-configured"
 
     secret_scanning_status = "unavailable"
-    if analysis.get("secret_scanning", {}).get("status") == "enabled":
-        secret_scanning_status = "enabled"
-    elif secret_scan.get("available"):
+    if secret_scan.get("available"):
         secret_scanning_status = (
             "alerts-open" if (secret_scan.get("open_alerts") or 0) > 0 else "enabled"
         )
@@ -257,8 +256,6 @@ def load_github_security(
         evidence.append(f"Dependency graph: {dependency_graph_status}")
     if sbom.get("available"):
         evidence.append("SBOM export available")
-    elif sbom.get("http_status") == 404:
-        evidence.append("SBOM export unavailable")
     if code_scanning_status != "unavailable":
         evidence.append(
             "Code scanning: "
@@ -292,12 +289,8 @@ def load_github_security(
         "sbom_document": sbom.get("document") if sbom.get("available") else None,
         "dependency_graph_enabled": dependency_graph_enabled,
         "dependency_graph_status": dependency_graph_status,
-        "sbom_exportable": True
-        if sbom.get("available")
-        else (False if sbom.get("http_status") == 404 else None),
-        "sbom_status": "enabled"
-        if sbom.get("available")
-        else ("not-configured" if sbom.get("http_status") == 404 else "unavailable"),
+        "sbom_exportable": True if sbom.get("available") else None,
+        "sbom_status": "enabled" if sbom.get("available") else "unavailable",
         "code_scanning_status": code_scanning_status,
         "code_scanning_alerts": code_scan.get("open_alerts"),
         "code_scanning_critical_alerts": code_scan.get("critical", 0),

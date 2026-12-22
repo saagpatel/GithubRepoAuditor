@@ -132,3 +132,49 @@ def test_sbom_requires_named_packages(monkeypatch, packages, valid):
     assert valid_sbom_document(document(packages), "owner/repo") is valid
     if valid:
         assert result["package_count"] == len(packages)
+
+
+@pytest.mark.parametrize(("count", "status"), [(0, "enabled"), (2, "alerts-open")])
+def test_secret_scan_observation_precedes_configuration(count, status):
+    client = SimpleNamespace(
+        get_repo_security_and_analysis=lambda *args: {
+            "available": True,
+            "data": {
+                "full_name": "owner/repo",
+                "security_and_analysis": {"secret_scanning": {"status": "enabled"}},
+            },
+        },
+        get_secret_scanning_alert_count=lambda *args: {
+            "available": True,
+            "open_alerts": count,
+        },
+        get_code_scanning_alert_count=lambda *args: {"available": False},
+        get_sbom_exportability=lambda *args: {"available": False, "http_status": 404},
+    )
+    result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
+    assert result["secret_scanning_status"] == status
+    assert result["secret_scanning_alerts"] == count
+    assert result["dependency_graph_enabled"] is None
+    assert result["dependency_graph_status"] == "unavailable"
+    assert result["sbom_exportable"] is None
+    assert result["sbom_status"] == "unavailable"
+
+
+def test_unavailable_configuration_is_not_used_as_evidence():
+    client = SimpleNamespace(
+        get_repo_security_and_analysis=lambda *args: {
+            "available": False,
+            "data": {
+                "full_name": "owner/repo",
+                "security_and_analysis": {"secret_scanning": {"status": "enabled"}},
+            },
+        },
+        get_secret_scanning_alert_count=lambda *args: {"available": False},
+        get_code_scanning_alert_count=lambda *args: {"available": False},
+        get_sbom_exportability=lambda *args: {"available": False, "http_status": 404},
+    )
+    result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
+    assert result["security_and_analysis"] == {}
+    assert result["security_and_analysis_available"] is False
+    assert result["secret_scanning_status"] == "unavailable"
+    assert result["provider_available"] is False
