@@ -16,6 +16,9 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def synthetic_mount(monkeypatch):
+    # Simulated Linux mounts on macOS use only these synthetic files.
+    if sys.platform == "darwin":
+        monkeypatch.setattr(os, "O_PATH", os.O_RDONLY, raising=False)
     # Temporary test directories may live on an unsupported CI overlay.
     monkeypatch.setattr(report_exports, "require_linux_mount", lambda fd, **kw: None)
     monkeypatch.setattr(
@@ -270,3 +273,61 @@ def test_checkout_must_be_trusted_before_creating_output(tmp_path, synthetic_mou
         with demo_storage.open_demo_run(checkout):
             pytest.fail("admitted untrusted checkout")
     assert not (checkout / "output").exists()
+
+
+@pytest.mark.parametrize(
+    "position", ["root", "output", "runs", "directory", "artifact"]
+)
+def test_live_name_mount_must_match_still_pinned_handle(
+    tmp_path, synthetic_mount, monkeypatch, position
+):
+    with demo_storage.open_demo_run(tmp_path) as run:
+        artifact = run.write("first.json", b"original")
+        target = {
+            "root": tmp_path,
+            "output": tmp_path / "output",
+            "runs": run.path.parent,
+            "directory": run.path,
+            "artifact": artifact,
+        }[position].stat()
+        pinned = {fd for _, fd in run._chain} | {run._files[artifact.name][0]}
+
+        def mount(fd):
+            fresh = fd not in pinned and os.path.samestat(os.fstat(fd), target)
+            return SimpleNamespace(unique_id=2 if fresh else 1)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(demo_storage, "sys", SimpleNamespace(platform="linux"))
+            patch.setattr(linux_publication_mount, "_query_mount", mount)
+            if not hasattr(os, "listxattr"):
+                patch.setattr(os, "listxattr", lambda fd: [], raising=False)
+            with pytest.raises(OSError, match="mount"):
+                run.write("second.json", b"blocked")
+        assert not (run.path / "second.json").exists()
+        assert artifact.read_bytes() == b"original"
+
+
+def test_equal_length_change_during_read_is_rejected(
+    tmp_path, synthetic_mount, monkeypatch
+):
+    with pytest.raises(OSError, match="content"):
+        with demo_storage.open_demo_run(tmp_path) as run:
+            artifact = run.write("sample.json", b"before")
+            saved = artifact.stat()
+            read = os.pread
+
+            def change_after_read(fd, count, offset):
+                block = read(fd, count, offset)
+                if offset == 0 and block == b"before":
+                    artifact.write_bytes(b"edited")
+                    os.utime(
+                        artifact,
+                        ns=(saved.st_atime_ns, saved.st_mtime_ns - 2_000_000_000),
+                    )
+                return block
+
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "pread", change_after_read)
+                with pytest.raises(OSError, match="changed"):
+                    run.verify()
+            assert artifact.read_bytes() == b"edited"

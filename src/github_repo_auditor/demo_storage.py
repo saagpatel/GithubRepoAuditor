@@ -31,6 +31,24 @@ def _same_mount(parent: int, child: int) -> None:
         raise OSError("Demo output crosses a mount boundary.")
 
 
+def _live_info(name: str | Path, parent: int | None, pinned: int) -> os.stat_result:
+    """Resolve the name again without opening the target for I/O on Linux."""
+    if sys.platform != "linux":
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not hasattr(os, "O_PATH"):
+        raise OSError("Linux mount verification requires path-only descriptors.")
+    live = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        _same_mount(pinned, live)
+        return os.fstat(live)
+    finally:
+        os.close(live)
+
+
+def _version(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 class DemoRun:
     """One run whose descriptors belong to the enclosing context."""
 
@@ -44,7 +62,7 @@ class DemoRun:
         info = os.fstat(fd)
         _same_mount(directory, fd)
         linux_publication_mount.require_linux_mount(fd, writable=True)
-        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        named = _live_info(name, directory, fd)
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid()
@@ -76,27 +94,37 @@ class DemoRun:
         if os.pread(fd, 1, offset) or h.digest() != digest:
             raise OSError("Demo file content changed.")
         after = self._file_info(name, fd)
-        if after.st_size != before.st_size:
-            raise OSError("Demo file size changed.")
+        if _version(after) != _version(before):
+            raise OSError("Demo file content or metadata changed while reading.")
 
-    def verify(self) -> os.stat_result:
-        """Check the entire pathname chain and each completed artifact."""
+    def _verify_directories(self) -> int:
         if not self._chain:
             raise OSError("Demo run is closed.")
         for index, (path, fd) in enumerate(self._chain):
             _trusted_directory(fd, path, parent=index != len(self._chain) - 1)
-            if index:
-                parent = self._chain[index - 1][1]
+            parent = self._chain[index - 1][1] if index else None
+            if parent is not None:
                 _same_mount(parent, fd)
-                named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-                if not os.path.samestat(named, os.fstat(fd)):
-                    raise OSError("Demo directory identity changed.")
+            named = _live_info(path.name if index else path, parent, fd)
+            if not os.path.samestat(named, os.fstat(fd)):
+                raise OSError("Demo directory identity changed.")
         directory = self._chain[-1][1]
         if set(os.listdir(directory)) != set(self._files):
             raise OSError("Unexpected demo directory contents.")
+        return directory
+
+    def verify(self) -> os.stat_result:
+        """Recheck paths and the whole file set around the digest reads."""
+        self._verify_directories()
+        versions = {
+            name: _version(os.fstat(fd)) for name, (fd, _, _) in self._files.items()
+        }
         for name in self._files:
             self._verify_file(name)
-        return os.fstat(directory)
+        for name, (fd, _, _) in self._files.items():
+            if _version(self._file_info(name, fd)) != versions[name]:
+                raise OSError("Demo file changed during verification.")
+        return os.fstat(self._verify_directories())
 
     def write(self, name: str, data: bytes) -> Path:
         if (
