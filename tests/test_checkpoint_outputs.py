@@ -9,8 +9,10 @@ from github_repo_auditor import (
     checkpoint_outputs,
     history,
     initiatives,
+    operator_prefs,
     report_enrichment,
     reporter,
+    scorecards,
 )
 from github_repo_auditor.checkpoint_workbook import render_checkpoint_workbook
 from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
@@ -201,10 +203,55 @@ def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypa
             ),
             encoding="utf-8",
         )
+        config_dir = tmp_path / "config"
+        config_dir.mkdir(exist_ok=True)
+        scorecard_path = config_dir / "scorecards.yaml"
+        scorecard_path.write_text(
+            json.dumps(
+                {
+                    "programs": {
+                        "default": {
+                            "label": f"Program {tier}",
+                            "rules": [
+                                {
+                                    "key": "readme",
+                                    "check": "dimension_at_least",
+                                    "dimension": "readme",
+                                    "threshold": 0.6,
+                                    "weight": 1.0,
+                                }
+                            ],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        prefs_path = operator_prefs.prefs_path(output)
+        prefs_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "suppressions": [
+                        {
+                            "action_type": "campaign",
+                            "target_context": "example",
+                            "rejection_count": tier,
+                            "last_rejected_at": "2026-01-01T00:00:00Z",
+                            "suppressed_at": "2026-01-01T00:00:00Z",
+                            "manual": True,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
         return (
             initiatives.load_initiatives(output / "initiatives.json"),
             report_enrichment.build_risk_lookup(output),
             history.load_trend_data(history_dir),
+            scorecards.load_scorecards(scorecard_path),
+            operator_prefs.load_prefs(prefs_path),
         )
 
     first_inputs = write_supplemental(3, "high", 0.25)
@@ -222,6 +269,11 @@ def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypa
     assert second_inputs[1]["example"]["risk_tier"] == "critical"
     assert first_inputs[2][0]["average_score"] == 0.25
     assert second_inputs[2][0]["average_score"] == 0.5
+    assert not first_inputs[3]["errors"] and not second_inputs[3]["errors"]
+    assert first_inputs[3]["programs"]["default"]["label"] == "Program 3"
+    assert second_inputs[3]["programs"]["default"]["label"] == "Program 4"
+    assert first_inputs[4]["suppressions"][0]["rejection_count"] == 3
+    assert second_inputs[4]["suppressions"][0]["rejection_count"] == 4
     second = checkpoint_outputs.prepare_checkpoint_outputs(report)
     assert first == second
     second_workbook = render_checkpoint_workbook(second[name])
@@ -471,8 +523,6 @@ def test_tab_selector_rejected_by_both_paths(report, monkeypatch):
 
 
 def test_finalized_report_byte_limit_is_shared_after_serialization(report, monkeypatch):
-    from github_repo_auditor import checkpoint_workbook
-
     report.baseline_context = {"note": "café 🌿" * 30}
     name = "audit-report-owner-2026-12-15.json"
     payload = checkpoint_outputs.prepare_checkpoint_outputs(report)[name]
@@ -480,7 +530,10 @@ def test_finalized_report_byte_limit_is_shared_after_serialization(report, monke
         json.loads(payload), ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8")
     assert len(compact_unicode) < len(payload)
-    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", lambda _: b"x")
+    monkeypatch.setattr(
+        "github_repo_auditor.checkpoint_workbook.render_private_workbook",
+        lambda _: b"x",
+    )
     monkeypatch.setattr(
         checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", len(payload)
     )
