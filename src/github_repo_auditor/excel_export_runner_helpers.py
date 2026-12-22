@@ -191,6 +191,18 @@ def build_excel_workbook(
     )
 
 
+def _require_unique_workbook_repo_names(data: dict[str, Any]) -> None:
+    """Reject ambiguous short names used by workbook formulas and selectors."""
+    names: set[str] = set()
+    for audit in data.get("audits", []):
+        name = (audit.get("metadata") or {}).get("name")
+        if isinstance(name, str) and name:
+            key = name.casefold()
+            if key in names:
+                raise ValueError("Repository identities have an ambiguous short name.")
+            names.add(key)
+
+
 def export_excel_workbook(
     report_path: Path,
     output_path: Path,
@@ -215,6 +227,7 @@ def export_excel_workbook(
     reckoning_overlay: ReckoningOverlay | None = None,
 ) -> Path:
     data = json.loads(report_path.read_text())
+    _require_unique_workbook_repo_names(data)
 
     portfolio_truth = None
     if reckoning_overlay is not None:
