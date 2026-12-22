@@ -146,7 +146,8 @@ def test_changed_bytes_and_link_are_detected(tmp_path, synthetic_mount):
         (tmp_path / "alias").unlink()
 
 
-def test_handles_close_on_failure(tmp_path, synthetic_mount, monkeypatch):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_handles_close_on_exit(tmp_path, synthetic_mount, monkeypatch, interrupt):
     opened = []
     real_open = os.open
 
@@ -156,10 +157,20 @@ def test_handles_close_on_failure(tmp_path, synthetic_mount, monkeypatch):
         return fd
 
     monkeypatch.setattr(os, "open", tracked_open)
-    with pytest.raises(RuntimeError):
+
+    def write_files():
         with demo_storage.open_demo_run(tmp_path) as run:
             run.write("a.json", b"x")
-            raise RuntimeError("stop")
+            run.write("b.json", b"y")
+            if interrupt:
+                raise RuntimeError("stop")
+
+    if interrupt:
+        with pytest.raises(RuntimeError, match="stop"):
+            write_files()
+    else:
+        write_files()
+    assert len(set(opened)) >= 6
     for fd in set(opened):
         with pytest.raises(OSError) as error:
             os.fstat(fd)

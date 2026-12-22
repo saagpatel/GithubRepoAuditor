@@ -137,6 +137,27 @@ class DemoRun:
 
 
 @contextmanager
+def _pinned_directory(
+    path: Path, parent: int | None = None, *, create: bool = False
+) -> Iterator[int]:
+    name = path if parent is None else path.name
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            # Reuse a parent only after the same no-follow open and checks.
+            pass
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if parent is not None:
+            _same_mount(parent, fd)
+        _trusted_directory(fd, path, parent=True)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def open_demo_run(root: Path) -> Iterator[DemoRun]:
     """Create a fresh private run, retaining all directory handles until exit."""
     if sys.platform not in {"darwin", "linux"}:
@@ -147,53 +168,35 @@ def open_demo_run(root: Path) -> Iterator[DemoRun]:
             raise OSError(
                 "Cannot generate demos through redirected output directories."
             )
-    with ExitStack() as stack:
-        chain: list[tuple[Path, int]] = []
-
-        @contextmanager
-        def open_directory(
-            path: Path, parent: int | None = None, *, create: bool = False
-        ) -> Iterator[int]:
-            name = path if parent is None else path.name
-            if create:
-                try:
-                    os.mkdir(name, 0o700, dir_fd=parent)
-                except FileExistsError:
-                    pass
-            fd = os.open(
-                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
-            )
-            try:
-                if parent is not None:
-                    _same_mount(parent, fd)
-                chain.append((path, fd))
-                _trusted_directory(fd, path, parent=True)
-                yield fd
-            finally:
-                os.close(fd)
-
-        root_fd = stack.enter_context(open_directory(root))
-        output = stack.enter_context(
-            open_directory(root / "output", root_fd, create=True)
-        )
-        runs = stack.enter_context(
-            open_directory(root / "output" / "demo-runs", output, create=True)
-        )
-        path = root / "output" / "demo-runs" / ("run-" + secrets.token_hex(16))
+    output_path = root / "output"
+    runs_path = output_path / "demo-runs"
+    with (
+        _pinned_directory(root) as root_fd,
+        _pinned_directory(output_path, root_fd, create=True) as output,
+        _pinned_directory(runs_path, output, create=True) as runs,
+    ):
+        path = runs_path / ("run-" + secrets.token_hex(16))
         os.mkdir(path.name, 0o700, dir_fd=runs)
         created = os.stat(path.name, dir_fd=runs, follow_symlinks=False)
-        child = stack.enter_context(open_directory(path, runs))
-        _trusted_directory(child, path, parent=False)
-        if not os.path.samestat(created, os.fstat(child)) or os.listdir(child):
-            raise OSError("Unexpected demo directory contents or identity.")
-        run = DemoRun(chain)
-        try:
-            run.verify()
-            yield run
-            run.verify()
-        finally:
-            run._chain = []
-            with ExitStack() as files:
-                for fd, _, _ in run._files.values():
-                    files.callback(os.close, fd)
-                run._files.clear()
+        with _pinned_directory(path, runs) as child:
+            _trusted_directory(child, path, parent=False)
+            if not os.path.samestat(created, os.fstat(child)) or os.listdir(child):
+                raise OSError("Unexpected demo directory contents or identity.")
+            run = DemoRun(
+                [
+                    (root, root_fd),
+                    (output_path, output),
+                    (runs_path, runs),
+                    (path, child),
+                ]
+            )
+            try:
+                run.verify()
+                yield run
+                run.verify()
+            finally:
+                run._chain = []
+                with ExitStack() as files:
+                    for fd, _, _ in run._files.values():
+                        files.callback(os.close, fd)
+                    run._files.clear()
