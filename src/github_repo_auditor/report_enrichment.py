@@ -728,9 +728,11 @@ def build_repo_briefing(
     audit: Any,
     report_data: Any,
     diff_data: dict | None = None,
+    *,
+    repo_identity: str | None = None,
 ) -> dict[str, Any]:
     metadata = _metadata(audit)
-    repo_name = _repo_name(audit)
+    repo_name = repo_identity or _repo_name(audit)
     explanation = _mapping(
         (
             _mapping(audit).get("score_explanation")
@@ -1089,24 +1091,44 @@ def build_weekly_review_pack(
     portfolio_headline = operator_summary.get("headline") or (
         f"Portfolio grade {data.get('portfolio_grade', 'F')} across {data.get('repos_audited', 0)} audited repos."
     )
-    repo_names: list[str] = []
+    # Resolve queue references against the complete audit set before selection.
+    # A short name shared by multiple owners cannot identify a queue item.
+    aliases: dict[str, list[int]] = {}
+    identities: list[str] = []
+    short_counts = Counter(_repo_name(audit).casefold() for audit in audits)
+    for index, audit in enumerate(audits):
+        short = _repo_name(audit)
+        full = str(_metadata(audit).get("full_name") or "")
+        identities.append(full if short_counts[short.casefold()] > 1 else short)
+        for alias in {short.casefold(), full.casefold()} - {""}:
+            aliases.setdefault(alias, []).append(index)
+
+    selected: list[int] = []
     for item in operator_queue:
-        repo = (
-            _mapping(item).get("repo") or _mapping(item).get("repo_name") or ""
-        ).strip()
-        if repo and repo not in repo_names:
-            repo_names.append(repo)
-    for audit in sorted(audits, key=_overall_score, reverse=True):
-        name = _repo_name(audit)
-        if name and name not in repo_names:
-            repo_names.append(name)
-        if len(repo_names) >= repo_limit:
+        repo = _mapping(item).get("repo") or _mapping(item).get("repo_name") or ""
+        matches = aliases.get(str(repo).strip().casefold(), [])
+        if len(matches) == 1 and matches[0] not in selected:
+            selected.append(matches[0])
+    for index in sorted(
+        range(len(audits)), key=lambda i: _overall_score(audits[i]), reverse=True
+    ):
+        if len(selected) >= repo_limit:
             break
-    audit_by_name = {_repo_name(audit): audit for audit in audits}
+        if (
+            index not in selected
+            and identities[index]
+            and len(aliases.get(identities[index].casefold(), [])) == 1
+        ):
+            selected.append(index)
     repo_briefings = [
-        build_repo_briefing(audit_by_name[name], data, diff_data)
-        for name in repo_names[:repo_limit]
-        if name in audit_by_name
+        build_repo_briefing(
+            audits[index],
+            data,
+            diff_data,
+            repo_identity=identities[index],
+        )
+        for index in selected[:repo_limit]
+        if identities[index] and len(aliases.get(identities[index].casefold(), [])) == 1
     ]
     top_attention = []
     review_summary = _mapping(data.get("review_summary"))
