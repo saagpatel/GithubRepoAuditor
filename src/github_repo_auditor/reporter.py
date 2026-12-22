@@ -7,6 +7,8 @@ from pathlib import Path
 
 from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.report_enrichment import (
+    preflight_diagnostics,
+    display_report_count,
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
     build_follow_through_escalation_status_label,
@@ -86,16 +88,6 @@ def _sanitize_for_json(obj: object) -> object:
     if isinstance(obj, list):
         return [_sanitize_for_json(v) for v in obj]
     return obj
-
-
-def _has_preflight_issues(preflight_summary: dict) -> bool:
-    return bool(
-        preflight_summary
-        and (
-            preflight_summary.get("blocking_errors")
-            or preflight_summary.get("warnings")
-        )
-    )
 
 
 # ── JSON Report ──────────────────────────────────────────────────────
@@ -272,22 +264,24 @@ def write_markdown_report(
     _w(f"| Schema version | {report.schema_version} |")
     _w("")
 
-    if _has_preflight_issues(report.preflight_summary):
+    diagnostics = preflight_diagnostics(report.preflight_summary)
+    if diagnostics is not None:
+        status, errors, warnings, checks = diagnostics
         _w("### Preflight Diagnostics")
         _w("")
-        _w(
-            f"- Status: **{report.preflight_summary.get('status', 'unknown')}** | "
-            f"Errors: {report.preflight_summary.get('blocking_errors', 0)} | "
-            f"Warnings: {report.preflight_summary.get('warnings', 0)}"
-        )
-        for check in (report.preflight_summary.get("checks") or [])[:5]:
+        _w(f"- Status: **{status}** | Errors: {errors} | Warnings: {warnings}")
+        for check in checks[:5]:
             _w(
                 f"- {check.get('summary', 'Issue detected')} ({check.get('category', 'setup')})"
             )
         _w("")
 
     report_dict = report.to_dict()
-    run_change_counts = report.run_change_counts or build_run_change_counts(diff_data)
+    run_change_counts = report.run_change_counts
+    if not isinstance(run_change_counts, dict):
+        run_change_counts = {}
+    elif not run_change_counts:
+        run_change_counts = build_run_change_counts(diff_data)
     queue_pressure_summary = build_queue_pressure_summary(report_dict, diff_data)
     top_recommendation_summary = build_top_recommendation_summary(report_dict)
     trust_actionability_summary = build_trust_actionability_summary(report_dict)
@@ -312,11 +306,11 @@ def write_markdown_report(
     _w(f"- What To Do Next: {weekly_decision}")
     _w(
         "- Counts: "
-        f"{run_change_counts.get('score_improvements', 0)} improvements, "
-        f"{run_change_counts.get('score_regressions', 0)} regressions, "
-        f"{run_change_counts.get('tier_promotions', 0)} promotions, "
-        f"{run_change_counts.get('tier_demotions', 0)} demotions, "
-        f"{run_change_counts.get('new_repos', 0)} new repos"
+        f"{display_report_count(run_change_counts.get('score_improvements'))} improvements, "
+        f"{display_report_count(run_change_counts.get('score_regressions'))} regressions, "
+        f"{display_report_count(run_change_counts.get('tier_promotions'))} promotions, "
+        f"{display_report_count(run_change_counts.get('tier_demotions'))} demotions, "
+        f"{display_report_count(run_change_counts.get('new_repos'))} new repos"
     )
     _w("")
 
@@ -1639,9 +1633,11 @@ def write_markdown_report(
                 f"- Control Center Artifact: `{report.operator_summary.get('control_center_reference')}`"
             )
         counts = report.operator_summary.get("counts", {})
+        if not isinstance(counts, dict):
+            counts = {}
         _w(
-            f"- Blocked: {counts.get('blocked', 0)} | Urgent: {counts.get('urgent', 0)} | "
-            f"Ready: {counts.get('ready', 0)} | Deferred: {counts.get('deferred', 0)}"
+            f"- Blocked: {display_report_count(counts.get('blocked'))} | Urgent: {display_report_count(counts.get('urgent'))} | "
+            f"Ready: {display_report_count(counts.get('ready'))} | Deferred: {display_report_count(counts.get('deferred'))}"
         )
         if report.operator_queue:
             _w("- Top Attention:")

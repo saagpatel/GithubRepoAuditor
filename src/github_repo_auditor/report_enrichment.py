@@ -2712,28 +2712,67 @@ def build_action_handoff_summary(value: Any) -> str:
     return "Review the latest state and choose the next concrete follow-through step."
 
 
+def is_report_count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= 2**63 - 1
+
+
+def display_report_count(*values: object) -> str:
+    """Render only observed nonnegative integer counts."""
+    if not values or not all(is_report_count(value) for value in values):
+        return "Unknown"
+    total = sum(value for value in values if isinstance(value, int))
+    return str(total) if is_report_count(total) else "Unknown"
+
+
+def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] | None:
+    """Do not infer a clean preflight from missing counts or hide recorded failures."""
+    if not isinstance(summary, dict) or not summary:
+        return None
+    warnings = display_report_count(summary.get("warnings"))
+    errors = display_report_count(summary.get("blocking_errors"))
+    checks = summary.get("checks")
+    entries = (
+        [check for check in checks if isinstance(check, dict)]
+        if isinstance(checks, list)
+        else []
+    )
+    status = summary.get("status")
+    if not isinstance(status, str):
+        status = "unknown"
+    if (
+        warnings == errors == "0"
+        and status.casefold()
+        not in {"blocked", "warning", "error", "failed", "failure"}
+        and not entries
+    ):
+        return None
+    return status, errors, warnings, entries
+
+
 def build_queue_pressure_summary(
     report_data: Any, diff_data: dict | None = None
 ) -> str:
     data = _mapping(report_data)
     operator_summary = _mapping(data.get("operator_summary"))
     counts = _mapping(operator_summary.get("counts"))
-    if counts:
+    if "counts" in operator_summary:
         return (
-            f"{counts.get('blocked', 0)} blocked, "
-            f"{counts.get('urgent', 0)} urgent, "
-            f"{counts.get('ready', 0)} ready, and "
-            f"{counts.get('deferred', 0)} deferred item(s) are currently in the queue."
+            f"{display_report_count(counts.get('blocked'))} blocked, "
+            f"{display_report_count(counts.get('urgent'))} urgent, "
+            f"{display_report_count(counts.get('ready'))} ready, and "
+            f"{display_report_count(counts.get('deferred'))} deferred item(s) are currently in the queue."
         )
 
-    run_change_counts = data.get("run_change_counts") or build_run_change_counts(
-        diff_data
+    run_change_counts = (
+        _mapping(data.get("run_change_counts"))
+        if "run_change_counts" in data
+        else build_run_change_counts(diff_data)
     )
     return (
-        f"{run_change_counts.get('score_improvements', 0)} improving, "
-        f"{run_change_counts.get('score_regressions', 0)} regressing, "
-        f"{run_change_counts.get('tier_promotions', 0)} promoted, and "
-        f"{run_change_counts.get('tier_demotions', 0)} demoted."
+        f"{display_report_count(run_change_counts.get('score_improvements'))} improving, "
+        f"{display_report_count(run_change_counts.get('score_regressions'))} regressing, "
+        f"{display_report_count(run_change_counts.get('tier_promotions'))} promoted, and "
+        f"{display_report_count(run_change_counts.get('tier_demotions'))} demoted."
     )
 
 
