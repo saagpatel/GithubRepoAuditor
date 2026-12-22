@@ -162,8 +162,7 @@ def test_rejects_orphan_or_foreign_scoped_rows(
     [
         "INSERT INTO profiles VALUES ('foreign-run', 'other', '', '{}')",
         "INSERT INTO collections VALUES ('owner-run', 'test', 'foreign', 1, '', '')",
-        "INSERT INTO repo_implementation_hotspots VALUES "
-        "('owner-run', 'foreign', 'file', 'test', 0.1, '', '{}')",
+        "INSERT INTO repo_implementation_hotspots VALUES ('owner-run', 'foreign', 'file', 'test', 0.1, '', '{}')",
         "INSERT INTO rollback_runs (run_id) VALUES ('foreign-run')",
     ],
 )
