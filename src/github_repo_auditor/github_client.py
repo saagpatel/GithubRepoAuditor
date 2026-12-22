@@ -416,13 +416,16 @@ class GitHubClient:
             )
             # A full first page may have a successor. No complete count is
             # established until the endpoint has been read to exhaustion.
-            if not isinstance(data, list) or len(data) >= 100:
+            if not isinstance(data, list) or not all(
+                isinstance(row, dict) for row in data
+            ):
                 return {"available": False, "http_status": 200, "open_alerts": None}
             alerts = data
             return {
                 "available": True,
                 "http_status": 200,
-                "open_alerts": len(alerts),
+                "open_alerts": len(alerts) if len(alerts) < 100 else None,
+                "observed_alerts": len(alerts),
             }
         except requests.HTTPError as exc:
             status = self._http_error_status(exc)
@@ -447,7 +450,9 @@ class GitHubClient:
             )
             # A full first page may have a successor. No complete count is
             # established until the endpoint has been read to exhaustion.
-            if not isinstance(data, list) or len(data) >= 100:
+            if not isinstance(data, list) or not all(
+                isinstance(row, dict) for row in data
+            ):
                 return {"available": False, "http_status": 200, "open_alerts": None}
             alerts = data
             severity_counts = {"critical": 0, "high": 0, "warning": 0, "note": 0}
@@ -474,7 +479,8 @@ class GitHubClient:
             return {
                 "available": True,
                 "http_status": 200,
-                "open_alerts": len(alerts),
+                "open_alerts": len(alerts) if len(alerts) < 100 else None,
+                "observed_alerts": len(alerts),
                 **severity_counts,
                 "high_rule_counts": high_rule_counts,
                 "contextual_high": contextual_high,

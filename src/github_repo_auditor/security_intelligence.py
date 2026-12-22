@@ -159,21 +159,28 @@ def load_github_security(
         dependency_graph_enabled = False
         dependency_graph_status = "not-configured"
 
+    # Keep the observed lower bound for existing per-repo warning, scoring
+    # and warehouse consumers. Portfolio totals reject a full first page.
+    secret_count = secret_scan.get("observed_alerts", secret_scan.get("open_alerts"))
+    code_count = code_scan.get("observed_alerts", code_scan.get("open_alerts"))
+
+    def describe_scan(status: str, scan: dict, count: int | None) -> str:
+        if not scan.get("available") or count is None:
+            return status
+        qualifier = "at least " if scan.get("open_alerts") is None else ""
+        return f"{status} ({qualifier}{count} alerts)"
+
     secret_scanning_status = "unavailable"
-    if analysis.get("secret_scanning", {}).get("status") == "enabled":
-        secret_scanning_status = "enabled"
+    if secret_scan.get("available") and secret_count:
+        secret_scanning_status = "alerts-open"
     elif secret_scan.get("available"):
-        secret_scanning_status = (
-            "alerts-open" if (secret_scan.get("open_alerts") or 0) > 0 else "enabled"
-        )
+        secret_scanning_status = "enabled"
     elif analysis.get("secret_scanning", {}).get("status"):
         secret_scanning_status = analysis["secret_scanning"]["status"]
 
     code_scanning_status = "unavailable"
     if code_scan.get("available"):
-        code_scanning_status = (
-            "alerts-open" if (code_scan.get("open_alerts") or 0) > 0 else "enabled"
-        )
+        code_scanning_status = "alerts-open" if code_count else "enabled"
     elif code_scan.get("http_status") == 404:
         code_scanning_status = "not-configured"
 
@@ -187,20 +194,12 @@ def load_github_security(
     if code_scanning_status != "unavailable":
         evidence.append(
             "Code scanning: "
-            + (
-                f"{code_scanning_status} ({code_scan.get('open_alerts', 0)} alerts)"
-                if code_scan.get("available")
-                else code_scanning_status
-            )
+            + describe_scan(code_scanning_status, code_scan, code_count)
         )
     if secret_scanning_status != "unavailable":
         evidence.append(
             "Secret scanning: "
-            + (
-                f"{secret_scanning_status} ({secret_scan.get('open_alerts', 0)} alerts)"
-                if secret_scan.get("available")
-                else secret_scanning_status
-            )
+            + describe_scan(secret_scanning_status, secret_scan, secret_count)
         )
 
     provider_available = bool(
@@ -222,7 +221,7 @@ def load_github_security(
         if sbom.get("available")
         else ("not-configured" if sbom.get("http_status") == 404 else "unavailable"),
         "code_scanning_status": code_scanning_status,
-        "code_scanning_alerts": code_scan.get("open_alerts"),
+        "code_scanning_alerts": code_count,
         "code_scanning_critical_alerts": code_scan.get("critical", 0),
         "code_scanning_high_alerts": code_scan.get("high", 0),
         "code_scanning_actionable_high_alerts": code_scan.get("actionable_high"),
@@ -230,7 +229,7 @@ def load_github_security(
         "code_scanning_warning_alerts": code_scan.get("warning", 0),
         "code_scanning_note_alerts": code_scan.get("note", 0),
         "secret_scanning_status": secret_scanning_status,
-        "secret_scanning_alerts": secret_scan.get("open_alerts"),
+        "secret_scanning_alerts": secret_count,
         "security_and_analysis": analysis,
         "evidence": evidence,
     }

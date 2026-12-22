@@ -153,5 +153,51 @@ def test_full_first_page_never_claims_complete_count(monkeypatch, method, second
     monkeypatch.setattr(client, "_fetch_json", fetch)
     result = getattr(client, method)("example", "example")
     assert result["open_alerts"] is None
-    assert result["available"] is False
+    assert result["available"] is True
+    assert result["observed_alerts"] == 100
     assert len(calls) == 1
+
+
+def test_full_page_keeps_observed_warnings_without_claiming_a_total(monkeypatch):
+    from github_repo_auditor.github_client import GitHubClient
+    from github_repo_auditor.security_intelligence import load_github_security
+
+    client = GitHubClient()
+
+    def fetch(url, params=None):
+        if url.endswith("/alerts"):
+            return [{"number": i, "rule": {"severity": "high"}} for i in range(1, 101)]
+        return {"security_and_analysis": {"secret_scanning": {"status": "enabled"}}}
+
+    monkeypatch.setattr(client, "_fetch_json", fetch)
+    item = audit(0, 0)
+    item.metadata.full_name = "example/repo"
+    provider = load_github_security(item.metadata, client)
+    assert provider["code_scanning_high_alerts"] == 100
+    for scanner in ("code_scanning", "secret_scanning"):
+        assert provider[scanner + "_status"] == "alerts-open"
+        assert provider[scanner + "_alerts"] == 100
+    assert sum("at least 100 alerts" in line for line in provider["evidence"]) == 2
+    item.security_posture["github"] = provider
+    posture = build_portfolio_security_posture([item])
+    assert posture["open_alerts"] == {"code_scanning": None, "secret_scanning": None}
+    posture["open_alerts"] = {"code_scanning": 100, "secret_scanning": 100}
+    assert (
+        'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
+        in render([item], posture)
+    )
+
+
+@pytest.mark.parametrize("configuration", [{"status": "disabled"}, None, "enabled"])
+def test_inconsistent_saved_configuration_is_not_evidence(configuration):
+    item = audit(0, 0)
+    item.security_posture["github"]["security_and_analysis"] = {
+        "secret_scanning": configuration,
+    }
+    posture = build_portfolio_security_posture([item])
+    assert posture["open_alerts"] == {"code_scanning": 0, "secret_scanning": None}
+    posture["open_alerts"]["secret_scanning"] = 0
+    assert (
+        'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
+        in render([item], posture)
+    )

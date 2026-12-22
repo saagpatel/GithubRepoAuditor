@@ -637,6 +637,13 @@ def observed_scanner_count(provider: object, scanner: str) -> int | None:
     """Accept only explicitly available, complete observations."""
     if not isinstance(provider, dict) or provider.get("provider_available") is not True:
         return None
+    analysis = provider.get("security_and_analysis", {})
+    if not isinstance(analysis, dict):
+        return None
+    if scanner in analysis:
+        configured = analysis[scanner]
+        if not isinstance(configured, dict) or configured.get("status") != "enabled":
+            return None
     status = provider.get(scanner + "_status")
     count = provider.get(scanner + "_alerts")
     # Counts at the former page limit have no evidence of completeness.
