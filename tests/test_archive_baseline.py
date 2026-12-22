@@ -306,6 +306,211 @@ def test_archive_export_uses_preflighted_date_after_midnight(
     assert baseline.read_bytes() == original
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_no_change_incremental_without_campaign_only_compares_when_requested(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs, explicit
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    args = cli.build_parser().parse_args(["testuser"])
+    if explicit:
+        args.diff = baseline
+    monkeypatch.setattr(
+        "github_repo_auditor.history.find_previous",
+        lambda *a: pytest.fail("implicit diff"),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_fingerprints",
+        lambda *a: {
+            sample_metadata.name: {"pushed_at": sample_metadata.pushed_at.isoformat()}
+        },
+    )
+    run_audit._run_incremental_audit(
+        args,
+        None,
+        current.parent,
+        all_repos=[sample_metadata],
+        errors=[],
+        custom_weights=None,
+        scoring_profile_name="baseline",
+    )
+    diffs = list(current.parent.glob("audit-diff-*.json"))
+    assert len(diffs) == int(explicit)
+    if explicit:
+        assert json.loads(diffs[0].read_text())["average_score_delta"] == 0.6
+
+
+def test_reconciliation_alias_stops_targeted_before_analysis(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    path = (
+        current.parent
+        / f"cache-reconcile-testuser-{datetime.now().date().isoformat()}.json"
+    )
+    path.hardlink_to(baseline)
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--repos",
+            sample_metadata.name,
+            "--diff",
+            str(baseline),
+            "--reconcile-cache",
+        ]
+    )
+    monkeypatch.setattr(
+        run_audit, "_ensure_partial_run_baseline_compatible", lambda *a: True
+    )
+    monkeypatch.setattr(
+        run_audit, "_analyze_repos", lambda *a, **k: pytest.fail("analysis started")
+    )
+    before = baseline.read_bytes()
+    with pytest.raises(ValueError, match="cache reconciliation"):
+        run_audit._run_targeted_audit(
+            args,
+            None,
+            current.parent,
+            all_repos=[sample_metadata],
+            errors=[],
+            custom_weights=None,
+            scoring_profile_name="baseline",
+            existing_report_path=current,
+            existing_report_data=json.loads(current.read_text()),
+        )
+    assert baseline.read_bytes() == before
+
+
+def test_reconciliation_uses_prepared_path_across_midnight(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    class FirstDay:
+        @staticmethod
+        def today():
+            return datetime(2030, 1, 1).date()
+
+    class NextDay:
+        @staticmethod
+        def today():
+            return datetime(2030, 1, 2).date()
+
+    args = cli.build_parser().parse_args(
+        ["testuser", "--reconcile-cache", "--output-dir", str(tmp_path)]
+    )
+    monkeypatch.setattr(run_audit, "date", FirstDay)
+    path = run_audit._prepare_analysis_outputs(args, None, tmp_path)
+    monkeypatch.setattr(run_audit, "date", NextDay)
+
+    @contextmanager
+    def clones(*a, **k):
+        yield {sample_metadata.name: tmp_path}
+
+    monkeypatch.setattr(run_audit, "clone_workspace", clones)
+    monkeypatch.setattr(
+        run_audit, "_use_analysis_progress", lambda *a: False, raising=False
+    )
+    monkeypatch.setattr(run_audit, "run_all_analyzers", lambda *a, **k: [])
+    monkeypatch.setattr(
+        run_audit,
+        "score_repo",
+        lambda *a, **k: RepoAudit(
+            metadata=sample_metadata,
+            analyzer_results=[],
+            overall_score=0.5,
+            completeness_tier="functional",
+        ),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.analyzer_cache.reconcile",
+        lambda *a, **k: {
+            "checked": 1,
+            "matched": 0,
+            "divergent": [
+                {
+                    "repo": sample_metadata.name,
+                    "analyzer": "test",
+                    "diff_summary": "different",
+                }
+            ],
+        },
+    )
+    with pytest.raises(SystemExit):
+        run_audit._analyze_repos(
+            [sample_metadata],
+            args=args,
+            client=SimpleNamespace(token=None, cache=None),
+            portfolio_lang_freq={},
+            custom_weights=None,
+            reconcile_path=path,
+        )
+    assert path.read_text()
+    assert not (tmp_path / "cache-reconcile-testuser-2030-01-02.json").exists()
+
+
+def test_full_audit_crossing_midnight_keeps_selected_baseline(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    class StartDay(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2030, 1, 1, 23, 59, tzinfo=timezone.utc)
+
+    history = tmp_path / "output/history"
+    history.mkdir(parents=True)
+    data = report_data(sample_metadata)
+    data["generated_at"] = "2030-01-02T00:00:00+00:00"
+    data["average_score"] = 0.2
+    data["audits"][0]["overall_score"] = 0.2
+    baseline = history / "audit-report-testuser-2030-01-02.json"
+    baseline.write_text(json.dumps(data))
+    original = baseline.read_bytes()
+    monkeypatch.setattr(run_audit, "datetime", StartDay)
+    build_report = AuditReport.from_audits
+
+    def finish_report(*args, **kwargs):
+        report = build_report(*args, **kwargs)
+        report.generated_at = datetime(2030, 1, 2, 0, 1, tzinfo=timezone.utc)
+        return report
+
+    monkeypatch.setattr(AuditReport, "from_audits", finish_report)
+    monkeypatch.setattr(
+        run_audit, "_fetch_repo_metadata", lambda *a: ([sample_metadata], [])
+    )
+    monkeypatch.setattr(
+        run_audit,
+        "_analyze_repos",
+        lambda *a, **k: [
+            RepoAudit(
+                metadata=sample_metadata,
+                analyzer_results=[],
+                overall_score=0.8,
+                completeness_tier="functional",
+            )
+        ],
+    )
+    monkeypatch.setattr(run_audit, "_print_filter_summary", lambda *a: None)
+    monkeypatch.setattr(run_audit, "GitHubClient", lambda **k: None)
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--output-dir",
+            str(tmp_path / "output"),
+            "--no-cache",
+            "--preflight-mode",
+            "off",
+        ]
+    )
+    run_audit._run_main_audit_cycle(args, None)
+    diff = json.loads(
+        (tmp_path / "output/audit-diff-testuser-2030-01-02.json").read_text()
+    )
+    assert diff["average_score_delta"] == 0.6
+    assert baseline.read_bytes() == original
+    assert len(list(history.glob("comparison-archive-*/" + baseline.name))) == 1
+
+
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
 def test_archive_collision_detected(tmp_path, alias):
     history = tmp_path / "history"

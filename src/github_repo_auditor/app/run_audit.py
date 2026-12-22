@@ -11,7 +11,7 @@ import os
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from github_repo_auditor.analyzers import run_all_analyzers
@@ -210,7 +210,25 @@ def _check_warehouse_baseline(baseline: Path | None, output_dir: Path) -> None:
 
 
 def _expected_report_name(username: str) -> str:
+    """Name used for baseline discovery at the start of an audit."""
     return f"audit-report-{username}-{datetime.now(timezone.utc):%Y-%m-%d}.json"
+
+
+def _prepare_analysis_outputs(
+    args, baseline: Path | None, output_dir: Path
+) -> Path | None:
+    from github_repo_auditor.history import paths_alias
+
+    _check_warehouse_baseline(baseline, output_dir)
+    if not getattr(args, "reconcile_cache", False):
+        return None
+    # Bind the local-date filename before analysis, including across midnight.
+    path = (
+        output_dir / f"cache-reconcile-{args.username}-{date.today().isoformat()}.json"
+    )
+    if baseline is not None and paths_alias(baseline, path):
+        raise ValueError("Comparison baseline aliases the cache reconciliation output")
+    return path
 
 
 def _run_main_audit_cycle(args, config_inspection) -> None:
@@ -311,7 +329,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
                 repos = [r for r in repos if r.name not in resumed_names]
 
     baseline = _comparison_baseline(args, _expected_report_name(args.username))
-    _check_warehouse_baseline(baseline, output_dir)
+    reconcile_path = _prepare_analysis_outputs(args, baseline, output_dir)
     runtime_stats: dict[str, float] = {}
     audits = _analyze_repos(
         repos,
@@ -320,6 +338,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         portfolio_lang_freq=_portfolio_lang_freq_for_filtered_baseline(repos),
         custom_weights=custom_weights,
         runtime_stats=runtime_stats,
+        reconcile_path=reconcile_path,
     )
     all_audits = resumed_audits + audits
 
@@ -564,12 +583,20 @@ def _analyze_repos(
     portfolio_lang_freq: dict[str, float],
     custom_weights: dict[str, float] | None,
     runtime_stats: dict | None = None,
+    reconcile_path: Path | None = None,
 ) -> list[RepoAudit]:
     from github_repo_auditor.analyzers import load_custom_analyzers
 
     if args.skip_clone:
         print_warning("Audit modes that score repos do not support --skip-clone.")
         return []
+
+    if reconcile_path is None and getattr(args, "reconcile_cache", False):
+        reconcile_path = _prepare_analysis_outputs(
+            args,
+            getattr(args, "diff", None),
+            Path(getattr(args, "output_dir", "output")),
+        )
 
     extra_analyzers = []
     if getattr(args, "analyzers_dir", None):
@@ -808,15 +835,14 @@ def _analyze_repos(
                     print_warning(
                         f"  DIVERGE {_entry['repo']} {_entry['analyzer']}: {_entry['diff_summary']}"
                     )
-                _output_dir_r = Path(getattr(args, "output_dir", "output"))
-                _output_dir_r.mkdir(parents=True, exist_ok=True)
-                import datetime as _dt
                 import json as _json
 
-                _stamp = _dt.date.today().isoformat()
-                _report_path = (
-                    _output_dir_r / f"cache-reconcile-{args.username}-{_stamp}.json"
-                )
+                if reconcile_path is None:
+                    raise ValueError(
+                        "Cache reconciliation output path was not prepared"
+                    )
+                _report_path = reconcile_path
+                _report_path.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     _report_path.write_text(
                         _json.dumps(_reconcile_report, indent=2), encoding="utf-8"
@@ -1109,8 +1135,10 @@ def _write_report_outputs(
     )
     if destination is None:
         raise ValueError("json_path is required when write_json is False")
-    if not baseline_resolved and diff_source is None:
+    if not baseline_resolved and diff_source is None and write_json:
         diff_source = _comparison_baseline(args, destination.name)
+    elif not baseline_resolved and diff_source is None:
+        diff_source = getattr(args, "diff", None)
     _check_warehouse_baseline(diff_source, output_dir)
     archive_path = (
         output_dir / f"archive-candidates-{datetime.now(timezone.utc):%Y-%m-%d}.md"
@@ -1745,14 +1773,13 @@ def _run_targeted_audit(
     ):
         return
 
-    baseline = _comparison_baseline(
-        args, _expected_report_name(args.username), target=existing_report_path
-    )
-    _check_warehouse_baseline(baseline, output_dir)
+    expected_name = _expected_report_name(args.username)
+    baseline = _comparison_baseline(args, expected_name, target=existing_report_path)
+    reconcile_path = _prepare_analysis_outputs(args, baseline, output_dir)
     if baseline is not None:
         from github_repo_auditor.history import paths_alias
 
-        destination = output_dir / _expected_report_name(args.username)
+        destination = output_dir / expected_name
         if paths_alias(baseline, destination) and (
             getattr(args, "diff", None) is not None
             or os.path.abspath(baseline) != os.path.abspath(destination)
@@ -1773,6 +1800,7 @@ def _run_targeted_audit(
         portfolio_lang_freq=portfolio_lang_freq,
         custom_weights=custom_weights,
         runtime_stats=runtime_stats,
+        reconcile_path=reconcile_path,
     )
     if not new_audits:
         return
@@ -1858,7 +1886,11 @@ def _regenerate_outputs_from_latest_report(
     if watch_state_override:
         report.watch_state = watch_state_override
     needs_fresh_json = bool(args.campaign)
-    baseline = _comparison_baseline(args, existing_report_path.name)
+    baseline = (
+        _comparison_baseline(args, existing_report_path.name)
+        if needs_fresh_json
+        else getattr(args, "diff", None)
+    )
     _check_warehouse_baseline(baseline, output_dir)
     outputs = _write_report_outputs(
         report,
