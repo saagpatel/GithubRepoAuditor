@@ -275,6 +275,20 @@ def _check_merge_destination(source: Path | None, destination: Path) -> None:
         )
 
 
+def _check_report_destination(destination: Path) -> None:
+    """A report writer must never follow an existing linked output entry."""
+    if destination.is_symlink():
+        raise ValueError(
+            "Report output is a symbolic link; preserve it for manual review"
+        )
+    if destination.exists():
+        stat = destination.stat()
+        if not destination.is_file() or stat.st_nlink != 1:
+            raise ValueError(
+                "Report output is linked or not a regular file; preserve it for manual review"
+            )
+
+
 def _load_comparison_data(
     baseline: Path | None, args, *, merge_source=None, merge_data=None
 ):
@@ -414,7 +428,9 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
                 )
                 repos = [r for r in repos if r.name not in resumed_names]
 
-    baseline = _comparison_baseline(args, _expected_report_name(args.username))
+    expected_name = _expected_report_name(args.username)
+    _check_report_destination(output_dir / expected_name)
+    baseline = _comparison_baseline(args, expected_name)
     comparison_data = _load_comparison_data(baseline, args)
     reconcile_path = _prepare_analysis_outputs(args, baseline, output_dir)
     runtime_stats: dict[str, float] = {}
@@ -1225,6 +1241,8 @@ def _write_report_outputs(
     )
     if destination is None:
         raise ValueError("json_path is required when write_json is False")
+    if write_json:
+        _check_report_destination(destination)
     if not baseline_resolved and diff_source is None and write_json:
         diff_source = _comparison_baseline(args, destination.name)
     elif not baseline_resolved and diff_source is None:
@@ -1350,6 +1368,7 @@ def _write_report_outputs(
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
+        _check_report_destination(destination)
         json_path = write_json_report(report, output_dir)
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
@@ -1398,6 +1417,7 @@ def _write_report_outputs(
     report.run_change_counts = build_run_change_counts(diff_dict)
     report_data = report.to_dict()
     if write_json:
+        _check_report_destination(destination)
         json_path = write_json_report(report, output_dir)
 
     trend_data = load_trend_data()
@@ -1888,6 +1908,7 @@ def _run_targeted_audit(
         return
 
     expected_name = _expected_report_name(args.username)
+    _check_report_destination(output_dir / expected_name)
     baseline = _comparison_baseline(args, expected_name, target=existing_report_path)
     _check_merge_destination(existing_report_path, output_dir / expected_name)
     comparison_data = _load_comparison_data(

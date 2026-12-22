@@ -1,6 +1,7 @@
 """Preserve explicitly selected comparison evidence during regeneration."""
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -170,7 +171,7 @@ def test_default_full_run_checks_fallback_before_output(
     monkeypatch.setattr(
         run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
     )
-    with pytest.raises(ValueError, match="baseline aliases"):
+    with pytest.raises(ValueError, match="baseline aliases|Report output is"):
         run_audit._run_main_audit_cycle(args, None)
     assert previous.read_bytes() == original
 
@@ -537,7 +538,7 @@ def test_targeted_separate_diff_protects_linked_merge_input(
     monkeypatch.setattr(
         run_audit, "_analyze_repos", lambda *a, **k: pytest.fail("analysis started")
     )
-    with pytest.raises(ValueError, match="Merge input aliases"):
+    with pytest.raises(ValueError, match="Merge input aliases|Report output is"):
         run_audit._run_targeted_audit(
             args,
             None,
@@ -660,6 +661,136 @@ def test_comparison_uses_the_single_validated_read(
     assert diff["average_score_delta"] == 0.6
 
 
+@pytest.mark.parametrize("mode", ["full", "targeted"])
+@pytest.mark.parametrize("link", ["hardlink_to", "symlink_to"])
+def test_linked_destination_is_rejected_independently_of_sources(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs, mode, link
+):
+    current, comparison = comparison_files(tmp_path, sample_metadata)
+    older = tmp_path / "older-archive.json"
+    current.rename(older)
+    os.utime(older, (100, 100))
+    yesterday = current.with_name("audit-report-testuser-2000-01-01.json")
+    yesterday.write_bytes(older.read_bytes())
+    os.utime(yesterday, (200, 200))
+    getattr(current, link)(older)
+    before = older.read_bytes()
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--output-dir",
+            str(current.parent),
+            "--diff",
+            str(comparison),
+            "--no-cache",
+            "--preflight-mode",
+            "off",
+        ]
+    )
+    monkeypatch.setattr(
+        run_audit, "_fetch_repo_metadata", lambda *a: ([sample_metadata], [])
+    )
+    monkeypatch.setattr(run_audit, "_print_filter_summary", lambda *a: None)
+    monkeypatch.setattr(run_audit, "GitHubClient", lambda **k: None)
+    monkeypatch.setattr(
+        run_audit, "_ensure_partial_run_baseline_compatible", lambda *a: True
+    )
+    monkeypatch.setattr(
+        run_audit, "_analyze_repos", lambda *a, **k: pytest.fail("analysis started")
+    )
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    with pytest.raises(ValueError, match="Report output is"):
+        if mode == "full":
+            run_audit._run_main_audit_cycle(args, None)
+        else:
+            args.repos = [sample_metadata.name]
+            run_audit._run_targeted_audit(
+                args,
+                None,
+                current.parent,
+                all_repos=[sample_metadata],
+                errors=[],
+                custom_weights=None,
+                scoring_profile_name="baseline",
+            )
+    assert older.read_bytes() == before
+
+
+def test_broken_destination_link_rejected_without_comparison(
+    tmp_path, sample_metadata, monkeypatch
+):
+    report = report_from_dict(report_data(sample_metadata))
+    destination = (
+        tmp_path / f"audit-report-testuser-{report.generated_at:%Y-%m-%d}.json"
+    )
+    destination.symlink_to(tmp_path / "missing")
+    args = cli.build_parser().parse_args(["testuser"])
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    with pytest.raises(ValueError, match="Report output is"):
+        run_audit._write_report_outputs(report, args, tmp_path, baseline_resolved=True)
+
+
+def test_completion_day_destination_checked_after_midnight(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    class StartDay(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2030, 1, 1, 23, 59, tzinfo=timezone.utc)
+
+    output = tmp_path / "output"
+    output.mkdir()
+    archive = tmp_path / "older.json"
+    archive.write_text("preserved")
+    (output / "audit-report-testuser-2030-01-02.json").hardlink_to(archive)
+    build_report = AuditReport.from_audits
+
+    def finish_report(*args, **kwargs):
+        report = build_report(*args, **kwargs)
+        report.generated_at = datetime(2030, 1, 2, 0, 1, tzinfo=timezone.utc)
+        return report
+
+    monkeypatch.setattr(run_audit, "datetime", StartDay)
+    monkeypatch.setattr(AuditReport, "from_audits", finish_report)
+    monkeypatch.setattr(
+        run_audit, "_fetch_repo_metadata", lambda *a: ([sample_metadata], [])
+    )
+    monkeypatch.setattr(run_audit, "_print_filter_summary", lambda *a: None)
+    monkeypatch.setattr(run_audit, "GitHubClient", lambda **k: None)
+    monkeypatch.setattr(
+        run_audit,
+        "_analyze_repos",
+        lambda *a, **k: [
+            RepoAudit(
+                metadata=sample_metadata,
+                analyzer_results=[],
+                overall_score=0.8,
+                completeness_tier="functional",
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--output-dir",
+            str(output),
+            "--no-cache",
+            "--preflight-mode",
+            "off",
+        ]
+    )
+    with pytest.raises(ValueError, match="Report output is"):
+        run_audit._run_main_audit_cycle(args, None)
+    assert archive.read_text() == "preserved"
+
+
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
 def test_archive_collision_detected(tmp_path, alias):
     history = tmp_path / "history"
@@ -746,7 +877,7 @@ def test_current_report_cannot_be_its_own_baseline(
         run_audit, "_apply_ops_writeback", lambda *a, **k: pytest.fail("writeback")
     )
     args = cli.build_parser().parse_args(["testuser"])
-    with pytest.raises(ValueError, match="baseline aliases"):
+    with pytest.raises(ValueError, match="baseline aliases|Report output is"):
         run_audit._write_report_outputs(report, args, tmp_path, diff_source=source)
     assert source.read_bytes() == original
 
@@ -863,7 +994,7 @@ def test_same_day_targeted_run_preserves_linked_history(
     monkeypatch.setattr(
         run_audit, "_apply_ops_writeback", lambda *a, **k: pytest.fail("writeback")
     )
-    with pytest.raises(ValueError, match="baseline aliases"):
+    with pytest.raises(ValueError, match="baseline aliases|Report output is"):
         run_audit._write_report_outputs(
             report,
             object(),
