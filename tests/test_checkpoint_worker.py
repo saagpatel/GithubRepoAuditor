@@ -358,12 +358,12 @@ def test_failed_teardown_exits_74(tmp_path, failure):
         import os, sys, threading
         from github_repo_auditor import checkpoint_worker as worker
         def serve():
-            def join(self, timeout=None):
-                if sys.argv[1] == "join":
+            if sys.argv[1] == "join":
+                def join(self, timeout=None):
                     raise KeyboardInterrupt()
-            threading.Thread.join = join
-            if sys.argv[1] == "join_timeout":
-                # Keep the actual monitor alive through the post-join check.
+                threading.Thread.join = join
+            else:
+                # Keep the monitor alive. Exercise the actual bounded join.
                 threading.Event.set = lambda self: None
             return 42
         worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
