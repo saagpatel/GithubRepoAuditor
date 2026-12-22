@@ -326,3 +326,22 @@ def test_filtered_board_withholds_duplicate_qualified_identity(tmp_path, reverse
     result = compare_reports(tmp_path, before, after, collection_name="ops")
     board = result.profile_leaderboards["default"]
     assert board["entered"] == board["exited"] == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("partial", [True, False])
+def test_unresolved_legacy_owner_does_not_imply_a_transfer(tmp_path, reverse, partial):
+    before = report([audit("alpha")], ["alpha/service"])
+    other = audit("gamma")
+    if partial:
+        other["metadata"] = {"name": "service"}
+    after = report([other, audit("beta")], ["beta/service"])
+    if reverse:
+        before, after = after, before
+    diff = compare_reports(tmp_path, before, after)
+    board = diff.profile_leaderboards["default"]
+    prior = [] if partial else ["alpha/service"]
+    additions = ["beta/service"] if partial else ["beta/service", "gamma/service"]
+    assert diff.new_repos == board["entered"] == (prior if reverse else additions)
+    assert diff.removed_repos == board["exited"] == (additions if reverse else prior)
+    assert diff.score_changes == []

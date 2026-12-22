@@ -138,8 +138,7 @@ def diff_reports(
         if short and all(
             aliases.get(short.casefold()) is not None
             and (
-                aliases[short.casefold()] is None
-                or audit_collection_identity(aliases[short.casefold()])[1] is None
+                audit_collection_identity(aliases[short.casefold()])[1] is None
                 or full is None
                 or audit_collection_identity(aliases[short.casefold()])[1].casefold()
                 == full.casefold()
@@ -153,27 +152,32 @@ def diff_reports(
     prev_names = set(prev_map)
     curr_names = set(curr_map)
 
-    # A duplicate or conflicting identity in the other snapshot is unknown.
-    # Do not report its disappearance or arrival as a verified change.
-    def unresolved(key: str, audit: dict, aliases: dict) -> bool:
-        if key in aliases and aliases[key] is None:
-            return True
-        short, full = audit_collection_identity(audit)
-        if short and full:
-            legacy = aliases.get(short.casefold())
-            if legacy is not None and audit_collection_identity(legacy)[1] is None:
-                return True
-        return False
+    def uncertain_keys(mapping: dict, opposite: dict, aliases: dict) -> set[str]:
+        # A collision between qualified owners is distinct from a collision
+        # involving a row that could still belong to the missing owner.
+        unqualified = collection_aliases(
+            {
+                "audits": [
+                    audit
+                    for audit in opposite["audits"]
+                    if audit_collection_identity(audit)[1] is None
+                ]
+            }
+        )
+        return {
+            key
+            for key in mapping
+            if (key in aliases and aliases[key] is None)
+            or key.rsplit("/", 1)[-1] in unqualified
+        }
 
+    uncertain_new = uncertain_keys(curr_map, prev, prev_aliases) - prev_names
+    uncertain_old = uncertain_keys(prev_map, curr, curr_aliases) - curr_names
     new_repos = sorted(
-        display_name(key)
-        for key in curr_names - prev_names
-        if not unresolved(key, curr_map[key], prev_aliases)
+        display_name(key) for key in curr_names - prev_names if key not in uncertain_new
     )
     removed_repos = sorted(
-        display_name(key)
-        for key in prev_names - curr_names
-        if not unresolved(key, prev_map[key], curr_aliases)
+        display_name(key) for key in prev_names - curr_names if key not in uncertain_old
     )
 
     # Score and tier changes for repos in both
@@ -353,10 +357,10 @@ def diff_reports(
     for key in prev_names_ranked | curr_names_ranked:
         old, new = prev_map.get(key), curr_map.get(key)
         if old is None:
-            if unresolved(key, new, prev_aliases):
+            if key in uncertain_new:
                 uncertain.add(key)
         elif new is None:
-            if unresolved(key, old, curr_aliases):
+            if key in uncertain_old:
                 uncertain.add(key)
         elif collection_name and (
             _membership_state(
