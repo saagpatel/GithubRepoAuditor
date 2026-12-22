@@ -177,6 +177,7 @@ def test_full_page_keeps_observed_warnings_without_claiming_a_total(monkeypatch)
     for scanner in ("code_scanning", "secret_scanning"):
         assert provider[scanner + "_status"] == "alerts-open"
         assert provider[scanner + "_alerts"] == 100
+        assert provider[scanner + "_alerts_complete"] is False
     assert sum("at least 100 alerts" in line for line in provider["evidence"]) == 2
     item.security_posture["github"] = provider
     posture = build_portfolio_security_posture([item])
@@ -197,6 +198,19 @@ def test_inconsistent_saved_configuration_is_not_evidence(configuration):
     posture = build_portfolio_security_posture([item])
     assert posture["open_alerts"] == {"code_scanning": 0, "secret_scanning": None}
     posture["open_alerts"]["secret_scanning"] = 0
+    assert (
+        'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
+        in render([item], posture)
+    )
+
+
+@pytest.mark.parametrize("flag", [False, 1, "true", None])
+def test_incomplete_saved_observation_overrides_placeholder(flag):
+    item = audit(0, 0)
+    item.security_posture["github"]["code_scanning_alerts_complete"] = flag
+    posture = build_portfolio_security_posture([item])
+    assert posture["open_alerts"] == {"code_scanning": None, "secret_scanning": 0}
+    posture["open_alerts"]["code_scanning"] = 0
     assert (
         'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
         in render([item], posture)

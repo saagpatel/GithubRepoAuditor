@@ -644,6 +644,10 @@ def observed_scanner_count(provider: object, scanner: str) -> int | None:
         configured = analysis[scanner]
         if not isinstance(configured, dict) or configured.get("status") != "enabled":
             return None
+    # Historical observations lack a completeness field. An explicit
+    # incomplete observation always overrides a numeric placeholder.
+    if provider.get(scanner + "_alerts_complete", True) is not True:
+        return None
     status = provider.get(scanner + "_status")
     count = provider.get(scanner + "_alerts")
     # Counts at the former page limit have no evidence of completeness.

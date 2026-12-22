@@ -222,6 +222,12 @@ def load_github_security(
         else ("not-configured" if sbom.get("http_status") == 404 else "unavailable"),
         "code_scanning_status": code_scanning_status,
         "code_scanning_alerts": code_count,
+        "code_scanning_alerts_complete": (
+            code_scan.get("available") is True
+            and type(code_count) is int
+            and 0 <= code_count < 100
+            and code_count == code_scan.get("open_alerts")
+        ),
         "code_scanning_critical_alerts": code_scan.get("critical", 0),
         "code_scanning_high_alerts": code_scan.get("high", 0),
         "code_scanning_actionable_high_alerts": code_scan.get("actionable_high"),
@@ -230,6 +236,12 @@ def load_github_security(
         "code_scanning_note_alerts": code_scan.get("note", 0),
         "secret_scanning_status": secret_scanning_status,
         "secret_scanning_alerts": secret_count,
+        "secret_scanning_alerts_complete": (
+            secret_scan.get("available") is True
+            and type(secret_count) is int
+            and 0 <= secret_count < 100
+            and secret_count == secret_scan.get("open_alerts")
+        ),
         "security_and_analysis": analysis,
         "evidence": evidence,
     }
