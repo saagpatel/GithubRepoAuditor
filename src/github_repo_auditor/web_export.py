@@ -918,8 +918,13 @@ def _combined_open_alerts(report: dict) -> str:
 
 
 def _security_overview_section(report_data: dict) -> str:
-    posture = report_data.get("security_posture")
-    if not isinstance(posture, dict) or not posture:
+    from github_repo_auditor.portfolio_intelligence import (
+        security_overview,
+        security_score_label,
+    )
+
+    posture = security_overview(report_data)
+    if posture is None:
         return ""
 
     def available_count(provider: str) -> str:
@@ -939,10 +944,7 @@ def _security_overview_section(report_data: dict) -> str:
                 f"{scanner.replace('_', ' ').title()}: {observed} historical observations (total unverified)"
             )
     historical_text = "<br>".join(historical)
-    score = posture.get("average_score")
-    score_label = (
-        f"{score:.2f}" if type(score) in (int, float) and 0 <= score <= 1 else "Unknown"
-    )
+    score_label = security_score_label(posture.get("average_score"))
     return f"""
     <div class="section">
       <h2>Security Overview</h2>

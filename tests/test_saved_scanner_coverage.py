@@ -122,3 +122,124 @@ def test_review_pack_does_not_present_unverified_coverage(tmp_path):
     }
     content = export_review_pack(report, tmp_path)["review_pack_path"].read_text()
     assert "GitHub coverage: Unknown/Unknown" in content
+
+
+@pytest.mark.parametrize(
+    "owner", ["-", "-bad", "bad-", "a--b", "bad_owner", "a" * 40, "owner ", "o\n"]
+)
+def test_invalid_owner_is_not_a_repository(owner):
+    item = audit(1, 0, owner)
+    report = saved(item)
+    assert report["security_posture"]["open_alerts"]["code_scanning"] is None
+    report["security_posture"]["provider_coverage"]["github"]["available_repos"] = 1
+    report["security_posture"]["open_alerts"]["code_scanning"] = 1
+    assert saved_provider_coverage(report, "github") is None
+    assert saved_scanner_total(report, "code_scanning") is None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"sbom_exportable": True},
+        {"security_and_analysis_available": True},
+        {"sbom_status": "enabled"},
+        {"dependency_graph_enabled": True},
+        {"dependency_graph_status": "enabled"},
+        {"security_and_analysis": {"secret_scanning": {"status": "disabled"}}},
+        {"code_scanning_high_alerts": 1},
+        {"code_scanning_observed_alerts": 1},
+    ],
+)
+def test_successful_endpoint_contradicts_unavailable_github(fields):
+    item = audit(0, 0)
+    item.security_posture["github"] = {"provider_available": False, **fields}
+    report = saved(item)
+    entry = report["security_posture"]["provider_coverage"]["github"]
+    assert entry["available_repos"] is None
+    entry["available_repos"] = 0
+    assert saved_provider_coverage(report, "github") is None
+
+
+@pytest.mark.parametrize(
+    "target,expected",
+    [
+        ("github.com/owner/example", None),
+        ("GITHUB.COM/OTHER/EXAMPLE", 2),
+        (None, None),
+        ("github.com/other/example/", None),
+    ],
+)
+def test_scorecard_target_bound_to_audited_repository(target, expected):
+    a, b = audit(1, 0), audit(1, 0, "other")
+    a.security_posture["scorecard"] = {
+        "available": True,
+        "score": 7,
+        "repo": "github.com/owner/example",
+    }
+    b.security_posture["scorecard"] = {"available": True, "score": 7, "repo": target}
+    report = saved(a, b)
+    entry = report["security_posture"]["provider_coverage"]["scorecard"]
+    assert entry["available_repos"] == expected
+    entry["available_repos"] = 2
+    assert saved_provider_coverage(report, "scorecard") == expected
+
+
+def test_explicit_offline_provider_evidence_still_proves_zero():
+    from github_repo_auditor.security_intelligence import build_security_posture
+
+    item = audit(0, 0)
+    item.metadata.private = False
+    item.security_posture = build_security_posture(
+        item.metadata, [], security_offline=True
+    )
+    report = saved(item)
+    for name in ("github", "scorecard"):
+        assert saved_provider_coverage(report, name) == 0
+        item.security_posture["providers"][name]["score"] = 0
+        assert saved_provider_coverage(report, name) is None
+    assert saved_scanner_total(report, "code_scanning") is None
+
+
+def test_empty_portfolio_posture_preserves_historical_evidence(tmp_path):
+    from github_repo_auditor.web_export import _security_overview_section
+
+    report = _make_report()
+    item = audit(1, 2)
+    del item.security_posture["github"]["secret_scanning_alerts_complete"]
+    report.audits[0].security_posture = item.security_posture
+    report.security_posture = {}
+    data = report.to_dict()
+    for posture in ({}, None, "absent"):
+        if posture == "absent":
+            del data["security_posture"]
+        else:
+            data["security_posture"] = posture
+        html = _security_overview_section(data)
+        assert "2 historical observations (total unverified)" in html
+        assert (
+            'Open Alerts</div>\n          <div class="lens-score">Unknown</div>' in html
+        )
+    md = write_markdown_report(report, tmp_path).read_text()
+    assert "Secret Scanning historical observations: 2 (total unverified)" in md
+    assert "Open alerts: code scanning Unknown, secret scanning Unknown" in md
+    assert "Average posture score: Unknown" in md
+
+
+@pytest.mark.parametrize("status", ["disabled", "enabled"])
+def test_configuration_separate_from_unmeasured_alert_total(tmp_path, status):
+    report = _make_report()
+    item = audit(0, None)
+    github = item.security_posture["github"]
+    github.update(
+        secret_scanning_status=status,
+        secret_scanning_alerts_complete=False,
+        security_and_analysis={"secret_scanning": {"status": status}},
+    )
+    report.audits[0].security_posture = item.security_posture
+    report.security_posture = build_portfolio_security_posture(report.audits)
+    md = write_markdown_report(report, tmp_path).read_text()
+    assert f"GitHub controls: code scanning enabled, secret scanning {status}" in md
+    assert "secret scanning Unknown" in md
+    github["security_and_analysis_available"] = False
+    md = write_markdown_report(report, tmp_path).read_text()
+    assert "GitHub controls: code scanning enabled, secret scanning Unknown" in md

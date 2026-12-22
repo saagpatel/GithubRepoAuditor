@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 import threading
@@ -11,6 +10,8 @@ import uuid
 from collections import deque
 from collections.abc import Generator
 from pathlib import Path
+
+from github_repo_auditor.github_owner import validate_username
 
 # ── Allowlist of safe audit flags that can be passed via the web UI ──────────
 SAFE_FLAG_NAMES: frozenset[str] = frozenset(
@@ -48,10 +49,6 @@ SAFE_BOOLEAN_FLAG_NAMES: frozenset[str] = frozenset(
 
 # Shell metacharacters that must never appear in flag values
 _SHELL_METACHAR = set(";|&$`\\<>!")
-
-# GitHub usernames and organization names are limited to alphanumerics plus
-# single hyphens, cannot start/end with a hyphen, and max out at 39 chars.
-_GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 
 # Max lines kept per run
 _MAX_LINES = 200
@@ -232,16 +229,6 @@ def validate_flags(flags: dict[str, str | bool]) -> list[str]:
                 )
             args.extend([f"--{norm}", val_str])
     return args
-
-
-def validate_username(username: str) -> str:
-    """Return a safe GitHub username/org name for subprocess arguments."""
-    candidate = username.strip()
-    if not _GITHUB_OWNER_RE.fullmatch(candidate):
-        raise ValueError("Username must be a valid GitHub owner name")
-    if "--" in candidate:
-        raise ValueError("Username must not contain consecutive hyphens")
-    return candidate
 
 
 def spawn_run(username: str, flags: dict[str, str | bool], output_dir: Path) -> str:

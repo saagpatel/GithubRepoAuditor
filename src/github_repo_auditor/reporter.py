@@ -1786,30 +1786,37 @@ def write_markdown_report(
             )
         _w("")
 
-    if report.security_posture:
+    from github_repo_auditor.portfolio_intelligence import (
+        security_overview,
+        security_score_label,
+    )
+
+    posture = security_overview(report_dict)
+    if posture is not None:
         _w("### Security Overview")
         _w("")
-        provider_coverage = report.security_posture.get("provider_coverage", {})
         _w(
-            f"- Average posture score: {report.security_posture.get('average_score', 0):.2f}"
+            f"- Average posture score: {security_score_label(posture.get('average_score'))}"
         )
-        _w(
-            f"- Critical repos: {', '.join(report.security_posture.get('critical_repos', [])[:5]) or '—'}"
-        )
-        _w(
-            f"- Repos with secrets: {', '.join(report.security_posture.get('repos_with_secrets', [])[:5]) or '—'}"
-        )
+        for key, title in (
+            ("critical_repos", "Critical repos"),
+            ("repos_with_secrets", "Repos with secrets"),
+        ):
+            rows = posture.get(key)
+            label = "Unknown"
+            if isinstance(rows, list) and all(isinstance(name, str) for name in rows):
+                label = ", ".join(rows[:5]) or "—"
+            _w(f"- {title}: {label}")
         from github_repo_auditor.portfolio_intelligence import (
             historical_scanner_observations,
             coverage_label,
             saved_scanner_total,
         )
 
-        if provider_coverage:
-            _w(
-                f"- GitHub coverage: {coverage_label(report_dict, 'github')} repos | "
-                f"Scorecard coverage: {coverage_label(report_dict, 'scorecard')} repos"
-            )
+        _w(
+            f"- GitHub coverage: {coverage_label(report_dict, 'github')} repos | "
+            f"Scorecard coverage: {coverage_label(report_dict, 'scorecard')} repos"
+        )
         _w(
             f"- Open alerts: code scanning {display_report_count(saved_scanner_total(report_dict, 'code_scanning'))}, "
             f"secret scanning {display_report_count(saved_scanner_total(report_dict, 'secret_scanning'))}"
@@ -2259,13 +2266,13 @@ def write_markdown_report(
             if risk_entry.get("risk_summary"):
                 risk_line += f" — {risk_entry['risk_summary']}"
             _w(risk_line)
-        if audit.security_posture:
+        if isinstance(audit.security_posture, dict) and audit.security_posture:
             _w("")
             _w("**Security Posture:**")
             _w(
                 f"- Label: {audit.security_posture.get('label', 'unknown')} | "
-                f"Score: {audit.security_posture.get('score', 0):.2f} | "
-                f"Secrets: {audit.security_posture.get('secrets_found', 0)}"
+                f"Score: {security_score_label(audit.security_posture.get('score'))} | "
+                f"Secrets: {display_report_count(audit.security_posture.get('secrets_found'))}"
             )
             if "github" in audit.security_posture:
                 from github_repo_auditor.portfolio_intelligence import (

@@ -4,6 +4,7 @@ import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+from github_repo_auditor.github_owner import validate_username
 from github_repo_auditor.models import AnalyzerResult, RepoAudit, RepoMetadata
 from github_repo_auditor.security_intelligence import (
     build_security_governance_preview,
@@ -759,6 +760,27 @@ def scanner_status_label(provider: dict, scanner: str) -> str:
     legacy = _scanner_value(provider, scanner, historical=True)
     if legacy is not None:
         return f"{legacy} historical observations (total unverified)"
+    # A measured configuration is independent of alert-page completeness.
+    analysis = provider.get("security_and_analysis")
+    config = analysis.get(scanner) if isinstance(analysis, dict) else None
+    status = provider.get(scanner + "_status")
+    if (
+        isinstance(config, dict)
+        and status in ("enabled", "disabled")
+        and config.get("status") == status
+        and provider.get("security_and_analysis_available", True) is True
+        and provider.get(scanner + "_alerts") is None
+        and provider.get(scanner + "_observed_alerts") is None
+        and provider.get(scanner + "_alerts_complete", False) is False
+        and not any(
+            v
+            for k, v in provider.items()
+            if isinstance(k, str)
+            and k.startswith(scanner + "_")
+            and k.endswith("_alerts")
+        )
+    ):
+        return status
     return "Unknown"
 
 
@@ -769,12 +791,18 @@ def _unique_repositories(metadata: list[dict]) -> bool:
         if not isinstance(row, dict):
             return False
         full = row.get("full_name")
-        if not isinstance(full, str) or not re.fullmatch(
-            r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", full
-        ):
+        if not isinstance(full, str):
+            return False
+        owner, _, repo = full.partition("/")
+        try:
+            if validate_username(owner) != owner:
+                return False
+        except ValueError:
+            return False
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", repo):
             return False
         key = full.lower()
-        short = key.split("/")[1]
+        short = repo.lower()
         name = row.get("name", short)
         if (
             not isinstance(name, str)
@@ -794,25 +822,67 @@ def _identified_audits(report: dict) -> list[dict] | None:
     return rows if _unique_repositories([a.get("metadata") for a in rows]) else None
 
 
-def _coverage(postures: list, name: str) -> int | None:
+def _github_unavailable(detail: dict) -> bool:
+    """Require no successful endpoint evidence when availability is denied."""
+    if (
+        detail.get("security_and_analysis_available", False) is not False
+        or detail.get("security_and_analysis", {}) != {}
+    ):
+        return False
+    for flag, label in (
+        ("dependency_graph_enabled", "dependency_graph_status"),
+        ("sbom_exportable", "sbom_status"),
+    ):
+        value = detail.get(flag)
+        if value is not None and value is not False:
+            return False
+        if detail.get(label, "unavailable") not in ("unavailable", "not-configured"):
+            return False
+    # Old clients emitted placeholder severity zeroes when collection failed.
+    for key, value in detail.items():
+        if (
+            isinstance(key, str)
+            and key.startswith("code_scanning_")
+            and key.endswith("_alerts")
+            and value is not None
+            and (type(value) is not int or value != 0)
+        ):
+            return False
+    return all(
+        detail.get(k + "_alerts") is None
+        and detail.get(k + "_observed_alerts") is None
+        and detail.get(k + "_alerts_complete", False) is False
+        and detail.get(k + "_status", "unavailable")
+        in ("unavailable", "not-configured")
+        for k in ("code_scanning", "secret_scanning")
+    )
+
+
+def _coverage(rows: list[tuple[str, object]], name: str) -> int | None:
     """Missing or conflicting evidence cannot establish even an exact zero."""
     if name not in ("github", "scorecard"):
         return None
     count = 0
     primary = "provider_available" if name == "github" else "available"
-    for posture in postures:
-        if verified_provider(posture, name) is not None:
-            count += 1
-            continue
+    for full_name, posture in rows:
         if not isinstance(posture, dict):
             return None
         detail = posture.get(name)
+        if not isinstance(detail, dict):
+            return None
+        if name == "scorecard" and "repo" in detail:
+            target = detail["repo"]
+            if (
+                not isinstance(target, str)
+                or not target.isascii()
+                or target.lower() != f"github.com/{full_name}".lower()
+            ):
+                return None
+        if verified_provider(posture, name) is not None:
+            count += 1
+            continue
         summaries = posture.get("providers", {})
-        if (
-            not isinstance(detail, dict)
-            or detail.get(primary) is not False
-            or not isinstance(summaries, dict)
-        ):
+        if detail.get(primary) is not False or not isinstance(summaries, dict):
             return None
         # Unavailability must agree across all recorded aliases and summaries.
         if any(
@@ -826,20 +896,38 @@ def _coverage(postures: list, name: str) -> int | None:
                 not isinstance(entry, dict)
                 or entry.get("available") is not False
                 or entry.get("provider_available", False) is not False
+                or entry.get("score") is not None
             ):
                 return None
-        if name == "scorecard" and detail.get("score") is not None:
-            return None
-        if name == "github" and any(
-            detail.get(k + "_alerts") is not None
-            or detail.get(k + "_observed_alerts") is not None
-            or detail.get(k + "_alerts_complete", False) is not False
-            or detail.get(k + "_status", "unavailable")
-            not in ("unavailable", "not-configured")
-            for k in ("code_scanning", "secret_scanning")
+        if name == "scorecard" and (
+            detail.get("score") is not None or detail.get("checks", {}) != {}
         ):
             return None
+        if name == "github" and not _github_unavailable(detail):
+            return None
     return count
+
+
+def security_overview(report: dict) -> dict | None:
+    """Show an unknown portfolio summary when only repository evidence survives."""
+    posture = report.get("security_posture")
+    if isinstance(posture, dict) and posture:
+        return posture
+    audits = report.get("audits")
+    if isinstance(audits, list) and any(
+        isinstance(row, dict)
+        and isinstance(row.get("security_posture"), dict)
+        and row["security_posture"]
+        for row in audits
+    ):
+        return {}
+    return None
+
+
+def security_score_label(score: object) -> str:
+    return (
+        f"{score:.2f}" if type(score) in (int, float) and 0 <= score <= 1 else "Unknown"
+    )
 
 
 def historical_scanner_observations(report: dict, scanner: str) -> int | None:
@@ -876,7 +964,10 @@ def saved_provider_coverage(report: dict, provider: str) -> int | None:
         type(report["repos_audited"]) is not int or report["repos_audited"] != total
     ):
         return None
-    observed = _coverage([a.get("security_posture") for a in audits], provider)
+    observed = _coverage(
+        [(a["metadata"]["full_name"], a.get("security_posture")) for a in audits],
+        provider,
+    )
     return count if 0 <= count <= total and count == observed else None
 
 
@@ -932,7 +1023,9 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
             for a in audits
         ]
     )
-    postures = [a.security_posture for a in audits]
+    postures = (
+        [(a.metadata.full_name, a.security_posture) for a in audits] if unique else []
+    )
     github_available = _coverage(postures, "github") if unique else None
     scorecard_available = _coverage(postures, "scorecard") if unique else None
 
