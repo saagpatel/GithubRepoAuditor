@@ -42,6 +42,7 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
                 if os.path.samestat(source_info, os.fstat(index.fileno())):
                     raise ValueError("Report input aliases the history index")
         except FileNotFoundError:
+            # The first archive has no index to check against the report.
             pass
         # Validate and serialize before opening either destination for writing.
         report_payload = source.read()
@@ -60,23 +61,22 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
 
 def _set_windows_file_times(fd: int, source_info: os.stat_result) -> None:
     """Set timestamps on the already-checked Windows file handle."""
-    import ctypes
+    import ctypes.wintypes
     import msvcrt
-    from ctypes import wintypes
 
-    def filetime(ns: int) -> wintypes.FILETIME:
+    def filetime(ns: int) -> ctypes.wintypes.FILETIME:
         ticks = ns // 100 + 116444736000000000
-        return wintypes.FILETIME(ticks & 0xFFFFFFFF, ticks >> 32)
+        return ctypes.wintypes.FILETIME(ticks & 0xFFFFFFFF, ticks >> 32)
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     set_file_time = kernel.SetFileTime
     set_file_time.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(wintypes.FILETIME),
-        ctypes.POINTER(wintypes.FILETIME),
-        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.wintypes.HANDLE,
+        ctypes.POINTER(ctypes.wintypes.FILETIME),
+        ctypes.POINTER(ctypes.wintypes.FILETIME),
+        ctypes.POINTER(ctypes.wintypes.FILETIME),
     ]
-    set_file_time.restype = wintypes.BOOL
+    set_file_time.restype = ctypes.wintypes.BOOL
     atime = filetime(source_info.st_atime_ns)
     mtime = filetime(source_info.st_mtime_ns)
     if not set_file_time(
