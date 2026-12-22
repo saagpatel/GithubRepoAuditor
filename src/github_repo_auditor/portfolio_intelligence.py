@@ -657,6 +657,33 @@ def scorecard_provider_available(provider: object) -> bool:
     )
 
 
+def verified_provider(posture: object, name: str) -> dict | None:
+    """Require agreement with the optional per-repository summary, when recorded."""
+    if not isinstance(posture, dict):
+        return None
+    detailed = posture.get(name)
+    if not isinstance(detailed, dict):
+        return None
+    if name == "github":
+        if not github_provider_available(detailed):
+            return None
+    elif name == "scorecard":
+        if not scorecard_provider_available(detailed):
+            return None
+    else:
+        return None
+    summaries = posture.get("providers", {})
+    if not isinstance(summaries, dict):
+        return None
+    if name in summaries:
+        entry = summaries[name]
+        if not isinstance(entry, dict) or entry.get("available") is not True:
+            return None
+        if "provider_available" in entry and entry["provider_available"] is not True:
+            return None
+    return detailed
+
+
 def observed_scanner_count(provider: object, scanner: str) -> int | None:
     """Accept only explicitly available, complete observations."""
     if not github_provider_available(provider):
@@ -738,13 +765,7 @@ def saved_provider_coverage(report: dict, provider: str) -> int | None:
     observed = 0
     for audit in audits:
         security = audit.get("security_posture") if isinstance(audit, dict) else None
-        evidence = security.get(provider) if isinstance(security, dict) else None
-        if provider == "github":
-            observed += github_provider_available(evidence)
-        elif provider == "scorecard":
-            observed += scorecard_provider_available(evidence)
-        else:
-            return None
+        observed += verified_provider(security, provider) is not None
     return count if 0 <= count <= total and count == observed else None
 
 
@@ -766,7 +787,7 @@ def saved_scanner_total(report: dict, scanner: str) -> int | None:
     total = 0
     for audit in audits:
         security = audit.get("security_posture") if isinstance(audit, dict) else None
-        provider = security.get("github") if isinstance(security, dict) else None
+        provider = verified_provider(security, "github")
         count = observed_scanner_count(provider, scanner)
         if count is None:
             return None
@@ -785,15 +806,12 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
         if audit.security_posture.get("label") in {"critical", "at-risk"}
     ]
     github_available = sum(
-        1
+        verified_provider(audit.security_posture, "github") is not None
         for audit in audits
-        if isinstance(audit.security_posture.get("github"), dict)
-        and github_provider_available(audit.security_posture["github"])
     )
     scorecard_available = sum(
-        1
+        verified_provider(audit.security_posture, "scorecard") is not None
         for audit in audits
-        if scorecard_provider_available(audit.security_posture.get("scorecard"))
     )
 
     def complete_alert_count(field: str) -> int | None:
@@ -801,13 +819,7 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
             return None
         total = 0
         for audit in audits:
-            posture = audit.security_posture
-            github = posture.get("github") if isinstance(posture, dict) else None
-            if (
-                not isinstance(github, dict)
-                or github.get("provider_available") is not True
-            ):
-                return None
+            github = verified_provider(audit.security_posture, "github")
             count = observed_scanner_count(github, field.removesuffix("_alerts"))
             if count is None or count > 2**63 - 1 - total:
                 return None

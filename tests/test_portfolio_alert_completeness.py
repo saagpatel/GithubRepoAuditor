@@ -147,7 +147,7 @@ def test_full_first_page_never_claims_complete_count(monkeypatch, method, second
     def fetch(url, params=None):
         calls.append(params)
         if len(calls) == 1:
-            return [{"number": n} for n in range(100)]
+            return [{"number": n, "rule": {"severity": "note"}} for n in range(1, 101)]
         if isinstance(second_page, Exception):
             raise second_page
         return second_page
@@ -422,6 +422,18 @@ def test_markdown_scanner_totals_preserve_unknown_and_zero(tmp_path):
     content = write_markdown_report(report, tmp_path).read_text(encoding="utf-8")
     assert "code scanning Unknown, secret scanning 0" in content
     assert "GitHub coverage: 1/1 repos" in content
+    report.preflight_summary = {
+        "status": "blocked",
+        "checks": [{"summary": "Manual check retained"}],
+    }
+    prior = report.audits[0].security_posture["github"]
+    report.audits[0].security_posture["github"] = ["bad"]
+    content = write_markdown_report(report, tmp_path).read_text(encoding="utf-8")
+    assert "GitHub controls: Unknown" in content
+    assert "code scanning Unknown, secret scanning Unknown" in content
+    assert "Errors: Unknown | Warnings: Unknown" in content
+    assert "Manual check retained" in content
+    report.audits[0].security_posture["github"] = prior
     report.security_posture["provider_coverage"] = ["inconsistent"]
     content = write_markdown_report(report, tmp_path).read_text(encoding="utf-8")
     assert "GitHub coverage: Unknown/Unknown" in content
@@ -467,5 +479,171 @@ def test_fresh_and_saved_scorecard_require_a_measured_score(monkeypatch, value):
     label = "1" if valid else "Unknown"
     assert (
         f'Scorecard Coverage</div>\n          <div class="lens-score">{label}</div>'
+        in render([item], posture)
+    )
+
+
+@pytest.mark.parametrize("provider", ["github", "scorecard"])
+@pytest.mark.parametrize(
+    "summary",
+    [
+        None,
+        {},
+        {"available": False},
+        {"available": 1},
+        {"available": True, "provider_available": False},
+    ],
+)
+def test_disagreement_with_provider_summary_cannot_verify_saved_counts(
+    provider, summary
+):
+    item = audit(0, 0)
+    item.security_posture["scorecard"] = {"available": True, "score": 8}
+    item.security_posture["providers"] = {provider: {"available": True}}
+    original = build_portfolio_security_posture([item])
+    assert original["provider_coverage"][provider]["available_repos"] == 1
+    assert original["open_alerts"] == {"code_scanning": 0, "secret_scanning": 0}
+    item.security_posture["providers"][provider] = summary
+    fresh = build_portfolio_security_posture([item])
+    assert fresh["provider_coverage"][provider]["available_repos"] == 0
+    html = render([item], original)
+    label = "GitHub" if provider == "github" else "Scorecard"
+    assert (
+        f'{label} Coverage</div>\n          <div class="lens-score">Unknown</div>'
+        in html
+    )
+    if provider == "github":
+        assert fresh["open_alerts"] == {"code_scanning": None, "secret_scanning": None}
+        assert (
+            'Open Alerts</div>\n          <div class="lens-score">Unknown</div>' in html
+        )
+
+
+@pytest.mark.parametrize(
+    ("scanner", "row"),
+    [
+        *[
+            (kind, bad)
+            for kind in ("code_scanning", "secret_scanning")
+            for bad in (
+                {},
+                None,
+                {"number": True},
+                {"number": 0},
+                {"number": "1"},
+                {"number": 1, "state": "closed"},
+            )
+        ],
+        *[
+            ("code_scanning", {"number": 1, "rule": bad})
+            for bad in (
+                None,
+                [],
+                {},
+                {"severity": []},
+                {"severity": "unknown"},
+                {"id": {}, "severity": "high"},
+                {"security_severity_level": 1, "severity": "error"},
+            )
+        ],
+    ],
+)
+def test_bad_alert_is_not_an_observation(monkeypatch, scanner, row):
+    from github_repo_auditor.github_client import GitHubClient
+    from github_repo_auditor.security_intelligence import load_github_security
+
+    client = GitHubClient()
+
+    def fetch(url, params=None):
+        if url.endswith(scanner.replace("_", "-") + "/alerts"):
+            return [row]
+        return [] if url.endswith("/alerts") else {}
+
+    monkeypatch.setattr(client, "_fetch_json", fetch)
+    result = getattr(client, "get_" + scanner + "_alert_count")("example", "repo")
+    assert result["available"] is False and result["open_alerts"] is None
+    item = audit(0, 0)
+    item.metadata.full_name = "example/repo"
+    item.security_posture["github"] = load_github_security(item.metadata, client)
+    posture = build_portfolio_security_posture([item])
+    assert posture["open_alerts"][scanner] is None
+    assert (
+        'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
+        in render([item], posture)
+    )
+
+
+@pytest.mark.parametrize("extra", [{}, {"number": 1, "rule": {"severity": "high"}}])
+def test_partial_or_duplicate_page_preserves_warning_without_claiming_total(
+    monkeypatch, extra
+):
+    from github_repo_auditor.github_client import GitHubClient
+    from github_repo_auditor.security_intelligence import load_github_security
+
+    client = GitHubClient()
+
+    def fetch(url, params=None):
+        if url.endswith("/alerts"):
+            return [{"number": 1, "rule": {"severity": "high"}}, extra]
+        return {}
+
+    monkeypatch.setattr(client, "_fetch_json", fetch)
+    item = audit(0, 0)
+    item.metadata.full_name = "example/repo"
+    github = load_github_security(item.metadata, client)
+    assert github["code_scanning_high_alerts"] == 1
+    assert sum("at least 1 alert)" in line for line in github["evidence"]) == 2
+    item.security_posture["github"] = github
+    assert build_portfolio_security_posture([item])["open_alerts"] == {
+        "code_scanning": None,
+        "secret_scanning": None,
+    }
+
+
+def test_preflight_missing_counts_keep_diagnostics():
+    from github_repo_auditor.web_export import _preflight_section
+
+    summary = {"status": "blocked", "checks": [{"summary": "Manual check retained"}]}
+    html = _preflight_section({"preflight_summary": summary})
+    assert "Manual check retained" in html
+    assert (
+        "<strong>Errors:</strong> Unknown | <strong>Warnings:</strong> Unknown" in html
+    )
+    assert (
+        _preflight_section({"preflight_summary": {"warnings": 0, "blocking_errors": 0}})
+        == ""
+    )
+
+
+@pytest.mark.parametrize("count", [0, 1, 99])
+def test_real_client_shape_through_fresh_posture_to_html(monkeypatch, count):
+    from github_repo_auditor.github_client import GitHubClient
+    from github_repo_auditor.security_intelligence import build_security_posture
+
+    client = GitHubClient()
+
+    def fetch(url, params=None):
+        if url.endswith("/alerts"):
+            return [
+                {
+                    "number": i + 1,
+                    "state": "open",
+                    "rule": {"security_severity_level": None, "severity": "warning"},
+                }
+                for i in range(count)
+            ]
+        return {}
+
+    monkeypatch.setattr(client, "_fetch_json", fetch)
+    item = audit(0, 0)
+    item.metadata.full_name = "example/repo"
+    item.metadata.private = False
+    item.security_posture = build_security_posture(
+        item.metadata, [], github_client=client
+    )
+    posture = build_portfolio_security_posture([item])
+    assert posture["open_alerts"] == {"code_scanning": count, "secret_scanning": count}
+    assert (
+        f'Open Alerts</div>\n          <div class="lens-score">{count * 2}</div>'
         in render([item], posture)
     )

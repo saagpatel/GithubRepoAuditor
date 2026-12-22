@@ -7,6 +7,8 @@ from pathlib import Path
 
 from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.report_enrichment import (
+    preflight_diagnostics,
+    display_report_count,
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
     build_follow_through_escalation_status_label,
@@ -86,16 +88,6 @@ def _sanitize_for_json(obj: object) -> object:
     if isinstance(obj, list):
         return [_sanitize_for_json(v) for v in obj]
     return obj
-
-
-def _has_preflight_issues(preflight_summary: dict) -> bool:
-    return bool(
-        preflight_summary
-        and (
-            preflight_summary.get("blocking_errors")
-            or preflight_summary.get("warnings")
-        )
-    )
 
 
 # ── JSON Report ──────────────────────────────────────────────────────
@@ -272,15 +264,13 @@ def write_markdown_report(
     _w(f"| Schema version | {report.schema_version} |")
     _w("")
 
-    if _has_preflight_issues(report.preflight_summary):
+    diagnostics = preflight_diagnostics(report.preflight_summary)
+    if diagnostics is not None:
+        status, errors, warnings, checks = diagnostics
         _w("### Preflight Diagnostics")
         _w("")
-        _w(
-            f"- Status: **{report.preflight_summary.get('status', 'unknown')}** | "
-            f"Errors: {report.preflight_summary.get('blocking_errors', 0)} | "
-            f"Warnings: {report.preflight_summary.get('warnings', 0)}"
-        )
-        for check in (report.preflight_summary.get("checks") or [])[:5]:
+        _w(f"- Status: **{status}** | Errors: {errors} | Warnings: {warnings}")
+        for check in checks[:5]:
             _w(
                 f"- {check.get('summary', 'Issue detected')} ({check.get('category', 'setup')})"
             )
@@ -1815,9 +1805,6 @@ def write_markdown_report(
             saved_scanner_total,
         )
 
-        def count_label(value: int | None) -> str:
-            return "Unknown" if value is None else str(value)
-
         if provider_coverage:
 
             def coverage_label(provider: str) -> str:
@@ -1832,8 +1819,8 @@ def write_markdown_report(
             )
         if open_alerts:
             _w(
-                f"- Open alerts: code scanning {count_label(saved_scanner_total(report_dict, 'code_scanning'))}, "
-                f"secret scanning {count_label(saved_scanner_total(report_dict, 'secret_scanning'))}"
+                f"- Open alerts: code scanning {display_report_count(saved_scanner_total(report_dict, 'code_scanning'))}, "
+                f"secret scanning {display_report_count(saved_scanner_total(report_dict, 'secret_scanning'))}"
             )
         _w("")
 
@@ -2282,13 +2269,18 @@ def write_markdown_report(
                 f"Score: {audit.security_posture.get('score', 0):.2f} | "
                 f"Secrets: {audit.security_posture.get('secrets_found', 0)}"
             )
-            github = audit.security_posture.get("github", {})
-            if github:
-                _w(
-                    f"- GitHub controls: code scanning {github.get('code_scanning_status', 'unavailable')}, "
-                    f"secret scanning {github.get('secret_scanning_status', 'unavailable')}, "
-                    f"SBOM {github.get('sbom_status', 'unavailable')}"
-                )
+            if "github" in audit.security_posture:
+                from github_repo_auditor.portfolio_intelligence import verified_provider
+
+                github = verified_provider(audit.security_posture, "github")
+                if github is None:
+                    _w("- GitHub controls: Unknown")
+                else:
+                    _w(
+                        f"- GitHub controls: code scanning {github.get('code_scanning_status', 'unavailable')}, "
+                        f"secret scanning {github.get('secret_scanning_status', 'unavailable')}, "
+                        f"SBOM {github.get('sbom_status', 'unavailable')}"
+                    )
             recommendations = audit.security_posture.get("recommendations", [])
             if recommendations:
                 _w("- Governance preview:")

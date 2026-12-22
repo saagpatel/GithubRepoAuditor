@@ -32,6 +32,46 @@ EXPECTED_TREE_UNAVAILABLE_STATUSES = {404, 409, 410, 451}
 EXPECTED_CONTENT_UNAVAILABLE_STATUSES = {404}
 
 
+def _scanner_page(data: object, *, code: bool) -> tuple[list[dict], bool]:
+    """Retain distinct valid warnings, but never infer a total from a damaged page."""
+    if not isinstance(data, list):
+        return [], False
+    rows: dict[int, dict] = {}
+    for row in data:
+        if not isinstance(row, dict) or row.get("state", "open") != "open":
+            continue
+        number = row.get("number")
+        if type(number) is not int or number <= 0 or number in rows:
+            continue
+        if code:
+            rule = row.get("rule")
+            if not isinstance(rule, dict):
+                continue
+            if any(
+                value is not None and not isinstance(value, str)
+                for value in (
+                    rule.get("id"),
+                    rule.get("severity"),
+                    rule.get("security_severity_level"),
+                )
+            ):
+                continue
+            severity = rule.get("security_severity_level") or rule.get("severity")
+            if not severity or severity.lower() not in {
+                "critical",
+                "high",
+                "error",
+                "medium",
+                "low",
+                "warning",
+                "note",
+                "none",
+            }:
+                continue
+        rows[number] = row
+    return list(rows.values()), len(rows) == len(data) < 100
+
+
 class GitHubClientError(Exception):
     """Raised for non-recoverable GitHub API errors."""
 
@@ -414,19 +454,17 @@ class GitHubClient:
                 f"{API_BASE}/repos/{owner}/{repo}/secret-scanning/alerts",
                 {"state": "open", "per_page": "100"},
             )
-            # A full first page may have a successor. No complete count is
-            # established until the endpoint has been read to exhaustion.
-            if not isinstance(data, list) or not all(
-                isinstance(row, dict) for row in data
-            ):
+            alerts, complete = _scanner_page(data, code=False)
+            if not alerts and not complete:
                 return {"available": False, "http_status": 200, "open_alerts": None}
-            alerts = data
             return {
                 "available": True,
                 "http_status": 200,
-                "open_alerts": len(alerts) if len(alerts) < 100 else None,
+                "open_alerts": len(alerts) if complete else None,
                 "observed_alerts": len(alerts),
             }
+        except requests.exceptions.JSONDecodeError:
+            return {"available": False, "http_status": 200, "open_alerts": None}
         except requests.HTTPError as exc:
             status = self._http_error_status(exc)
             self._log_security_endpoint_error(
@@ -448,18 +486,14 @@ class GitHubClient:
                 f"{API_BASE}/repos/{owner}/{repo}/code-scanning/alerts",
                 {"state": "open", "per_page": "100"},
             )
-            # A full first page may have a successor. No complete count is
-            # established until the endpoint has been read to exhaustion.
-            if not isinstance(data, list) or not all(
-                isinstance(row, dict) for row in data
-            ):
+            alerts, complete = _scanner_page(data, code=True)
+            if not alerts and not complete:
                 return {"available": False, "http_status": 200, "open_alerts": None}
-            alerts = data
             severity_counts = {"critical": 0, "high": 0, "warning": 0, "note": 0}
             high_rule_counts: dict[str, int] = {}
             contextual_high = 0
             for alert in alerts:
-                rule = alert.get("rule", {}) if isinstance(alert, dict) else {}
+                rule = alert["rule"]
                 raw = (
                     rule.get("security_severity_level") or rule.get("severity") or ""
                 ).lower()
@@ -479,13 +513,15 @@ class GitHubClient:
             return {
                 "available": True,
                 "http_status": 200,
-                "open_alerts": len(alerts) if len(alerts) < 100 else None,
+                "open_alerts": len(alerts) if complete else None,
                 "observed_alerts": len(alerts),
                 **severity_counts,
                 "high_rule_counts": high_rule_counts,
                 "contextual_high": contextual_high,
                 "actionable_high": max(0, severity_counts["high"] - contextual_high),
             }
+        except requests.exceptions.JSONDecodeError:
+            return {"available": False, "http_status": 200, "open_alerts": None}
         except requests.HTTPError as exc:
             status = self._http_error_status(exc)
             self._log_security_endpoint_error(

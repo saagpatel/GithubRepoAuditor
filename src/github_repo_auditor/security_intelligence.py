@@ -190,14 +190,17 @@ def load_github_security(
         if not scan.get("available") or count is None:
             return status
         qualifier = "at least " if scan.get("open_alerts") is None else ""
-        return f"{status} ({qualifier}{count} alerts)"
+        noun = "alert" if count == 1 else "alerts"
+        return f"{status} ({qualifier}{count} {noun})"
 
     secret_scanning_status = "unavailable"
     if secret_scan.get("available") and secret_count:
         secret_scanning_status = "alerts-open"
     elif secret_scan.get("available"):
         secret_scanning_status = "enabled"
-    elif analysis.get("secret_scanning", {}).get("status"):
+    elif isinstance(analysis.get("secret_scanning"), dict) and analysis[
+        "secret_scanning"
+    ].get("status"):
         secret_scanning_status = analysis["secret_scanning"]["status"]
 
     code_scanning_status = "unavailable"
