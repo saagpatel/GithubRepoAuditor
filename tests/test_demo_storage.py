@@ -442,13 +442,18 @@ def test_same_timestamp_rewrite_requires_readback_on_use(
 def test_interruption_after_seal_leaves_artifacts_without_marker(
     tmp_path, synthetic_mount
 ):
-    with pytest.raises(RuntimeError, match="stop"):
+    def interrupted_generation():
         with demo_storage.open_demo_run(tmp_path) as run:
-            data = run.write("payload", b"original")
-            marker = run.complete()
+            run.write("payload", b"original")
+            run.complete()
             raise RuntimeError("stop")
-    assert not marker.exists()
-    assert data.read_bytes() == b"original"
+
+    with pytest.raises(RuntimeError, match="stop"):
+        interrupted_generation()
+    (directory,) = (tmp_path / "output/demo-runs").iterdir()
+    (artifact,) = directory.iterdir()
+    assert artifact.name == "payload"
+    assert artifact.read_bytes() == b"original"
 
 
 def test_exclusive_commit_preserves_unexpected_marker(
