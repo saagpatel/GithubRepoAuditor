@@ -514,6 +514,7 @@ def build_repo_detail_sheet(
     ws["A4"] = "Select Repo"
     ws["A4"].font = subheader_font
     ws["B4"] = default_repo
+    ws["B4"].data_type = "s"
     if content["validation_formula"]:
         dv = DataValidation(
             type="list",
