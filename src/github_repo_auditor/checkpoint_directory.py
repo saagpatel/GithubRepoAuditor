@@ -204,6 +204,9 @@ class _CheckpointDirectory:
             raise ValueError("Expected a boolean resume flag.")
         self._output_dir, self._run_id, self._resume = output_dir, run_id, resume
         self._disposed = False
+        self._state = "new"
+        self._entry_unwound = True
+        self._acquire_unwound = False
         self._disposal_uncertain = False
         self._verification_uncertain = False
         self._creation_pid = os.getpid()
@@ -251,6 +254,13 @@ class _CheckpointDirectory:
         self._check_candidate()
         self._verification_uncertain = previous
 
+    def _verify_entry_ancestors(self, ancestors: list[tuple[str, int]]) -> None:
+        # Named verification can open a temporary Linux descriptor.
+        previous = self._verification_uncertain
+        self._verification_uncertain = True
+        _verify_ancestors(ancestors)
+        self._verification_uncertain = previous
+
     def _check_candidate(self) -> None:
         # Session revocation may run after the entering task has returned.
         # Caller operations check ownership in verify() before reaching here.
@@ -273,17 +283,23 @@ class _CheckpointDirectory:
     def _acquire(
         self, output: Path, ancestors: list[tuple[str, int]]
     ) -> Iterator[bool]:
-        parent = ancestors[-1][1]
-        _trusted_directory(parent, output, parent=True)
-        _require_no_linux_acls(parent)
-        _verify_ancestors(ancestors)
-        # Serialize creation until the verified run lock is held. Scope
-        # the run descriptor explicitly through lock release and readback.
-        with ExitStack() as acquisition:
-            if not acquisition.enter_context(_lock_run(parent)):
+        self._acquire_unwound = False
+        acquisition, run = ExitStack(), ExitStack()
+        certain = True
+        try:
+            parent = ancestors[-1][1]
+            _trusted_directory(parent, output, parent=True)
+            _require_no_linux_acls(parent)
+            self._verify_entry_ancestors(ancestors)
+            # An interrupted context entry may have acquired a resource
+            # without returning it. Never infer a clean unwind in that case.
+            certain = False
+            admitted = acquisition.enter_context(_lock_run(parent))
+            certain = True
+            if not admitted:
                 yield False
                 return
-            _verify_ancestors(ancestors)
+            self._verify_entry_ancestors(ancestors)
             _trusted_directory(parent, output, parent=True)
             _require_no_linux_acls(parent)
             name = "checkpoint-" + self._run_id
@@ -292,20 +308,39 @@ class _CheckpointDirectory:
                 os.mkdir(name, 0o700, dir_fd=parent)
                 created = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 os.fsync(parent)
+            else:
+                # Reject a missing or non-directory target before attempting
+                # an open. A later interrupted open is still uncertain.
+                created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISDIR(created.st_mode):
+                    raise NotADirectoryError("Checkpoint target is not a directory.")
             _verify_ancestors(ancestors)
-            with _pin_run(name, parent) as directory:
-                if created is not None and not os.path.samestat(
-                    created, os.fstat(directory)
-                ):
-                    raise OSError("New checkpoint directory changed.")
-                self._path = output / name
-                self._ancestors, self._descriptor = ancestors, directory
+            certain = False
+            directory = run.enter_context(_pin_run(name, parent))
+            certain = True
+            if created is not None and not os.path.samestat(
+                created, os.fstat(directory)
+            ):
+                raise OSError("New checkpoint directory changed.")
+            self._path = output / name
+            self._ancestors, self._descriptor = ancestors, directory
+            self._verify_candidate()
+            certain = False
+            admitted = run.enter_context(_lock_run(directory))
+            certain = True
+            if admitted:
                 self._verify_candidate()
-                with _lock_run(directory) as admitted:
-                    if admitted:
-                        self._verify_candidate()
-                        acquisition.close()
-                    yield admitted
+                certain = False
+                acquisition.close()
+                certain = True
+            yield admitted
+        finally:
+            try:
+                run.close()
+            finally:
+                acquisition.close()
+            if certain:
+                self._acquire_unwound = True
 
     @contextmanager
     def _open(self):
@@ -317,10 +352,29 @@ class _CheckpointDirectory:
             raise ValueError(
                 "Checkpoint output directory must be canonical and unlinked."
             )
-        with (
-            _pin_output(output) as ancestors,
-            self._acquire(output, ancestors) as admitted,
-        ):
+        # This is only a preflight. Descriptor-based checks still establish
+        # authority after opening, and a racing open failure remains uncertain.
+        options = {}
+        if os.access in os.supports_effective_ids:
+            options["effective_ids"] = True
+        elif os.getuid() != os.geteuid() or os.getgid() != os.getegid():
+            raise OSError("Cannot verify effective checkpoint directory access.")
+        for component in (*reversed(output.parents), output):
+            access = os.X_OK | (os.R_OK if component == output else 0)
+            if not os.access(component, access, **options):
+                raise PermissionError("Checkpoint output directory is inaccessible.")
+        # The stack is closed explicitly so that a body exception can be
+        # distinguished from a failed disposal. A failed context entry remains
+        # uncertain because its internal acquisition may have been interrupted.
+        stack = ExitStack()
+        self._entry_unwound = False
+        entered = False
+        pin_entered = False
+        try:
+            ancestors = stack.enter_context(_pin_output(output))
+            pin_entered = True
+            admitted = stack.enter_context(self._acquire(output, ancestors))
+            entered = True
             if admitted:
                 self._locked = True
                 try:
@@ -335,6 +389,10 @@ class _CheckpointDirectory:
                 finally:
                     self._locked = False
                 return
+        finally:
+            stack.close()
+            if entered or (pin_entered and self._acquire_unwound):
+                self._entry_unwound = True
 
         # Only clean contention reaches here. Both the acquisition and
         # directory stacks have unwound successfully. Any exception instead
@@ -351,36 +409,45 @@ class _CheckpointDirectory:
         if not self._claim_lock.acquire(blocking=False):
             raise OSError("Checkpoint directory context cannot be reused.")
         try:
-            if self._context is not None or self._owner is not None:
+            if self._state != "new":
                 raise OSError("Checkpoint directory context cannot be reused.")
+            self._state = "entering"
             self._owner = _owner()
             context = self._open()
             self._context = context
         finally:
             self._claim_lock.release()
-        # An interrupt can arrive after the generator yields a locked
-        # directory but before __enter__ returns. Keep the context reachable
-        # and deny access until the handoff has definitely completed.
+        # An interrupt can arrive after the generator yields but before the
+        # handoff. Keep the context bound and reject reentrant exit throughout.
         self._disposal_uncertain = True
         _bind_checkpoint_directory(self)
         try:
             result = context.__enter__()
-        except BlockingIOError:
-            # _open clears these fields only after clean contention unwinds
-            # every context. Other failures retain the bound evidence.
-            if not self._disposal_uncertain and not self._verification_uncertain:
+        finally:
+            if self._entry_unwound and not self._verification_uncertain:
+                self._context = None
+                self._descriptor = None
+                self._disposal_uncertain = False
+                self._state = "closed"
                 _forget_checkpoint_directory(self)
-            raise
         self._disposal_uncertain = False
+        self._state = "active"
         return result
 
     def _revoke(self):
         # Session cleanup may run outside the task that entered the context.
         # Close the actual context, never a saved descriptor number.
-        if self._disposal_uncertain:
+        if self._state == "entering" and self._entry_unwound:
+            self._context = None
+            self._descriptor = None
+            self._disposal_uncertain = False
+            self._state = "closed"
+        if self._disposal_uncertain or self._state in ("entering", "closing"):
             raise OSError("Checkpoint context disposal was interrupted.")
-        if self._context is not None:
+        if self._state == "active":
+            self._state = "closing"
             self._close(None, None, None)
+            self._state = "closed"
             self._disposed = True
         if self._verification_uncertain:
             raise OSError("Checkpoint verification disposal was interrupted.")
@@ -392,9 +459,16 @@ class _CheckpointDirectory:
         if self._owner is not None and owner[0] != self._owner[0]:
             # The child must leave the parent's shared flock and fd untouched.
             return False
-        if self._disposal_uncertain or self._owner != owner or self._context is None:
+        if (
+            self._state != "active"
+            or self._disposal_uncertain
+            or self._owner != owner
+            or self._context is None
+        ):
             raise OSError("Checkpoint directory belongs to another writer.")
+        self._state = "closing"
         result = self._close(exc_type, exc_value, traceback)
+        self._state = "closed"
         if not self._disposal_uncertain and not self._verification_uncertain:
             _forget_checkpoint_directory(self)
         return result
@@ -429,6 +503,7 @@ def _forget_checkpoint_directory(directory: object) -> None:
     _require_checkpoint_worker()
     if (
         directory._owner != _owner()
+        or directory._state != "closed"
         or directory._context is not None
         or directory._descriptor is not None
         or directory._locked
@@ -444,11 +519,17 @@ def _forget_checkpoint_directory(directory: object) -> None:
 
 
 def _dispose_checkpoint_directories() -> None:
-    # Only concrete, already-held contexts are registered. ExitStack attempts
-    # every revocation even when one fails. The worker exits 74 on failure.
-    with ExitStack() as disposal:
-        for directory in session._directories:
-            disposal.callback(_CheckpointDirectory._revoke, directory)
+    # Do not allocate a second registry of callbacks before closing resources.
+    # Retain the first failure until every held directory has been attempted.
+    failure = None
+    for directory in reversed(session._directories):
+        try:
+            _CheckpointDirectory._revoke(directory)
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+    if failure is not None:
+        raise failure
     session._directories.clear()
 
 

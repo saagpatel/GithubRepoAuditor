@@ -866,10 +866,15 @@ def serve():
             raise AssertionError("access after interrupted entry")
         leaked.callback(lambda: keep)
     if mode == "registration":
-        # All closers must already belong to the worker before serve returns.
-        def too_late(*args, **kwargs):
-            raise KeyboardInterrupt
-        ExitStack.callback = too_late
+        # Disposal must not depend on callback registration.
+        def no_callbacks(*args, **kwargs):
+            raise AssertionError("unexpected callback registration")
+        ExitStack.callback = no_callbacks
+        revoke = d._CheckpointDirectory._revoke
+        def checked_revoke(directory):
+            print("close-" + directory.run_id, flush=True)
+            revoke(directory)
+        d._CheckpointDirectory._revoke = checked_revoke
     if mode == "drain":
         original = d._verify_ancestors
         def interrupted(chain):
@@ -978,9 +983,11 @@ def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
             }
             if interrupted_monitor:
                 expect(mode)
+            if mode == "registration":
+                expect("close-two")
+                expect("close-one")
             failed_closed = interrupted_monitor or mode in {
                 "drain",
-                "registration",
                 "rebound",
                 "dispose",
                 "entry",
@@ -1068,6 +1075,105 @@ def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         os.close(fd)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["release", "missing", "existing", "resume-missing", "denied", "revocations"],
+)
+@requires_supported_worker
+def test_directory_entry_and_disposal_contract(tmp_path, case):
+    script = textwrap.dedent("""
+        import os, sys, signal
+        from pathlib import Path
+        from types import SimpleNamespace
+        from github_repo_auditor import checkpoint_directory as d, checkpoint_worker as w
+        from github_repo_auditor import linux_publication_mount as lm, report_exports as re
+        re.require_linux_mount = lambda *a, **kw: None
+        lm.require_linux_mount = lambda *a, **kw: None
+        lm._query_mount = lambda fd: SimpleNamespace(unique_id=1)
+        root, case = Path(sys.argv[1]), sys.argv[2]
+        def serve():
+            if case == "release":
+                target = d._open_checkpoint_directory(root, "one", resume=False)
+                lock = target._claim_lock
+                seen = []
+                class ObservedLock:
+                    def acquire(self, **kw):
+                        return lock.acquire(**kw)
+                    def release(self):
+                        lock.release()
+                        try:
+                            target.__exit__(None, None, None)
+                        except OSError:
+                            seen.append("rejected")
+                        else:
+                            raise AssertionError("reentrant exit accepted")
+                        assert not (root / "checkpoint-one").exists()
+                target._claim_lock = ObservedLock()
+                mkdir = os.mkdir
+                def checked_mkdir(name, *args, **kw):
+                    assert any(item is target for item in d.session._directories)
+                    seen.append("mkdir")
+                    return mkdir(name, *args, **kw)
+                os.mkdir = checked_mkdir
+                with target:
+                    assert seen == ["rejected", "mkdir"]
+            elif case in ("missing", "existing", "resume-missing", "denied"):
+                output = root / "missing" if case == "missing" else root
+                if case == "existing":
+                    (root / "checkpoint-one").mkdir(mode=0o700)
+                access = os.access
+                if case == "denied":
+                    # Preserve the capability-set membership check.
+                    def denied(path, mode, **kw):
+                        return False if path == root else access(path, mode, **kw)
+                    os.access = denied
+                try:
+                    with d._open_checkpoint_directory(
+                        output, "one", resume=case == "resume-missing"
+                    ):
+                        raise AssertionError("invalid entry accepted")
+                except (FileNotFoundError, FileExistsError, PermissionError):
+                    pass
+                finally:
+                    os.access = access
+                assert not d.session._directories
+            else:
+                for name in ("one", "two", "three"):
+                    d._open_checkpoint_directory(root, name, resume=False).__enter__()
+                revoke = d._CheckpointDirectory._revoke
+                def checked(directory):
+                    print("attempt-" + directory.run_id, flush=True)
+                    if directory.run_id == "two":
+                        raise KeyboardInterrupt
+                    revoke(directory)
+                    print("closed-" + directory.run_id, flush=True)
+                d._CheckpointDirectory._revoke = checked
+            return 42
+        assert w._run_checkpoint_worker(serve, parent_pid=os.getppid()) == 42
+        assert not d.session._directories
+        print("returned", flush=True)
+    """)
+    result = subprocess.run(
+        [sys.executable, *_GIL_ARGS, "-I", "-B", "-c", script, str(tmp_path), case],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if case == "revocations":
+        assert result.returncode == 74, result.stderr
+        assert result.stdout.splitlines() == [
+            "attempt-three",
+            "closed-three",
+            "attempt-two",
+            "attempt-one",
+            "closed-one",
+        ]
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "returned"
 
 
 @pytest.mark.parametrize("case", ["exception", "contention", "task", "signal"])
