@@ -1161,14 +1161,19 @@ def build_parser() -> argparse.ArgumentParser:
         dest="sbom_source",
         help=(
             "Dependency count source.  'lockfile' (default) uses local manifest parsing. "
-            "'github' fetches the SPDX SBOM from GitHub's dependency graph API, "
-            "which catches transitive deps and works without a clone."
+            "'github' uses generated GitHub SBOMs only with "
+            "--allow-github-sbom-generation; unavailable results fall back to lockfiles. "
+            "Offline and dry-run modes suppress generation."
         ),
     )
     parser.add_argument(
         "--allow-github-sbom-generation",
         action="store_true",
-        help="Explicitly allow GitHub to generate SBOM reports for audited repositories",
+        help=(
+            "Allow GitHub to generate SBOM reports for audited repositories. "
+            "GitHub may retain generated reports for up to one week. "
+            "Suppressed in offline and dry-run modes."
+        ),
     )
     parser.add_argument(
         "--security-offline",

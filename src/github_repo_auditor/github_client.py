@@ -13,7 +13,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
 from github_repo_auditor.cache import ResponseCache
-from github_repo_auditor.github_sbom import generate_sbom
+from github_repo_auditor.github_sbom import generate_sbom, valid_repository_components
 from github_repo_auditor.http_link_header import next_link_from_header
 from github_repo_auditor.models import RepoMetadata
 
@@ -498,7 +498,9 @@ class GitHubClient:
             }
 
     def _generated_sbom(self, owner: str, repo: str) -> dict:
-        if getattr(self, "_allow_github_sbom_generation", False) is not True:
+        if getattr(
+            self, "_allow_github_sbom_generation", False
+        ) is not True or not valid_repository_components(owner, repo):
             return {
                 "available": False,
                 "http_status": None,

@@ -345,7 +345,7 @@ def test_download_and_api_use_distinct_nonredirecting_sessions(monkeypatch):
     api = MagicMock()
     download = MagicMock()
     factory = MagicMock(side_effect=[api, download])
-    monkeypatch.setattr(github_sbom.requests, "Session", factory)
+    monkeypatch.setattr(github_sbom, "_new_session", factory)
     api.__enter__.return_value = api
     download.__enter__.return_value = download
     api_response = api.get.return_value.__enter__.return_value
@@ -357,7 +357,6 @@ def test_download_and_api_use_distinct_nonredirecting_sessions(monkeypatch):
     dl_response.iter_content.return_value = [b"data"]
     assert github_sbom._api_get(REPORT, "test-token")[0] == 302
     assert github_sbom._download(DOWNLOAD) == b"data"
-    assert api.trust_env is False and download.trust_env is False
     assert api.get.call_args.kwargs["headers"]["Authorization"] == "token test-token"
     assert "headers" not in download.get.call_args.kwargs
     assert api.get.call_args.kwargs["allow_redirects"] is False
@@ -395,3 +394,133 @@ def test_unicode_identity_confusables_are_rejected():
         github_sbom._parse_document(
             json.dumps(document("owner/repoſ")).encode(), "owner", "repos"
         )
+
+
+def test_real_requests_redirect_handling_never_reads_redirect_body(monkeypatch):
+    from requests.adapters import BaseAdapter
+    from requests.structures import CaseInsensitiveDict
+
+    class Unreadable:
+        def stream(self, *args, **kwargs):
+            pytest.fail("redirect body was consumed")
+
+        def close(self):
+            pass
+
+        def release_conn(self):
+            pass
+
+    class RedirectAdapter(BaseAdapter):
+        def send(self, request, **kwargs):
+            response = requests.Response()
+            response.status_code = 302
+            response.headers = CaseInsensitiveDict({"Location": DOWNLOAD})
+            response.raw = Unreadable()
+            response.request = request
+            response.url = request.url
+            return response
+
+        def close(self):
+            pass
+
+    real_factory = github_sbom._new_session
+    sessions = []
+
+    def factory():
+        session = real_factory()
+        assert not session.trust_env
+        assert session.headers["Accept-Encoding"] == "identity"
+        session.mount("https://", RedirectAdapter())
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(github_sbom, "_new_session", factory)
+    assert github_sbom._api_get(REPORT, "test-token")[0] == 302
+    with pytest.raises(ValueError, match="download unavailable"):
+        github_sbom._download(DOWNLOAD)
+    assert len(sessions) == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"spdxVersion": []},
+        {"spdxVersion": None},
+        {"documentNamespace": ""},
+        {"documentNamespace": "https://"},
+        {"documentNamespace": "https://user@example.com/path"},
+        {
+            "creationInfo": {
+                "created": "2026-02-30T00:00:00Z",
+                "creators": ["Tool: test"],
+            }
+        },
+        {"creationInfo": {"created": "yesterday", "creators": ["Tool: test"]}},
+        {"packages": [{"name": "x", "versionInfo": " "}]},
+        {"packages": [{"name": "x", "versionInfo": 1}]},
+        {"packages": [{"name": "x", "versionInfo": "1\n2"}]},
+        {
+            "packages": [
+                {
+                    "name": "x",
+                    "externalRefs": [
+                        {"referenceType": "other", "referenceLocator": "pkg:npm/x"}
+                    ],
+                }
+            ]
+        },
+        {
+            "packages": [
+                {
+                    "name": "x",
+                    "externalRefs": [
+                        {
+                            "referenceType": "purl",
+                            "referenceLocator": "pkg:npm/x",
+                            "referenceCategory": "OTHER",
+                        }
+                    ],
+                }
+            ]
+        },
+        {
+            "packages": [
+                {
+                    "name": "x",
+                    "externalRefs": [
+                        {"referenceType": "purl", "referenceLocator": "pkg:npm/x"},
+                        {"referenceType": "purl", "referenceLocator": "pkg:npm/y"},
+                    ],
+                }
+            ]
+        },
+        {"packages": [{"name": "x", "externalRefs": [{"referenceType": "purl"}]}]},
+    ],
+)
+def test_invalid_spdx_fields_are_rejected(change):
+    with pytest.raises(ValueError):
+        github_sbom._parse_document(
+            json.dumps({**document(), **change}).encode(), "owner", "repo"
+        )
+
+
+def test_encoded_body_and_http_diagnostics_fail_closed(monkeypatch):
+    from types import SimpleNamespace
+
+    response = SimpleNamespace(headers={"Content-Encoding": "gzip"})
+    with pytest.raises(ValueError, match="encoding"):
+        github_sbom._bounded_body(response, 100)
+    monkeypatch.setenv("SSLKEYLOGFILE", "synthetic-test-only")
+    with pytest.raises(ValueError, match="diagnostics"):
+        github_sbom._new_session()
+
+
+def test_unicode_identity_cannot_hit_cached_result():
+    with patch(
+        "github_repo_auditor.github_client.generate_sbom",
+        return_value={"available": True, "packages": [], "package_count": 0},
+    ) as generate:
+        client = GitHubClient(allow_github_sbom_generation=True)
+        assert client.get_dependency_sbom("k", "repo")["available"]
+        assert not client.get_dependency_sbom("K", "repo")["available"]
+        generate.assert_called_once_with("k", "repo", None)
