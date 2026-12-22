@@ -820,7 +820,18 @@ def build_executive_sheet_content(
         )
         or "Start with the top review queue item, then protect the current profile leaders."
     )
-    preflight = data.get("preflight_summary") or {}
+    from github_repo_auditor.report_enrichment import preflight_diagnostics
+
+    diagnostics = preflight_diagnostics(data.get("preflight_summary"))
+    preflight = (
+        {
+            "status": diagnostics[0],
+            "blocking_errors": diagnostics[1],
+            "warnings": diagnostics[2],
+        }
+        if diagnostics is not None
+        else {}
+    )
     return {
         "leaders": leaders,
         "critical_repos": critical_repos,
@@ -859,10 +870,7 @@ def build_executive_sheet_content(
             excel_mode=excel_mode,
         ),
         "preflight_rows": build_executive_preflight_rows(preflight),
-        "show_preflight": bool(
-            preflight
-            and (preflight.get("blocking_errors", 0) or preflight.get("warnings", 0))
-        ),
+        "show_preflight": bool(preflight),
     }
 
 

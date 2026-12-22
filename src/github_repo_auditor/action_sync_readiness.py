@@ -33,7 +33,15 @@ QUEUE_CAMPAIGN_PRIORITY = [
 
 
 def _preflight_checks(report_data: dict[str, Any]) -> list[dict[str, Any]]:
-    return list((report_data.get("preflight_summary") or {}).get("checks") or [])
+    summary = report_data.get("preflight_summary")
+    if not isinstance(summary, dict):
+        return []
+    checks = summary.get("checks")
+    return (
+        [check for check in checks if isinstance(check, dict)]
+        if isinstance(checks, list)
+        else []
+    )
 
 
 def _has_blocking_check(report_data: dict[str, Any], keywords: tuple[str, ...]) -> bool:

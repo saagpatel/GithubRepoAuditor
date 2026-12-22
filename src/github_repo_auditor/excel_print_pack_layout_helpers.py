@@ -293,7 +293,18 @@ def build_print_pack_page2_content(
     summarize_top_issue_families,
 ) -> dict[str, Any]:
     governance_summary = data.get("governance_summary", {}) or {}
-    preflight = data.get("preflight_summary") or {}
+    from github_repo_auditor.report_enrichment import preflight_diagnostics
+
+    diagnostics = preflight_diagnostics(data.get("preflight_summary"))
+    preflight = (
+        {
+            "status": diagnostics[0],
+            "blocking_errors": diagnostics[1],
+            "warnings": diagnostics[2],
+        }
+        if diagnostics is not None
+        else {}
+    )
     return {
         "change_rows": [
             [label, count]
@@ -328,10 +339,7 @@ def build_print_pack_page2_content(
             ("Repo Changes", len(diff_data.get("repo_changes", []) or [])),
         ],
         "preflight_rows": []
-        if not (
-            preflight
-            and (preflight.get("blocking_errors", 0) or preflight.get("warnings", 0))
-        )
+        if not (preflight)
         else [
             ("Status", preflight.get("status", "unknown")),
             ("Errors", preflight.get("blocking_errors", 0)),

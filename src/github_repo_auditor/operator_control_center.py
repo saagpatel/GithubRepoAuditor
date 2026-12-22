@@ -216,7 +216,14 @@ def build_operator_snapshot(
     age_reference = _parse_report_datetime(
         report_data.get("generated_at")
     ) or datetime.now(timezone.utc)
-    preflight = report_data.get("preflight_summary") or {}
+    raw_preflight = report_data.get("preflight_summary")
+    preflight = raw_preflight if isinstance(raw_preflight, dict) else {}
+    raw_checks = preflight.get("checks")
+    checks = (
+        [check for check in raw_checks if isinstance(check, dict)]
+        if isinstance(raw_checks, list)
+        else []
+    )
     review_summary = report_data.get("review_summary") or {}
     review_targets = report_data.get("review_targets") or []
     managed_state_drift = report_data.get("managed_state_drift") or []
@@ -229,7 +236,7 @@ def build_operator_snapshot(
     writeback_preview = report_data.get("writeback_preview") or {}
     rollback_preview = report_data.get("rollback_preview") or {}
 
-    for check in preflight.get("checks") or []:
+    for check in checks:
         status = check.get("status", check.get("severity", "warning"))
         if status != "error":
             continue
@@ -590,10 +597,15 @@ def build_operator_snapshot(
         report_data.get("username", ""),
         limit=HISTORY_WINDOW_RUNS - 1,
     )
+    def preflight_count(key: str) -> int | None:
+        value = preflight.get(key)
+        return value if type(value) is int and value >= 0 else None
+
+    status = preflight.get("status")
     setup_health = {
-        "status": preflight.get("status", "unknown"),
-        "blocking_errors": preflight.get("blocking_errors", 0),
-        "warnings": preflight.get("warnings", 0),
+        "status": status if isinstance(status, str) else "unknown",
+        "blocking_errors": preflight_count("blocking_errors"),
+        "warnings": preflight_count("warnings"),
     }
     counts = {
         lane: sum(1 for item in queue if item["lane"] == lane) for lane in LANE_ORDER
