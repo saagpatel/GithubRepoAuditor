@@ -920,9 +920,7 @@ def _lens_summary_section(report_data: dict) -> str:
     </div>"""
 
 
-def _combined_open_alerts(
-    alerts: object, coverage: dict, audits: object, report: dict
-) -> str:
+def _combined_open_alerts(report: dict) -> str:
     """Display totals only when both saved scanner aggregates are verified."""
     from github_repo_auditor.portfolio_intelligence import saved_scanner_total
 
@@ -936,10 +934,6 @@ def _security_overview_section(report_data: dict) -> str:
     posture = report_data.get("security_posture")
     if not isinstance(posture, dict) or not posture:
         return ""
-    coverage = posture.get("provider_coverage")
-    if not isinstance(coverage, dict):
-        coverage = {}
-    alerts = posture.get("open_alerts")
 
     def available_count(provider: str) -> str:
         from github_repo_auditor.portfolio_intelligence import saved_provider_coverage
@@ -971,7 +965,7 @@ def _security_overview_section(report_data: dict) -> str:
         </div>
         <div class="lens-card">
           <div class="kpi-label">Open Alerts</div>
-          <div class="lens-score">{_combined_open_alerts(alerts, coverage, report_data.get("audits"), report_data)}</div>
+          <div class="lens-score">{_combined_open_alerts(report_data)}</div>
           <div class="lens-text">Combined code and secret scanning alerts.</div>
         </div>
       </div>

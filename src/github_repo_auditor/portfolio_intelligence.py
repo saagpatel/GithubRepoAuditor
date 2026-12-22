@@ -4,7 +4,10 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
 from github_repo_auditor.models import AnalyzerResult, RepoAudit, RepoMetadata
-from github_repo_auditor.security_intelligence import build_security_governance_preview
+from github_repo_auditor.security_intelligence import (
+    build_security_governance_preview,
+    valid_scorecard_score,
+)
 
 REPORT_SCHEMA_VERSION = "3.7"
 
@@ -645,6 +648,8 @@ def scorecard_provider_available(provider: object) -> bool:
     return (
         isinstance(provider, dict)
         and provider.get("available") is True
+        and provider.get("enabled", True) is True
+        and valid_scorecard_score(provider.get("score"))
         and (
             "provider_available" not in provider
             or provider["provider_available"] is True

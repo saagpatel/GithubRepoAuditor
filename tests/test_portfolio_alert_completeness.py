@@ -433,11 +433,39 @@ def test_scorecard_alias_disagreement_is_not_covered():
     item.security_posture["scorecard"] = {
         "available": True,
         "provider_available": False,
+        "score": 8,
     }
     posture = build_portfolio_security_posture([item])
     assert posture["provider_coverage"]["scorecard"]["available_repos"] == 0
     posture["provider_coverage"]["scorecard"]["available_repos"] = 1
     assert (
         'Scorecard Coverage</div>\n          <div class="lens-score">Unknown</div>'
+        in render([item], posture)
+    )
+
+
+@pytest.mark.parametrize(
+    "value", [None, True, "9", -1, 11, float("inf"), float("nan"), 0, 8.5, 10]
+)
+def test_fresh_and_saved_scorecard_require_a_measured_score(monkeypatch, value):
+    from github_repo_auditor import security_intelligence as source
+
+    response = SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"score": value}
+    )
+    monkeypatch.setattr(source.requests, "get", lambda *args, **kwargs: response)
+    result = source.load_scorecard_security(
+        SimpleNamespace(private=False, full_name="example/project")
+    )
+    valid = type(value) in (int, float) and 0 <= value <= 10
+    assert result["available"] is valid
+    item = audit(0, 0)
+    item.security_posture["scorecard"] = {"available": True, "score": value}
+    posture = build_portfolio_security_posture([item])
+    assert posture["provider_coverage"]["scorecard"]["available_repos"] == int(valid)
+    posture["provider_coverage"]["scorecard"]["available_repos"] = 1
+    label = "1" if valid else "Unknown"
+    assert (
+        f'Scorecard Coverage</div>\n          <div class="lens-score">{label}</div>'
         in render([item], posture)
     )
