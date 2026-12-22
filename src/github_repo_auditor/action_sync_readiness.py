@@ -44,6 +44,62 @@ def _preflight_checks(report_data: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
+def _preflight_evidence_readable(report_data: dict[str, Any]) -> bool:
+    """Reject malformed or contradictory saved evidence before recommending sync."""
+    if "preflight_summary" not in report_data:
+        return True
+    summary = report_data["preflight_summary"]
+    if not isinstance(summary, dict):
+        return False
+    if not summary:
+        return True
+    checks = summary.get("checks")
+    if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
+        return False
+    counts = {"error": 0, "warning": 0}
+    for check in checks:
+        status = check.get("status", check.get("severity"))
+        if not isinstance(status, str) or status.lower() not in (
+            "ok",
+            "info",
+            "warning",
+            "error",
+        ):
+            return False
+        fields = ("key", "category", "summary", "details")
+        if any(key in check and not isinstance(check[key], str) for key in fields):
+            return False
+        if status.lower() == "error" and not any(
+            check.get(key, "").strip() for key in fields
+        ):
+            return False
+        if status.lower() in counts:
+            counts[status.lower()] += 1
+    for key, status in (("blocking_errors", "error"), ("warnings", "warning")):
+        if key in summary:
+            value = summary[key]
+            if type(value) is not int or value < 0 or value != counts[status]:
+                return False
+    status = summary.get("status")
+    if status is not None:
+        if not isinstance(status, str) or status.lower() not in (
+            "ok",
+            "ready",
+            "warning",
+            "error",
+            "blocked",
+        ):
+            return False
+        status = status.lower()
+        if status in ("error", "blocked") and not counts["error"]:
+            return False
+        if status in ("ok", "ready") and (counts["error"] or counts["warning"]):
+            return False
+        if status == "warning" and (not counts["warning"] or counts["error"]):
+            return False
+    return True
+
+
 def _has_blocking_check(report_data: dict[str, Any], keywords: tuple[str, ...]) -> bool:
     for check in _preflight_checks(report_data):
         status = str(check.get("status") or check.get("severity") or "").lower()
@@ -59,11 +115,15 @@ def _has_blocking_check(report_data: dict[str, Any], keywords: tuple[str, ...]) 
 
 
 def _github_ready(report_data: dict[str, Any]) -> bool:
-    return not _has_blocking_check(report_data, ("github", "writeback"))
+    return _preflight_evidence_readable(report_data) and not _has_blocking_check(
+        report_data, ("github", "writeback")
+    )
 
 
 def _notion_ready(report_data: dict[str, Any]) -> bool:
-    return not _has_blocking_check(report_data, ("notion",))
+    return _preflight_evidence_readable(report_data) and not _has_blocking_check(
+        report_data, ("notion",)
+    )
 
 
 def _github_projects_ready(report_data: dict[str, Any]) -> bool:
@@ -150,6 +210,8 @@ def _top_repos(actions: list[dict[str, Any]]) -> list[str]:
 def _blocking_reason(
     report_data: dict[str, Any], campaign_type: str, recommended_target: str
 ) -> str:
+    if not _preflight_evidence_readable(report_data):
+        return "Saved preflight evidence is incomplete or contradictory. Review it before syncing outward."
     if recommended_target == "none":
         return "Writeback prerequisites are missing, so this campaign should stay local until target access is healthy."
     if campaign_type == "security-review" and not _governance_ready(
