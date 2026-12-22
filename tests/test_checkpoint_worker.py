@@ -30,105 +30,87 @@ def _run(tmp_path, script, *args, timeout=15):
 
 
 @requires_supported_worker
-def test_public_multiprocessing_constructors_reject_before_allocation(tmp_path):
+@pytest.mark.parametrize(
+    "adapter", ["fork", "terminal", "transfer", "spawn", "resources"]
+)
+def test_preloaded_adapters_cannot_enter_service(tmp_path, adapter):
     result = _run(
         tmp_path,
         """
-        import multiprocessing as mp
-        import multiprocessing.connection as connection
-        import multiprocessing.queues as queues
-        import multiprocessing.shared_memory as memory
-        import multiprocessing.synchronize as sync
-        import _multiprocessing
-        from multiprocessing.shared_memory import SharedMemory, ShareableList
-        from multiprocessing.synchronize import Lock, Semaphore
+        import os, sys
         from github_repo_auditor import checkpoint_worker as worker
 
-        allocations = []
-        def allocation(*args, **kwargs):
-            allocations.append(True)
-            raise AssertionError("allocation attempted")
-
-        # These sentinels replace the actual allocation calls. No named
-        # resource can be left behind even if a constructor escapes the guard.
-        if hasattr(memory, "_posixshmem"):
-            memory._posixshmem.shm_open = allocation
-        _multiprocessing.SemLock = allocation
-        import os
-        os.pipe = allocation
-        connection.socket.socket = allocation
-        import tempfile
-        tempfile.mkstemp = allocation
-
-        def serve():
-            ctx = mp.get_context("spawn")
-            constructors = [
-                lambda: SharedMemory(create=True, size=1),
-                lambda: SharedMemory(name="unused"),
-                lambda: ShareableList([1]),
-                lambda: Lock(ctx=ctx),
-                lambda: Semaphore(1, ctx=ctx),
-                lambda: sync.Condition(ctx=ctx),
-                lambda: sync.Event(ctx=ctx),
-                lambda: sync.Barrier(1, ctx=ctx),
-                lambda: queues.Queue(ctx=ctx),
-                lambda: queues.SimpleQueue(ctx=ctx),
-                lambda: queues.JoinableQueue(ctx=ctx),
-                lambda: ctx.Lock(),
-                lambda: ctx.Queue(),
-                lambda: ctx.SimpleQueue(),
-                lambda: ctx.JoinableQueue(),
-                lambda: connection.Listener(),
-                lambda: connection.SocketListener(address=("localhost", 0)),
-                lambda: ctx.RawArray("i", 1),
-            ]
-            for construct in constructors:
-                try:
-                    construct()
-                except OSError:
-                    pass
-                else:
-                    raise AssertionError("constructor accepted")
-            assert not allocations
-            return len(constructors)
-
-        assert worker._run_checkpoint_worker(serve, parent_pid=os.getppid()) == 18
-        assert not allocations
-    """,
+        # Retain the actual Python callables, including bound methods.
+        # Admission must stop before service or any allocation is possible.
+        case = sys.argv[1]
+        if case == "terminal":
+            import pty
+            retained = [pty.fork, pty.spawn]
+        elif case == "fork":
+            import multiprocessing as mp
+            retained = [mp.get_context(method).Process(target=abs, args=(1,)).start
+                        for method in mp.get_all_start_methods()]
+            assert "fork" in mp.get_all_start_methods()
+        elif case == "transfer":
+            from multiprocessing.reduction import ForkingPickler
+            from multiprocessing.resource_sharer import DupFd
+            retained = [ForkingPickler.dumps, DupFd]
+        elif case == "spawn":
+            from multiprocessing import util, resource_tracker, forkserver
+            retained = [util.spawnv_passfds, resource_tracker.ensure_running,
+                        forkserver.ensure_running]
+        else:
+            from multiprocessing import shared_memory, synchronize, connection, queues
+            retained = [shared_memory.SharedMemory, shared_memory.ShareableList,
+                        synchronize.Lock, synchronize.Semaphore, connection.Listener,
+                        queues.Queue, queues.SimpleQueue, queues.JoinableQueue]
+        assert retained and all(map(callable, retained))
+        def unexpected(*args, **kwargs):
+            raise AssertionError("service or allocation reached")
+        os.pipe = os.dup = os.fork = unexpected
+        if case == "terminal":
+            pty.openpty = os.openpty = unexpected
+        worker._launch_monitor = unexpected
+        try:
+            worker._run_checkpoint_worker(unexpected, parent_pid=os.getppid())
+        except OSError as exc:
+            assert "preloaded" in str(exc)
+        else:
+            raise AssertionError("preloaded launch adapter admitted")
+        assert not worker._active and worker._admission.locked()
+        """,
+        adapter,
     )
     assert result.returncode == 0, result.stderr
 
 
 @requires_supported_worker
-def test_rejected_socket_sharing_never_duplicates_a_descriptor(tmp_path):
+def test_retained_subprocess_constructors_reject_before_opening_handles(tmp_path):
     result = _run(
         tmp_path,
         """
-        import os, socket
-        from multiprocessing.reduction import ForkingPickler
-        from multiprocessing.resource_sharer import DupFd
+        import os, sys, subprocess, _posixsubprocess
+        from subprocess import Popen, PIPE, DEVNULL, run
         from github_repo_auditor import checkpoint_worker as worker
 
-        attempts = []
-        def unexpected(fd):
-            attempts.append(fd)
-            raise AssertionError("descriptor duplication attempted")
+        def unexpected(*args, **kwargs):
+            raise AssertionError("resource allocation or launch attempted")
+        _posixsubprocess.fork_exec = subprocess._fork_exec = unexpected
 
         def serve():
-            with socket.socket(socket.AF_UNIX) as channel:
-                os.dup = unexpected
-                for transfer in (lambda: DupFd(channel.fileno()),
-                                 lambda: ForkingPickler.dumps(channel)):
+            os.pipe = os.open = unexpected
+            for launch in (Popen, run, subprocess.Popen):
+                for stream in (PIPE, DEVNULL):
                     try:
-                        transfer()
+                        launch([sys.executable, "-V"], stdin=stream)
                     except OSError as exc:
                         assert "Checkpoint workers" in str(exc)
                     else:
-                        raise AssertionError("socket sharing accepted")
-                assert not attempts
+                        raise AssertionError("subprocess accepted")
+            assert subprocess._fork_exec is _posixsubprocess.fork_exec
+            assert subprocess._fork_exec is not unexpected
         worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
-        assert not attempts
-    """,
+        """,
     )
     assert result.returncode == 0, result.stderr
 
@@ -142,7 +124,7 @@ def test_failed_setup_spends_interpreter(tmp_path):
         from github_repo_auditor import checkpoint_worker as worker
         def fail():
             raise RuntimeError("injected setup failure")
-        worker._guard_multiprocessing = fail
+        worker._guard_subprocess = fail
         try:
             worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid())
         except RuntimeError:
@@ -372,49 +354,6 @@ def test_worker_is_spent_after_one_session(fail):
         timeout=10,
         check=True,
     )
-
-
-@requires_supported_worker
-def test_worker_rejects_multiprocessing_before_launch():
-    script = textwrap.dedent("""
-        import multiprocessing as mp
-        import os, sys, _posixsubprocess
-        from multiprocessing import resource_tracker as tracker
-        from multiprocessing import forkserver, util
-        from github_repo_auditor import checkpoint_worker as worker
-
-        import subprocess
-        retained_spawn = util.spawnv_passfds
-        # Stop even a regressed guard before it starts a real helper.
-        def unexpected(*args, **kwargs):
-            raise AssertionError("attempted low-level process launch")
-        _posixsubprocess.fork_exec = unexpected
-        subprocess._fork_exec = unexpected
-
-        def denied(operation):
-            try:
-                operation()
-            except OSError as exc:
-                assert "Checkpoint workers" in str(exc)
-            else:
-                raise AssertionError("worker allowed multiprocessing")
-
-        def serve():
-            for method in mp.get_all_start_methods():
-                child = mp.get_context(method).Process(target=abs, args=(1,))
-                denied(child.start)
-                assert child.pid is None
-            denied(tracker.ensure_running)
-            denied(lambda: tracker.register("fixture", "noop"))
-            denied(forkserver.ensure_running)
-            for spawn in (util.spawnv_passfds, retained_spawn):
-                denied(lambda: spawn(sys.executable, [sys.executable, "-V"], []))
-            assert tracker._resource_tracker._pid is None
-            assert tracker._resource_tracker._fd is None
-            assert forkserver._forkserver._forkserver_pid is None
-        worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
-    """)
-    subprocess.run([sys.executable, "-I", "-B", "-c", script], timeout=10, check=True)
 
 
 @pytest.mark.parametrize("when", ["return", "exception", "join"])
@@ -693,14 +632,17 @@ def test_preloaded_forbidden_module_rejects_admission(tmp_path, module):
 
 
 @requires_supported_worker
-def test_watchdog_and_subinterpreter_imports_denied(tmp_path):
+def test_launch_adapter_watchdog_and_subinterpreter_imports_denied(tmp_path):
     result = _run(
         tmp_path,
         """
         import importlib, importlib.util, os, sys
         from github_repo_auditor import checkpoint_worker as worker
         def serve():
-            names = ["faulthandler", "_interpreters", "concurrent.interpreters"]
+            names = ["faulthandler", "_interpreters", "concurrent.interpreters",
+                     "multiprocessing", "multiprocessing.popen_fork",
+                     "multiprocessing.reduction", "multiprocessing.shared_memory",
+                     "_multiprocessing", "pty"]
             for name in names:
                 for load in (importlib.import_module, importlib.util.find_spec):
                     try:

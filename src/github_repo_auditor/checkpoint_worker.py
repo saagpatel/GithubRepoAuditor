@@ -47,6 +47,11 @@ _PROCESS_EVENTS = frozenset(
 
 
 _FORBIDDEN_MODULES = (
+    # These adapters can allocate pipes, sockets or terminal handles before
+    # any process audit event. This fixed service has no use for them.
+    "multiprocessing",
+    "_multiprocessing",
+    "pty",
     "faulthandler",
     "_interpreters",
     "_xxsubinterpreters",
@@ -63,7 +68,7 @@ def _forbidden_module(name: str) -> bool:
 
 
 class _WorkerImportGuard:
-    """Keep diagnostic watchdogs and subinterpreters outside the worker."""
+    """Keep unused launch adapters, watchdogs and subinterpreters out."""
 
     def find_spec(self, fullname, path=None, target=None):
         if _forbidden_module(fullname):
@@ -79,68 +84,18 @@ def _guard_worker_imports() -> None:
     sys.meta_path.insert(0, _WorkerImportGuard())
 
 
-def _guard_multiprocessing() -> None:
-    # CPython's spawn and forkserver backends may start helpers directly,
-    # without a subprocess.Popen or os.fork audit event. Reject public starts
-    # before any tracker state changes, and guard the common launch helper.
-    # This interpreter is dedicated to one session and cannot be reused.
+def _guard_subprocess() -> None:
+    # The shared client imports subprocess. Reject even previously imported
+    # Popen classes before the constructor allocates pipes or opens devnull.
     import _posixsubprocess
     import subprocess
-    from multiprocessing import (
-        connection,
-        forkserver,
-        heap,
-        process,
-        queues,
-        resource_sharer,
-        resource_tracker,
-        shared_memory,
-        synchronize,
-        util,
-    )
 
     def denied(*args, **kwargs):
-        raise OSError("Checkpoint workers cannot allocate multiprocessing resources.")
+        raise OSError("Checkpoint workers cannot launch subprocesses.")
 
-    # Existing references to the Python spawn helper resolve this native
-    # entry point at call time. subprocess caches its own alias on POSIX.
+    subprocess.Popen.__init__ = denied
     _posixsubprocess.fork_exec = denied
     subprocess._fork_exec = denied
-    process.BaseProcess.start = denied
-    util.spawnv_passfds = denied
-    forkserver.ForkServer.ensure_running = denied
-    forkserver.ensure_running = denied
-    resource_tracker.ResourceTracker.ensure_running = denied
-    resource_tracker.ensure_running = denied
-    if hasattr(resource_tracker.ResourceTracker, "_ensure_running_and_write"):
-        resource_tracker.ResourceTracker._ensure_running_and_write = denied
-
-    # Reject construction at the class boundary, including previously imported
-    # aliases. Tracker registration happens after OS allocation on POSIX.
-    # Queue constructors can allocate pipes before constructing a semaphore.
-    constructors = (
-        shared_memory.SharedMemory,
-        shared_memory.ShareableList,
-        synchronize.SemLock,
-        synchronize.Lock,
-        synchronize.RLock,
-        synchronize.Semaphore,
-        synchronize.BoundedSemaphore,
-        synchronize.Condition,
-        synchronize.Event,
-        synchronize.Barrier,
-        queues.Queue,
-        queues.SimpleQueue,
-        queues.JoinableQueue,
-        heap.Arena,
-        heap.BufferWrapper,
-        # ForkingPickler can duplicate a descriptor before a listener starts.
-        resource_sharer.DupFd,
-        connection.Listener,
-        connection.SocketListener,
-    )
-    for constructor in constructors:
-        constructor.__init__ = denied
 
 
 class _Signal:
@@ -287,7 +242,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     # threads can be launched after this point except the owned monitor.
     if not _only_expected_threads(None):
         raise OSError("Checkpoint workers require a single Python thread.")
-    _guard_multiprocessing()
+    _guard_subprocess()
     if not _only_expected_threads(None):
         raise OSError("Checkpoint workers require a single Python thread.")
     ready = _Signal()
