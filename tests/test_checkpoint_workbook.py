@@ -281,3 +281,65 @@ def test_direct_workbook_accepts_safe_map_keys():
     data = report()
     data["baseline_context"] = {"nested": [{"token_count": 3, "safe_label": "example"}]}
     assert checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+
+
+@pytest.mark.parametrize(
+    "watch",
+    [
+        {"review_sync": {"review_history": ["prior"]}},
+        {"review_sync": "github"},
+        {"full_refresh_interval_days": True},
+        {"full_refresh_interval_days": "7"},
+        {"filter_signature": {"history": ["prior"]}},
+        {"baseline_signature": "not-a-signature"},
+        {"baseline_context": {"history": ["prior"]}},
+    ],
+)
+def test_direct_workbook_rejects_invalid_watch_values(watch, monkeypatch):
+    data = report()
+    data["watch_state"] = watch
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid watch state reached rendering")
+
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
+    with pytest.raises(ValueError, match="watch|supplemental"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+
+
+def test_direct_workbook_rejects_control_bearing_key():
+    data = report()
+    data["audits"][0]["metadata"]["languages"] = {"Py\x01thon": 10}
+    with pytest.raises(ValueError, match="control-bearing key"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+
+
+def test_direct_workbook_rejects_unpaired_surrogate(monkeypatch):
+    data = report()
+    data["baseline_context"] = {"unused": "\ud800"}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid Unicode reached rendering")
+
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
+    with pytest.raises(ValueError, match="Unicode"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+
+
+def test_direct_workbook_rejects_unfinalized_control_range():
+    data = report()
+    data["baseline_context"] = {"unused": "sec\x10ond"}
+    with pytest.raises(ValueError, match="sanitized"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+
+
+def test_direct_workbook_rejects_unsafe_fingerprint_keys(monkeypatch):
+    data = report()
+    data["audits"][0]["metadata"].update(name="token", full_name="owner/token")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unsafe fingerprint reached rendering")
+
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
+    with pytest.raises(ValueError, match="credential"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())

@@ -12,13 +12,15 @@ import math
 import re
 from typing import Any
 
-from github_repo_auditor.cache import contains_sensitive_data
+from github_repo_auditor.checkpoint_privacy import (
+    clean_checkpoint_text,
+    require_checkpoint_credential_free as require_checkpoint_credential_free,
+)
 from github_repo_auditor.excel_export_runner_helpers import (
     _require_unique_workbook_repo_names,
 )
 from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
 from github_repo_auditor.reporter import (
-    _sanitize_for_json,
     pcc_export_data,
     raw_metadata_data,
     render_markdown_report,
@@ -149,6 +151,34 @@ _WATCH_FIELDS = frozenset(
         "baseline_context",
     }
 )
+_SIGNATURE = re.compile(r"[0-9a-f]{64}\Z")
+_BASELINE_CONTEXT_TYPES = {
+    "username": str,
+    "scoring_profile": str,
+    "skip_forks": bool,
+    "skip_archived": bool,
+    "scorecard": bool,
+    "security_offline": bool,
+    "portfolio_baseline_size": int,
+    "baseline_signature": str,
+}
+
+
+def _is_signature(value: Any) -> bool:
+    return isinstance(value, str) and _SIGNATURE.fullmatch(value) is not None
+
+
+def _require_watch_context(context: Any) -> None:
+    if type(context) is not dict or context.keys() != _BASELINE_CONTEXT_TYPES.keys():
+        raise ValueError("Invalid checkpoint watch baseline context")
+    if any(
+        type(context[key]) is not kind for key, kind in _BASELINE_CONTEXT_TYPES.items()
+    ):
+        raise ValueError("Invalid checkpoint watch baseline context")
+    if context["portfolio_baseline_size"] < 0 or not _is_signature(
+        context["baseline_signature"]
+    ):
+        raise ValueError("Invalid checkpoint watch baseline context")
 
 
 def require_checkpoint_report_scope(data: dict) -> None:
@@ -190,6 +220,17 @@ def require_checkpoint_report_scope(data: dict) -> None:
         raise ValueError("Invalid checkpoint watch state")
     if watch.get("watch_enabled", False) is not False:
         raise ValueError("Checkpoint report does not accept watch runs")
+    if "review_sync" in watch and watch["review_sync"] != "local":
+        raise ValueError("Invalid checkpoint watch review sync")
+    if "full_refresh_interval_days" in watch:
+        interval = watch["full_refresh_interval_days"]
+        if interval is not None and (type(interval) is not int or interval <= 0):
+            raise ValueError("Invalid checkpoint watch refresh interval")
+    for signature in ("filter_signature", "baseline_signature"):
+        if signature in watch and not _is_signature(watch[signature]):
+            raise ValueError("Invalid checkpoint watch signature")
+    if "baseline_context" in watch:
+        _require_watch_context(watch["baseline_context"])
     for mode_field in ("chosen_mode", "next_recommended_run_mode"):
         if mode_field in watch and watch[mode_field] != "full":
             raise ValueError("Checkpoint report requires a full watch mode")
@@ -203,10 +244,7 @@ def require_checkpoint_report_scope(data: dict) -> None:
         raise ValueError("Checkpoint report requires a manual full run reason")
     if watch.get("full_refresh_due", False) is not False:
         raise ValueError("Checkpoint report does not accept watch refresh state")
-    if "latest_trusted_baseline" in watch and watch["latest_trusted_baseline"] not in (
-        {},
-        None,
-    ):
+    if "latest_trusted_baseline" in watch and watch["latest_trusted_baseline"] != {}:
         raise ValueError("Checkpoint report contains supplemental inputs")
     for audit in data["audits"]:
         if type(audit) is not dict or type(audit.get("metadata")) is not dict:
@@ -218,59 +256,58 @@ def require_checkpoint_report_scope(data: dict) -> None:
             identity = audit["metadata"].get(key)
             if identity is not None and (
                 not isinstance(identity, str)
-                or _sanitize_for_json(identity) != identity
+                or clean_checkpoint_text(identity) != identity
             ):
                 raise ValueError("Invalid checkpoint repository identity")
     _require_unique_workbook_repo_names(data)
+    # The same names become keys in the checkpoint fingerprint artifact.
+    require_checkpoint_credential_free(_fingerprints(data["audits"]))
 
 
-def _validate_json(value: Any) -> None:
-    """Reject non-JSON values, non-string keys and invalid Unicode."""
-    if isinstance(value, str):
-        value.encode("utf-8", errors="strict")
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError("Checkpoint output requires string JSON keys")
-            _validate_json(key)
-            _validate_json(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _validate_json(item)
-    elif isinstance(value, float) and not math.isfinite(value):
-        raise ValueError("Checkpoint output contains a non-finite number")
-    elif value is not None and not isinstance(value, (bool, int, float)):
+def normalize_checkpoint_json(value: Any) -> Any:
+    """Validate and normalize checkpoint JSON before any artifact is staged.
+
+    Tuples become arrays and report control characters are removed from values.
+    Keys must remain unchanged so normalization cannot merge distinct entries.
+    """
+    require_checkpoint_credential_free(value)
+
+    def normalize(item: Any) -> Any:
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8", errors="strict")
+            except UnicodeError:
+                raise ValueError("Checkpoint output contains invalid Unicode") from None
+            if "\ufffe" in item or "\uffff" in item:
+                raise ValueError("Checkpoint output contains invalid XML characters")
+            return clean_checkpoint_text(item)
+        if isinstance(item, dict):
+            result = {}
+            for key, child in item.items():
+                if not isinstance(key, str):
+                    raise ValueError("Checkpoint output requires string JSON keys")
+                if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in key):
+                    raise ValueError("Checkpoint output contains a control-bearing key")
+                normalize(key)
+                result[key] = normalize(child)
+            return result
+        if isinstance(item, (list, tuple)):
+            return [normalize(child) for child in item]
+        if isinstance(item, float) and not math.isfinite(item):
+            raise ValueError("Checkpoint output contains a non-finite number")
+        if item is None or isinstance(item, (bool, int, float)):
+            return item
         raise ValueError("Checkpoint output contains a non-JSON value")
 
-
-def require_checkpoint_credential_free(value: Any) -> None:
-    """Check checkpoint values and map keys before and after control removal."""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValueError("Checkpoint output requires string JSON keys")
-            clean_key = _sanitize_for_json(key)
-            if any(
-                contains_sensitive_data(candidate)
-                or contains_sensitive_data({candidate: None})
-                for candidate in (key, clean_key)
-            ):
-                raise ValueError("Checkpoint output contains credential-shaped data")
-            require_checkpoint_credential_free(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            require_checkpoint_credential_free(item)
-    elif isinstance(value, str):
-        if contains_sensitive_data(value) or contains_sensitive_data(
-            _sanitize_for_json(value)
-        ):
-            raise ValueError("Checkpoint output contains credential-shaped data")
+    normalized = normalize(value)
+    require_checkpoint_credential_free(normalized)
+    return normalized
 
 
 def _json_bytes(value: Any) -> bytes:
-    _validate_json(value)
-    # The standard encoder rejects NaN and infinity with allow_nan=False.
-    return json.dumps(value, indent=2, allow_nan=False).encode("utf-8")
+    return json.dumps(
+        normalize_checkpoint_json(value), indent=2, allow_nan=False
+    ).encode("utf-8")
 
 
 def _fingerprints(audits: list[dict]) -> dict[str, dict]:
@@ -303,30 +340,18 @@ def prepare_checkpoint_outputs(
         raise ValueError("Unsafe checkpoint output username")
     if diff_data is not None or risk_lookup is not None:
         raise ValueError("Checkpoint outputs do not accept supplemental inputs")
-    report_data = report.to_dict()
-    require_checkpoint_report_scope(report_data)
-    raw_data = raw_metadata_data(report)
-    require_checkpoint_report_scope(raw_data)
+    original_report = report.to_dict()
+    require_checkpoint_report_scope(original_report)
+    original_raw = raw_metadata_data(report)
+    require_checkpoint_report_scope(original_raw)
+    report_data = normalize_checkpoint_json(original_report)
+    raw_data = normalize_checkpoint_json(original_raw)
+    pcc_data = normalize_checkpoint_json(pcc_export_data(report))
     report_data["checkpoint_scope"] = _checkpoint_scope()
     raw_data["checkpoint_scope"] = _checkpoint_scope()
-    pcc_data = pcc_export_data(report)
-    for value in (report_data, raw_data, pcc_data, diff_data, risk_lookup):
-        _validate_json(value)
-        require_checkpoint_credential_free(value)
-
-    # Sanitization can join fragments into a credential-shaped string.
-    sanitized_report = _sanitize_for_json(report_data)
-    require_checkpoint_credential_free(sanitized_report)
-    require_checkpoint_report_scope(sanitized_report)
-    report_bytes = _json_bytes(sanitized_report)
-    markdown = render_markdown_report(
-        report, diff_data=diff_data, risk_lookup=risk_lookup
-    )
-    heading, separator, body = markdown.partition("\n")
-    markdown = f"{heading}{separator}\n> {CHECKPOINT_SCOPE_NOTICE}\n{body}"
-    if contains_sensitive_data(markdown):
-        raise ValueError("Checkpoint output contains credential-shaped data")
-    markdown_bytes = markdown.encode("utf-8", errors="strict")
+    require_checkpoint_report_scope(report_data)
+    require_checkpoint_report_scope(raw_data)
+    fingerprints = _fingerprints(report_data["audits"])
     date = report.generated_at.strftime("%Y-%m-%d")
     report_name = f"audit-report-{report.username}-{date}.json"
     index = [
@@ -338,12 +363,25 @@ def prepare_checkpoint_outputs(
             "tier_distribution": report_data.get("tier_distribution", {}),
         }
     ]
+    # Derived maps can introduce credential-shaped keys, such as a repository
+    # named "token". Validate them before rendering any artifact.
+    for value in (report_data, raw_data, pcc_data, fingerprints, index):
+        normalize_checkpoint_json(value)
+    report_bytes = _json_bytes(report_data)
+
+    markdown = render_markdown_report(
+        report, diff_data=diff_data, risk_lookup=risk_lookup
+    )
+    heading, separator, body = markdown.partition("\n")
+    markdown = f"{heading}{separator}\n> {CHECKPOINT_SCOPE_NOTICE}\n{body}"
+    markdown = normalize_checkpoint_json(markdown)
+    markdown_bytes = markdown.encode("utf-8", errors="strict")
     return {
         report_name: report_bytes,
         f"audit-report-{report.username}-{date}.md": markdown_bytes,
         f"pcc-import-{report.username}-{date}.json": _json_bytes(pcc_data),
         "raw_metadata.json": _json_bytes(raw_data),
-        ".audit-fingerprints.json": _json_bytes(_fingerprints(report_data["audits"])),
+        ".audit-fingerprints.json": _json_bytes(fingerprints),
         f"history/{report_name}": report_bytes,
         "history/index.json": _json_bytes(index),
     }

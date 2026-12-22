@@ -10,7 +10,7 @@ from typing import Any
 from github_repo_auditor.checkpoint_codec import MAX_CHECKPOINT_BYTES
 from github_repo_auditor.checkpoint_outputs import (
     CHECKPOINT_SCOPE_NOTICE,
-    require_checkpoint_credential_free,
+    normalize_checkpoint_json,
     require_checkpoint_report_scope,
 )
 from github_repo_auditor.excel_export import (
@@ -18,7 +18,6 @@ from github_repo_auditor.excel_export import (
 )
 from github_repo_auditor.excel_formula_safety import track_workbook_formulas
 from github_repo_auditor.excel_memory_writer import render_private_workbook
-from github_repo_auditor.reporter import _sanitize_for_json
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -72,8 +71,7 @@ def render_checkpoint_workbook(report_json: bytes) -> bytes:
     require_checkpoint_report_scope(report)
     # The direct renderer accepts finalized report bytes only. Never silently
     # normalize a different input or pass unverified values to a worksheet.
-    require_checkpoint_credential_free(report)
-    if _sanitize_for_json(report) != report:
+    if normalize_checkpoint_json(report) != report:
         raise ValueError(
             "Checkpoint workbook requires a sanitized, credential-free report."
         )

@@ -348,3 +348,59 @@ def test_accepts_safe_map_keys(report):
     report.baseline_context = {"nested": [{"token_count": 3, "safe_label": "example"}]}
     outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
     assert b'"token_count": 3' in outputs["audit-report-owner-2026-12-15.json"]
+
+
+def test_rejects_control_bearing_language_keys(report):
+    report.audits[0].metadata.languages = {"Py\x01thon": 10}
+    with pytest.raises(ValueError, match="control-bearing key"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_tuple_values_are_normalized_for_all_artifacts(report):
+    report.baseline_context = {"nested": ("first", ("sec\x01ond",))}
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    finalized = json.loads(outputs["audit-report-owner-2026-12-15.json"])
+    raw = json.loads(outputs["raw_metadata.json"])
+    assert finalized["baseline_context"] == {"nested": ["first", ["second"]]}
+    assert raw["baseline_context"] == finalized["baseline_context"]
+    assert render_checkpoint_workbook(outputs["audit-report-owner-2026-12-15.json"])
+
+
+def test_fingerprint_keys_are_checked_before_rendering(report, monkeypatch):
+    report.audits[0].metadata.name = "token"
+    report.audits[0].metadata.full_name = "owner/token"
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unsafe fingerprint reached rendering")
+
+    monkeypatch.setattr(checkpoint_outputs, "render_markdown_report", forbidden)
+    with pytest.raises(ValueError, match="credential"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_accepts_actual_manual_full_watch_state(report):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.baseline_context import build_watch_state
+
+    report.watch_state = build_watch_state(
+        SimpleNamespace(username="owner"),
+        scoring_profile="default",
+        portfolio_baseline_size=1,
+        run_mode="full",
+        full_refresh_interval_days=7,
+    )
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    payload = outputs["audit-report-owner-2026-12-15.json"]
+    assert render_checkpoint_workbook(payload)
+
+
+def test_control_range_is_normalized_and_scanned_in_tuples(report):
+    report.baseline_context = {"nested": ("sec\x10ond",)}
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    finalized = json.loads(outputs["audit-report-owner-2026-12-15.json"])
+    assert finalized["baseline_context"] == {"nested": ["second"]}
+    assert render_checkpoint_workbook(outputs["audit-report-owner-2026-12-15.json"])
+    report.baseline_context = {"nested": ("token\x10=synthetic-marker",)}
+    with pytest.raises(ValueError, match="credential"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
