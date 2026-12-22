@@ -1821,18 +1821,10 @@ def write_markdown_report(
         if provider_coverage:
 
             def coverage_label(provider: str) -> str:
-                entry = provider_coverage.get(provider)
-                total = entry.get("total_repos") if isinstance(entry, dict) else None
-                valid_total = (
-                    total
-                    if (
-                        saved_provider_coverage(report_dict, provider) is not None
-                        and type(total) is int
-                        and total >= 0
-                    )
-                    else None
-                )
-                return f"{count_label(saved_provider_coverage(report_dict, provider))}/{count_label(valid_total)}"
+                verified = saved_provider_coverage(report_dict, provider)
+                if verified is None:
+                    return "Unknown/Unknown"
+                return f"{verified}/{len(report_dict['audits'])}"
 
             _w(
                 f"- GitHub coverage: {coverage_label('github')} repos | "

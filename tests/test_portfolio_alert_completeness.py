@@ -389,7 +389,6 @@ def test_markdown_scanner_totals_preserve_unknown_and_zero(tmp_path):
     )
     # Use a real audit model in the serialized report for the scanner proof.
     from github_repo_auditor.models import RepoAudit, RepoMetadata
-    from datetime import datetime
 
     metadata = RepoMetadata(
         name="example",
@@ -422,6 +421,11 @@ def test_markdown_scanner_totals_preserve_unknown_and_zero(tmp_path):
     ]
     content = write_markdown_report(report, tmp_path).read_text(encoding="utf-8")
     assert "code scanning Unknown, secret scanning 0" in content
+    assert "GitHub coverage: 1/1 repos" in content
+    report.security_posture["provider_coverage"] = ["inconsistent"]
+    content = write_markdown_report(report, tmp_path).read_text(encoding="utf-8")
+    assert "GitHub coverage: Unknown/Unknown" in content
+    assert "code scanning Unknown, secret scanning Unknown" in content
 
 
 def test_scorecard_alias_disagreement_is_not_covered():
