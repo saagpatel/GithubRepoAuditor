@@ -61,9 +61,10 @@ def test_dated_language_observations_are_not_comparison_reports(tmp_path):
     write_run(
         tmp_path,
         "language",
-        {"generated_at": "2026-02-01", "audits": [
-            {"metadata": {"name": "repo", "language": "Python"}}
-        ]},
+        {
+            "generated_at": "2026-02-01",
+            "audits": [{"metadata": {"name": "repo", "language": "Python"}}],
+        },
         200,
     )
     assert find_previous("current.json", tmp_path) == old
@@ -95,3 +96,14 @@ def test_history_preserves_run_and_duplicate_row_order(tmp_path):
     assert load_repo_score_history(tmp_path, 2)["café"] == [1, 3, 2]
     assert [r["average_score"] for r in load_trend_data(tmp_path, 2)] == [1, 2]
     assert load_language_trends(tmp_path, 2)[0]["repos_per_run"] == [2, 1]
+
+
+def test_complete_empty_run_counts_as_zero_but_empty_fragment_is_not_a_run(tmp_path):
+    write_run(tmp_path, "first", report(), 100)
+    empty = report(0, tier_count=0)
+    empty.update(audits=[], repos_audited=0)
+    write_run(tmp_path, "empty", empty, 200)
+    write_run(tmp_path, "fragment", {"audits": []}, 300)
+    (trend,) = load_language_trends(tmp_path)
+    assert trend["repos_per_run"] == [1, 0]
+    assert trend["category"] == "Decline"

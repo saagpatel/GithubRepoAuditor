@@ -124,7 +124,9 @@ def _validate_history_report(data: object) -> dict:
 
     if not scored_mapping(data.get("lenses", {}), "average_score"):
         raise ValueError("Invalid history portfolio lenses")
-    if any(type(v) is not int or v < 0 for v in data.get("tier_distribution", {}).values()):
+    if any(
+        type(v) is not int or v < 0 for v in data.get("tier_distribution", {}).values()
+    ):
         raise ValueError("Invalid history tier counts")
     profiles = data.get("profiles", {})
     if not isinstance(profiles, dict) or any(
@@ -157,7 +159,10 @@ def _validate_history_report(data: object) -> dict:
             not isinstance(metadata, dict)
             or not isinstance(metadata.get("name"), str)
             or not metadata["name"]
-            or not (metadata.get("language") is None or isinstance(metadata["language"], str))
+            or not (
+                metadata.get("language") is None
+                or isinstance(metadata["language"], str)
+            )
             or type(audit.get("overall_score")) not in (int, float)
         ):
             raise ValueError("Invalid history audit metadata or score")
@@ -207,8 +212,11 @@ def _read_language_snapshot(path: Path) -> dict:
     if not isinstance(data, dict) or "audits" not in data:
         raise ValueError("Missing language observations")
     rows = data["audits"]
-    if not isinstance(rows, list) or not rows:
+    if not isinstance(rows, list):
         raise ValueError("Missing language observations")
+    if not rows:
+        # A complete empty report is a measured zero, unlike an empty fragment.
+        return _validate_history_report(data)
     for row in rows:
         meta = row.get("metadata") if isinstance(row, dict) else None
         if (
