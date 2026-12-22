@@ -71,6 +71,7 @@ def audit_from_dict(data: dict) -> RepoAudit:
         flags=data.get("flags", []),
         lenses=data.get("lenses", {}),
         hotspots=data.get("hotspots", []),
+        implementation_hotspots=data.get("implementation_hotspots", []),
         action_candidates=data.get("action_candidates", []),
         security_posture=data.get("security_posture", {}),
         score_explanation=data.get("score_explanation", {}),

@@ -1,6 +1,7 @@
 """Checkpoint warehouse preparation is in memory and bound to one report."""
 
 import copy
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from github_repo_auditor.checkpoint_warehouse import (
     verify_checkpoint_warehouse,
 )
 from github_repo_auditor.models import AnalyzerResult, AuditReport, RepoAudit
+from github_repo_auditor.report_state import report_from_dict
 
 
 @pytest.fixture
@@ -209,3 +211,35 @@ def test_real_derived_collections_remain_in_scope(sample_metadata, report_path):
     report["generated_at"] = "2026-12-21T12:00:00+00:00"
     data = prepare_checkpoint_warehouse(report, report_path)
     verify_checkpoint_warehouse(data, report, report_path)
+
+
+def test_restored_implementation_hotspots_reach_warehouse(report_data, report_path):
+    hotspot = {
+        "path": "src/example.py",
+        "category": "maintainability",
+        "pressure_score": 0.75,
+        "suggestion_type": "review",
+    }
+    report_data["audits"][0]["implementation_hotspots"] = [hotspot]
+    report_data["implementation_hotspots"] = [hotspot]
+    report_data["implementation_hotspots_summary"] = {"count": 1}
+    restored = report_from_dict(report_data)
+    assert restored.audits[0].implementation_hotspots == [hotspot]
+    assert restored.implementation_hotspots == [hotspot]
+    assert restored.implementation_hotspots_summary == {"count": 1}
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    verify_checkpoint_warehouse(data, report_data, report_path)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.deserialize(data)
+        assert conn.execute(
+            "SELECT repo, path, category, pressure_score, suggestion_type "
+            "FROM repo_implementation_hotspots"
+        ).fetchall() == [("one", "src/example.py", "maintainability", 0.75, "review")]
+        assert json.loads(
+            conn.execute(
+                "SELECT implementation_hotspots_summary_json FROM audit_runs"
+            ).fetchone()[0]
+        ) == {"count": 1}
+    finally:
+        conn.close()
