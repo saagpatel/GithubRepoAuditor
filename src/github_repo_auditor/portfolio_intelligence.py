@@ -645,12 +645,14 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
     github_available = sum(
         1
         for audit in audits
-        if audit.security_posture.get("github", {}).get("provider_available")
+        if isinstance(audit.security_posture.get("github"), dict)
+        and audit.security_posture["github"].get("provider_available") is True
     )
     scorecard_available = sum(
         1
         for audit in audits
-        if audit.security_posture.get("scorecard", {}).get("available")
+        if isinstance(audit.security_posture.get("scorecard"), dict)
+        and audit.security_posture["scorecard"].get("available") is True
     )
 
     def complete_alert_count(field: str) -> int | None:
@@ -660,8 +662,13 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
         for audit in audits:
             posture = audit.security_posture
             github = posture.get("github") if isinstance(posture, dict) else None
-            count = github.get(field) if isinstance(github, dict) else None
-            if type(count) is not int or count < 0:
+            if (
+                not isinstance(github, dict)
+                or github.get("provider_available") is not True
+            ):
+                return None
+            count = github.get(field)
+            if type(count) is not int or not 0 <= count <= 2**63 - 1 - total:
                 return None
             total += count
         return total

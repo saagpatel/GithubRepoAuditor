@@ -935,17 +935,26 @@ def _lens_summary_section(report_data: dict) -> str:
     </div>"""
 
 
-def _combined_open_alerts(alerts: object) -> str:
-    """Display only the total of two known counts, never raw provider values."""
+def _combined_open_alerts(alerts: object, coverage: dict) -> str:
+    """Display a total only for two observed counts with no coverage gap."""
     if not isinstance(alerts, dict):
         return "Unknown"
-    counts = []
-    for provider in ("code_scanning", "secret_scanning"):
-        value = alerts.get(provider)
-        if type(value) is not int or value < 0:
+    # Historic snapshots may explicitly document incomplete GitHub coverage
+    # even when their aggregate fields contain numeric placeholders.
+    if "github" in coverage:
+        github = coverage["github"]
+        if not isinstance(github, dict):
             return "Unknown"
-        counts.append(value)
-    return str(sum(counts))
+        available = github.get("available_repos")
+        total = github.get("total_repos")
+        if (
+            not _is_count(available)
+            or not _is_count(total)
+            or not total
+            or available != total
+        ):
+            return "Unknown"
+    return _display_count(alerts.get("code_scanning"), alerts.get("secret_scanning"))
 
 
 def _security_overview_section(report_data: dict) -> str:
@@ -960,7 +969,7 @@ def _security_overview_section(report_data: dict) -> str:
     def available_count(provider: str) -> str:
         entry = coverage.get(provider)
         count = entry.get("available_repos") if isinstance(entry, dict) else None
-        return str(count) if type(count) is int and count >= 0 else "Unknown"
+        return _display_count(count)
 
     score = posture.get("average_score")
     score_label = (
@@ -987,7 +996,7 @@ def _security_overview_section(report_data: dict) -> str:
         </div>
         <div class="lens-card">
           <div class="kpi-label">Open Alerts</div>
-          <div class="lens-score">{_combined_open_alerts(alerts)}</div>
+          <div class="lens-score">{_combined_open_alerts(alerts, coverage)}</div>
           <div class="lens-text">Combined code and secret scanning alerts.</div>
         </div>
       </div>

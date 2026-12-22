@@ -55,3 +55,26 @@ def test_complete_counts_only(audits, expected, display):
         f'<div class="kpi-label">Open Alerts</div>\n          <div class="lens-score">{display}</div>'
         in html
     )
+
+
+@pytest.mark.parametrize(
+    "github",
+    [
+        None,
+        {},
+        {
+            "provider_available": False,
+            "code_scanning_alerts": 0,
+            "secret_scanning_alerts": 0,
+        },
+    ],
+)
+def test_no_numeric_placeholder_for_unavailable_provider(github):
+    missing = audit(0, 0)
+    missing.security_posture["github"] = github
+    posture = build_portfolio_security_posture([audit(0, 0), missing])
+    assert posture["open_alerts"] == {"code_scanning": None, "secret_scanning": None}
+    # An older report can still have zeros for unobserved counts.
+    posture["open_alerts"] = {"code_scanning": 0, "secret_scanning": 0}
+    html = _security_overview_section({"security_posture": posture})
+    assert 'Open Alerts</div>\n          <div class="lens-score">Unknown</div>' in html
