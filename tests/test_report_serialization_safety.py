@@ -545,3 +545,48 @@ def test_competing_report_created_during_enrichment_is_preserved(tmp_path, monke
         run_audit._write_report_outputs(report, args, tmp_path, diff_source=baseline)
     assert destination.read_bytes() == b"completed competing report"
     assert not list(tmp_path.glob("audit-diff-*"))
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_no_comparison_report_selection_survives_enrichment_race(
+    tmp_path, monkeypatch, existing
+):
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    destination = tmp_path / "audit-report-example-2026-01-01.json"
+    if existing:
+        write_json_report(report, tmp_path)
+
+    def enrich(current, **kwargs):
+        destination.write_bytes(b"another completed report")
+        return current
+
+    monkeypatch.setattr(run_audit, "_enrich_report_with_operator_state", enrich)
+    with pytest.raises((ValueError, FileExistsError)):
+        run_audit._write_report_outputs(report, args, tmp_path)
+    assert destination.read_bytes() == b"another completed report"
+
+
+@pytest.mark.parametrize("suffix", ["md", "json"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_comparison_destination_selection_survives_enrichment_race(
+    tmp_path, monkeypatch, suffix, existing
+):
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    baseline = write_json_report(report, tmp_path / "history")
+    destination = tmp_path / f"audit-diff-example-2026-01-01.{suffix}"
+    companion = destination.with_suffix(".json" if suffix == "md" else ".md")
+    if existing:
+        destination.write_bytes(b"old comparison")
+
+    def enrich(current, **kwargs):
+        destination.write_bytes(b"another completed comparison")
+        return current
+
+    monkeypatch.setattr(run_audit, "_enrich_report_with_operator_state", enrich)
+    with pytest.raises((ValueError, FileExistsError)):
+        run_audit._write_report_outputs(report, args, tmp_path, diff_source=baseline)
+    assert destination.read_bytes() == b"another completed comparison"
+    assert not companion.exists()
+    assert not (tmp_path / baseline.name).exists()

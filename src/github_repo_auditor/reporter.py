@@ -118,8 +118,19 @@ def public_report_data(report: AuditReport) -> dict:
     return json.loads(encoded)
 
 
-def write_json_report(report: AuditReport, output_dir: Path) -> Path:
+def write_json_report(report: AuditReport, output_dir: Path, selection=None) -> Path:
     """Write the full audit report as JSON."""
+    if selection is not None:
+        path, snapshot = selection
+        return _write_report_payload(
+            report,
+            output_dir,
+            serialize_public_report(report),
+            selected_path=path,
+            expected_file=snapshot,
+            require_new=snapshot is None,
+            require_existing=snapshot is not None,
+        )
     return _write_report_payload(report, output_dir, serialize_public_report(report))
 
 
@@ -138,14 +149,21 @@ def _write_report_payload(
     protected_files: tuple[os.stat_result, ...] = (),
     expected_file: os.stat_result | None = None,
     require_new: bool = False,
+    require_existing: bool = False,
+    selected_path: Path | None = None,
 ) -> Path:
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    path = _file_path(
+    path = selected_path or _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
     held = bool(protected_files) or expected_file is not None
-    with open_output_file(path, truncate=not held, require_new=require_new) as stream:
+    with open_output_file(
+        path,
+        truncate=not held,
+        require_new=require_new,
+        require_existing=require_existing,
+    ) as stream:
         if held:
             opened = validate_open_output_file(
                 path, stream, protected_files=protected_files
