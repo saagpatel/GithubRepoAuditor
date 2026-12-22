@@ -31,6 +31,7 @@ _PROCESS_EVENTS = frozenset(
         "subprocess.Popen",
         "pty.spawn",
         "_thread.start_new_thread",
+        "_thread.start_joinable_thread",  # threading.Thread on Python 3.13+
     }
 )
 

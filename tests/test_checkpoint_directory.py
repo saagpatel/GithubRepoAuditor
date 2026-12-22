@@ -578,6 +578,7 @@ def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(
         import os
         import subprocess
         import threading
+        import _thread
         from pathlib import Path
         from types import SimpleNamespace
         from github_repo_auditor import checkpoint_directory as d
@@ -588,6 +589,7 @@ def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(
         lm._query_mount = lambda fd: SimpleNamespace(unique_id=1)
         def serve():
             for operation in (os.fork, lambda: threading.Thread(target=lambda: None).start(),
+                              lambda: _thread.start_new_thread(lambda: None, ()),
                               lambda: subprocess.Popen(["false"])):
                 try:
                     operation()
