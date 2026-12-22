@@ -570,11 +570,10 @@ class GitHubClient:
             )
             return {"available": False, "http_status": None, "reason": str(exc)}
 
-        payload = data if isinstance(data, dict) else {}
-        sbom = payload.get("sbom", {}) if isinstance(payload.get("sbom"), dict) else {}
-        raw_packages = sbom.get("packages", [])
-        if not isinstance(raw_packages, list):
-            raw_packages = []
+        sbom = data.get("sbom") if isinstance(data, dict) else None
+        if not valid_sbom_document(sbom, f"{owner}/{repo}"):
+            return {"available": False, "http_status": 200, "reason": "Unverified SBOM"}
+        raw_packages = sbom["packages"]
 
         packages = []
         for pkg in raw_packages:
@@ -584,7 +583,8 @@ class GitHubClient:
             version: str = pkg.get("versionInfo", "")
             # Extract PURL from externalRefs
             purl = ""
-            for ref in pkg.get("externalRefs", []) or []:
+            refs = pkg.get("externalRefs")
+            for ref in refs if isinstance(refs, list) else []:
                 if isinstance(ref, dict) and ref.get("referenceType") == "purl":
                     purl = ref.get("referenceLocator", "")
                     break

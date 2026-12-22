@@ -75,6 +75,8 @@ def _spdx_payload(packages: list[dict] | None = None) -> dict:
         ]
     return {
         "sbom": {
+            "name": "owner/myrepo",
+            "SPDXID": "SPDXRef-DOCUMENT",
             "spdxVersion": "SPDX-2.3",
             "packages": packages,
         }
@@ -273,3 +275,21 @@ class TestDependenciesAnalyzerSbomSource:
 
         assert result.details["sbom_source"] == "lockfile"
         assert result.details["dep_count"] == 2
+
+
+def test_foreign_sbom_is_rejected_and_analyzer_uses_local_manifest(
+    tmp_path, sbom_metadata, monkeypatch
+):
+    client = GitHubClient()
+    payload = _spdx_payload([{"name": "foreign-package"}])
+    payload["sbom"]["name"] = "other/myrepo"
+    monkeypatch.setattr(client, "_fetch_json", lambda *args: payload)
+    assert client.get_sbom_exportability("owner", "myrepo")["available"] is False
+    assert client.get_dependency_sbom("owner", "myrepo")["available"] is False
+    (tmp_path / "requirements.txt").write_text("requests\nclick\n")
+    result = DependenciesAnalyzer().analyze(
+        tmp_path, sbom_metadata, github_client=client, sbom_source="github"
+    )
+    assert result.details["sbom_source"] == "lockfile"
+    assert result.details["dep_count"] == 2
+    assert "sbom_packages" not in result.details

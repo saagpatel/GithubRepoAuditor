@@ -178,3 +178,64 @@ def test_unavailable_configuration_is_not_used_as_evidence():
     assert result["security_and_analysis_available"] is False
     assert result["secret_scanning_status"] == "unavailable"
     assert result["provider_available"] is False
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "secret_scanning_ai_detection",
+        "secret_scanning_non_provider_patterns",
+        "secret_scanning_delegated_alert_dismissal",
+        "secret_scanning_delegated_bypass",
+    ],
+)
+def test_documented_setting_is_independent_evidence(key):
+    client = SimpleNamespace(
+        get_repo_security_and_analysis=lambda *args: {
+            "available": True,
+            "data": {
+                "full_name": "owner/repo",
+                "security_and_analysis": {key: {"status": "disabled"}},
+            },
+        },
+        get_secret_scanning_alert_count=lambda *args: {"available": False},
+        get_code_scanning_alert_count=lambda *args: {"available": False},
+        get_sbom_exportability=lambda *args: {"available": False, "http_status": 404},
+    )
+    result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
+    assert result["provider_available"] is True
+    assert result["security_and_analysis"] == {key: {"status": "disabled"}}
+
+
+def test_mixed_documented_configuration_retained(monkeypatch):
+    settings = {
+        key: {"status": "enabled" if index % 2 else "disabled"}
+        for index, key in enumerate(
+            [
+                "advanced_security",
+                "code_security",
+                "secret_protection",
+                "code_scanning",
+                "secret_scanning",
+                "secret_scanning_push_protection",
+                "secret_scanning_ai_detection",
+                "secret_scanning_non_provider_patterns",
+                "secret_scanning_delegated_alert_dismissal",
+                "secret_scanning_delegated_bypass",
+                "dependabot_security_updates",
+                "dependabot_alerts",
+                "private_vulnerability_reporting",
+            ]
+        )
+    }
+    client = SimpleNamespace(
+        get_repo_security_and_analysis=lambda *args: {
+            "available": True,
+            "data": {"full_name": "owner/repo", "security_and_analysis": settings},
+        },
+        get_secret_scanning_alert_count=lambda *args: {"available": False},
+        get_code_scanning_alert_count=lambda *args: {"available": False},
+        get_sbom_exportability=lambda *args: {"available": False},
+    )
+    result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
+    assert result["security_and_analysis"] == settings

@@ -2,6 +2,9 @@
 
 import re
 
+# Status-bearing repository security settings, including legacy response keys.
+# GitHub REST API version 2022-11-28, repository security_and_analysis properties.
+# https://docs.github.com/en/rest/repos/repos?apiVersion=2022-11-28
 SECURITY_CONFIGURATION_KEYS = frozenset(
     {
         "advanced_security",
@@ -10,6 +13,10 @@ SECURITY_CONFIGURATION_KEYS = frozenset(
         "code_scanning",
         "secret_scanning",
         "secret_scanning_push_protection",
+        "secret_scanning_ai_detection",
+        "secret_scanning_non_provider_patterns",
+        "secret_scanning_delegated_alert_dismissal",
+        "secret_scanning_delegated_bypass",
         "dependabot_security_updates",
         "dependabot_alerts",
         "private_vulnerability_reporting",
