@@ -11,12 +11,7 @@ from github_repo_auditor.checkpoint_outputs import (
 )
 from github_repo_auditor.checkpoint_workbook import render_checkpoint_workbook
 from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
-from github_repo_auditor.reporter import (
-    write_json_report,
-    write_markdown_report,
-    write_pcc_export,
-    write_raw_metadata,
-)
+from github_repo_auditor import reporter
 
 
 @pytest.fixture
@@ -64,10 +59,10 @@ def report():
 def test_prepared_outputs_match_ordinary_renderers(report, tmp_path):
     prepared = prepare_checkpoint_outputs(report)
     paths = [
-        write_json_report(report, tmp_path),
-        write_markdown_report(report, tmp_path),
-        write_pcc_export(report, tmp_path),
-        write_raw_metadata(report, tmp_path),
+        reporter.write_json_report(report, tmp_path),
+        reporter.write_markdown_report(report, tmp_path),
+        reporter.write_pcc_export(report, tmp_path),
+        reporter.write_raw_metadata(report, tmp_path),
     ]
     for path in paths:
         if path.suffix == ".json" and not path.name.startswith("pcc-import-"):
@@ -112,8 +107,6 @@ def test_prepared_outputs_match_ordinary_renderers(report, tmp_path):
 
 
 def test_preparation_never_reads_risk_snapshot(report, monkeypatch):
-    import github_repo_auditor.reporter as reporter
-
     def forbidden(*args, **kwargs):
         raise AssertionError("unexpected filesystem lookup")
 
@@ -194,3 +187,90 @@ def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypa
     finally:
         for book in books:
             book.close()
+
+
+def test_accepts_clean_report_from_audits(report):
+    clean = AuditReport.from_audits(
+        report.username,
+        report.audits,
+        [],
+        1,
+        portfolio_baseline_size=1,
+        baseline_signature="synthetic",
+        baseline_context={"baseline_signature": "synthetic"},
+    )
+    clean.generated_at = report.generated_at
+    clean.watch_state = {"chosen_mode": "full"}
+    clean.audits[0].security_posture = {"label": "observed"}
+    outputs = prepare_checkpoint_outputs(clean)
+    data = json.loads(outputs["audit-report-owner-2026-12-15.json"])
+    assert data["watch_state"] == clean.watch_state
+    assert data["baseline_context"] == clean.baseline_context
+    assert data["audits"][0]["security_posture"] == {"label": "observed"}
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("portfolio_catalog_summary", {"exists": True}),
+        ("scorecards_summary", {"count": 1}),
+        ("scorecard_programs", {"program": {}}),
+        ("operator_queue", [{"repo": "example"}]),
+        ("operator_summary", {"headline": "prior"}),
+        ("review_history", [{"entry": "prior"}]),
+        ("historical_portfolio_intelligence", [{"entry": "prior"}]),
+        ("run_change_summary", "prior comparison"),
+        ("campaign_summary", {"id": "prior"}),
+        ("writeback_preview", {"id": "prior"}),
+        ("writeback_results", {"id": "prior"}),
+        ("action_runs", [{"id": "prior"}]),
+        ("external_refs", {"id": "prior"}),
+        ("managed_state_drift", [{"id": "prior"}]),
+        ("rollback_preview", {"id": "prior"}),
+        ("governance_preview", {"id": "prior"}),
+        ("governance_approval", {"id": "prior"}),
+        ("governance_results", {"id": "prior"}),
+        ("governance_history", [{"id": "prior"}]),
+        ("governance_drift", [{"id": "prior"}]),
+        ("preflight_summary", {"id": "prior"}),
+        ("watch_state", {"latest_trusted_baseline": {"id": "prior"}}),
+    ],
+)
+def test_rejects_enriched_report_before_rendering(report, monkeypatch, field, value):
+    import github_repo_auditor.checkpoint_outputs as outputs
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("enriched report reached rendering")
+
+    setattr(report, field, value)
+    monkeypatch.setattr(outputs, "render_markdown_report", forbidden)
+    with pytest.raises(ValueError, match="supplemental"):
+        prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize("field", ["portfolio_catalog", "scorecard"])
+def test_rejects_per_audit_enrichment(report, field):
+    setattr(report.audits[0], field, {"source": "local"})
+    with pytest.raises(ValueError, match="supplemental"):
+        prepare_checkpoint_outputs(report)
+
+
+def test_rejects_enriched_raw_metadata_before_labeling(report, monkeypatch):
+    from github_repo_auditor import checkpoint_outputs
+
+    raw_metadata_data = checkpoint_outputs.raw_metadata_data
+
+    def enriched_raw_metadata(source):
+        data = raw_metadata_data(source)
+        data["governance_history"] = [{"id": "prior"}]
+        return data
+
+    monkeypatch.setattr(checkpoint_outputs, "raw_metadata_data", enriched_raw_metadata)
+    with pytest.raises(ValueError, match="supplemental"):
+        prepare_checkpoint_outputs(report)
+
+
+def test_rejects_external_scorecard_evidence(report):
+    report.audits[0].ossf_scorecard = {"score": 9}
+    with pytest.raises(ValueError, match="supplemental"):
+        prepare_checkpoint_outputs(report)

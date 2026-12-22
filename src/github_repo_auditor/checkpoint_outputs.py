@@ -42,6 +42,131 @@ def _checkpoint_scope() -> dict[str, Any]:
     }
 
 
+# These fields are populated by the ordinary local catalog, scorecard,
+# operator/history and comparison enrichers. Fields computed directly by
+# AuditReport.from_audits (including security previews, collections, action
+# backlog and baseline/watch state) remain available to checkpoint reports.
+_SUPPLEMENTAL_REPORT_FIELDS = frozenset(
+    {
+        "portfolio_catalog",
+        "portfolio_catalog_summary",
+        "intent_alignment_summary",
+        "operating_paths_summary",
+        "scorecard",
+        "scorecards_summary",
+        "scorecard_programs",
+        "operator_summary",
+        "operator_queue",
+        "portfolio_outcomes_summary",
+        "operator_effectiveness_summary",
+        "high_pressure_queue_history",
+        "campaign_readiness_summary",
+        "action_sync_summary",
+        "next_action_sync_step",
+        "action_sync_packets",
+        "apply_readiness_summary",
+        "next_apply_candidate",
+        "action_sync_outcomes",
+        "campaign_outcomes_summary",
+        "next_monitoring_step",
+        "action_sync_tuning",
+        "campaign_tuning_summary",
+        "next_tuned_campaign",
+        "historical_portfolio_intelligence",
+        "intervention_ledger_summary",
+        "next_historical_focus",
+        "action_sync_automation",
+        "automation_guidance_summary",
+        "next_safe_automation_step",
+        "approval_ledger",
+        "approval_workflow_summary",
+        "next_approval_review",
+        "review_summary",
+        "review_alerts",
+        "material_changes",
+        "review_targets",
+        "review_history",
+        "campaign_summary",
+        "writeback_preview",
+        "writeback_results",
+        "action_runs",
+        "external_refs",
+        "managed_state_drift",
+        "rollback_preview",
+        "governance_preview",
+        "governance_approval",
+        "governance_results",
+        "governance_history",
+        "governance_drift",
+        "governance_summary",
+        "preflight_summary",
+        "reconciliation",
+        "ossf_scorecard",
+        "campaign_history",
+        "run_change_summary",
+        "run_change_counts",
+        "local_portfolio_catalog",
+        "local_initiatives",
+        "initiatives",
+        "initiative_tracker",
+        "local_scorecards",
+        "scorecards",
+        "operator_files",
+        "operator_state",
+        "prior_history",
+        "history",
+    }
+)
+_SUPPLEMENTAL_AUDIT_FIELDS = _SUPPLEMENTAL_REPORT_FIELDS
+_OVERLAY_FIELDS = frozenset(
+    {
+        "risk",
+        "risk_lookup",
+        "risk_overlay",
+        "risk_overlays",
+        "risk_tier",
+        "risk_summary",
+        "risk_posture",
+        "risk_truth",
+        "risk_score",
+        "portfolio_truth",
+        "reckoning_overlay",
+    }
+)
+
+
+def require_checkpoint_report_scope(data: dict) -> None:
+    """Reject reports carrying excluded supplemental data before labeling them.
+
+    Missing fields are permitted for a clean minimal workbook input. Derived
+    security posture and security governance previews from the current audit remain valid.
+    """
+
+    def require_empty_fields(mapping: dict, fields: frozenset[str]) -> None:
+        for key, value in mapping.items():
+            if key in fields or key in _OVERLAY_FIELDS:
+                if value is not None and not (
+                    type(value) in (dict, list, str) and not value
+                ):
+                    raise ValueError("Checkpoint report contains supplemental inputs")
+
+    if type(data) is not dict or type(data.get("audits")) is not list:
+        raise ValueError("Invalid checkpoint report")
+    if "checkpoint_scope" in data and data["checkpoint_scope"] != _checkpoint_scope():
+        raise ValueError("Checkpoint report has an incompatible supplemental scope")
+    require_empty_fields(data, _SUPPLEMENTAL_REPORT_FIELDS)
+    watch = data.get("watch_state")
+    if isinstance(watch, dict):
+        require_empty_fields(watch, frozenset({"latest_trusted_baseline"}))
+    for audit in data["audits"]:
+        if type(audit) is not dict:
+            raise ValueError("Invalid checkpoint audit")
+        require_empty_fields(audit, _SUPPLEMENTAL_AUDIT_FIELDS)
+        metadata = audit.get("metadata")
+        if isinstance(metadata, dict):
+            require_empty_fields(metadata, _SUPPLEMENTAL_AUDIT_FIELDS)
+
+
 def _validate_json(value: Any) -> None:
     """Reject non-JSON values, non-string keys and invalid Unicode."""
     if isinstance(value, str):
@@ -98,7 +223,9 @@ def prepare_checkpoint_outputs(
     if diff_data is not None or risk_lookup is not None:
         raise ValueError("Checkpoint outputs do not accept supplemental inputs")
     report_data = report.to_dict()
+    require_checkpoint_report_scope(report_data)
     raw_data = raw_metadata_data(report)
+    require_checkpoint_report_scope(raw_data)
     report_data["checkpoint_scope"] = _checkpoint_scope()
     raw_data["checkpoint_scope"] = _checkpoint_scope()
     pcc_data = pcc_export_data(report)

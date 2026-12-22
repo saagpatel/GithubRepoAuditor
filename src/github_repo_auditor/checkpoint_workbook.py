@@ -8,7 +8,10 @@ from copy import copy
 from typing import Any
 
 from github_repo_auditor.checkpoint_codec import MAX_CHECKPOINT_BYTES
-from github_repo_auditor.checkpoint_outputs import CHECKPOINT_SCOPE_NOTICE
+from github_repo_auditor.checkpoint_outputs import (
+    CHECKPOINT_SCOPE_NOTICE,
+    require_checkpoint_report_scope,
+)
 from github_repo_auditor.excel_export import (
     _build_excel_workbook,
 )
@@ -67,6 +70,7 @@ def render_checkpoint_workbook(report_json: bytes) -> bytes:
         raise ValueError("Checkpoint audits must be objects.")
     if not all(isinstance(audit.get("metadata"), dict) for audit in report["audits"]):
         raise ValueError("Checkpoint audit metadata must be an object.")
+    require_checkpoint_report_scope(report)
     _require_unique_workbook_repo_names(report)
 
     def populate(workbook):

@@ -139,3 +139,47 @@ def test_scope_notice_precedes_long_dashboard_narrative(monkeypatch):
         assert "A3:L3" in sheet.merged_cells
     finally:
         workbook.close()
+
+
+@pytest.mark.parametrize(
+    "location,field,value",
+    [
+        ("report", "portfolio_catalog_summary", {"exists": True}),
+        ("report", "scorecards_summary", {"count": 1}),
+        ("report", "operator_queue", [{"repo": "service"}]),
+        ("report", "review_history", [{"previous": True}]),
+        ("report", "risk_lookup", {"service": {"risk_tier": "high"}}),
+        ("audit", "portfolio_catalog", {"source": "local"}),
+        ("audit", "scorecard", {"grade": "A"}),
+        ("audit", "risk_tier", "high"),
+        ("audit", "risk_summary", "local risk"),
+        ("report", "campaign_summary", {"id": "prior"}),
+        ("report", "writeback_preview", {"id": "prior"}),
+        ("report", "action_runs", [{"id": "prior"}]),
+        ("report", "external_refs", {"id": "prior"}),
+        ("report", "managed_state_drift", [{"id": "prior"}]),
+        ("report", "rollback_preview", {"id": "prior"}),
+        ("report", "governance_preview", {"id": "prior"}),
+        ("report", "governance_approval", {"id": "prior"}),
+        ("report", "governance_results", {"id": "prior"}),
+        ("report", "governance_history", [{"id": "prior"}]),
+        ("report", "governance_drift", [{"id": "prior"}]),
+        ("report", "preflight_summary", {"id": "prior"}),
+        ("report", "reconciliation", {"id": "prior"}),
+        ("report", "watch_state", {"latest_trusted_baseline": {"id": "prior"}}),
+        ("audit", "ossf_scorecard", {"score": 9}),
+    ],
+)
+def test_rejects_enriched_workbook_input_before_rendering(
+    monkeypatch, location, field, value
+):
+    data = report()
+    target = data if location == "report" else data["audits"][0]
+    target[field] = value
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("enriched input reached workbook rendering")
+
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
+    with pytest.raises(ValueError, match="supplemental"):
+        render_checkpoint_workbook(json.dumps(data).encode("utf-8"))
