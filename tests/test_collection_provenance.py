@@ -345,3 +345,48 @@ def test_unresolved_legacy_owner_does_not_imply_a_transfer(tmp_path, reverse, pa
     assert diff.new_repos == board["entered"] == (prior if reverse else additions)
     assert diff.removed_repos == board["exited"] == (additions if reverse else prior)
     assert diff.score_changes == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_filter_link_targets_the_selected_owner(reverse):
+    from github_repo_auditor.web_export import _render_html
+
+    audits = [audit("alpha"), audit("beta")]
+    if reverse:
+        audits.reverse()
+    for row in audits:
+        row["metadata"]["description"] = row["metadata"]["full_name"] + " details"
+    data = report(audits, ["beta/service"])
+    html = _render_html(data, trend_data=[], collection="ops")
+    table = html.split('id="repo-table"', 1)[1].split("</table>", 1)[0]
+    assert 'data-name="beta/service"' in table
+    assert 'data-name="alpha/service"' not in table
+    assert 'href="#repo-beta-service">beta/service</a>' in table
+    target = 'id="repo-beta-service"'
+    assert html.count(target) == 1
+    card = html.split(target, 1)[1].split('class="panel"', 1)[0]
+    assert "beta/service details" in card
+    assert "alpha/service details" not in card
+
+
+@pytest.mark.parametrize("spelling", ["short", "full", "only"])
+def test_repository_change_reaches_exact_briefing(tmp_path, spelling):
+    from github_repo_auditor.report_enrichment import build_repo_briefing
+    from github_repo_auditor.web_export import _render_html
+
+    old, new = audit("alpha"), audit("alpha")
+    if spelling == "full":
+        new["metadata"]["name"] = "alpha/service"
+    if spelling == "only":
+        del new["metadata"]["name"]
+    new["overall_score"] = 0.4
+    current = report([new], ["alpha/service"])
+    diff = compare_reports(tmp_path, report([old], []), current).to_dict()
+    assert diff["repo_changes"][0]["repo_full_name"] == "alpha/service"
+    card = build_repo_briefing(new, current, diff)
+    expected = "Score regressed 0.300"
+    assert expected in card["what_changed"]["recent_change_summary"]
+    assert expected in _render_html(current, trend_data=[], diff_data=diff)
+    different = audit("other")
+    unrelated = build_repo_briefing(different, report([different], []), diff)
+    assert expected not in unrelated["what_changed"]["recent_change_summary"]

@@ -286,9 +286,11 @@ def diff_reports(
         if collection_change["old"] != collection_change["new"]:
             collection_changes.append(collection_change)
 
+        _, qualified = audit_collection_identity(new)
         repo_changes.append(
             {
                 "name": name,
+                **({"repo_full_name": qualified} if qualified else {}),
                 "old_score": round(old_score, 3),
                 "new_score": round(new_score, 3),
                 "delta": round(delta, 3),
@@ -339,52 +341,48 @@ def diff_reports(
     prev_board = build_profile_leaderboard(prev, portfolio_profile, collection_name)
     curr_board = build_profile_leaderboard(curr, portfolio_profile, collection_name)
 
-    def ranked_keys(snapshot, mapping):
+    def ranked_bounds(snapshot, mapping, aliases, memberships):
+        # An unresolved member can displace a verified member at the cutoff.
+        # Count all possible members ahead of a row, including unresolved rows
+        # without a unique comparison key.
         keys = {id(audit): key for key, audit in mapping.items()}
-        return {
-            keys[id(row["audit"])]
-            for row in rank_audits_for_profile(
-                snapshot, portfolio_profile, collection_name
-            )[:5]
-            if id(row["audit"]) in keys
-        }
+        certain, possible = set(), set()
+        known_ahead = possible_ahead = 0
+        for row in rank_audits_for_profile(snapshot, portfolio_profile):
+            audit = row["audit"]
+            state = (
+                _membership_state(
+                    snapshot, aliases, memberships, audit, collection_name
+                )
+                if collection_name
+                else True
+            )
+            if state is False:
+                continue
+            key = keys.get(id(audit))
+            if key is not None and known_ahead < 5:
+                possible.add(key)
+                if state is True and possible_ahead < 5:
+                    certain.add(key)
+            possible_ahead += 1
+            if state is True:
+                known_ahead += 1
+        return certain, possible
 
-    prev_names_ranked = ranked_keys(prev, prev_map)
-    curr_names_ranked = ranked_keys(curr, curr_map)
-    # A filtered leaderboard cannot establish entry or exit when the
-    # collection membership or repository identity is unknown on either side.
-    uncertain = set()
-    for key in prev_names_ranked | curr_names_ranked:
-        old, new = prev_map.get(key), curr_map.get(key)
-        if old is None:
-            if key in uncertain_new:
-                uncertain.add(key)
-        elif new is None:
-            if key in uncertain_old:
-                uncertain.add(key)
-        elif collection_name and (
-            _membership_state(
-                prev, prev_aliases, prev_collections, old, collection_name
-            )
-            is None
-            or _membership_state(
-                curr, curr_aliases, curr_collections, new, collection_name
-            )
-            is None
-        ):
-            uncertain.add(key)
-    prev_names_ranked -= uncertain
-    curr_names_ranked -= uncertain
+    prev_certain, prev_possible = ranked_bounds(
+        prev, prev_map, prev_aliases, prev_collections
+    )
+    curr_certain, curr_possible = ranked_bounds(
+        curr, curr_map, curr_aliases, curr_collections
+    )
+    entered = curr_certain - prev_possible - uncertain_new
+    exited = prev_certain - curr_possible - uncertain_old
     profile_leaderboards = {
         curr_board.get("profile_name", portfolio_profile): {
             "current": curr_board.get("leaders", []),
             "previous": prev_board.get("leaders", []),
-            "entered": sorted(
-                display_name(key) for key in curr_names_ranked - prev_names_ranked
-            ),
-            "exited": sorted(
-                display_name(key) for key in prev_names_ranked - curr_names_ranked
-            ),
+            "entered": sorted(display_name(key) for key in entered),
+            "exited": sorted(display_name(key) for key in exited),
             "collection_name": collection_name,
         }
     }

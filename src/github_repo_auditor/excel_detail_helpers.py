@@ -34,9 +34,15 @@ def write_hidden_table_sheet(
     for row_index, row_values in enumerate(rows, 2):
         for col_index, value in enumerate(row_values, 1):
             cell = ws.cell(row=row_index, column=col_index, value=value)
+            # Repository identities are literal data, including derived labels.
             if (
-                title == "Data_Collections"
-                and col_index == 2
+                col_index <= len(headers)
+                and headers[col_index - 1]
+                in {
+                    "Repo",
+                    "Full Name",
+                    "Top Repo",
+                }
                 and isinstance(value, str)
             ):
                 cell.data_type = "s"

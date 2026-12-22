@@ -65,9 +65,13 @@ def collection_member_identity(member: object) -> str | None:
             owner, name = full.split("/")
             if not owner or not name:
                 return None
-            if short and (
-                not valid(short)
-                or short.casefold() not in (full.casefold(), name.casefold())
+            if (
+                short is not None
+                and short != ""
+                and (
+                    not valid(short)
+                    or short.casefold() not in (full.casefold(), name.casefold())
+                )
             ):
                 return None
             return full
