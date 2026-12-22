@@ -395,3 +395,60 @@ def test_interrupted_revocation_exits_74(tmp_path, assignment):
     )
     assert result.returncode == 74, result.stderr
     assert (tmp_path / "revocation-hit").read_text() == assignment
+
+
+@pytest.mark.parametrize("phase", ["startup", "running"])
+def test_monitor_failure_exits_74(tmp_path, phase):
+    result = _run(
+        tmp_path,
+        """
+        import os, sys, threading, time
+        from github_repo_auditor import checkpoint_worker as worker
+        original = os.getppid
+        fail = sys.argv[1] == "startup"
+        def parent():
+            if fail and threading.current_thread().name == "checkpoint-parent-monitor":
+                raise KeyboardInterrupt()
+            return original()
+        os.getppid = parent
+        def serve():
+            global fail
+            fail = True
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                time.sleep(0.05)
+            raise AssertionError("monitor failed to terminate worker")
+        worker._run_checkpoint_worker(serve, parent_pid=original())
+    """,
+        phase,
+    )
+    assert result.returncode == 74, result.stderr
+
+
+def test_service_exception_propagates_after_successful_cleanup(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os, threading
+        from github_repo_auditor import checkpoint_worker as worker
+        closed = []
+        def serve():
+            worker._register_directory(lambda: closed.append(True))
+            raise ValueError("service failure")
+        try:
+            worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        except ValueError as exc:
+            assert str(exc) == "service failure"
+        else:
+            raise AssertionError("service exception lost")
+        assert closed == [True]
+        assert threading.active_count() == 1
+        try:
+            worker._require_checkpoint_worker()
+        except OSError:
+            pass
+        else:
+            raise AssertionError("access survived cleanup")
+    """,
+    )
+    assert result.returncode == 0, result.stderr

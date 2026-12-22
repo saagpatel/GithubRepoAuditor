@@ -162,6 +162,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     stop_monitor = threading.Event()
 
     def monitor_parent() -> None:
+        finished = False
         try:
             if os.getppid() != parent_pid:
                 os._exit(74)
@@ -169,12 +170,15 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
             while not stop_monitor.wait(0.1):
                 if os.getppid() != parent_pid:
                     os._exit(74)
-        except BaseException:
-            os._exit(74)
+            finished = True
+        finally:
+            if not finished:
+                os._exit(74)
 
     disposed = False
     try:
         try:
+            started = False
             try:
                 _monitor_thread = threading.Thread(
                     target=monitor_parent, name="checkpoint-parent-monitor", daemon=True
@@ -186,9 +190,11 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
                     starting_monitor = False
                 if not ready.wait(timeout=1) or not _monitor_thread.is_alive():
                     os._exit(74)
-            except BaseException:
+                started = True
+            finally:
                 # A start may have succeeded before its caller was interrupted.
-                os._exit(74)
+                if not started:
+                    os._exit(74)
 
             _session_cleanup = cleanup
             _parent_pid = parent_pid
@@ -199,20 +205,17 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
             # leaves ownership uncertain, so the dedicated process must exit.
             _parent_pid = None
             _session_cleanup = None
-            try:
-                cleanup.close()
-                if os.getppid() != parent_pid:
-                    os._exit(74)
-                if _monitor_thread is None or not _monitor_thread.is_alive():
-                    os._exit(74)
-                stop_monitor.set()
-                _monitor_thread.join(timeout=1)
-                if _monitor_thread.is_alive() or os.getppid() != parent_pid:
-                    os._exit(74)
-                _monitor_thread = None
-                disposed = True
-            except BaseException:
+            cleanup.close()
+            if os.getppid() != parent_pid:
                 os._exit(74)
+            if _monitor_thread is None or not _monitor_thread.is_alive():
+                os._exit(74)
+            stop_monitor.set()
+            _monitor_thread.join(timeout=1)
+            if _monitor_thread.is_alive() or os.getppid() != parent_pid:
+                os._exit(74)
+            _monitor_thread = None
+            disposed = True
     finally:
         if not disposed:
             os._exit(74)
