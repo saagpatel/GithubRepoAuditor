@@ -8,6 +8,7 @@ from github_repo_auditor.github_owner import validate_username
 from github_repo_auditor.models import AnalyzerResult, RepoAudit, RepoMetadata
 from github_repo_auditor.security_intelligence import (
     build_security_governance_preview,
+    scorecard_target_matches,
     valid_scorecard_score,
 )
 
@@ -638,11 +639,26 @@ def build_portfolio_hotspots(audits: list[RepoAudit]) -> list[dict]:
     return hotspots[:12]
 
 
+def _all_github_endpoints_failed(provider: dict) -> bool:
+    """Only explicit failures disprove availability in a partial legacy row."""
+    failed = ("not-configured", "unavailable")
+    sbom_failed = provider.get("sbom_status") in failed or (
+        "sbom_exportable" in provider and provider["sbom_exportable"] is not True
+    )
+    return (
+        provider.get("security_and_analysis_available") is False
+        and provider.get("secret_scanning_status") in failed
+        and provider.get("code_scanning_status") in failed
+        and sbom_failed
+    )
+
+
 def github_provider_available(provider: object) -> bool:
     return (
         isinstance(provider, dict)
         and provider.get("provider_available") is True
         and ("available" not in provider or provider["available"] is True)
+        and not _all_github_endpoints_failed(provider)
     )
 
 
@@ -683,6 +699,12 @@ def verified_provider(posture: object, name: str) -> dict | None:
             return None
         if "provider_available" in entry and entry["provider_available"] is not True:
             return None
+        if name == "scorecard" and "score" in entry:
+            score = entry["score"]
+            if type(score) not in (int, float) or score != round(
+                detailed["score"] / 10, 3
+            ):
+                return None
     return detailed
 
 
@@ -699,6 +721,8 @@ def _scanner_value(provider: object, scanner: str, *, historical: bool) -> int |
     if not isinstance(analysis, dict):
         return None
     if scanner in analysis:
+        if provider.get("security_and_analysis_available", True) is not True:
+            return None
         configured = analysis[scanner]
         if not isinstance(configured, dict) or configured.get("status") != "enabled":
             return None
@@ -764,20 +788,22 @@ def scanner_status_label(provider: dict, scanner: str) -> str:
     analysis = provider.get("security_and_analysis")
     config = analysis.get(scanner) if isinstance(analysis, dict) else None
     status = provider.get(scanner + "_status")
+
+    def absent_or_zero(value: object) -> bool:
+        return value is None or (type(value) is int and value == 0)
+
     if (
         isinstance(config, dict)
         and status in ("enabled", "disabled")
         and config.get("status") == status
         and provider.get("security_and_analysis_available", True) is True
-        and provider.get(scanner + "_alerts") is None
-        and provider.get(scanner + "_observed_alerts") is None
         and provider.get(scanner + "_alerts_complete", False) is False
-        and not any(
-            v
-            for k, v in provider.items()
-            if isinstance(k, str)
-            and k.startswith(scanner + "_")
-            and k.endswith("_alerts")
+        and all(
+            absent_or_zero(value)
+            for key, value in provider.items()
+            if isinstance(key, str)
+            and key.startswith(scanner + "_")
+            and key.endswith("_alerts")
         )
     ):
         return status
@@ -870,12 +896,11 @@ def _coverage(rows: list[tuple[str, object]], name: str) -> int | None:
         detail = posture.get(name)
         if not isinstance(detail, dict):
             return None
-        if name == "scorecard" and "repo" in detail:
-            target = detail["repo"]
-            if (
-                not isinstance(target, str)
-                or not target.isascii()
-                or target.lower() != f"github.com/{full_name}".lower()
+        if name == "scorecard":
+            if detail.get("reason") == "scorecard-target-conflict":
+                return None
+            if "repo" in detail and not scorecard_target_matches(
+                detail["repo"], full_name
             ):
                 return None
         if verified_provider(posture, name) is not None:

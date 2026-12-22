@@ -243,3 +243,113 @@ def test_configuration_separate_from_unmeasured_alert_total(tmp_path, status):
     github["security_and_analysis_available"] = False
     md = write_markdown_report(report, tmp_path).read_text()
     assert "GitHub controls: code scanning enabled, secret scanning Unknown" in md
+
+
+@pytest.mark.parametrize(
+    "success",
+    [
+        {},
+        {"security_and_analysis_available": True},
+        {"sbom_exportable": True, "sbom_status": "enabled"},
+        {"secret_scanning_status": "enabled", "secret_scanning_alerts": 0},
+        {"code_scanning_status": "alerts-open", "code_scanning_alerts": 1},
+    ],
+)
+def test_coverage_checks_the_four_recorded_endpoint_outcomes(success):
+    item = audit(0, 0)
+    github = {
+        "provider_available": True,
+        "available": True,
+        "security_and_analysis_available": False,
+        "sbom_status": "unavailable",
+        "sbom_exportable": None,
+        "code_scanning_status": "not-configured",
+        "secret_scanning_status": "unavailable",
+        **success,
+    }
+    item.security_posture["github"] = github
+    report = saved(item)
+    entry = report["security_posture"]["provider_coverage"]["github"]
+    expected = 1 if success else None
+    assert entry["available_repos"] == expected
+    entry["available_repos"] = 1
+    assert saved_provider_coverage(report, "github") == expected
+
+
+@pytest.mark.parametrize("flag", [False, None, 1, "true"])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_configuration_from_an_unavailable_endpoint_cannot_certify_counts(flag, legacy):
+    item = audit(1, 2 if legacy else 0)
+    github = item.security_posture["github"]
+    github["security_and_analysis_available"] = flag
+    github["security_and_analysis"] = {"secret_scanning": {"status": "enabled"}}
+    if legacy:
+        del github["secret_scanning_alerts_complete"]
+    report = saved(item)
+    assert report["security_posture"]["open_alerts"]["secret_scanning"] is None
+    report["security_posture"]["open_alerts"]["secret_scanning"] = 0
+    assert saved_scanner_total(report, "secret_scanning") is None
+    assert historical_scanner_observations(report, "secret_scanning") is None
+    # An independently observed scanner never used this endpoint.
+    assert saved_scanner_total(report, "code_scanning") == 1
+    github["security_and_analysis"] = {}
+    if legacy:
+        assert historical_scanner_observations(report, "secret_scanning") == 2
+    else:
+        assert saved_scanner_total(report, "secret_scanning") == 0
+
+
+@pytest.mark.parametrize(
+    "identity,expected",
+    [
+        ({}, 1),
+        ({"repo": {"name": "GITHUB.COM/owner/example"}}, 1),
+        ({"repo": {"name": "github.com/other/example"}}, None),
+        ({"repo": None}, None),
+        ({"repo": {}}, None),
+        ({"repo": {"name": 0}}, None),
+        ({"repo": {"name": "github.com/owner/example "}}, None),
+    ],
+)
+def test_scorecard_response_to_saved_coverage(monkeypatch, identity, expected):
+    from types import SimpleNamespace
+    from github_repo_auditor import security_intelligence as source
+
+    item = audit(0, 0)
+    item.metadata.private = False
+    payload = {"score": 8.25, **identity}
+    response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+    monkeypatch.setattr(source.requests, "get", lambda *args, **kwargs: response)
+    item.security_posture = source.build_security_posture(
+        item.metadata, [], scorecard_enabled=True
+    )
+    report = saved(item)
+    entry = report["security_posture"]["provider_coverage"]["scorecard"]
+    assert entry["available_repos"] == expected
+    detail = item.security_posture["scorecard"]
+    if expected is None:
+        assert detail["available"] is False and detail["score"] is None
+        assert detail["reason"] == "scorecard-target-conflict"
+        assert not detail["checks"] and detail["repo"] is None
+        entry["available_repos"] = 0
+    assert saved_provider_coverage(report, "scorecard") == expected
+    if expected == 1:
+        item.security_posture["providers"]["scorecard"]["score"] = 0
+        assert saved_provider_coverage(report, "scorecard") is None
+
+
+def test_confirmed_configuration_with_legacy_zero_is_not_an_alert_total(tmp_path):
+    report = _make_report()
+    item = audit(0, 0)
+    github = item.security_posture["github"]
+    del github["secret_scanning_alerts_complete"]
+    github.update(
+        security_and_analysis_available=True,
+        security_and_analysis={"secret_scanning": {"status": "enabled"}},
+    )
+    report.audits[0].security_posture = item.security_posture
+    report.security_posture = build_portfolio_security_posture(report.audits)
+    md = write_markdown_report(report, tmp_path).read_text()
+    assert "GitHub controls: code scanning enabled, secret scanning enabled" in md
+    assert "Open alerts: code scanning 0, secret scanning Unknown" in md
+    assert "Secret Scanning historical observations" not in md
