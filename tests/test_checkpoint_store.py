@@ -3,7 +3,9 @@
 import json
 import hashlib
 import os
+import subprocess
 import sys
+import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -327,3 +329,129 @@ def test_linked_output_directory_and_unsafe_permissions_rejected(tmp_path, local
     with pytest.raises(OSError), checkpoints.open_checkpoint(real, "one", resume=False):
         pytest.fail("unsafe output admitted")
     assert not list(real.iterdir())
+
+
+@pytest.mark.parametrize("when", ["before-resume", "after-open"])
+def test_unwritable_run_rejected_before_recovery(tmp_path, local_mount, when):
+    with checkpoints.open_checkpoint(tmp_path, "one", resume=False) as store:
+        store.start({})
+        store.append(audit("repo"))
+    directory = tmp_path / "checkpoint-one"
+    originals = {p.name: p.read_bytes() for p in directory.iterdir()}
+    if when == "before-resume":
+        directory.chmod(0o500)
+    try:
+        with pytest.raises(OSError):
+            with checkpoints.open_checkpoint(tmp_path, "one", resume=True) as store:
+                if when == "after-open":
+                    directory.chmod(0o500)
+                store.load()
+    finally:
+        directory.chmod(0o700)
+    assert {p.name: p.read_bytes() for p in directory.iterdir()} == originals
+
+
+def test_readonly_mount_rejected_for_both_platforms(tmp_path, local_mount, monkeypatch):
+    with checkpoints.open_checkpoint(tmp_path, "one", resume=False) as store:
+        store.start({})
+    directory = tmp_path / "checkpoint-one"
+    calls = []
+
+    def readonly(fd, *, writable):
+        calls.append(writable)
+        raise OSError("read-only mount")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(linux_publication_mount, "require_linux_mount", readonly)
+        if sys.platform == "linux":
+            with pytest.raises(OSError, match="read-only"):
+                with checkpoints.open_checkpoint(tmp_path, "one", resume=True) as store:
+                    store.load()
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(checkpoints, "sys", SimpleNamespace(platform="darwin"))
+            patch.setattr(checkpoints, "require_ownership_mount", readonly)
+            with pytest.raises(OSError, match="read-only"):
+                checkpoints._require_writable_directory(fd)
+    finally:
+        os.close(fd)
+    assert calls and all(calls)
+    assert len(list(directory.iterdir())) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("mode", ["idle-child", "unwind-child"])
+def test_forked_checkpoint_context(tmp_path, local_mount, mode):
+    # Run fork without pytest plugins, threads, or inherited test-runner locks.
+    script = textwrap.dedent("""
+        import os
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+        from github_repo_auditor import checkpoint_store as c
+        from github_repo_auditor import linux_publication_mount as lm, report_exports as re
+
+        re.require_linux_mount = lambda *a, **kw: None
+        lm.require_linux_mount = lambda *a, **kw: None
+        lm._query_mount = lambda fd: SimpleNamespace(unique_id=1)
+        root, mode = Path(sys.argv[1]), sys.argv[2]
+        read_fd, write_fd = os.pipe()
+        if mode == "idle-child":
+            child = None
+            try:
+                with c.open_checkpoint(root, "one", resume=False) as store:
+                    store.start({})
+                    child = os.fork()
+                    if child == 0:
+                        os.close(write_fd)
+                        os.read(read_fd, 1)
+                        os._exit(0)
+                with c.open_checkpoint(root, "one", resume=True) as store:
+                    assert store.load() == ([], {})
+            finally:
+                os.close(write_fd)
+                os.close(read_fd)
+                if child:
+                    assert os.waitpid(child, 0)[1] == 0
+        else:
+            child = None
+            reused = None
+            with c.open_checkpoint(root, "one", resume=False) as store:
+                store.start({})
+                child = os.fork()
+                if child == 0:
+                    reused = store._directory
+                    os.close(reused)
+                    replacement = os.open(root / "sentinel", os.O_CREAT | os.O_RDWR, 0o600)
+                    if replacement != reused:
+                        os.dup2(replacement, reused)
+                        os.close(replacement)
+                    # Leave the inherited context with a reused descriptor.
+                else:
+                    assert os.waitpid(child, 0)[1] == 0
+                    store.append({"metadata": {"name": "repo"}})
+            if child == 0:
+                try:
+                    assert os.path.samestat(os.fstat(reused), (root / "sentinel").stat())
+                    try:
+                        with c.open_checkpoint(root, "one", resume=True):
+                            raise AssertionError("parent lock was released")
+                    except BlockingIOError:
+                        pass
+                except BaseException:
+                    import traceback
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            os.close(read_fd)
+            os.close(write_fd)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(tmp_path), mode],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

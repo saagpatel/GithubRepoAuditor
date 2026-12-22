@@ -25,7 +25,10 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from github_repo_auditor import linux_publication_mount
-from github_repo_auditor.replacement_metadata import require_private_access
+from github_repo_auditor.replacement_metadata import (
+    require_ownership_mount,
+    require_private_access,
+)
 from github_repo_auditor.report_exports import _trusted_directory
 
 MAX_CHECKPOINT_BYTES = 64 * 1024 * 1024
@@ -66,6 +69,7 @@ def _pin_component(
     chain: list[tuple[str, int]], name: str, access: int
 ) -> Iterator[None]:
     """Own a directory descriptor for exactly the lifetime of its chain entry."""
+    owner_pid = os.getpid()
     parent = chain[-1][1] if chain else None
     fd = os.open(name, access | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
@@ -75,13 +79,15 @@ def _pin_component(
         finally:
             chain.pop()
     finally:
-        os.close(fd)
+        if os.getpid() == owner_pid:
+            os.close(fd)
 
 
 @contextmanager
 def _pin_output(output: Path) -> Iterator[list[tuple[str, int]]]:
     # Resolve every component relative to its already-pinned parent. A final
     # O_NOFOLLOW alone cannot protect intermediate path components.
+    owner_pid = os.getpid()
     with ExitStack() as stack:
         chain: list[tuple[str, int]] = []
         for index, name in enumerate(output.parts):
@@ -91,7 +97,8 @@ def _pin_output(output: Path) -> Iterator[list[tuple[str, int]]]:
             stack.enter_context(_pin_component(chain, name, access))
         _verify_ancestors(chain)
         yield chain
-        _verify_ancestors(chain)
+        if os.getpid() == owner_pid:
+            _verify_ancestors(chain)
 
 
 def _same_mount(parent: int, child: int) -> None:
@@ -104,6 +111,30 @@ def _same_mount(parent: int, child: int) -> None:
         same = os.fstat(parent).st_dev == os.fstat(child).st_dev
     if not same:
         raise OSError("Checkpoint crosses a mount boundary.")
+
+
+def _require_writable_directory(fd: int) -> None:
+    if sys.platform == "darwin":
+        require_ownership_mount(fd, writable=True)
+    else:
+        linux_publication_mount.require_linux_mount(fd, writable=True)
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or not info.st_mode & stat.S_IWUSR
+        or not info.st_mode & stat.S_IXUSR
+    ):
+        raise OSError(
+            "Checkpoint directory is not writable and searchable by its owner."
+        )
+    options = {"dir_fd": fd}
+    if os.access in os.supports_effective_ids:
+        options["effective_ids"] = True
+    elif os.getuid() != os.geteuid() or os.getgid() != os.getegid():
+        raise OSError("Cannot verify effective checkpoint directory access.")
+    if not os.access(".", os.W_OK | os.X_OK, **options):
+        raise OSError("Checkpoint directory is not writable and searchable.")
 
 
 def _private_file(fd: int) -> os.stat_result:
@@ -230,6 +261,7 @@ class CheckpointStore:
         _verify_ancestors(self._ancestors)
         _trusted_directory(self._parent, self._output, parent=True)
         _trusted_directory(self._directory, self._path, parent=False)
+        _require_writable_directory(self._directory)
         _same_mount(self._parent, self._directory)
         _verify_ancestors(self._ancestors)
         if sys.platform == "linux" and "system.posix_acl_access" in os.listxattr(
@@ -504,6 +536,8 @@ def open_checkpoint(
     cooperating writers. Failures preserve all files for manual inspection.
     Ancestor renames cannot be prohibited, but operations use pinned descriptors
     and reject observed changes to their path bindings.
+    A forked child cannot use the store. If the writer crashes while a child
+    still holds inherited descriptors, its lock can persist until that child exits.
     """
     if sys.platform not in {"darwin", "linux"}:
         raise OSError("Checkpoints require macOS or verified local Linux storage.")
@@ -524,6 +558,7 @@ def open_checkpoint(
             created = os.stat(name, dir_fd=parent, follow_symlinks=False)
             os.fsync(parent)
         _verify_ancestors(ancestors)
+        owner_pid = os.getpid()
         directory = os.open(
             name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
         )
@@ -536,16 +571,25 @@ def open_checkpoint(
                 created, os.fstat(directory)
             ):
                 raise OSError("New checkpoint directory changed.")
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            store = CheckpointStore(
-                output, parent, output / name, directory, run_id, resume, ancestors
-            )
+            locked = False
             try:
-                store._verify_dirs()
-                if not resume and store._record_names():
-                    raise OSError("New checkpoint directory is not empty.")
-                yield store
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                store = CheckpointStore(
+                    output, parent, output / name, directory, run_id, resume, ancestors
+                )
+                try:
+                    store._verify_dirs()
+                    if not resume and store._record_names():
+                        raise OSError("New checkpoint directory is not empty.")
+                    yield store
+                finally:
+                    store._active = False
             finally:
-                store._active = False
+                # flock is shared across fork. Only the acquiring process may
+                # explicitly unlock; a child must leave the parent's lock alone.
+                if locked and os.getpid() == owner_pid:
+                    fcntl.flock(directory, fcntl.LOCK_UN)
         finally:
-            os.close(directory)
+            if os.getpid() == owner_pid:
+                os.close(directory)
