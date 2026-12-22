@@ -6,6 +6,7 @@ import os
 import struct
 import subprocess
 import sys
+import sysconfig
 import textwrap
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,9 @@ import pytest
 from github_repo_auditor import checkpoint_directory as directories
 from github_repo_auditor import linux_publication_mount, report_exports
 
+# Isolated children do not inherit the pytest process's GIL setting.
+_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+_GIL_ARGS = ("-X", "gil=1") if _FREE_THREADED else ()
 requires_supported_worker = pytest.mark.skipif(
     sys.implementation.name != "cpython"
     or sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)}
@@ -622,7 +626,8 @@ def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(
             import signal
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
         env = dict(os.environ, TEST_ROOT=str(root))
-        worker = subprocess.Popen([sys.executable, "-I", "-B", "-c", sys.argv[1]],
+        gil = ["-X", "gil=1"] if sys._xoptions.get("gil") == "1" else []
+        worker = subprocess.Popen([sys.executable, *gil, "-I", "-B", "-c", sys.argv[1]],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, close_fds=True, env=env)
         ready = worker.stdout.readline()
@@ -674,6 +679,7 @@ def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(
     result = subprocess.run(
         [
             sys.executable,
+            *_GIL_ARGS,
             "-I",
             "-B",
             "-c",
@@ -920,7 +926,7 @@ def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
     import select
     import fcntl
 
-    command = [sys.executable, "-I", "-B", "-c", _SESSION, str(tmp_path)]
+    command = [sys.executable, *_GIL_ARGS, "-I", "-B", "-c", _SESSION, str(tmp_path)]
     with subprocess.Popen(
         [*command, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as process:
@@ -1122,7 +1128,7 @@ def test_concrete_directory_session_ownership(tmp_path, mode):
         print("returned", flush=True)
     """)
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", script, str(tmp_path), mode],
+        [sys.executable, *_GIL_ARGS, "-I", "-B", "-c", script, str(tmp_path), mode],
         capture_output=True,
         text=True,
         timeout=15,

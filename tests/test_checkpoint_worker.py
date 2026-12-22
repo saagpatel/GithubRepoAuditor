@@ -4,11 +4,15 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 import textwrap
 
 import pytest
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX")
+# Isolated children do not inherit the pytest process's GIL setting.
+_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+_GIL_ARGS = ("-X", "gil=1") if _FREE_THREADED else ()
 requires_supported_worker = pytest.mark.skipif(
     sys.implementation.name != "cpython"
     or sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)}
@@ -17,10 +21,18 @@ requires_supported_worker = pytest.mark.skipif(
 )
 
 
-def _run(tmp_path, script, *args, timeout=15):
+def _run(tmp_path, script, *args, timeout=15, gil_args=_GIL_ARGS):
     env = {"PATH": os.defpath, "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}
     return subprocess.run(
-        [sys.executable, "-I", "-B", "-c", textwrap.dedent(script), *map(str, args)],
+        [
+            sys.executable,
+            *gil_args,
+            "-I",
+            "-B",
+            "-c",
+            textwrap.dedent(script),
+            *map(str, args),
+        ],
         env=env,
         capture_output=True,
         text=True,
@@ -282,7 +294,8 @@ def test_worker_exits_when_original_parent_dies(tmp_path):
         import os, subprocess, sys, time
         from pathlib import Path
         root = Path(sys.argv[1])
-        subprocess.Popen([sys.executable, "-I", "-B", "-c", sys.argv[2], str(root)],
+        gil = ["-X", "gil=1"] if sys._xoptions.get("gil") == "1" else []
+        subprocess.Popen([sys.executable, *gil, "-I", "-B", "-c", sys.argv[2], str(root)],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, close_fds=True)
         deadline = time.monotonic() + 5
@@ -350,7 +363,7 @@ def test_worker_is_spent_after_one_session(fail):
                 raise AssertionError("worker session remained usable")
     """)
     subprocess.run(
-        [sys.executable, "-I", "-B", "-c", script, str(fail)],
+        [sys.executable, *_GIL_ARGS, "-I", "-B", "-c", script, str(fail)],
         timeout=10,
         check=True,
     )
@@ -407,6 +420,7 @@ def test_join_cannot_accept_an_already_exited_late_monitor(tmp_path):
         # Model a delayed monitor exit and an interrupted main thread.
         # Use the real monitor, stop signal and join, with a synthetic clock.
         now = [0.0]
+        entered_join = threading.Event()
         worker.time = SimpleNamespace(monotonic=lambda: now[0])
         wait = worker._Signal.wait
         signal = worker._Signal.signal
@@ -414,6 +428,7 @@ def test_join_cannot_accept_an_already_exited_late_monitor(tmp_path):
         def delayed_exit(self, timeout):
             stopped = wait(self, timeout)
             if stopped and threading.current_thread() is not threading.main_thread():
+                assert entered_join.wait(timeout=2)
                 now[0] = 1.125
             return stopped
         worker._Signal.wait = delayed_exit
@@ -422,6 +437,7 @@ def test_join_cannot_accept_an_already_exited_late_monitor(tmp_path):
                 now[0] = 0.25
                 signal(self)
             def interrupted_join(self, timeout=None):
+                entered_join.set()
                 join(self, timeout=3)
                 assert not self.is_alive() and now[0] == 1.125
                 os.write(1, f"joined {timeout}".encode())
@@ -969,5 +985,6 @@ def test_worker_rejects_disabled_gil_before_admission(tmp_path):
         else:
             raise AssertionError("free-threaded runtime admitted")
     """,
+        gil_args=("-X", "gil=0") if _FREE_THREADED else (),
     )
     assert result.returncode == 0, result.stderr
