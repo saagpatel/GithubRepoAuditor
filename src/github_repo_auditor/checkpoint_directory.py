@@ -259,13 +259,20 @@ class _CheckpointDirectory:
         with self._operation():
             self.verify()
             if self._descriptor is None:
-                raise OSError("Checkpoint directory is closed or belongs to another writer.")
+                raise OSError(
+                    "Checkpoint directory is closed or belongs to another writer."
+                )
             yield self._descriptor
 
     def verify(self) -> None:
         with self._operation():
             _require_checkpoint_worker()
-            if self._disposal_uncertain or self._verification_uncertain or not self._locked:
+            if (
+                self._state != "active"
+                or self._disposal_uncertain
+                or self._verification_uncertain
+                or not self._locked
+            ):
                 raise OSError(
                     "Checkpoint directory is closed or belongs to another writer."
                 )
@@ -480,10 +487,11 @@ class _CheckpointDirectory:
             self._state = "closed"
         if self._disposal_uncertain or self._state in ("entering", "closing"):
             raise OSError("Checkpoint context disposal was interrupted.")
-        if self._operation_depth:
-            raise OSError("Checkpoint directory operation is still active.")
         if self._state == "active":
             self._state = "closing"
+            if self._operation_depth:
+                self._state = "active"
+                raise OSError("Checkpoint directory operation is still active.")
             self._close(None, None, None)
             self._state = "closed"
             self._disposed = True
@@ -499,13 +507,15 @@ class _CheckpointDirectory:
             return False
         if (
             self._state != "active"
-            or self._operation_depth
             or self._disposal_uncertain
             or not _same_owner(self._owner, owner)
             or self._context is None
         ):
             raise OSError("Checkpoint directory belongs to another writer.")
         self._state = "closing"
+        if self._operation_depth:
+            self._state = "active"
+            raise OSError("Checkpoint directory operation is still active.")
         result = self._close(exc_type, exc_value, traceback)
         self._state = "closed"
         if not self._disposal_uncertain and not self._verification_uncertain:

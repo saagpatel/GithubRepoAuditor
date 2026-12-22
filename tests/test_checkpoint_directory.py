@@ -63,7 +63,9 @@ def test_invalid_id_rejected_before_path_access(tmp_path, run_id):
 
 
 def test_scoped_directory_borrow_lifetime(tmp_path, local_mount):
-    with directories._open_checkpoint_directory(tmp_path, "borrow", resume=False) as directory:
+    with directories._open_checkpoint_directory(
+        tmp_path, "borrow", resume=False
+    ) as directory:
         with directory.borrow_fd() as outer:
             with directory.borrow_fd() as inner:
                 assert os.path.samestat(os.fstat(outer), os.fstat(inner))
@@ -73,6 +75,26 @@ def test_scoped_directory_borrow_lifetime(tmp_path, local_mount):
                 directory.__exit__(None, None, None)
             assert os.path.samestat(os.fstat(outer), directory.path.stat())
         directory.verify()
+
+
+def test_directory_operations_reject_closing_state(tmp_path, local_mount, monkeypatch):
+    context = directories._open_checkpoint_directory(tmp_path, "closing", resume=False)
+    close = context._close
+    calls = []
+
+    def checked_close(*args):
+        with pytest.raises(OSError, match="closed"):
+            context.verify()
+        with pytest.raises(OSError, match="closed"):
+            with context.borrow_fd():
+                pass
+        calls.append(True)
+        return close(*args)
+
+    monkeypatch.setattr(context, "_close", checked_close)
+    with context:
+        pass
+    assert calls == [True]
 
 
 def test_directory_lifetime_and_exclusive_resume(tmp_path, local_mount):
