@@ -249,17 +249,20 @@ class _CheckpointDirectory:
         _same_mount(parent, self._descriptor)
         _verify_ancestors(self._ancestors)
 
-    def _acquire(self, output: Path, stack: ExitStack) -> bool:
-        ancestors = stack.enter_context(_pin_output(output))
+    @contextmanager
+    def _acquire(
+        self, output: Path, ancestors: list[tuple[str, int]]
+    ) -> Iterator[bool]:
         parent = ancestors[-1][1]
         _trusted_directory(parent, output, parent=True)
         _require_no_linux_acls(parent)
         _verify_ancestors(ancestors)
-        # Keep the parent locked from before creation until the verified run
-        # lock belongs to the outer stack. Different runs can then coexist.
-        with _lock_run(parent) as admitted:
-            if not admitted:
-                return False
+        # Serialize creation until the verified run lock is held. Scope
+        # the run descriptor explicitly through lock release and readback.
+        with ExitStack() as acquisition:
+            if not acquisition.enter_context(_lock_run(parent)):
+                yield False
+                return
             _verify_ancestors(ancestors)
             _trusted_directory(parent, output, parent=True)
             _require_no_linux_acls(parent)
@@ -270,18 +273,19 @@ class _CheckpointDirectory:
                 created = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 os.fsync(parent)
             _verify_ancestors(ancestors)
-            directory = stack.enter_context(_pin_run(name, parent))
-            if created is not None and not os.path.samestat(
-                created, os.fstat(directory)
-            ):
-                raise OSError("New checkpoint directory changed.")
-            self._path = output / name
-            self._ancestors, self._descriptor = ancestors, directory
-            self._verify_candidate()
-            if not stack.enter_context(_lock_run(directory)):
-                return False
-            self._verify_candidate()
-        return True
+            with _pin_run(name, parent) as directory:
+                if created is not None and not os.path.samestat(
+                    created, os.fstat(directory)
+                ):
+                    raise OSError("New checkpoint directory changed.")
+                self._path = output / name
+                self._ancestors, self._descriptor = ancestors, directory
+                self._verify_candidate()
+                with _lock_run(directory) as admitted:
+                    if admitted:
+                        self._verify_candidate()
+                        acquisition.close()
+                    yield admitted
 
     @contextmanager
     def _open(self):
@@ -293,8 +297,11 @@ class _CheckpointDirectory:
             raise ValueError(
                 "Checkpoint output directory must be canonical and unlinked."
             )
-        with ExitStack() as stack:
-            if self._acquire(output, stack):
+        with (
+            _pin_output(output) as ancestors,
+            self._acquire(output, ancestors) as admitted,
+        ):
+            if admitted:
                 self._locked = True
                 try:
                     _require_checkpoint_worker()
