@@ -153,3 +153,43 @@ def test_invalid_containers_do_not_hide_diagnostics(counts, tmp_path, monkeypatc
     assert "Unknown improvements" in content
     assert "Errors: Unknown | Warnings: Unknown" in content
     assert "Diagnostic remains visible" in content
+
+
+@pytest.mark.parametrize(
+    "diff,label",
+    [(None, "Unknown"), ({"score_improvements": [{"name": "example"}]}, "1")],
+)
+def test_empty_counts_use_same_comparison_in_both_reports(
+    tmp_path, monkeypatch, diff, label
+):
+    from github_repo_auditor.reporter import write_markdown_report
+    from tests.test_reporter import _make_report
+
+    monkeypatch.chdir(tmp_path)
+    report = _make_report()
+    report.preflight_summary = "invalid"
+    report.run_change_counts = {}
+    report.run_change_summary = "Saved comparison"
+    html = _render_html(report.to_dict(), trend_data=[], diff_data=diff)
+    markdown = write_markdown_report(report, tmp_path, diff_data=diff).read_text()
+    assert f"<strong>Improving:</strong> {label}" in html
+    assert f"{label} improvements" in markdown
+    for output in (markdown, html):
+        assert "Preflight summary is unreadable" in output
+
+
+def test_incomplete_comparison_never_invents_a_clean_summary(tmp_path, monkeypatch):
+    from github_repo_auditor.reporter import write_markdown_report
+    from tests.test_reporter import _make_report
+
+    monkeypatch.chdir(tmp_path)
+    report = _make_report()
+    report.run_change_counts = {}
+    report.run_change_summary = ""
+    diff = {"average_score_delta": 0.1}
+    html = _render_html(report.to_dict(), trend_data=[], diff_data=diff)
+    markdown = write_markdown_report(report, tmp_path, diff_data=diff).read_text()
+    for output in (html, markdown):
+        assert "incomplete change counts" in output
+        assert "0 meaningful improvements" not in output
+        assert "0 promotions" not in output

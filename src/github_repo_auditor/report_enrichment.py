@@ -1084,8 +1084,8 @@ def build_weekly_review_pack(
         "suggested_reading_order": suggested_reading_order,
         "next_best_workflow_step": next_best_workflow_step,
         "portfolio_headline": str(portfolio_headline),
-        "run_change_summary": build_run_change_summary(
-            diff_data if diff_data is not None else data.get("diff_data")
+        "run_change_summary": displayed_change_summary(
+            data, diff_data if diff_data is not None else data.get("diff_data")
         ),
         "queue_pressure_summary": build_queue_pressure_summary(data, diff_data),
         "trust_actionability_summary": build_trust_actionability_summary(data),
@@ -2726,8 +2726,15 @@ def display_report_count(*values: object) -> str:
 
 def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] | None:
     """Do not infer a clean preflight from missing counts or hide recorded failures."""
-    if not isinstance(summary, dict) or not summary:
+    if summary is None or summary == {}:
         return None
+    if not isinstance(summary, dict):
+        return (
+            "unknown",
+            "Unknown",
+            "Unknown",
+            [{"summary": "Preflight summary is unreadable"}],
+        )
     warnings = display_report_count(summary.get("warnings"))
     errors = display_report_count(summary.get("blocking_errors"))
     checks = summary.get("checks")
@@ -2749,6 +2756,74 @@ def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] |
     return status, errors, warnings, entries
 
 
+def displayed_run_counts(data: dict, diff_data: dict | None) -> dict:
+    """AuditReport uses an empty mapping until a comparison is available."""
+    saved = data.get("run_change_counts", {})
+    if not isinstance(saved, dict):
+        return {}
+    if saved:
+        return saved
+    if not isinstance(diff_data, dict):
+        return {}
+    result = {}
+    for key in (
+        "score_improvements",
+        "score_regressions",
+        "security_changes",
+        "collection_changes",
+        "new_repos",
+    ):
+        rows = diff_data.get(key)
+        if isinstance(rows, list):
+            result[key] = len(rows)
+    tiers = diff_data.get("tier_changes")
+    if isinstance(tiers, list) and all(
+        isinstance(row, dict)
+        and isinstance(row.get("old_tier"), str)
+        and isinstance(row.get("new_tier"), str)
+        and all(
+            type(row.get(field)) in (int, float) and 0 <= row[field] <= 1
+            for field in ("old_score", "new_score")
+        )
+        for row in tiers
+    ):
+        observed = build_run_change_counts({"tier_changes": tiers})
+        for key in ("tier_promotions", "tier_demotions"):
+            result[key] = observed[key]
+    return result
+
+
+def displayed_change_summary(data: dict, diff_data: dict | None) -> str:
+    saved = data.get("run_change_summary")
+    if isinstance(saved, str) and saved:
+        return saved
+    if not diff_data:
+        return NO_BASELINE_SUMMARY
+    counts = displayed_run_counts(data, diff_data)
+    keys = (
+        "score_improvements",
+        "score_regressions",
+        "tier_promotions",
+        "tier_demotions",
+    )
+    if not all(is_report_count(counts.get(key)) for key in keys):
+        return "The comparison has incomplete change counts."
+    delta = (
+        diff_data.get("average_score_delta") if isinstance(diff_data, dict) else None
+    )
+    change = (
+        f"Average score moved {delta:+.3f}. "
+        if type(delta) in (int, float) and -1 <= delta <= 1
+        else ""
+    )
+    return (
+        f"{change}{counts['score_improvements']} meaningful improvements, "
+        f"{counts['score_regressions']} regressions, "
+        f"{counts['tier_promotions']} promotions, "
+        f"and {counts['tier_demotions']} demotions were recorded."
+    )
+
+
 def build_queue_pressure_summary(
     report_data: Any, diff_data: dict | None = None
 ) -> str:
@@ -2763,11 +2838,7 @@ def build_queue_pressure_summary(
             f"{display_report_count(counts.get('deferred'))} deferred item(s) are currently in the queue."
         )
 
-    run_change_counts = (
-        _mapping(data.get("run_change_counts"))
-        if "run_change_counts" in data
-        else build_run_change_counts(diff_data)
-    )
+    run_change_counts = displayed_run_counts(data, diff_data)
     return (
         f"{display_report_count(run_change_counts.get('score_improvements'))} improving, "
         f"{display_report_count(run_change_counts.get('score_regressions'))} regressing, "

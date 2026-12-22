@@ -52,8 +52,8 @@ from github_repo_auditor.report_enrichment import (
     build_queue_pressure_summary,
     build_repo_briefing,
     build_risk_lookup,
-    build_run_change_counts,
-    build_run_change_summary,
+    displayed_run_counts,
+    displayed_change_summary,
     build_score_explanation,
     build_top_recommendation_summary,
     build_trust_actionability_summary,
@@ -360,9 +360,7 @@ def _operator_section(data: dict) -> str:
     queue_pressure_summary = build_queue_pressure_summary(data)
     top_recommendation_summary = build_top_recommendation_summary(data)
     trust_actionability_summary = build_trust_actionability_summary(data)
-    run_change_summary = data.get("run_change_summary") or build_run_change_summary(
-        None
-    )
+    run_change_summary = displayed_change_summary(data, None)
     counts = summary.get("counts") if isinstance(summary, dict) else None
     if not isinstance(counts, dict):
         counts = {}
@@ -801,7 +799,7 @@ def _weekly_review_pack_section(report_data: dict, diff_data: dict | None) -> st
           <div class="meta-line"><strong>Suggested Reading Order:</strong> {escape(weekly_pack.get("suggested_reading_order", "Read Dashboard, then Run Changes, then Review Queue."))}</div>
           <div class="meta-line"><strong>Next Best Workflow Step:</strong> {escape(weekly_pack.get("next_best_workflow_step", "Open the standard workbook first, then use --control-center for read-only triage."))}</div>
           <div class="meta-line"><strong>Portfolio Headline:</strong> {escape(weekly_pack.get("portfolio_headline", "No weekly headline is recorded yet."))}</div>
-          <div class="meta-line"><strong>Run Changes:</strong> {escape(weekly_pack.get("run_change_summary", build_run_change_summary(diff_data)))}</div>
+          <div class="meta-line"><strong>Run Changes:</strong> {escape(weekly_pack.get("run_change_summary", displayed_change_summary(report_data, diff_data)))}</div>
           <div class="meta-line"><strong>Queue Pressure:</strong> {escape(weekly_pack.get("queue_pressure_summary", build_queue_pressure_summary(report_data, diff_data)))}</div>
           <div class="meta-line"><strong>Trust / Actionability:</strong> {escape(weekly_pack.get("trust_actionability_summary", build_trust_actionability_summary(report_data)))}</div>
           <div class="meta-line"><strong>What To Do This Week:</strong> {escape(weekly_pack.get("what_to_do_this_week", build_top_recommendation_summary(report_data)))}</div>
@@ -1128,16 +1126,8 @@ def _repo_drilldown_section(report_data: dict, diff_data: dict | None) -> str:
 
 
 def _run_changes_section(report_data: dict, diff_data: dict | None) -> str:
-    counts = (
-        report_data.get("run_change_counts")
-        if "run_change_counts" in report_data
-        else build_run_change_counts(diff_data)
-    )
-    if not isinstance(counts, dict):
-        counts = {}
-    summary = report_data.get("run_change_summary") or build_run_change_summary(
-        diff_data
-    )
+    counts = displayed_run_counts(report_data, diff_data)
+    summary = displayed_change_summary(report_data, diff_data)
     weekly_pack = build_weekly_review_pack(report_data, diff_data)
     weekly_reason = resolve_weekly_story_value(
         weekly_pack,

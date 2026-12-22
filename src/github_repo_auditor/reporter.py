@@ -44,8 +44,8 @@ from github_repo_auditor.report_enrichment import (
     build_queue_pressure_summary,
     build_repo_briefing,
     build_risk_lookup,
-    build_run_change_counts,
-    build_run_change_summary,
+    displayed_run_counts,
+    displayed_change_summary,
     build_top_recommendation_summary,
     build_trust_actionability_summary,
     build_weekly_review_pack,
@@ -277,11 +277,7 @@ def write_markdown_report(
         _w("")
 
     report_dict = report.to_dict()
-    run_change_counts = report.run_change_counts
-    if not isinstance(run_change_counts, dict):
-        run_change_counts = {}
-    elif not run_change_counts:
-        run_change_counts = build_run_change_counts(diff_data)
+    run_change_counts = displayed_run_counts(report_dict, diff_data)
     queue_pressure_summary = build_queue_pressure_summary(report_dict, diff_data)
     top_recommendation_summary = build_top_recommendation_summary(report_dict)
     trust_actionability_summary = build_trust_actionability_summary(report_dict)
@@ -301,7 +297,7 @@ def write_markdown_report(
     )
     _w("### Run Changes")
     _w("")
-    _w(f"- Summary: {report.run_change_summary or build_run_change_summary(diff_data)}")
+    _w(f"- Summary: {displayed_change_summary(report_dict, diff_data)}")
     _w(f"- Why It Matters: {weekly_reason}")
     _w(f"- What To Do Next: {weekly_decision}")
     _w(
@@ -332,7 +328,7 @@ def write_markdown_report(
         f"- Portfolio Headline: {weekly_pack.get('portfolio_headline', 'No weekly headline is recorded yet.')}"
     )
     _w(
-        f"- Run Changes: {weekly_pack.get('run_change_summary', build_run_change_summary(diff_data))}"
+        f"- Run Changes: {weekly_pack.get('run_change_summary', displayed_change_summary(report_dict, diff_data))}"
     )
     _w(
         f"- Queue Pressure: {weekly_pack.get('queue_pressure_summary', queue_pressure_summary)}"
