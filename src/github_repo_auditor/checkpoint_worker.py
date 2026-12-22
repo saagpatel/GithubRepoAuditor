@@ -13,6 +13,7 @@ import sys
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack
+from types import MethodType
 from typing import TypeVar
 
 _Result = TypeVar("_Result")
@@ -44,6 +45,39 @@ _PROCESS_EVENTS = frozenset(
         "_thread.start_joinable_thread",  # threading.Thread on Python 3.13+
     }
 )
+
+
+_FORBIDDEN_MODULES = (
+    "faulthandler",
+    "_interpreters",
+    "_xxsubinterpreters",
+    "_interpchannels",
+    "_xxinterpchannels",
+    "concurrent.interpreters",
+)
+
+
+def _forbidden_module(name: str) -> bool:
+    return any(
+        name == root or name.startswith(root + ".") for root in _FORBIDDEN_MODULES
+    )
+
+
+class _WorkerImportGuard:
+    """Keep diagnostic watchdogs and subinterpreters outside the worker."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if _forbidden_module(fullname):
+            raise ImportError("Checkpoint workers cannot load " + fullname)
+        return None
+
+
+def _guard_worker_imports() -> None:
+    # Site initialization is part of the trusted installation. A module
+    # already loaded there could have exposed aliases before this guard.
+    if any(_forbidden_module(name) for name in sys.modules):
+        raise OSError("Checkpoint worker has a forbidden module preloaded.")
+    sys.meta_path.insert(0, _WorkerImportGuard())
 
 
 def _guard_multiprocessing() -> None:
@@ -138,16 +172,24 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     # Process guards are irreversible. A failed setup spends this interpreter.
     _worker_pid = os.getpid()
     installed = False
-    starting_monitor = False
+    monitor_launch_pending = False
+
+    _guard_worker_imports()
 
     def audit(event: str, args: tuple) -> None:
-        nonlocal installed
+        nonlocal installed, monitor_launch_pending
         if event == "github_repo_auditor.checkpoint_worker.ready":
             installed = True
         elif (
             event in {"_thread.start_new_thread", "_thread.start_joinable_thread"}
-            and starting_monitor
+            and monitor_launch_pending
+            and threading.current_thread() is threading.main_thread()
+            and args
+            and isinstance(args[0], MethodType)
+            and args[0].__self__ is _monitor_thread
+            and args[0].__func__ is threading.Thread._bootstrap
         ):
+            monitor_launch_pending = False
             return
         elif event in _PROCESS_EVENTS:
             raise OSError("Checkpoint workers cannot fork or launch processes.")
@@ -183,11 +225,13 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
                 _monitor_thread = threading.Thread(
                     target=monitor_parent, name="checkpoint-parent-monitor", daemon=True
                 )
-                starting_monitor = True
+                monitor_launch_pending = True
                 try:
                     _monitor_thread.start()
+                    if monitor_launch_pending:
+                        os._exit(74)
                 finally:
-                    starting_monitor = False
+                    monitor_launch_pending = False
                 if not ready.wait(timeout=1) or not _monitor_thread.is_alive():
                     os._exit(74)
                 started = True

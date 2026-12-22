@@ -354,6 +354,9 @@ def test_failed_teardown_exits_74(tmp_path, failure):
                     if sys.argv[1] == "join":
                         raise KeyboardInterrupt()
                 threading.Thread.join = join
+                if sys.argv[1] == "join_timeout":
+                    # Keep the actual monitor alive through the post-join check.
+                    threading.Event.set = lambda self: None
             return 42
         worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
         raise AssertionError("worker returned after failed teardown")
@@ -449,6 +452,93 @@ def test_service_exception_propagates_after_successful_cleanup(tmp_path):
             pass
         else:
             raise AssertionError("access survived cleanup")
+    """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "module", ["faulthandler", "_interpreters", "concurrent.interpreters"]
+)
+def test_preloaded_forbidden_module_rejects_admission(tmp_path, module):
+    result = _run(
+        tmp_path,
+        """
+        import importlib, os, sys
+        from github_repo_auditor import checkpoint_worker as worker
+        try:
+            loaded = importlib.import_module(sys.argv[1])
+        except ModuleNotFoundError:
+            if sys.argv[1] == "faulthandler":
+                raise
+            raise SystemExit(0)
+        # Hold an alias across admission, as an earlier import could do.
+        alias = getattr(loaded, "dump_traceback_later", None) or getattr(loaded, "create", None)
+        assert alias is not None
+        try:
+            worker._run_checkpoint_worker(
+                lambda: (_ for _ in ()).throw(AssertionError("service entered")),
+                parent_pid=os.getppid(),
+            )
+        except OSError as exc:
+            assert "preloaded" in str(exc)
+        else:
+            raise AssertionError("preloaded module admitted")
+        assert worker._worker_pid == os.getpid()
+    """,
+        module,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_watchdog_and_subinterpreter_imports_denied(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import importlib, importlib.util, os, sys
+        from github_repo_auditor import checkpoint_worker as worker
+        def serve():
+            names = ["faulthandler", "_interpreters", "concurrent.interpreters"]
+            for name in names:
+                for load in (importlib.import_module, importlib.util.find_spec):
+                    try:
+                        load(name)
+                    except ImportError as exc:
+                        assert "Checkpoint workers" in str(exc)
+                    else:
+                        raise AssertionError("forbidden import accepted: " + name)
+                assert name not in sys.modules
+            return 42
+        assert worker._run_checkpoint_worker(serve, parent_pid=os.getppid()) == 42
+    """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_signal_handler_cannot_use_monitor_launch_exemption(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os, signal, threading
+        from github_repo_auditor import checkpoint_worker as worker
+        ran = []
+        denied = []
+        start = threading.Thread.start
+        def handler(signum, frame):
+            try:
+                threading.Thread(target=lambda: ran.append(True), name="unrelated").start()
+            except OSError:
+                denied.append(True)
+            else:
+                raise AssertionError("unrelated launch accepted")
+        signal.signal(signal.SIGUSR1, handler)
+        def interrupted_start(self):
+            if self.name == "checkpoint-parent-monitor":
+                signal.raise_signal(signal.SIGUSR1)
+            return start(self)
+        threading.Thread.start = interrupted_start
+        assert worker._run_checkpoint_worker(lambda: 42, parent_pid=os.getppid()) == 42
+        assert denied == [True] and ran == []
     """,
     )
     assert result.returncode == 0, result.stderr
