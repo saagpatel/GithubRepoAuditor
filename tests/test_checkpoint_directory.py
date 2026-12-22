@@ -519,13 +519,13 @@ def test_unsupported_candidate_never_reaches_flock(tmp_path, local_mount, monkey
         original_same_mount(parent, child)
 
     monkeypatch.setattr(directories, "_same_mount", same_mount)
-    monkeypatch.setattr(fcntl, "flock", lambda *args: calls.append(args))
+    monkeypatch.setattr(fcntl, "flock", lambda fd, op: calls.append((os.fstat(fd), op)))
     with (
         pytest.raises(OSError, match="unsupported mount"),
         directories._open_checkpoint_directory(tmp_path, "one", resume=True),
     ):
         pytest.fail("unsupported candidate admitted")
-    assert not calls
+    assert calls and all(os.path.samestat(info, tmp_path.stat()) for info, _ in calls)
 
 
 def test_descriptor_not_available_before_lock(tmp_path, local_mount, monkeypatch):
@@ -703,3 +703,120 @@ def test_worker_is_spent_after_one_session(fail):
         timeout=10,
         check=True,
     )
+
+
+_SESSION = """
+import os, sys, signal
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from github_repo_auditor import checkpoint_directory as d
+from github_repo_auditor import checkpoint_worker as w
+from github_repo_auditor import linux_publication_mount as lm, report_exports as re
+re.require_linux_mount = lambda *a, **kw: None
+lm.require_linux_mount = lambda *a, **kw: None
+lm._query_mount = lambda fd: SimpleNamespace(unique_id=1)
+root = Path(sys.argv[1])
+mode = sys.argv[2]
+leaked = ExitStack()
+def serve():
+    if mode == "create":
+        mkdir = os.mkdir
+        def pause(*args, **kw):
+            os.mkdir = mkdir
+            mkdir(*args, **kw)
+            print("created", flush=True)
+            assert sys.stdin.readline()
+        os.mkdir = pause
+    if mode == "resume":
+        try:
+            with d._open_checkpoint_directory(root, "one", resume=True):
+                print("admitted")
+        except BlockingIOError:
+            print("busy")
+        return
+    if mode == "interrupt":
+        timer = signal.setitimer
+        def interrupt(which, duration, *args):
+            timer(which, duration, *args)
+            if duration == 0:
+                raise KeyboardInterrupt
+        signal.setitimer = interrupt
+    for name in ("one", "two"):
+        leaked.enter_context(d._open_checkpoint_directory(root, name, resume=False))
+    if mode == "rebound":
+        (root / "checkpoint-two").rename(root / "evidence")
+        # Fail final ancestor verification when the last context is released.
+        original = d._verify_ancestors
+        def changed(chain):
+            d._verify_ancestors = original
+            raise OSError("changed")
+        d._verify_ancestors = changed
+    if mode == "raise":
+        raise ValueError("callback")
+try:
+    w._run_checkpoint_worker(serve, parent_pid=os.getppid())
+except ValueError as exc:
+    assert mode == "raise" and str(exc) == "callback"
+except OSError as exc:
+    assert mode == "rebound" and str(exc) == "changed"
+except KeyboardInterrupt:
+    assert mode == "interrupt"
+else:
+    assert mode not in ("interrupt", "raise", "rebound")
+if mode != "resume":
+    for check in (w._require_checkpoint_worker,
+                  lambda: w._run_checkpoint_worker(serve, parent_pid=os.getppid())):
+        try:
+            check()
+        except OSError:
+            continue
+        raise AssertionError("spent session allowed")
+    print("spent", flush=True)
+    assert sys.stdin.readline()
+    leaked.close()
+"""
+
+
+@pytest.mark.parametrize("mode", ["create", "return", "raise", "interrupt", "rebound"])
+def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
+    import select
+    import fcntl
+
+    command = [sys.executable, "-I", "-B", "-c", _SESSION, str(tmp_path)]
+    with subprocess.Popen(
+        [*command, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as process:
+        try:
+
+            def expect(line):
+                assert select.select([process.stdout], [], [], 10)[0]
+                assert process.stdout.readline().strip() == line
+
+            if mode == "create":
+                expect("created")
+                result = subprocess.run(
+                    [*command, "resume"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+                assert result.stdout.strip() == "busy"
+                process.stdin.write("continue\n")
+                process.stdin.flush()
+            expect("spent")
+            for name in (
+                "checkpoint-one",
+                "evidence" if mode == "rebound" else "checkpoint-two",
+            ):
+                fd = os.open(tmp_path / name, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+            process.communicate("close\n", timeout=10)
+            assert process.returncode == 0
+        finally:
+            if process.poll() is None:
+                process.kill()

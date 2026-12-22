@@ -13,11 +13,16 @@ import signal
 import sys
 import threading
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import TypeVar
 
 _Result = TypeVar("_Result")
 _worker_pid: int | None = None
 _parent_pid: int | None = None
+
+# Only the isolated main thread owns directory contexts. Keep a strong
+# reference even if the caller loses its ExitStack or abandons a context.
+_open_directories: dict[object, Callable[[], None]] = {}
 
 _PROCESS_EVENTS = frozenset(
     {
@@ -87,9 +92,9 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     sys.audit("github_repo_auditor.checkpoint_worker.ready")
     if not installed:
         raise OSError("Cannot install checkpoint worker process guard.")
-    _worker_pid, _parent_pid = os.getpid(), parent_pid
     previous_mask = None
     try:
+        _worker_pid, _parent_pid = os.getpid(), parent_pid
         signal.signal(signal.SIGALRM, check_parent)
         # The launching thread may have blocked SIGALRM. The signal mask
         # survives exec, even in a fresh interpreter. Only change the worker.
@@ -98,10 +103,16 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         _require_checkpoint_worker()
         return serve()
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        if previous_mask is not None:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        signal.signal(signal.SIGALRM, signal.SIG_DFL)
-        # Clearing the parent revokes access. Keep the worker PID set to
-        # prevent a second session in this interpreter, including after failure.
-        _parent_pid = None
+        _parent_pid = None  # Revoke first. The worker PID stays spent.
+        try:
+            with ExitStack() as cleanup:
+                for close in _open_directories.values():
+                    cleanup.callback(close)
+                _open_directories.clear()
+        finally:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            finally:
+                if previous_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)

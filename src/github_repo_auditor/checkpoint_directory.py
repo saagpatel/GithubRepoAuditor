@@ -3,8 +3,8 @@
 The output path must be canonical and on a verified local writable filesystem.
 All operations use pinned descriptors. Observed path, permission, ACL, or mount
 changes fail closed. A same-user process can still change files or rename paths
-between checks. A forked child cannot use or release the parent's lock. If the
-parent crashes, an inherited descriptor can retain the lock until the child exits.
+between checks. The isolated worker owns all descriptors and releases abandoned
+contexts on session exit. The analysis parent never inherits the locks.
 """
 
 from __future__ import annotations
@@ -20,7 +20,10 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from github_repo_auditor import linux_publication_mount
-from github_repo_auditor.checkpoint_worker import _require_checkpoint_worker
+from github_repo_auditor.checkpoint_worker import (
+    _open_directories,
+    _require_checkpoint_worker,
+)
 from github_repo_auditor.replacement_metadata import require_ownership_mount
 from github_repo_auditor.report_exports import _trusted_directory
 
@@ -190,6 +193,7 @@ class _CheckpointDirectory:
         if type(resume) is not bool:
             raise ValueError("Expected a boolean resume flag.")
         self._output_dir, self._run_id, self._resume = output_dir, run_id, resume
+        self._revoked = False
         self._creation_pid = os.getpid()
         self._claim_lock = threading.Lock()
         self._owner = None
@@ -255,29 +259,36 @@ class _CheckpointDirectory:
             _trusted_directory(parent, output, parent=True)
             _require_no_linux_acls(parent)
             _verify_ancestors(ancestors)
-            name = "checkpoint-" + self._run_id
-            created = None
-            if not self._resume:
-                os.mkdir(name, 0o700, dir_fd=parent)
-                created = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                os.fsync(parent)
-            _verify_ancestors(ancestors)
-            with _pin_run(name, parent) as directory:
-                if created is not None and not os.path.samestat(
-                    created, os.fstat(directory)
-                ):
-                    raise OSError("New checkpoint directory changed.")
-                self._path = output / name
-                self._ancestors, self._descriptor = ancestors, directory
-                # Never lock an unverified candidate on unsupported storage.
-                self._verify_candidate()
-                with _lock_run(directory):
-                    self._locked = True
-                    try:
-                        self.verify()
-                        yield self
-                    finally:
-                        self._locked = False
+            # A resumer must not enter between mkdir and the first run lock.
+            # Only serialize acquisition. Different active runs can coexist.
+            with ExitStack() as held:
+                with _lock_run(parent):
+                    _verify_ancestors(ancestors)
+                    _trusted_directory(parent, output, parent=True)
+                    _require_no_linux_acls(parent)
+                    name = "checkpoint-" + self._run_id
+                    created = None
+                    if not self._resume:
+                        os.mkdir(name, 0o700, dir_fd=parent)
+                        created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                        os.fsync(parent)
+                    _verify_ancestors(ancestors)
+                    directory = held.enter_context(_pin_run(name, parent))
+                    if created is not None and not os.path.samestat(
+                        created, os.fstat(directory)
+                    ):
+                        raise OSError("New checkpoint directory changed.")
+                    self._path = output / name
+                    self._ancestors, self._descriptor = ancestors, directory
+                    self._verify_candidate()
+                    held.enter_context(_lock_run(directory))
+                    self._verify_candidate()
+                self._locked = True
+                try:
+                    self.verify()
+                    yield self
+                finally:
+                    self._locked = False
 
     def __enter__(self):
         _require_checkpoint_worker()
@@ -290,22 +301,36 @@ class _CheckpointDirectory:
             context = self._open()
             self._context = context
         try:
+            _open_directories[self] = self._revoke
             return context.__enter__()
         except BaseException:
+            _open_directories.pop(self, None)
             self._descriptor = None
             self._context = None
             raise
 
+    def _revoke(self):
+        # Session cleanup may run outside the task that entered the context.
+        # Close the actual context, never a saved descriptor number.
+        self._revoked = True
+        self._close(None, None, None)
+
     def __exit__(self, exc_type, exc_value, traceback):
+        if self._revoked:
+            return False
         owner = _owner()
         if self._owner is not None and owner[0] != self._owner[0]:
             # The child must leave the parent's shared flock and fd untouched.
             return False
         if self._owner != owner or self._context is None:
             raise OSError("Checkpoint directory belongs to another writer.")
+        return self._close(exc_type, exc_value, traceback)
+
+    def _close(self, exc_type, exc_value, traceback):
         try:
             return self._context.__exit__(exc_type, exc_value, traceback)
         finally:
+            _open_directories.pop(self, None)
             self._descriptor = None
             self._context = None
 
