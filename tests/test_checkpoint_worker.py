@@ -1,0 +1,339 @@
+"""Process-isolated checks of the checkpoint worker lifetime boundary."""
+
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+
+
+def _run(tmp_path, script, *args, timeout=15):
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}
+    return subprocess.run(
+        [sys.executable, "-I", "-B", "-c", textwrap.dedent(script), *map(str, args)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def test_public_multiprocessing_constructors_reject_before_allocation(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import multiprocessing as mp
+        import multiprocessing.connection as connection
+        import multiprocessing.queues as queues
+        import multiprocessing.shared_memory as memory
+        import multiprocessing.synchronize as sync
+        import _multiprocessing
+        from multiprocessing.shared_memory import SharedMemory, ShareableList
+        from multiprocessing.synchronize import Lock, Semaphore
+        from github_repo_auditor import checkpoint_worker as worker
+
+        allocations = []
+        def allocation(*args, **kwargs):
+            allocations.append(True)
+            raise AssertionError("allocation attempted")
+
+        # These sentinels replace the actual allocation calls. No named
+        # resource can be left behind even if a constructor escapes the guard.
+        if hasattr(memory, "_posixshmem"):
+            memory._posixshmem.shm_open = allocation
+        _multiprocessing.SemLock = allocation
+        import os
+        os.pipe = allocation
+        connection.socket.socket = allocation
+        import tempfile
+        tempfile.mkstemp = allocation
+
+        def serve():
+            ctx = mp.get_context("spawn")
+            constructors = [
+                lambda: SharedMemory(create=True, size=1),
+                lambda: SharedMemory(name="unused"),
+                lambda: ShareableList([1]),
+                lambda: Lock(ctx=ctx),
+                lambda: Semaphore(1, ctx=ctx),
+                lambda: sync.Condition(ctx=ctx),
+                lambda: sync.Event(ctx=ctx),
+                lambda: sync.Barrier(1, ctx=ctx),
+                lambda: queues.Queue(ctx=ctx),
+                lambda: queues.SimpleQueue(ctx=ctx),
+                lambda: queues.JoinableQueue(ctx=ctx),
+                lambda: ctx.Lock(),
+                lambda: ctx.Queue(),
+                lambda: ctx.SimpleQueue(),
+                lambda: ctx.JoinableQueue(),
+                lambda: connection.Listener(),
+                lambda: connection.SocketListener(address=("localhost", 0)),
+                lambda: ctx.RawArray("i", 1),
+            ]
+            for construct in constructors:
+                try:
+                    construct()
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("constructor accepted")
+            assert not allocations
+            return len(constructors)
+
+        assert worker._run_checkpoint_worker(serve, parent_pid=os.getppid()) == 18
+        assert not allocations
+    """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_failed_setup_spends_interpreter(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os
+        from github_repo_auditor import checkpoint_worker as worker
+        def fail():
+            raise RuntimeError("injected setup failure")
+        worker._guard_multiprocessing = fail
+        try:
+            worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid())
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("setup succeeded")
+        try:
+            worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid())
+        except OSError:
+            pass
+        else:
+            raise AssertionError("spent interpreter reused")
+    """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_worker_restores_inherited_blocked_alarm_and_spends_session(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os, signal
+        from github_repo_auditor import checkpoint_worker as worker
+        original = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        def serve():
+            assert signal.SIGALRM not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+            worker._require_checkpoint_worker()
+            return 42
+        assert worker._run_checkpoint_worker(serve, parent_pid=os.getppid()) == 42
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before
+        assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+        assert not any(signal.getitimer(signal.ITIMER_REAL))
+        for action in (worker._require_checkpoint_worker,
+                       lambda: worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid())):
+            try:
+                action()
+            except OSError:
+                pass
+            else:
+                raise AssertionError("spent session accepted")
+        signal.pthread_sigmask(signal.SIG_SETMASK, original)
+    """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_worker_exits_when_original_parent_dies(tmp_path):
+    import time
+
+    # The intermediate controller exits without closing any worker resources.
+    # The worker records only its exit code in this synthetic temporary home.
+    worker = textwrap.dedent("""
+        import os, sys, time
+        from pathlib import Path
+        from github_repo_auditor import checkpoint_worker as worker
+        root = Path(sys.argv[1])
+        parent = os.getppid()
+        real_exit = os._exit
+        def record_exit(code):
+            (root / "observed").write_text(str(code))
+            (root / "observed").rename(root / "exit")
+            real_exit(code)
+        os._exit = record_exit
+        def serve():
+            (root / "ready").write_text("ready")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                time.sleep(0.1)
+            real_exit(2)
+        worker._run_checkpoint_worker(serve, parent_pid=parent)
+    """)
+    controller = """
+        import os, subprocess, sys, time
+        from pathlib import Path
+        root = Path(sys.argv[1])
+        subprocess.Popen([sys.executable, "-I", "-B", "-c", sys.argv[2], str(root)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+        deadline = time.monotonic() + 5
+        while not (root / "ready").exists():
+            if time.monotonic() > deadline:
+                os._exit(2)
+            time.sleep(0.02)
+        os._exit(0)
+    """
+    result = _run(tmp_path, controller, tmp_path, worker)
+    assert result.returncode == 0, result.stderr
+    deadline = time.monotonic() + 5
+    while not (tmp_path / "exit").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert (tmp_path / "exit").read_text() == "74"
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_interrupted_signal_setup_restores_mask_and_spends_session(tmp_path, after):
+    result = _run(
+        tmp_path,
+        """
+        import os, signal, sys
+        from github_repo_auditor import checkpoint_worker as worker
+        after = sys.argv[1] == "True"
+        original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        real_mask = signal.pthread_sigmask
+        def mask(how, values):
+            if how == signal.SIG_UNBLOCK:
+                if after:
+                    real_mask(how, values)
+                raise InterruptedError("injected")
+            return real_mask(how, values)
+        signal.pthread_sigmask = mask
+        try:
+            worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid())
+        except InterruptedError:
+            pass
+        else:
+            raise AssertionError("setup interruption ignored")
+        assert real_mask(signal.SIG_BLOCK, set()) == before
+        assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+        assert not any(signal.getitimer(signal.ITIMER_REAL))
+        try:
+            worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid())
+        except OSError:
+            pass
+        else:
+            raise AssertionError("interrupted session reused")
+        real_mask(signal.SIG_SETMASK, original_mask)
+    """,
+        after,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_worker_is_spent_after_one_session(fail):
+    script = textwrap.dedent("""
+        import os, sys
+        from github_repo_auditor import checkpoint_worker as worker
+        def serve():
+            worker._require_checkpoint_worker()
+            if sys.argv[1] == "True":
+                raise ValueError("interrupted")
+        try:
+            worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        except ValueError as exc:
+            assert str(exc) == "interrupted" and sys.argv[1] == "True"
+        else:
+            assert sys.argv[1] == "False"
+        for action in (
+            worker._require_checkpoint_worker,
+            lambda: worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid()),
+        ):
+            try:
+                action()
+            except OSError:
+                pass
+            else:
+                raise AssertionError("worker session remained usable")
+    """)
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(fail)],
+        timeout=10,
+        check=True,
+    )
+
+
+def test_worker_rejects_multiprocessing_before_launch():
+    script = textwrap.dedent("""
+        import multiprocessing as mp
+        import os, sys, _posixsubprocess
+        from multiprocessing import resource_tracker as tracker
+        from multiprocessing import forkserver, util
+        from github_repo_auditor import checkpoint_worker as worker
+
+        # Stop even a regressed guard before it starts a real helper.
+        def unexpected(*args, **kwargs):
+            raise AssertionError("attempted low-level process launch")
+        _posixsubprocess.fork_exec = unexpected
+
+        def denied(operation):
+            try:
+                operation()
+            except OSError as exc:
+                assert "Checkpoint workers" in str(exc)
+            else:
+                raise AssertionError("worker allowed multiprocessing")
+
+        def serve():
+            for method in mp.get_all_start_methods():
+                child = mp.get_context(method).Process(target=abs, args=(1,))
+                denied(child.start)
+                assert child.pid is None
+            denied(tracker.ensure_running)
+            denied(lambda: tracker.register("fixture", "noop"))
+            denied(forkserver.ensure_running)
+            denied(lambda: util.spawnv_passfds(sys.executable, [sys.executable, "-V"], []))
+            assert tracker._resource_tracker._pid is None
+            assert tracker._resource_tracker._fd is None
+            assert forkserver._forkserver._forkserver_pid is None
+        worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+    """)
+    subprocess.run([sys.executable, "-I", "-B", "-c", script], timeout=10, check=True)
+
+
+@pytest.mark.parametrize("when", ["return", "restore"])
+def test_worker_rechecks_original_parent_before_success(when):
+    script = textwrap.dedent("""
+        import os, signal, sys
+        from github_repo_auditor import checkpoint_worker as worker
+        original = os.getppid()
+        observed = original
+        def parent():
+            return observed
+        os.getppid = parent
+        def serve():
+            global observed
+            # No watchdog tick can account for this observation.
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            if sys.argv[1] == "return":
+                observed = 1
+            else:
+                mask = signal.pthread_sigmask
+                def restore(how, values):
+                    global observed
+                    result = mask(how, values)
+                    if how == signal.SIG_SETMASK:
+                        observed = 1
+                    return result
+                signal.pthread_sigmask = restore
+            return 42
+        assert worker._run_checkpoint_worker(serve, parent_pid=original) == 42
+    """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, when], timeout=10
+    )
+    assert result.returncode == 74
