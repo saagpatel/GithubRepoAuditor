@@ -261,19 +261,19 @@ class _CheckpointDirectory:
             _verify_ancestors(ancestors)
             # A resumer must not enter between mkdir and the first run lock.
             # Only serialize acquisition. Different active runs can coexist.
-            with ExitStack() as held:
-                with _lock_run(parent):
-                    _verify_ancestors(ancestors)
-                    _trusted_directory(parent, output, parent=True)
-                    _require_no_linux_acls(parent)
-                    name = "checkpoint-" + self._run_id
-                    created = None
-                    if not self._resume:
-                        os.mkdir(name, 0o700, dir_fd=parent)
-                        created = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                        os.fsync(parent)
-                    _verify_ancestors(ancestors)
-                    directory = held.enter_context(_pin_run(name, parent))
+            with ExitStack() as acquisition:
+                acquisition.enter_context(_lock_run(parent))
+                _verify_ancestors(ancestors)
+                _trusted_directory(parent, output, parent=True)
+                _require_no_linux_acls(parent)
+                name = "checkpoint-" + self._run_id
+                created = None
+                if not self._resume:
+                    os.mkdir(name, 0o700, dir_fd=parent)
+                    created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    os.fsync(parent)
+                _verify_ancestors(ancestors)
+                with _pin_run(name, parent) as directory:
                     if created is not None and not os.path.samestat(
                         created, os.fstat(directory)
                     ):
@@ -281,14 +281,15 @@ class _CheckpointDirectory:
                     self._path = output / name
                     self._ancestors, self._descriptor = ancestors, directory
                     self._verify_candidate()
-                    held.enter_context(_lock_run(directory))
-                    self._verify_candidate()
-                self._locked = True
-                try:
-                    self.verify()
-                    yield self
-                finally:
-                    self._locked = False
+                    with _lock_run(directory):
+                        self._verify_candidate()
+                        acquisition.close()
+                        self._locked = True
+                        try:
+                            self.verify()
+                            yield self
+                        finally:
+                            self._locked = False
 
     def __enter__(self):
         _require_checkpoint_worker()
