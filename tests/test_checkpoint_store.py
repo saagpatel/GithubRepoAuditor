@@ -306,6 +306,7 @@ def test_pinned_directory_descriptors_close(tmp_path, monkeypatch, outcome):
             assert len(chain) == len(opened)
             for _, fd in chain:
                 os.fstat(fd)
+        assert chain == []
     assert opened
     for fd in opened:
         with pytest.raises(OSError):

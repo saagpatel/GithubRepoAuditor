@@ -62,10 +62,18 @@ def _verify_ancestors(chain: list[tuple[str, int]]) -> None:
 
 
 @contextmanager
-def _open_directory(name: str, flags: int, parent: int | None) -> Iterator[int]:
-    fd = os.open(name, flags, dir_fd=parent)
+def _pin_component(
+    chain: list[tuple[str, int]], name: str, access: int
+) -> Iterator[None]:
+    """Own a directory descriptor for exactly the lifetime of its chain entry."""
+    parent = chain[-1][1] if chain else None
+    fd = os.open(name, access | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
-        yield fd
+        chain.append((name, fd))
+        try:
+            yield
+        finally:
+            chain.pop()
     finally:
         os.close(fd)
 
@@ -75,16 +83,12 @@ def _pin_output(output: Path) -> Iterator[list[tuple[str, int]]]:
     # Resolve every component relative to its already-pinned parent. A final
     # O_NOFOLLOW alone cannot protect intermediate path components.
     with ExitStack() as stack:
-        chain = []
+        chain: list[tuple[str, int]] = []
         for index, name in enumerate(output.parts):
-            parent = chain[-1][1] if chain else None
             access = os.O_RDONLY
             if index < len(output.parts) - 1:
                 access = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
-            fd = stack.enter_context(
-                _open_directory(name, access | os.O_DIRECTORY | os.O_NOFOLLOW, parent)
-            )
-            chain.append((name, fd))
+            stack.enter_context(_pin_component(chain, name, access))
         _verify_ancestors(chain)
         yield chain
         _verify_ancestors(chain)
