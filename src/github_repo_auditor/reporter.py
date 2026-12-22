@@ -180,7 +180,7 @@ def write_raw_metadata(report: AuditReport, output_dir: Path) -> Path:
         "audits": [a.to_dict() for a in report.audits],
         "errors": report.errors,
     }
-    if report.preflight_summary:
+    if report.preflight_summary != {}:
         data["preflight_summary"] = report.preflight_summary
 
     with open(path, "w") as f:

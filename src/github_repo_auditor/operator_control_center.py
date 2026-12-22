@@ -218,7 +218,7 @@ def build_operator_snapshot(
     ) or datetime.now(timezone.utc)
     from github_repo_auditor.preflight_evidence import interpret_preflight
 
-    preflight_evidence = interpret_preflight(report_data.get("preflight_summary"))
+    preflight_evidence = interpret_preflight(report_data.get("preflight_summary", {}))
     checks = preflight_evidence.checks
     review_summary = report_data.get("review_summary") or {}
     review_targets = report_data.get("review_targets") or []
@@ -232,6 +232,22 @@ def build_operator_snapshot(
     writeback_preview = report_data.get("writeback_preview") or {}
     rollback_preview = report_data.get("rollback_preview") or {}
 
+    if not preflight_evidence.readable:
+        queue.append(
+            _queue_item(
+                item_id="setup:unreadable-preflight",
+                kind="setup",
+                lane="blocked",
+                priority=100,
+                repo="",
+                title="Preflight evidence needs review",
+                summary="Saved preflight evidence is incomplete or contradictory.",
+                recommended_action="Review the saved preflight evidence before syncing.",
+                source_run_id=review_summary.get("source_run_id", ""),
+                age_reference=age_reference,
+                links=[],
+            )
+        )
     for check in checks:
         status = check.get("status", check.get("severity", "warning"))
         if status != "error":

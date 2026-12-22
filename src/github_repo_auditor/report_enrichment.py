@@ -2732,6 +2732,13 @@ def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] |
     if evidence.absent:
         return None
     entries = [dict(check) for check in evidence.checks]
+    entries[:0] = [
+        {
+            "summary": f"Preflight check {index} is unreadable or inconsistent",
+            "category": "setup",
+        }
+        for index in evidence.unreadable_rows
+    ]
     if not evidence.readable:
         message = (
             "Preflight summary is unreadable"

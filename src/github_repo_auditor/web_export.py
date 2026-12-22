@@ -323,7 +323,7 @@ def _risk_posture_section(risk_posture: dict) -> str:
 
 
 def _preflight_section(data: dict) -> str:
-    diagnostics = preflight_diagnostics(data.get("preflight_summary"))
+    diagnostics = preflight_diagnostics(data.get("preflight_summary", {}))
     if diagnostics is None:
         return ""
     status, errors, warnings, checks = diagnostics

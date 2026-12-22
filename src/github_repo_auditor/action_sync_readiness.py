@@ -34,7 +34,7 @@ QUEUE_CAMPAIGN_PRIORITY = [
 
 
 def _preflight_checks(report_data: dict[str, Any]) -> list[dict[str, Any]]:
-    return list(interpret_preflight(report_data.get("preflight_summary")).checks)
+    return list(interpret_preflight(report_data.get("preflight_summary", {})).checks)
 
 
 def _preflight_evidence_readable(report_data: dict[str, Any]) -> bool:

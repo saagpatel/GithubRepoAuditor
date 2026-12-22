@@ -45,8 +45,34 @@ def test_recorded_checks_survive_zero_counts(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "summary", [None, {}, {"status": "ready", "warnings": 0, "blocking_errors": 0}]
+    "summary", [{}, {"status": "ready", "warnings": 0, "blocking_errors": 0}]
 )
 def test_clean_or_absent_preflight(summary):
     assert preflight_diagnostics(summary) is None
     assert _preflight_section({"preflight_summary": summary}) == ""
+
+
+def test_explicit_null_and_unreadable_rows_remain_visible(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert "Preflight summary is unreadable" in _preflight_section(
+        {"preflight_summary": None}
+    )
+    assert _preflight_section({}) == ""
+    summary = {
+        "status": "ready",
+        "blocking_errors": 0,
+        "warnings": 0,
+        "checks": [None, {"status": "ok", "severity": "error"}],
+    }
+    report = _make_report()
+    report.preflight_summary = summary
+    html = _preflight_section({"preflight_summary": summary})
+    markdown = write_markdown_report(report, tmp_path).read_text()
+    for output in (html, markdown):
+        assert "Preflight check 1 is unreadable or inconsistent" in output
+        assert "Preflight check 2 is unreadable or inconsistent" in output
+    report.preflight_summary = None
+    assert (
+        "Preflight summary is unreadable"
+        in write_markdown_report(report, tmp_path).read_text()
+    )

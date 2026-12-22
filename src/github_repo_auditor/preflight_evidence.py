@@ -11,6 +11,7 @@ class PreflightEvidence:
     errors: int | None
     warnings: int | None
     checks: tuple[dict, ...]
+    unreadable_rows: tuple[int, ...] = ()
 
 
 def count_value(value: object) -> int | None:
@@ -19,7 +20,7 @@ def count_value(value: object) -> int | None:
 
 def interpret_preflight(summary: object) -> PreflightEvidence:
     """Keep measured values and safe check text even when other evidence is invalid."""
-    if summary is None or summary == {}:
+    if summary == {}:
         return PreflightEvidence(True, True, "unknown", None, None, ())
     if not isinstance(summary, dict):
         return PreflightEvidence(False, False, "unknown", None, None, ())
@@ -29,6 +30,12 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
         key not in summary or count_value(summary[key]) is not None
         for key in ("blocking_errors", "warnings")
     )
+    # Historical check-only summaries support advisory routing. They do not
+    # establish measured totals. Once a status or count is supplied, require
+    # both counts so partial modern evidence cannot advertise readiness.
+    legacy_checks_only = set(summary) == {"checks"}
+    if not legacy_checks_only and (errors is None or warnings is None):
+        readable = False
     raw_status = summary.get("status")
     status = raw_status.lower() if isinstance(raw_status, str) else "unknown"
     if "status" in summary and status not in (
@@ -50,11 +57,14 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
             readable = False
         raw_checks = []
     checks = []
+    unreadable_rows = []
     totals = {"error": 0, "warning": 0}
-    for raw in raw_checks:
+    for index, raw in enumerate(raw_checks, start=1):
         if not isinstance(raw, dict):
             readable = False
+            unreadable_rows.append(index)
             continue
+        row_readable = True
         check = {}
         for key in ("key", "category", "summary", "details", "recommended_fix"):
             if key in raw:
@@ -62,6 +72,7 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
                     check[key] = raw[key]
                 else:
                     readable = False
+                    row_readable = False
         raw_check_status = raw.get("status", raw.get("severity"))
         check_status = (
             raw_check_status.lower() if isinstance(raw_check_status, str) else ""
@@ -69,11 +80,13 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
         severity = raw.get("severity")
         if check_status not in ("ok", "info", "warning", "error"):
             readable = False
+            row_readable = False
             check_status = "unknown"
         if "severity" in raw:
             expected = "info" if check_status in ("ok", "info") else check_status
             if not isinstance(severity, str) or severity.lower() != expected:
                 readable = False
+                row_readable = False
         if check_status in totals:
             totals[check_status] += 1
         if check_status == "error":
@@ -84,6 +97,9 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
             ).lower()
             if not any(word in text for word in ("github", "writeback", "notion")):
                 readable = False
+                row_readable = False
+        if not row_readable:
+            unreadable_rows.append(index)
         check["status"] = check_status
         checks.append(check)
     if errors is not None and errors != totals["error"]:
@@ -98,4 +114,6 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
         readable = False
     if not readable and status in ("ok", "ready"):
         status = "unknown"
-    return PreflightEvidence(False, readable, status, errors, warnings, tuple(checks))
+    return PreflightEvidence(
+        False, readable, status, errors, warnings, tuple(checks), tuple(unreadable_rows)
+    )

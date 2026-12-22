@@ -822,7 +822,7 @@ def build_executive_sheet_content(
     )
     from github_repo_auditor.preflight_evidence import interpret_preflight
 
-    evidence = interpret_preflight(data.get("preflight_summary"))
+    evidence = interpret_preflight(data.get("preflight_summary", {}))
     preflight = (
         {
             "status": evidence.status,

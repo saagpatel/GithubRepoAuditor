@@ -295,7 +295,7 @@ def build_print_pack_page2_content(
     governance_summary = data.get("governance_summary", {}) or {}
     from github_repo_auditor.preflight_evidence import interpret_preflight
 
-    evidence = interpret_preflight(data.get("preflight_summary"))
+    evidence = interpret_preflight(data.get("preflight_summary", {}))
     preflight = (
         {
             "status": evidence.status,

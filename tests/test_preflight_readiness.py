@@ -24,6 +24,16 @@ from tests.test_action_sync_readiness import _campaign, _report_data
         {"checks": [], "blocking_errors": True},
         {"checks": [], "status": "error"},
         {"status": None, "checks": []},
+        {"status": "ok", "checks": []},
+        {"status": "ready"},
+        {"status": "ok", "blocking_errors": 0, "checks": []},
+        {"status": "ok", "warnings": 0, "checks": []},
+        {"blocking_errors": 0, "checks": []},
+        {
+            "status": "error",
+            "blocking_errors": 1,
+            "checks": [{"status": "error", "category": "notion-auth"}],
+        },
         {
             "status": "blocked",
             "blocking_errors": 1,
@@ -55,6 +65,7 @@ def test_malformed_preflight_blocks_readiness_and_operator_handoff(tmp_path, sum
         {},
         {"checks": []},
         {"status": "ok", "blocking_errors": 0, "warnings": 0, "checks": []},
+        {"status": "ready", "blocking_errors": 0, "warnings": 0},
     ],
 )
 def test_absent_or_measured_clean_preflight_retains_existing_readiness(summary):
@@ -83,3 +94,17 @@ def test_valid_targeted_error_remains_scoped():
         build_action_sync_readiness_bundle(data, []), "security-review"
     )
     assert security["recommended_target"] == "github"
+
+
+def test_legacy_check_only_error_remains_scoped(tmp_path):
+    data = _report_data(
+        preflight_summary={"checks": [{"status": "error", "category": "notion-auth"}]},
+        campaign_summary={"campaign_type": "security-review"},
+    )
+    security = _campaign(
+        build_action_sync_readiness_bundle(data, []), "security-review"
+    )
+    assert security["recommended_target"] == "github"
+    snapshot = build_operator_snapshot(data, output_dir=tmp_path)
+    assert snapshot["operator_setup_health"]["blocking_errors"] is None
+    assert snapshot["operator_setup_health"]["warnings"] is None
