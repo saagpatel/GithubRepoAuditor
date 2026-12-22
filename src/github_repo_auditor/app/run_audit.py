@@ -1061,7 +1061,7 @@ def _write_report_outputs(
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
 ) -> dict[str, object]:
-    from github_repo_auditor.diff import diff_reports, format_diff_markdown
+    from github_repo_auditor.diff import diff_report_data, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
     from github_repo_auditor.excel_export_runner_helpers import WorkbookSelectorError
     from github_repo_auditor.history import (
@@ -1072,12 +1072,15 @@ def _write_report_outputs(
         save_fingerprints,
     )
     from github_repo_auditor.warehouse import write_warehouse_snapshot
+    from github_repo_auditor.reporter import _file_path, public_report_data
 
     output_start = perf_counter()
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
-        json_path = write_json_report(report, output_dir)
+        json_path = _file_path(
+            output_dir, "audit-report", report.username, report.generated_at, "json"
+        )
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
 
@@ -1085,10 +1088,17 @@ def _write_report_outputs(
         diff_source = find_previous(json_path.name)
 
     diff_dict = None
+    diff_outputs = None
     if diff_source:
-        diff = diff_reports(
-            diff_source,
-            json_path,
+        previous_data = json.loads(diff_source.read_text(encoding="utf-8"))
+        current_data = (
+            public_report_data(report)
+            if write_json
+            else json.loads(json_path.read_text(encoding="utf-8"))
+        )
+        diff = diff_report_data(
+            previous_data,
+            current_data,
             portfolio_profile=args.portfolio_profile,
             collection_name=args.collection,
         )
@@ -1097,12 +1107,17 @@ def _write_report_outputs(
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.md"
         )
-        diff_md_path.write_text(format_diff_markdown(diff))
         diff_json_path = (
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.json"
         )
-        diff_json_path.write_text(json.dumps(diff_dict, indent=2))
+        # Validate the comparison before publishing any output.
+        diff_outputs = (
+            diff_md_path,
+            format_diff_markdown(diff).encode("utf-8", "strict"),
+            diff_json_path,
+            json.dumps(diff_dict, indent=2, allow_nan=False).encode("ascii"),
+        )
         print_info(
             f"Diff: {len(diff.tier_changes)} tier changes, "
             f"{len([c for c in diff.score_changes if abs(c['delta']) > 0.05])} significant score changes"
@@ -1125,6 +1140,10 @@ def _write_report_outputs(
     report_data = report.to_dict()
     if write_json:
         json_path = write_json_report(report, output_dir)
+    if diff_outputs is not None:
+        md_path, md_payload, diff_json_path, json_payload = diff_outputs
+        md_path.write_bytes(md_payload)
+        diff_json_path.write_bytes(json_payload)
 
     trend_data = load_trend_data()
     score_history = load_repo_score_history()

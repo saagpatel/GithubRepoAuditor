@@ -95,7 +95,10 @@ def _check_regular(info: os.stat_result, path: Path) -> None:
 def _output_directory(path: Path) -> Iterator[int]:
     if not path.name or path.name in {".", ".."}:
         raise ValueError(f"Invalid output filename: {path}")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    # Directory-relative operations require search permission. Prefer a
+    # descriptor that does not additionally require directory read access.
+    access = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+    flags = access | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(path.parent, flags)
     try:
         _check_directory(path, fd)

@@ -102,12 +102,21 @@ def _has_preflight_issues(preflight_summary: dict) -> bool:
 # ── JSON Report ──────────────────────────────────────────────────────
 
 
-def write_json_report(report: AuditReport, output_dir: Path) -> Path:
-    """Write the full audit report as JSON."""
+def public_report_data(report: AuditReport) -> dict:
+    """Return the validated projection used for public JSON reports."""
     data = _sanitize_for_json(report.to_dict())
     # Validate decoded text before ASCII escaping can hide lone surrogates.
+    encoded = json.dumps(data, ensure_ascii=False, allow_nan=False).encode(
+        "utf-8", "strict"
+    )
+    # Compare the same JSON types and keys that a reader of the public file sees.
+    return json.loads(encoded)
+
+
+def write_json_report(report: AuditReport, output_dir: Path) -> Path:
+    """Write the full audit report as JSON."""
     # Serialize before opening the destination so invalid data cannot truncate it.
-    json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
+    data = public_report_data(report)
     payload = json.dumps(data, indent=2, allow_nan=False).encode("ascii")
 
     output_dir.mkdir(parents=True, exist_ok=True)
