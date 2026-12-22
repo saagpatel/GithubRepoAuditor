@@ -170,7 +170,11 @@ def rank_audits_for_profile(
 
     for audit in filter_audits_by_collection(report_data, collection_name):
         short, full = audit_collection_identity(audit)
-        name = short or full or ""
+        name = (
+            ((audit.get("metadata") or {}).get("name") or full or short)
+            if short
+            else ""
+        )
         ranked.append(
             {
                 "name": name,

@@ -119,7 +119,7 @@ def test_full_only_audits_resolve_and_reserve_short_aliases():
     assert context["collection_summary"][0]["count"] == 0
     selected = build_analyst_context(data, collection_name="qualified")
     assert len(selected["ranked_audits"]) == 1
-    assert selected["profile_leaderboard"]["leaders"][0]["name"] == "service"
+    assert selected["profile_leaderboard"]["leaders"][0]["name"] == "beta/service"
     assert selected["collection_summary"][1]["repos"] == ["beta/service"]
     assert (
         selected["scenario_preview"]["portfolio_projection"]["selected_repo_count"] == 1
@@ -168,3 +168,35 @@ def test_inconsistent_audit_blocks_unsafe_short_fallback():
     data = report([audit("alpha"), invalid], ["service", "alpha/service"])
     context = build_analyst_context(data, collection_name="ops")
     assert [entry["audit"] for entry in context["ranked_audits"]] == [data["audits"][0]]
+
+
+@pytest.mark.parametrize("qualified", [True, False])
+def test_diff_never_folds_explicit_owners_into_one_score(tmp_path, qualified):
+    first, second = audit("alpha"), audit("beta")
+    if qualified:
+        for item in (first, second):
+            item["metadata"]["name"] = item["metadata"]["full_name"]
+    else:
+        del second["metadata"]["name"]
+    source = report([first, second], ["alpha/service"])
+    previous, current = tmp_path / "previous.json", tmp_path / "current.json"
+    previous.write_text(json.dumps(source))
+    first["overall_score"] = 0.8
+    source["audits"].reverse()
+    current.write_text(json.dumps(source))
+    diff = diff_reports(previous, current)
+    assert {r["name"]: r["delta"] for r in diff.score_changes} == {
+        "alpha/service": 0.1,
+        "beta/service": 0.0,
+    }
+    assert diff.collection_changes == []
+
+
+def test_ambiguous_legacy_reference_never_implies_removal(tmp_path):
+    first, second = audit("alpha"), audit("beta")
+    del second["metadata"]["name"]
+    previous, current = tmp_path / "previous.json", tmp_path / "current.json"
+    previous.write_text(json.dumps(report([first], ["service"])))
+    current.write_text(json.dumps(report([first, second], ["service"])))
+    assert diff_reports(previous, current).collection_changes == []
+    assert diff_reports(current, previous).collection_changes == []

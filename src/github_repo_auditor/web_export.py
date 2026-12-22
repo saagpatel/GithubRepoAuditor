@@ -951,7 +951,7 @@ def _repo_table(
         a = entry["audit"]
         m = a.get("metadata", {})
         explanation = a.get("score_explanation") or build_score_explanation(a) or {}
-        name = m.get("name", "")
+        name = m.get("name") or m.get("full_name") or ""
         grade = a.get("grade", "F")
         grade_letter = grade.split(" ", 1)[0]
         display_grade = _build_display_grade(a)

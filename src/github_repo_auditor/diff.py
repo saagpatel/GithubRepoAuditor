@@ -74,17 +74,35 @@ def diff_reports(
     prev = json.loads(previous_path.read_text())
     curr = json.loads(current_path.read_text())
 
-    prev_map = {
-        short: a for a in prev["audits"] if (short := audit_collection_identity(a)[0])
-    }
-    curr_map = {
-        short: a for a in curr["audits"] if (short := audit_collection_identity(a)[0])
-    }
     prev_collections = audit_memberships(prev)
     curr_collections = audit_memberships(curr)
     prev_aliases = collection_aliases(prev)
     curr_aliases = collection_aliases(curr)
 
+    def comparison_map(snapshot: dict) -> dict[str, dict]:
+        # Retain explicitly qualified keys. Never let a full-name-only record
+        # replace another owner's comparison row under their shared short name.
+        result = {}
+        for audit in snapshot["audits"]:
+            short, full = audit_collection_identity(audit)
+            if not short:
+                continue
+            explicit = audit["metadata"].get("name")
+            ambiguous = any(
+                short.casefold() in aliases and aliases[short.casefold()] is None
+                for aliases in (prev_aliases, curr_aliases)
+            )
+            if ambiguous:
+                if not full:
+                    continue
+                key = full
+            else:
+                key = explicit or short
+            result[key] = audit
+        return result
+
+    prev_map = comparison_map(prev)
+    curr_map = comparison_map(curr)
     prev_names = set(prev_map.keys())
     curr_names = set(curr_map.keys())
 
@@ -173,12 +191,15 @@ def diff_reports(
         ):
             hotspot_changes.append(hotspot_change)
 
-        # The rest of this legacy diff is keyed by short name. Only compare
-        # memberships when that key identifies the same audit on both sides.
-        _, old_full = audit_collection_identity(old)
-        _, new_full = audit_collection_identity(new)
+        # Only compare memberships when the key identifies the same audit on both sides.
+        old_short, old_full = audit_collection_identity(old)
+        new_short, new_full = audit_collection_identity(new)
         same_identity = (
-            prev_aliases.get(name.casefold()) is old
+            old_short is not None
+            and new_short is not None
+            and prev_aliases.get(old_short.casefold()) is old
+            and curr_aliases.get(new_short.casefold()) is new
+            and prev_aliases.get(name.casefold()) is old
             and curr_aliases.get(name.casefold()) is new
             and (
                 (old_full is None and new_full is None)
