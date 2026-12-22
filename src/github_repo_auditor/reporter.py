@@ -10,6 +10,7 @@ from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.report_enrichment import (
     preflight_diagnostics,
     display_report_count,
+    is_report_count,
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
     build_follow_through_escalation_status_label,
@@ -46,6 +47,8 @@ from github_repo_auditor.report_enrichment import (
     build_repo_briefing,
     build_risk_lookup,
     display_score_delta,
+    repository_score_delta,
+    comparison_repository_rows,
     displayed_run_counts,
     effective_comparison,
     displayed_change_summary,
@@ -103,8 +106,15 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
 
+    # Saved comparison evidence belongs to the report file only. The ordinary
+    # report projection is also used by provider and operator integrations.
+    data = report.to_dict()
+    if report.saved_comparison is not None:
+        data["diff_data"] = report.saved_comparison
+    if not report.repos_audited_recorded:
+        data.pop("repos_audited", None)
     with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
+        json.dump(_sanitize_for_json(data), f, indent=2)
 
     return path
 
@@ -1758,14 +1768,29 @@ def write_markdown_report(
     _w("")
     _w("| Tier | Count | Percentage |")
     _w("|------|-------|------------|")
+    distribution = report.tier_distribution
+    # Current reports serialize a sparse histogram, omitting empty tiers.
+    complete = (
+        isinstance(distribution, dict)
+        and is_report_count(audited)
+        and all(is_report_count(n) for n in distribution.values())
+        and sum(distribution.values()) == audited
+    )
     for tier in TIER_ORDER:
-        count = report.tier_distribution.get(tier, 0)
+        count = (
+            distribution.get(tier, 0 if complete else None)
+            if isinstance(distribution, dict)
+            else None
+        )
         pct = (
             f"{round(count / audited * 100)}%"
-            if type(audited) is int and audited > 0
+            if is_report_count(count)
+            and is_report_count(audited)
+            and 0 < audited
+            and count <= audited
             else "Unknown"
         )
-        _w(f"| {tier.capitalize()} | {count} | {pct} |")
+        _w(f"| {tier.capitalize()} | {display_report_count(count)} | {pct} |")
     _w("")
 
     # Language distribution
@@ -2069,19 +2094,34 @@ def write_markdown_report(
             f"*Average score delta:* {display_score_delta(diff_data.get('average_score_delta'))}"
         )
         _w("")
-        if diff_data.get("lens_deltas"):
+        lens_deltas = diff_data.get("lens_deltas")
+        valid_lenses = [
+            (name, display_score_delta(delta))
+            for name, delta in (
+                lens_deltas if isinstance(lens_deltas, dict) else {}
+            ).items()
+            if isinstance(name, str) and type(delta) in (int, float)
+        ]
+        if valid_lenses:
             _w("| Lens | Delta |")
             _w("|------|-------|")
-            for lens_name, delta in diff_data.get("lens_deltas", {}).items():
-                _w(f"| {lens_name} | {delta:+.3f} |")
+            for lens_name, delta in valid_lenses:
+                _w(f"| {lens_name} | {delta} |")
             _w("")
-        repo_changes = diff_data.get("repo_changes", [])
+        else:
+            _w(
+                "No lens changes."
+                if lens_deltas == {}
+                else "No lens comparisons were recorded."
+            )
+            _w("")
+        repo_changes = comparison_repository_rows(diff_data)
         if repo_changes:
             _w("| Repo | Score Delta | Tier |")
             _w("|------|-------------|------|")
             for change in repo_changes[:8]:
                 _w(
-                    f"| {change.get('name', '—')} | {change.get('delta', 0):+.3f} | "
+                    f"| {change.get('name', '—')} | {repository_score_delta(change)} | "
                     f"{change.get('old_tier', '—')} → {change.get('new_tier', '—')} |"
                 )
             _w("")

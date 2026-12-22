@@ -16,6 +16,7 @@ from github_repo_auditor.operator_approval_artifacts import (
 from github_repo_auditor.operator_control_center_artifacts import (
     write_control_center_artifacts,
 )
+from github_repo_auditor.report_enrichment import effective_comparison
 from github_repo_auditor.report_state import report_artifact_datetime
 from github_repo_auditor.reporter import (
     write_json_report,
@@ -39,7 +40,10 @@ def refresh_shared_artifacts_from_report(
         report, output_dir, approval_view=getattr(args, "approval_view", "all")
     )
     json_path = write_json_report(report, output_dir)
-    write_markdown_report(report, output_dir, diff_data=diff_dict)
+    display_diff = effective_comparison(
+        {"diff_data": getattr(report, "saved_comparison", None)}, diff_dict or None
+    )
+    write_markdown_report(report, output_dir, diff_data=display_diff)
     write_pcc_export(report, output_dir)
     write_raw_metadata(report, output_dir)
     trend_data = load_trend_data()
@@ -67,12 +71,15 @@ def refresh_shared_artifacts_from_report(
         portfolio_profile=args.portfolio_profile,
         collection=args.collection,
     )
+    dashboard = report.to_dict()
+    if not getattr(report, "repos_audited_recorded", True):
+        dashboard.pop("repos_audited", None)
     export_html_dashboard(
-        report.to_dict(),
+        dashboard,
         output_dir,
         trend_data,
         score_history,
-        diff_data=diff_dict,
+        diff_data=display_diff,
         portfolio_profile=args.portfolio_profile,
         collection=args.collection,
     )

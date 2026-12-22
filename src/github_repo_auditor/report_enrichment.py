@@ -463,28 +463,21 @@ def _repo_last_movement(
 ) -> str:
     change = _repo_change(repo_name, diff_data)
     if change:
-        delta = change.get("delta")
-        if (
-            delta is None
-            and change.get("new_score") is not None
-            and change.get("old_score") is not None
-        ):
-            delta = float(change.get("new_score", 0.0) or 0.0) - float(
-                change.get("old_score", 0.0) or 0.0
-            )
-        if delta is not None:
-            delta_value = round(float(delta or 0.0), 3)
-            if abs(delta_value) < 0.005:
-                movement = "Held flat versus the last run."
-            elif delta_value > 0:
-                movement = f"Improved {delta_value:.3f} versus the last run."
-            else:
-                movement = f"Regressed {abs(delta_value):.3f} versus the last run."
-            old_tier = change.get("old_tier")
-            new_tier = change.get("new_tier")
-            if old_tier and new_tier and old_tier != new_tier:
-                return f"{movement} Tier moved {old_tier} -> {new_tier}."
-            return movement
+        delta = repository_delta_value(change)
+        if delta is None:
+            return "Score movement is unknown."
+        delta_value = round(delta, 3)
+        if abs(delta_value) < 0.005:
+            movement = "Held flat versus the last run."
+        elif delta_value > 0:
+            movement = f"Improved {delta_value:.3f} versus the last run."
+        else:
+            movement = f"Regressed {abs(delta_value):.3f} versus the last run."
+        old_tier = change.get("old_tier")
+        new_tier = change.get("new_tier")
+        if old_tier and new_tier and old_tier != new_tier:
+            return f"{movement} Tier moved {old_tier} -> {new_tier}."
+        return movement
 
     queue_item = _repo_queue_item(repo_name, report_data)
     review_summary = _mapping(_mapping(report_data).get("review_summary"))
@@ -503,34 +496,27 @@ def _repo_change_summary(
 ) -> str:
     change = _repo_change(repo_name, diff_data)
     if change:
-        delta = change.get("delta")
-        if (
-            delta is None
-            and change.get("new_score") is not None
-            and change.get("old_score") is not None
-        ):
-            delta = float(change.get("new_score", 0.0) or 0.0) - float(
-                change.get("old_score", 0.0) or 0.0
-            )
-        if delta is not None:
-            delta_value = round(float(delta or 0.0), 3)
-            direction = (
-                "improved"
-                if delta_value > 0.005
-                else "regressed"
-                if delta_value < -0.005
-                else "held flat"
-            )
-            summary = (
-                f"Score {direction} {abs(delta_value):.3f} since the last run."
-                if direction != "held flat"
-                else "Score held flat since the last run."
-            )
-            old_tier = change.get("old_tier")
-            new_tier = change.get("new_tier")
-            if old_tier and new_tier and old_tier != new_tier:
-                summary += f" Tier moved {old_tier} -> {new_tier}."
-            return summary
+        delta = repository_delta_value(change)
+        if delta is None:
+            return "Score movement is unknown."
+        delta_value = round(delta, 3)
+        direction = (
+            "improved"
+            if delta_value >= 0.005
+            else "regressed"
+            if delta_value <= -0.005
+            else "held flat"
+        )
+        summary = (
+            f"Score {direction} {abs(delta_value):.3f} since the last run."
+            if direction != "held flat"
+            else "Score held flat since the last run."
+        )
+        old_tier = change.get("old_tier")
+        new_tier = change.get("new_tier")
+        if old_tier and new_tier and old_tier != new_tier:
+            summary += f" Tier moved {old_tier} -> {new_tier}."
+        return summary
 
     queue_item = _repo_queue_item(repo_name, report_data)
     if queue_item.get("summary"):
@@ -2772,9 +2758,37 @@ def display_score_delta(value: object) -> str:
     return "Unknown"
 
 
+def repository_delta_value(change: object) -> float | None:
+    """Resolve a recorded delta or derive it from valid scores."""
+    if not isinstance(change, dict):
+        return None
+    delta = change.get("delta")
+    if type(delta) in (int, float) and -1 <= delta <= 1:
+        return float(delta)
+    old, new = change.get("old_score"), change.get("new_score")
+    if all(type(score) in (int, float) and 0 <= score <= 1 for score in (old, new)):
+        return float(new - old)
+    return None
+
+
+def repository_score_delta(change: object) -> str:
+    """Display a recorded delta or derive it from two valid scores."""
+    return display_score_delta(repository_delta_value(change))
+
+
+def comparison_repository_rows(comparison: object) -> list[dict]:
+    """Return readable repository rows for display."""
+    if not isinstance(comparison, dict):
+        return []
+    rows = comparison.get("repo_changes")
+    return (
+        [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    )
+
+
 def effective_comparison(data: dict, diff_data: dict | None) -> dict | None:
     """Use an explicit comparison before an embedded one, then saved summaries."""
-    if diff_data is not None:
+    if diff_data:
         return diff_data
     embedded = data.get("diff_data")
     if not isinstance(embedded, dict):
@@ -2814,14 +2828,21 @@ def effective_comparison(data: dict, diff_data: dict | None) -> dict | None:
                     )
                     if key in row
                 )
-                and all(
-                    type(row[key]) in (int, float) and -1 <= row[key] <= 1
-                    for key in ("delta", "old_score", "new_score")
-                    if key in row
-                )
                 for row in rows
             ):
                 continue
+            # Keep a named change even when a numeric field is unreadable.
+            # The same row can still contain a measured tier or two valid scores.
+            cleaned = []
+            for row in rows:
+                entry = dict(row)
+                for key in ("delta", "old_score", "new_score"):
+                    value = row.get(key)
+                    minimum = -1 if key == "delta" else 0
+                    if type(value) not in (int, float) or not minimum <= value <= 1:
+                        entry.pop(key, None)
+                cleaned.append(entry)
+            rows = cleaned
         view[field] = rows
     lenses = embedded.get("lens_deltas")
     if isinstance(lenses, dict) and all(
@@ -2829,8 +2850,10 @@ def effective_comparison(data: dict, diff_data: dict | None) -> dict | None:
         for key, value in lenses.items()
     ):
         view["lens_deltas"] = lenses
-    view["average_score_delta"] = embedded.get("average_score_delta")
-    return view
+    delta = embedded.get("average_score_delta")
+    if type(delta) in (int, float) and -1 <= delta <= 1:
+        view["average_score_delta"] = delta
+    return view or None
 
 
 def displayed_run_counts(data: dict, diff_data: dict | None) -> dict:

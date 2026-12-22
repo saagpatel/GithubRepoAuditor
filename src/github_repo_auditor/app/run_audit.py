@@ -1082,7 +1082,7 @@ def _write_report_outputs(
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
 
-    if diff_source is None and write_json:
+    if diff_source is None and write_json and not preserve_saved_comparison:
         diff_source = find_previous(json_path.name)
 
     diff_dict = None
@@ -1124,6 +1124,8 @@ def _write_report_outputs(
     if diff_source or not preserve_saved_comparison:
         report.run_change_summary = build_run_change_summary(diff_dict)
         report.run_change_counts = build_run_change_counts(diff_dict)
+    if preserve_saved_comparison and diff_source:
+        report.saved_comparison = diff_dict
     report_data = report.to_dict()
     if write_json:
         json_path = write_json_report(report, output_dir)
@@ -1707,6 +1709,7 @@ def _regenerate_outputs_from_latest_report(
         write_json=needs_fresh_json,
         archive=needs_fresh_json,
         save_fingerprint_data=False,
+        diff_source=args.diff,
         preserve_saved_comparison=True,
     )
     print(

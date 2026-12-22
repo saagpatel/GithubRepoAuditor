@@ -53,6 +53,8 @@ from github_repo_auditor.report_enrichment import (
     build_repo_briefing,
     build_risk_lookup,
     display_score_delta,
+    repository_score_delta,
+    comparison_repository_rows,
     displayed_run_counts,
     effective_comparison,
     displayed_change_summary,
@@ -1147,10 +1149,10 @@ def _run_changes_section(report_data: dict, diff_data: dict | None) -> str:
         return ""
 
     detail_rows = []
-    for change in (diff_data or {}).get("repo_changes", [])[:6]:
+    for change in comparison_repository_rows(diff_data)[:6]:
         detail_rows.append(
             f"<tr><td>{escape(change.get('name', ''))}</td>"
-            f"<td class='num'>{change.get('delta', 0.0):+.3f}</td>"
+            f"<td class='num'>{repository_score_delta(change)}</td>"
             f"<td>{escape(change.get('old_tier', '—'))} → {escape(change.get('new_tier', '—'))}</td></tr>"
         )
     return f"""
@@ -1187,13 +1189,13 @@ def _compare_section(diff_data: dict | None) -> str:
         if not isinstance(lens_name, str) or type(delta) not in (int, float):
             continue
         lens_rows.append(
-            f"<tr><td>{escape(lens_name)}</td><td class='num'>{delta:+.3f}</td></tr>"
+            f"<tr><td>{escape(lens_name)}</td><td class='num'>{display_score_delta(delta)}</td></tr>"
         )
     mover_rows = []
-    for change in diff_data.get("repo_changes", [])[:8]:
+    for change in comparison_repository_rows(diff_data)[:8]:
         mover_rows.append(
             f"<tr><td>{escape(change.get('name', ''))}</td>"
-            f"<td class='num'>{change.get('delta', 0):+.3f}</td>"
+            f"<td class='num'>{repository_score_delta(change)}</td>"
             f"<td>{escape(change.get('old_tier', '—'))} → {escape(change.get('new_tier', '—'))}</td></tr>"
         )
     return f"""

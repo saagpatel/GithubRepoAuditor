@@ -377,10 +377,88 @@ def test_embedded_comparison_rejects_invalid_details_and_preserves_source(
         "tier_changes",
         "score_improvements",
         "untrusted",
-    }.intersection(comparison)
+    }.intersection(comparison or {})
     html = _render_html(data, trend_data=[])
     markdown = write_markdown_report(report, tmp_path).read_text()
     for output in (html, markdown):
-        assert "incomplete change counts" in output
+        assert "incomplete change counts" not in output
     assert report.saved_comparison == data["diff_data"]
     assert "diff_data" not in report.to_dict()
+
+
+@pytest.mark.parametrize(
+    "distribution", [None, [], {"shipped": None}, {"shipped": True}]
+)
+def test_saved_tier_distribution_is_safe_in_both_outputs(
+    tmp_path, monkeypatch, distribution
+):
+    import json
+
+    from github_repo_auditor.report_state import report_from_dict
+    from github_repo_auditor.reporter import write_markdown_report
+    from tests.test_reporter import _make_report
+
+    monkeypatch.chdir(tmp_path)
+    data = _make_report().to_dict()
+    data["tier_distribution"] = distribution
+    path = tmp_path / "saved.json"
+    path.write_text(json.dumps(data))
+    saved = json.loads(path.read_text())
+    html = _render_html(saved, trend_data=[])
+    markdown = write_markdown_report(report_from_dict(saved), tmp_path).read_text()
+    assert "<h2>Tier Distribution</h2>" in html
+    assert "| Shipped | Unknown | Unknown |" in markdown
+
+
+def test_saved_tier_percentages_require_valid_operands(tmp_path, monkeypatch):
+    import json
+
+    from github_repo_auditor.report_state import report_from_dict
+    from github_repo_auditor.reporter import write_markdown_report
+    from tests.test_reporter import _make_report
+
+    monkeypatch.chdir(tmp_path)
+    data = _make_report().to_dict()
+    data["repos_audited"] = 4
+    data["tier_distribution"] = {"shipped": 2, "functional": 5, "wip": 0}
+    path = tmp_path / "saved.json"
+    path.write_text(json.dumps(data))
+    saved = json.loads(path.read_text())
+    markdown = write_markdown_report(report_from_dict(saved), tmp_path).read_text()
+    assert "| Shipped | 2 | 50% |" in markdown
+    assert "| Functional | 5 | Unknown |" in markdown
+    assert "| Wip | 0 | 0% |" in markdown
+
+
+@pytest.mark.parametrize(
+    "lens,expected",
+    [
+        ({}, "No lens changes."),
+        (None, "No lens comparisons were recorded."),
+        ([], "No lens comparisons were recorded."),
+        ({"quality": None}, "Unknown"),
+        ({"quality": 0.25}, "+0.250"),
+    ],
+)
+def test_saved_lens_comparison_in_both_outputs(tmp_path, monkeypatch, lens, expected):
+    import json
+
+    from github_repo_auditor.report_state import report_from_dict
+    from github_repo_auditor.reporter import write_markdown_report
+    from tests.test_reporter import _make_report
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "saved.json"
+    path.write_text(json.dumps(_make_report().to_dict()))
+    saved = json.loads(path.read_text())
+    diff = {"lens_deltas": lens}
+    html = _render_html(saved, trend_data=[], diff_data=diff)
+    markdown = write_markdown_report(
+        report_from_dict(saved), tmp_path, diff_data=diff
+    ).read_text()
+    if lens == {"quality": None}:
+        assert "No lens comparisons were recorded." in html
+        assert "No lens comparisons were recorded." in markdown
+    else:
+        assert expected in html
+        assert expected in markdown

@@ -2249,3 +2249,74 @@ def test_regeneration_preserves_saved_comparison_from_json(
         if embedded:
             assert "1 meaningful improvements" not in output
     assert json.loads(source.read_text()) == data
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+def test_approval_refresh_preserves_display_only_evidence(
+    tmp_path, monkeypatch, sample_metadata, embedded
+):
+    from github_repo_auditor import control_center_report_state as state
+    from github_repo_auditor import report_shared_artifacts as shared
+    from github_repo_auditor.web_export import _render_html
+
+    monkeypatch.chdir(tmp_path)
+    args = _make_args(html=True)
+    data = _make_report_dict(sample_metadata)
+    data.pop("repos_audited", None)
+    data["run_change_summary"] = "Previous measured summary."
+    data["run_change_counts"] = {"score_improvements": 3}
+    if embedded:
+        data["diff_data"] = {
+            "score_improvements": [{"name": "example"}],
+            "score_regressions": [],
+            "tier_changes": [],
+            "operator_queue": [{"title": "File only"}],
+        }
+    source = tmp_path / "audit-report-testuser-2026-03-29.json"
+    source.write_text(json.dumps(data))
+    monkeypatch.setattr(state, "find_previous", lambda *_: None)
+    monkeypatch.setattr(shared, "load_trend_data", lambda: [])
+    monkeypatch.setattr(shared, "load_repo_score_history", lambda: {})
+    for name in (
+        "write_pcc_export",
+        "write_raw_metadata",
+        "export_excel",
+        "write_warehouse_snapshot",
+    ):
+        monkeypatch.setattr(shared, name, lambda *a, **k: None)
+    monkeypatch.setattr(
+        shared, "write_approval_center_artifacts", lambda *a, **k: (None, None, {})
+    )
+
+    def control(payload, *a, **k):
+        assert not k["diff_dict"] and "diff_data" not in payload
+        return (None, None, None, None, {})
+
+    def review(payload, *a, **k):
+        assert not k["diff_data"] and "diff_data" not in payload
+
+    pages = []
+
+    def render(payload, *a, **k):
+        assert "operator_queue" not in (k["diff_data"] or {})
+        pages.append(_render_html(payload, trend_data=[], diff_data=k["diff_data"]))
+
+    monkeypatch.setattr(shared, "write_control_center_artifacts", control)
+    monkeypatch.setattr(shared, "export_review_pack", review)
+    monkeypatch.setattr(shared, "export_html_dashboard", render)
+    _, diff, report = state.refresh_latest_report_state(tmp_path, args)
+    assert not diff and "diff_data" not in report.to_dict()
+    outputs = shared.refresh_shared_artifacts_from_report(
+        report, tmp_path, args, diff_dict=diff
+    )
+    persisted = json.loads(outputs["json_path"].read_text())
+    assert "repos_audited" not in persisted
+    assert persisted.get("diff_data") == data.get("diff_data")
+    markdown = next(tmp_path.glob("*.md")).read_text()
+    assert "Unknown repos audited" in pages[0]
+    assert "Repos audited: Unknown" in markdown
+    for output in (markdown, pages[0]):
+        assert (
+            "1 meaningful improvements" if embedded else "Previous measured summary."
+        ) in output
+        assert "File only" not in output
