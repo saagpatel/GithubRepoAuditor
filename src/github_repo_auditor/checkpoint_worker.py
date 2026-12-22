@@ -29,6 +29,61 @@ _monitor_thread: threading.Thread | None = None
 # The session grants access only while the trusted synchronous service runs.
 _active = False
 
+# Hold concrete directory contexts until their disposal is proven. No caller
+# supplied callbacks participate in worker teardown.
+_directories: list[object] = []
+
+
+def _bind_checkpoint_directory(directory: object) -> None:
+    from github_repo_auditor.checkpoint_directory import _CheckpointDirectory
+
+    if type(directory) is not _CheckpointDirectory:
+        raise OSError("Invalid checkpoint directory.")
+    _require_checkpoint_worker()
+    if any(item is directory for item in _directories):
+        raise OSError("Checkpoint directory is already bound.")
+    _directories.append(directory)
+
+
+def _forget_checkpoint_directory(directory: object) -> None:
+    from github_repo_auditor.checkpoint_directory import _CheckpointDirectory, _owner
+
+    if type(directory) is not _CheckpointDirectory:
+        raise OSError("Invalid checkpoint directory.")
+    _require_checkpoint_worker()
+    if (
+        directory._owner != _owner()
+        or directory._context is not None
+        or directory._descriptor is not None
+        or directory._locked
+        or directory._disposal_uncertain
+        or directory._verification_uncertain
+    ):
+        raise OSError("Checkpoint directory disposal is not confirmed.")
+    for index, item in enumerate(_directories):
+        if item is directory:
+            del _directories[index]
+            return
+    raise OSError("Checkpoint directory is not bound.")
+
+
+def _dispose_checkpoint_directories() -> None:
+    if not _directories:
+        return
+    from github_repo_auditor.checkpoint_directory import _CheckpointDirectory
+
+    failed = False
+    # Retain every reference until all disposals have succeeded. A failed
+    # closer cannot prevent attempts to release the other directories.
+    for directory in reversed(_directories):
+        try:
+            _CheckpointDirectory._revoke(directory)
+        except BaseException:
+            failed = True
+    if failed:
+        os._exit(74)
+    _directories.clear()
+
 
 _PROCESS_EVENTS = frozenset(
     {
@@ -303,6 +358,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
             # returns. Any interruption in revocation or teardown is fatal.
             _active = False
             _parent_pid = None
+            _dispose_checkpoint_directories()
             if not _only_expected_threads(_monitor_thread):
                 os._exit(74)
             if os.getppid() != parent_pid:
