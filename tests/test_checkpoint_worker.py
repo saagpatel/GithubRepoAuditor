@@ -631,3 +631,24 @@ def test_process_audit_events_are_denied(tmp_path, event):
         event,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_late_launch_rejected_even_when_monitor_is_ready(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import inspect, os
+        from types import SimpleNamespace
+        from github_repo_auditor import checkpoint_worker as worker
+        launch = worker._launch_monitor
+        def late_launch(thread):
+            ready = inspect.getclosurevars(thread._target).nonlocals["ready"]
+            launch(thread)
+            assert ready.wait(2)
+        worker._launch_monitor = late_launch
+        times = iter((100.0, 102.0, 102.0))
+        worker.time = SimpleNamespace(monotonic=lambda: next(times))
+        worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
+    """,
+    )
+    assert result.returncode == 74, result.stderr

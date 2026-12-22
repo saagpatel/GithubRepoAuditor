@@ -262,7 +262,11 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
                 finally:
                     monitor_launch_pending = False
                 remaining = max(0.0, deadline - time.monotonic())
-                if not ready.wait(timeout=remaining) or not _monitor_thread.is_alive():
+                if (
+                    not ready.wait(timeout=remaining)
+                    or not _monitor_thread.is_alive()
+                    or time.monotonic() >= deadline
+                ):
                     os._exit(74)
                 started = True
             finally:
