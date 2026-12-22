@@ -224,3 +224,53 @@ def test_durable_control_center_keeps_unknown_counts(
     markdown = md_path.read_text()
     assert f"Errors: {expected.get('blocking_errors', 'Unknown')}" in markdown
     assert f"Warnings: {expected.get('warnings', 'Unknown')}" in markdown
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        (
+            {"status": "ok", "blocking_errors": 0, "warnings": 0, "checks": []},
+            {"blocking_errors": 0, "warnings": 0},
+        ),
+        (
+            {
+                "status": "error",
+                "blocking_errors": 1,
+                "warnings": 0,
+                "checks": [
+                    {"key": "github", "status": "error", "summary": "Token unavailable"}
+                ],
+            },
+            {"blocking_errors": 1, "warnings": 0},
+        ),
+        (
+            {"status": "blocked", "blocking_errors": None, "warnings": 2, "checks": []},
+            {"warnings": 2},
+        ),
+    ],
+)
+def test_approval_refresh_preserves_measured_setup_counts(
+    tmp_path, monkeypatch, summary, expected
+):
+    from github_repo_auditor import report_shared_artifacts as shared
+    from tests.test_reporter import _make_report
+
+    monkeypatch.chdir(tmp_path)
+    report = _make_report()
+    report.preflight_summary = summary
+    monkeypatch.setattr(shared, "write_warehouse_snapshot", lambda *a, **k: None)
+    paths = shared.refresh_shared_artifacts_from_report(report, tmp_path, _make_args())
+    health = json.loads(paths["control_center_json"].read_text(encoding="utf-8"))[
+        "operator_setup_health"
+    ]
+    assert {
+        k: health[k] for k in ("blocking_errors", "warnings") if k in health
+    } == expected
+    text = paths["control_center_md"].read_text(encoding="utf-8")
+    assert f"Errors: {expected.get('blocking_errors', 'Unknown')}" in text
+    assert f"Warnings: {expected.get('warnings', 'Unknown')}" in text
+    assert (
+        json.loads(paths["json_path"].read_text(encoding="utf-8"))["preflight_summary"]
+        == summary
+    )

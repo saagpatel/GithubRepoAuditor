@@ -613,11 +613,7 @@ def build_operator_snapshot(
         limit=HISTORY_WINDOW_RUNS - 1,
     )
 
-    setup_health = {
-        "status": preflight_evidence.status,
-        "blocking_errors": preflight_evidence.errors,
-        "warnings": preflight_evidence.warnings,
-    }
+    setup_health = preflight_evidence.setup_health()
     counts = {
         lane: sum(1 for item in queue if item["lane"] == lane) for lane in LANE_ORDER
     }

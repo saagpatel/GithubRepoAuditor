@@ -13,6 +13,14 @@ class PreflightEvidence:
     checks: tuple[dict, ...]
     unreadable_rows: tuple[int, ...] = ()
 
+    def setup_health(self) -> dict:
+        """Project identical measured counts for interactive and saved snapshots."""
+        return {
+            "status": self.status,
+            "blocking_errors": self.errors,
+            "warnings": self.warnings,
+        }
+
 
 def count_value(value: object) -> int | None:
     return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
