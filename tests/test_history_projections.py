@@ -297,19 +297,35 @@ def run_cli_diff(tmp_path, monkeypatch, previous, current):
     monkeypatch.setattr(run_audit, "_apply_ops_writeback", lambda *args: None)
     monkeypatch.setattr(run_audit, "_apply_governance_view_filter", lambda *args: None)
     monkeypatch.setattr(run_audit, "_apply_portfolio_catalog", stop)
-    args = SimpleNamespace(governance_view="all", portfolio_profile="default", collection=None)
-    cli_report = SimpleNamespace(username="example", generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    args = SimpleNamespace(
+        governance_view="all", portfolio_profile="default", collection=None
+    )
+    cli_report = SimpleNamespace(
+        username="example", generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc)
+    )
     with pytest.raises(ReachedOutput):
-        run_audit._write_report_outputs(cli_report, args, tmp_path, json_path=current,
-                                        write_json=False, diff_source=previous)
+        run_audit._write_report_outputs(
+            cli_report,
+            args,
+            tmp_path,
+            json_path=current,
+            write_json=False,
+            diff_source=previous,
+        )
 
 
 @pytest.mark.parametrize("extension", ["md", "json"])
-@pytest.mark.parametrize("kind", ["symlink", "dangling", "hardlink", "directory", "fifo"])
-def test_cli_rejects_either_unsafe_comparison_output_before_writes(tmp_path, monkeypatch, extension, kind):
+@pytest.mark.parametrize(
+    "kind", ["symlink", "dangling", "hardlink", "directory", "fifo"]
+)
+def test_cli_rejects_either_unsafe_comparison_output_before_writes(
+    tmp_path, monkeypatch, extension, kind
+):
     previous = write_run(tmp_path, "old", report(1), 100)
     current = write_run(tmp_path, "current", report(2), 200)
-    paths = {ext: tmp_path / f"audit-diff-example-2026-01-01.{ext}" for ext in ("md", "json")}
+    paths = {
+        ext: tmp_path / f"audit-diff-example-2026-01-01.{ext}" for ext in ("md", "json")
+    }
     unsafe = paths[extension]
     companion = paths["json" if extension == "md" else "md"]
     companion.write_bytes(b"original companion")
@@ -353,6 +369,54 @@ def test_cli_comparison_cannot_overwrite_input(tmp_path, monkeypatch, input_kind
     assert markdown.read_bytes() == b"original companion"
 
 
+def test_cli_comparison_companion_open_failure_preserves_outputs(tmp_path, monkeypatch):
+    from github_repo_auditor import output_file_safety
+
+    previous = write_run(tmp_path, "old", report(1), 100)
+    current = write_run(tmp_path, "current", report(2), 200)
+    markdown = tmp_path / "audit-diff-example-2026-01-01.md"
+    companion = markdown.with_suffix(".json")
+    markdown.write_bytes(b"original markdown")
+    companion.write_bytes(b"original json")
+    original_open = output_file_safety.open_output_file
+
+    def denied(path, **kwargs):
+        if path == companion:
+            raise PermissionError("Synthetic companion open denied")
+        return original_open(path, **kwargs)
+
+    monkeypatch.setattr(output_file_safety, "open_output_file", denied)
+    with pytest.raises(PermissionError, match="companion open denied"):
+        run_cli_diff(tmp_path, monkeypatch, previous, current)
+    assert markdown.read_bytes() == b"original markdown"
+    assert companion.read_bytes() == b"original json"
+
+
+@pytest.mark.parametrize("input_kind", ["previous", "current"])
+def test_cli_comparison_rechecks_both_inputs_at_open(tmp_path, monkeypatch, input_kind):
+    from github_repo_auditor import output_file_safety
+
+    previous = write_run(tmp_path, "old", report(1), 100)
+    current = write_run(tmp_path, "current", report(2), 200)
+    source = previous if input_kind == "previous" else current
+    original = source.read_bytes()
+    markdown = tmp_path / "audit-diff-example-2026-01-01.md"
+    companion = markdown.with_suffix(".json")
+    markdown.write_bytes(b"original markdown")
+    original_open = output_file_safety.open_output_file
+
+    def substitute(path, **kwargs):
+        if path == companion:
+            source.rename(companion)
+        return original_open(path, **kwargs)
+
+    monkeypatch.setattr(output_file_safety, "open_output_file", substitute)
+    with pytest.raises(ValueError, match="aliases a protected input"):
+        run_cli_diff(tmp_path, monkeypatch, previous, current)
+    assert markdown.read_bytes() == b"original markdown"
+    assert companion.read_bytes() == original
+
+
 def test_legacy_rows_supply_count_to_trends_and_index(tmp_path):
     from github_repo_auditor.history import archive_report, load_history_index
 
@@ -366,7 +430,9 @@ def test_legacy_rows_supply_count_to_trends_and_index(tmp_path):
 
 
 @pytest.mark.parametrize("location", ["name", "key", "value"])
-def test_invalid_unicode_history_is_skipped_before_cli_diff(tmp_path, monkeypatch, location):
+def test_invalid_unicode_history_is_skipped_before_cli_diff(
+    tmp_path, monkeypatch, location
+):
     old = write_run(tmp_path, "old", report(1), 100)
     bad = report(1)
     if location == "name":

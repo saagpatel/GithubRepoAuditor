@@ -11,6 +11,7 @@ import os
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -1058,6 +1059,7 @@ def _write_diff_outputs(
 ) -> None:
     from github_repo_auditor.output_file_safety import (
         open_output_file,
+        validate_open_output_file,
         validate_output_file,
     )
 
@@ -1074,13 +1076,41 @@ def _write_diff_outputs(
         if not path.parent.is_dir():
             raise ValueError(f"Missing comparison output directory: {path.parent}")
         validate_output_file(path)
-        if path.exists() and any(os.path.samestat(path.stat(), info) for info in input_info):
+        if path.exists() and any(
+            os.path.samestat(path.stat(), info) for info in input_info
+        ):
             raise ValueError(f"Comparison output aliases an input: {path}")
-    if markdown_path.exists() and json_path.exists() and markdown_path.samefile(json_path):
+    if (
+        markdown_path.exists()
+        and json_path.exists()
+        and markdown_path.samefile(json_path)
+    ):
         raise ValueError("Comparison outputs alias each other")
-    for path, payload in zip(paths, payloads, strict=True):
-        with open_output_file(path, protected_file=input_info[0]) as output:
+    # Open existing destinations first, without truncation. Hold both handles
+    # through validation so an ordinary companion open failure preserves the
+    # existing outputs. Later I/O failures can still leave partial results.
+    with ExitStack() as stack:
+        streams = {}
+        for index in sorted(range(len(paths)), key=lambda i: not paths[i].exists()):
+            streams[index] = stack.enter_context(
+                open_output_file(paths[index], truncate=False)
+            )
+        first = validate_open_output_file(
+            paths[0], streams[0], protected_files=input_info
+        )
+        validate_open_output_file(
+            paths[1], streams[1], protected_files=(*input_info, first)
+        )
+        if any(
+            not os.path.samestat(path.stat(), info)
+            for path, info in zip(inputs, input_info, strict=True)
+        ):
+            raise ValueError("Comparison input changed before writing")
+        for index, payload in enumerate(payloads):
+            output = streams[index]
+            os.ftruncate(output.fileno(), 0)
             output.write(payload)
+            output.flush()
 
 
 def _write_report_outputs(

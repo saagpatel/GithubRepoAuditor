@@ -50,6 +50,7 @@ def _windows_open(
     *,
     write: bool,
     protected_file: os.stat_result | None = None,
+    truncate: bool = True,
 ) -> Iterator[BinaryIO]:
     # Windows lacks dir_fd operations. Check identities before truncation and
     # reject reparse points. This does not pin the directory against renames.
@@ -74,7 +75,7 @@ def _windows_open(
             or (protected_file is not None and os.path.samestat(opened, protected_file))
         ):
             raise ValueError(f"Output file or directory changed: {path}")
-        if write and existing is not None:
+        if write and truncate and existing is not None:
             os.ftruncate(fd, 0)
         stream = os.fdopen(fd, "wb" if write else "rb")
         fd = -1
@@ -141,15 +142,19 @@ def open_output_file(
     path: Path,
     *,
     protected_file: os.stat_result | None = None,
+    truncate: bool = True,
 ) -> Iterator[BinaryIO]:
     """Open a regular, singly linked output after checking its identity.
 
     The caller creates the parent directory if needed. Existing files are
     truncated only after the open descriptor and directory entry agree.
     Creation modes apply to POSIX permissions. Windows uses inherited ACLs.
+    With truncate=False, the caller must validate the handle before truncating.
     """
     if _is_windows():
-        with _windows_open(path, write=True, protected_file=protected_file) as stream:
+        with _windows_open(
+            path, write=True, protected_file=protected_file, truncate=truncate
+        ) as stream:
             yield stream
         return
     with _output_directory(path) as directory_fd:
@@ -171,7 +176,7 @@ def open_output_file(
             ):
                 raise ValueError(f"Output file changed: {path}")
             _check_directory(path, directory_fd)
-            if existing is not None:
+            if truncate and existing is not None:
                 os.ftruncate(fd, 0)
             stream = os.fdopen(fd, "wb")
             fd = -1
@@ -180,6 +185,21 @@ def open_output_file(
         finally:
             if fd != -1:
                 os.close(fd)
+
+
+def validate_open_output_file(
+    path: Path, stream: BinaryIO, *, protected_files: tuple[os.stat_result, ...]
+) -> os.stat_result:
+    """Recheck an open, untruncated output against its name and protected files."""
+    opened = os.fstat(stream.fileno())
+    _check_regular(opened, path)
+    if any(os.path.samestat(opened, info) for info in protected_files):
+        raise ValueError(f"Output aliases a protected input or companion: {path}")
+    validate_output_file(path)
+    named = path.lstat()
+    if not os.path.samestat(opened, named):
+        raise ValueError(f"Output file changed: {path}")
+    return opened
 
 
 @contextmanager
