@@ -1,8 +1,16 @@
-"""Private, directory-bound storage for one synthetic demo run."""
+"""Private, directory-bound storage for one synthetic demo run.
+
+Exactly one generator owns a fresh private directory. Other writers are
+unsupported. Repeated reads and metadata checks detect observed changes,
+not every overlapping write on a coarse clock. On use, a reader must
+recompute the completion name from all artifacts. It is local consistency
+evidence, not authentication against another process with the same user ID.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -16,7 +24,31 @@ from github_repo_auditor import linux_publication_mount
 from github_repo_auditor.replacement_metadata import require_private_access
 from github_repo_auditor.report_exports import _trusted_directory
 
-_NAME = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\.demo-complete-v1)", re.ASCII)
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*", re.ASCII)
+
+
+def completion_name(
+    directory_name: str, info: os.stat_result, digests: dict[str, bytes]
+) -> str:
+    """Bind the private marker to this directory and its exact artifact set."""
+    if not digests or any(
+        not _NAME.fullmatch(name) or len(value) != 32 for name, value in digests.items()
+    ):
+        raise ValueError("Expected named demo artifacts with SHA-256 digests.")
+    manifest = [
+        directory_name,
+        info.st_dev,
+        info.st_ino,
+        sorted((name, value.hex()) for name, value in digests.items()),
+    ]
+    payload = json.dumps(manifest, ensure_ascii=True, separators=(",", ":")).encode(
+        "ascii"
+    )
+    return ".demo-complete-v2-" + hashlib.sha256(payload).hexdigest()
+
+
+class CompletionUncertain(OSError):
+    """The atomic publication may have succeeded. Preserve the run for inspection."""
 
 
 def _same_mount(parent: int, child: int) -> None:
@@ -53,6 +85,8 @@ class DemoRun:
     """One run whose descriptors belong to the enclosing context."""
 
     def __init__(self, chain: list[tuple[Path, int]]):
+        self._marker: str | None = None
+        self._failed = False
         self._chain = chain
         self.path = chain[-1][0]
         self._files: dict[str, tuple[int, os.stat_result, bytes]] = {}
@@ -114,6 +148,13 @@ class DemoRun:
         return directory
 
     def verify(self) -> os.stat_result:
+        try:
+            return self._verify()
+        except BaseException:
+            self._failed = True
+            raise
+
+    def _verify(self) -> os.stat_result:
         """Recheck paths and the whole file set around the digest reads."""
         self._verify_directories()
         versions = {
@@ -126,7 +167,55 @@ class DemoRun:
                 raise OSError("Demo file changed during verification.")
         return os.fstat(self._verify_directories())
 
+    def complete(self) -> Path:
+        """Seal the run. Publish only on clean exit, after final verification."""
+        if self._marker is not None:
+            raise OSError("Demo run is sealed.")
+        info = self.verify()
+        if self._failed:
+            raise OSError("An earlier demo operation failed.")
+        self._marker = completion_name(
+            self.path.name, info, {name: item[2] for name, item in self._files.items()}
+        )
+        return self.path / self._marker
+
+    def _publish(self) -> None:
+        if self._marker is None:
+            return
+        if self._failed:
+            raise OSError("An earlier demo operation failed.")
+        # The name itself is the complete payload. Stage it in memory and
+        # publish with a single exclusive create. Never replace or unlink.
+        directory = self._chain[-1][1]
+        fd = os.open(
+            self._marker,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+        try:
+            try:
+                if self._file_info(self._marker, fd).st_size:
+                    raise OSError("Unexpected marker content.")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.fsync(directory)
+        except OSError as exc:
+            raise CompletionUncertain(
+                "Demo completion is uncertain. Preserve this run and verify before use."
+            ) from exc
+
     def write(self, name: str, data: bytes) -> Path:
+        if self._marker is not None:
+            raise OSError("Demo run is sealed.")
+        try:
+            return self._write(name, data)
+        except BaseException:
+            self._failed = True
+            raise
+
+    def _write(self, name: str, data: bytes) -> Path:
         if (
             type(name) is not str
             or not _NAME.fullmatch(name)
@@ -175,6 +264,10 @@ def _pinned_directory(
         except FileExistsError:
             # Reuse a parent only after the same no-follow open and checks.
             pass
+        else:
+            if parent is None:
+                raise OSError("Creating a directory requires its pinned parent.")
+            os.fsync(parent)
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         if parent is not None:
@@ -205,6 +298,7 @@ def open_demo_run(root: Path) -> Iterator[DemoRun]:
     ):
         path = runs_path / ("run-" + secrets.token_hex(16))
         os.mkdir(path.name, 0o700, dir_fd=runs)
+        os.fsync(runs)
         created = os.stat(path.name, dir_fd=runs, follow_symlinks=False)
         with _pinned_directory(path, runs) as child:
             _trusted_directory(child, path, parent=False)
@@ -222,6 +316,7 @@ def open_demo_run(root: Path) -> Iterator[DemoRun]:
                 run.verify()
                 yield run
                 run.verify()
+                run._publish()
             finally:
                 run._chain = []
                 with ExitStack() as files:

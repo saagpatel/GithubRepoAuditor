@@ -1,6 +1,7 @@
 """Directory and file ownership checks for isolated synthetic demo runs."""
 
 import errno
+import hashlib
 import os
 import sys
 from types import SimpleNamespace
@@ -36,7 +37,6 @@ def test_run_writes_new_private_files_and_verifies(tmp_path, synthetic_mount):
         path = run.write("demo-report.json", b'{"test":true}')
         assert path.read_bytes() == b'{"test":true}'
         assert path.stat().st_mode & 0o077 == 0
-        run.write(".demo-complete-v1", b"complete")
         assert os.path.samestat(run.verify(), run.path.stat())
         with pytest.raises(FileExistsError):
             run.write("demo-report.json", b"overwrite")
@@ -214,9 +214,9 @@ def test_untracked_artifact_blocks_completion(tmp_path, synthetic_mount):
         with demo_storage.open_demo_run(tmp_path) as run:
             (run.path / "untracked.json").write_bytes(b"unexpected")
             with pytest.raises(OSError, match="contents"):
-                run.write(".demo-complete-v1", b"complete")
+                run.complete()
     assert (run.path / "untracked.json").read_bytes() == b"unexpected"
-    assert not (run.path / ".demo-complete-v1").exists()
+    assert not list(run.path.glob(".demo-complete*"))
 
 
 def test_failed_write_preserves_partial_and_blocks_completion(
@@ -239,7 +239,7 @@ def test_failed_write_preserves_partial_and_blocks_completion(
                 with pytest.raises(OSError, match="write failed"):
                     run.write("partial.json", b"abcdef")
             with pytest.raises(OSError, match="contents"):
-                run.write(".demo-complete-v1", b"complete")
+                run.complete()
     assert (run.path / "partial.json").read_bytes() == b"ab"
 
 
@@ -331,3 +331,101 @@ def test_equal_length_change_during_read_is_rejected(
                 with pytest.raises(OSError, match="changed"):
                     run.verify()
             assert artifact.read_bytes() == b"edited"
+
+
+def test_completion_is_terminal_and_published_only_at_clean_exit(
+    tmp_path, synthetic_mount
+):
+    with demo_storage.open_demo_run(tmp_path) as run:
+        first = run.write("first.json", b"initial")
+        run.write("second.json", b"other")
+        marker = run.complete()
+        assert not marker.exists()
+        with pytest.raises(OSError, match="sealed"):
+            run.write("later.json", b"late")
+        with pytest.raises(OSError, match="sealed"):
+            run.complete()
+    assert marker.is_file() and marker.stat().st_size == 0
+    assert marker.stat().st_mode & 0o077 == 0
+    assert not (run.path / "later.json").exists()
+    digests = {
+        p.name: hashlib.sha256(p.read_bytes()).digest()
+        for p in sorted(run.path.glob("*.json"), reverse=True)
+    }
+    assert marker.name == demo_storage.completion_name(
+        run.path.name, run.path.stat(), digests
+    )
+    first.write_bytes(b"changed")
+    digests[first.name] = hashlib.sha256(first.read_bytes()).digest()
+    assert marker.name != demo_storage.completion_name(
+        run.path.name, run.path.stat(), digests
+    )
+
+
+def test_failed_final_verification_has_no_marker(tmp_path, synthetic_mount):
+    with pytest.raises(OSError, match="content"):
+        with demo_storage.open_demo_run(tmp_path) as run:
+            data = run.write("data.json", b"before")
+            marker = run.complete()
+            data.write_bytes(b"edited")
+    assert not marker.exists()
+    assert data.read_bytes() == b"edited"
+
+
+def test_suppressed_validation_failure_cannot_complete(tmp_path, synthetic_mount):
+    with demo_storage.open_demo_run(tmp_path) as run:
+        data = run.write("data.json", b"before")
+        data.write_bytes(b"edited")
+        with pytest.raises(OSError, match="content"):
+            run.verify()
+        data.write_bytes(b"before")
+        with pytest.raises(OSError, match="earlier"):
+            run.complete()
+    assert not list(run.path.glob(".demo-complete*"))
+
+
+def test_parent_directories_synced_on_creation(tmp_path, synthetic_mount, monkeypatch):
+    synced = []
+    real_sync = os.fsync
+
+    def record(fd):
+        synced.append(os.fstat(fd))
+        real_sync(fd)
+
+    monkeypatch.setattr(os, "fsync", record)
+    with demo_storage.open_demo_run(tmp_path) as run:
+        expected = [tmp_path, tmp_path / "output", run.path.parent]
+        assert all(
+            os.path.samestat(path.stat(), info)
+            for path, info in zip(expected, synced, strict=True)
+        )
+
+
+def test_same_timestamp_rewrite_requires_readback_on_use(
+    tmp_path, synthetic_mount, monkeypatch
+):
+    with pytest.raises(OSError, match="earlier"):
+        with demo_storage.open_demo_run(tmp_path) as run:
+            data = run.write("payload", b"before")
+            read = os.pread
+
+            def mutate(fd, count, offset):
+                block = read(fd, count, offset)
+                if offset == 0 and block == b"before":
+                    data.write_bytes(b"edited")
+                return block
+
+            with monkeypatch.context() as patch:
+                # Simulate a clock whose samples cannot distinguish the rewrite.
+                patch.setattr(
+                    demo_storage,
+                    "_version",
+                    lambda info: (info.st_dev, info.st_ino, info.st_size),
+                )
+                patch.setattr(os, "pread", mutate)
+                marker = run.complete()
+            with pytest.raises(OSError, match="content"):
+                run.verify()
+            assert not marker.exists()
+            data.write_bytes(b"before")
+    assert not marker.exists()
