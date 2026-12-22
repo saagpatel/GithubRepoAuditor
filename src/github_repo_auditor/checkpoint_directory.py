@@ -108,9 +108,11 @@ def _pin_output(output: Path) -> Iterator[list[tuple[str, int]]]:
                 access = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
             stack.enter_context(_pin_component(chain, name, access))
         _verify_ancestors(chain)
-        yield chain
-        if os.getpid() == owner_pid:
-            _verify_ancestors(chain)
+        try:
+            yield chain
+        finally:
+            if os.getpid() == owner_pid:
+                _verify_ancestors(chain)
 
 
 def _same_mount(parent: int, child: int) -> None:
@@ -250,7 +252,9 @@ class _CheckpointDirectory:
         self._verification_uncertain = previous
 
     def _check_candidate(self) -> None:
-        if self._owner != _owner() or self._descriptor is None:
+        # Session revocation may run after the entering task has returned.
+        # Caller operations check ownership in verify() before reaching here.
+        if self._descriptor is None:
             raise OSError(
                 "Checkpoint directory is closed or belongs to another writer."
             )
@@ -322,9 +326,12 @@ class _CheckpointDirectory:
                 try:
                     _require_checkpoint_worker()
                     self._verify_candidate()
-                    yield self
-                    # Recheck the named binding before releasing the lock.
-                    self._verify_candidate()
+                    try:
+                        yield self
+                    finally:
+                        # Recheck while still locked, including on body errors
+                        # and worker revocation outside the entering task.
+                        self._verify_candidate()
                 finally:
                     self._locked = False
                 return
@@ -341,18 +348,29 @@ class _CheckpointDirectory:
         _require_checkpoint_worker()
         if os.getpid() != self._creation_pid:
             raise OSError("Checkpoint directory belongs to another writer.")
-        with self._claim_lock:
+        if not self._claim_lock.acquire(blocking=False):
+            raise OSError("Checkpoint directory context cannot be reused.")
+        try:
             if self._context is not None or self._owner is not None:
                 raise OSError("Checkpoint directory context cannot be reused.")
             self._owner = _owner()
             context = self._open()
             self._context = context
+        finally:
+            self._claim_lock.release()
         # An interrupt can arrive after the generator yields a locked
         # directory but before __enter__ returns. Keep the context reachable
         # and deny access until the handoff has definitely completed.
         self._disposal_uncertain = True
         _bind_checkpoint_directory(self)
-        result = context.__enter__()
+        try:
+            result = context.__enter__()
+        except BlockingIOError:
+            # _open clears these fields only after clean contention unwinds
+            # every context. Other failures retain the bound evidence.
+            if not self._disposal_uncertain and not self._verification_uncertain:
+                _forget_checkpoint_directory(self)
+            raise
         self._disposal_uncertain = False
         return result
 

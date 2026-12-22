@@ -1070,6 +1070,94 @@ def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
         os.close(fd)
 
 
+@pytest.mark.parametrize("case", ["exception", "contention", "task", "signal"])
+@requires_supported_worker
+def test_directory_unwind_and_claim_regressions(tmp_path, case):
+    script = textwrap.dedent("""
+        import os, sys, signal, fcntl
+        from pathlib import Path
+        from types import SimpleNamespace
+        from github_repo_auditor import checkpoint_directory as d
+        from github_repo_auditor import checkpoint_worker as w
+        from github_repo_auditor import linux_publication_mount as lm, report_exports as re
+        re.require_linux_mount = lambda *a, **kw: None
+        lm.require_linux_mount = lambda *a, **kw: None
+        lm._query_mount = lambda fd: SimpleNamespace(unique_id=1)
+        root, case = Path(sys.argv[1]), sys.argv[2]
+        # Python 3.14 asyncio imports a forbidden interpreter adapter. Exercise
+        # the same ownership transition with a synthetic task on that runtime.
+        if case == "task" and sys.version_info[:2] < (3, 14):
+            import asyncio
+        def serve():
+            if case == "exception":
+                try:
+                    with d._open_checkpoint_directory(root, "one", resume=False) as directory:
+                        directory.path.rename(root / "moved")
+                        raise ValueError("body")
+                except OSError:
+                    # A binding failure must remain sticky even if caught.
+                    assert d.session._directories
+                except ValueError:
+                    raise AssertionError("binding failure was hidden")
+            elif case == "contention":
+                with d._open_checkpoint_directory(root, "one", resume=False):
+                    for _ in range(40):
+                        try:
+                            with d._open_checkpoint_directory(root, "one", resume=True):
+                                raise AssertionError("busy lock admitted")
+                        except BlockingIOError:
+                            pass
+                        assert len(d.session._directories) == 1
+            elif case == "task":
+                if "asyncio" in globals():
+                    async def enter():
+                        d._open_checkpoint_directory(root, "one", resume=False).__enter__()
+                    asyncio.run(enter())
+                else:
+                    current = object()
+                    d._task = lambda: current
+                    d._open_checkpoint_directory(root, "one", resume=False).__enter__()
+                    d._task = lambda: None
+            else:
+                target = d._open_checkpoint_directory(root, "one", resume=False)
+                original = d._owner
+                seen = []
+                def handler(*args):
+                    try:
+                        target.__enter__()
+                    except OSError:
+                        seen.append(True)
+                    else:
+                        raise AssertionError("reentrant claim admitted")
+                signal.signal(signal.SIGUSR1, handler)
+                def owner():
+                    d._owner = original
+                    signal.raise_signal(signal.SIGUSR1)
+                    return original()
+                d._owner = owner
+                with target:
+                    assert seen == [True]
+        result = w._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        if case == "exception":
+            raise AssertionError("binding failure returned")
+        assert not d.session._directories
+        if case == "task":
+            fd = os.open(root / "checkpoint-one", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+    """)
+    result = subprocess.run(
+        [sys.executable, *_GIL_ARGS, "-I", "-B", "-c", script, str(tmp_path), case],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == (74 if case == "exception" else 0), result.stderr
+
+
 @pytest.mark.parametrize(
     "mode", ["binding", "reentry", "parent-return", "parent-raise", "close-failure"]
 )
