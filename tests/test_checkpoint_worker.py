@@ -1,6 +1,7 @@
 """Process-isolated checks of the checkpoint worker lifetime boundary."""
 
 import os
+from pathlib import Path
 import subprocess
 import sys
 import textwrap
@@ -211,12 +212,12 @@ def test_interrupted_monitor_start_exits_74(tmp_path, after):
         """
         import os, sys, threading
         from github_repo_auditor import checkpoint_worker as worker
-        start = threading.Thread.start
-        def interrupted(self):
+        launch = worker._launch_monitor
+        def interrupted(thread):
             if sys.argv[1] == "True":
-                start(self)
+                launch(thread)
             raise KeyboardInterrupt()
-        threading.Thread.start = interrupted
+        worker._launch_monitor = interrupted
         worker._run_checkpoint_worker(lambda: 42, parent_pid=os.getppid())
         raise AssertionError("interrupted startup returned")
     """,
@@ -523,7 +524,7 @@ def test_signal_handler_cannot_use_monitor_launch_exemption(tmp_path):
         from github_repo_auditor import checkpoint_worker as worker
         ran = []
         denied = []
-        start = threading.Thread.start
+        launch = worker._launch_monitor
         def handler(signum, frame):
             try:
                 threading.Thread(target=lambda: ran.append(True), name="unrelated").start()
@@ -532,13 +533,101 @@ def test_signal_handler_cannot_use_monitor_launch_exemption(tmp_path):
             else:
                 raise AssertionError("unrelated launch accepted")
         signal.signal(signal.SIGUSR1, handler)
-        def interrupted_start(self):
-            if self.name == "checkpoint-parent-monitor":
-                signal.raise_signal(signal.SIGUSR1)
-            return start(self)
-        threading.Thread.start = interrupted_start
+        def interrupted_start(thread):
+            signal.raise_signal(signal.SIGUSR1)
+            return launch(thread)
+        worker._launch_monitor = interrupted_start
         assert worker._run_checkpoint_worker(lambda: 42, parent_pid=os.getppid()) == 42
         assert denied == [True] and ran == []
     """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_worker_rejects_no_site_before_service(tmp_path):
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "src/github_repo_auditor/checkpoint_worker.py"
+    )
+    script = textwrap.dedent("""
+        import importlib.util, os, sys
+        assert sys.flags.isolated and sys.flags.no_site
+        spec = importlib.util.spec_from_file_location("reviewed_worker", sys.argv[1])
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        try:
+            worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
+        except OSError:
+            pass
+        else:
+            raise AssertionError("no-site worker admitted")
+    """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", script, str(source)],
+        env={"PATH": os.defpath, "HOME": str(tmp_path), "TMPDIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_stalled_bootstrap_has_bounded_startup(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os, sys, threading, time
+        from pathlib import Path
+        from github_repo_auditor import checkpoint_worker as worker
+        root = Path(sys.argv[1])
+        bootstrap = threading.Thread._bootstrap
+        def stalled(self):
+            (root / "bootstrap-reached").write_text("yes")
+            time.sleep(20)
+            bootstrap(self)
+        threading.Thread._bootstrap = stalled
+        def serve():
+            (root / "service-entered").write_text("unexpected")
+        worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+    """,
+        tmp_path,
+        timeout=6,
+    )
+    assert result.returncode == 74, result.stderr
+    assert (tmp_path / "bootstrap-reached").read_text() == "yes"
+    assert not (tmp_path / "service-entered").exists()
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "os.fork",
+        "os.forkpty",
+        "os.exec",
+        "os.spawn",
+        "os.posix_spawn",
+        "os.system",
+        "subprocess.Popen",
+        "pty.spawn",
+        "_thread.start_new_thread",
+        "_thread.start_joinable_thread",
+    ],
+)
+def test_process_audit_events_are_denied(tmp_path, event):
+    result = _run(
+        tmp_path,
+        """
+        import os, sys
+        from github_repo_auditor import checkpoint_worker as worker
+        def serve():
+            try:
+                sys.audit(sys.argv[1])
+            except OSError as exc:
+                assert "Checkpoint workers" in str(exc)
+            else:
+                raise AssertionError("process event accepted")
+        worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+    """,
+        event,
     )
     assert result.returncode == 0, result.stderr

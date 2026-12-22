@@ -8,9 +8,11 @@ It is not a sandbox for untrusted native code.
 
 from __future__ import annotations
 
+import contextvars
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from types import MethodType
@@ -135,6 +137,30 @@ def _guard_multiprocessing() -> None:
         constructor.__init__ = denied
 
 
+def _launch_monitor(thread: threading.Thread) -> None:
+    """Launch without Thread.start's unbounded bootstrap acknowledgement.
+
+    These are the CPython threading launch steps for 3.12 through 3.14.
+    The ordinary Thread.join retains the runtime's termination sentinel or
+    joinable handle. A failed or interrupted launch spends the process.
+    """
+    if not thread._initialized or thread._started.is_set():
+        raise OSError("Invalid checkpoint monitor thread.")
+    with threading._active_limbo_lock:
+        threading._limbo[thread] = thread
+    if hasattr(threading, "_start_joinable_thread"):
+        if hasattr(thread, "_context") and thread._context is None:
+            thread._context = contextvars.Context()
+        handle = getattr(thread, "_os_thread_handle", None)
+        if handle is None:
+            handle = getattr(thread, "_handle", None)
+        if handle is None:
+            raise OSError("Unsupported checkpoint monitor handle.")
+        threading._start_joinable_thread(thread._bootstrap, handle=handle, daemon=True)
+    else:
+        threading._start_new_thread(thread._bootstrap, ())
+
+
 def _require_checkpoint_worker() -> None:
     if (
         _session_cleanup is None
@@ -158,7 +184,9 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     global _worker_pid, _parent_pid, _session_cleanup, _monitor_thread
     if (
         not sys.flags.isolated
+        or sys.flags.no_site
         or sys.implementation.name != "cpython"
+        or sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)}
         or os.name != "posix"
         or type(parent_pid) is not int
         or parent_pid <= 1
@@ -225,14 +253,16 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
                 _monitor_thread = threading.Thread(
                     target=monitor_parent, name="checkpoint-parent-monitor", daemon=True
                 )
+                deadline = time.monotonic() + 1
                 monitor_launch_pending = True
                 try:
-                    _monitor_thread.start()
+                    _launch_monitor(_monitor_thread)
                     if monitor_launch_pending:
                         os._exit(74)
                 finally:
                     monitor_launch_pending = False
-                if not ready.wait(timeout=1) or not _monitor_thread.is_alive():
+                remaining = max(0.0, deadline - time.monotonic())
+                if not ready.wait(timeout=remaining) or not _monitor_thread.is_alive():
                     os._exit(74)
                 started = True
             finally:
