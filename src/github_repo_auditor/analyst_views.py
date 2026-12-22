@@ -30,7 +30,7 @@ def collection_membership_map(report_data: dict) -> dict[str, list[str]]:
     aliases = collection_aliases(report_data)
     result = {}
     for audit in report_data.get("audits", []):
-        name = (audit.get("metadata") or {}).get("name")
+        name, _ = audit_collection_identity(audit)
         if (
             isinstance(name, str)
             and aliases.get(name.casefold()) is audit
@@ -61,17 +61,53 @@ def collection_member_identity(member: object) -> str | None:
     return member if isinstance(member, str) and member else None
 
 
+def audit_collection_identity(audit: dict) -> tuple[str | None, str | None]:
+    """Return consistent short and qualified identities, or no identity."""
+    metadata = audit.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        return None, None
+    name, full = metadata.get("name"), metadata.get("full_name")
+    if name is not None and (not isinstance(name, str) or name != name.strip()):
+        return None, None
+    if full is not None and (not isinstance(full, str) or full != full.strip()):
+        return None, None
+    if any(
+        char.isspace() or ord(char) < 32
+        for value in (name, full)
+        if value
+        for char in value
+    ):
+        return None, None
+    if full:
+        if full.count("/") != 1 or not all(full.split("/")):
+            return None, None
+        short = full.split("/")[1]
+        if name and name.casefold() not in (short.casefold(), full.casefold()):
+            return None, None
+        return short, full
+    if name and "/" in name:
+        if name.count("/") != 1 or not all(name.split("/")):
+            return None, None
+        return name.split("/")[1], name
+    return name or None, None
+
+
 def collection_aliases(report_data: dict) -> dict[str, dict | None]:
-    """Index only unique audit aliases. Ambiguous aliases resolve to no audit."""
+    """Index unique short and qualified audit identities."""
     aliases: dict[str, dict | None] = {}
     for audit in report_data.get("audits", []):
-        metadata = audit.get("metadata") or {}
-        names = {
-            name.casefold()
-            for name in (metadata.get("name"), metadata.get("full_name"))
-            if isinstance(name, str) and name
-        }
-        for name in names:
+        short, full = audit_collection_identity(audit)
+        if short is None:
+            # Conflicting metadata must not make another audit's alias look unique.
+            metadata = audit.get("metadata") or {}
+            if isinstance(metadata, dict):
+                for value in (metadata.get("name"), metadata.get("full_name")):
+                    if isinstance(value, str) and value:
+                        aliases[value.casefold()] = None
+                        if value.count("/") == 1:
+                            aliases[value.split("/")[1].casefold()] = None
+            continue
+        for name in {n.casefold() for n in (short, full) if n}:
             aliases[name] = None if name in aliases else audit
     return aliases
 
@@ -133,7 +169,8 @@ def rank_audits_for_profile(
     ranked: list[dict] = []
 
     for audit in filter_audits_by_collection(report_data, collection_name):
-        name = audit.get("metadata", {}).get("name", "")
+        short, full = audit_collection_identity(audit)
+        name = short or full or ""
         ranked.append(
             {
                 "name": name,
@@ -200,12 +237,11 @@ def summarize_collection_views(report_data: dict) -> list[dict]:
             audit = resolve_collection_member(aliases, member)
             if audit is None:
                 continue
-            metadata = audit.get("metadata") or {}
-            short = metadata.get("name")
-            if isinstance(short, str) and aliases.get(short.casefold()) is audit:
+            short, full = audit_collection_identity(audit)
+            if short and aliases.get(short.casefold()) is audit:
                 label = short
             else:
-                label = metadata["full_name"]
+                label = full or short or ""
             repos[id(audit)] = label
         summary.append(
             {

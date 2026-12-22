@@ -6,6 +6,7 @@ from pathlib import Path
 
 from github_repo_auditor.analyst_views import (
     build_profile_leaderboard,
+    audit_collection_identity,
     audit_memberships,
     collection_aliases,
     summarize_scenario_preview,
@@ -73,8 +74,12 @@ def diff_reports(
     prev = json.loads(previous_path.read_text())
     curr = json.loads(current_path.read_text())
 
-    prev_map = {a["metadata"]["name"]: a for a in prev["audits"]}
-    curr_map = {a["metadata"]["name"]: a for a in curr["audits"]}
+    prev_map = {
+        short: a for a in prev["audits"] if (short := audit_collection_identity(a)[0])
+    }
+    curr_map = {
+        short: a for a in curr["audits"] if (short := audit_collection_identity(a)[0])
+    }
     prev_collections = audit_memberships(prev)
     curr_collections = audit_memberships(curr)
     prev_aliases = collection_aliases(prev)
@@ -170,17 +175,16 @@ def diff_reports(
 
         # The rest of this legacy diff is keyed by short name. Only compare
         # memberships when that key identifies the same audit on both sides.
-        old_full = (old.get("metadata") or {}).get("full_name")
-        new_full = (new.get("metadata") or {}).get("full_name")
+        _, old_full = audit_collection_identity(old)
+        _, new_full = audit_collection_identity(new)
         same_identity = (
             prev_aliases.get(name.casefold()) is old
             and curr_aliases.get(name.casefold()) is new
             and (
-                not old_full
-                or not new_full
+                (old_full is None and new_full is None)
                 or (
-                    isinstance(old_full, str)
-                    and isinstance(new_full, str)
+                    old_full is not None
+                    and new_full is not None
                     and old_full.casefold() == new_full.casefold()
                 )
             )

@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 from openpyxl import load_workbook
 
 from github_repo_auditor.analyst_views import (
@@ -105,3 +106,65 @@ def test_diff_still_reports_verified_membership_changes(tmp_path):
     assert diff_reports(previous, current).collection_changes == [
         {"name": "service", "old": [], "new": ["ops"]}
     ]
+
+
+def test_full_only_audits_resolve_and_reserve_short_aliases():
+    first = audit("alpha")
+    second = audit("beta")
+    second["metadata"] = {"full_name": "beta/service"}
+    data = report([first, second], ["service"])
+    data["collections"]["qualified"] = {"repos": ["BETA/SERVICE"]}
+    context = build_analyst_context(data, collection_name="ops")
+    assert context["ranked_audits"] == []
+    assert context["collection_summary"][0]["count"] == 0
+    selected = build_analyst_context(data, collection_name="qualified")
+    assert len(selected["ranked_audits"]) == 1
+    assert selected["profile_leaderboard"]["leaders"][0]["name"] == "service"
+    assert selected["collection_summary"][1]["repos"] == ["beta/service"]
+    assert (
+        selected["scenario_preview"]["portfolio_projection"]["selected_repo_count"] == 1
+    )
+
+
+def test_inconsistent_audit_identity_cannot_claim_aliases():
+    invalid = audit("alpha")
+    invalid["metadata"]["name"] = "other"
+    data = report([invalid], ["other", "alpha/service"])
+    assert build_analyst_context(data, collection_name="ops")["ranked_audits"] == []
+    assert summarize_collection_views(data)[0]["count"] == 0
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_diff_ignores_metadata_enrichment_in_either_direction(tmp_path, reverse):
+    partial = audit("alpha")
+    partial["metadata"] = {"name": "service"}
+    complete = audit("alpha")
+    before = report([partial], ["alpha/service"])
+    after = report([complete], ["alpha/service"])
+    if reverse:
+        before, after = after, before
+    previous, current = tmp_path / "previous.json", tmp_path / "current.json"
+    previous.write_text(json.dumps(before))
+    current.write_text(json.dumps(after))
+    assert diff_reports(previous, current).collection_changes == []
+
+
+def test_legacy_short_only_changes_remain_visible(tmp_path):
+    legacy = audit("alpha")
+    legacy["metadata"] = {"name": "service"}
+    before = report([legacy], [])
+    after = report([legacy], ["service"])
+    previous, current = tmp_path / "previous.json", tmp_path / "current.json"
+    previous.write_text(json.dumps(before))
+    current.write_text(json.dumps(after))
+    assert diff_reports(previous, current).collection_changes == [
+        {"name": "service", "old": [], "new": ["ops"]}
+    ]
+
+
+def test_inconsistent_audit_blocks_unsafe_short_fallback():
+    invalid = audit("beta")
+    invalid["metadata"]["name"] = "other"
+    data = report([audit("alpha"), invalid], ["service", "alpha/service"])
+    context = build_analyst_context(data, collection_name="ops")
+    assert [entry["audit"] for entry in context["ranked_audits"]] == [data["audits"][0]]
