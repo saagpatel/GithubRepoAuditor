@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from github_repo_auditor.analyst_views import build_analyst_context
 from github_repo_auditor.report_enrichment import (
+    preflight_diagnostics,
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
     build_follow_through_escalation_status_label,
@@ -322,22 +323,21 @@ def _risk_posture_section(risk_posture: dict) -> str:
 
 
 def _preflight_section(data: dict) -> str:
-    summary = data.get("preflight_summary") or {}
-    warnings = summary.get("warnings", 0)
-    errors = summary.get("blocking_errors", 0)
-    if not summary or (warnings == 0 and errors == 0):
+    diagnostics = preflight_diagnostics(data.get("preflight_summary"))
+    if diagnostics is None:
         return ""
+    status, errors, warnings, checks = diagnostics
     rows = []
-    for check in (summary.get("checks") or [])[:6]:
+    for check in checks[:6]:
         rows.append(
-            f"<li><strong>{escape(check.get('category', 'setup'))}</strong>: "
-            f"{escape(check.get('summary', 'Issue detected'))}</li>"
+            f"<li><strong>{escape(str(check.get('category', 'setup')))}</strong>: "
+            f"{escape(str(check.get('summary', 'Issue detected')))}</li>"
         )
     return f"""
     <div class="section">
       <h2>Preflight Diagnostics</h2>
       <div class="panel">
-        <div class="meta-line"><strong>Status:</strong> {escape(summary.get("status", "unknown"))}</div>
+        <div class="meta-line"><strong>Status:</strong> {escape(status)}</div>
         <div class="meta-line"><strong>Errors:</strong> {errors} | <strong>Warnings:</strong> {warnings}</div>
         <ul class="bullet-list">{"".join(rows)}</ul>
       </div>

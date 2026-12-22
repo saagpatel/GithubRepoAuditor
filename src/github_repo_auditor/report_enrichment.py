@@ -2712,6 +2712,50 @@ def build_action_handoff_summary(value: Any) -> str:
     return "Review the latest state and choose the next concrete follow-through step."
 
 
+def is_report_count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= 2**63 - 1
+
+
+def display_report_count(*values: object) -> str:
+    """Render only observed nonnegative integer counts."""
+    if not values or not all(is_report_count(value) for value in values):
+        return "Unknown"
+    total = sum(value for value in values if isinstance(value, int))
+    return str(total) if is_report_count(total) else "Unknown"
+
+
+def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] | None:
+    """Do not infer a clean preflight from missing counts or hide recorded failures."""
+    if summary is None or summary == {}:
+        return None
+    if not isinstance(summary, dict):
+        return (
+            "unknown",
+            "Unknown",
+            "Unknown",
+            [{"summary": "Preflight summary is unreadable"}],
+        )
+    warnings = display_report_count(summary.get("warnings"))
+    errors = display_report_count(summary.get("blocking_errors"))
+    checks = summary.get("checks")
+    entries = (
+        [check for check in checks if isinstance(check, dict)]
+        if isinstance(checks, list)
+        else []
+    )
+    status = summary.get("status")
+    if not isinstance(status, str):
+        status = "unknown"
+    if (
+        warnings == errors == "0"
+        and status.casefold()
+        not in {"blocked", "warning", "error", "failed", "failure"}
+        and not entries
+    ):
+        return None
+    return status, errors, warnings, entries
+
+
 def build_queue_pressure_summary(
     report_data: Any, diff_data: dict | None = None
 ) -> str:
