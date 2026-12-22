@@ -7,6 +7,8 @@ from typing import Any, Callable
 from openpyxl import Workbook
 from openpyxl.utils import get_column_letter
 
+from github_repo_auditor.excel_formula_safety import track_workbook_formulas
+
 from github_repo_auditor.excel_export_truth_helpers import load_reckoning_truth
 from github_repo_auditor.reckoning_overlay import ReckoningOverlay
 
@@ -260,21 +262,22 @@ def export_excel_workbook(
             "reckoning_overlay": reckoning_overlay,
             "portfolio_truth": portfolio_truth,
         }
-    build_excel_workbook(
-        wb,
-        data,
-        trend_data=trend_data,
-        diff_data=diff_data,
-        score_history=score_history,
-        portfolio_profile=portfolio_profile,
-        collection=collection,
-        excel_mode=excel_mode,
-        risk_lookup=risk_lookup,
-        **reckoning_kwargs,
-    )
+    with track_workbook_formulas(wb):
+        build_excel_workbook(
+            wb,
+            data,
+            trend_data=trend_data,
+            diff_data=diff_data,
+            score_history=score_history,
+            portfolio_profile=portfolio_profile,
+            collection=collection,
+            excel_mode=excel_mode,
+            risk_lookup=risk_lookup,
+            **reckoning_kwargs,
+        )
 
-    if risk_posture:
-        build_risk_summary_sheet(wb, risk_posture)
+        if risk_posture:
+            build_risk_summary_sheet(wb, risk_posture)
 
     wb.save(str(output_path))
     if excel_mode == "template":
