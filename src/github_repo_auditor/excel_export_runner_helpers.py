@@ -191,16 +191,24 @@ def build_excel_workbook(
     )
 
 
+class WorkbookSelectorError(ValueError):
+    """The report cannot be represented by the workbook's short selectors."""
+
+
 def _require_unique_workbook_repo_names(data: dict[str, Any]) -> None:
     """Reject ambiguous short names used by workbook formulas and selectors."""
     names: set[str] = set()
     for audit in data.get("audits", []):
         name = (audit.get("metadata") or {}).get("name")
         if not isinstance(name, str) or not name.strip():
-            raise ValueError("Repository selector requires a nonempty short name.")
+            raise WorkbookSelectorError(
+                "Repository selector requires a nonempty short name."
+            )
         key = name.casefold()
         if key in names:
-            raise ValueError("Repository identities have an ambiguous short name.")
+            raise WorkbookSelectorError(
+                "Repository identities have an ambiguous short name."
+            )
         names.add(key)
 
 
