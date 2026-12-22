@@ -719,7 +719,20 @@ lm._query_mount = lambda fd: SimpleNamespace(unique_id=1)
 root = Path(sys.argv[1])
 mode = sys.argv[2]
 leaked = ExitStack()
+mask = signal.pthread_sigmask
+if mode in ("setup", "before_setup"):
+    mask(signal.SIG_BLOCK, {signal.SIGALRM})
+    def interrupted_setup(how, signals):
+        if mode == "before_setup" and how == signal.SIG_UNBLOCK:
+            raise KeyboardInterrupt
+        before = mask(how, signals)
+        if how == signal.SIG_UNBLOCK and signal.SIGALRM in signals:
+            raise KeyboardInterrupt
+        return before
+    signal.pthread_sigmask = interrupted_setup
+initial_mask = mask(signal.SIG_BLOCK, set())
 def serve():
+    assert mode not in ("setup", "before_setup")
     if mode == "create":
         mkdir = os.mkdir
         def pause(*args, **kw):
@@ -735,9 +748,11 @@ def serve():
         except BlockingIOError:
             print("busy")
         return
-    if mode == "interrupt":
+    if mode in ("interrupt", "armed"):
         timer = signal.setitimer
         def interrupt(which, duration, *args):
+            if mode == "armed":
+                raise KeyboardInterrupt
             timer(which, duration, *args)
             if duration == 0:
                 raise KeyboardInterrupt
@@ -757,24 +772,35 @@ def serve():
         d._verify_ancestors = interrupted
     if mode == "rebound":
         (root / "checkpoint-two").rename(root / "evidence")
-        # Fail final ancestor verification when the last context is released.
-        original = d._verify_ancestors
-        def changed(chain):
-            d._verify_ancestors = original
-            raise OSError("changed")
-        d._verify_ancestors = changed
+    if mode == "explicit_close":
+        class Interrupted:
+            def __exit__(self, *args):
+                raise KeyboardInterrupt
+        entered = d._open_checkpoint_directory(root, "other", resume=False).__enter__()
+        keep = entered._context
+        entered._context = Interrupted()
+        try:
+            entered.__exit__(None,None,None)
+        except KeyboardInterrupt:
+            pass
+        leaked.callback(lambda: keep)
+    if mode == "dispose":
+        def interrupted_close(*args):
+            raise KeyboardInterrupt
+        d._CheckpointDirectory._close = interrupted_close
     if mode == "raise":
         raise ValueError("callback")
 try:
     w._run_checkpoint_worker(serve, parent_pid=os.getppid())
 except ValueError as exc:
     assert mode == "raise" and str(exc) == "callback"
-except OSError as exc:
-    assert mode == "rebound" and str(exc) == "changed"
 except KeyboardInterrupt:
-    assert mode in ("interrupt", "drain", "registration")
+    assert mode in ("interrupt", "setup", "before_setup")
 else:
-    assert mode not in ("interrupt", "raise", "rebound", "drain")
+    assert mode in ("create", "return", "resume", "registration")
+assert not any(signal.getitimer(signal.ITIMER_REAL))
+assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+assert mask(signal.SIG_BLOCK, set()) == initial_mask
 if mode != "resume":
     for check in (w._require_checkpoint_worker,
                   lambda: w._run_checkpoint_worker(serve, parent_pid=os.getppid())):
@@ -791,7 +817,20 @@ if mode != "resume":
 
 @pytest.mark.parametrize(
     "mode",
-    ["create", "return", "raise", "interrupt", "rebound", "registration", "drain"],
+    [
+        "create",
+        "return",
+        "raise",
+        "interrupt",
+        "rebound",
+        "registration",
+        "drain",
+        "dispose",
+        "armed",
+        "setup",
+        "before_setup",
+        "explicit_close",
+    ],
 )
 def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
     import select
@@ -819,18 +858,50 @@ def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
                 assert result.stdout.strip() == "busy"
                 process.stdin.write("continue\n")
                 process.stdin.flush()
-            expect("spent")
-            for name in (
+            failed_closed = mode in {
+                "drain",
+                "rebound",
+                "dispose",
+                "armed",
+                "explicit_close",
+            }
+            if failed_closed:
+                assert process.wait(timeout=10) == 74
+            else:
+                expect("spent")
+            names = [
                 "checkpoint-one",
                 "evidence" if mode == "rebound" else "checkpoint-two",
-            ):
+            ]
+            if mode in ("setup", "before_setup"):
+                names = []
+            if mode == "explicit_close":
+                names.append("checkpoint-other")
+            for name in names:
                 fd = os.open(tmp_path / name, os.O_RDONLY | os.O_DIRECTORY)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 finally:
                     os.close(fd)
-            process.communicate("close\n", timeout=10)
-            assert process.returncode == 0
+            if not failed_closed:
+                process.communicate("close\n", timeout=10)
+                assert process.returncode == 0
         finally:
             if process.poll() is None:
                 process.kill()
+
+
+def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
+    import fcntl
+
+    moved = tmp_path / "preserved"
+    with pytest.raises(OSError):
+        with directories._open_checkpoint_directory(
+            tmp_path, "one", resume=False
+        ) as directory:
+            directory.path.rename(moved)
+    fd = os.open(moved, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)

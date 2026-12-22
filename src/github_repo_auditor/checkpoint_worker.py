@@ -99,27 +99,46 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     sys.audit("github_repo_auditor.checkpoint_worker.ready")
     if not installed:
         raise OSError("Cannot install checkpoint worker process guard.")
-    previous_mask = None
+    # Snapshot before the first mutation. A signal can interrupt the return
+    # from pthread_sigmask after the kernel already applied the new mask.
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    if signal.SIGALRM in signal.sigpending():
+        raise OSError("Checkpoint worker requires no pending alarm.")
     cleanup = ExitStack()
+    restored = False
     try:
-        _session_cleanup = cleanup
-        _worker_pid, _parent_pid = os.getpid(), parent_pid
-        signal.signal(signal.SIGALRM, check_parent)
-        # The launching thread may have blocked SIGALRM. The signal mask
-        # survives exec, even in a fresh interpreter. Only change the worker.
-        previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
-        signal.setitimer(signal.ITIMER_REAL, 0.5, 0.5)
-        _require_checkpoint_worker()
-        return serve()
-    finally:
-        _parent_pid = None  # Revoke first. The worker PID stays spent.
-        _session_cleanup = None
         try:
-            cleanup.close()
+            _worker_pid = os.getpid()
+            _session_cleanup = cleanup
+            _parent_pid = parent_pid
+            signal.signal(signal.SIGALRM, check_parent)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+            signal.setitimer(signal.ITIMER_REAL, 0.5, 0.5)
+            _require_checkpoint_worker()
+            return serve()
         finally:
+            _parent_pid = None  # Revoke before disposal. Keep the PID spent.
+            _session_cleanup = None
+            cleanup.close()
             try:
                 signal.setitimer(signal.ITIMER_REAL, 0)
-                signal.signal(signal.SIGALRM, signal.SIG_DFL)
             finally:
-                if previous_mask is not None:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+                # Disarm can succeed even when its caller sees an exception.
+                # Never restore the default disposition under a live timer.
+                if (
+                    any(signal.getitimer(signal.ITIMER_REAL))
+                    or signal.SIGALRM in signal.sigpending()
+                ):
+                    os._exit(74)
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+                restored = (
+                    signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+                    and not any(signal.getitimer(signal.ITIMER_REAL))
+                    and signal.pthread_sigmask(signal.SIG_BLOCK, set()) == previous_mask
+                )
+    finally:
+        # Only this single-purpose worker may terminate itself. The controller
+        # treats a lost response as uncertain and preserves all records.
+        if not restored:
+            os._exit(74)

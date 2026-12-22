@@ -193,7 +193,8 @@ class _CheckpointDirectory:
         if type(resume) is not bool:
             raise ValueError("Expected a boolean resume flag.")
         self._output_dir, self._run_id, self._resume = output_dir, run_id, resume
-        self._revoked = False
+        self._disposed = False
+        self._disposal_uncertain = False
         self._creation_pid = os.getpid()
         self._claim_lock = threading.Lock()
         self._owner = None
@@ -288,6 +289,9 @@ class _CheckpointDirectory:
                         try:
                             self.verify()
                             yield self
+                            # Session teardown revokes user access first. Check the
+                            # binding internally while the run lock is still held.
+                            self._verify_candidate()
                         finally:
                             self._locked = False
 
@@ -312,12 +316,14 @@ class _CheckpointDirectory:
     def _revoke(self):
         # Session cleanup may run outside the task that entered the context.
         # Close the actual context, never a saved descriptor number.
+        if self._disposal_uncertain:
+            raise OSError("Checkpoint context disposal was interrupted.")
         if self._context is not None:
-            self._revoked = True
             self._close(None, None, None)
+            self._disposed = True
 
     def __exit__(self, exc_type, exc_value, traceback):
-        if self._revoked:
+        if self._disposed:
             return False
         owner = _owner()
         if self._owner is not None and owner[0] != self._owner[0]:
@@ -328,8 +334,11 @@ class _CheckpointDirectory:
         return self._close(exc_type, exc_value, traceback)
 
     def _close(self, exc_type, exc_value, traceback):
+        self._disposal_uncertain = True
         try:
-            return self._context.__exit__(exc_type, exc_value, traceback)
+            result = self._context.__exit__(exc_type, exc_value, traceback)
+            self._disposal_uncertain = False
+            return result
         finally:
             self._descriptor = None
             self._context = None
