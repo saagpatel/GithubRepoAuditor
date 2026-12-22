@@ -247,6 +247,18 @@ def _render_html(
 
 
 # ── KPI and header sections ───────────────────────────────────────────
+def _is_count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= 2**63 - 1
+
+
+def _display_count(*values: object) -> str:
+    """Do not interpolate saved report fields as markup or assume a missing count."""
+    if not values or not all(_is_count(value) for value in values):
+        return "Unknown"
+    total = sum(value for value in values if isinstance(value, int))
+    return str(total) if _is_count(total) else "Unknown"
+
+
 def _header_section(username: str, date: str, repos: int, grade: str) -> str:
     color = GRADE_COLORS_CSS.get(grade.split(" ", 1)[0], "#6B7280")
     return f"""
@@ -906,34 +918,88 @@ def _lens_summary_section(report_data: dict) -> str:
     </div>"""
 
 
+def _combined_open_alerts(alerts: object, coverage: dict, audits: object) -> str:
+    """Display a total only for two observed counts with no coverage gap."""
+    if not isinstance(alerts, dict):
+        return "Unknown"
+    # Historic snapshots may explicitly document incomplete GitHub coverage
+    # even when their aggregate fields contain numeric placeholders.
+    github = coverage.get("github")
+    if not isinstance(github, dict):
+        return "Unknown"
+    available = github.get("available_repos")
+    total = github.get("total_repos")
+    if (
+        not _is_count(available)
+        or not _is_count(total)
+        or not total
+        or available != total
+    ):
+        return "Unknown"
+    if not isinstance(audits, list) or len(audits) != total:
+        return "Unknown"
+    sums = {"code_scanning": 0, "secret_scanning": 0}
+    for audit in audits:
+        posture = audit.get("security_posture") if isinstance(audit, dict) else None
+        provider = posture.get("github") if isinstance(posture, dict) else None
+        if (
+            not isinstance(provider, dict)
+            or provider.get("provider_available") is not True
+        ):
+            return "Unknown"
+        for scanner in sums:
+            count = provider.get(scanner + "_alerts")
+            if not _is_count(count):
+                return "Unknown"
+            sums[scanner] += count
+    if any(
+        not _is_count(alerts.get(key)) or alerts[key] != value
+        for key, value in sums.items()
+    ):
+        return "Unknown"
+    return _display_count(sums["code_scanning"], sums["secret_scanning"])
+
+
 def _security_overview_section(report_data: dict) -> str:
-    posture = report_data.get("security_posture", {})
-    coverage = posture.get("provider_coverage", {})
-    alerts = posture.get("open_alerts", {})
-    if not posture:
+    posture = report_data.get("security_posture")
+    if not isinstance(posture, dict) or not posture:
         return ""
+    coverage = posture.get("provider_coverage")
+    if not isinstance(coverage, dict):
+        coverage = {}
+    alerts = posture.get("open_alerts")
+
+    def available_count(provider: str) -> str:
+        entry = coverage.get(provider)
+        count = entry.get("available_repos") if isinstance(entry, dict) else None
+        return _display_count(count)
+
+    score = posture.get("average_score")
+    score_label = (
+        f"{score:.2f}" if type(score) in (int, float) and 0 <= score <= 1 else "Unknown"
+    )
     return f"""
     <div class="section">
       <h2>Security Overview</h2>
       <div class="lens-grid">
         <div class="lens-card">
           <div class="kpi-label">Avg Security Score</div>
-          <div class="lens-score">{posture.get("average_score", 0):.2f}</div>
+          <div class="lens-score">{score_label}</div>
           <div class="lens-text">Portfolio-wide merged security posture.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">GitHub Coverage</div>
-          <div class="lens-score">{coverage.get("github", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{available_count("github")}</div>
           <div class="lens-text">Repos with GitHub-native security evidence available.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">Scorecard Coverage</div>
-          <div class="lens-score">{coverage.get("scorecard", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{available_count("scorecard")}</div>
           <div class="lens-text">Repos with external Scorecard evidence loaded.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">Open Alerts</div>
-          <div class="lens-score">{alerts.get("code_scanning", 0) + alerts.get("secret_scanning", 0)}</div>
+          <div class="lens-score">{_combined_open_alerts(alerts, coverage, report_data.get("audits"))}</div>
           <div class="lens-text">Combined code and secret scanning alerts.</div>
         </div>
       </div>
