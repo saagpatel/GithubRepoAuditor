@@ -45,12 +45,30 @@ def _owner():
     return os.getpid(), threading.current_thread(), _task()
 
 
+def _verify_named_directory(name: str, parent: int | None, fd: int) -> None:
+    named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISDIR(named.st_mode) or not os.path.samestat(named, os.fstat(fd)):
+        raise OSError("Checkpoint directory binding changed.")
+    if sys.platform == "linux":
+        # A bind mount can expose the same inode through a different mount.
+        # Inspect the currently named object as well as the pinned descriptor.
+        named_fd = os.open(
+            name,
+            getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=parent,
+        )
+        try:
+            if not os.path.samestat(os.fstat(named_fd), os.fstat(fd)):
+                raise OSError("Checkpoint directory binding changed.")
+            _same_mount(named_fd, fd)
+        finally:
+            os.close(named_fd)
+
+
 def _verify_ancestors(chain: list[tuple[str, int]]) -> None:
     for index, (name, fd) in enumerate(chain):
         parent = chain[index - 1][1] if index else None
-        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if not stat.S_ISDIR(named.st_mode) or not os.path.samestat(named, os.fstat(fd)):
-            raise OSError("Checkpoint output ancestor changed.")
+        _verify_named_directory(name, parent, fd)
 
 
 @contextmanager
@@ -133,23 +151,29 @@ def _require_no_linux_acls(fd: int) -> None:
 
 
 @contextmanager
-def _lock_run(name: str, parent: int) -> Iterator[int]:
-    import fcntl
-
+def _pin_run(name: str, parent: int) -> Iterator[int]:
     owner_pid = os.getpid()
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
-        locked = False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-            yield fd
-        finally:
-            if locked and os.getpid() == owner_pid:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+        yield fd
     finally:
         if os.getpid() == owner_pid:
             os.close(fd)
+
+
+@contextmanager
+def _lock_run(fd: int) -> Iterator[None]:
+    import fcntl
+
+    owner_pid = os.getpid()
+    locked = False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
+        yield
+    finally:
+        if locked and os.getpid() == owner_pid:
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 class CheckpointDirectory:
@@ -165,9 +189,12 @@ class CheckpointDirectory:
         if type(resume) is not bool:
             raise ValueError("Expected a boolean resume flag.")
         self._output_dir, self._run_id, self._resume = output_dir, run_id, resume
+        self._creation_pid = os.getpid()
+        self._claim_lock = threading.Lock()
         self._owner = None
         self._context = None
         self._descriptor = None
+        self._locked = False
         self._ancestors = None
         self._path = None
 
@@ -189,6 +216,13 @@ class CheckpointDirectory:
         return self._descriptor
 
     def verify(self) -> None:
+        if not self._locked:
+            raise OSError(
+                "Checkpoint directory is closed or belongs to another writer."
+            )
+        self._verify_candidate()
+
+    def _verify_candidate(self) -> None:
         if self._owner != _owner() or self._descriptor is None:
             raise OSError(
                 "Checkpoint directory is closed or belongs to another writer."
@@ -196,7 +230,9 @@ class CheckpointDirectory:
         parent = self._ancestors[-1][1]
         _verify_ancestors(self._ancestors)
         _trusted_directory(parent, self._path.parent, parent=True)
+        _require_no_linux_acls(parent)
         _trusted_directory(self._descriptor, self._path, parent=False)
+        _verify_named_directory(self._path.name, parent, self._descriptor)
         _require_run_permissions(self._descriptor)
         _require_no_linux_acls(self._descriptor)
         _same_mount(parent, self._descriptor)
@@ -214,32 +250,41 @@ class CheckpointDirectory:
         with _pin_output(output) as ancestors:
             parent = ancestors[-1][1]
             _trusted_directory(parent, output, parent=True)
+            _require_no_linux_acls(parent)
             _verify_ancestors(ancestors)
             name = "checkpoint-" + self._run_id
             created = None
             if not self._resume:
-                # A parent default ACL would be inherited by the new directory.
-                _require_no_linux_acls(parent)
                 os.mkdir(name, 0o700, dir_fd=parent)
                 created = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 os.fsync(parent)
             _verify_ancestors(ancestors)
-            with _lock_run(name, parent) as directory:
+            with _pin_run(name, parent) as directory:
                 if created is not None and not os.path.samestat(
                     created, os.fstat(directory)
                 ):
                     raise OSError("New checkpoint directory changed.")
                 self._path = output / name
                 self._ancestors, self._descriptor = ancestors, directory
-                self.verify()
-                yield self
+                # Never lock an unverified candidate on unsupported storage.
+                self._verify_candidate()
+                with _lock_run(directory):
+                    self._locked = True
+                    try:
+                        self.verify()
+                        yield self
+                    finally:
+                        self._locked = False
 
     def __enter__(self):
-        if self._context is not None or self._owner is not None:
-            raise OSError("Checkpoint directory context cannot be reused.")
-        self._owner = _owner()
-        context = self._open()
-        self._context = context
+        if os.getpid() != self._creation_pid:
+            raise OSError("Checkpoint directory belongs to another writer.")
+        with self._claim_lock:
+            if self._context is not None or self._owner is not None:
+                raise OSError("Checkpoint directory context cannot be reused.")
+            self._owner = _owner()
+            context = self._open()
+            self._context = context
         try:
             return context.__enter__()
         except BaseException:
