@@ -1,0 +1,560 @@
+import json
+from datetime import datetime, timezone
+from io import BytesIO
+
+import pytest
+from openpyxl import load_workbook
+
+from github_repo_auditor import (
+    checkpoint_outputs,
+    history,
+    initiatives,
+    operator_prefs,
+    report_enrichment,
+    reporter,
+    scorecards,
+)
+from github_repo_auditor.checkpoint_workbook import render_checkpoint_workbook
+from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
+
+
+@pytest.fixture
+def report():
+    now = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+    metadata = RepoMetadata(
+        name="example",
+        full_name="owner/example",
+        description="A synthetic café",
+        language="Python",
+        languages={"Python": 10},
+        private=True,
+        fork=False,
+        archived=False,
+        created_at=now,
+        updated_at=now,
+        pushed_at=now,
+        default_branch="main",
+        stars=1,
+        forks=0,
+        open_issues=0,
+        size_kb=10,
+        html_url="https://github.com/owner/example",
+        clone_url="https://github.com/owner/example.git",
+    )
+    audit = RepoAudit(
+        metadata=metadata,
+        analyzer_results=[],
+        overall_score=0.75,
+        completeness_tier="functional",
+    )
+    return AuditReport(
+        username="owner",
+        generated_at=now,
+        total_repos=1,
+        repos_audited=1,
+        tier_distribution={"functional": 1},
+        average_score=0.75,
+        language_distribution={"Python": 1},
+        audits=[audit],
+        errors=[],
+    )
+
+
+def test_prepared_outputs_match_ordinary_renderers(report, tmp_path):
+    prepared = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    paths = [
+        reporter.write_json_report(report, tmp_path),
+        reporter.write_markdown_report(report, tmp_path),
+        reporter.write_pcc_export(report, tmp_path),
+        reporter.write_raw_metadata(report, tmp_path),
+    ]
+    for path in paths:
+        if path.suffix == ".json" and not path.name.startswith("pcc-import-"):
+            data = json.loads(prepared[path.name])
+            scope = data.pop("checkpoint_scope")
+            assert scope["mode"] == "checkpoint_report_only"
+            assert set(scope["excluded_supplemental_inputs"]) == {
+                "local_portfolio_catalog",
+                "local_initiatives",
+                "local_scorecards",
+                "operator_files",
+                "prior_history",
+                "risk_overlays",
+            }
+            assert json.dumps(data) == json.dumps(json.loads(path.read_bytes()))
+        elif path.suffix == ".md":
+            assert (
+                prepared[path.name].replace(
+                    f"\n> {checkpoint_outputs.CHECKPOINT_SCOPE_NOTICE}\n".encode(),
+                    b"",
+                    1,
+                )
+                == path.read_bytes()
+            )
+        else:
+            assert prepared[path.name] == path.read_bytes()
+    name = paths[0].name
+    assert prepared[f"history/{name}"] == prepared[name]
+    index = json.loads(prepared["history/index.json"])
+    assert index == [
+        {
+            "filename": name,
+            "generated_at": report.generated_at.isoformat(),
+            "repos_audited": 1,
+            "average_score": 0.75,
+            "tier_distribution": {"functional": 1},
+        }
+    ]
+    fingerprints = json.loads(prepared[".audit-fingerprints.json"])
+    assert fingerprints["example"]["overall_score"] == 0.75
+    assert all(
+        not name.startswith("/") and ".." not in name.split("/") for name in prepared
+    )
+
+
+def test_preparation_never_reads_risk_snapshot(report, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unexpected filesystem lookup")
+
+    monkeypatch.setattr(reporter, "build_risk_lookup", forbidden)
+    checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize("username", ["../escape", "a/b", r"a\b", ".", "a\n"])
+def test_rejects_unsafe_names(report, username):
+    report.username = username
+    with pytest.raises(ValueError, match="username"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), "\ud800", {1: "bad"}])
+def test_rejects_invalid_json(report, bad):
+    report.baseline_context = {"value": bad}
+    with pytest.raises((ValueError, UnicodeError)):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ghp_" + "a" * 36,
+        "https://user:password@example.org/",
+        "token=synthetic-secret",
+    ],
+)
+def test_rejects_credentials_without_disclosing(report, value):
+    report.baseline_context = {"value": value}
+    with pytest.raises(ValueError, match="credential") as exc:
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert value not in str(exc.value)
+
+
+@pytest.mark.parametrize("field", ["diff_data", "risk_lookup"])
+def test_rejects_supplemental_inputs(report, field):
+    with pytest.raises(ValueError, match="supplemental"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report, **{field: {}})
+
+
+def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "output"
+    output.mkdir()
+    history_dir = output / "history"
+    history_dir.mkdir()
+
+    def write_supplemental(tier, risk, score):
+        initiatives.save_initiatives(
+            output / "initiatives.json",
+            [
+                initiatives.Initiative(
+                    "example",
+                    tier,
+                    "2027-01-01",
+                    "2026-01-01T00:00:00+00:00",
+                    "operator",
+                )
+            ],
+        )
+        (output / "portfolio-truth-latest.json").write_text(
+            json.dumps(
+                {
+                    "projects": [
+                        {
+                            "identity": {
+                                "display_name": "example",
+                                "repo_full_name": "owner/example",
+                            },
+                            "risk": {"risk_tier": risk, "risk_summary": "synthetic"},
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (history_dir / "audit-report-owner-2026-12-14.json").write_text(
+            json.dumps(
+                {
+                    "generated_at": "2026-12-14T00:00:00Z",
+                    "average_score": score,
+                    "audits": [
+                        {"metadata": {"name": "example"}, "overall_score": score}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        config_dir = tmp_path / "config"
+        config_dir.mkdir(exist_ok=True)
+        scorecard_path = config_dir / "scorecards.yaml"
+        scorecard_path.write_text(
+            json.dumps(
+                {
+                    "programs": {
+                        "default": {
+                            "label": f"Program {tier}",
+                            "rules": [
+                                {
+                                    "key": "readme",
+                                    "check": "dimension_at_least",
+                                    "dimension": "readme",
+                                    "threshold": 0.6,
+                                    "weight": 1.0,
+                                }
+                            ],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        prefs_path = operator_prefs.prefs_path(output)
+        prefs_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "suppressions": [
+                        {
+                            "action_type": "campaign",
+                            "target_context": "example",
+                            "rejection_count": tier,
+                            "last_rejected_at": "2026-01-01T00:00:00Z",
+                            "suppressed_at": "2026-01-01T00:00:00Z",
+                            "manual": True,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return (
+            initiatives.load_initiatives(output / "initiatives.json"),
+            report_enrichment.build_risk_lookup(output),
+            history.load_trend_data(history_dir),
+            scorecards.load_scorecards(scorecard_path),
+            operator_prefs.load_prefs(prefs_path),
+        )
+
+    first_inputs = write_supplemental(3, "high", 0.25)
+    first = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    name = next(
+        name
+        for name in first
+        if name.startswith("audit-report-") and name.endswith(".json")
+    )
+    first_workbook = render_checkpoint_workbook(first[name])
+    second_inputs = write_supplemental(4, "critical", 0.5)
+    assert first_inputs[0][0].target_tier == 3
+    assert second_inputs[0][0].target_tier == 4
+    assert first_inputs[1]["example"]["risk_tier"] == "high"
+    assert second_inputs[1]["example"]["risk_tier"] == "critical"
+    assert first_inputs[2][0]["average_score"] == 0.25
+    assert second_inputs[2][0]["average_score"] == 0.5
+    assert not first_inputs[3]["errors"] and not second_inputs[3]["errors"]
+    assert first_inputs[3]["programs"]["default"]["label"] == "Program 3"
+    assert second_inputs[3]["programs"]["default"]["label"] == "Program 4"
+    assert first_inputs[4]["suppressions"][0]["rejection_count"] == 3
+    assert second_inputs[4]["suppressions"][0]["rejection_count"] == 4
+    second = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert first == second
+    second_workbook = render_checkpoint_workbook(second[name])
+    books = [
+        load_workbook(BytesIO(content)) for content in (first_workbook, second_workbook)
+    ]
+    try:
+        assert (
+            checkpoint_outputs.CHECKPOINT_SCOPE_NOTICE
+            in books[0]["Dashboard"]["A3"].value
+        )
+        for sheet in books[0].sheetnames:
+            assert list(books[0][sheet].values) == list(books[1][sheet].values), sheet
+    finally:
+        for book in books:
+            book.close()
+
+
+def test_accepts_clean_report_from_audits(report):
+    clean = AuditReport.from_audits(
+        report.username,
+        report.audits,
+        [],
+        1,
+        portfolio_baseline_size=1,
+        baseline_signature="synthetic",
+        baseline_context={"baseline_signature": "synthetic"},
+    )
+    clean.generated_at = report.generated_at
+    clean.watch_state = {"chosen_mode": "full"}
+    clean.audits[0].security_posture = {"label": "observed"}
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(clean)
+    data = json.loads(outputs["audit-report-owner-2026-12-15.json"])
+    assert data["watch_state"] == clean.watch_state
+    assert data["baseline_context"] == clean.baseline_context
+    assert data["audits"][0]["security_posture"] == {"label": "observed"}
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("portfolio_catalog_summary", {"exists": True}),
+        ("scorecards_summary", {"count": 1}),
+        ("scorecard_programs", {"program": {}}),
+        ("operator_queue", [{"repo": "example"}]),
+        ("operator_summary", {"headline": "prior"}),
+        ("review_history", [{"entry": "prior"}]),
+        ("historical_portfolio_intelligence", [{"entry": "prior"}]),
+        ("run_change_summary", "prior comparison"),
+        ("campaign_summary", {"id": "prior"}),
+        ("writeback_preview", {"id": "prior"}),
+        ("writeback_results", {"id": "prior"}),
+        ("action_runs", [{"id": "prior"}]),
+        ("external_refs", {"id": "prior"}),
+        ("managed_state_drift", [{"id": "prior"}]),
+        ("rollback_preview", {"id": "prior"}),
+        ("governance_preview", {"id": "prior"}),
+        ("governance_approval", {"id": "prior"}),
+        ("governance_results", {"id": "prior"}),
+        ("governance_history", [{"id": "prior"}]),
+        ("governance_drift", [{"id": "prior"}]),
+        ("preflight_summary", {"id": "prior"}),
+        ("watch_state", {"latest_trusted_baseline": {"id": "prior"}}),
+    ],
+)
+def test_rejects_enriched_report_before_rendering(report, monkeypatch, field, value):
+    def forbidden(*args, **kwargs):
+        pytest.fail("enriched report reached rendering")
+
+    setattr(report, field, value)
+    monkeypatch.setattr(checkpoint_outputs, "render_markdown_report", forbidden)
+    with pytest.raises(ValueError, match="supplemental"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize("field", ["portfolio_catalog", "scorecard"])
+def test_rejects_per_audit_enrichment(report, field):
+    setattr(report.audits[0], field, {"source": "local"})
+    with pytest.raises(ValueError, match="supplemental"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_rejects_enriched_raw_metadata_before_labeling(report, monkeypatch):
+    raw_metadata_data = checkpoint_outputs.raw_metadata_data
+
+    def enriched_raw_metadata(source):
+        data = raw_metadata_data(source)
+        data["governance_history"] = [{"id": "prior"}]
+        return data
+
+    monkeypatch.setattr(checkpoint_outputs, "raw_metadata_data", enriched_raw_metadata)
+    with pytest.raises(ValueError, match="supplemental"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_rejects_external_scorecard_evidence(report):
+    report.audits[0].ossf_scorecard = {"score": 9}
+    with pytest.raises(ValueError, match="supplemental"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize(
+    "mode,watch",
+    [
+        ("targeted", {}),
+        ("incremental", {}),
+        ("full", {"chosen_mode": "incremental"}),
+        ("full", {"watch_enabled": True, "chosen_mode": "full"}),
+        ("full", {"requested_strategy": "adaptive"}),
+        ("full", {"reason": "manual-incremental-run"}),
+        ("full", {"reason_summary": "This was a manual targeted rerun."}),
+        ("full", {"full_refresh_due": True}),
+        ("full", {"next_recommended_run_mode": "incremental"}),
+        ("full", []),
+    ],
+)
+def test_rejects_nonfull_or_watch_reports(report, mode, watch):
+    report.run_mode = mode
+    report.watch_state = watch
+    with pytest.raises(ValueError, match="full|watch|supplemental"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_rejects_credential_created_by_json_sanitization(report):
+    from github_repo_auditor.cache import contains_sensitive_data
+
+    value = "token\x01=synthetic-marker"
+    assert not contains_sensitive_data(value)
+    report.baseline_context = {"value": value}
+    with pytest.raises(ValueError, match="credential") as exc:
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert "synthetic-marker" not in str(exc.value)
+
+
+def test_rejects_ambiguous_short_names_before_fingerprinting(report, monkeypatch):
+    from copy import deepcopy
+
+    other = deepcopy(report.audits[0])
+    other.metadata.name = "Example"
+    other.metadata.full_name = "second/Example"
+    report.audits.append(other)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ambiguous selector reached fingerprinting")
+
+    monkeypatch.setattr(checkpoint_outputs, "_fingerprints", forbidden)
+    with pytest.raises(ValueError, match="ambiguous"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_rejects_selector_changed_by_sanitization(report):
+    report.audits[0].metadata.name = "exam\x01ple"
+    with pytest.raises(ValueError, match="identity"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "ghp_" + "a" * 36,
+        "token=synthetic-marker",
+        "token\x01=synthetic-marker",
+        "to\x01ken",
+    ],
+)
+def test_rejects_credential_shaped_map_keys(report, key):
+    report.baseline_context = {"nested": [{key: "synthetic value"}]}
+    with pytest.raises(ValueError, match="credential") as error:
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert key not in str(error.value)
+
+
+def test_accepts_safe_map_keys(report):
+    report.baseline_context = {"nested": [{"token_count": 3, "safe_label": "example"}]}
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert b'"token_count": 3' in outputs["audit-report-owner-2026-12-15.json"]
+
+
+def test_rejects_control_bearing_language_keys(report):
+    report.audits[0].metadata.languages = {"Py\x01thon": 10}
+    with pytest.raises(ValueError, match="control-bearing key"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_tuple_values_are_normalized_for_all_artifacts(report):
+    report.baseline_context = {"nested": ("first", ("sec\x01ond",))}
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    finalized = json.loads(outputs["audit-report-owner-2026-12-15.json"])
+    raw = json.loads(outputs["raw_metadata.json"])
+    assert finalized["baseline_context"] == {"nested": ["first", ["second"]]}
+    assert raw["baseline_context"] == finalized["baseline_context"]
+    assert render_checkpoint_workbook(outputs["audit-report-owner-2026-12-15.json"])
+
+
+def test_fingerprint_keys_are_checked_before_rendering(report, monkeypatch):
+    report.audits[0].metadata.name = "token"
+    report.audits[0].metadata.full_name = "owner/token"
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unsafe fingerprint reached rendering")
+
+    monkeypatch.setattr(checkpoint_outputs, "render_markdown_report", forbidden)
+    with pytest.raises(ValueError, match="credential"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_accepts_actual_manual_full_watch_state(report):
+    from types import SimpleNamespace
+
+    from github_repo_auditor.baseline_context import build_watch_state
+
+    report.watch_state = build_watch_state(
+        SimpleNamespace(username="owner"),
+        scoring_profile="default",
+        portfolio_baseline_size=1,
+        run_mode="full",
+        full_refresh_interval_days=7,
+    )
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    payload = outputs["audit-report-owner-2026-12-15.json"]
+    assert render_checkpoint_workbook(payload)
+
+
+def test_control_range_is_normalized_and_scanned_in_tuples(report):
+    report.baseline_context = {"nested": ("sec\x10ond",)}
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    finalized = json.loads(outputs["audit-report-owner-2026-12-15.json"])
+    assert finalized["baseline_context"] == {"nested": ["second"]}
+    assert render_checkpoint_workbook(outputs["audit-report-owner-2026-12-15.json"])
+    report.baseline_context = {"nested": ("token\x10=synthetic-marker",)}
+    with pytest.raises(ValueError, match="credential"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_tab_selector_rejected_by_both_paths(report, monkeypatch):
+    report.audits[0].metadata.name = "exam\tple"
+    report.audits[0].metadata.full_name = "owner/exam\tple"
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid selector reached rendering")
+
+    monkeypatch.setattr(checkpoint_outputs, "render_markdown_report", forbidden)
+    with pytest.raises(ValueError, match="identity"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    with pytest.raises(ValueError, match="identity"):
+        render_checkpoint_workbook(json.dumps(report.to_dict()).encode())
+
+
+def test_finalized_report_byte_limit_is_shared_after_serialization(report, monkeypatch):
+    report.baseline_context = {"note": "café 🌿" * 30}
+    name = "audit-report-owner-2026-12-15.json"
+    payload = checkpoint_outputs.prepare_checkpoint_outputs(report)[name]
+    compact_unicode = json.dumps(
+        json.loads(payload), ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    assert len(compact_unicode) < len(payload)
+    monkeypatch.setattr(
+        "github_repo_auditor.checkpoint_workbook.render_private_workbook",
+        lambda _: b"x",
+    )
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", len(payload)
+    )
+    assert checkpoint_outputs.prepare_checkpoint_outputs(report)[name] == payload
+    assert render_checkpoint_workbook(payload) == b"x"
+
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", len(payload) - 1
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    with pytest.raises(ValueError, match="byte limit"):
+        render_checkpoint_workbook(payload)
+
+
+@pytest.mark.parametrize(
+    "username", ["owner\tname", "owner/name", "../owner", "owner\x01"]
+)
+def test_unsafe_username_rejected_by_both_paths(report, username):
+    report.username = username
+    with pytest.raises(ValueError, match="username"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    with pytest.raises(ValueError, match="username"):
+        render_checkpoint_workbook(json.dumps(report.to_dict()).encode())
