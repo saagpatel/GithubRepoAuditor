@@ -1212,8 +1212,13 @@ def _write_report_outputs(
     report.run_change_summary = build_run_change_summary(diff_dict)
     report.run_change_counts = build_run_change_counts(diff_dict)
     report_data = report.to_dict()
-    # Complete serialization before opening any comparison destinations.
-    report_payload = serialize_public_report(report) if write_json else None
+    # Only the comparison path holds other outputs open during publication.
+    # The ordinary writer already serializes before opening its destination.
+    report_payload = (
+        serialize_public_report(report)
+        if write_json and diff_outputs is not None
+        else None
+    )
     with ExitStack() as stack:
         held = None
         if diff_outputs is not None:
@@ -1224,6 +1229,7 @@ def _write_report_outputs(
             if held is None:
                 json_path = write_json_report(report, output_dir)
             else:
+                assert report_payload is not None
                 protected = _check_held_comparison(paths, inputs, held)
                 json_path = _write_report_payload(
                     report, output_dir, report_payload, protected_files=protected
