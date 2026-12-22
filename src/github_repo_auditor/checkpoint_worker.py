@@ -9,7 +9,6 @@ It is not a sandbox for untrusted native code.
 from __future__ import annotations
 
 import os
-import signal
 import sys
 import threading
 from collections.abc import Callable
@@ -19,6 +18,7 @@ from typing import TypeVar
 _Result = TypeVar("_Result")
 _worker_pid: int | None = None
 _parent_pid: int | None = None
+_monitor_thread: threading.Thread | None = None
 
 # Register before acquiring any handles. Even a caller-owned stack cannot
 # extend the lock lifetime beyond this one isolated process session.
@@ -107,21 +107,24 @@ def _require_checkpoint_worker() -> None:
         or _worker_pid != os.getpid()
         or _parent_pid != os.getppid()
         or threading.current_thread() is not threading.main_thread()
-        or threading.active_count() != 1
+        or _monitor_thread is None
+        or not _monitor_thread.is_alive()
+        or set(threading.enumerate()) != {threading.main_thread(), _monitor_thread}
     ):
         raise OSError("Checkpoint directories require the isolated worker.")
 
 
 def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> _Result:
-    """Run trusted service code once inside a fresh, isolated interpreter.
+    """Run trusted service code once in an isolated CPython child process.
 
-    The parent can fork after launching this process without inheriting any
-    checkpoint descriptors. The worker exits if its original parent disappears,
-    even when a forked parent child has retained the transport socket.
+    A single owned monitor checks the parent independently of service timers.
+    The service runs on the main thread and cannot create other threads or
+    processes. Native code that holds the GIL can delay the monitor.
     """
-    global _worker_pid, _parent_pid, _session_cleanup
+    global _worker_pid, _parent_pid, _session_cleanup, _monitor_thread
     if (
         not sys.flags.isolated
+        or sys.implementation.name != "cpython"
         or os.name != "posix"
         or type(parent_pid) is not int
         or parent_pid <= 1
@@ -131,78 +134,79 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         or _worker_pid is not None
     ):
         raise OSError("Checkpoint worker requires a fresh isolated child process.")
-    if signal.getsignal(signal.SIGALRM) != signal.SIG_DFL or any(
-        signal.getitimer(signal.ITIMER_REAL)
-    ):
-        raise OSError("Checkpoint worker requires an unused real-time alarm.")
 
-    # Spend the interpreter before installing irreversible process guards.
-    # Even a failed setup must never admit a second session.
+    # Process guards are irreversible. A failed setup spends this interpreter.
     _worker_pid = os.getpid()
     installed = False
+    starting_monitor = False
 
     def audit(event: str, args: tuple) -> None:
         nonlocal installed
         if event == "github_repo_auditor.checkpoint_worker.ready":
             installed = True
+        elif (
+            event in {"_thread.start_new_thread", "_thread.start_joinable_thread"}
+            and starting_monitor
+        ):
+            return
         elif event in _PROCESS_EVENTS:
             raise OSError("Checkpoint workers cannot fork or launch processes.")
-
-    def check_parent(signum, frame) -> None:
-        if os.getppid() != parent_pid:
-            # A lost parent leaves the result unknown. Preserve any records.
-            os._exit(74)
 
     sys.addaudithook(audit)
     sys.audit("github_repo_auditor.checkpoint_worker.ready")
     if not installed:
         raise OSError("Cannot install checkpoint worker process guard.")
     _guard_multiprocessing()
-    # Snapshot before the first signal mutation. A signal can interrupt the return
-    # from pthread_sigmask after the kernel already applied the new mask.
-    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-    if signal.SIGALRM in signal.sigpending():
-        raise OSError("Checkpoint worker requires no pending alarm.")
     cleanup = ExitStack()
-    restored = False
-    try:
+    ready = threading.Event()
+    stop_monitor = threading.Event()
+
+    def monitor_parent() -> None:
         try:
-            _session_cleanup = cleanup
-            _parent_pid = parent_pid
-            signal.signal(signal.SIGALRM, check_parent)
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
-            signal.setitimer(signal.ITIMER_REAL, 0.5, 0.5)
-            _require_checkpoint_worker()
-            result = serve()
-        finally:
-            _parent_pid = None  # Revoke before disposal. Keep the PID spent.
-            _session_cleanup = None
-            cleanup.close()
-            try:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-            finally:
-                # Disarm can succeed even when its caller sees an exception.
-                # Never restore the default disposition under a live timer.
-                if (
-                    any(signal.getitimer(signal.ITIMER_REAL))
-                    or signal.SIGALRM in signal.sigpending()
-                ):
+            if os.getppid() != parent_pid:
+                os._exit(74)
+            ready.set()
+            while not stop_monitor.wait(0.1):
+                if os.getppid() != parent_pid:
                     os._exit(74)
-                signal.signal(signal.SIGALRM, signal.SIG_DFL)
-                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-                restored = (
-                    signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
-                    and not any(signal.getitimer(signal.ITIMER_REAL))
-                    and signal.pthread_sigmask(signal.SIG_BLOCK, set()) == previous_mask
-                )
-    finally:
-        # Only this single-purpose worker may terminate itself. The controller
-        # treats a lost response as uncertain and preserves all records.
-        if not restored:
+        except BaseException:
             os._exit(74)
 
-    # The parent may have exited since the last timer tick, including
-    # during disposal. Sample it after restoration, right before success.
-    if os.getppid() != parent_pid:
-        os._exit(74)
-    return result
+    try:
+        try:
+            _monitor_thread = threading.Thread(
+                target=monitor_parent, name="checkpoint-parent-monitor", daemon=True
+            )
+            starting_monitor = True
+            try:
+                _monitor_thread.start()
+            finally:
+                starting_monitor = False
+            if not ready.wait(timeout=1) or not _monitor_thread.is_alive():
+                os._exit(74)
+        except BaseException:
+            # A start may have succeeded before its caller was interrupted.
+            os._exit(74)
+
+        _session_cleanup = cleanup
+        _parent_pid = parent_pid
+        _require_checkpoint_worker()
+        return serve()
+    finally:
+        # Revoke access before disposing resources. Any interrupted cleanup
+        # leaves ownership uncertain, so the dedicated process must exit.
+        _parent_pid = None
+        _session_cleanup = None
+        try:
+            cleanup.close()
+            if os.getppid() != parent_pid:
+                os._exit(74)
+            if _monitor_thread is None or not _monitor_thread.is_alive():
+                os._exit(74)
+            stop_monitor.set()
+            _monitor_thread.join(timeout=1)
+            if _monitor_thread.is_alive() or os.getppid() != parent_pid:
+                os._exit(74)
+            _monitor_thread = None
+        except BaseException:
+            os._exit(74)

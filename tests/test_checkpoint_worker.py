@@ -117,31 +117,36 @@ def test_failed_setup_spends_interpreter(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-def test_worker_restores_inherited_blocked_alarm_and_spends_session(tmp_path):
+def test_worker_leaves_inherited_signal_state_untouched(tmp_path):
     result = _run(
         tmp_path,
         """
         import os, signal
         from github_repo_auditor import checkpoint_worker as worker
-        original = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        mask = signal.pthread_sigmask
+        original = mask(signal.SIG_BLOCK, {signal.SIGALRM})
+        before = mask(signal.SIG_BLOCK, set())
+        handler = signal.getsignal(signal.SIGALRM)
+        timer = signal.setitimer
+        timer(signal.ITIMER_REAL, 30)
+        def forbidden(*args, **kwargs):
+            raise AssertionError("worker mutated signal state")
+        signal.signal = signal.pthread_sigmask = signal.setitimer = forbidden
         def serve():
-            assert signal.SIGALRM not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
             worker._require_checkpoint_worker()
             return 42
         assert worker._run_checkpoint_worker(serve, parent_pid=os.getppid()) == 42
-        assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before
-        assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
-        assert not any(signal.getitimer(signal.ITIMER_REAL))
-        for action in (worker._require_checkpoint_worker,
-                       lambda: worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid())):
-            try:
-                action()
-            except OSError:
-                pass
-            else:
-                raise AssertionError("spent session accepted")
-        signal.pthread_sigmask(signal.SIG_SETMASK, original)
+        assert mask(signal.SIG_BLOCK, set()) == before
+        assert signal.getsignal(signal.SIGALRM) == handler
+        assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+        timer(signal.ITIMER_REAL, 0)
+        mask(signal.SIG_SETMASK, original)
+        try:
+            worker._require_checkpoint_worker()
+        except OSError:
+            pass
+        else:
+            raise AssertionError("spent session accepted")
     """,
     )
     assert result.returncode == 0, result.stderr
@@ -165,6 +170,11 @@ def test_worker_exits_when_original_parent_dies(tmp_path):
             real_exit(code)
         os._exit = record_exit
         def serve():
+            # A timeout helper may cancel an alarm, even via a stale alias.
+            from functools import partial
+            import signal
+            cancel = partial(signal.setitimer, signal.ITIMER_REAL, 0)
+            cancel()
             (root / "ready").write_text("ready")
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
@@ -195,43 +205,24 @@ def test_worker_exits_when_original_parent_dies(tmp_path):
 
 
 @pytest.mark.parametrize("after", [False, True])
-def test_interrupted_signal_setup_restores_mask_and_spends_session(tmp_path, after):
+def test_interrupted_monitor_start_exits_74(tmp_path, after):
     result = _run(
         tmp_path,
         """
-        import os, signal, sys
+        import os, sys, threading
         from github_repo_auditor import checkpoint_worker as worker
-        after = sys.argv[1] == "True"
-        original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
-        before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-        real_mask = signal.pthread_sigmask
-        def mask(how, values):
-            if how == signal.SIG_UNBLOCK:
-                if after:
-                    real_mask(how, values)
-                raise InterruptedError("injected")
-            return real_mask(how, values)
-        signal.pthread_sigmask = mask
-        try:
-            worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid())
-        except InterruptedError:
-            pass
-        else:
-            raise AssertionError("setup interruption ignored")
-        assert real_mask(signal.SIG_BLOCK, set()) == before
-        assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
-        assert not any(signal.getitimer(signal.ITIMER_REAL))
-        try:
-            worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid())
-        except OSError:
-            pass
-        else:
-            raise AssertionError("interrupted session reused")
-        real_mask(signal.SIG_SETMASK, original_mask)
+        start = threading.Thread.start
+        def interrupted(self):
+            if sys.argv[1] == "True":
+                start(self)
+            raise KeyboardInterrupt()
+        threading.Thread.start = interrupted
+        worker._run_checkpoint_worker(lambda: 42, parent_pid=os.getppid())
+        raise AssertionError("interrupted startup returned")
     """,
         after,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 74, result.stderr
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -305,35 +296,68 @@ def test_worker_rejects_multiprocessing_before_launch():
     subprocess.run([sys.executable, "-I", "-B", "-c", script], timeout=10, check=True)
 
 
-@pytest.mark.parametrize("when", ["return", "restore"])
-def test_worker_rechecks_original_parent_before_success(when):
-    script = textwrap.dedent("""
-        import os, signal, sys
+@pytest.mark.parametrize("when", ["return", "exception", "cleanup", "join"])
+def test_worker_rechecks_original_parent_before_exit(tmp_path, when):
+    result = _run(
+        tmp_path,
+        """
+        import os, sys, threading
         from github_repo_auditor import checkpoint_worker as worker
         original = os.getppid()
         observed = original
-        def parent():
-            return observed
-        os.getppid = parent
-        def serve():
+        os.getppid = lambda: observed
+        def lose_parent():
             global observed
-            # No watchdog tick can account for this observation.
-            signal.setitimer(signal.ITIMER_REAL, 0)
+            observed = 1
+        def serve():
             if sys.argv[1] == "return":
-                observed = 1
+                lose_parent()
+            elif sys.argv[1] == "exception":
+                lose_parent()
+                raise ValueError("service failure")
+            elif sys.argv[1] == "cleanup":
+                worker._register_directory(lose_parent)
+                raise ValueError("service failure")
             else:
-                mask = signal.pthread_sigmask
-                def restore(how, values):
-                    global observed
-                    result = mask(how, values)
-                    if how == signal.SIG_SETMASK:
-                        observed = 1
+                join = threading.Thread.join
+                def joined(self, *args, **kwargs):
+                    result = join(self, *args, **kwargs)
+                    lose_parent()
                     return result
-                signal.pthread_sigmask = restore
+                threading.Thread.join = joined
             return 42
-        assert worker._run_checkpoint_worker(serve, parent_pid=original) == 42
-    """)
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", script, when], timeout=10
+        try:
+            worker._run_checkpoint_worker(serve, parent_pid=original)
+        except ValueError:
+            raise AssertionError("orphan propagated service error")
+        raise AssertionError("orphan returned")
+    """,
+        when,
     )
-    assert result.returncode == 74
+    assert result.returncode == 74, result.stderr
+
+
+@pytest.mark.parametrize("failure", ["cleanup", "join", "join_timeout"])
+def test_failed_teardown_exits_74(tmp_path, failure):
+    result = _run(
+        tmp_path,
+        """
+        import os, sys, threading
+        from github_repo_auditor import checkpoint_worker as worker
+        def fail():
+            raise KeyboardInterrupt()
+        def serve():
+            if sys.argv[1] == "cleanup":
+                worker._register_directory(fail)
+            else:
+                def join(self, timeout=None):
+                    if sys.argv[1] == "join":
+                        raise KeyboardInterrupt()
+                threading.Thread.join = join
+            return 42
+        worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        raise AssertionError("worker returned after failed teardown")
+    """,
+        failure,
+    )
+    assert result.returncode == 74, result.stderr
