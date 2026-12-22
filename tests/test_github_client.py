@@ -146,7 +146,14 @@ class TestGitHubClientHardening:
                     {"number": 4, "rule": {"severity": "note"}},
                 ]
             if url.endswith("/dependency-graph/sbom"):
-                return {"sbom": {"packages": [{"name": "a"}, {"name": "b"}]}}
+                return {
+                    "sbom": {
+                        "name": "o/r",
+                        "SPDXID": "SPDXRef-DOCUMENT",
+                        "spdxVersion": "SPDX-2.3",
+                        "packages": [{"name": "a"}, {"name": "b"}],
+                    }
+                }
             return {"security_and_analysis": {"secret_scanning": {"status": "enabled"}}}
 
         monkeypatch.setattr(client, "_fetch_json", _fake_fetch)

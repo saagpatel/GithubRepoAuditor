@@ -25,7 +25,12 @@ def test_scorecard_response_requires_attributed_target(
 ):
     metadata = SimpleNamespace(full_name="owner/example", private=False)
     response = SimpleNamespace(
-        raise_for_status=lambda: None, json=lambda: {"score": 8.25, **identity}
+        raise_for_status=lambda: None,
+        json=lambda: {
+            "score": 8.25,
+            "checks": [{"name": "Code-Review", "score": 9}],
+            **identity,
+        },
     )
     monkeypatch.setattr(source.requests, "get", lambda *a, **k: response)
     result = source.load_scorecard_security(metadata)
@@ -36,3 +41,48 @@ def test_scorecard_response_requires_attributed_target(
         assert result["repo"] is None
     elif available:
         assert result["score"] == 8.25
+    else:
+        assert result["score"] is None
+        assert result["repo"] is None
+        assert result["checks"] == {}
+        assert "observed_score" not in result
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"score": True},
+        {"score": "9"},
+        {"score": -1},
+        {"score": 11},
+        {"score": 0},
+        {"score": 10},
+    ],
+)
+def test_scorecard_requires_a_measured_score_on_the_matching_target(monkeypatch, data):
+    metadata = SimpleNamespace(full_name="owner/example", private=False)
+    payload = {
+        "repo": {"name": "github.com/owner/example"},
+        "checks": [
+            None,
+            1,
+            {"name": []},
+            {"name": "Code-Review", "score": 9, "documentation": None},
+        ],
+        **data,
+    }
+    response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+    monkeypatch.setattr(source.requests, "get", lambda *a, **k: response)
+    result = source.load_scorecard_security(metadata)
+    if data.get("score") in (0, 10):
+        assert result["available"] is True
+        assert result["score"] == data["score"]
+        assert result["checks"] == {
+            "Code-Review": {"score": 9, "reason": "", "documentation_url": ""}
+        }
+    else:
+        assert result["available"] is False
+        assert result["reason"] == "invalid-scorecard-result"
+        assert result["score"] is None
+        assert result["checks"] == {}

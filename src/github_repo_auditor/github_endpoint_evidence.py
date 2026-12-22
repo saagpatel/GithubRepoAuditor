@@ -1,0 +1,82 @@
+"""Validate the GitHub security endpoint evidence retained in reports."""
+
+import re
+
+SECURITY_CONFIGURATION_KEYS = frozenset(
+    {
+        "advanced_security",
+        "code_security",
+        "secret_protection",
+        "code_scanning",
+        "secret_scanning",
+        "secret_scanning_push_protection",
+        "dependabot_security_updates",
+        "dependabot_alerts",
+        "private_vulnerability_reporting",
+    }
+)
+
+
+def same_repository(value: object, target: object) -> bool:
+    return (
+        isinstance(value, str)
+        and isinstance(target, str)
+        and value.isascii()
+        and target.isascii()
+        and bool(re.fullmatch(r"[^/\s]+/[^/\s]+", value))
+        and value.casefold() == target.casefold()
+    )
+
+
+def measured_configuration(analysis: object) -> bool:
+    return isinstance(analysis, dict) and any(
+        isinstance(entry, dict) and entry.get("status") in ("enabled", "disabled")
+        for key, entry in analysis.items()
+        if key in SECURITY_CONFIGURATION_KEYS
+    )
+
+
+def supported_configuration(analysis: object) -> dict:
+    """Retain only documented, well-formed configuration observations."""
+    if not isinstance(analysis, dict):
+        return {}
+    return {
+        key: entry
+        for key, entry in analysis.items()
+        if key in SECURITY_CONFIGURATION_KEYS
+        and isinstance(entry, dict)
+        and entry.get("status") in ("enabled", "disabled")
+    }
+
+
+def valid_sbom_document(document: object, target: str) -> bool:
+    """Check the document identity and SPDX fields from GitHub's endpoint."""
+    if not isinstance(document, dict):
+        return False
+    packages = document.get("packages")
+    return (
+        same_repository(document.get("name"), target)
+        and document.get("SPDXID") == "SPDXRef-DOCUMENT"
+        and document.get("spdxVersion") in ("SPDX-2.2", "SPDX-2.3")
+        and isinstance(packages, list)
+        and all(
+            isinstance(package, dict)
+            and isinstance(package.get("name"), str)
+            and bool(package["name"].strip())
+            for package in packages
+        )
+    )
+
+
+def saved_sbom_evidence(document: object, target: str | None = None) -> bool:
+    if not isinstance(document, dict):
+        return False
+    name = document.get("name")
+    count = document.get("package_count")
+    return (
+        same_repository(name, target if target is not None else name)
+        and document.get("SPDXID") == "SPDXRef-DOCUMENT"
+        and document.get("spdxVersion") in ("SPDX-2.2", "SPDX-2.3")
+        and type(count) is int
+        and count >= 0
+    )

@@ -56,7 +56,8 @@ class _FakeGitHubClient:
         return {
             "available": True,
             "data": {
-                "security_and_analysis": {"secret_scanning": {"status": "enabled"}}
+                "full_name": f"{owner}/{repo}",
+                "security_and_analysis": {"secret_scanning": {"status": "enabled"}},
             },
         }
 
@@ -67,7 +68,17 @@ class _FakeGitHubClient:
         return {"available": True, "open_alerts": 2, "http_status": 200}
 
     def get_sbom_exportability(self, owner: str, repo: str) -> dict:
-        return {"available": True, "package_count": 4, "http_status": 200}
+        return {
+            "available": True,
+            "package_count": 4,
+            "http_status": 200,
+            "document": {
+                "name": f"{owner}/{repo}",
+                "SPDXID": "SPDXRef-DOCUMENT",
+                "spdxVersion": "SPDX-2.3",
+                "package_count": 4,
+            },
+        }
 
 
 class _WarningOnlyCodeScanningClient(_FakeGitHubClient):

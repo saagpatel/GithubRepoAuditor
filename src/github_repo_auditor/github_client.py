@@ -11,6 +11,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
+from github_repo_auditor.github_endpoint_evidence import valid_sbom_document
 from github_repo_auditor.cache import ResponseCache
 from github_repo_auditor.http_link_header import next_link_from_header
 from github_repo_auditor.models import RepoMetadata
@@ -496,12 +497,20 @@ class GitHubClient:
             data = self._fetch_json(
                 f"{API_BASE}/repos/{owner}/{repo}/dependency-graph/sbom"
             )
-            payload = data if isinstance(data, dict) else {}
-            packages = payload.get("sbom", {}).get("packages", [])
+            document = data.get("sbom") if isinstance(data, dict) else None
+            if not valid_sbom_document(document, f"{owner}/{repo}"):
+                return {"available": False, "http_status": 200, "package_count": None}
+            count = len(document["packages"])
             return {
                 "available": True,
                 "http_status": 200,
-                "package_count": len(packages) if isinstance(packages, list) else 0,
+                "package_count": count,
+                "document": {
+                    "name": document["name"],
+                    "SPDXID": document["SPDXID"],
+                    "spdxVersion": document["spdxVersion"],
+                    "package_count": count,
+                },
             }
         except requests.HTTPError as exc:
             status = self._http_error_status(exc)

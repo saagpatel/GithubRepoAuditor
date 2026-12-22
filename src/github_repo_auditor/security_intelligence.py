@@ -4,6 +4,12 @@ from typing import TYPE_CHECKING
 
 import requests
 
+from github_repo_auditor.github_endpoint_evidence import (
+    measured_configuration,
+    same_repository,
+    saved_sbom_evidence,
+    supported_configuration,
+)
 from github_repo_auditor.models import AnalyzerResult, RepoAudit, RepoMetadata
 
 if TYPE_CHECKING:
@@ -178,7 +184,7 @@ def _normalize_security_and_analysis(data: dict | None) -> dict:
     analysis = (
         (data or {}).get("security_and_analysis", {}) if isinstance(data, dict) else {}
     )
-    return analysis if isinstance(analysis, dict) else {}
+    return supported_configuration(analysis)
 
 
 def load_github_security(
@@ -202,10 +208,22 @@ def load_github_security(
 
     owner, repo = metadata.full_name.split("/", 1)
     repo_security = github_client.get_repo_security_and_analysis(owner, repo)
-    analysis = _normalize_security_and_analysis(repo_security.get("data"))
+    repo_data = repo_security.get("data")
+    target_matches = isinstance(repo_data, dict) and same_repository(
+        repo_data.get("full_name"), metadata.full_name
+    )
+    analysis = _normalize_security_and_analysis(repo_data) if target_matches else {}
+    config_measured = (
+        measured_configuration(analysis) and repo_security.get("available") is True
+    )
     secret_scan = github_client.get_secret_scanning_alert_count(owner, repo)
     code_scan = github_client.get_code_scanning_alert_count(owner, repo)
     sbom = github_client.get_sbom_exportability(owner, repo)
+    if not (
+        sbom.get("available") is True
+        and saved_sbom_evidence(sbom.get("document"), metadata.full_name)
+    ):
+        sbom = {**sbom, "available": False}
 
     dependency_graph_enabled: bool | None = None
     dependency_graph_status = "unavailable"
@@ -261,7 +279,7 @@ def load_github_security(
         )
 
     provider_available = bool(
-        repo_security.get("available")
+        config_measured
         or secret_scan.get("available")
         or code_scan.get("available")
         or sbom.get("available")
@@ -269,7 +287,9 @@ def load_github_security(
     return {
         "available": provider_available,
         "provider_available": provider_available,
-        "security_and_analysis_available": repo_security.get("available", False),
+        "security_and_analysis_available": config_measured,
+        "security_and_analysis_target": metadata.full_name if config_measured else None,
+        "sbom_document": sbom.get("document") if sbom.get("available") else None,
         "dependency_graph_enabled": dependency_graph_enabled,
         "dependency_graph_status": dependency_graph_status,
         "sbom_exportable": True
