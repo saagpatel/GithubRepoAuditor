@@ -206,3 +206,52 @@ def test_nonregular_report_input_does_not_create_archive(tmp_path):
         archive_report(source, history)
     assert not (history / source.name).exists()
     assert not (history / "index.json").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["index.json", "Index.JSON", "INDEX.JSON. ", "index.json:stream", "report:stream"],
+)
+def test_archive_rejects_portable_index_aliases_before_writing(tmp_path, name):
+    source = tmp_path / name
+    create_source = os.name != "nt" or name in {"index.json", "Index.JSON"}
+    if create_source:
+        source.write_text('{"repos_audited": 2}')
+    history = tmp_path / "history"
+    history.mkdir()
+    index = history / "index.json"
+    index.write_text("[]")
+    with pytest.raises(ValueError, match="history index"):
+        archive_report(source, history)
+    assert index.read_text() == "[]"
+    if create_source:
+        assert source.read_text() == '{"repos_audited": 2}'
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "not json",
+        "null",
+        "[]",
+        '"text"',
+        '{"generated_at": null}',
+        '{"generated_at": 42}',
+    ],
+)
+def test_invalid_report_metadata_does_not_poison_index(tmp_path, contents):
+    source = tmp_path / "audit-report-test.json"
+    source.write_text(contents)
+    history = tmp_path / "history"
+    archive = archive_report(source, history)
+    assert archive.read_text() == contents
+    index = history / "index.json"
+    entry = json.loads(index.read_text())[0]
+    assert entry["filename"] == source.name
+    assert "archived_at" in entry
+    assert "generated_at" not in entry
+
+    other = tmp_path / "audit-report-other.json"
+    other.write_text('{"generated_at": "2026-12-15T00:00:00Z"}')
+    archive_report(other, history)
+    assert len(json.loads(index.read_text())) == 2

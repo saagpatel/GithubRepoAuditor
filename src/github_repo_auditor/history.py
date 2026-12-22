@@ -21,12 +21,18 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
 
     Returns the path of the archived copy.
     """
+    # Windows strips trailing dots/spaces and uses colons for alternate streams.
+    # macOS commonly compares filenames without regard to case.
+    name = report_path.name
+    if ":" in name or name.rstrip(" .").casefold() == "index.json":
+        raise ValueError("Report name conflicts with history index or is not portable")
     history_dir.mkdir(parents=True, exist_ok=True)
-    dest = history_dir / report_path.name
-    if dest.name == "index.json":
-        raise ValueError("Report name conflicts with history index")
+    dest = history_dir / name
+    index_path = history_dir / "index.json"
     validate_output_file(dest)
-    validate_output_file(history_dir / "index.json")
+    validate_output_file(index_path)
+    if dest.exists() and index_path.exists() and dest.samefile(index_path):
+        raise ValueError("Report destination aliases the history index")
     _read_index_for_update(history_dir)
     if dest.exists() and report_path.samefile(dest):
         raise shutil.SameFileError(f"{report_path} and {dest} are the same file")
@@ -321,18 +327,25 @@ def _update_index(
 
     try:
         with open_existing_output_file(report_path) as source:
-            data = json.load(source)
+            try:
+                data = json.load(source)
+            except ValueError:
+                data = None
+    except OSError:
+        data = None
+
+    if not isinstance(data, dict) or not isinstance(data.get("generated_at", ""), str):
+        entry = {
+            "filename": report_path.name,
+            "archived_at": datetime.now(timezone.utc).isoformat(),
+        }
+    else:
         entry = {
             "filename": report_path.name,
             "generated_at": data.get("generated_at", ""),
             "repos_audited": data.get("repos_audited", 0),
             "average_score": data.get("average_score", 0),
             "tier_distribution": data.get("tier_distribution", {}),
-        }
-    except (json.JSONDecodeError, OSError):
-        entry = {
-            "filename": report_path.name,
-            "archived_at": datetime.now(timezone.utc).isoformat(),
         }
 
     # Avoid duplicates
