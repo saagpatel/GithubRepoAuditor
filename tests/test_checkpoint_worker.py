@@ -100,6 +100,40 @@ def test_public_multiprocessing_constructors_reject_before_allocation(tmp_path):
 
 
 @requires_supported_worker
+def test_rejected_socket_sharing_never_duplicates_a_descriptor(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os, socket
+        from multiprocessing.reduction import ForkingPickler
+        from multiprocessing.resource_sharer import DupFd
+        from github_repo_auditor import checkpoint_worker as worker
+
+        attempts = []
+        def unexpected(fd):
+            attempts.append(fd)
+            raise AssertionError("descriptor duplication attempted")
+
+        def serve():
+            with socket.socket(socket.AF_UNIX) as channel:
+                os.dup = unexpected
+                for transfer in (lambda: DupFd(channel.fileno()),
+                                 lambda: ForkingPickler.dumps(channel)):
+                    try:
+                        transfer()
+                    except OSError as exc:
+                        assert "Checkpoint workers" in str(exc)
+                    else:
+                        raise AssertionError("socket sharing accepted")
+                assert not attempts
+        worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        assert not attempts
+    """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@requires_supported_worker
 def test_failed_setup_spends_interpreter(tmp_path):
     result = _run(
         tmp_path,
@@ -349,10 +383,13 @@ def test_worker_rejects_multiprocessing_before_launch():
         from multiprocessing import forkserver, util
         from github_repo_auditor import checkpoint_worker as worker
 
+        import subprocess
+        retained_spawn = util.spawnv_passfds
         # Stop even a regressed guard before it starts a real helper.
         def unexpected(*args, **kwargs):
             raise AssertionError("attempted low-level process launch")
         _posixsubprocess.fork_exec = unexpected
+        subprocess._fork_exec = unexpected
 
         def denied(operation):
             try:
@@ -370,7 +407,8 @@ def test_worker_rejects_multiprocessing_before_launch():
             denied(tracker.ensure_running)
             denied(lambda: tracker.register("fixture", "noop"))
             denied(forkserver.ensure_running)
-            denied(lambda: util.spawnv_passfds(sys.executable, [sys.executable, "-V"], []))
+            for spawn in (util.spawnv_passfds, retained_spawn):
+                denied(lambda: spawn(sys.executable, [sys.executable, "-V"], []))
             assert tracker._resource_tracker._pid is None
             assert tracker._resource_tracker._fd is None
             assert forkserver._forkserver._forkserver_pid is None

@@ -84,12 +84,15 @@ def _guard_multiprocessing() -> None:
     # without a subprocess.Popen or os.fork audit event. Reject public starts
     # before any tracker state changes, and guard the common launch helper.
     # This interpreter is dedicated to one session and cannot be reused.
+    import _posixsubprocess
+    import subprocess
     from multiprocessing import (
         connection,
         forkserver,
         heap,
         process,
         queues,
+        resource_sharer,
         resource_tracker,
         shared_memory,
         synchronize,
@@ -99,6 +102,10 @@ def _guard_multiprocessing() -> None:
     def denied(*args, **kwargs):
         raise OSError("Checkpoint workers cannot allocate multiprocessing resources.")
 
+    # Existing references to the Python spawn helper resolve this native
+    # entry point at call time. subprocess caches its own alias on POSIX.
+    _posixsubprocess.fork_exec = denied
+    subprocess._fork_exec = denied
     process.BaseProcess.start = denied
     util.spawnv_passfds = denied
     forkserver.ForkServer.ensure_running = denied
@@ -127,6 +134,8 @@ def _guard_multiprocessing() -> None:
         queues.JoinableQueue,
         heap.Arena,
         heap.BufferWrapper,
+        # ForkingPickler can duplicate a descriptor before a listener starts.
+        resource_sharer.DupFd,
         connection.Listener,
         connection.SocketListener,
     )
