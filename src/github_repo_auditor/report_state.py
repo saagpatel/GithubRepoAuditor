@@ -93,6 +93,7 @@ def report_from_dict(data: dict) -> AuditReport:
         or datetime.now(timezone.utc),
         total_repos=data.get("total_repos", 0),
         repos_audited=data.get("repos_audited", 0),
+        repos_audited_recorded="repos_audited" in data,
         tier_distribution=data.get("tier_distribution", {}),
         average_score=data.get("average_score", 0),
         language_distribution=data.get("language_distribution", {}),
@@ -171,7 +172,7 @@ def report_from_dict(data: dict) -> AuditReport:
         review_targets=data.get("review_targets", []),
         review_history=data.get("review_history", []),
         watch_state=data.get("watch_state", {}),
-        diff_data=data.get("diff_data")
+        saved_comparison=data.get("diff_data")
         if isinstance(data.get("diff_data"), dict)
         else None,
         run_change_summary=data.get("run_change_summary", ""),

@@ -546,10 +546,15 @@ def _repo_change_summary(
             or "Current-run hotspot pressure is present."
         )
 
-    if diff_data or _mapping(report_data).get("run_change_summary") not in (
-        None,
-        "",
-        NO_BASELINE_SUMMARY,
+    if (
+        diff_data
+        or displayed_run_counts(_mapping(report_data), diff_data)
+        or _mapping(report_data).get("run_change_summary")
+        not in (
+            None,
+            "",
+            NO_BASELINE_SUMMARY,
+        )
     ):
         return "No comparison detail was recorded for this repository."
     return no_baseline_summary()
@@ -1039,6 +1044,7 @@ def build_weekly_review_pack(
     attention_limit: int = 5,
 ) -> dict[str, Any]:
     data = _mapping(report_data)
+    diff_data = effective_comparison(data, diff_data)
     audits = list(data.get("audits") or [])
     operator_summary = _mapping(data.get("operator_summary"))
     operator_queue = list(data.get("operator_queue") or [])
@@ -2771,7 +2777,60 @@ def effective_comparison(data: dict, diff_data: dict | None) -> dict | None:
     if diff_data is not None:
         return diff_data
     embedded = data.get("diff_data")
-    return embedded if isinstance(embedded, dict) else None
+    if not isinstance(embedded, dict):
+        return None
+    # Reuse only the display fields understood by the report. An unreadable
+    # section is missing evidence, not a measured empty collection.
+    view = {}
+    for field in (
+        "score_improvements",
+        "score_regressions",
+        "security_changes",
+        "collection_changes",
+        "new_repos",
+        "tier_changes",
+        "score_changes",
+        "repo_changes",
+    ):
+        rows = embedded.get(field)
+        if not isinstance(rows, list):
+            continue
+        if field == "new_repos":
+            if all(isinstance(name, str) for name in rows):
+                view[field] = rows
+            continue
+        if not all(isinstance(row, dict) for row in rows):
+            continue
+        if field in {"repo_changes", "tier_changes", "score_changes"}:
+            if not all(
+                all(
+                    isinstance(row[key], str)
+                    for key in (
+                        "name",
+                        "repo",
+                        "repo_full_name",
+                        "old_tier",
+                        "new_tier",
+                    )
+                    if key in row
+                )
+                and all(
+                    type(row[key]) in (int, float) and -1 <= row[key] <= 1
+                    for key in ("delta", "old_score", "new_score")
+                    if key in row
+                )
+                for row in rows
+            ):
+                continue
+        view[field] = rows
+    lenses = embedded.get("lens_deltas")
+    if isinstance(lenses, dict) and all(
+        isinstance(key, str) and type(value) in (int, float) and -1 <= value <= 1
+        for key, value in lenses.items()
+    ):
+        view["lens_deltas"] = lenses
+    view["average_score_delta"] = embedded.get("average_score_delta")
+    return view
 
 
 def displayed_run_counts(data: dict, diff_data: dict | None) -> dict:

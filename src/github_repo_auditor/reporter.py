@@ -47,6 +47,7 @@ from github_repo_auditor.report_enrichment import (
     build_risk_lookup,
     display_score_delta,
     displayed_run_counts,
+    effective_comparison,
     displayed_change_summary,
     build_top_recommendation_summary,
     build_trust_actionability_summary,
@@ -247,11 +248,13 @@ def write_markdown_report(
     _w = lines.append
 
     # Header
+    audited = report.repos_audited if report.repos_audited_recorded else None
+    audited_text = display_report_count(audited)
     _w(f"# GitHub Repo Audit: {report.username}")
     _w("")
     _w(
         f"*Generated: {_date_str(report.generated_at)} | "
-        f"Repos audited: {report.repos_audited} / {report.total_repos} | "
+        f"Repos audited: {audited_text} / {report.total_repos} | "
         f"Portfolio Grade: **{report.portfolio_grade}***"
     )
     _w("")
@@ -262,7 +265,7 @@ def write_markdown_report(
     _w("| Metric | Value |")
     _w("|--------|-------|")
     _w(f"| Total repos | {report.total_repos} |")
-    _w(f"| Repos audited | {report.repos_audited} |")
+    _w(f"| Repos audited | {audited_text} |")
     _w(f"| Average score | {report.average_score:.2f} |")
     _w(f"| Errors | {len(report.errors)} |")
     _w(f"| Schema version | {report.schema_version} |")
@@ -281,6 +284,9 @@ def write_markdown_report(
         _w("")
 
     report_dict = report.to_dict()
+    if not report.repos_audited_recorded:
+        report_dict.pop("repos_audited", None)
+    diff_data = effective_comparison({"diff_data": report.saved_comparison}, diff_data)
     run_change_counts = displayed_run_counts(report_dict, diff_data)
     queue_pressure_summary = build_queue_pressure_summary(report_dict, diff_data)
     top_recommendation_summary = build_top_recommendation_summary(report_dict)
@@ -1754,8 +1760,12 @@ def write_markdown_report(
     _w("|------|-------|------------|")
     for tier in TIER_ORDER:
         count = report.tier_distribution.get(tier, 0)
-        pct = round(count / report.repos_audited * 100) if report.repos_audited else 0
-        _w(f"| {tier.capitalize()} | {count} | {pct}% |")
+        pct = (
+            f"{round(count / audited * 100)}%"
+            if type(audited) is int and audited > 0
+            else "Unknown"
+        )
+        _w(f"| {tier.capitalize()} | {count} | {pct} |")
     _w("")
 
     # Language distribution

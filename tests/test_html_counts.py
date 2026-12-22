@@ -350,3 +350,37 @@ def test_empty_lens_comparison_is_measured():
     assert "No lens comparisons were recorded." in _compare_section(
         {"repo_changes": []}
     )
+
+
+def test_embedded_comparison_rejects_invalid_details_and_preserves_source(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor.report_enrichment import effective_comparison
+    from github_repo_auditor.reporter import write_markdown_report
+    from tests.test_reporter import _make_report
+    from copy import deepcopy
+
+    monkeypatch.chdir(tmp_path)
+    report = _make_report()
+    report.saved_comparison = {
+        "repo_changes": [None],
+        "lens_deltas": {"bad": []},
+        "tier_changes": [False],
+        "score_improvements": "invalid",
+        "untrusted": "ignore",
+    }
+    data = {**report.to_dict(), "diff_data": deepcopy(report.saved_comparison)}
+    comparison = effective_comparison(data, None)
+    assert not {
+        "repo_changes",
+        "lens_deltas",
+        "tier_changes",
+        "score_improvements",
+        "untrusted",
+    }.intersection(comparison)
+    html = _render_html(data, trend_data=[])
+    markdown = write_markdown_report(report, tmp_path).read_text()
+    for output in (html, markdown):
+        assert "incomplete change counts" in output
+    assert report.saved_comparison == data["diff_data"]
+    assert "diff_data" not in report.to_dict()

@@ -1086,8 +1086,6 @@ def _write_report_outputs(
         diff_source = find_previous(json_path.name)
 
     diff_dict = None
-    if preserve_saved_comparison:
-        diff_dict = report.diff_data
     if diff_source:
         diff = diff_reports(
             diff_source,
@@ -1153,7 +1151,13 @@ def _write_report_outputs(
     report.runtime_breakdown["workbook_build_seconds"] = round(
         perf_counter() - workbook_start, 3
     )
-    md_path = write_markdown_report(report, output_dir, diff_data=diff_dict)
+    # Never promote saved comparison rows to operator or sync inputs.
+    from github_repo_auditor.report_enrichment import effective_comparison
+
+    display_diff = effective_comparison(
+        {"diff_data": report.saved_comparison}, diff_dict
+    )
+    md_path = write_markdown_report(report, output_dir, diff_data=display_diff)
     pcc_path = write_pcc_export(report, output_dir)
     raw_path = write_raw_metadata(report, output_dir)
     warehouse_path = write_warehouse_snapshot(report, output_dir, json_path)
@@ -1262,12 +1266,15 @@ def _write_report_outputs(
     if args.html:
         from github_repo_auditor.web_export import export_html_dashboard
 
+        dashboard_data = dict(report_data)
+        if not report.repos_audited_recorded:
+            dashboard_data.pop("repos_audited", None)
         html_result = export_html_dashboard(
-            report_data,
+            dashboard_data,
             output_dir,
             trend_data,
             score_history,
-            diff_data=diff_dict,
+            diff_data=display_diff,
             portfolio_profile=args.portfolio_profile,
             collection=args.collection,
         )

@@ -2159,8 +2159,9 @@ def test_partial_run_basis_survives_report_readback(sample_metadata):
     assert restored.scored_weight_sum == 0.30
 
 
+@pytest.mark.parametrize("embedded", [False, True])
 def test_regeneration_preserves_saved_comparison_from_json(
-    monkeypatch, tmp_path, sample_metadata
+    monkeypatch, tmp_path, sample_metadata, embedded
 ):
     from github_repo_auditor.report_enrichment import (
         build_run_change_counts,
@@ -2179,11 +2180,31 @@ def test_regeneration_preserves_saved_comparison_from_json(
     }
     data["run_change_counts"] = build_run_change_counts(comparison)
     data["run_change_summary"] = build_run_change_summary(comparison)
+    if embedded:
+        data.pop("repos_audited", None)
+        data["diff_data"] = {
+            **comparison,
+            "score_improvements": [{"name": "example"}, {"name": "second"}],
+            "operator_queue": [{"title": "Display must not become action evidence"}],
+        }
     source = tmp_path / "audit-report-testuser-2026-03-29.json"
     source.write_text(json.dumps(data))
     captured = {}
 
+    enrich = run_audit._enrich_report_with_operator_state
+
+    def verify_isolation(report, *args, **kwargs):
+        assert kwargs["diff_dict"] is None
+        assert "diff_data" not in report.to_dict()
+        captured["operator_checked"] = True
+        return enrich(report, *args, **kwargs)
+
+    monkeypatch.setattr(
+        run_audit, "_enrich_report_with_operator_state", verify_isolation
+    )
+
     def render(data, *_args, **kwargs):
+        assert "operator_queue" not in (kwargs["diff_data"] or {})
         captured["html"] = _render_html(
             data, trend_data=[], diff_data=kwargs["diff_data"]
         )
@@ -2216,6 +2237,15 @@ def test_regeneration_preserves_saved_comparison_from_json(
         existing_report_data=json.loads(source.read_text()),
     )
     markdown = next(tmp_path.glob("*.md")).read_text()
-    assert "1 meaningful improvements" in captured["html"]
-    assert "1 meaningful improvements" in markdown
+    assert captured["operator_checked"]
+    if embedded:
+        assert "Unknown repos audited" in captured["html"]
+        assert "Repos audited: Unknown" in markdown
+    for output in (captured["html"], markdown):
+        assert (
+            "2 meaningful improvements" if embedded else "1 meaningful improvements"
+        ) in output
+        assert "Display must not become action evidence" not in output
+        if embedded:
+            assert "1 meaningful improvements" not in output
     assert json.loads(source.read_text()) == data

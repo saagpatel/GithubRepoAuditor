@@ -1491,7 +1491,7 @@ def _portfolio_trends_section(trend_data: list[dict]) -> str:
             f"<tr>"
             f"<td>{escape(t.get('date', ''))}</td>"
             f'<td class="num">{t.get("average_score", 0):.3f}</td>'
-            f'<td class="num">{_display_count(t.get("repos_audited", 0))}</td>'
+            f'<td class="num">{_display_count(t.get("repos_audited"))}</td>'
             f'<td class="num" style="color:#166534">{_display_count(dist.get("shipped", 0))}</td>'
             f'<td class="num" style="color:#1565C0">{_display_count(dist.get("functional", 0))}</td>'
             f'<td class="num" style="color:#D97706">{_display_count(dist.get("wip", 0))}</td>'
