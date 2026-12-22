@@ -1029,9 +1029,6 @@ def _repo_table(
     for index, audit in enumerate(all_audits):
         positions[id(audit)].append(index)
     risk_index = report_risk_lookup(risk_lookup or {}, all_audits)
-    name_counts = Counter(
-        str(a.get("metadata", {}).get("name") or "").casefold() for a in all_audits
-    )
     rows = []
     for entry in analyst_context["ranked_audits"]:
         a = entry["audit"]
@@ -1058,9 +1055,6 @@ def _repo_table(
             spark = render_sparkline(scores)
         elif labels[position] != name and score_history:
             spark = render_sparkline(score_history.get(m.get("full_name", ""), []))
-
-        if name_counts[name.casefold()] > 1:
-            collections = ""
 
         safe_collections = escape(collections)
         safe_name = escape(labels[position])

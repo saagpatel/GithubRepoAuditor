@@ -24,9 +24,10 @@ def _report():
     }
 
 
-def test_action_sync_top_repos_cannot_alias_audit():
+@pytest.mark.parametrize("alias", ["Repo\x01A", "repo\x01a"])
+def test_action_sync_top_repos_cannot_alias_audit(alias):
     report = _report()
-    report["action_sync_outcomes"] = [{"top_repos": ["Repo\x01A"]}]
+    report["action_sync_outcomes"] = [{"top_repos": [alias]}]
     with pytest.raises(ValueError, match="identities collide"):
         render_demo_workbook(report, {})
 
@@ -53,11 +54,20 @@ def test_same_original_references_remain_valid():
     assert render_demo_workbook(report, {}).startswith(b"PK")
 
 
-def test_distinct_owners_cannot_share_a_workbook_short_key():
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"name": "Repo�A", "full_name": "other/Repo�A"},
+        {"name": "repo�a", "full_name": "other/repo�a"},
+        {"name": "Repo�A"},
+        {"name": "repo�a", "full_name": "owner/repo�a"},
+    ],
+)
+def test_audits_cannot_share_a_workbook_short_key(metadata):
     report = _report()
     report["audits"].append(
         {
-            "metadata": {"name": "Repo�A", "full_name": "other/Repo�A"},
+            "metadata": metadata,
             "overall_score": 0.4,
         }
     )

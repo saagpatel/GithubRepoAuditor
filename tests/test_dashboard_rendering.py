@@ -321,6 +321,28 @@ def test_dashboard_links_and_panels_distinguish_repository_owners():
     assert 'data-name="beta/service"' in html
 
 
+def test_collection_filter_requires_a_unique_report_identity():
+    from github_repo_auditor.web_export import _render_html
+
+    report = {
+        "audits": [
+            {"metadata": {"name": "service", "full_name": owner + "/service"}}
+            for owner in ("alpha", "beta")
+        ],
+        "collections": {
+            "legacy": {"repos": ["service"]},
+            "qualified": {"repos": [{"name": "service", "full_name": "Beta/service"}]},
+        },
+    }
+    ambiguous = _render_html(report, [], collection="legacy")
+    assert 'data-name="alpha/service"' not in ambiguous
+    assert 'data-name="beta/service"' not in ambiguous
+    filtered = _render_html(report, [], collection="qualified")
+    assert 'data-name="alpha/service"' not in filtered
+    assert 'data-name="beta/service"' in filtered
+    assert 'data-collections="qualified"' in filtered
+
+
 def test_duplicate_identity_fragments_are_unique():
     from github_repo_auditor.web_export import _repo_fragments
 

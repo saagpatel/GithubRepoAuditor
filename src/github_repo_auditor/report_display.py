@@ -67,14 +67,16 @@ def validate_repo_display_identities(
     ]
     # Workbook lookups and selectors use short names. Two distinct qualified
     # repositories cannot safely share one such key.
-    owners: dict[str, str] = {}
+    # Even repeated rows with an absent owner are unsafe to join. Excel
+    # resolves the first matching row without distinguishing letter case.
+    short_keys: set[str] = set()
     for audit in data.get("audits", []):
-        metadata = audit.get("metadata") or {}
-        short, full = metadata.get("name"), metadata.get("full_name")
-        if isinstance(short, str) and short and isinstance(full, str) and full:
-            if short in owners and owners[short] != full:
+        short = (audit.get("metadata") or {}).get("name")
+        if isinstance(short, str) and short:
+            key = short.casefold()
+            if key in short_keys:
                 raise ValueError("Repository identities have an ambiguous short name.")
-            owners[short] = full
+            short_keys.add(key)
     for collection in data.get("collections", {}).values():
         for member in collection.get("repos", []):
             names.append(member["name"] if isinstance(member, dict) else str(member))
@@ -107,12 +109,14 @@ def validate_repo_display_identities(
                     names.append(item)
                 elif isinstance(item, (list, tuple)) and (
                     key in {"repos", "repo_names", "repositories", "top_repos"}
-                    or key.endswith("_repos")
+                    or (isinstance(key, str) and key.endswith("_repos"))
                 ):
                     for member in item:
                         if isinstance(member, str):
                             names.append(member)
                         else:
+                            if isinstance(member, dict):
+                                names.append(member.get("name", ""))
                             repository_references(member)
                 elif key == "leaders" and isinstance(item, (list, tuple)):
                     for leader in item:
@@ -133,7 +137,7 @@ def validate_repo_display_identities(
     for name in names:
         if not isinstance(name, str):
             continue
-        display = _XML_ILLEGAL.sub("�", name)
-        if display in originals and originals[display] != name:
+        display = _XML_ILLEGAL.sub("�", name).casefold()
+        if display in originals and originals[display] != name.casefold():
             raise ValueError("Repository identities collide after XML sanitation.")
-        originals[display] = name
+        originals[display] = name.casefold()

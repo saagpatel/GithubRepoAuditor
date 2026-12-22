@@ -21,6 +21,11 @@ from github_repo_auditor.warehouse import write_warehouse_snapshot
 from github_repo_auditor.web_export import export_html_dashboard
 
 
+@pytest.fixture(autouse=True)
+def isolated_renderer_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+
 def test_demo_warehouse_matches_portable_disk_snapshot(tmp_path):
     report = AuditReport(
         username="example",
