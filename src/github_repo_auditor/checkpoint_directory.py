@@ -53,6 +53,16 @@ def _owner():
     return os.getpid(), threading.current_thread(), _task()
 
 
+def _same_owner(left, right) -> bool:
+    return (
+        left is not None
+        and right is not None
+        and left[0] == right[0]
+        and left[1] is right[1]
+        and left[2] is right[2]
+    )
+
+
 def _verify_named_directory(name: str, parent: int | None, fd: int) -> None:
     named = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if not stat.S_ISDIR(named.st_mode) or not os.path.samestat(named, os.fstat(fd)):
@@ -244,7 +254,7 @@ class _CheckpointDirectory:
             raise OSError(
                 "Checkpoint directory is closed or belongs to another writer."
             )
-        if self._owner != _owner():
+        if not _same_owner(self._owner, _owner()):
             raise OSError("Checkpoint directory belongs to another writer.")
         self._verify_candidate()
 
@@ -473,7 +483,7 @@ class _CheckpointDirectory:
         if (
             self._state != "active"
             or self._disposal_uncertain
-            or self._owner != owner
+            or not _same_owner(self._owner, owner)
             or self._context is None
         ):
             raise OSError("Checkpoint directory belongs to another writer.")
@@ -503,9 +513,9 @@ def _bind_checkpoint_directory(directory: object) -> None:
     if type(directory) is not _CheckpointDirectory:
         raise OSError("Invalid checkpoint directory.")
     _require_checkpoint_worker()
-    if any(item is directory for item in session._directories):
+    if id(directory) in session._directories:
         raise OSError("Checkpoint directory is already bound.")
-    session._directories.append(directory)
+    session._directories[id(directory)] = directory
 
 
 def _forget_checkpoint_directory(directory: object) -> None:
@@ -513,7 +523,7 @@ def _forget_checkpoint_directory(directory: object) -> None:
         raise OSError("Invalid checkpoint directory.")
     _require_checkpoint_worker()
     if (
-        directory._owner != _owner()
+        not _same_owner(directory._owner, _owner())
         or directory._state != "closed"
         or directory._context is not None
         or directory._descriptor is not None
@@ -522,18 +532,15 @@ def _forget_checkpoint_directory(directory: object) -> None:
         or directory._verification_uncertain
     ):
         raise OSError("Checkpoint directory disposal is not confirmed.")
-    for index, item in enumerate(session._directories):
-        if item is directory:
-            del session._directories[index]
-            return
-    raise OSError("Checkpoint directory is not bound.")
+    if session._directories.pop(id(directory), None) is not directory:
+        raise OSError("Checkpoint directory is not bound.")
 
 
 def _dispose_checkpoint_directories() -> None:
     # Do not allocate a second registry of callbacks before closing resources.
     # Retain the first failure until every held directory has been attempted.
     failure = None
-    for directory in reversed(session._directories):
+    for directory in reversed(session._directories.values()):
         try:
             _CheckpointDirectory._revoke(directory)
         except BaseException as exc:

@@ -959,9 +959,24 @@ def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
     ) as process:
         try:
 
+            def read_line():
+                import time
+
+                deadline = time.monotonic() + 10
+                data = bytearray()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    assert remaining > 0
+                    assert select.select([process.stdout.fileno()], [], [], remaining)[
+                        0
+                    ]
+                    chunk = os.read(process.stdout.fileno(), 1)
+                    if not chunk or chunk == b"\n":
+                        return data.decode().strip()
+                    data.extend(chunk)
+
             def expect(line):
-                assert select.select([process.stdout], [], [], 10)[0]
-                assert process.stdout.readline().strip() == line
+                assert read_line() == line
 
             if mode == "create":
                 expect("created")
@@ -1000,8 +1015,7 @@ def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
                 "explicit_close",
             }
             if mode == "entry":
-                assert select.select([process.stdout], [], [], 10)[0]
-                if process.stdout.readline().strip() == "spent":
+                if read_line() == "spent":
                     fd = os.open(
                         tmp_path / "checkpoint-other", os.O_RDONLY | os.O_DIRECTORY
                     )
@@ -1124,7 +1138,7 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                 target._claim_lock = ObservedLock()
                 mkdir = os.mkdir
                 def checked_mkdir(name, *args, **kw):
-                    assert any(item is target for item in d.session._directories)
+                    assert any(item is target for item in d.session._directories.values())
                     seen.append("mkdir")
                     return mkdir(name, *args, **kw)
                 os.mkdir = checked_mkdir
@@ -1405,7 +1419,7 @@ def test_concrete_directory_session_ownership(tmp_path, mode):
                         pass
                     else:
                         raise AssertionError("active directory was forgotten")
-                    assert any(item is directory for item in d.session._directories)
+                    assert any(item is directory for item in d.session._directories.values())
             if mode == "binding":
                 contexts.pop().__exit__(None, None, None)
                 assert len(d.session._directories) == 1  # Closed contexts are released.
@@ -1437,3 +1451,12 @@ def test_concrete_directory_session_ownership(tmp_path, mode):
         else:
             assert "parent-lost" in result.stdout
     assert not (tmp_path / "checkpoint-foreign").exists()
+
+
+def test_checkpoint_owner_compares_thread_and_task_identity():
+    thread, task = object(), object()
+    assert directories._same_owner((1, thread, task), (1, thread, task))
+    assert not directories._same_owner((2, thread, task), (1, thread, task))
+    assert not directories._same_owner((1, object(), task), (1, thread, task))
+    assert not directories._same_owner((1, thread, object()), (1, thread, task))
+    assert not directories._same_owner(None, (1, thread, task))

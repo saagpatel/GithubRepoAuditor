@@ -9,7 +9,7 @@ _worker_pid: int | None = None
 _parent_pid: int | None = None
 _monitor_thread: threading.Thread | None = None
 
-_directories: list[object] = []
+_directories: dict[int, object] = {}
 
 # The session grants access only while the trusted synchronous service runs.
 _active = False
