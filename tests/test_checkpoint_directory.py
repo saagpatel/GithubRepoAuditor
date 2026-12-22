@@ -980,6 +980,7 @@ def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
                 expect(mode)
             failed_closed = interrupted_monitor or mode in {
                 "drain",
+                "registration",
                 "rebound",
                 "dispose",
                 "entry",
@@ -1091,7 +1092,7 @@ def test_concrete_directory_session_ownership(tmp_path, mode):
             if mode == "reentry":
                 candidate = d._open_checkpoint_directory(root, "foreign", resume=False)
                 try:
-                    w._bind_checkpoint_directory(candidate)
+                    d._bind_checkpoint_directory(candidate)
                 except OSError:
                     print("reentry-rejected", flush=True)
                 else:
@@ -1110,16 +1111,16 @@ def test_concrete_directory_session_ownership(tmp_path, mode):
                 candidate = d._open_checkpoint_directory(root, "foreign", resume=False)
                 for invalid in (object(),):
                     try:
-                        w._bind_checkpoint_directory(invalid)
+                        d._bind_checkpoint_directory(invalid)
                     except OSError:
                         pass
                     else:
                         raise AssertionError("non-directory binding accepted")
                 current = threading.current_thread
-                threading.current_thread = lambda: w._monitor_thread
+                threading.current_thread = lambda: w.session._monitor_thread
                 try:
                     try:
-                        w._bind_checkpoint_directory(candidate)
+                        d._bind_checkpoint_directory(candidate)
                     except OSError:
                         pass
                     else:
@@ -1132,15 +1133,15 @@ def test_concrete_directory_session_ownership(tmp_path, mode):
                 contexts.append(directory)
                 if mode == "binding":
                     try:
-                        w._forget_checkpoint_directory(directory)
+                        d._forget_checkpoint_directory(directory)
                     except OSError:
                         pass
                     else:
                         raise AssertionError("active directory was forgotten")
-                    assert any(item is directory for item in w._directories)
+                    assert any(item is directory for item in d.session._directories)
             if mode == "binding":
                 contexts.pop().__exit__(None, None, None)
-                assert len(w._directories) == 1  # Closed contexts are released.
+                assert len(d.session._directories) == 1  # Closed contexts are released.
             if mode == "parent-raise":
                 raise ValueError("service failure")
             return 42

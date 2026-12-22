@@ -19,12 +19,9 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from sys import modules
 
+from github_repo_auditor import checkpoint_session as session
 from github_repo_auditor import linux_publication_mount
-from github_repo_auditor.checkpoint_worker import (
-    _bind_checkpoint_directory,
-    _forget_checkpoint_directory,
-    _require_checkpoint_worker,
-)
+from github_repo_auditor.checkpoint_session import _require_checkpoint_worker
 from github_repo_auditor.replacement_metadata import require_ownership_mount
 from github_repo_auditor.report_exports import _trusted_directory
 
@@ -393,6 +390,48 @@ class _CheckpointDirectory:
         finally:
             self._descriptor = None
             self._context = None
+
+
+# Hold concrete directory contexts until their disposal is proven. No caller
+# supplied callbacks participate in worker teardown.
+
+
+def _bind_checkpoint_directory(directory: object) -> None:
+    if type(directory) is not _CheckpointDirectory:
+        raise OSError("Invalid checkpoint directory.")
+    _require_checkpoint_worker()
+    if any(item is directory for item in session._directories):
+        raise OSError("Checkpoint directory is already bound.")
+    session._directories.append(directory)
+
+
+def _forget_checkpoint_directory(directory: object) -> None:
+    if type(directory) is not _CheckpointDirectory:
+        raise OSError("Invalid checkpoint directory.")
+    _require_checkpoint_worker()
+    if (
+        directory._owner != _owner()
+        or directory._context is not None
+        or directory._descriptor is not None
+        or directory._locked
+        or directory._disposal_uncertain
+        or directory._verification_uncertain
+    ):
+        raise OSError("Checkpoint directory disposal is not confirmed.")
+    for index, item in enumerate(session._directories):
+        if item is directory:
+            del session._directories[index]
+            return
+    raise OSError("Checkpoint directory is not bound.")
+
+
+def _dispose_checkpoint_directories() -> None:
+    # Only concrete, already-held contexts are registered. ExitStack attempts
+    # every revocation even when one fails. The worker exits 74 on failure.
+    with ExitStack() as disposal:
+        for directory in session._directories:
+            disposal.callback(_CheckpointDirectory._revoke, directory)
+    session._directories.clear()
 
 
 def _open_checkpoint_directory(

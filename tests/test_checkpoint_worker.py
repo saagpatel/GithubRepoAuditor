@@ -89,7 +89,7 @@ def test_preloaded_adapters_cannot_enter_service(tmp_path, adapter):
             assert "preloaded" in str(exc)
         else:
             raise AssertionError("preloaded launch adapter admitted")
-        assert not worker._active and worker._admission.locked()
+        assert not worker.session._active and worker._admission.locked()
         """,
         adapter,
     )
@@ -536,7 +536,9 @@ def test_stalled_stop_wait_reaches_real_bounded_join(tmp_path):
     assert (tmp_path / "stop-signaled").read_text() == "yes"
 
 
-@pytest.mark.parametrize("assignment", ["_parent_pid = None", "_active = False"])
+@pytest.mark.parametrize(
+    "assignment", ["session._parent_pid = None", "session._active = False"]
+)
 @requires_supported_worker
 def test_interrupted_revocation_exits_74(tmp_path, assignment):
     result = _run(
@@ -681,7 +683,7 @@ def test_preloaded_forbidden_module_rejects_admission(tmp_path, module):
             assert "preloaded" in str(exc)
         else:
             raise AssertionError("preloaded module admitted")
-        assert worker._worker_pid == os.getpid()
+        assert worker.session._worker_pid == os.getpid()
     """,
         module,
     )
@@ -712,7 +714,7 @@ def test_import_during_guard_installation_cannot_escape_admission(tmp_path):
             assert "preloaded" in str(exc)
         else:
             raise AssertionError("worker accepted an import during admission")
-        assert attempts == [sys.modules["pty"].fork] and not worker._active
+        assert attempts == [sys.modules["pty"].fork] and not worker.session._active
         """,
     )
     assert result.returncode == 0, result.stderr
@@ -783,7 +785,9 @@ def test_worker_rejects_no_site_before_service(tmp_path):
     )
     script = textwrap.dedent("""
         import importlib.util, os, sys
+        from pathlib import Path
         assert sys.flags.isolated and sys.flags.no_site
+        sys.path.insert(0, str(Path(sys.argv[1]).parents[1]))
         spec = importlib.util.spec_from_file_location("reviewed_worker", sys.argv[1])
         worker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(worker)
@@ -954,7 +958,7 @@ def test_unsupported_interpreter_rejects_admission(tmp_path):
         try:
             worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
         except OSError:
-            assert worker._worker_pid is None
+            assert worker.session._worker_pid is None
         else:
             raise AssertionError("unsupported interpreter admitted")
     """,
@@ -981,7 +985,7 @@ def test_worker_rejects_disabled_gil_before_admission(tmp_path):
         try:
             worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
         except OSError:
-            assert worker._worker_pid is None
+            assert worker.session._worker_pid is None
         else:
             raise AssertionError("free-threaded runtime admitted")
     """,
