@@ -6,6 +6,7 @@ import json
 
 from github_repo_auditor.analyst_views import (
     audit_memberships,
+    collection_aliases,
     collection_member_identity,
     resolve_collection_member,
 )
@@ -307,9 +308,10 @@ def build_core_hidden_rows(
                 ]
             )
 
+    aliases = collection_aliases(data)
     for collection_name, collection_data in data.get("collections", {}).items():
         for rank_index, repo_data in enumerate(collection_data.get("repos", []), 1):
-            audit = resolve_collection_member(data, repo_data)
+            audit = resolve_collection_member(aliases, repo_data)
             declared = collection_member_identity(repo_data)
             if audit is not None:
                 metadata = audit.get("metadata") or {}

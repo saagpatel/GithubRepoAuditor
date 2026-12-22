@@ -25,14 +25,19 @@ def _normalize_profile_name(report_data: dict, profile_name: str | None) -> str:
 
 
 def collection_membership_map(report_data: dict) -> dict[str, list[str]]:
-    memberships: dict[str, list[str]] = {}
-    for collection_name, collection_data in report_data.get("collections", {}).items():
-        for repo_data in collection_data.get("repos", []):
-            repo_name = (
-                repo_data["name"] if isinstance(repo_data, dict) else str(repo_data)
-            )
-            memberships.setdefault(repo_name, []).append(collection_name)
-    return memberships
+    """Map only unambiguous short names for the legacy report diff."""
+    memberships = audit_memberships(report_data)
+    aliases = collection_aliases(report_data)
+    result = {}
+    for audit in report_data.get("audits", []):
+        name = (audit.get("metadata") or {}).get("name")
+        if (
+            isinstance(name, str)
+            and aliases.get(name.casefold()) is audit
+            and id(audit) in memberships
+        ):
+            result[name] = memberships[id(audit)]
+    return result
 
 
 def collection_member_identity(member: object) -> str | None:
@@ -56,31 +61,35 @@ def collection_member_identity(member: object) -> str | None:
     return member if isinstance(member, str) and member else None
 
 
-def resolve_collection_member(report_data: dict, member: object) -> dict | None:
-    """Return an audit only when the member identifies exactly one audit."""
+def collection_aliases(report_data: dict) -> dict[str, dict | None]:
+    """Index only unique audit aliases. Ambiguous aliases resolve to no audit."""
+    aliases: dict[str, dict | None] = {}
+    for audit in report_data.get("audits", []):
+        metadata = audit.get("metadata") or {}
+        names = {
+            name.casefold()
+            for name in (metadata.get("name"), metadata.get("full_name"))
+            if isinstance(name, str) and name
+        }
+        for name in names:
+            aliases[name] = None if name in aliases else audit
+    return aliases
+
+
+def resolve_collection_member(
+    aliases: dict[str, dict | None], member: object
+) -> dict | None:
     name = collection_member_identity(member)
-    if name is None:
-        return None
-    matches = [
-        audit
-        for audit in report_data.get("audits", [])
-        if any(
-            isinstance(alias, str) and alias.casefold() == name.casefold()
-            for alias in (
-                (audit.get("metadata") or {}).get("name"),
-                (audit.get("metadata") or {}).get("full_name"),
-            )
-        )
-    ]
-    return matches[0] if len(matches) == 1 else None
+    return aliases.get(name.casefold()) if name else None
 
 
 def audit_memberships(report_data: dict) -> dict[int, list[str]]:
     """Resolve collection members only when a single audit owns the alias."""
+    aliases = collection_aliases(report_data)
     memberships: dict[int, list[str]] = defaultdict(list)
     for collection, data in report_data.get("collections", {}).items():
         for member in data.get("repos", []):
-            audit = resolve_collection_member(report_data, member)
+            audit = resolve_collection_member(aliases, member)
             if audit is not None and collection not in memberships[id(audit)]:
                 memberships[id(audit)].append(collection)
     return memberships
@@ -183,18 +192,27 @@ def build_profile_leaderboard(
 
 
 def summarize_collection_views(report_data: dict) -> list[dict]:
+    aliases = collection_aliases(report_data)
     summary = []
     for collection_name, collection_data in report_data.get("collections", {}).items():
-        repos = collection_data.get("repos", [])
+        repos: dict[int, str] = {}
+        for member in collection_data.get("repos", []):
+            audit = resolve_collection_member(aliases, member)
+            if audit is None:
+                continue
+            metadata = audit.get("metadata") or {}
+            short = metadata.get("name")
+            if isinstance(short, str) and aliases.get(short.casefold()) is audit:
+                label = short
+            else:
+                label = metadata["full_name"]
+            repos[id(audit)] = label
         summary.append(
             {
                 "name": collection_name,
                 "count": len(repos),
                 "description": collection_data.get("description", ""),
-                "repos": [
-                    repo_data["name"] if isinstance(repo_data, dict) else str(repo_data)
-                    for repo_data in repos[:5]
-                ],
+                "repos": list(repos.values())[:5],
             }
         )
     return summary

@@ -84,3 +84,44 @@ def test_dashboard_filter_matches_exact_membership():
     assert visible[0] == sorted(row["name"] for row in parsed.rows)
     for option, matches in zip(parsed.options[1:], visible[1:], strict=True):
         assert matches == [f"repo{names.index(option)}"]
+
+
+def test_summary_and_filter_agree_on_distinct_verified_members():
+    report = {
+        "audits": [
+            {"metadata": {"name": "service", "full_name": f"{owner}/service"}}
+            for owner in ["alpha", "beta"]
+        ],
+        "collections": {
+            "ops": {
+                "repos": [
+                    {"full_name": "beta/service"},
+                    "BETA/SERVICE",
+                    "service",
+                    {"name": "service", "full_name": "outside/service"},
+                ]
+            }
+        },
+    }
+    context = build_analyst_context(report, collection_name="ops")
+    (summary,) = context["collection_summary"]
+    assert summary["count"] == len(context["ranked_audits"]) == 1
+    assert summary["repos"] == ["beta/service"]
+    assert context["ranked_audits"][0]["audit"] is report["audits"][1]
+
+
+def test_diff_membership_uses_only_verified_short_names():
+    from github_repo_auditor.analyst_views import collection_membership_map
+
+    report = {
+        "audits": [{"metadata": {"name": "service", "full_name": "alpha/service"}}],
+        "collections": {
+            "ops": {"repos": [{"full_name": "ALPHA/SERVICE"}, "service"]},
+            "other": {"repos": [{"name": "service", "full_name": "beta/service"}]},
+        },
+    }
+    assert collection_membership_map(report) == {"service": ["ops"]}
+    report["audits"].append(
+        {"metadata": {"name": "service", "full_name": "beta/service"}}
+    )
+    assert collection_membership_map(report) == {}
