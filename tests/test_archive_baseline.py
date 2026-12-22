@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -211,7 +212,7 @@ def test_targeted_entrypoint_rejects_link_before_analyzer(
     monkeypatch.setattr(
         run_audit, "_analyze_repos", lambda *a, **k: pytest.fail("cache opened")
     )
-    with pytest.raises(ValueError, match="baseline aliases"):
+    with pytest.raises(ValueError, match="Merge input aliases"):
         run_audit._run_targeted_audit(
             args,
             None,
@@ -509,6 +510,154 @@ def test_full_audit_crossing_midnight_keeps_selected_baseline(
     assert diff["average_score_delta"] == 0.6
     assert baseline.read_bytes() == original
     assert len(list(history.glob("comparison-archive-*/" + baseline.name))) == 1
+
+
+@pytest.mark.parametrize("link", ["hardlink_to", "symlink_to"])
+def test_targeted_separate_diff_protects_linked_merge_input(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs, link
+):
+    current, comparison = comparison_files(tmp_path, sample_metadata)
+    original = tmp_path / "older-archive.json"
+    original.write_bytes(current.read_bytes())
+    current.unlink()
+    getattr(current, link)(original)
+    before = original.read_bytes()
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--repos",
+            sample_metadata.name,
+            "--diff",
+            str(comparison),
+        ]
+    )
+    monkeypatch.setattr(
+        run_audit, "_ensure_partial_run_baseline_compatible", lambda *a: True
+    )
+    monkeypatch.setattr(
+        run_audit, "_analyze_repos", lambda *a, **k: pytest.fail("analysis started")
+    )
+    with pytest.raises(ValueError, match="Merge input aliases"):
+        run_audit._run_targeted_audit(
+            args,
+            None,
+            current.parent,
+            all_repos=[sample_metadata],
+            errors=[],
+            custom_weights=None,
+            scoring_profile_name="baseline",
+        )
+    assert original.read_bytes() == before
+
+
+def test_resolved_warehouse_sidecar_is_protected(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    store = tmp_path / "store"
+    store.mkdir()
+    (current.parent / "portfolio-warehouse.db").symlink_to(store / "audit.db")
+    (store / "audit.db-journal").hardlink_to(baseline)
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--repos",
+            sample_metadata.name,
+            "--diff",
+            str(baseline),
+        ]
+    )
+    monkeypatch.setattr(
+        run_audit, "_ensure_partial_run_baseline_compatible", lambda *a: True
+    )
+    monkeypatch.setattr(
+        run_audit, "_analyze_repos", lambda *a, **k: pytest.fail("analysis started")
+    )
+    before = baseline.read_bytes()
+    with pytest.raises(ValueError, match="warehouse"):
+        run_audit._run_targeted_audit(
+            args,
+            None,
+            current.parent,
+            all_repos=[sample_metadata],
+            errors=[],
+            custom_weights=None,
+            scoring_profile_name="baseline",
+        )
+    assert baseline.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "kind", ["missing", "json", "shape", "encoding", "broken-link", "nan"]
+)
+def test_invalid_comparison_stops_before_analysis_and_writeback(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs, kind
+):
+    current, _ = comparison_files(tmp_path, sample_metadata)
+    invalid = tmp_path / "invalid.json"
+    if kind == "json":
+        invalid.write_text("{")
+    elif kind == "shape":
+        invalid.write_text('{"audits": [], "average_score": "bad"}')
+    elif kind == "encoding":
+        invalid.write_bytes(b"\xff\xfe")
+    elif kind == "broken-link":
+        invalid.symlink_to(tmp_path / "missing-target")
+    elif kind == "nan":
+        invalid.write_text('{"audits": [], "average_score": NaN}')
+    original = current.read_bytes()
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--output-dir",
+            str(current.parent),
+            "--no-cache",
+            "--preflight-mode",
+            "off",
+            "--diff",
+            str(invalid),
+        ]
+    )
+    monkeypatch.setattr(
+        run_audit, "_fetch_repo_metadata", lambda *a: ([sample_metadata], [])
+    )
+    monkeypatch.setattr(run_audit, "_print_filter_summary", lambda *a: None)
+    monkeypatch.setattr(run_audit, "GitHubClient", lambda **k: None)
+    monkeypatch.setattr(
+        run_audit, "_analyze_repos", lambda *a, **k: pytest.fail("analysis started")
+    )
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    with pytest.raises(ValueError, match="Invalid audit report input"):
+        run_audit._run_main_audit_cycle(args, None)
+    assert current.read_bytes() == original
+
+
+def test_comparison_uses_the_single_validated_read(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    original_read = Path.read_text
+    reads = []
+
+    def read_once(path, *args, **kwargs):
+        if path == baseline:
+            reads.append(path)
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_once)
+    monkeypatch.setattr(
+        "github_repo_auditor.intervention_ledger.load_repo_score_history",
+        lambda *a, **k: {},
+    )
+    args = cli.build_parser().parse_args(["testuser", "--diff", str(baseline)])
+    run_audit._write_report_outputs(
+        report_from_dict(json.loads(current.read_text())), args, current.parent
+    )
+    assert reads == [baseline]
+    diff = json.loads(next(current.parent.glob("audit-diff-*.json")).read_text())
+    assert diff["average_score_delta"] == 0.6
 
 
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])

@@ -71,6 +71,19 @@ def diff_reports(
     """Compare two audit-report JSON files and produce a diff."""
     prev = json.loads(previous_path.read_text())
     curr = json.loads(current_path.read_text())
+    return diff_report_data(
+        prev, curr, portfolio_profile=portfolio_profile, collection_name=collection_name
+    )
+
+
+def diff_report_data(
+    prev: dict,
+    curr: dict,
+    *,
+    portfolio_profile: str = "default",
+    collection_name: str | None = None,
+) -> AuditDiff:
+    """Compare already loaded report data."""
 
     prev_map = {a["metadata"]["name"]: a for a in prev["audits"]}
     curr_map = {a["metadata"]["name"]: a for a in curr["audits"]}
