@@ -6,6 +6,7 @@ import shutil
 import stat
 from pathlib import Path
 
+from github_repo_auditor.history_lock import history_directory_lock
 from github_repo_auditor.output_file_safety import (
     open_existing_output_file,
     open_output_file,
@@ -26,6 +27,13 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
     if ":" in name or name.rstrip(" .").casefold() == "index.json":
         raise ValueError("Report name conflicts with history index or is not portable")
     history_dir.mkdir(parents=True, exist_ok=True)
+    # Coordinate the complete index read/modify/write among cooperating CLI runs.
+    with history_directory_lock(history_dir):
+        return _archive_report_locked(report_path, history_dir)
+
+
+def _archive_report_locked(report_path: Path, history_dir: Path) -> Path:
+    name = report_path.name
     dest = history_dir / name
     index_path = history_dir / "index.json"
     validate_output_file(dest)
@@ -46,7 +54,7 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
             pass
         # Validate and serialize before opening either destination for writing.
         report_payload = source.read()
-        data = _decode_history_report(report_payload)
+        data = _decode_archive_payload(report_payload)
         index_payload = _index_payload(dest, history_dir, data)
         with open_output_file(dest, protected_file=source_info) as output:
             output.write(report_payload)
@@ -114,7 +122,10 @@ def _validate_history_report(data: object) -> dict:
 
     if not number(data.get("average_score")):
         raise ValueError("Invalid history report score")
-    if type(data.get("repos_audited", 0)) is not int:
+    if (
+        type(data.get("repos_audited", 0)) is not int
+        or data.get("repos_audited", 0) < 0
+    ):
         raise ValueError("Invalid history report count")
     if not isinstance(data.get("tier_distribution", {}), dict):
         raise ValueError("Invalid history report tiers")
@@ -154,6 +165,8 @@ def _validate_history_report(data: object) -> dict:
     audits = data.get("audits")
     if not isinstance(audits, list):
         raise ValueError("Invalid history report audits")
+    if "repos_audited" in data and data["repos_audited"] != len(audits):
+        raise ValueError("Incomplete history report audits")
     for audit in audits:
         if not isinstance(audit, dict):
             raise ValueError("Invalid history audit")
@@ -203,6 +216,15 @@ def _decode_history_report(payload: bytes) -> dict:
     return _validate_history_report(json.loads(payload.decode("utf-8")))
 
 
+def _decode_archive_payload(payload: bytes) -> dict:
+    data = json.loads(payload.decode("utf-8"))
+    # Some historical producers saved portfolio measurements with no rows,
+    # including an empty audits list. Archive these as summaries only.
+    if isinstance(data, dict) and ("audits" not in data or data["audits"] == []):
+        return _validate_portfolio_summary(data)
+    return _validate_history_report(data)
+
+
 def _read_history_report(path: Path) -> dict:
     with open_existing_output_file(path) as source:
         return _decode_history_report(source.read())
@@ -217,6 +239,10 @@ def _read_language_snapshot(path: Path) -> dict:
     rows = data["audits"]
     if not isinstance(rows, list):
         raise ValueError("Missing language observations")
+    if "repos_audited" in data and (
+        type(data["repos_audited"]) is not int or data["repos_audited"] != len(rows)
+    ):
+        raise ValueError("Incomplete language observations")
     if not rows:
         # A complete empty report is a measured zero, unlike an empty fragment.
         return _validate_history_report(data)
@@ -232,8 +258,42 @@ def _read_language_snapshot(path: Path) -> dict:
     return data
 
 
+def _read_trend_snapshot(path: Path) -> dict:
+    """Read portfolio measurements even when legacy reports have no audit rows."""
+    with open_existing_output_file(path) as source:
+        data = json.loads(source.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Invalid portfolio summary")
+    if "audits" in data and data["audits"] != []:
+        return _validate_history_report(data)
+    return _validate_portfolio_summary(data)
+
+
+def _validate_portfolio_summary(data: dict) -> dict:
+    json.dumps(data, allow_nan=False)
+    if (
+        not isinstance(data.get("generated_at"), str)
+        or not data["generated_at"]
+        or type(data.get("average_score")) not in (int, float)
+        or abs(data["average_score"]) > (1 << 53) - 1
+        or type(data.get("repos_audited")) is not int
+        or data["repos_audited"] < 0
+        or not isinstance(data.get("tier_distribution", {}), dict)
+        or any(
+            type(v) is not int or v < 0
+            for v in data.get("tier_distribution", {}).values()
+        )
+    ):
+        raise ValueError("Invalid portfolio summary")
+    return data
+
+
 def _history_reports(
-    history_dir: Path, limit: int | None = None, *, language_only: bool = False
+    history_dir: Path,
+    limit: int | None = None,
+    *,
+    language_only: bool = False,
+    trend_only: bool = False,
 ):
     """Yield valid history newest first, reading only as many reports as needed."""
     if limit is not None and limit <= 0:
@@ -250,11 +310,14 @@ def _history_reports(
     count = 0
     for _, path in candidates:
         try:
-            data = (
-                _read_language_snapshot(path)
+            reader = (
+                _read_language_snapshot
                 if language_only
-                else _read_history_report(path)
+                else _read_trend_snapshot
+                if trend_only
+                else _read_history_report
             )
+            data = reader(path)
         except (OSError, ValueError, TypeError, RecursionError):
             continue
         yield path, data
@@ -310,7 +373,7 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
     Returns list of {date, average_score, tier_distribution, top_repos: {name: score}}.
     """
     trends: list[dict] = []
-    for _, data in _history_reports(history_dir, max_runs):
+    for _, data in _history_reports(history_dir, max_runs, trend_only=True):
         top_repos = {
             audit["metadata"]["name"]: audit["overall_score"]
             for audit in sorted(

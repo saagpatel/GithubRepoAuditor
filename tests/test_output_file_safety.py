@@ -300,7 +300,7 @@ def test_invalid_report_metadata_is_preserved_and_skipped(tmp_path, contents):
     # Old malformed archives can already exist and must not become evidence.
     archive.write_text(contents)
     other = history / "audit-report-valid.json"
-    other.write_text(json.dumps(_history_report()))
+    other.write_text(json.dumps(_history_report(0)))
     assert find_previous("current.json", history) == other
     assert len(load_trend_data(history)) == 1
     assert load_repo_score_history(history) == {}
@@ -352,7 +352,7 @@ def test_windows_archive_times_use_checked_handle_and_preserve_order(
     older = tmp_path / "audit-report-older.json"
     newer = tmp_path / "audit-report-newer.json"
     for path, timestamp in ((older, 1_700_000_000), (newer, 1_710_000_000)):
-        path.write_text(json.dumps(_history_report()))
+        path.write_text(json.dumps(_history_report(0)))
         os.utime(path, (timestamp, timestamp))
     new_archive = archive_report(newer, directory)
     old_archive = archive_report(older, directory)
@@ -386,8 +386,8 @@ def test_previous_skips_reports_with_invalid_comparison_fields(tmp_path):
     directory.mkdir()
     good = directory / "audit-report-good.json"
     bad = directory / "audit-report-bad.json"
-    good.write_text(json.dumps(_history_report()))
-    malformed = _history_report()
+    good.write_text(json.dumps(_history_report(0)))
+    malformed = _history_report(1)
     malformed["audits"] = [
         {
             "metadata": {"name": "repo", "full_name": "owner/repo"},
@@ -469,7 +469,7 @@ def test_history_excludes_incompatible_text_before_comparison(tmp_path, encoding
 
     history = tmp_path / "history"
     source = tmp_path / "audit-report-older.json"
-    text = json.dumps(_history_report())
+    text = json.dumps(_history_report(0))
     source.write_text(text, encoding="utf-8")
     valid = archive_report(source, history)
     original_index = (history / "index.json").read_bytes()

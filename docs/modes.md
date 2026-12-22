@@ -332,3 +332,15 @@ Key flags:
 | `--port PORT` | `8080` | Port to listen on |
 | `--host HOST` | `127.0.0.1` | Interface to bind |
 | `--output-dir DIR` | `./output` | Directory where audit output lives |
+
+## History archive coordination
+
+CLI archive writers coordinate the report and index update within each history
+directory. POSIX uses a directory lock and Windows uses a mutex keyed to the
+checked directory identity. This coordinates cooperating CLI processes on the
+same machine. It does not provide an atomic transaction across files or
+directories, or protect against other programs editing the history. If a
+process stops during an update, inspect the preserved report and index before
+retrying. Legacy portfolio summaries remain available to trends, while row
+comparisons and language observations require complete rows when a count is
+provided.

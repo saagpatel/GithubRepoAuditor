@@ -1,6 +1,11 @@
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event, current_thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -91,6 +96,7 @@ def test_history_preserves_run_and_duplicate_row_order(tmp_path):
     write_run(tmp_path, "excluded", report(9, language="Go"), 50)
     first = report(1)
     first["audits"].append(report(3)["audits"][0])
+    first["repos_audited"] = 2
     write_run(tmp_path, "first", first, 100)
     write_run(tmp_path, "second", report(2), 200)
     assert load_repo_score_history(tmp_path, 2)["café"] == [1, 3, 2]
@@ -129,3 +135,172 @@ def test_overflowing_scores_cannot_become_comparison_evidence(tmp_path, value, f
     current = write_run(tmp_path, "current", report(0.75), 300)
     assert find_previous(current.name, tmp_path) == old
     assert "café" in format_diff_markdown(diff_reports(old, current))
+
+
+def test_incomplete_rows_are_not_comparison_or_language_evidence(tmp_path):
+    old = write_run(tmp_path, "old", report(language="Rust"), 100)
+    incomplete = report()
+    incomplete.update(repos_audited=2, audits=[])
+    write_run(tmp_path, "incomplete", incomplete, 200)
+    assert find_previous("current.json", tmp_path) == old
+    (trend,) = load_language_trends(tmp_path)
+    assert trend["repos_per_run"] == [1]
+
+
+def test_legacy_portfolio_summary_contributes_only_to_trends(tmp_path):
+    summary = {
+        "generated_at": "2026-01-01T00:00:00Z",
+        "average_score": 0.6,
+        "repos_audited": 3,
+        "tier_distribution": {"shipped": 3},
+    }
+    write_run(tmp_path, "summary", summary, 100)
+    assert load_trend_data(tmp_path) == [
+        {
+            "date": "2026-01-01",
+            "average_score": 0.6,
+            "repos_audited": 3,
+            "tier_distribution": {"shipped": 3},
+            "top_repos": {},
+        }
+    ]
+    assert find_previous("current.json", tmp_path) is None
+    assert load_language_trends(tmp_path) == []
+
+
+def test_overlapping_archives_preserve_both_index_entries(tmp_path, monkeypatch):
+    from github_repo_auditor import history
+
+    first = tmp_path / "audit-report-first.json"
+    second = tmp_path / "audit-report-second.json"
+    first.write_text(json.dumps(report()), encoding="utf-8")
+    second.write_text(json.dumps(report()), encoding="utf-8")
+    directory = tmp_path / "history"
+    first_in_index = Event()
+    second_attempted_lock = Event()
+    original_lock = history.history_directory_lock
+    original_index = history._index_payload
+
+    @contextmanager
+    def observed_lock(path):
+        if current_thread().name.endswith("_1"):
+            second_attempted_lock.set()
+        with original_lock(path):
+            yield
+
+    def paused_index(path, *args):
+        payload = original_index(path, *args)
+        if path.name == first.name:
+            first_in_index.set()
+            assert second_attempted_lock.wait(5)
+        return payload
+
+    monkeypatch.setattr(history, "history_directory_lock", observed_lock)
+    monkeypatch.setattr(history, "_index_payload", paused_index)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        a = executor.submit(history.archive_report, first, directory)
+        assert first_in_index.wait(5)
+        b = executor.submit(history.archive_report, second, directory)
+        a.result(timeout=10)
+        b.result(timeout=10)
+    index = json.loads((directory / "index.json").read_text(encoding="utf-8"))
+    assert {entry["filename"] for entry in index} == {first.name, second.name}
+    assert (directory / first.name).is_file()
+    assert (directory / second.name).is_file()
+
+
+def test_cli_writes_utf8_markdown_under_ascii_default(tmp_path, monkeypatch):
+    from github_repo_auditor.app import run_audit
+
+    old = write_run(tmp_path, "old", report(1), 100)
+    current = write_run(tmp_path, "current", report(2), 200)
+    original_read = Path.read_text
+    original_write = Path.write_text
+
+    def read(path, encoding=None, errors=None):
+        return original_read(path, encoding=encoding or "ascii", errors=errors)
+
+    def write(path, data, encoding=None, errors=None, newline=None):
+        return original_write(
+            path, data, encoding=encoding or "ascii", errors=errors, newline=newline
+        )
+
+    class ReachedOutput(Exception):
+        pass
+
+    def stop_after_diff(*args):
+        raise ReachedOutput
+
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(Path, "write_text", write)
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", lambda *args: None)
+    monkeypatch.setattr(run_audit, "_apply_governance_view_filter", lambda *args: None)
+    monkeypatch.setattr(run_audit, "_apply_portfolio_catalog", stop_after_diff)
+    args = SimpleNamespace(
+        governance_view="all", portfolio_profile="default", collection=None
+    )
+    cli_report = SimpleNamespace(
+        username="example", generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc)
+    )
+    with pytest.raises(ReachedOutput):
+        run_audit._write_report_outputs(
+            cli_report,
+            args,
+            tmp_path,
+            json_path=current,
+            write_json=False,
+            diff_source=old,
+        )
+    markdown = tmp_path / "audit-diff-example-2026-01-01.md"
+    assert "café" in markdown.read_bytes().decode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "attributes,index,wait_result,ok",
+    [
+        (0x10, 42, 0, True),
+        (0x10, 42, 0x80, True),
+        (0x410, 42, 0, False),
+        (0x10, 0, 0, False),
+        (0x10, 42, 0xFFFFFFFF, False),
+    ],
+)
+def test_windows_mutex_identity_and_failure_cleanup(
+    tmp_path, monkeypatch, attributes, index, wait_result, ok
+):
+    import ctypes
+
+    from github_repo_auditor.history_lock import _windows_history_lock
+
+    closed, names, released = [], [], []
+
+    def info(handle, pointer):
+        pointer._obj.attributes = attributes
+        pointer._obj.volume = 17
+        pointer._obj.index_low = index
+        return True
+
+    def mutex(security, initial, name):
+        names.append(name)
+        return 456
+
+    kernel = SimpleNamespace(
+        CreateFileW=lambda *args: 123,
+        GetFileInformationByHandle=info,
+        CloseHandle=lambda handle: closed.append(handle) or True,
+        CreateMutexW=mutex,
+        WaitForSingleObject=lambda *args: wait_result,
+        ReleaseMutex=lambda handle: released.append(handle) or True,
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: kernel, raising=False)
+    if ok:
+        with _windows_history_lock(tmp_path):
+            pass
+        assert released == [456]
+    else:
+        with pytest.raises((ValueError, OSError)), _windows_history_lock(tmp_path):
+            pytest.fail("Invalid lock acquired")
+        assert released == []
+    assert closed[-1] == 123
+    if names:
+        assert names == ["Global\\GithubRepoAuditorHistory-00000011-00000000-0000002a"]
