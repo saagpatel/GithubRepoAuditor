@@ -1048,6 +1048,41 @@ def _apply_ops_writeback(
     report.campaign_history = report.action_runs + historical_entries[:20]
 
 
+def _write_diff_outputs(
+    markdown_path: Path,
+    json_path: Path,
+    markdown: str,
+    diff_data: dict,
+    *,
+    inputs: tuple[Path, Path],
+) -> None:
+    from github_repo_auditor.output_file_safety import (
+        open_output_file,
+        validate_output_file,
+    )
+
+    # Serialize both payloads and check both destinations before truncating either.
+    payloads = (
+        markdown.encode("utf-8", errors="strict"),
+        json.dumps(diff_data, indent=2, ensure_ascii=False, allow_nan=False).encode(
+            "utf-8", errors="strict"
+        ),
+    )
+    paths = (markdown_path, json_path)
+    input_info = tuple(path.stat() for path in inputs)
+    for path in paths:
+        if not path.parent.is_dir():
+            raise ValueError(f"Missing comparison output directory: {path.parent}")
+        validate_output_file(path)
+        if path.exists() and any(os.path.samestat(path.stat(), info) for info in input_info):
+            raise ValueError(f"Comparison output aliases an input: {path}")
+    if markdown_path.exists() and json_path.exists() and markdown_path.samefile(json_path):
+        raise ValueError("Comparison outputs alias each other")
+    for path, payload in zip(paths, payloads, strict=True):
+        with open_output_file(path, protected_file=input_info[0]) as output:
+            output.write(payload)
+
+
 def _write_report_outputs(
     report: AuditReport,
     args,
@@ -1097,12 +1132,17 @@ def _write_report_outputs(
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.md"
         )
-        diff_md_path.write_text(format_diff_markdown(diff), encoding="utf-8")
         diff_json_path = (
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.json"
         )
-        diff_json_path.write_text(json.dumps(diff_dict, indent=2))
+        _write_diff_outputs(
+            diff_md_path,
+            diff_json_path,
+            format_diff_markdown(diff),
+            diff_dict,
+            inputs=(diff_source, json_path),
+        )
         print_info(
             f"Diff: {len(diff.tier_changes)} tier changes, "
             f"{len([c for c in diff.score_changes if abs(c['delta']) > 0.05])} significant score changes"

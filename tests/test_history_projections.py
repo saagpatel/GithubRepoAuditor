@@ -285,6 +285,107 @@ def test_cli_writes_utf8_markdown_under_ascii_default(tmp_path, monkeypatch):
     assert "café" in markdown.read_bytes().decode("utf-8")
 
 
+def run_cli_diff(tmp_path, monkeypatch, previous, current):
+    from github_repo_auditor.app import run_audit
+
+    class ReachedOutput(Exception):
+        pass
+
+    def stop(*args):
+        raise ReachedOutput
+
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", lambda *args: None)
+    monkeypatch.setattr(run_audit, "_apply_governance_view_filter", lambda *args: None)
+    monkeypatch.setattr(run_audit, "_apply_portfolio_catalog", stop)
+    args = SimpleNamespace(governance_view="all", portfolio_profile="default", collection=None)
+    cli_report = SimpleNamespace(username="example", generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    with pytest.raises(ReachedOutput):
+        run_audit._write_report_outputs(cli_report, args, tmp_path, json_path=current,
+                                        write_json=False, diff_source=previous)
+
+
+@pytest.mark.parametrize("extension", ["md", "json"])
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "hardlink", "directory", "fifo"])
+def test_cli_rejects_either_unsafe_comparison_output_before_writes(tmp_path, monkeypatch, extension, kind):
+    previous = write_run(tmp_path, "old", report(1), 100)
+    current = write_run(tmp_path, "current", report(2), 200)
+    paths = {ext: tmp_path / f"audit-diff-example-2026-01-01.{ext}" for ext in ("md", "json")}
+    unsafe = paths[extension]
+    companion = paths["json" if extension == "md" else "md"]
+    companion.write_bytes(b"original companion")
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"original victim")
+    if kind == "symlink":
+        unsafe.symlink_to(victim)
+    elif kind == "dangling":
+        unsafe.symlink_to(tmp_path / "absent")
+    elif kind == "hardlink":
+        os.link(victim, unsafe)
+    elif kind == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("Platform has no FIFOs")
+        os.mkfifo(unsafe)
+    else:
+        unsafe.mkdir()
+    with pytest.raises((ValueError, OSError)):
+        run_cli_diff(tmp_path, monkeypatch, previous, current)
+    assert companion.read_bytes() == b"original companion"
+    assert victim.read_bytes() == b"original victim"
+
+
+@pytest.mark.parametrize("input_kind", ["previous", "current"])
+def test_cli_comparison_cannot_overwrite_input(tmp_path, monkeypatch, input_kind):
+    previous = write_run(tmp_path, "old", report(1), 100)
+    current = write_run(tmp_path, "current", report(2), 200)
+    output_json = tmp_path / "audit-diff-example-2026-01-01.json"
+    source = previous if input_kind == "previous" else current
+    source.rename(output_json)
+    if input_kind == "previous":
+        previous = output_json
+    else:
+        current = output_json
+    original = output_json.read_bytes()
+    markdown = output_json.with_suffix(".md")
+    markdown.write_bytes(b"original companion")
+    with pytest.raises(ValueError, match="aliases an input"):
+        run_cli_diff(tmp_path, monkeypatch, previous, current)
+    assert output_json.read_bytes() == original
+    assert markdown.read_bytes() == b"original companion"
+
+
+def test_legacy_rows_supply_count_to_trends_and_index(tmp_path):
+    from github_repo_auditor.history import archive_report, load_history_index
+
+    legacy = report()
+    del legacy["repos_audited"]
+    source = write_run(tmp_path, "legacy", legacy, 100)
+    directory = tmp_path / "history"
+    archive_report(source, directory)
+    assert load_trend_data(directory)[0]["repos_audited"] == 1
+    assert load_history_index(directory)[0]["repos_audited"] == 1
+
+
+@pytest.mark.parametrize("location", ["name", "key", "value"])
+def test_invalid_unicode_history_is_skipped_before_cli_diff(tmp_path, monkeypatch, location):
+    old = write_run(tmp_path, "old", report(1), 100)
+    bad = report(1)
+    if location == "name":
+        bad["audits"][0]["metadata"]["name"] = "bad\ud800"
+    elif location == "key":
+        bad["extra"] = {"bad\ud800": "value"}
+    else:
+        bad["extra"] = ["bad\ud800"]
+    invalid = tmp_path / "audit-report-invalid.json"
+    invalid.write_text(json.dumps(bad), encoding="utf-8")
+    os.utime(invalid, (200, 200))
+    current = tmp_path / "current.json"
+    current.write_text(json.dumps(report(2)), encoding="utf-8")
+    assert find_previous(current.name, tmp_path) == old
+    run_cli_diff(tmp_path, monkeypatch, old, current)
+    markdown = tmp_path / "audit-diff-example-2026-01-01.md"
+    assert "café" in markdown.read_bytes().decode("utf-8")
+
+
 @pytest.mark.parametrize(
     "attributes,index,wait_result,ok",
     [

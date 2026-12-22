@@ -110,8 +110,8 @@ def _validate_history_report(data: object) -> dict:
     """Validate the fields consumed by history readers, including legacy reports."""
     if not isinstance(data, dict):
         raise ValueError("Invalid history report")
-    # Reject NaN and infinity even in nested metadata.
-    json.dumps(data, allow_nan=False)
+    # Check all decoded keys and values, including escaped surrogate sequences.
+    _validate_json_text(data)
     if not isinstance(data.get("generated_at"), str) or not data["generated_at"]:
         raise ValueError("Invalid history report date")
 
@@ -210,6 +210,14 @@ def _validate_history_report(data: object) -> dict:
     return data
 
 
+def _validate_json_text(data: object) -> None:
+    json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+
+
+def _audited_count(data: dict) -> int:
+    return data["repos_audited"] if "repos_audited" in data else len(data.get("audits", []))
+
+
 def _decode_history_report(payload: bytes) -> dict:
     # Match the text JSON consumed by the comparison reader. Binary json.loads
     # also accepts BOM-prefixed and UTF-16/32 input that cannot round-trip.
@@ -234,6 +242,7 @@ def _read_language_snapshot(path: Path) -> dict:
     """Read language observations independently of comparison report metadata."""
     with open_existing_output_file(path) as source:
         data = json.loads(source.read().decode("utf-8"))
+    _validate_json_text(data)
     if not isinstance(data, dict) or "audits" not in data:
         raise ValueError("Missing language observations")
     rows = data["audits"]
@@ -270,7 +279,7 @@ def _read_trend_snapshot(path: Path) -> dict:
 
 
 def _validate_portfolio_summary(data: dict) -> dict:
-    json.dumps(data, allow_nan=False)
+    _validate_json_text(data)
     if (
         not isinstance(data.get("generated_at"), str)
         or not data["generated_at"]
@@ -386,7 +395,7 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
             {
                 "date": data.get("generated_at", "")[:10],
                 "average_score": data.get("average_score", 0),
-                "repos_audited": data.get("repos_audited", 0),
+                "repos_audited": _audited_count(data),
                 "tier_distribution": data.get("tier_distribution", {}),
                 "top_repos": top_repos,
             }
@@ -548,7 +557,7 @@ def _index_payload(report_path: Path, history_dir: Path, data: dict) -> bytes:
     entry = {
         "filename": report_path.name,
         "generated_at": data.get("generated_at", ""),
-        "repos_audited": data.get("repos_audited", 0),
+        "repos_audited": _audited_count(data),
         "average_score": data.get("average_score", 0),
         "tier_distribution": data.get("tier_distribution", {}),
     }
