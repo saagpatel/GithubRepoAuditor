@@ -97,6 +97,8 @@ Fix:
 
 Targeted and incremental reruns depend on the full filtered portfolio baseline, both for merged outputs and for stable portfolio comparisons.
 
+The baseline also records effective GitHub SBOM generation authority and the dependency source. Changing either requires a full audit before targeted or incremental reuse. Older baselines without these settings remain readable, but require a full refresh for partial runs. Watch mode selects a full refresh when the settings differ. Saved progress with unknown or different SBOM settings also requires a full run without `--resume`; the progress file is preserved. The explicit CLI opt-in remains necessary for generation; offline and dry-run modes suppress it.
+
 ### Full audit appears stuck during analysis
 
 Symptoms:
