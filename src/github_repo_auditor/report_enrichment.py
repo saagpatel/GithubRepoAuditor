@@ -1043,7 +1043,7 @@ def build_weekly_review_pack(
     operator_summary = _mapping(data.get("operator_summary"))
     operator_queue = list(data.get("operator_queue") or [])
     portfolio_headline = operator_summary.get("headline") or (
-        f"Portfolio grade {data.get('portfolio_grade', 'F')} across {data.get('repos_audited', 0)} audited repos."
+        f"Portfolio grade {data.get('portfolio_grade', 'F')} across {display_report_count(data.get('repos_audited'))} audited repos."
     )
     repo_names: list[str] = []
     for item in operator_queue:
@@ -1090,9 +1090,7 @@ def build_weekly_review_pack(
         "suggested_reading_order": suggested_reading_order,
         "next_best_workflow_step": next_best_workflow_step,
         "portfolio_headline": str(portfolio_headline),
-        "run_change_summary": displayed_change_summary(
-            data, diff_data if diff_data is not None else data.get("diff_data")
-        ),
+        "run_change_summary": displayed_change_summary(data, diff_data),
         "queue_pressure_summary": build_queue_pressure_summary(data, diff_data),
         "trust_actionability_summary": build_trust_actionability_summary(data),
         "top_recommendation_summary": top_recommendation,
@@ -2768,8 +2766,17 @@ def display_score_delta(value: object) -> str:
     return "Unknown"
 
 
+def effective_comparison(data: dict, diff_data: dict | None) -> dict | None:
+    """Use an explicit comparison before an embedded one, then saved summaries."""
+    if diff_data is not None:
+        return diff_data
+    embedded = data.get("diff_data")
+    return embedded if isinstance(embedded, dict) else None
+
+
 def displayed_run_counts(data: dict, diff_data: dict | None) -> dict:
     """Prefer supplied evidence and distinguish first-run placeholders from counts."""
+    diff_data = effective_comparison(data, diff_data)
     saved = data.get("run_change_counts", {})
     if diff_data is None:
         if data.get("run_change_summary") == NO_BASELINE_SUMMARY:
@@ -2806,12 +2813,18 @@ def displayed_run_counts(data: dict, diff_data: dict | None) -> dict:
 
 
 def displayed_change_summary(data: dict, diff_data: dict | None) -> str:
+    diff_data = effective_comparison(data, diff_data)
     saved = data.get("run_change_summary")
-    if diff_data is None and isinstance(saved, str) and saved:
+    if (
+        diff_data is None
+        and isinstance(saved, str)
+        and saved
+        and saved != NO_BASELINE_SUMMARY
+    ):
         return saved
-    if not diff_data:
-        return NO_BASELINE_SUMMARY
     counts = displayed_run_counts(data, diff_data)
+    if diff_data is None and not counts:
+        return NO_BASELINE_SUMMARY
     keys = (
         "score_improvements",
         "score_regressions",

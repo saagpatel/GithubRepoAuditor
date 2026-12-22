@@ -1060,6 +1060,7 @@ def _write_report_outputs(
     archive: bool = True,
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
+    preserve_saved_comparison: bool = False,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1085,6 +1086,8 @@ def _write_report_outputs(
         diff_source = find_previous(json_path.name)
 
     diff_dict = None
+    if preserve_saved_comparison:
+        diff_dict = report.diff_data
     if diff_source:
         diff = diff_reports(
             diff_source,
@@ -1120,8 +1123,9 @@ def _write_report_outputs(
     report = _apply_portfolio_catalog(report, args)
     report = _apply_scorecards(report, args)
     report = _apply_operating_paths(report)
-    report.run_change_summary = build_run_change_summary(diff_dict)
-    report.run_change_counts = build_run_change_counts(diff_dict)
+    if diff_source or not preserve_saved_comparison:
+        report.run_change_summary = build_run_change_summary(diff_dict)
+        report.run_change_counts = build_run_change_counts(diff_dict)
     report_data = report.to_dict()
     if write_json:
         json_path = write_json_report(report, output_dir)
@@ -1696,6 +1700,7 @@ def _regenerate_outputs_from_latest_report(
         write_json=needs_fresh_json,
         archive=needs_fresh_json,
         save_fingerprint_data=False,
+        preserve_saved_comparison=True,
     )
     print(
         f"\n✓ Regenerated outputs from latest audit for {report.username}\n"

@@ -2157,3 +2157,65 @@ def test_partial_run_basis_survives_report_readback(sample_metadata):
     assert restored.to_dict()["grade"] == "B"
     assert restored.scored_dimensions == ["readme", "testing"]
     assert restored.scored_weight_sum == 0.30
+
+
+def test_regeneration_preserves_saved_comparison_from_json(
+    monkeypatch, tmp_path, sample_metadata
+):
+    from github_repo_auditor.report_enrichment import (
+        build_run_change_counts,
+        build_run_change_summary,
+    )
+    from github_repo_auditor.web_export import _render_html
+
+    monkeypatch.chdir(tmp_path)
+    data = _make_report_dict(sample_metadata)
+    comparison = {
+        "score_improvements": [{"name": "example"}],
+        "score_regressions": [],
+        "tier_changes": [],
+        "lens_deltas": {},
+        "average_score_delta": 0.0,
+    }
+    data["run_change_counts"] = build_run_change_counts(comparison)
+    data["run_change_summary"] = build_run_change_summary(comparison)
+    source = tmp_path / "audit-report-testuser-2026-03-29.json"
+    source.write_text(json.dumps(data))
+    captured = {}
+
+    def render(data, *_args, **kwargs):
+        captured["html"] = _render_html(
+            data, trend_data=[], diff_data=kwargs["diff_data"]
+        )
+        return {"html_path": tmp_path / "dashboard.html"}
+
+    monkeypatch.setattr("github_repo_auditor.web_export.export_html_dashboard", render)
+    monkeypatch.setattr(
+        "github_repo_auditor.excel_export.export_excel",
+        lambda *a, **k: tmp_path / "audit.xlsx",
+    )
+    monkeypatch.setattr(
+        run_audit, "write_pcc_export", lambda *a, **k: tmp_path / "pcc.json"
+    )
+    monkeypatch.setattr(
+        run_audit, "write_raw_metadata", lambda *a, **k: tmp_path / "raw.json"
+    )
+    monkeypatch.setattr("github_repo_auditor.history.load_trend_data", lambda: [])
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_repo_score_history", lambda: {}
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.warehouse.write_warehouse_snapshot",
+        lambda *a, **k: tmp_path / "warehouse.db",
+    )
+    run_audit._regenerate_outputs_from_latest_report(
+        _make_args(html=True),
+        tmp_path,
+        client=None,
+        existing_report_path=source,
+        existing_report_data=json.loads(source.read_text()),
+    )
+    markdown = next(tmp_path.glob("*.md")).read_text()
+    assert "1 meaningful improvements" in captured["html"]
+    assert "1 meaningful improvements" in markdown
+    assert json.loads(source.read_text()) == data

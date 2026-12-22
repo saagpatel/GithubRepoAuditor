@@ -54,6 +54,7 @@ from github_repo_auditor.report_enrichment import (
     build_risk_lookup,
     display_score_delta,
     displayed_run_counts,
+    effective_comparison,
     displayed_change_summary,
     build_score_explanation,
     build_top_recommendation_summary,
@@ -159,6 +160,7 @@ def _render_html(
     risk_lookup: dict[str, dict[str, str]] | None = None,
 ) -> str:
     """Build the complete HTML string."""
+    diff_data = effective_comparison(report_data, diff_data)
     if "operator_summary" in report_data and not isinstance(
         report_data["operator_summary"], dict
     ):
@@ -1178,7 +1180,12 @@ def _compare_section(diff_data: dict | None) -> str:
         return ""
 
     lens_rows = []
-    for lens_name, delta in diff_data.get("lens_deltas", {}).items():
+    lens_deltas = diff_data.get("lens_deltas")
+    for lens_name, delta in (
+        lens_deltas if isinstance(lens_deltas, dict) else {}
+    ).items():
+        if not isinstance(lens_name, str) or type(delta) not in (int, float):
+            continue
         lens_rows.append(
             f"<tr><td>{escape(lens_name)}</td><td class='num'>{delta:+.3f}</td></tr>"
         )
@@ -1197,7 +1204,7 @@ def _compare_section(diff_data: dict | None) -> str:
           <div class="meta-line"><strong>Average score delta:</strong> {display_score_delta(diff_data.get("average_score_delta"))}</div>
           <table class="compact-table">
             <thead><tr><th>Lens</th><th>Delta</th></tr></thead>
-            <tbody>{"".join(lens_rows) or "<tr><td colspan='2'>No lens comparisons were recorded.</td></tr>"}</tbody>
+            <tbody>{"".join(lens_rows) or ("<tr><td colspan='2'>No lens changes.</td></tr>" if lens_deltas == {} else "<tr><td colspan='2'>No lens comparisons were recorded.</td></tr>")}</tbody>
           </table>
         </div>
         <div class="panel">

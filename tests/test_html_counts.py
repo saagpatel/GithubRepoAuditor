@@ -302,3 +302,51 @@ def test_comparison_delta_is_measured_or_unknown(
     assert f"Average score delta:* {expected}" in markdown
     for output in (html, markdown):
         assert "No prior baseline" not in output
+
+
+def test_embedded_comparison_is_used_by_all_panels():
+    from github_repo_auditor.report_enrichment import build_weekly_review_pack
+
+    data = {
+        "audits": [],
+        "language_trends": [],
+        "operator_summary": {"headline": "Review"},
+        "run_change_summary": "Saved comparison",
+        "run_change_counts": {"score_improvements": 3},
+        "diff_data": {
+            "score_improvements": [{}],
+            "score_regressions": [],
+            "tier_changes": [],
+        },
+    }
+    assert (
+        "1 meaningful improvements"
+        in build_weekly_review_pack(data)["run_change_summary"]
+    )
+    html = _render_html(data, trend_data=[])
+    assert html.count("1 meaningful improvements") >= 3
+    assert "Saved comparison" not in html
+
+
+def test_counts_only_summary_and_headline_are_honest():
+    from github_repo_auditor.report_enrichment import displayed_change_summary
+
+    assert "incomplete change counts" in displayed_change_summary(
+        {"run_change_counts": {"score_improvements": 3}}, None
+    )
+    for count, label in [(None, "Unknown"), (0, "0")]:
+        data = {"audits": [], "language_trends": []}
+        if count is not None:
+            data["repos_audited"] = count
+        html = _render_html(data, trend_data=[])
+        assert f"{label} repos audited" in html
+        assert f"across {label} audited repos" in html
+
+
+def test_empty_lens_comparison_is_measured():
+    from github_repo_auditor.web_export import _compare_section
+
+    assert "No lens changes." in _compare_section({"lens_deltas": {}})
+    assert "No lens comparisons were recorded." in _compare_section(
+        {"repo_changes": []}
+    )

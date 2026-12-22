@@ -171,6 +171,11 @@ def report_from_dict(data: dict) -> AuditReport:
         review_targets=data.get("review_targets", []),
         review_history=data.get("review_history", []),
         watch_state=data.get("watch_state", {}),
+        diff_data=data.get("diff_data")
+        if isinstance(data.get("diff_data"), dict)
+        else None,
+        run_change_summary=data.get("run_change_summary", ""),
+        run_change_counts=data.get("run_change_counts", {}),
         operator_summary=data.get("operator_summary", {}),
         operator_queue=data.get("operator_queue", []),
         portfolio_catalog_summary=data.get("portfolio_catalog_summary", {}),
