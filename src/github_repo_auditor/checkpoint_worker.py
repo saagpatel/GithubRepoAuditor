@@ -19,6 +19,9 @@ from types import MethodType
 from typing import TypeVar
 
 _Result = TypeVar("_Result")
+# The first supported attempt consumes this interpreter, even if a signal
+# interrupts admission before the PID is recorded. It is never released.
+_admission = _thread.allocate_lock()
 _worker_pid: int | None = None
 _parent_pid: int | None = None
 _monitor_thread: threading.Thread | None = None
@@ -131,6 +134,20 @@ def _guard_multiprocessing() -> None:
         constructor.__init__ = denied
 
 
+class _Signal:
+    """One sender and one receiver. No condition lock precedes a deadline."""
+
+    def __init__(self) -> None:
+        self._gate = _thread.allocate_lock()
+        self._gate.acquire()
+
+    def signal(self) -> None:
+        self._gate.release()
+
+    def wait(self, timeout: float) -> bool:
+        return self._gate.acquire(timeout=timeout)
+
+
 def _launch_monitor(thread: threading.Thread) -> None:
     """Launch without Thread.start's unbounded bootstrap acknowledgement.
 
@@ -140,8 +157,12 @@ def _launch_monitor(thread: threading.Thread) -> None:
     """
     if not thread._initialized or thread._started.is_set():
         raise OSError("Invalid checkpoint monitor thread.")
-    with threading._active_limbo_lock:
+    if not threading._active_limbo_lock.acquire(False):
+        raise OSError("Checkpoint thread registry is busy.")
+    try:
         threading._limbo[thread] = thread
+    finally:
+        threading._active_limbo_lock.release()
     if hasattr(threading, "_start_joinable_thread"):
         if hasattr(thread, "_context") and thread._context is None:
             thread._context = contextvars.Context()
@@ -161,11 +182,21 @@ def _only_expected_threads(monitor: threading.Thread | None) -> bool:
     The low-level count excludes the main thread. Frame identities also cover
     Python thread states not created through the threading registry.
     """
+    # A stalled bootstrap or exit can hold this lock. Do not wait for it
+    # through active_count() or enumerate(), including during shutdown.
+    if not threading._active_limbo_lock.acquire(False):
+        return False
+    try:
+        if threading._limbo:
+            return False
+        active = threading._active.copy()
+    finally:
+        threading._active_limbo_lock.release()
     main = threading.main_thread()
     expected = {main} if monitor is None else {main, monitor}
     return (
         _thread._count() == len(expected) - 1
-        and set(threading.enumerate()) == expected
+        and active == {thread.ident: thread for thread in expected}
         and all(thread.ident is not None for thread in expected)
         and set(sys._current_frames()) == {thread.ident for thread in expected}
     )
@@ -201,17 +232,21 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         # Thread-state sampling and the launch handshake assume the GIL.
         or (hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled())
         or os.name != "posix"
-        or type(parent_pid) is not int
-        or parent_pid <= 1
-        or os.getppid() != parent_pid
-        or threading.current_thread() is not threading.main_thread()
-        or threading.active_count() != 1
-        or _worker_pid is not None
+        or not _admission.acquire(False)
     ):
         raise OSError("Checkpoint worker requires a fresh isolated child process.")
 
-    # Process guards are irreversible. A failed setup spends this interpreter.
     _worker_pid = os.getpid()
+    if (
+        type(parent_pid) is not int
+        or parent_pid <= 1
+        or os.getppid() != parent_pid
+        or threading.get_ident() != threading.main_thread().ident
+    ):
+        raise OSError("Checkpoint worker requires a fresh isolated child process.")
+    if not _only_expected_threads(None):
+        raise OSError("Checkpoint workers require a single Python thread.")
+
     installed = False
     monitor_launch_pending = False
 
@@ -246,15 +281,15 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     _guard_multiprocessing()
     if not _only_expected_threads(None):
         raise OSError("Checkpoint workers require a single Python thread.")
-    ready = threading.Event()
-    stop_monitor = threading.Event()
+    ready = _Signal()
+    stop_monitor = _Signal()
 
     def monitor_parent() -> None:
         finished = False
         try:
             if os.getppid() != parent_pid:
                 os._exit(74)
-            ready.set()
+            ready.signal()
             while not stop_monitor.wait(0.1):
                 if os.getppid() != parent_pid:
                     os._exit(74)
@@ -308,7 +343,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
                 os._exit(74)
             if _monitor_thread is None or not _monitor_thread.is_alive():
                 os._exit(74)
-            stop_monitor.set()
+            stop_monitor.signal()
             _monitor_thread.join(timeout=1)
             if (
                 _monitor_thread.is_alive()

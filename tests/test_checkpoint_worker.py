@@ -126,6 +126,75 @@ def test_failed_setup_spends_interpreter(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("failure", ["registered_thread", "wrong_parent"])
+@requires_supported_worker
+def test_refused_admission_spends_interpreter(tmp_path, failure):
+    result = _run(
+        tmp_path,
+        """
+        import os, sys, threading
+        from github_repo_auditor import checkpoint_worker as worker
+        parent = os.getppid()
+        release = threading.Event()
+        thread = None
+        if sys.argv[1] == "registered_thread":
+            thread = threading.Thread(target=release.wait)
+            thread.start()
+        try:
+            try:
+                worker._run_checkpoint_worker(
+                    lambda: os._exit(99),
+                    parent_pid=parent if thread is not None else parent + 1,
+                )
+            except OSError:
+                pass
+            else:
+                raise AssertionError("invalid admission accepted")
+        finally:
+            if thread is not None:
+                release.set()
+                thread.join(timeout=2)
+                assert not thread.is_alive()
+        try:
+            worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=parent)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("refused admission was retried")
+        """,
+        failure,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@requires_supported_worker
+def test_reentrant_admission_cannot_claim_session(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os
+        from github_repo_auditor import checkpoint_worker as worker
+        parent = os.getppid()
+        getpid = os.getpid
+        attempted = []
+        def reentrant_getpid():
+            if not attempted:
+                attempted.append(True)
+                try:
+                    worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=parent)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("reentrant admission accepted")
+            return getpid()
+        os.getpid = reentrant_getpid
+        assert worker._run_checkpoint_worker(lambda: 42, parent_pid=parent) == 42
+        assert attempted == [True]
+        """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @requires_supported_worker
 def test_worker_leaves_inherited_signal_state_untouched(tmp_path):
     result = _run(
@@ -349,29 +418,88 @@ def test_worker_rechecks_original_parent_before_exit(tmp_path, when):
     assert result.returncode == 74, result.stderr
 
 
-@pytest.mark.parametrize("failure", ["join", "join_timeout"])
 @requires_supported_worker
-def test_failed_teardown_exits_74(tmp_path, failure):
+def test_failed_teardown_exits_74(tmp_path):
     result = _run(
         tmp_path,
         """
-        import os, sys, threading
+        import os, threading
         from github_repo_auditor import checkpoint_worker as worker
         def serve():
-            if sys.argv[1] == "join":
-                def join(self, timeout=None):
-                    raise KeyboardInterrupt()
-                threading.Thread.join = join
-            else:
-                # Keep the monitor alive. Exercise the actual bounded join.
-                threading.Event.set = lambda self: None
+            def join(self, timeout=None):
+                raise KeyboardInterrupt()
+            threading.Thread.join = join
             return 42
         worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
         raise AssertionError("worker returned after failed teardown")
     """,
-        failure,
     )
     assert result.returncode == 74, result.stderr
+
+
+@requires_supported_worker
+def test_stalled_ready_notification_cannot_block_startup(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os, sys, threading, time
+        from pathlib import Path
+        from github_repo_auditor import checkpoint_worker as worker
+        marker = Path(sys.argv[1]) / "notification-stalled"
+        signal = worker._Signal.signal
+        def stalled(self):
+            if threading.current_thread() is not threading.main_thread():
+                # The main thread must time out without acquiring this lock.
+                with threading._active_limbo_lock:
+                    marker.write_text("yes")
+                    time.sleep(20)
+            return signal(self)
+        worker._Signal.signal = stalled
+        worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
+    """,
+        tmp_path,
+        timeout=6,
+    )
+    assert result.returncode == 74, result.stderr
+    assert (tmp_path / "notification-stalled").read_text() == "yes"
+
+
+@requires_supported_worker
+def test_stalled_stop_wait_reaches_real_bounded_join(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import _thread, os, sys, threading, time
+        from pathlib import Path
+        from github_repo_auditor import checkpoint_worker as worker
+        root = Path(sys.argv[1])
+        reached = _thread.allocate_lock()
+        reached.acquire()
+        wait = worker._Signal.wait
+        signal = worker._Signal.signal
+        def stalled(self, timeout):
+            if threading.current_thread() is not threading.main_thread():
+                # Leave the registry available so teardown reaches Thread.join.
+                (root / "wait-stalled").write_text("yes")
+                reached.release()
+                time.sleep(20)
+            return wait(self, timeout)
+        def notified(self):
+            if threading.current_thread() is threading.main_thread():
+                (root / "stop-signaled").write_text("yes")
+            return signal(self)
+        worker._Signal.wait = stalled
+        worker._Signal.signal = notified
+        def serve():
+            assert reached.acquire(timeout=2), "monitor did not reach stop wait"
+        worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+    """,
+        tmp_path,
+        timeout=6,
+    )
+    assert result.returncode == 74, result.stderr
+    assert (tmp_path / "wait-stalled").read_text() == "yes"
+    assert (tmp_path / "stop-signaled").read_text() == "yes"
 
 
 @pytest.mark.parametrize("assignment", ["_parent_pid = None", "_active = False"])
@@ -677,14 +805,22 @@ def test_late_launch_rejected_even_when_monitor_is_ready(tmp_path):
     result = _run(
         tmp_path,
         """
-        import inspect, os
+        import _thread, os, threading
         from types import SimpleNamespace
         from github_repo_auditor import checkpoint_worker as worker
         launch = worker._launch_monitor
+        signal = worker._Signal.signal
+        observed = _thread.allocate_lock()
+        observed.acquire()
+        def notified(self):
+            result = signal(self)
+            if threading.current_thread() is not threading.main_thread():
+                observed.release()
+            return result
+        worker._Signal.signal = notified
         def late_launch(thread):
-            ready = inspect.getclosurevars(thread._target).nonlocals["ready"]
             launch(thread)
-            assert ready.wait(2)
+            assert observed.acquire(timeout=2)
         worker._launch_monitor = late_launch
         times = iter((100.0, 102.0, 102.0))
         worker.time = SimpleNamespace(monotonic=lambda: next(times))
