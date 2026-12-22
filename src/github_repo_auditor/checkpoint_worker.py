@@ -89,12 +89,18 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         raise OSError("Cannot install checkpoint worker process guard.")
     _started = True
     _worker_pid, _parent_pid = os.getpid(), parent_pid
+    previous_mask = None
     try:
         signal.signal(signal.SIGALRM, check_parent)
+        # The launching thread may have blocked SIGALRM. The signal mask
+        # survives exec, even in a fresh interpreter. Only change the worker.
+        previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
         signal.setitimer(signal.ITIMER_REAL, 0.5, 0.5)
         _require_checkpoint_worker()
         return serve()
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
+        if previous_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
         _worker_pid = _parent_pid = None

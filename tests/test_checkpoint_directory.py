@@ -568,7 +568,10 @@ def test_directory_requires_worker(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(tmp_path):
+@pytest.mark.parametrize("blocked_alarm", [False, True])
+def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(
+    tmp_path, blocked_alarm
+):
     # The controller deliberately forks after the worker locks its directory.
     # Its child keeps the transport pipe open while the original parent exits.
     worker = textwrap.dedent("""
@@ -606,6 +609,9 @@ def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(tmp_path)
         import time
         from pathlib import Path
         root = Path(sys.argv[2])
+        if sys.argv[3] == "True":
+            import signal
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
         env = dict(os.environ, TEST_ROOT=str(root))
         worker = subprocess.Popen([sys.executable, "-I", "-B", "-c", sys.argv[1]],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -657,7 +663,16 @@ def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(tmp_path)
         os._exit(0)
     """)
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", controller, worker, str(tmp_path)],
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            controller,
+            worker,
+            str(tmp_path),
+            str(blocked_alarm),
+        ],
         capture_output=True,
         text=True,
         timeout=15,
