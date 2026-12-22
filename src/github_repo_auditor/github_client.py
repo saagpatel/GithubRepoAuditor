@@ -38,21 +38,24 @@ EXPECTED_TREE_UNAVAILABLE_STATUSES = {404, 409, 410, 451}
 EXPECTED_CONTENT_UNAVAILABLE_STATUSES = {404}
 
 
-def _scanner_alert_rank(row: dict) -> tuple[int, str]:
+def _code_alert_rank(row: dict) -> tuple[int, str, str]:
+    """Rank by the same urgency used by code-scanning recommendations."""
     rule = row["rule"]
     severity = (
         rule.get("security_severity_level") or rule.get("severity") or ""
     ).lower()
-    rank = {
-        "critical": 5,
-        "high": 4,
-        "error": 4,
-        "medium": 3,
-        "warning": 3,
-        "low": 3,
-        "note": 2,
-    }.get(severity, 1)
-    return rank, rule.get("id") or ""
+    rule_id = rule.get("id") or ""
+    if severity == "critical":
+        rank = 5
+    elif severity in {"high", "error"}:
+        rank = 3 if rule_id in _CONTEXTUAL_SCORECARD_HIGH_RULES else 4
+    elif severity in {"medium", "low", "warning"}:
+        rank = 2
+    elif severity == "note":
+        rank = 1
+    else:
+        rank = 0
+    return rank, severity, rule_id
 
 
 class GitHubClientError(Exception):
@@ -490,9 +493,9 @@ class GitHubClient:
                     number = row["number"]
                     if number in rows:
                         valid_page = False
-                        if scanner == "code-scanning" and _scanner_alert_rank(
+                        if scanner == "code-scanning" and _code_alert_rank(
                             row
-                        ) > _scanner_alert_rank(rows[number]):
+                        ) > _code_alert_rank(rows[number]):
                             rows[number] = row
                         identities[number] = (
                             identities[number] is True and identity is True

@@ -212,3 +212,19 @@ def test_scanner_transport_disallows_redirects(monkeypatch):
     assert result["available"] is False
     assert calls[0][1]["allow_redirects"] is False
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_alert_retains_actionable_high_in_both_orders(monkeypatch, reverse):
+    rows = [
+        alert(rule={"severity": "error", "id": "CodeReviewID"}),
+        alert(rule={"severity": "error", "id": "ActualRule"}),
+    ]
+    if reverse:
+        rows.reverse()
+    client = install(monkeypatch, "code_scanning", rows)
+    result = client.get_code_scanning_alert_count("owner", "repo")
+    assert result["complete"] is False
+    assert result["open_alerts"] is None
+    assert result["observed_alerts"] == result["actionable_high"] == 1
+    assert result["contextual_high"] == 0
