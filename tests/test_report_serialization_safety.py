@@ -401,8 +401,16 @@ def test_same_path_baseline_changed_during_enrichment_is_preserved(
         return current
 
     monkeypatch.setattr(run_audit, "_enrich_report_with_operator_state", enrich)
-    with pytest.raises(ValueError, match="input changed"):
-        run_audit._write_report_outputs(report, args, tmp_path, diff_source=path)
+    original = path.read_bytes()
+    try:
+        with pytest.raises(ValueError, match="input changed"):
+            run_audit._write_report_outputs(report, args, tmp_path, diff_source=path)
+    except PermissionError:
+        if os.name != "nt" or change != "replace":
+            raise
+        assert path.read_bytes() == original
+        assert not list(tmp_path.glob("audit-diff-*"))
+        return
     assert path.read_bytes() == replacement
     assert not list(tmp_path.glob("audit-diff-*"))
 
@@ -471,34 +479,43 @@ def test_unwritable_report_is_rejected_before_comparison_creation(
 
 
 def test_report_replaced_after_preflight_is_not_truncated(tmp_path, monkeypatch):
-    from github_repo_auditor import reporter
+    from github_repo_auditor import output_file_safety
 
     run_audit, args, _ = _isolate_cli(monkeypatch)
     report = make_report()
     destination = write_json_report(report, tmp_path)
     replacement = tmp_path / "replacement"
     replacement.write_bytes(b"independent report")
-    open_output = reporter.open_output_file
+    original = destination.read_bytes()
+    open_output = output_file_safety.open_output_file
 
     def replace_then_open(path, **kwargs):
         if path == destination:
             replacement.replace(destination)
         return open_output(path, **kwargs)
 
-    monkeypatch.setattr(reporter, "open_output_file", replace_then_open)
-    with pytest.raises(ValueError, match="report changed"):
-        run_audit._write_report_outputs(report, args, tmp_path, diff_source=destination)
+    monkeypatch.setattr(output_file_safety, "open_output_file", replace_then_open)
+    try:
+        with pytest.raises(ValueError, match="report changed"):
+            run_audit._write_report_outputs(
+                report, args, tmp_path, diff_source=destination
+            )
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        assert destination.read_bytes() == original
+        return
     assert destination.read_bytes() == b"independent report"
 
 
 def test_previously_absent_report_appears_during_comparison(tmp_path, monkeypatch):
-    from github_repo_auditor import reporter
+    from github_repo_auditor import output_file_safety
 
     run_audit, args, _ = _isolate_cli(monkeypatch)
     report = make_report()
     baseline = write_json_report(report, tmp_path / "history")
     destination = tmp_path / baseline.name
-    open_output = reporter.open_output_file
+    open_output = output_file_safety.open_output_file
 
     def create_then_open(path, **kwargs):
         if path == destination:
@@ -506,7 +523,25 @@ def test_previously_absent_report_appears_during_comparison(tmp_path, monkeypatc
                 stream.write(b"independent report")
         return open_output(path, **kwargs)
 
-    monkeypatch.setattr(reporter, "open_output_file", create_then_open)
+    monkeypatch.setattr(output_file_safety, "open_output_file", create_then_open)
     with pytest.raises(FileExistsError):
         run_audit._write_report_outputs(report, args, tmp_path, diff_source=baseline)
     assert destination.read_bytes() == b"independent report"
+    assert not list(tmp_path.glob("audit-diff-*"))
+
+
+def test_competing_report_created_during_enrichment_is_preserved(tmp_path, monkeypatch):
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    baseline = write_json_report(report, tmp_path / "history")
+    destination = tmp_path / baseline.name
+
+    def enrich(current, **kwargs):
+        destination.write_bytes(b"completed competing report")
+        return current
+
+    monkeypatch.setattr(run_audit, "_enrich_report_with_operator_state", enrich)
+    with pytest.raises(FileExistsError):
+        run_audit._write_report_outputs(report, args, tmp_path, diff_source=baseline)
+    assert destination.read_bytes() == b"completed competing report"
+    assert not list(tmp_path.glob("audit-diff-*"))

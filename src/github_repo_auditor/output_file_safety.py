@@ -52,6 +52,7 @@ def _windows_open(
     protected_file: os.stat_result | None = None,
     truncate: bool = True,
     require_new: bool = False,
+    require_existing: bool = False,
 ) -> Iterator[BinaryIO]:
     # Windows lacks dir_fd operations. Check identities before truncation and
     # reject reparse points. This does not pin the directory against renames.
@@ -59,6 +60,8 @@ def _windows_open(
     existing = _windows_existing(path)
     if require_new and existing is not None:
         raise FileExistsError(path)
+    if require_existing and existing is None:
+        raise FileNotFoundError(path)
     if existing is None and not write:
         raise FileNotFoundError(path)
     flags = os.O_WRONLY if write else os.O_RDONLY
@@ -150,6 +153,7 @@ def open_output_file(
     protected_file: os.stat_result | None = None,
     truncate: bool = True,
     require_new: bool = False,
+    require_existing: bool = False,
 ) -> Iterator[BinaryIO]:
     """Open a regular, singly linked output after checking its identity.
 
@@ -165,6 +169,7 @@ def open_output_file(
             protected_file=protected_file,
             truncate=truncate,
             require_new=require_new,
+            require_existing=require_existing,
         ) as stream:
             yield stream
         return
@@ -172,6 +177,8 @@ def open_output_file(
         existing = _existing_file(path, directory_fd)
         if require_new and existing is not None:
             raise FileExistsError(path)
+        if require_existing and existing is None:
+            raise FileNotFoundError(path)
         flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         if existing is None:
             flags |= os.O_CREAT | os.O_EXCL

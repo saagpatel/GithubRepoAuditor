@@ -11,7 +11,7 @@ import os
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -1071,55 +1071,36 @@ def _check_comparison_outputs(
         raise ValueError("Comparison outputs alias each other")
 
 
-@contextmanager
-def _hold_comparison_outputs(paths, inputs, snapshots):
-    from github_repo_auditor.output_file_safety import (
-        open_output_file,
-        validate_open_output_file,
-    )
+def _check_comparison_inputs(snapshots, published_report=None):
+    from github_repo_auditor.output_file_safety import same_file_snapshot
 
-    _check_comparison_outputs(paths, inputs)
-    original = snapshots
-    with ExitStack() as stack:
-        streams = {}
-        for index in sorted(range(2), key=lambda i: not paths[i].exists()):
-            streams[index] = stack.enter_context(
-                open_output_file(paths[index], truncate=False)
-            )
-        first = validate_open_output_file(
-            paths[0], streams[0], protected_files=tuple(info for _, info in original)
-        )
-        validate_open_output_file(
-            paths[1],
-            streams[1],
-            protected_files=(*(info for _, info in original), first),
-        )
-        yield streams, original
+    for path, info in snapshots:
+        if published_report is not None and _comparison_paths_alias(
+            path, published_report
+        ):
+            continue
+        if not same_file_snapshot(path.stat(), info):
+            raise ValueError("Comparison input changed before publication")
 
 
-def _check_held_comparison(
-    paths, inputs, held, published_report=None
-) -> tuple[os.stat_result, ...]:
+def _check_comparison_handles(paths, inputs, streams, snapshots, published_report=None):
     from github_repo_auditor.output_file_safety import (
         same_file_snapshot,
         validate_open_output_file,
     )
 
-    streams, original = held
     _check_comparison_outputs(paths, inputs)
-    if any(
-        not same_file_snapshot(path.stat(), info)
-        for path, info in original
-        if published_report is None
-        or not _comparison_paths_alias(path, published_report)
-    ):
-        raise ValueError("Comparison input changed before writing")
+    _check_comparison_inputs(snapshots, published_report)
     protected = tuple(path.stat() for path in inputs if path.exists())
-    first = validate_open_output_file(paths[0], streams[0], protected_files=protected)
-    second = validate_open_output_file(
-        paths[1], streams[1], protected_files=(*protected, first)
-    )
-    return first, second
+    checked = []
+    for index, (stream, info) in streams.items():
+        opened = validate_open_output_file(
+            paths[index], stream, protected_files=(*protected, *checked)
+        )
+        if not same_file_snapshot(opened, info):
+            raise ValueError("Comparison output changed before publication")
+        checked.append(opened)
+    return tuple(checked)
 
 
 def _read_comparison_input(stack: ExitStack, path: Path):
@@ -1194,7 +1175,6 @@ def _write_report_outputs_held(
     from github_repo_auditor.warehouse import write_warehouse_snapshot
     from github_repo_auditor.reporter import (
         _file_path,
-        _write_report_payload,
         public_report_data,
         serialize_public_report,
     )
@@ -1209,6 +1189,13 @@ def _write_report_outputs_held(
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
 
+    # Record the selected destination before comparison or enrichment can run.
+    report_snapshot = None
+    if write_json:
+        try:
+            report_snapshot = json_path.lstat()
+        except FileNotFoundError:
+            pass
     if diff_source is None and write_json:
         diff_source = find_previous(json_path.name)
 
@@ -1277,75 +1264,92 @@ def _write_report_outputs_held(
         if write_json and diff_outputs is not None
         else None
     )
-    with ExitStack() as stack:
-        held = None
-        if diff_outputs is not None:
-            from github_repo_auditor.output_file_safety import (
-                open_output_file,
-                same_file_snapshot,
-                validate_open_output_file,
-                validate_output_file,
-            )
-
-            report_snapshot = None
-            if write_json:
-                validate_output_file(json_path)
-                if json_path.exists():
-                    report_stream = stack.enter_context(
-                        open_output_file(json_path, truncate=False)
-                    )
-                    report_snapshot = validate_open_output_file(
-                        json_path, report_stream, protected_files=()
-                    )
-                    if any(
-                        _comparison_paths_alias(path, json_path)
-                        and not same_file_snapshot(report_snapshot, info)
-                        for path, info in snapshots
-                    ):
-                        raise ValueError("Comparison input changed before publication")
-            if any(
-                not same_file_snapshot(path.stat(), info) for path, info in snapshots
-            ):
-                raise ValueError("Comparison input changed before publication")
-            output_dir.mkdir(parents=True, exist_ok=True)
-            paths, payloads, inputs = diff_outputs
-            held = stack.enter_context(
-                _hold_comparison_outputs(paths, inputs, snapshots)
-            )
+    if diff_outputs is None:
         if write_json:
-            if held is None:
-                json_path = write_json_report(report, output_dir)
-            else:
+            json_path = write_json_report(report, output_dir)
+    else:
+        from github_repo_auditor.output_file_safety import (
+            open_output_file,
+            same_file_snapshot,
+            validate_open_output_file,
+            validate_output_file,
+        )
+
+        paths, payloads, inputs = diff_outputs
+        _check_comparison_inputs(snapshots)
+        if write_json:
+            validate_output_file(json_path)
+            if report_snapshot is None:
+                if json_path.exists():
+                    raise FileExistsError(json_path)
+            elif not json_path.exists() or not same_file_snapshot(
+                json_path.lstat(), report_snapshot
+            ):
+                raise ValueError("Comparison report changed before publication")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        _check_comparison_outputs(paths, inputs)
+        with ExitStack() as stack:
+            streams = {}
+            # Hold existing companions without truncation. Missing companions
+            # remain in memory until the report has been published successfully.
+            for index, path in enumerate(paths):
+                if path.exists():
+                    stream = stack.enter_context(
+                        open_output_file(path, truncate=False, require_existing=True)
+                    )
+                    info = validate_open_output_file(path, stream, protected_files=())
+                    streams[index] = (stream, info)
+            protected = _check_comparison_handles(paths, inputs, streams, snapshots)
+            if write_json:
                 assert report_payload is not None
-                protected = _check_held_comparison(paths, inputs, held)
-                expected = next(
-                    (
-                        info
-                        for path, info in snapshots
-                        if _comparison_paths_alias(path, json_path)
-                    ),
-                    None,
+                report_stream = stack.enter_context(
+                    open_output_file(
+                        json_path,
+                        truncate=False,
+                        require_new=report_snapshot is None,
+                        require_existing=report_snapshot is not None,
+                    )
                 )
-                if report_snapshot is not None:
-                    expected = report_snapshot
-                json_path = _write_report_payload(
-                    report,
-                    output_dir,
-                    report_payload,
-                    protected_files=protected,
-                    expected_file=expected,
-                    require_new=report_snapshot is None,
+                opened = validate_open_output_file(
+                    json_path, report_stream, protected_files=protected
                 )
-        if held is not None:
-            _check_held_comparison(
-                paths, inputs, held, published_report=json_path if write_json else None
+                if report_snapshot is not None and not same_file_snapshot(
+                    opened, report_snapshot
+                ):
+                    raise ValueError("Comparison report changed before publication")
+                _check_comparison_handles(paths, inputs, streams, snapshots)
+                os.ftruncate(report_stream.fileno(), 0)
+                report_stream.write(report_payload)
+                report_stream.flush()
+            _check_comparison_handles(
+                paths,
+                inputs,
+                streams,
+                snapshots,
+                published_report=json_path if write_json else None,
             )
-            streams, _ = held
             for index, payload in enumerate(payloads):
-                output = streams[index]
-                os.ftruncate(output.fileno(), 0)
-                output.write(payload)
-                output.flush()
+                if index not in streams:
+                    stream = stack.enter_context(
+                        open_output_file(paths[index], truncate=False, require_new=True)
+                    )
+                    info = validate_open_output_file(
+                        paths[index], stream, protected_files=()
+                    )
+                    streams[index] = (stream, info)
+                _check_comparison_handles(
+                    paths,
+                    inputs,
+                    streams,
+                    snapshots,
+                    published_report=json_path if write_json else None,
+                )
+                stream, _ = streams[index]
+                os.ftruncate(stream.fileno(), 0)
+                stream.write(payload)
+                stream.flush()
+                # The completed output's metadata now reflects our own write.
+                streams[index] = (stream, os.fstat(stream.fileno()))
 
     trend_data = load_trend_data()
     score_history = load_repo_score_history()
