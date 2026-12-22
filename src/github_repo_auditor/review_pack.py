@@ -475,14 +475,10 @@ def export_review_pack(
         )
         provider_coverage = security.get("provider_coverage", {})
         if provider_coverage:
-            _w(
-                f"- GitHub coverage: {provider_coverage.get('github', {}).get('available_repos', 0)}/"
-                f"{provider_coverage.get('github', {}).get('total_repos', 0)}"
-            )
-            _w(
-                f"- Scorecard coverage: {provider_coverage.get('scorecard', {}).get('available_repos', 0)}/"
-                f"{provider_coverage.get('scorecard', {}).get('total_repos', 0)}"
-            )
+            from github_repo_auditor.portfolio_intelligence import coverage_label
+
+            _w(f"- GitHub coverage: {coverage_label(report_data, 'github')}")
+            _w(f"- Scorecard coverage: {coverage_label(report_data, 'scorecard')}")
         _w("")
 
     if diff_data:

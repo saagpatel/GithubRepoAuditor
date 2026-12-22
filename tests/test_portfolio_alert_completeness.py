@@ -6,9 +6,9 @@ from github_repo_auditor.portfolio_intelligence import build_portfolio_security_
 from github_repo_auditor.web_export import _security_overview_section
 
 
-def audit(code, secret):
+def audit(code, secret, owner="owner"):
     return SimpleNamespace(
-        metadata=SimpleNamespace(name="example"),
+        metadata=SimpleNamespace(name="example", full_name=f"{owner}/example"),
         security_posture={
             "score": 0.5,
             "github": {
@@ -28,7 +28,10 @@ def audit(code, secret):
 def render(audits, posture):
     return _security_overview_section(
         {
-            "audits": [{"security_posture": a.security_posture} for a in audits],
+            "audits": [
+                {"metadata": vars(a.metadata), "security_posture": a.security_posture}
+                for a in audits
+            ],
             "security_posture": posture,
         }
     )
@@ -38,9 +41,9 @@ def render(audits, posture):
     ("audits", "expected"),
     [
         ([audit(0, 0)], "0"),
-        ([audit(2, 3), audit(4, 1)], "10"),
+        ([audit(2, 3), audit(4, 1, "other")], "10"),
         ([audit(None, None)], "Unknown"),
-        ([audit(2, 0), audit(None, 1)], "Unknown"),
+        ([audit(2, 0), audit(None, 1, "other")], "Unknown"),
         ([audit(True, "2")], "Unknown"),
         ([audit(-1, 1)], "Unknown"),
         ([], "Unknown"),
@@ -125,7 +128,12 @@ def test_declared_audit_denominator_must_match(declared):
     html = _security_overview_section(
         {
             "repos_audited": declared,
-            "audits": [{"security_posture": audits[0].security_posture}],
+            "audits": [
+                {
+                    "metadata": vars(audits[0].metadata),
+                    "security_posture": audits[0].security_posture,
+                }
+            ],
             "security_posture": posture,
         }
     )
@@ -204,7 +212,7 @@ def test_provider_alias_disagreement_blocks_coverage_and_counts():
     audits = [audit(0, 0)]
     audits[0].security_posture["github"]["available"] = False
     posture = build_portfolio_security_posture(audits)
-    assert posture["provider_coverage"]["github"]["available_repos"] == 0
+    assert posture["provider_coverage"]["github"]["available_repos"] is None
     assert posture["open_alerts"] == {"code_scanning": None, "secret_scanning": None}
     posture["provider_coverage"]["github"]["available_repos"] = 1
     posture["open_alerts"] = {"code_scanning": 0, "secret_scanning": 0}
@@ -368,7 +376,7 @@ def test_scorecard_alias_disagreement_is_not_covered():
         "score": 8,
     }
     posture = build_portfolio_security_posture([item])
-    assert posture["provider_coverage"]["scorecard"]["available_repos"] == 0
+    assert posture["provider_coverage"]["scorecard"]["available_repos"] is None
     posture["provider_coverage"]["scorecard"]["available_repos"] = 1
     assert (
         'Scorecard Coverage</div>\n          <div class="lens-score">Unknown</div>'
@@ -394,7 +402,9 @@ def test_fresh_and_saved_scorecard_require_a_measured_score(monkeypatch, value):
     item = audit(0, 0)
     item.security_posture["scorecard"] = {"available": True, "score": value}
     posture = build_portfolio_security_posture([item])
-    assert posture["provider_coverage"]["scorecard"]["available_repos"] == int(valid)
+    assert posture["provider_coverage"]["scorecard"]["available_repos"] == (
+        1 if valid else None
+    )
     posture["provider_coverage"]["scorecard"]["available_repos"] = 1
     label = "1" if valid else "Unknown"
     assert (
@@ -425,7 +435,7 @@ def test_disagreement_with_provider_summary_cannot_verify_saved_counts(
     assert original["open_alerts"] == {"code_scanning": 0, "secret_scanning": 0}
     item.security_posture["providers"][provider] = summary
     fresh = build_portfolio_security_posture([item])
-    assert fresh["provider_coverage"][provider]["available_repos"] == 0
+    assert fresh["provider_coverage"][provider]["available_repos"] is None
     html = render([item], original)
     label = "GitHub" if provider == "github" else "Scorecard"
     assert (
@@ -466,7 +476,12 @@ def test_legacy_positive_is_observation_only():
     provider["secret_scanning_status"] = "enabled"
     posture = build_portfolio_security_posture(audits)
     report = {
-        "audits": [{"security_posture": audits[0].security_posture}],
+        "audits": [
+            {
+                "metadata": vars(audits[0].metadata),
+                "security_posture": audits[0].security_posture,
+            }
+        ],
         "security_posture": posture,
     }
     assert posture["open_alerts"] == {"code_scanning": None, "secret_scanning": None}

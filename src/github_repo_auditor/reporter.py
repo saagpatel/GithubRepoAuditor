@@ -1790,7 +1790,6 @@ def write_markdown_report(
         _w("### Security Overview")
         _w("")
         provider_coverage = report.security_posture.get("provider_coverage", {})
-        open_alerts = report.security_posture.get("open_alerts", {})
         _w(
             f"- Average posture score: {report.security_posture.get('average_score', 0):.2f}"
         )
@@ -1802,27 +1801,19 @@ def write_markdown_report(
         )
         from github_repo_auditor.portfolio_intelligence import (
             historical_scanner_observations,
-            saved_provider_coverage,
+            coverage_label,
             saved_scanner_total,
         )
 
         if provider_coverage:
-
-            def coverage_label(provider: str) -> str:
-                verified = saved_provider_coverage(report_dict, provider)
-                if verified is None:
-                    return "Unknown/Unknown"
-                return f"{verified}/{len(report_dict['audits'])}"
-
             _w(
-                f"- GitHub coverage: {coverage_label('github')} repos | "
-                f"Scorecard coverage: {coverage_label('scorecard')} repos"
+                f"- GitHub coverage: {coverage_label(report_dict, 'github')} repos | "
+                f"Scorecard coverage: {coverage_label(report_dict, 'scorecard')} repos"
             )
-        if open_alerts:
-            _w(
-                f"- Open alerts: code scanning {display_report_count(saved_scanner_total(report_dict, 'code_scanning'))}, "
-                f"secret scanning {display_report_count(saved_scanner_total(report_dict, 'secret_scanning'))}"
-            )
+        _w(
+            f"- Open alerts: code scanning {display_report_count(saved_scanner_total(report_dict, 'code_scanning'))}, "
+            f"secret scanning {display_report_count(saved_scanner_total(report_dict, 'secret_scanning'))}"
+        )
         for scanner in ("code_scanning", "secret_scanning"):
             observed = historical_scanner_observations(report_dict, scanner)
             if observed is not None:
@@ -2277,15 +2268,18 @@ def write_markdown_report(
                 f"Secrets: {audit.security_posture.get('secrets_found', 0)}"
             )
             if "github" in audit.security_posture:
-                from github_repo_auditor.portfolio_intelligence import verified_provider
+                from github_repo_auditor.portfolio_intelligence import (
+                    scanner_status_label,
+                    verified_provider,
+                )
 
                 github = verified_provider(audit.security_posture, "github")
                 if github is None:
                     _w("- GitHub controls: Unknown")
                 else:
                     _w(
-                        f"- GitHub controls: code scanning {github.get('code_scanning_status', 'unavailable')}, "
-                        f"secret scanning {github.get('secret_scanning_status', 'unavailable')}, "
+                        f"- GitHub controls: code scanning {scanner_status_label(github, 'code_scanning')}, "
+                        f"secret scanning {scanner_status_label(github, 'secret_scanning')}, "
                         f"SBOM {github.get('sbom_status', 'unavailable')}"
                     )
             recommendations = audit.security_posture.get("recommendations", [])

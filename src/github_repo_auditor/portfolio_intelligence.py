@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
@@ -750,11 +751,102 @@ def _scanner_value(provider: object, scanner: str, *, historical: bool) -> int |
     return count
 
 
+def scanner_status_label(provider: dict, scanner: str) -> str:
+    """Describe only scanner states supported by the saved measurement."""
+    exact = observed_scanner_count(provider, scanner)
+    if exact is not None:
+        return "alerts-open" if exact else "enabled"
+    legacy = _scanner_value(provider, scanner, historical=True)
+    if legacy is not None:
+        return f"{legacy} historical observations (total unverified)"
+    return "Unknown"
+
+
+def _unique_repositories(metadata: list[dict]) -> bool:
+    """Only qualified, non-duplicated identities support cross-row arithmetic."""
+    seen: set[str] = set()
+    for row in metadata:
+        if not isinstance(row, dict):
+            return False
+        full = row.get("full_name")
+        if not isinstance(full, str) or not re.fullmatch(
+            r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", full
+        ):
+            return False
+        key = full.lower()
+        short = key.split("/")[1]
+        name = row.get("name", short)
+        if (
+            not isinstance(name, str)
+            or name.lower() != short
+            or short in {".", ".."}
+            or key in seen
+        ):
+            return False
+        seen.add(key)
+    return True
+
+
+def _identified_audits(report: dict) -> list[dict] | None:
+    rows = report.get("audits")
+    if not isinstance(rows, list) or not all(isinstance(a, dict) for a in rows):
+        return None
+    return rows if _unique_repositories([a.get("metadata") for a in rows]) else None
+
+
+def _coverage(postures: list, name: str) -> int | None:
+    """Missing or conflicting evidence cannot establish even an exact zero."""
+    if name not in ("github", "scorecard"):
+        return None
+    count = 0
+    primary = "provider_available" if name == "github" else "available"
+    for posture in postures:
+        if verified_provider(posture, name) is not None:
+            count += 1
+            continue
+        if not isinstance(posture, dict):
+            return None
+        detail = posture.get(name)
+        summaries = posture.get("providers", {})
+        if (
+            not isinstance(detail, dict)
+            or detail.get(primary) is not False
+            or not isinstance(summaries, dict)
+        ):
+            return None
+        # Unavailability must agree across all recorded aliases and summaries.
+        if any(
+            detail.get(k, False) is not False
+            for k in ("available", "provider_available")
+        ):
+            return None
+        if name in summaries:
+            entry = summaries[name]
+            if (
+                not isinstance(entry, dict)
+                or entry.get("available") is not False
+                or entry.get("provider_available", False) is not False
+            ):
+                return None
+        if name == "scorecard" and detail.get("score") is not None:
+            return None
+        if name == "github" and any(
+            detail.get(k + "_alerts") is not None
+            or detail.get(k + "_observed_alerts") is not None
+            or detail.get(k + "_alerts_complete", False) is not False
+            or detail.get(k + "_status", "unavailable")
+            not in ("unavailable", "not-configured")
+            for k in ("code_scanning", "secret_scanning")
+        ):
+            return None
+    return count
+
+
 def historical_scanner_observations(report: dict, scanner: str) -> int | None:
     """Count saved legacy observations without certifying a complete total."""
     if scanner not in ("code_scanning", "secret_scanning"):
         return None
-    audits = report.get("audits")
+    audits = _identified_audits(report)
     if not isinstance(audits, list):
         return None
     total = 0
@@ -774,7 +866,7 @@ def saved_provider_coverage(report: dict, provider: str) -> int | None:
     posture = report.get("security_posture")
     coverage = posture.get("provider_coverage") if isinstance(posture, dict) else None
     entry = coverage.get(provider) if isinstance(coverage, dict) else None
-    audits = report.get("audits")
+    audits = _identified_audits(report)
     if not isinstance(entry, dict) or not isinstance(audits, list):
         return None
     total, count = entry.get("total_repos"), entry.get("available_repos")
@@ -784,11 +876,15 @@ def saved_provider_coverage(report: dict, provider: str) -> int | None:
         type(report["repos_audited"]) is not int or report["repos_audited"] != total
     ):
         return None
-    observed = 0
-    for audit in audits:
-        security = audit.get("security_posture") if isinstance(audit, dict) else None
-        observed += verified_provider(security, provider) is not None
+    observed = _coverage([a.get("security_posture") for a in audits], provider)
     return count if 0 <= count <= total and count == observed else None
+
+
+def coverage_label(report: dict, provider: str) -> str:
+    count = saved_provider_coverage(report, provider)
+    if count is None:
+        return "Unknown/Unknown"
+    return f"{count}/{len(report['audits'])}"
 
 
 def saved_scanner_total(report: dict, scanner: str) -> int | None:
@@ -827,17 +923,21 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
         for audit in audits
         if audit.security_posture.get("label") in {"critical", "at-risk"}
     ]
-    github_available = sum(
-        verified_provider(audit.security_posture, "github") is not None
-        for audit in audits
+    unique = _unique_repositories(
+        [
+            {
+                "name": a.metadata.name,
+                "full_name": getattr(a.metadata, "full_name", None),
+            }
+            for a in audits
+        ]
     )
-    scorecard_available = sum(
-        verified_provider(audit.security_posture, "scorecard") is not None
-        for audit in audits
-    )
+    postures = [a.security_posture for a in audits]
+    github_available = _coverage(postures, "github") if unique else None
+    scorecard_available = _coverage(postures, "scorecard") if unique else None
 
     def complete_alert_count(field: str) -> int | None:
-        if not audits:
+        if not audits or not unique:
             return None
         total = 0
         for audit in audits:
