@@ -5,7 +5,13 @@ from io import BytesIO
 import pytest
 from openpyxl import load_workbook
 
-from github_repo_auditor import checkpoint_outputs, reporter
+from github_repo_auditor import (
+    checkpoint_outputs,
+    history,
+    initiatives,
+    report_enrichment,
+    reporter,
+)
 from github_repo_auditor.checkpoint_workbook import render_checkpoint_workbook
 from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
 
@@ -151,18 +157,57 @@ def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     output = tmp_path / "output"
     output.mkdir()
-    files = [
-        output / name
-        for name in (
-            "initiatives.json",
-            "scorecards.json",
-            "operator-state.json",
-            "portfolio-truth-latest.json",
-            "audit-report-owner-2026-12-14.json",
+    history_dir = output / "history"
+    history_dir.mkdir()
+
+    def write_supplemental(tier, risk, score):
+        initiatives.save_initiatives(
+            output / "initiatives.json",
+            [
+                initiatives.Initiative(
+                    "example",
+                    tier,
+                    "2027-01-01",
+                    "2026-01-01T00:00:00+00:00",
+                    "operator",
+                )
+            ],
         )
-    ]
-    for path in files:
-        path.write_text('{"version": 1}', encoding="utf-8")
+        (output / "portfolio-truth-latest.json").write_text(
+            json.dumps(
+                {
+                    "projects": [
+                        {
+                            "identity": {
+                                "display_name": "example",
+                                "repo_full_name": "owner/example",
+                            },
+                            "risk": {"risk_tier": risk, "risk_summary": "synthetic"},
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (history_dir / "audit-report-owner-2026-12-14.json").write_text(
+            json.dumps(
+                {
+                    "generated_at": "2026-12-14T00:00:00Z",
+                    "average_score": score,
+                    "audits": [
+                        {"metadata": {"name": "example"}, "overall_score": score}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return (
+            initiatives.load_initiatives(output / "initiatives.json"),
+            report_enrichment.build_risk_lookup(output),
+            history.load_trend_data(history_dir),
+        )
+
+    first_inputs = write_supplemental(3, "high", 0.25)
     first = checkpoint_outputs.prepare_checkpoint_outputs(report)
     name = next(
         name
@@ -170,8 +215,13 @@ def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypa
         if name.startswith("audit-report-") and name.endswith(".json")
     )
     first_workbook = render_checkpoint_workbook(first[name])
-    for path in files:
-        path.write_text('{"version": 2}', encoding="utf-8")
+    second_inputs = write_supplemental(4, "critical", 0.5)
+    assert first_inputs[0][0].target_tier == 3
+    assert second_inputs[0][0].target_tier == 4
+    assert first_inputs[1]["example"]["risk_tier"] == "high"
+    assert second_inputs[1]["example"]["risk_tier"] == "critical"
+    assert first_inputs[2][0]["average_score"] == 0.25
+    assert second_inputs[2][0]["average_score"] == 0.5
     second = checkpoint_outputs.prepare_checkpoint_outputs(report)
     assert first == second
     second_workbook = render_checkpoint_workbook(second[name])
@@ -404,3 +454,54 @@ def test_control_range_is_normalized_and_scanned_in_tuples(report):
     report.baseline_context = {"nested": ("token\x10=synthetic-marker",)}
     with pytest.raises(ValueError, match="credential"):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_tab_selector_rejected_by_both_paths(report, monkeypatch):
+    report.audits[0].metadata.name = "exam\tple"
+    report.audits[0].metadata.full_name = "owner/exam\tple"
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid selector reached rendering")
+
+    monkeypatch.setattr(checkpoint_outputs, "render_markdown_report", forbidden)
+    with pytest.raises(ValueError, match="identity"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    with pytest.raises(ValueError, match="identity"):
+        render_checkpoint_workbook(json.dumps(report.to_dict()).encode())
+
+
+def test_finalized_report_byte_limit_is_shared_after_serialization(report, monkeypatch):
+    from github_repo_auditor import checkpoint_workbook
+
+    report.baseline_context = {"note": "café 🌿" * 30}
+    name = "audit-report-owner-2026-12-15.json"
+    payload = checkpoint_outputs.prepare_checkpoint_outputs(report)[name]
+    compact_unicode = json.dumps(
+        json.loads(payload), ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    assert len(compact_unicode) < len(payload)
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", lambda _: b"x")
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", len(payload)
+    )
+    assert checkpoint_outputs.prepare_checkpoint_outputs(report)[name] == payload
+    assert render_checkpoint_workbook(payload) == b"x"
+
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", len(payload) - 1
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    with pytest.raises(ValueError, match="byte limit"):
+        render_checkpoint_workbook(payload)
+
+
+@pytest.mark.parametrize(
+    "username", ["owner\tname", "owner/name", "../owner", "owner\x01"]
+)
+def test_unsafe_username_rejected_by_both_paths(report, username):
+    report.username = username
+    with pytest.raises(ValueError, match="username"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    with pytest.raises(ValueError, match="username"):
+        render_checkpoint_workbook(json.dumps(report.to_dict()).encode())

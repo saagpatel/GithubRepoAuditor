@@ -12,6 +12,7 @@ import math
 import re
 from typing import Any
 
+from github_repo_auditor import checkpoint_codec
 from github_repo_auditor.checkpoint_privacy import (
     clean_checkpoint_text,
     require_checkpoint_credential_free as require_checkpoint_credential_free,
@@ -210,6 +211,11 @@ def require_checkpoint_report_scope(data: dict) -> None:
 
     if type(data) is not dict or type(data.get("audits")) is not list:
         raise ValueError("Invalid checkpoint report")
+    if "username" in data and (
+        not isinstance(data["username"], str)
+        or not _SAFE_USERNAME.fullmatch(data["username"])
+    ):
+        raise ValueError("Unsafe checkpoint output username")
     if "checkpoint_scope" in data and data["checkpoint_scope"] != _checkpoint_scope():
         raise ValueError("Checkpoint report has an incompatible supplemental scope")
     require_fields(data, _REPORT_FIELDS, AuditReport)
@@ -256,12 +262,13 @@ def require_checkpoint_report_scope(data: dict) -> None:
             identity = audit["metadata"].get(key)
             if identity is not None and (
                 not isinstance(identity, str)
+                or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in identity)
                 or clean_checkpoint_text(identity) != identity
             ):
                 raise ValueError("Invalid checkpoint repository identity")
     _require_unique_workbook_repo_names(data)
     # The same names become keys in the checkpoint fingerprint artifact.
-    require_checkpoint_credential_free(_fingerprints(data["audits"]))
+    normalize_checkpoint_json(_fingerprints(data["audits"]))
 
 
 def normalize_checkpoint_json(value: Any) -> Any:
@@ -310,6 +317,48 @@ def _json_bytes(value: Any) -> bytes:
     ).encode("utf-8")
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate key in checkpoint report JSON.")
+        result[key] = value
+    return result
+
+
+def _reject_constant(_value: str) -> None:
+    raise ValueError("Non-finite number in checkpoint report JSON.")
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite number in checkpoint report JSON.")
+    return number
+
+
+def validate_finalized_checkpoint_report(report_json: bytes) -> dict:
+    """Validate the exact serialized report accepted by both checkpoint paths."""
+    if (
+        type(report_json) is not bytes
+        or not 0 < len(report_json) <= checkpoint_codec.MAX_CHECKPOINT_BYTES
+    ):
+        raise ValueError("Checkpoint report exceeds the byte limit or is empty.")
+    try:
+        report = json.loads(
+            report_json.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise ValueError("Invalid checkpoint report JSON.") from exc
+    require_checkpoint_report_scope(report)
+    if normalize_checkpoint_json(report) != report:
+        raise ValueError("Checkpoint report requires sanitized JSON.")
+    return report
+
+
 def _fingerprints(audits: list[dict]) -> dict[str, dict]:
     fingerprints: dict[str, dict] = {}
     for audit in audits:
@@ -336,7 +385,9 @@ def prepare_checkpoint_outputs(
     the exact report bytes.
     Credential-shaped data is rejected without including it in an error.
     """
-    if not _SAFE_USERNAME.fullmatch(report.username):
+    if not isinstance(report.username, str) or not _SAFE_USERNAME.fullmatch(
+        report.username
+    ):
         raise ValueError("Unsafe checkpoint output username")
     if diff_data is not None or risk_lookup is not None:
         raise ValueError("Checkpoint outputs do not accept supplemental inputs")
@@ -368,6 +419,7 @@ def prepare_checkpoint_outputs(
     for value in (report_data, raw_data, pcc_data, fingerprints, index):
         normalize_checkpoint_json(value)
     report_bytes = _json_bytes(report_data)
+    validate_finalized_checkpoint_report(report_bytes)
 
     markdown = render_markdown_report(
         report, diff_data=diff_data, risk_lookup=risk_lookup
