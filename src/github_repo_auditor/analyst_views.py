@@ -35,18 +35,66 @@ def collection_membership_map(report_data: dict) -> dict[str, list[str]]:
     return memberships
 
 
+def collection_member_identity(member: object) -> str | None:
+    """Return the declared identity without discarding an explicit owner."""
+    if isinstance(member, dict):
+        full = member.get("full_name")
+        short = member.get("name")
+        if full is not None and full != "":
+            if not isinstance(full, str) or full.count("/") != 1:
+                return None
+            owner, name = full.split("/")
+            if not owner or not name:
+                return None
+            if short and (
+                not isinstance(short, str)
+                or short.casefold() not in (full.casefold(), name.casefold())
+            ):
+                return None
+            return full
+        member = short
+    return member if isinstance(member, str) and member else None
+
+
+def resolve_collection_member(report_data: dict, member: object) -> dict | None:
+    """Return an audit only when the member identifies exactly one audit."""
+    name = collection_member_identity(member)
+    if name is None:
+        return None
+    matches = [
+        audit
+        for audit in report_data.get("audits", [])
+        if any(
+            isinstance(alias, str) and alias.casefold() == name.casefold()
+            for alias in (
+                (audit.get("metadata") or {}).get("name"),
+                (audit.get("metadata") or {}).get("full_name"),
+            )
+        )
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def audit_memberships(report_data: dict) -> dict[int, list[str]]:
+    """Resolve collection members only when a single audit owns the alias."""
+    memberships: dict[int, list[str]] = defaultdict(list)
+    for collection, data in report_data.get("collections", {}).items():
+        for member in data.get("repos", []):
+            audit = resolve_collection_member(report_data, member)
+            if audit is not None and collection not in memberships[id(audit)]:
+                memberships[id(audit)].append(collection)
+    return memberships
+
+
 def filter_audits_by_collection(
     report_data: dict, collection_name: str | None = None
 ) -> list[dict]:
     audits = list(report_data.get("audits", []))
     if not collection_name:
         return audits
-    memberships = collection_membership_map(report_data)
+    memberships = audit_memberships(report_data)
     return [
-        audit
-        for audit in audits
-        if collection_name
-        in memberships.get(audit.get("metadata", {}).get("name", ""), [])
+        audit for audit in audits if collection_name in memberships.get(id(audit), [])
     ]
 
 
@@ -72,7 +120,7 @@ def rank_audits_for_profile(
 ) -> list[dict]:
     normalized_profile = _normalize_profile_name(report_data, profile_name)
     profiles = report_data.get("profiles", {})
-    memberships = collection_membership_map(report_data)
+    memberships = audit_memberships(report_data)
     ranked: list[dict] = []
 
     for audit in filter_audits_by_collection(report_data, collection_name):
@@ -87,7 +135,7 @@ def rank_audits_for_profile(
                 "interest_score": round(audit.get("interest_score", 0), 3),
                 "tier": audit.get("completeness_tier", ""),
                 "grade": audit.get("grade", ""),
-                "collections": memberships.get(name, []),
+                "collections": memberships.get(id(audit), []),
                 "hotspot_count": len(audit.get("hotspots", [])),
                 "security_label": audit.get("security_posture", {}).get(
                     "label", "unknown"

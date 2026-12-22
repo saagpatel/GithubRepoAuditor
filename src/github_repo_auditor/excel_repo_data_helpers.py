@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from github_repo_auditor.analyst_views import audit_memberships
 from github_repo_auditor.excel_detail_helpers import repo_detail_last_movement
 from github_repo_auditor.excel_report_helpers import (
-    collection_memberships,
     severity_rank,
 )
 from github_repo_auditor.excel_timeline_helpers import extend_score_history_with_current
@@ -90,7 +90,7 @@ def repo_detail_rows(
     ghas_lookup: dict | None = None,
     risk_lookup: dict[str, str] | None = None,
 ) -> tuple[list[list[object]], list[list[object]], list[list[object]]]:
-    memberships = collection_memberships(data)
+    memberships = audit_memberships(data)
     history = extend_score_history_with_current(data, score_history)
     detail_rows: list[list[object]] = []
     dimension_rows: list[list[object]] = []
@@ -128,7 +128,7 @@ def repo_detail_rows(
                 audit.get("completeness_tier", ""),
                 ", ".join(audit.get("badges", [])[:6]) or "None",
                 ", ".join(audit.get("flags", [])[:6]) or "None",
-                ", ".join(memberships.get(repo_name, [])) or "—",
+                ", ".join(memberships.get(id(audit), [])) or "—",
                 audit.get("security_posture", {}).get("label", "unknown"),
                 round(audit.get("security_posture", {}).get("score", 0.0), 3),
                 lenses.get("ship_readiness", {}).get("summary", "")
