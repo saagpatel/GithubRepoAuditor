@@ -205,6 +205,16 @@ def validate_open_output_file(
     return opened
 
 
+def same_file_snapshot(first: os.stat_result, second: os.stat_result) -> bool:
+    """Compare identity and change metadata for a held input snapshot."""
+    return (
+        os.path.samestat(first, second)
+        and first.st_size == second.st_size
+        and first.st_mtime_ns == second.st_mtime_ns
+        and first.st_ctime_ns == second.st_ctime_ns
+    )
+
+
 @contextmanager
 def open_existing_output_file(path: Path) -> Iterator[BinaryIO]:
     """Read an existing ordinary output through its checked directory entry."""

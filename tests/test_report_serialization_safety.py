@@ -361,3 +361,131 @@ def test_comparison_and_scheduled_handoff_use_explicit_utf8(tmp_path, monkeypatc
     assert payload["diff_data"]["score_improvements"][0]["name"] == "café"
     assert payload["operator_summary"]["headline"] == "Résumé"
     assert Path(payload["markdown_path"]).read_bytes().decode("utf-8")
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_invalid_report_destination_creates_no_comparison(tmp_path, monkeypatch, kind):
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    baseline = tmp_path / "baseline.json"
+    write_json_report(report, tmp_path / "baseline-dir").replace(baseline)
+    destination = tmp_path / "audit-report-example-2026-01-01.json"
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"protected")
+    if kind == "symlink":
+        destination.symlink_to(victim)
+    else:
+        destination.mkdir()
+    with pytest.raises((ValueError, OSError)):
+        run_audit._write_report_outputs(report, args, tmp_path, diff_source=baseline)
+    assert not list(tmp_path.glob("audit-diff-*"))
+    assert victim.read_bytes() == b"protected"
+
+
+@pytest.mark.parametrize("change", ["replace", "in_place"])
+def test_same_path_baseline_changed_during_enrichment_is_preserved(
+    tmp_path, monkeypatch, change
+):
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    path = write_json_report(report, tmp_path)
+    replacement = b'{"separate": "work"}'
+
+    def enrich(current, **kwargs):
+        if change == "replace":
+            other = tmp_path / "replacement"
+            other.write_bytes(replacement)
+            other.replace(path)
+        else:
+            path.write_bytes(replacement)
+        return current
+
+    monkeypatch.setattr(run_audit, "_enrich_report_with_operator_state", enrich)
+    with pytest.raises(ValueError, match="input changed"):
+        run_audit._write_report_outputs(report, args, tmp_path, diff_source=path)
+    assert path.read_bytes() == replacement
+    assert not list(tmp_path.glob("audit-diff-*"))
+
+
+@pytest.mark.parametrize("invalid", ["\ud800", float("nan"), float("inf")])
+def test_invalid_handoff_preserves_both_previous_outputs(tmp_path, invalid):
+    from github_repo_auditor.scheduled_handoff import build_scheduled_handoff
+    from tests.test_scheduled_handoff import _control_center_payload
+
+    control = _control_center_payload()
+    control["operator_summary"]["what_changed"] = invalid
+    (tmp_path / "operator-control-center-example.json").write_bytes(
+        json.dumps(control, ensure_ascii=True).encode("ascii")
+    )
+    markdown = tmp_path / "scheduled-handoff-testuser-2026-04-07.md"
+    comparison = markdown.with_suffix(".json")
+    markdown.write_bytes(b"prior markdown")
+    comparison.write_bytes(b"prior json")
+    with pytest.raises((ValueError, UnicodeError)):
+        build_scheduled_handoff(tmp_path)
+    assert markdown.read_bytes() == b"prior markdown"
+    assert comparison.read_bytes() == b"prior json"
+
+
+def test_handoff_rejects_linked_companion_without_erasing_markdown(tmp_path):
+    from github_repo_auditor.scheduled_handoff import build_scheduled_handoff
+    from tests.test_scheduled_handoff import _control_center_payload
+
+    (tmp_path / "operator-control-center-example.json").write_bytes(
+        json.dumps(_control_center_payload()).encode("ascii")
+    )
+    markdown = tmp_path / "scheduled-handoff-testuser-2026-04-07.md"
+    markdown.write_bytes(b"prior markdown")
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"protected")
+    markdown.with_suffix(".json").symlink_to(victim)
+    with pytest.raises((ValueError, OSError)):
+        build_scheduled_handoff(tmp_path)
+    assert markdown.read_bytes() == b"prior markdown"
+    assert victim.read_bytes() == b"protected"
+
+
+def test_unwritable_report_is_rejected_before_comparison_creation(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor import output_file_safety
+
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    destination = write_json_report(report, tmp_path)
+    original = destination.read_bytes()
+    baseline = tmp_path / "baseline.json"
+    baseline.write_bytes(original)
+    open_output = output_file_safety.open_output_file
+
+    def denied(path, **kwargs):
+        if path == destination:
+            raise PermissionError("Synthetic report denial")
+        return open_output(path, **kwargs)
+
+    monkeypatch.setattr(output_file_safety, "open_output_file", denied)
+    with pytest.raises(PermissionError):
+        run_audit._write_report_outputs(report, args, tmp_path, diff_source=baseline)
+    assert destination.read_bytes() == original
+    assert not list(tmp_path.glob("audit-diff-*"))
+
+
+def test_report_replaced_after_preflight_is_not_truncated(tmp_path, monkeypatch):
+    from github_repo_auditor import reporter
+
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    destination = write_json_report(report, tmp_path)
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"independent report")
+    open_output = reporter.open_output_file
+
+    def replace_then_open(path, **kwargs):
+        if path == destination:
+            replacement.replace(destination)
+        return open_output(path, **kwargs)
+
+    monkeypatch.setattr(reporter, "open_output_file", replace_then_open)
+    with pytest.raises(ValueError, match="report changed"):
+        run_audit._write_report_outputs(report, args, tmp_path, diff_source=destination)
+    assert destination.read_bytes() == b"independent report"

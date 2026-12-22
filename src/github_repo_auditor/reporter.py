@@ -9,6 +9,7 @@ from pathlib import Path
 from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.output_file_safety import (
     open_output_file,
+    same_file_snapshot,
     validate_open_output_file,
 )
 from github_repo_auditor.report_enrichment import (
@@ -135,15 +136,23 @@ def _write_report_payload(
     payload: bytes,
     *,
     protected_files: tuple[os.stat_result, ...] = (),
+    expected_file: os.stat_result | None = None,
 ) -> Path:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
-    with open_output_file(path, truncate=not protected_files) as stream:
-        if protected_files:
-            validate_open_output_file(path, stream, protected_files=protected_files)
+    held = bool(protected_files) or expected_file is not None
+    with open_output_file(path, truncate=not held) as stream:
+        if held:
+            opened = validate_open_output_file(
+                path, stream, protected_files=protected_files
+            )
+            if expected_file is not None and not same_file_snapshot(
+                opened, expected_file
+            ):
+                raise ValueError("Comparison report changed before publication")
             os.ftruncate(stream.fileno(), 0)
         stream.write(payload)
     return path

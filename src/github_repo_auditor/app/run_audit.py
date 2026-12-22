@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1072,14 +1073,14 @@ def _check_comparison_outputs(
 
 
 @contextmanager
-def _hold_comparison_outputs(paths: tuple[Path, Path], inputs: tuple[Path, Path]):
+def _hold_comparison_outputs(paths, inputs, snapshots):
     from github_repo_auditor.output_file_safety import (
         open_output_file,
         validate_open_output_file,
     )
 
     _check_comparison_outputs(paths, inputs)
-    original = [(path, path.stat()) for path in inputs if path.exists()]
+    original = snapshots
     with ExitStack() as stack:
         streams = {}
         for index in sorted(range(2), key=lambda i: not paths[i].exists()):
@@ -1097,12 +1098,22 @@ def _hold_comparison_outputs(paths: tuple[Path, Path], inputs: tuple[Path, Path]
         yield streams, original
 
 
-def _check_held_comparison(paths, inputs, held) -> tuple[os.stat_result, ...]:
-    from github_repo_auditor.output_file_safety import validate_open_output_file
+def _check_held_comparison(
+    paths, inputs, held, published_report=None
+) -> tuple[os.stat_result, ...]:
+    from github_repo_auditor.output_file_safety import (
+        same_file_snapshot,
+        validate_open_output_file,
+    )
 
     streams, original = held
     _check_comparison_outputs(paths, inputs)
-    if any(not os.path.samestat(path.stat(), info) for path, info in original):
+    if any(
+        not same_file_snapshot(path.stat(), info)
+        for path, info in original
+        if published_report is None
+        or not _comparison_paths_alias(path, published_report)
+    ):
         raise ValueError("Comparison input changed before writing")
     protected = tuple(path.stat() for path in inputs if path.exists())
     first = validate_open_output_file(paths[0], streams[0], protected_files=protected)
@@ -1110,6 +1121,22 @@ def _check_held_comparison(paths, inputs, held) -> tuple[os.stat_result, ...]:
         paths[1], streams[1], protected_files=(*protected, first)
     )
     return first, second
+
+
+def _read_comparison_input(stack: ExitStack, path: Path):
+    from github_repo_auditor.output_file_safety import same_file_snapshot
+
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    stream = stack.enter_context(os.fdopen(fd, "rb"))
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Comparison input must be a regular file: {path}")
+    data = json.loads(stream.read().decode("utf-8", "strict"))
+    if not same_file_snapshot(
+        info, os.fstat(stream.fileno())
+    ) or not same_file_snapshot(info, path.stat()):
+        raise ValueError(f"Comparison input changed while reading: {path}")
+    return data, (path, info)
 
 
 def _write_report_outputs(
@@ -1124,6 +1151,36 @@ def _write_report_outputs(
     archive: bool = True,
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
+) -> dict[str, object]:
+    with ExitStack() as input_stack:
+        return _write_report_outputs_held(
+            report,
+            args,
+            output_dir,
+            input_stack=input_stack,
+            client=client,
+            cache=cache,
+            json_path=json_path,
+            write_json=write_json,
+            archive=archive,
+            save_fingerprint_data=save_fingerprint_data,
+            diff_source=diff_source,
+        )
+
+
+def _write_report_outputs_held(
+    report: AuditReport,
+    args,
+    output_dir: Path,
+    *,
+    input_stack: ExitStack,
+    client=None,
+    cache=None,
+    json_path=None,
+    write_json=True,
+    archive=True,
+    save_fingerprint_data=True,
+    diff_source=None,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_report_data, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1158,13 +1215,15 @@ def _write_report_outputs(
 
     diff_dict = None
     diff_outputs = None
+    snapshots = []
     if diff_source:
-        previous_data = json.loads(diff_source.read_text(encoding="utf-8"))
-        current_data = (
-            public_report_data(report)
-            if write_json
-            else json.loads(json_path.read_text(encoding="utf-8"))
-        )
+        previous_data, snapshot = _read_comparison_input(input_stack, diff_source)
+        snapshots.append(snapshot)
+        if write_json:
+            current_data = public_report_data(report)
+        else:
+            current_data, snapshot = _read_comparison_input(input_stack, json_path)
+            snapshots.append(snapshot)
         diff = diff_report_data(
             previous_data,
             current_data,
@@ -1222,20 +1281,65 @@ def _write_report_outputs(
     with ExitStack() as stack:
         held = None
         if diff_outputs is not None:
+            from github_repo_auditor.output_file_safety import (
+                open_output_file,
+                same_file_snapshot,
+                validate_open_output_file,
+                validate_output_file,
+            )
+
+            report_snapshot = None
+            if write_json:
+                validate_output_file(json_path)
+                if json_path.exists():
+                    report_stream = stack.enter_context(
+                        open_output_file(json_path, truncate=False)
+                    )
+                    report_snapshot = validate_open_output_file(
+                        json_path, report_stream, protected_files=()
+                    )
+                    if any(
+                        _comparison_paths_alias(path, json_path)
+                        and not same_file_snapshot(report_snapshot, info)
+                        for path, info in snapshots
+                    ):
+                        raise ValueError("Comparison input changed before publication")
+            if any(
+                not same_file_snapshot(path.stat(), info) for path, info in snapshots
+            ):
+                raise ValueError("Comparison input changed before publication")
             output_dir.mkdir(parents=True, exist_ok=True)
             paths, payloads, inputs = diff_outputs
-            held = stack.enter_context(_hold_comparison_outputs(paths, inputs))
+            held = stack.enter_context(
+                _hold_comparison_outputs(paths, inputs, snapshots)
+            )
         if write_json:
             if held is None:
                 json_path = write_json_report(report, output_dir)
             else:
                 assert report_payload is not None
                 protected = _check_held_comparison(paths, inputs, held)
+                expected = next(
+                    (
+                        info
+                        for path, info in snapshots
+                        if _comparison_paths_alias(path, json_path)
+                    ),
+                    None,
+                )
+                if report_snapshot is not None:
+                    expected = report_snapshot
                 json_path = _write_report_payload(
-                    report, output_dir, report_payload, protected_files=protected
+                    report,
+                    output_dir,
+                    report_payload,
+                    protected_files=protected,
+                    expected_file=expected,
                 )
         if held is not None:
-            _check_held_comparison(paths, inputs, held)
+            _check_held_comparison(
+                paths, inputs, held, published_report=json_path if write_json else None
+            )
             streams, _ = held
             for index, payload in enumerate(payloads):
                 output = streams[index]

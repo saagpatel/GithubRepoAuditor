@@ -2,8 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from contextlib import ExitStack
 from pathlib import Path
 
+from github_repo_auditor.output_file_safety import (
+    open_output_file,
+    validate_open_output_file,
+    validate_output_file,
+)
 from github_repo_auditor.report_enrichment import build_weekly_review_pack
 from github_repo_auditor.terminology import ACTION_SYNC_CANONICAL_LABELS
 
@@ -2436,7 +2443,8 @@ def build_scheduled_handoff(
             "No operator control-center artifact was found in the output directory."
         )
 
-    diff_data = _load_json(_latest_artifact(output_dir, "audit-diff-*.json"))
+    diff_path = _latest_artifact(output_dir, "audit-diff-*.json")
+    diff_data = _load_json(diff_path)
     summary = control_center.get("operator_summary", {})
     queue_summary = control_center.get("operator_queue_summary", {})
     username = control_center.get("username", "unknown")
@@ -2471,11 +2479,36 @@ def build_scheduled_handoff(
         "operator_recent_changes": control_center.get("operator_recent_changes", []),
         "issue_candidate": issue_candidate,
     }
-    markdown_path.write_text(
-        render_scheduled_handoff_markdown(payload), encoding="utf-8"
-    )
+    # Encode and validate both artifacts before opening either destination.
+    markdown = render_scheduled_handoff_markdown(payload).encode("utf-8", "strict")
     payload["markdown_path"] = str(markdown_path)
-    json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
+    json_bytes = json.dumps(payload, indent=2, allow_nan=False).encode("ascii")
+    paths = (markdown_path, json_path)
+    protected = tuple(path.stat() for path in (control_center_path, diff_path) if path)
+    for path in paths:
+        validate_output_file(path)
+    if markdown_path == json_path:
+        raise ValueError("Handoff destinations alias each other")
+    # Hold both checked handles before truncating either. Later I/O failures
+    # can leave partial outputs.
+    with ExitStack() as stack:
+        streams = {}
+        for index in sorted(range(2), key=lambda i: not paths[i].exists()):
+            streams[index] = stack.enter_context(
+                open_output_file(paths[index], truncate=False)
+            )
+        first = validate_open_output_file(
+            paths[0], streams[0], protected_files=protected
+        )
+        validate_open_output_file(
+            paths[1], streams[1], protected_files=(*protected, first)
+        )
+        for index, data in enumerate((markdown, json_bytes)):
+            stream = streams[index]
+            os.ftruncate(stream.fileno(), 0)
+            stream.write(data)
+            stream.flush()
     payload["json_path"] = str(json_path)
     return payload
 
