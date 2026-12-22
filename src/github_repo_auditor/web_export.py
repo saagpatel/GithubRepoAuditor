@@ -328,10 +328,17 @@ def _preflight_section(data: dict) -> str:
         return ""
     status, errors, warnings, checks = diagnostics
     rows = []
-    for check in checks[:6]:
+    notices = [check for check in checks if check.get("_notice")]
+    details = [check for check in checks if not check.get("_notice")]
+    for check in notices + details[:6]:
+        extra = ""
+        if check.get("details"):
+            extra += f"<br>{escape(check['details'])}"
+        if check.get("recommended_fix"):
+            extra += f"<br>Suggested fix: {escape(check['recommended_fix'])}"
         rows.append(
             f"<li><strong>{escape(str(check.get('category', 'setup')))}</strong>: "
-            f"{escape(str(check.get('summary', 'Issue detected')))}</li>"
+            f"{escape(str(check.get('summary', 'Issue detected')))}{extra}</li>"
         )
     return f"""
     <div class="section">

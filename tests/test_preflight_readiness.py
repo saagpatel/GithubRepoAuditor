@@ -108,3 +108,68 @@ def test_legacy_check_only_error_remains_scoped(tmp_path):
     snapshot = build_operator_snapshot(data, output_dir=tmp_path)
     assert snapshot["operator_setup_health"]["blocking_errors"] is None
     assert snapshot["operator_setup_health"]["warnings"] is None
+
+
+def test_producer_writeback_scopes_and_untrusted_text(monkeypatch):
+    from types import SimpleNamespace
+
+    from github_repo_auditor import diagnostics
+
+    monkeypatch.setattr(
+        diagnostics, "_resolve_github_token", lambda *_: ("token", "test")
+    )
+    monkeypatch.setattr(
+        diagnostics,
+        "_inspect_json_file",
+        lambda *_: {
+            "ok": True,
+            "exists": True,
+            "data": {"campaign_runs_db_id": "test"},
+            "message": "",
+        },
+    )
+    monkeypatch.setenv("NOTION_TOKEN", "test")
+    checks = []
+    args = SimpleNamespace(writeback_apply=True, writeback_target="all", campaign=None)
+    diagnostics._add_writeback_checks(checks, args)
+    diagnostics._add_notion_checks(checks, args, full=False)
+    by_key = {check.key: check.to_dict() for check in checks if check.status == "error"}
+    assert "campaign-selection" in by_key
+    assert "notion-writeback-actions" in by_key
+    for key, expected in (
+        ("campaign-selection", "none"),
+        ("notion-writeback-actions", "github"),
+    ):
+        data = _report_data(
+            preflight_summary={"checks": [by_key[key]]},
+            campaign_summary={"campaign_type": "security-review"},
+        )
+        security = _campaign(
+            build_action_sync_readiness_bundle(data, []), "security-review"
+        )
+        assert security["recommended_target"] == expected
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        {
+            "key": "output-dir",
+            "category": "filesystem",
+            "details": "/tmp/github/output",
+        },
+        {"key": "unknown", "category": "notion-auth"},
+        {"key": "github-token", "category": "notion"},
+        {"category": "filesystem", "summary": "GitHub output failed"},
+    ],
+)
+def test_unknown_conflicting_or_path_only_scopes_block_both(check):
+    data = _report_data(
+        preflight_summary={"checks": [{**check, "status": "error"}]},
+        campaign_summary={"campaign_type": "security-review"},
+    )
+    security = _campaign(
+        build_action_sync_readiness_bundle(data, []), "security-review"
+    )
+    assert security["recommended_target"] == "none"
+    assert security["readiness_stage"] == "blocked"

@@ -2731,21 +2731,23 @@ def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] |
     evidence = interpret_preflight(summary)
     if evidence.absent:
         return None
-    entries = [dict(check) for check in evidence.checks]
-    entries[:0] = [
-        {
-            "summary": f"Preflight check {index} is unreadable or inconsistent",
-            "category": "setup",
-        }
-        for index in evidence.unreadable_rows
-    ]
+    notices = []
     if not evidence.readable:
         message = (
             "Preflight summary is unreadable"
             if not isinstance(summary, dict)
             else "Preflight checks or summary are unreadable or inconsistent"
         )
-        entries.append({"summary": message, "category": "setup"})
+        notices.append({"summary": message, "category": "setup", "_notice": True})
+    notices.extend(
+        {
+            "summary": f"Preflight check {index} is unreadable or inconsistent",
+            "category": "setup",
+            "_notice": True,
+        }
+        for index in evidence.unreadable_rows[:2]
+    )
+    entries = notices + [dict(check) for check in evidence.checks]
     errors = display_report_count(evidence.errors)
     warnings = display_report_count(evidence.warnings)
     if evidence.readable and errors == warnings == "0" and not entries:

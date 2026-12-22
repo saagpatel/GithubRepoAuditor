@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from github_repo_auditor.preflight_evidence import interpret_preflight
+from github_repo_auditor.preflight_evidence import interpret_preflight, provider_scope
 from github_repo_auditor.ops_writeback import (
     CAMPAIGN_DEFINITIONS,
     build_campaign_bundle,
@@ -45,29 +45,25 @@ def _preflight_evidence_readable(report_data: dict[str, Any]) -> bool:
     return interpret_preflight(report_data["preflight_summary"]).readable
 
 
-def _has_blocking_check(report_data: dict[str, Any], keywords: tuple[str, ...]) -> bool:
+def _has_blocking_check(report_data: dict[str, Any], target: str) -> bool:
     for check in _preflight_checks(report_data):
         status = str(check.get("status") or check.get("severity") or "").lower()
         if status != "error":
             continue
-        haystack = " ".join(
-            str(check.get(key) or "").lower()
-            for key in ("key", "category", "summary", "details")
-        )
-        if any(keyword in haystack for keyword in keywords):
+        if provider_scope(check) in (None, "both", target):
             return True
     return False
 
 
 def _github_ready(report_data: dict[str, Any]) -> bool:
     return _preflight_evidence_readable(report_data) and not _has_blocking_check(
-        report_data, ("github", "writeback")
+        report_data, "github"
     )
 
 
 def _notion_ready(report_data: dict[str, Any]) -> bool:
     return _preflight_evidence_readable(report_data) and not _has_blocking_check(
-        report_data, ("notion",)
+        report_data, "notion"
     )
 
 

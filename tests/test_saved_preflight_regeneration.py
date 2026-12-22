@@ -15,6 +15,23 @@ from tests.test_cli_hardening import _make_args, _make_report_dict
     [
         (["invalid"], "Preflight summary is unreadable", "Unknown", "Unknown"),
         (
+            {"status": "=1+1", "checks": []},
+            "unreadable or inconsistent",
+            "Unknown",
+            "Unknown",
+        ),
+        (
+            {
+                "status": "ready",
+                "blocking_errors": 10**350,
+                "warnings": 0,
+                "checks": [],
+            },
+            "unreadable or inconsistent",
+            "Unknown",
+            "0",
+        ),
+        (
             {
                 "status": "blocked",
                 "blocking_errors": None,
@@ -121,6 +138,10 @@ def test_saved_preflight_regenerates_real_outputs(
             warning_cell = int(warnings) if warnings.isdecimal() else warnings
             assert rows[position + 2][:2] == ("Errors", error_cell)
             assert rows[position + 3][:2] == ("Warnings", warning_cell)
+            if isinstance(summary, dict) and summary.get("status") == "=1+1":
+                assert rows[position + 1][:2] == ("Status", "unknown")
+                cell = workbook[sheet].cell(row=position + 2, column=2)
+                assert cell.data_type == "s"
     finally:
         workbook.close()
     snapshot = build_operator_snapshot(data, output_dir=output)

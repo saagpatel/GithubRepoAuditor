@@ -76,3 +76,37 @@ def test_explicit_null_and_unreadable_rows_remain_visible(tmp_path, monkeypatch)
         "Preflight summary is unreadable"
         in write_markdown_report(report, tmp_path).read_text()
     )
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_summary_notice_and_surviving_details_are_visible(
+    tmp_path, monkeypatch, malformed
+):
+    monkeypatch.chdir(tmp_path)
+    checks = [None] * 9 if malformed else []
+    checks.extend(
+        {
+            "status": "warning",
+            "summary": f"Warning detail {i}",
+            "details": f"Evidence detail {i}",
+            "recommended_fix": "Review settings",
+        }
+        for i in range(7)
+    )
+    summary = {
+        "status": "warning",
+        "blocking_errors": 0,
+        "warnings": 0,
+        "checks": checks,
+    }
+    report = _make_report()
+    report.preflight_summary = summary
+    for output in (
+        _preflight_section({"preflight_summary": summary}),
+        write_markdown_report(report, tmp_path).read_text(),
+    ):
+        assert "checks or summary are unreadable or inconsistent" in output
+        assert "Warning detail 0" in output
+        assert "Warning detail 1" in output
+        assert "Evidence detail 0" in output
+        assert "Review settings" in output

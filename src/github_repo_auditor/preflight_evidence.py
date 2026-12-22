@@ -15,7 +15,54 @@ class PreflightEvidence:
 
 
 def count_value(value: object) -> int | None:
-    return value if type(value) is int and value >= 0 else None
+    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+
+_KEY_SCOPES = {
+    "github": "github",
+    "github-token": "github",
+    "github-writeback-auth": "github",
+    "notion": "notion",
+    "notion-token": "notion",
+    "notion-config": "notion",
+    "notion-events-db": "notion",
+    "notion-projects-source": "notion",
+    "notion-writeback-actions": "notion",
+    "notion-writeback-campaigns": "notion",
+    "campaign-selection": "both",
+}
+_CATEGORY_SCOPES = {
+    "github": "github",
+    "github-auth": "github",
+    "notion": "notion",
+    "notion-auth": "notion",
+}
+
+
+def provider_scope(check: dict) -> str | None:
+    """Resolve only documented diagnostic identities. Unknown or conflicting IDs block both."""
+    key = str(check.get("key") or "").strip().lower()
+    category = str(check.get("category") or "").strip().lower()
+    key_scope = _KEY_SCOPES.get(key)
+    category_scope = _CATEGORY_SCOPES.get(category)
+    if key:
+        if key_scope is None:
+            return None
+        if category and category_scope != key_scope:
+            # This producer category is shared by the three writeback checks.
+            if not (
+                category == "campaign-writeback"
+                and key
+                in {
+                    "github-writeback-auth",
+                    "notion-writeback-actions",
+                    "notion-writeback-campaigns",
+                    "campaign-selection",
+                }
+            ):
+                return None
+        return key_scope
+    return category_scope
 
 
 def interpret_preflight(summary: object) -> PreflightEvidence:
@@ -46,6 +93,7 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
         "blocked",
     ):
         readable = False
+        status = "unknown"
     raw_checks = summary.get("checks")
     if not isinstance(raw_checks, list):
         # Older clean summaries can explicitly record both zero counts.
@@ -90,12 +138,7 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
         if check_status in totals:
             totals[check_status] += 1
         if check_status == "error":
-            # An error without a recognizable target cannot establish either
-            # destination's readiness.
-            text = " ".join(
-                check.get(k, "") for k in ("key", "category", "summary", "details")
-            ).lower()
-            if not any(word in text for word in ("github", "writeback", "notion")):
+            if provider_scope(check) is None:
                 readable = False
                 row_readable = False
         if not row_readable:

@@ -269,10 +269,16 @@ def write_markdown_report(
         _w("### Preflight Diagnostics")
         _w("")
         _w(f"- Status: **{status}** | Errors: {errors} | Warnings: {warnings}")
-        for check in checks[:5]:
+        notices = [check for check in checks if check.get("_notice")]
+        details = [check for check in checks if not check.get("_notice")]
+        for check in notices + details[:5]:
             _w(
                 f"- {check.get('summary', 'Issue detected')} ({check.get('category', 'setup')})"
             )
+            if check.get("details"):
+                _w(f"  {check['details']}")
+            if check.get("recommended_fix"):
+                _w(f"  Suggested fix: {check['recommended_fix']}")
         _w("")
 
     report_dict = report.to_dict()
