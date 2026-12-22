@@ -17,6 +17,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from sys import modules
 
 from github_repo_auditor import linux_publication_mount
 from github_repo_auditor.checkpoint_worker import (
@@ -42,7 +43,7 @@ def _task():
     # The synchronous service has no event loop. Importing asyncio just to
     # check can preload a prohibited interpreter adapter on Python 3.14.
     # If a caller already uses asyncio, retain the task ownership check.
-    asyncio = sys.modules.get("asyncio")
+    asyncio = modules.get("asyncio")
     if asyncio is None:
         return None
     try:
