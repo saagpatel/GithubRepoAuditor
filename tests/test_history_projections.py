@@ -107,3 +107,25 @@ def test_complete_empty_run_counts_as_zero_but_empty_fragment_is_not_a_run(tmp_p
     (trend,) = load_language_trends(tmp_path)
     assert trend["repos_per_run"] == [1, 0]
     assert trend["category"] == "Decline"
+
+
+@pytest.mark.parametrize("value", [10**400, -(10**400), 1e308])
+@pytest.mark.parametrize("field", ["average", "overall", "lens", "weight"])
+def test_overflowing_scores_cannot_become_comparison_evidence(tmp_path, value, field):
+    old = write_run(tmp_path, "old", report(0.25), 100)
+    bad = report(0.5)
+    if field == "average":
+        bad["average_score"] = value
+    elif field == "overall":
+        bad["audits"][0]["overall_score"] = value
+    else:
+        bad["profiles"] = {
+            "default": {"lens_weights": {"quality": value if field == "weight" else 2}}
+        }
+        bad["audits"][0]["lenses"] = {
+            "quality": {"score": value if field == "lens" else 2}
+        }
+    write_run(tmp_path, "bad", bad, 200)
+    current = write_run(tmp_path, "current", report(0.75), 300)
+    assert find_previous(current.name, tmp_path) == old
+    assert "café" in format_diff_markdown(diff_reports(old, current))

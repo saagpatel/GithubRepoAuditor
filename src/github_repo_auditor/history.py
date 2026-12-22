@@ -106,15 +106,18 @@ def _validate_history_report(data: object) -> dict:
     json.dumps(data, allow_nan=False)
     if not isinstance(data.get("generated_at"), str) or not data["generated_at"]:
         raise ValueError("Invalid history report date")
-    if type(data.get("average_score")) not in (int, float):
+
+    def number(value):
+        # Keep score inputs within the exact integer range of binary64.
+        # Conversion, subtraction and weighted products must stay finite.
+        return type(value) in (int, float) and abs(value) <= (1 << 53) - 1
+
+    if not number(data.get("average_score")):
         raise ValueError("Invalid history report score")
     if type(data.get("repos_audited", 0)) is not int:
         raise ValueError("Invalid history report count")
     if not isinstance(data.get("tier_distribution", {}), dict):
         raise ValueError("Invalid history report tiers")
-
-    def number(value):
-        return type(value) in (int, float)
 
     def scored_mapping(value, score_key):
         return isinstance(value, dict) and all(
@@ -163,7 +166,7 @@ def _validate_history_report(data: object) -> dict:
                 metadata.get("language") is None
                 or isinstance(metadata["language"], str)
             )
-            or type(audit.get("overall_score")) not in (int, float)
+            or not number(audit.get("overall_score"))
         ):
             raise ValueError("Invalid history audit metadata or score")
         if (
