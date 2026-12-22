@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-from types import SimpleNamespace
 
 import pytest
 import requests
@@ -9,16 +8,7 @@ import requests
 from github_repo_auditor.github_client import REST_API_VERSION, GitHubClient
 from github_repo_auditor.http_link_header import next_link_from_header
 
-
-@pytest.fixture(autouse=True)
-def scanner_json_stub(monkeypatch):
-    # Existing endpoint tests supply JSON stubs. Pagination tests replace this method.
-    def request(client, url, params):
-        return SimpleNamespace(
-            status_code=200, headers={}, json=lambda: client._fetch_json(url, params)
-        )
-
-    monkeypatch.setattr(GitHubClient, "_scanner_request", request)
+pytestmark = pytest.mark.usefixtures("synthetic_scanner_pages")
 
 
 class _MemoryCache:
@@ -145,26 +135,26 @@ class TestGitHubClientHardening:
 
         def _fake_fetch(url, params=None):
             if url.endswith("/secret-scanning/alerts"):
-                return [{"state": "open", "number": 1}, {"state": "open", "number": 2}]
+                return [{"number": 1, "state": "open"}, {"number": 2, "state": "open"}]
             if url.endswith("/code-scanning/alerts"):
                 return [
                     {
-                        "state": "open",
                         "number": 1,
+                        "state": "open",
                         "rule": {"security_severity_level": "critical"},
                     },
                     {
-                        "state": "open",
                         "number": 2,
+                        "state": "open",
                         "rule": {"id": "CodeReviewID", "severity": "error"},
                     },
                     {
-                        "state": "open",
                         "number": 5,
+                        "state": "open",
                         "rule": {"id": "ConcreteRuleID", "severity": "error"},
                     },
-                    {"state": "open", "number": 3, "rule": {"severity": "medium"}},
-                    {"state": "open", "number": 4, "rule": {"severity": "note"}},
+                    {"number": 3, "state": "open", "rule": {"severity": "medium"}},
+                    {"number": 4, "state": "open", "rule": {"severity": "note"}},
                 ]
             if url.endswith("/dependency-graph/sbom"):
                 return {

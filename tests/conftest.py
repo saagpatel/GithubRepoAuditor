@@ -8,6 +8,21 @@ import pytest
 from github_repo_auditor.models import RepoMetadata
 
 
+@pytest.fixture
+def synthetic_scanner_pages(monkeypatch):
+    """Give existing mocked JSON fixtures an explicitly terminal scanner page."""
+    from github_repo_auditor.github_client import GitHubClient
+
+    from types import SimpleNamespace
+
+    def request(client, url, params):
+        return SimpleNamespace(
+            status_code=200, headers={}, json=lambda: client._fetch_json(url, params)
+        )
+
+    monkeypatch.setattr(GitHubClient, "_scanner_request", request)
+
+
 @pytest.fixture(autouse=True)
 def clear_reckoning_overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Private runtime settings must not affect fixture exports."""

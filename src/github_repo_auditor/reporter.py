@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from github_repo_auditor.scanner_exports import display_security_count
 from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.report_enrichment import (
     build_follow_through_checkpoint,
@@ -1796,32 +1797,47 @@ def write_markdown_report(
             )
         _w("")
 
-    if report.security_posture:
+    from github_repo_auditor.portfolio_intelligence import (
+        security_overview,
+        security_score_label,
+    )
+
+    posture = security_overview(report_dict)
+    if posture is not None:
         _w("### Security Overview")
         _w("")
-        provider_coverage = report.security_posture.get("provider_coverage", {})
-        open_alerts = report.security_posture.get("open_alerts", {})
         _w(
-            f"- Average posture score: {report.security_posture.get('average_score', 0):.2f}"
+            f"- Average posture score: {security_score_label(posture.get('average_score'))}"
+        )
+        for key, title in (
+            ("critical_repos", "Critical repos"),
+            ("repos_with_secrets", "Repos with secrets"),
+        ):
+            rows = posture.get(key)
+            label = "Unknown"
+            if isinstance(rows, list) and all(isinstance(name, str) for name in rows):
+                label = ", ".join(rows[:5]) or "—"
+            _w(f"- {title}: {label}")
+        from github_repo_auditor.portfolio_intelligence import (
+            historical_scanner_observations,
+            coverage_label,
+            saved_scanner_total,
+        )
+
+        _w(
+            f"- GitHub coverage: {coverage_label(report_dict, 'github')} repos | "
+            f"Scorecard coverage: {coverage_label(report_dict, 'scorecard')} repos"
         )
         _w(
-            f"- Critical repos: {', '.join(report.security_posture.get('critical_repos', [])[:5]) or '—'}"
+            f"- Open alerts: code scanning {display_security_count(saved_scanner_total(report_dict, 'code_scanning'))}, "
+            f"secret scanning {display_security_count(saved_scanner_total(report_dict, 'secret_scanning'))}"
         )
-        _w(
-            f"- Repos with secrets: {', '.join(report.security_posture.get('repos_with_secrets', [])[:5]) or '—'}"
-        )
-        if provider_coverage:
-            _w(
-                f"- GitHub coverage: {provider_coverage.get('github', {}).get('available_repos', 0)}/"
-                f"{provider_coverage.get('github', {}).get('total_repos', 0)} repos | "
-                f"Scorecard coverage: {provider_coverage.get('scorecard', {}).get('available_repos', 0)}/"
-                f"{provider_coverage.get('scorecard', {}).get('total_repos', 0)} repos"
-            )
-        if open_alerts:
-            _w(
-                f"- Open alerts: code scanning {open_alerts.get('code_scanning', 0)}, "
-                f"secret scanning {open_alerts.get('secret_scanning', 0)}"
-            )
+        for scanner in ("code_scanning", "secret_scanning"):
+            observed = historical_scanner_observations(report_dict, scanner)
+            if observed is not None:
+                _w(
+                    f"- {scanner.replace('_', ' ').title()} historical observations: {observed} (total unverified)"
+                )
         _w("")
 
     if risk_lookup:
@@ -2261,21 +2277,32 @@ def write_markdown_report(
             if risk_entry.get("risk_summary"):
                 risk_line += f" — {risk_entry['risk_summary']}"
             _w(risk_line)
-        if audit.security_posture:
+        if isinstance(audit.security_posture, dict) and audit.security_posture:
             _w("")
             _w("**Security Posture:**")
             _w(
                 f"- Label: {audit.security_posture.get('label', 'unknown')} | "
-                f"Score: {audit.security_posture.get('score', 0):.2f} | "
-                f"Secrets: {audit.security_posture.get('secrets_found', 0)}"
+                f"Score: {security_score_label(audit.security_posture.get('score'))} | "
+                f"Secrets: {display_security_count(audit.security_posture.get('secrets_found'))}"
             )
-            github = audit.security_posture.get("github", {})
-            if github:
-                _w(
-                    f"- GitHub controls: code scanning {github.get('code_scanning_status', 'unavailable')}, "
-                    f"secret scanning {github.get('secret_scanning_status', 'unavailable')}, "
-                    f"SBOM {github.get('sbom_status', 'unavailable')}"
+            if "github" in audit.security_posture:
+                from github_repo_auditor.portfolio_intelligence import (
+                    sbom_status_label,
+                    scanner_status_label,
+                    verified_provider,
                 )
+
+                github = verified_provider(
+                    audit.security_posture, "github", full_name=audit.metadata.full_name
+                )
+                if github is None:
+                    _w("- GitHub controls: Unknown")
+                else:
+                    _w(
+                        f"- GitHub controls: code scanning {scanner_status_label(github, 'code_scanning', full_name=audit.metadata.full_name)}, "
+                        f"secret scanning {scanner_status_label(github, 'secret_scanning', full_name=audit.metadata.full_name)}, "
+                        f"SBOM {sbom_status_label(github)}"
+                    )
             recommendations = audit.security_posture.get("recommendations", [])
             if recommendations:
                 _w("- Governance preview:")

@@ -142,7 +142,15 @@ def write_hidden_data_tables(
             "security_control_rows",
             "Data_SecurityControls",
             "tblSecurityControls",
-            ["Repo", "Control", "Status", "Source", "Details"],
+            [
+                "Repo",
+                "Control",
+                "Status",
+                "Source",
+                "Details",
+                "Observed Count",
+                "Complete",
+            ],
         ),
         (
             "security_provider_rows",
@@ -154,7 +162,14 @@ def write_hidden_data_tables(
             "security_alert_rows",
             "Data_SecurityAlerts",
             "tblSecurityAlerts",
-            ["Repo", "Alert Type", "Open Count", "Status"],
+            [
+                "Repo",
+                "Alert Type",
+                "Open Count",
+                "Status",
+                "Observed Count",
+                "Complete",
+            ],
         ),
         (
             "action_rows",

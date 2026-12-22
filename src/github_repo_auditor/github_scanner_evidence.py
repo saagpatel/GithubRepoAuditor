@@ -4,6 +4,33 @@ import re
 from collections.abc import Mapping
 from urllib.parse import parse_qs, urlsplit
 
+from github_repo_auditor.github_endpoint_evidence import same_repository
+from github_repo_auditor.github_owner import valid_saved_owner
+
+SCANNER_PROOF_VERSION = "github-open-alerts-v1"
+MAX_SCANNER_ALERTS = 20 * 100
+
+
+def valid_scanner_proof(proof: object, target: str | None = None) -> bool:
+    """Validate the acquisition record and its repository binding.
+
+    This is a saved format marker, not a cryptographic signature.
+    """
+    if not isinstance(proof, dict) or set(proof) != {"version", "target"}:
+        return False
+    name = proof.get("target")
+    if not isinstance(name, str):
+        return False
+    owner, separator, repo = name.partition("/")
+    return (
+        proof.get("version") == SCANNER_PROOF_VERSION
+        and bool(separator)
+        and valid_saved_owner(owner)
+        and bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", repo))
+        and repo not in {".", ".."}
+        and (target is None or same_repository(name, target))
+    )
+
 
 def scanner_link(headers: object) -> tuple[str | None, bool]:
     """Read a single case-insensitive Link header from fresh response metadata."""

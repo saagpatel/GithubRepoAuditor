@@ -10,6 +10,7 @@ from github_repo_auditor.github_endpoint_evidence import (
     saved_sbom_evidence,
     supported_configuration,
 )
+from github_repo_auditor.github_scanner_evidence import valid_scanner_proof
 from github_repo_auditor.models import AnalyzerResult, RepoAudit, RepoMetadata
 
 if TYPE_CHECKING:
@@ -201,8 +202,12 @@ def load_github_security(
             "sbom_status": "unavailable",
             "code_scanning_status": "unavailable",
             "code_scanning_alerts": None,
+            "code_scanning_observed_alerts": None,
+            "code_scanning_alerts_complete": False,
             "secret_scanning_status": "unavailable",
             "secret_scanning_alerts": None,
+            "secret_scanning_observed_alerts": None,
+            "secret_scanning_alerts_complete": False,
             "evidence": [],
         }
 
@@ -222,6 +227,15 @@ def load_github_security(
     )
     secret_scan = github_client.get_secret_scanning_alert_count(owner, repo)
     code_scan = github_client.get_code_scanning_alert_count(owner, repo)
+    # An invalid acquisition record must never fall back to legacy evidence.
+    if "proof" in secret_scan and not valid_scanner_proof(
+        secret_scan["proof"], metadata.full_name
+    ):
+        secret_scan = {"available": False, "open_alerts": None}
+    if "proof" in code_scan and not valid_scanner_proof(
+        code_scan["proof"], metadata.full_name
+    ):
+        code_scan = {"available": False, "open_alerts": None}
     identity_conflict = (
         isinstance(repo_data, dict)
         and "full_name" in repo_data
@@ -245,6 +259,7 @@ def load_github_security(
         dependency_graph_enabled = True
         dependency_graph_status = "enabled"
 
+    # Preserve lower bounds for triage separately from exact exportable totals.
     def scan_count(scan: dict) -> int | None:
         count = scan.get("observed_alerts", scan.get("open_alerts"))
         return (
@@ -253,8 +268,17 @@ def load_github_security(
             else None
         )
 
-    def scan_status(scan: dict, key: str) -> str:
-        count = scan_count(scan)
+    secret_count = scan_count(secret_scan)
+    code_count = scan_count(code_scan)
+
+    def describe_scan(status: str, scan: dict, count: int | None) -> str:
+        if not scan.get("available") or count is None:
+            return status
+        qualifier = "at least " if scan.get("open_alerts") is None else ""
+        noun = "alert" if count == 1 else "alerts"
+        return f"{status} ({qualifier}{count} {noun})"
+
+    def scan_status(count: int | None, key: str) -> str:
         if count is not None and count > 0:
             return "alerts-open"
         configured = analysis.get(key, {}).get("status")
@@ -262,37 +286,31 @@ def load_github_security(
             return configured
         return "enabled" if count == 0 else "unavailable"
 
-    secret_scanning_status = scan_status(secret_scan, "secret_scanning")
-    code_scanning_status = scan_status(code_scan, "code_scanning")
+    secret_scanning_status = scan_status(secret_count, "secret_scanning")
+    code_scanning_status = scan_status(code_count, "code_scanning")
 
     evidence: list[str] = []
     if dependency_graph_status != "unavailable":
         evidence.append(f"Dependency graph: {dependency_graph_status}")
     if sbom.get("available"):
         evidence.append("SBOM export available")
+    elif sbom.get("http_status") == 404:
+        evidence.append("SBOM export unavailable")
     if code_scanning_status != "unavailable":
         evidence.append(
             "Code scanning: "
-            + (
-                f"{code_scanning_status} ({'at least ' if code_scan.get('open_alerts') is None else ''}{scan_count(code_scan)} alerts)"
-                if scan_count(code_scan) is not None
-                else code_scanning_status
-            )
+            + describe_scan(code_scanning_status, code_scan, code_count)
         )
     if secret_scanning_status != "unavailable":
         evidence.append(
             "Secret scanning: "
-            + (
-                f"{secret_scanning_status} ({'at least ' if secret_scan.get('open_alerts') is None else ''}{scan_count(secret_scan)} alerts)"
-                if scan_count(secret_scan) is not None
-                else secret_scanning_status
-            )
+            + describe_scan(secret_scanning_status, secret_scan, secret_count)
         )
 
     provider_available = bool(
         config_measured
-        or scan_count(secret_scan) is not None
-        or scan_count(code_scan) is not None
+        or secret_count is not None
+        or code_count is not None
         or sbom.get("available")
     )
     return {
@@ -307,8 +325,13 @@ def load_github_security(
         "sbom_status": "enabled" if sbom.get("available") else "unavailable",
         "code_scanning_status": code_scanning_status,
         "code_scanning_alerts": code_scan.get("open_alerts"),
-        "code_scanning_observed_alerts": scan_count(code_scan),
+        "code_scanning_observed_alerts": code_count,
         "code_scanning_alerts_complete": code_scan.get("complete") is True,
+        **(
+            {"code_scanning_proof": code_scan["proof"]}
+            if valid_scanner_proof(code_scan.get("proof"), metadata.full_name)
+            else {}
+        ),
         "code_scanning_critical_alerts": code_scan.get("critical", 0),
         "code_scanning_high_alerts": code_scan.get("high", 0),
         "code_scanning_actionable_high_alerts": code_scan.get("actionable_high"),
@@ -318,8 +341,13 @@ def load_github_security(
         "code_scanning_unclassified_alerts": code_scan.get("unclassified"),
         "secret_scanning_status": secret_scanning_status,
         "secret_scanning_alerts": secret_scan.get("open_alerts"),
-        "secret_scanning_observed_alerts": scan_count(secret_scan),
+        "secret_scanning_observed_alerts": secret_count,
         "secret_scanning_alerts_complete": secret_scan.get("complete") is True,
+        **(
+            {"secret_scanning_proof": secret_scan["proof"]}
+            if valid_scanner_proof(secret_scan.get("proof"), metadata.full_name)
+            else {}
+        ),
         "security_and_analysis": analysis,
         "evidence": evidence,
     }
@@ -352,7 +380,8 @@ def _github_provider_score(github: dict) -> float | None:
 
     code_status = github.get("code_scanning_status")
     code_alerts = (
-        github.get("code_scanning_observed_alerts", github.get("code_scanning_alerts"))
+        github.get("code_scanning_observed_alerts")
+        or github.get("code_scanning_alerts")
         or 0
     )
     code_disabled = _configured_disabled(github, "code_scanning")
@@ -365,9 +394,8 @@ def _github_provider_score(github: dict) -> float | None:
 
     secret_status = github.get("secret_scanning_status")
     secret_alerts = (
-        github.get(
-            "secret_scanning_observed_alerts", github.get("secret_scanning_alerts")
-        )
+        github.get("secret_scanning_observed_alerts")
+        or github.get("secret_scanning_alerts")
         or 0
     )
     secret_disabled = _configured_disabled(github, "secret_scanning")
@@ -461,7 +489,11 @@ def _build_security_recommendations(
                 "code_scanning_high_alerts" not in github
                 and "code_scanning_critical_alerts" not in github
             ):
-                critical_high = github.get("code_scanning_alerts") or 0
+                critical_high = (
+                    github.get("code_scanning_observed_alerts")
+                    or github.get("code_scanning_alerts")
+                    or 0
+                )
             warning_alerts = (github.get("code_scanning_warning_alerts") or 0) + (
                 github.get("code_scanning_contextual_high_alerts") or 0
             )

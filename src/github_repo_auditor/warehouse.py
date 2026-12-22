@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from github_repo_auditor.models import AuditReport
+from github_repo_auditor.scanner_exports import sbom_export, scanner_export
 
 WAREHOUSE_FILENAME = "portfolio-warehouse.db"
 WAREHOUSE_SCHEMA_VERSION = 17
@@ -1003,6 +1004,9 @@ def _insert_run(
             )
 
         security = audit.security_posture or {}
+        sbom_status, sbom_available = sbom_export(
+            security, full_name=audit.metadata.full_name
+        )
         conn.execute(
             """
             INSERT OR REPLACE INTO security_posture (
@@ -1035,46 +1039,33 @@ def _insert_run(
                 "details": {"has_dependabot": security.get("has_dependabot", False)},
             },
             "dependency_graph": {
-                "status": security.get("github", {}).get(
-                    "dependency_graph_status", "unavailable"
-                ),
+                "status": sbom_status,
                 "source": "github",
                 "details": {
-                    "enabled": security.get("github", {}).get(
-                        "dependency_graph_enabled"
-                    ),
+                    "enabled": sbom_available,
                 },
             },
             "sbom_export": {
-                "status": security.get("github", {}).get("sbom_status", "unavailable"),
+                "status": sbom_status,
                 "source": "github",
                 "details": {
-                    "exportable": security.get("github", {}).get("sbom_exportable"),
-                },
-            },
-            "code_scanning": {
-                "status": security.get("github", {}).get(
-                    "code_scanning_status", "unavailable"
-                ),
-                "source": "github",
-                "details": {
-                    "open_alerts": security.get("github", {}).get(
-                        "code_scanning_alerts"
-                    ),
-                },
-            },
-            "secret_scanning": {
-                "status": security.get("github", {}).get(
-                    "secret_scanning_status", "unavailable"
-                ),
-                "source": "github",
-                "details": {
-                    "open_alerts": security.get("github", {}).get(
-                        "secret_scanning_alerts"
-                    ),
+                    "exportable": sbom_available,
                 },
             },
         }
+        for scanner in ("code_scanning", "secret_scanning"):
+            status, exact, observed, complete = scanner_export(
+                security, scanner, full_name=audit.metadata.full_name
+            )
+            controls[scanner] = {
+                "status": status,
+                "source": "github",
+                "details": {
+                    "open_alerts": exact,
+                    "observed_alerts": observed,
+                    "complete": complete,
+                },
+            }
         for control_name, control_data in controls.items():
             conn.execute(
                 """
@@ -1092,46 +1083,39 @@ def _insert_run(
                 ),
             )
 
-        alerts = {
-            "code_scanning": {
-                "open_count": security.get("github", {}).get("code_scanning_alerts")
-                or 0,
-                "source": "github",
-                "details": {
-                    "status": security.get("github", {}).get(
-                        "code_scanning_status", "unavailable"
-                    )
-                },
-            },
-            "secret_scanning": {
-                "open_count": security.get("github", {}).get("secret_scanning_alerts")
-                or 0,
-                "source": "github",
-                "details": {
-                    "status": security.get("github", {}).get(
-                        "secret_scanning_status", "unavailable"
-                    )
-                },
-            },
-        }
-        for alert_type, alert_data in alerts.items():
+        # An updated run may reuse this ID. Remove obsolete scanner totals
+        # before inserting the currently verified exact counts.
+        conn.execute(
+            "DELETE FROM security_alerts WHERE run_id = ? AND repo_id = ? "
+            "AND alert_type IN ('code_scanning', 'secret_scanning')",
+            (run_id, repo_id),
+        )
+        for scanner in ("code_scanning", "secret_scanning"):
+            status, exact, _, complete = scanner_export(
+                security, scanner, full_name=audit.metadata.full_name
+            )
+            if not complete:
+                continue
             conn.execute(
-                """
-                INSERT OR REPLACE INTO security_alerts (
+                """INSERT OR REPLACE INTO security_alerts (
                     run_id, repo_id, alert_type, open_count, source, details_json
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
+                ) VALUES (?, ?, ?, ?, ?, ?)""",
                 (
                     run_id,
                     repo_id,
-                    alert_type,
-                    alert_data.get("open_count", 0),
-                    alert_data.get("source", "merged"),
-                    json.dumps(alert_data.get("details", {})),
+                    scanner,
+                    exact,
+                    "github",
+                    json.dumps({"status": status}),
                 ),
             )
 
-        for provider_name, provider_data in (security.get("providers") or {}).items():
+        providers = security.get("providers")
+        for provider_name, provider_data in (
+            providers if isinstance(providers, dict) else {}
+        ).items():
+            if not isinstance(provider_data, dict):
+                continue
             details = (
                 security.get(provider_name, {})
                 if provider_name in {"local", "github", "scorecard"}

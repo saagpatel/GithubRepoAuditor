@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from github_repo_auditor.analyst_views import build_analyst_context
+from github_repo_auditor.scanner_exports import display_security_count as _display_count
 from github_repo_auditor.report_enrichment import (
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
@@ -906,35 +907,68 @@ def _lens_summary_section(report_data: dict) -> str:
     </div>"""
 
 
+def _combined_open_alerts(report: dict) -> str:
+    """Display totals only when both saved scanner aggregates are verified."""
+    from github_repo_auditor.portfolio_intelligence import saved_scanner_total
+
+    return _display_count(
+        saved_scanner_total(report, "code_scanning"),
+        saved_scanner_total(report, "secret_scanning"),
+    )
+
+
 def _security_overview_section(report_data: dict) -> str:
-    posture = report_data.get("security_posture", {})
-    coverage = posture.get("provider_coverage", {})
-    alerts = posture.get("open_alerts", {})
-    if not posture:
+    from github_repo_auditor.portfolio_intelligence import (
+        security_overview,
+        security_score_label,
+    )
+
+    posture = security_overview(report_data)
+    if posture is None:
         return ""
+
+    def available_count(provider: str) -> str:
+        from github_repo_auditor.portfolio_intelligence import saved_provider_coverage
+
+        return _display_count(saved_provider_coverage(report_data, provider))
+
+    from github_repo_auditor.portfolio_intelligence import (
+        historical_scanner_observations,
+    )
+
+    historical = []
+    for scanner in ("code_scanning", "secret_scanning"):
+        observed = historical_scanner_observations(report_data, scanner)
+        if observed is not None:
+            historical.append(
+                f"{scanner.replace('_', ' ').title()}: {observed} historical observations (total unverified)"
+            )
+    historical_text = "<br>".join(historical)
+    score_label = security_score_label(posture.get("average_score"))
     return f"""
     <div class="section">
       <h2>Security Overview</h2>
       <div class="lens-grid">
         <div class="lens-card">
           <div class="kpi-label">Avg Security Score</div>
-          <div class="lens-score">{posture.get("average_score", 0):.2f}</div>
+          <div class="lens-score">{score_label}</div>
           <div class="lens-text">Portfolio-wide merged security posture.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">GitHub Coverage</div>
-          <div class="lens-score">{coverage.get("github", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{available_count("github")}</div>
           <div class="lens-text">Repos with GitHub-native security evidence available.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">Scorecard Coverage</div>
-          <div class="lens-score">{coverage.get("scorecard", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{available_count("scorecard")}</div>
           <div class="lens-text">Repos with external Scorecard evidence loaded.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">Open Alerts</div>
-          <div class="lens-score">{alerts.get("code_scanning", 0) + alerts.get("secret_scanning", 0)}</div>
+          <div class="lens-score">{_combined_open_alerts(report_data)}</div>
           <div class="lens-text">Combined code and secret scanning alerts.</div>
+          <div class="lens-text">{historical_text}</div>
         </div>
       </div>
     </div>"""

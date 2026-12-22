@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from github_repo_auditor.analyst_views import build_analyst_context
+from github_repo_auditor.scanner_exports import sbom_export, scanner_export
 from github_repo_auditor.excel_report_helpers import collection_memberships
 from github_repo_auditor.excel_timeline_helpers import (
     extend_portfolio_trend_with_current,
@@ -167,7 +168,9 @@ def build_core_hidden_rows(
                 "; ".join(posture.get("evidence", [])),
             ]
         )
-        github = posture.get("github", {})
+        sbom_status, sbom_available = sbom_export(
+            posture, full_name=metadata.get("full_name") or ""
+        )
         security_control_rows.extend(
             [
                 [
@@ -187,61 +190,53 @@ def build_core_hidden_rows(
                 [
                     repo_name,
                     "dependency_graph",
-                    github.get("dependency_graph_status", "unavailable"),
+                    sbom_status,
                     "github",
-                    str(github.get("dependency_graph_enabled")),
+                    str(sbom_available),
                 ],
                 [
                     repo_name,
                     "sbom_export",
-                    github.get("sbom_status", "unavailable"),
+                    sbom_status,
                     "github",
-                    str(github.get("sbom_exportable")),
-                ],
-                [
-                    repo_name,
-                    "code_scanning",
-                    github.get("code_scanning_status", "unavailable"),
-                    "github",
-                    str(github.get("code_scanning_alerts")),
-                ],
-                [
-                    repo_name,
-                    "secret_scanning",
-                    github.get("secret_scanning_status", "unavailable"),
-                    "github",
-                    str(github.get("secret_scanning_alerts")),
+                    str(sbom_available),
                 ],
             ]
         )
-        for provider_name, provider_data in (posture.get("providers") or {}).items():
+        for scanner in ("code_scanning", "secret_scanning"):
+            status, exact, observed, complete = scanner_export(
+                posture, scanner, full_name=metadata.get("full_name") or ""
+            )
+            security_control_rows.append(
+                [
+                    repo_name,
+                    scanner,
+                    status,
+                    "github",
+                    "" if exact is None else str(exact),
+                    observed,
+                    complete,
+                ]
+            )
+            security_alert_rows.append(
+                [repo_name, scanner, exact, status, observed, complete]
+            )
+        providers = posture.get("providers")
+        for provider_name, provider_data in (
+            providers if isinstance(providers, dict) else {}
+        ).items():
+            if not isinstance(provider_data, dict):
+                continue
+            detail = posture.get(provider_name)
             security_provider_rows.append(
                 [
                     repo_name,
                     provider_name,
-                    "Yes" if provider_data.get("available") else "No",
+                    "Yes" if provider_data.get("available") is True else "No",
                     provider_data.get("score", ""),
-                    posture.get(provider_name, {}).get("reason", "")
-                    if provider_name != "local"
-                    else "",
+                    detail.get("reason", "") if isinstance(detail, dict) else "",
                 ]
             )
-        security_alert_rows.append(
-            [
-                repo_name,
-                "code_scanning",
-                github.get("code_scanning_alerts") or 0,
-                github.get("code_scanning_status", "unavailable"),
-            ]
-        )
-        security_alert_rows.append(
-            [
-                repo_name,
-                "secret_scanning",
-                github.get("secret_scanning_alerts") or 0,
-                github.get("secret_scanning_status", "unavailable"),
-            ]
-        )
         for recommendation in posture.get("recommendations", []):
             governance_rows.append(
                 [

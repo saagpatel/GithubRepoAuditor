@@ -14,6 +14,7 @@ from urllib3.util import Retry
 
 from github_repo_auditor.github_endpoint_evidence import valid_sbom_document
 from github_repo_auditor.github_scanner_evidence import (
+    SCANNER_PROOF_VERSION,
     alert_identity,
     next_scanner_page,
     scanner_link,
@@ -542,6 +543,7 @@ class GitHubClient:
         return {
             "available": True,
             "http_status": status,
+            "proof": {"version": SCANNER_PROOF_VERSION, "target": f"{owner}/{repo}"},
             "open_alerts": len(rows) if complete else None,
             "observed_alerts": len(rows),
             "complete": complete,

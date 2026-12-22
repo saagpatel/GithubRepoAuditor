@@ -13,17 +13,6 @@ from github_repo_auditor.github_endpoint_evidence import (
 from github_repo_auditor.security_intelligence import load_github_security
 
 
-@pytest.fixture(autouse=True)
-def scanner_json_stub(monkeypatch):
-    # Existing endpoint tests supply JSON stubs. Pagination tests replace this method.
-    def request(client, url, params):
-        return SimpleNamespace(
-            status_code=200, headers={}, json=lambda: client._fetch_json(url, params)
-        )
-
-    monkeypatch.setattr(GitHubClient, "_scanner_request", request)
-
-
 def document(packages, name="owner/repo"):
     return {
         "name": name,
@@ -198,7 +187,6 @@ def test_unavailable_configuration_is_not_used_as_evidence():
         "secret_scanning_non_provider_patterns",
         "secret_scanning_delegated_alert_dismissal",
         "secret_scanning_delegated_bypass",
-        "secret_scanning_validity_checks",
     ],
 )
 def test_documented_setting_is_independent_evidence(key):
@@ -234,7 +222,6 @@ def test_mixed_documented_configuration_retained(monkeypatch):
                 "secret_scanning_non_provider_patterns",
                 "secret_scanning_delegated_alert_dismissal",
                 "secret_scanning_delegated_bypass",
-                "secret_scanning_validity_checks",
                 "dependabot_security_updates",
                 "dependabot_alerts",
                 "private_vulnerability_reporting",
@@ -252,6 +239,17 @@ def test_mixed_documented_configuration_retained(monkeypatch):
     )
     result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
     assert result["security_and_analysis"] == settings
+
+
+def stub_endpoint_fetch(monkeypatch, client, fetch):
+    monkeypatch.setattr(client, "_fetch_json", fetch)
+
+    def request(url, params=None):
+        return SimpleNamespace(
+            status_code=200, headers={}, json=lambda: fetch(url, params)
+        )
+
+    monkeypatch.setattr(client, "_scanner_request", request)
 
 
 @pytest.mark.parametrize("scanner", ["secret_scanning", "code_scanning"])
@@ -272,7 +270,7 @@ def test_disabled_configuration_and_actual_alert_response(monkeypatch, scanner, 
             ]
         return {}
 
-    monkeypatch.setattr(client, "_fetch_json", fetch)
+    stub_endpoint_fetch(monkeypatch, client, fetch)
     result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
     assert result[scanner + "_status"] == ("alerts-open" if count else "disabled")
     assert result[scanner + "_alerts"] == count
@@ -294,7 +292,7 @@ def test_malformed_scanner_response_is_not_empty_evidence(
             else {}
         )
 
-    monkeypatch.setattr(client, "_fetch_json", fetch)
+    stub_endpoint_fetch(monkeypatch, client, fetch)
     result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
     assert result[scanner + "_status"] == "unavailable"
     assert result[scanner + "_alerts"] is None
@@ -304,9 +302,9 @@ def test_malformed_scanner_response_is_not_empty_evidence(
 @pytest.mark.parametrize("scanner", ["secret_scanning", "code_scanning"])
 def test_valid_empty_scanner_response_establishes_enabled(monkeypatch, scanner):
     client = GitHubClient()
-    monkeypatch.setattr(
+    stub_endpoint_fetch(
+        monkeypatch,
         client,
-        "_fetch_json",
         lambda url, params=None: (
             [] if url.endswith("/" + scanner.replace("_", "-") + "/alerts") else {}
         ),
@@ -337,12 +335,36 @@ def test_sbom_transport_failure_preserves_configuration(monkeypatch, error):
             raise requests.exceptions.JSONDecodeError("bad JSON", "", 0)
         return {}
 
-    monkeypatch.setattr(client, "_fetch_json", fetch)
+    stub_endpoint_fetch(monkeypatch, client, fetch)
     result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
     assert result["security_and_analysis_available"] is True
     assert result["secret_scanning_status"] == "disabled"
     assert result["sbom_exportable"] is None
     assert result["sbom_status"] == "unavailable"
+
+
+@pytest.mark.parametrize("scanner", ["secret_scanning", "code_scanning"])
+def test_partial_positive_remains_observed_with_disabled_configuration(
+    monkeypatch, scanner
+):
+    client = GitHubClient()
+
+    def fetch(url, params=None):
+        if url.endswith("/repos/owner/repo"):
+            return {
+                "full_name": "owner/repo",
+                "security_and_analysis": {scanner: {"status": "disabled"}},
+            }
+        if url.endswith("/" + scanner.replace("_", "-") + "/alerts"):
+            return [{"number": 1, "state": "open", "rule": {"severity": "warning"}}, {}]
+        return {}
+
+    stub_endpoint_fetch(monkeypatch, client, fetch)
+    result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
+    assert result[scanner + "_status"] == "alerts-open"
+    assert result[scanner + "_alerts"] is None
+    assert result[scanner + "_observed_alerts"] == 1
+    assert result[scanner + "_alerts_complete"] is False
 
 
 @pytest.mark.parametrize("scanner", ["secret_scanning", "code_scanning"])
@@ -361,7 +383,7 @@ def test_missing_alert_state_cannot_override_disabled_configuration(
             return [{"number": 1, "rule": {"severity": "note"}}]
         return {}
 
-    monkeypatch.setattr(client, "_fetch_json", fetch)
+    stub_endpoint_fetch(monkeypatch, client, fetch)
     result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
     assert result[scanner + "_status"] == "disabled"
     assert result[scanner + "_alerts"] is None
@@ -380,7 +402,7 @@ def test_unclassified_code_alert_is_never_described_as_note(severity, monkeypatc
             return [{"number": 1, "state": "open", "rule": {"severity": severity}}]
         return {}
 
-    monkeypatch.setattr(client, "_fetch_json", fetch)
+    stub_endpoint_fetch(monkeypatch, client, fetch)
     metadata = SimpleNamespace(full_name="owner/repo", private=True)
     result = load_github_security(metadata, client)
     assert result["code_scanning_alerts"] == 1
@@ -408,7 +430,7 @@ def test_disabled_code_scanning_is_scored_and_recommended(monkeypatch):
             }
         return [] if url.endswith("/code-scanning/alerts") else {}
 
-    monkeypatch.setattr(client, "_fetch_json", fetch)
+    stub_endpoint_fetch(monkeypatch, client, fetch)
     metadata = SimpleNamespace(full_name="owner/repo", private=True)
     disabled = load_github_security(metadata, client)
     unavailable = {
