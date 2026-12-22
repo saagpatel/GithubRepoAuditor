@@ -45,7 +45,7 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
             pass
         # Validate and serialize before opening either destination for writing.
         report_payload = source.read()
-        data = _validate_history_report(json.loads(report_payload))
+        data = _decode_history_report(report_payload)
         index_payload = _index_payload(dest, history_dir, data)
         with open_output_file(dest, protected_file=source_info) as output:
             output.write(report_payload)
@@ -189,9 +189,15 @@ def _validate_history_report(data: object) -> dict:
     return data
 
 
+def _decode_history_report(payload: bytes) -> dict:
+    # Match the text JSON consumed by the comparison reader. Binary json.loads
+    # also accepts BOM-prefixed and UTF-16/32 input that cannot round-trip.
+    return _validate_history_report(json.loads(payload.decode("utf-8")))
+
+
 def _read_history_report(path: Path) -> dict:
     with open_existing_output_file(path) as source:
-        return _validate_history_report(json.load(source))
+        return _decode_history_report(source.read())
 
 
 def _history_reports(history_dir: Path, limit: int | None = None):

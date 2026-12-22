@@ -460,3 +460,30 @@ def test_archive_and_index_use_the_same_captured_source_bytes(tmp_path, monkeypa
     assert archive.read_bytes() == original
     assert json.loads((directory / "index.json").read_text())[0]["repos_audited"] == 2
     assert json.loads(source.read_text())["repos_audited"] == 99
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+def test_history_excludes_incompatible_text_before_comparison(tmp_path, encoding):
+    from github_repo_auditor.diff import diff_reports
+    from github_repo_auditor.history import find_previous
+
+    history = tmp_path / "history"
+    source = tmp_path / "audit-report-older.json"
+    text = json.dumps(_history_report())
+    source.write_text(text, encoding="utf-8")
+    valid = archive_report(source, history)
+    original_index = (history / "index.json").read_bytes()
+    bad = tmp_path / "audit-report-newer.json"
+    bad.write_bytes(text.encode(encoding))
+    with pytest.raises(ValueError):
+        archive_report(bad, history)
+    assert not (history / bad.name).exists()
+    assert (history / "index.json").read_bytes() == original_index
+    legacy = history / bad.name
+    legacy.write_bytes(bad.read_bytes())
+    later = valid.stat().st_mtime + 60
+    os.utime(legacy, (later, later))
+    previous = find_previous("current.json", history)
+    assert previous == valid
+    diff_reports(previous, source)
+    assert legacy.read_bytes() == bad.read_bytes()
