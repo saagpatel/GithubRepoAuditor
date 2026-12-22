@@ -172,41 +172,47 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         except BaseException:
             os._exit(74)
 
+    disposed = False
     try:
         try:
-            _monitor_thread = threading.Thread(
-                target=monitor_parent, name="checkpoint-parent-monitor", daemon=True
-            )
-            starting_monitor = True
             try:
-                _monitor_thread.start()
-            finally:
-                starting_monitor = False
-            if not ready.wait(timeout=1) or not _monitor_thread.is_alive():
+                _monitor_thread = threading.Thread(
+                    target=monitor_parent, name="checkpoint-parent-monitor", daemon=True
+                )
+                starting_monitor = True
+                try:
+                    _monitor_thread.start()
+                finally:
+                    starting_monitor = False
+                if not ready.wait(timeout=1) or not _monitor_thread.is_alive():
+                    os._exit(74)
+            except BaseException:
+                # A start may have succeeded before its caller was interrupted.
                 os._exit(74)
-        except BaseException:
-            # A start may have succeeded before its caller was interrupted.
-            os._exit(74)
 
-        _session_cleanup = cleanup
-        _parent_pid = parent_pid
-        _require_checkpoint_worker()
-        return serve()
+            _session_cleanup = cleanup
+            _parent_pid = parent_pid
+            _require_checkpoint_worker()
+            return serve()
+        finally:
+            # Revoke access before disposing resources. Any interrupted cleanup
+            # leaves ownership uncertain, so the dedicated process must exit.
+            _parent_pid = None
+            _session_cleanup = None
+            try:
+                cleanup.close()
+                if os.getppid() != parent_pid:
+                    os._exit(74)
+                if _monitor_thread is None or not _monitor_thread.is_alive():
+                    os._exit(74)
+                stop_monitor.set()
+                _monitor_thread.join(timeout=1)
+                if _monitor_thread.is_alive() or os.getppid() != parent_pid:
+                    os._exit(74)
+                _monitor_thread = None
+                disposed = True
+            except BaseException:
+                os._exit(74)
     finally:
-        # Revoke access before disposing resources. Any interrupted cleanup
-        # leaves ownership uncertain, so the dedicated process must exit.
-        _parent_pid = None
-        _session_cleanup = None
-        try:
-            cleanup.close()
-            if os.getppid() != parent_pid:
-                os._exit(74)
-            if _monitor_thread is None or not _monitor_thread.is_alive():
-                os._exit(74)
-            stop_monitor.set()
-            _monitor_thread.join(timeout=1)
-            if _monitor_thread.is_alive() or os.getppid() != parent_pid:
-                os._exit(74)
-            _monitor_thread = None
-        except BaseException:
+        if not disposed:
             os._exit(74)

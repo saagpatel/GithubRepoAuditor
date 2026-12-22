@@ -361,3 +361,37 @@ def test_failed_teardown_exits_74(tmp_path, failure):
         failure,
     )
     assert result.returncode == 74, result.stderr
+
+
+@pytest.mark.parametrize(
+    "assignment", ["_parent_pid = None", "_session_cleanup = None"]
+)
+def test_interrupted_revocation_exits_74(tmp_path, assignment):
+    result = _run(
+        tmp_path,
+        """
+        import inspect, linecache, os, sys
+        from pathlib import Path
+        from github_repo_auditor import checkpoint_worker as worker
+        target = sys.argv[1]
+        marker = Path(sys.argv[2]) / "revocation-hit"
+        filename = inspect.getsourcefile(worker._run_checkpoint_worker)
+        def trace(frame, event, arg):
+            if (event == "line" and frame.f_code is worker._run_checkpoint_worker.__code__
+                and linecache.getline(filename, frame.f_lineno).strip() == target):
+                marker.write_text(target)
+                raise KeyboardInterrupt()
+            return trace
+        def serve():
+            worker._register_directory(lambda: marker.with_name("closed").write_text("closed"))
+            sys.settrace(trace)
+            sys._getframe(1).f_trace = trace
+            return 42
+        worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        raise AssertionError("interrupted revocation returned")
+    """,
+        assignment,
+        tmp_path,
+    )
+    assert result.returncode == 74, result.stderr
+    assert (tmp_path / "revocation-hit").read_text() == assignment
