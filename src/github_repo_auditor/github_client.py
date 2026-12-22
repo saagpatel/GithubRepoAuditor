@@ -407,6 +407,8 @@ class GitHubClient:
                 "http_status": status,
                 "data": {},
             }
+        except requests.RequestException:
+            return {"available": False, "http_status": None, "data": {}}
 
     def get_secret_scanning_alert_count(self, owner: str, repo: str) -> dict:
         """Fetch count of open secret scanning alerts when accessible."""
@@ -415,7 +417,19 @@ class GitHubClient:
                 f"{API_BASE}/repos/{owner}/{repo}/secret-scanning/alerts",
                 {"state": "open", "per_page": "100"},
             )
-            alerts = data if isinstance(data, list) else []
+            if (
+                not isinstance(data, list)
+                or any(
+                    not isinstance(alert, dict)
+                    or type(alert.get("number")) is not int
+                    or alert["number"] <= 0
+                    or alert.get("state", "open") != "open"
+                    for alert in data
+                )
+                or len({alert["number"] for alert in data}) != len(data)
+            ):
+                return {"available": False, "http_status": 200, "open_alerts": None}
+            alerts = data
             return {
                 "available": True,
                 "http_status": 200,
@@ -434,6 +448,8 @@ class GitHubClient:
                 "http_status": status,
                 "open_alerts": None,
             }
+        except requests.RequestException:
+            return {"available": False, "http_status": None, "open_alerts": None}
 
     def get_code_scanning_alert_count(self, owner: str, repo: str) -> dict:
         """Fetch open code scanning alert counts when accessible."""
@@ -442,7 +458,27 @@ class GitHubClient:
                 f"{API_BASE}/repos/{owner}/{repo}/code-scanning/alerts",
                 {"state": "open", "per_page": "100"},
             )
-            alerts = data if isinstance(data, list) else []
+            if (
+                not isinstance(data, list)
+                or any(
+                    not isinstance(alert, dict)
+                    or type(alert.get("number")) is not int
+                    or alert["number"] <= 0
+                    or alert.get("state", "open") != "open"
+                    or not isinstance(alert.get("rule"), dict)
+                    or any(
+                        value is not None and not isinstance(value, str)
+                        for value in (
+                            alert["rule"].get("security_severity_level"),
+                            alert["rule"].get("severity"),
+                        )
+                    )
+                    for alert in data
+                )
+                or len({alert["number"] for alert in data}) != len(data)
+            ):
+                return {"available": False, "http_status": 200, "open_alerts": None}
+            alerts = data
             severity_counts = {"critical": 0, "high": 0, "warning": 0, "note": 0}
             high_rule_counts: dict[str, int] = {}
             contextual_high = 0
@@ -490,6 +526,8 @@ class GitHubClient:
                 "warning": 0,
                 "note": 0,
             }
+        except requests.RequestException:
+            return {"available": False, "http_status": None, "open_alerts": None}
 
     def get_sbom_exportability(self, owner: str, repo: str) -> dict:
         """Check whether the SBOM export endpoint is available for a repo."""
@@ -522,6 +560,8 @@ class GitHubClient:
                 "http_status": status,
                 "package_count": None,
             }
+        except requests.RequestException:
+            return {"available": False, "http_status": None, "package_count": None}
 
     def get_dependency_sbom(self, owner: str, repo: str) -> dict:
         """Fetch SPDX SBOM from GitHub's dependency graph and parse package list.

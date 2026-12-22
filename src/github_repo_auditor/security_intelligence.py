@@ -235,21 +235,25 @@ def load_github_security(
         dependency_graph_enabled = True
         dependency_graph_status = "enabled"
 
-    secret_scanning_status = "unavailable"
-    if secret_scan.get("available"):
-        secret_scanning_status = (
-            "alerts-open" if (secret_scan.get("open_alerts") or 0) > 0 else "enabled"
+    def scan_count(scan: dict) -> int | None:
+        count = scan.get("open_alerts")
+        return (
+            count
+            if scan.get("available") is True and type(count) is int and count >= 0
+            else None
         )
-    elif analysis.get("secret_scanning", {}).get("status"):
-        secret_scanning_status = analysis["secret_scanning"]["status"]
 
-    code_scanning_status = "unavailable"
-    if code_scan.get("available"):
-        code_scanning_status = (
-            "alerts-open" if (code_scan.get("open_alerts") or 0) > 0 else "enabled"
-        )
-    elif code_scan.get("http_status") == 404:
-        code_scanning_status = "not-configured"
+    def scan_status(scan: dict, key: str) -> str:
+        count = scan_count(scan)
+        if count is not None and count > 0:
+            return "alerts-open"
+        configured = analysis.get(key, {}).get("status")
+        if configured in ("enabled", "disabled"):
+            return configured
+        return "enabled" if count == 0 else "unavailable"
+
+    secret_scanning_status = scan_status(secret_scan, "secret_scanning")
+    code_scanning_status = scan_status(code_scan, "code_scanning")
 
     evidence: list[str] = []
     if dependency_graph_status != "unavailable":
@@ -261,7 +265,7 @@ def load_github_security(
             "Code scanning: "
             + (
                 f"{code_scanning_status} ({code_scan.get('open_alerts', 0)} alerts)"
-                if code_scan.get("available")
+                if scan_count(code_scan) is not None
                 else code_scanning_status
             )
         )
@@ -270,15 +274,15 @@ def load_github_security(
             "Secret scanning: "
             + (
                 f"{secret_scanning_status} ({secret_scan.get('open_alerts', 0)} alerts)"
-                if secret_scan.get("available")
+                if scan_count(secret_scan) is not None
                 else secret_scanning_status
             )
         )
 
     provider_available = bool(
         config_measured
-        or secret_scan.get("available")
-        or code_scan.get("available")
+        or scan_count(secret_scan) is not None
+        or scan_count(code_scan) is not None
         or sbom.get("available")
     )
     return {
