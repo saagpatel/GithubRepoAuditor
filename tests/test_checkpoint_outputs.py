@@ -608,6 +608,34 @@ def test_publisher_stops_nested_serialization_at_limit(report, monkeypatch):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
 
 
+@pytest.mark.parametrize("as_key", [False, True])
+@pytest.mark.parametrize("long_text", ["é" * 256000, "🌿" * 900])
+def test_rejects_long_strings_before_normalization(
+    report, monkeypatch, as_key, long_text
+):
+    report.baseline_context = {long_text: "value"} if as_key else {"key": long_text}
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 1024
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("normalization ran before the raw input budget check")
+
+    monkeypatch.setattr(
+        checkpoint_outputs, "require_checkpoint_credential_free", forbidden
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+def test_credentials_across_escape_chunks_are_rejected(as_key):
+    text = "x" * 4094 + " token\x01=synthetic-marker"
+    value = {text: "value"} if as_key else {"key": text}
+    with pytest.raises(ValueError, match="credential"):
+        checkpoint_outputs._json_bytes(value)
+
+
 @pytest.mark.parametrize(
     "username", ["owner\tname", "owner/name", "../owner", "owner\x01"]
 )

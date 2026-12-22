@@ -284,6 +284,59 @@ def require_checkpoint_report_scope(data: dict) -> None:
     normalize_checkpoint_json(_fingerprints(data["audits"]))
 
 
+def _preflight_json(value: Any) -> None:
+    """Bound raw input before copying, cleaning, encoding or scanning strings."""
+    remaining = checkpoint_codec.MAX_CHECKPOINT_BYTES
+    active: set[int] = set()
+
+    def consume(count: int) -> None:
+        nonlocal remaining
+        if count > remaining:
+            raise ValueError("Checkpoint report exceeds the byte limit.")
+        remaining -= count
+
+    def visit(item: Any) -> None:
+        if isinstance(item, str):
+            # Check the raw length first, then account for ASCII escaping in
+            # bounded slices. Whole-string cleaning and scans happen later.
+            if len(item) + 2 > remaining:
+                raise ValueError("Checkpoint report exceeds the byte limit.")
+            consume(2)
+            for start in range(0, len(item), 4096):
+                chunk = json.dumps(item[start : start + 4096], ensure_ascii=True)
+                consume(len(chunk) - 2)
+        elif isinstance(item, (dict, list, tuple)):
+            marker = id(item)
+            if marker in active:
+                raise ValueError("Cyclic checkpoint JSON value.")
+            consume(2 + len(item))
+            active.add(marker)
+            try:
+                if isinstance(item, dict):
+                    for key, child in item.items():
+                        if type(key) is not str:
+                            raise ValueError(
+                                "Checkpoint output requires string JSON keys"
+                            )
+                        visit(key)
+                        consume(1)
+                        visit(child)
+                else:
+                    for child in item:
+                        visit(child)
+            finally:
+                active.remove(marker)
+        elif item is None or isinstance(item, (bool, int, float)):
+            consume(1)
+        else:
+            raise ValueError("Checkpoint output contains a non-JSON value")
+
+    try:
+        visit(value)
+    except RecursionError:
+        raise ValueError("Checkpoint JSON nesting is too deep.") from None
+
+
 def normalize_checkpoint_json(value: Any) -> Any:
     """Validate and normalize checkpoint JSON before any artifact is staged.
 
@@ -346,6 +399,7 @@ def _normalize_checkpoint_model(value: Any) -> Any:
 
 def _json_bytes(value: Any) -> bytes:
     """Emit the publisher's indented JSON with a limit on every write."""
+    _preflight_json(value)
     output = bytearray()
     active: set[int] = set()
 
@@ -419,6 +473,7 @@ def finalize_checkpoint_report(report: dict) -> tuple[dict, bytes]:
     """Construct the exact scoped report on a detached copy."""
     if type(report) is not dict:
         raise ValueError("Invalid checkpoint report.")
+    _preflight_json(report)
     if (
         "checkpoint_scope" in report
         and report["checkpoint_scope"] != _checkpoint_scope()
@@ -505,11 +560,11 @@ def prepare_checkpoint_outputs(
     if diff_data is not None or risk_lookup is not None:
         raise ValueError("Checkpoint outputs do not accept supplemental inputs")
     original_report = report.to_dict()
-    require_checkpoint_report_scope(original_report)
     report_data, report_bytes = finalize_checkpoint_report(original_report)
+    require_checkpoint_report_scope(original_report)
     original_raw = raw_metadata_data(report)
-    require_checkpoint_report_scope(original_raw)
     raw_data, raw_bytes = finalize_checkpoint_report(original_raw)
+    require_checkpoint_report_scope(original_raw)
     pcc_bytes = _json_bytes(pcc_export_data(report))
     require_checkpoint_report_scope(report_data)
     require_checkpoint_report_scope(raw_data)

@@ -526,3 +526,61 @@ def test_warehouse_stops_nested_finalization_at_limit(
     )
     with pytest.raises(ValueError, match="byte limit"):
         prepare_checkpoint_warehouse(report_data, report_path)
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+def test_warehouse_rejects_long_strings_before_scanning(
+    report_data, report_path, monkeypatch, as_key
+):
+    from github_repo_auditor import checkpoint_codec, checkpoint_warehouse
+
+    text = "é" * 256000
+    report_data["baseline_context"] = {text: "value"} if as_key else {"key": text}
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", 1024)
+    monkeypatch.setattr(
+        checkpoint_warehouse,
+        "require_checkpoint_credential_free",
+        lambda *a: pytest.fail("credential scan before budget check"),
+    )
+    with pytest.raises(ValueError, match="limit"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+
+
+def test_validation_uses_only_detached_finalized_report(
+    report_data, report_path, monkeypatch
+):
+    from github_repo_auditor import checkpoint_warehouse as warehouse
+
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    metadata = report_data["audits"][0]["metadata"]
+    metadata.update(name="bad+slug", full_name="owner/bad+slug")
+    finalize = warehouse.finalize_checkpoint_report
+
+    def mutate_after_finalization(report):
+        result = finalize(report)
+        metadata.update(name="one", full_name="example-owner/one")
+        return result
+
+    monkeypatch.setattr(
+        warehouse, "finalize_checkpoint_report", mutate_after_finalization
+    )
+    with pytest.raises(ValueError, match="repository identity"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+    metadata.update(name="bad+slug", full_name="owner/bad+slug")
+    with pytest.raises(ValueError, match="repository identity"):
+        verify_checkpoint_warehouse(data, report_data, report_path)
+
+
+@pytest.mark.parametrize("field", ["overall_score", "interest_score"])
+def test_rejects_unrepresentable_integer_scores(
+    report_data, report_path, monkeypatch, field
+):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    report_data["audits"][0][field] = 10**400
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: pytest.fail("opened SQLite")
+    )
+    with pytest.raises(ValueError, match="scores"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+    with pytest.raises(ValueError, match="scores"):
+        verify_checkpoint_warehouse(data, report_data, report_path)

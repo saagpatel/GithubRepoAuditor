@@ -13,12 +13,13 @@ from pathlib import Path
 
 from github_repo_auditor.checkpoint_codec import (
     MAX_CHECKPOINT_BYTES,
+    decode_json,
     encode_json,
     qualified_identity,
 )
 from github_repo_auditor.checkpoint_outputs import (
+    _preflight_json,
     finalize_checkpoint_report,
-    require_checkpoint_report_scope,
 )
 from github_repo_auditor.checkpoint_privacy import require_checkpoint_credential_free
 from github_repo_auditor.report_state import report_from_dict
@@ -29,20 +30,21 @@ def _validate_report(report_data: dict, report_path: Path) -> dict:
     if type(report_data) is not dict or not isinstance(report_path, Path):
         raise ValueError("Invalid checkpoint warehouse input.")
     # Bound expanded JSON before passing caller-owned data to the SQLite writer.
+    _preflight_json(report_data)
     encoded = encode_json(report_data)
-    require_checkpoint_credential_free(report_data)
+    snapshot = decode_json(encoded)
+    _preflight_json(str(report_path))
     require_checkpoint_credential_free(str(report_path))
-    require_checkpoint_report_scope(report_data)
     # Use the publisher's exact indented, ASCII-escaped representation.
     finalized, _ = finalize_checkpoint_report(report_data)
-    original_scope = "checkpoint_scope" in report_data
+    original_scope = "checkpoint_scope" in snapshot
     normalized = dict(finalized)
     if not original_scope:
         normalized.pop("checkpoint_scope")
     if encode_json(normalized) != encoded:
         raise ValueError("Checkpoint warehouse report requires sanitized JSON.")
-    username = report_data.get("username")
-    timestamp = report_data.get("generated_at")
+    username = finalized.get("username")
+    timestamp = finalized.get("generated_at")
     if (
         type(username) is not str
         or not username
@@ -60,10 +62,10 @@ def _validate_report(report_data: dict, report_path: Path) -> dict:
         or report_path.name != f"audit-report-{username}-{generated:%Y-%m-%d}.json"
     ):
         raise ValueError("Checkpoint warehouse report path or time does not match.")
-    audits = report_data.get("audits")
-    count = report_data.get("repos_audited")
-    total = report_data.get("total_repos")
-    baseline = report_data.get("portfolio_baseline_size")
+    audits = finalized.get("audits")
+    count = finalized.get("repos_audited")
+    total = finalized.get("total_repos")
+    baseline = finalized.get("portfolio_baseline_size")
     if (
         type(audits) is not list
         or not audits
@@ -73,7 +75,7 @@ def _validate_report(report_data: dict, report_path: Path) -> dict:
         or total < count
         or type(baseline) is not int
         or baseline != count
-        or report_data.get("run_mode") != "full"
+        or finalized.get("run_mode") != "full"
     ):
         raise ValueError("Invalid checkpoint warehouse portfolio counts.")
     folded_full: set[str] = set()
@@ -87,10 +89,13 @@ def _validate_report(report_data: dict, report_path: Path) -> dict:
         if identity in folded_full or name.casefold() in folded_short:
             raise ValueError("Invalid or ambiguous checkpoint warehouse repository.")
         score, interest = audit.get("overall_score"), audit.get("interest_score")
-        if any(
-            type(v) not in (int, float) or not math.isfinite(v)
-            for v in (score, interest)
-        ):
+        try:
+            valid_scores = all(
+                type(v) in (int, float) and math.isfinite(v) for v in (score, interest)
+            )
+        except OverflowError:
+            valid_scores = False
+        if not valid_scores:
             raise ValueError("Invalid checkpoint warehouse scores.")
         if any(
             type(audit.get(k)) is not str
