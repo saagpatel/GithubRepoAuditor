@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import stat
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1124,13 +1123,13 @@ def _check_held_comparison(
 
 
 def _read_comparison_input(stack: ExitStack, path: Path):
-    from github_repo_auditor.output_file_safety import same_file_snapshot
+    from github_repo_auditor.output_file_safety import (
+        open_existing_output_file,
+        same_file_snapshot,
+    )
 
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    stream = stack.enter_context(os.fdopen(fd, "rb"))
+    stream = stack.enter_context(open_existing_output_file(path))
     info = os.fstat(stream.fileno())
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"Comparison input must be a regular file: {path}")
     data = json.loads(stream.read().decode("utf-8", "strict"))
     if not same_file_snapshot(
         info, os.fstat(stream.fileno())
@@ -1335,6 +1334,7 @@ def _write_report_outputs_held(
                     report_payload,
                     protected_files=protected,
                     expected_file=expected,
+                    require_new=report_snapshot is None,
                 )
         if held is not None:
             _check_held_comparison(

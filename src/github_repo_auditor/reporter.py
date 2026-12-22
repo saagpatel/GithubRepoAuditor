@@ -137,6 +137,7 @@ def _write_report_payload(
     *,
     protected_files: tuple[os.stat_result, ...] = (),
     expected_file: os.stat_result | None = None,
+    require_new: bool = False,
 ) -> Path:
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -144,7 +145,7 @@ def _write_report_payload(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
     held = bool(protected_files) or expected_file is not None
-    with open_output_file(path, truncate=not held) as stream:
+    with open_output_file(path, truncate=not held, require_new=require_new) as stream:
         if held:
             opened = validate_open_output_file(
                 path, stream, protected_files=protected_files

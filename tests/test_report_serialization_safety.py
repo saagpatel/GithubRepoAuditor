@@ -489,3 +489,24 @@ def test_report_replaced_after_preflight_is_not_truncated(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="report changed"):
         run_audit._write_report_outputs(report, args, tmp_path, diff_source=destination)
     assert destination.read_bytes() == b"independent report"
+
+
+def test_previously_absent_report_appears_during_comparison(tmp_path, monkeypatch):
+    from github_repo_auditor import reporter
+
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    baseline = write_json_report(report, tmp_path / "history")
+    destination = tmp_path / baseline.name
+    open_output = reporter.open_output_file
+
+    def create_then_open(path, **kwargs):
+        if path == destination:
+            with path.open("xb") as stream:
+                stream.write(b"independent report")
+        return open_output(path, **kwargs)
+
+    monkeypatch.setattr(reporter, "open_output_file", create_then_open)
+    with pytest.raises(FileExistsError):
+        run_audit._write_report_outputs(report, args, tmp_path, diff_source=baseline)
+    assert destination.read_bytes() == b"independent report"
