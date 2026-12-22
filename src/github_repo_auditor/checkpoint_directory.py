@@ -1,0 +1,268 @@
+"""Pinned private directories and cooperative locks for audit checkpoints.
+
+The output path must be canonical and on a verified local writable filesystem.
+All operations use pinned descriptors. Observed path, permission, ACL, or mount
+changes fail closed. A same-user process can still change files or rename paths
+between checks. A forked child cannot use or release the parent's lock. If the
+parent crashes, an inherited descriptor can retain the lock until the child exits.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import stat
+import sys
+import threading
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+from github_repo_auditor import linux_publication_mount
+from github_repo_auditor.replacement_metadata import require_ownership_mount
+from github_repo_auditor.report_exports import _trusted_directory
+
+_RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}", re.ASCII)
+
+
+def validate_run_id(run_id: str) -> None:
+    """Validate an identifier before accessing the filesystem."""
+    if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
+        raise ValueError(
+            "Expected a lowercase ASCII run ID of 1–64 letters, digits or hyphens, starting with a letter or digit."
+        )
+
+
+def _task():
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def _owner():
+    return os.getpid(), threading.current_thread(), _task()
+
+
+def _verify_ancestors(chain: list[tuple[str, int]]) -> None:
+    for index, (name, fd) in enumerate(chain):
+        parent = chain[index - 1][1] if index else None
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISDIR(named.st_mode) or not os.path.samestat(named, os.fstat(fd)):
+            raise OSError("Checkpoint output ancestor changed.")
+
+
+@contextmanager
+def _pin_component(
+    chain: list[tuple[str, int]], name: str, access: int
+) -> Iterator[None]:
+    owner_pid = os.getpid()
+    parent = chain[-1][1] if chain else None
+    fd = os.open(name, access | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        chain.append((name, fd))
+        try:
+            yield
+        finally:
+            chain.pop()
+    finally:
+        if os.getpid() == owner_pid:
+            os.close(fd)
+
+
+@contextmanager
+def _pin_output(output: Path) -> Iterator[list[tuple[str, int]]]:
+    owner_pid = os.getpid()
+    with ExitStack() as stack:
+        chain: list[tuple[str, int]] = []
+        for index, name in enumerate(output.parts):
+            access = os.O_RDONLY
+            if index < len(output.parts) - 1:
+                access = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+            stack.enter_context(_pin_component(chain, name, access))
+        _verify_ancestors(chain)
+        yield chain
+        if os.getpid() == owner_pid:
+            _verify_ancestors(chain)
+
+
+def _same_mount(parent: int, child: int) -> None:
+    if sys.platform == "linux":
+        same = (
+            linux_publication_mount._query_mount(parent).unique_id
+            == linux_publication_mount._query_mount(child).unique_id
+        )
+    else:
+        same = os.fstat(parent).st_dev == os.fstat(child).st_dev
+    if not same:
+        raise OSError("Checkpoint crosses a mount boundary.")
+
+
+def _require_run_permissions(fd: int) -> None:
+    if sys.platform == "darwin":
+        require_ownership_mount(fd, writable=True)
+    else:
+        linux_publication_mount.require_linux_mount(fd, writable=True)
+    info = os.fstat(fd)
+    owner_access = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & owner_access != owner_access
+    ):
+        raise OSError(
+            "Checkpoint directory is not readable, writable and searchable by its owner."
+        )
+    options = {"dir_fd": fd}
+    if os.access in os.supports_effective_ids:
+        options["effective_ids"] = True
+    elif os.getuid() != os.geteuid() or os.getgid() != os.getegid():
+        raise OSError("Cannot verify effective checkpoint directory access.")
+    if not os.access(".", os.R_OK | os.W_OK | os.X_OK, **options):
+        raise OSError("Checkpoint directory is not readable, writable and searchable.")
+
+
+def _require_no_linux_acls(fd: int) -> None:
+    if sys.platform == "linux":
+        attributes = os.listxattr(fd)
+        if {"system.posix_acl_access", "system.posix_acl_default"}.intersection(
+            attributes
+        ):
+            raise OSError("Checkpoint directory has an extended access or default ACL.")
+
+
+@contextmanager
+def _lock_run(name: str, parent: int) -> Iterator[int]:
+    import fcntl
+
+    owner_pid = os.getpid()
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        locked = False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+            yield fd
+        finally:
+            if locked and os.getpid() == owner_pid:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        if os.getpid() == owner_pid:
+            os.close(fd)
+
+
+class CheckpointDirectory:
+    """An exclusively locked directory, usable only within its owning context.
+
+    The fd is borrowed. Call verify() before operations and do not close or
+    retain the descriptor beyond the context. Unsupported permission layouts
+    are rejected without modifying existing files.
+    """
+
+    def __init__(self, output_dir: Path, run_id: str, *, resume: bool):
+        validate_run_id(run_id)
+        if type(resume) is not bool:
+            raise ValueError("Expected a boolean resume flag.")
+        self._output_dir, self._run_id, self._resume = output_dir, run_id, resume
+        self._owner = None
+        self._context = None
+        self._descriptor = None
+        self._ancestors = None
+        self._path = None
+
+    @property
+    def path(self) -> Path:
+        return (
+            self._path
+            if self._path is not None
+            else self._output_dir.absolute() / ("checkpoint-" + self._run_id)
+        )
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def fd(self) -> int:
+        self.verify()
+        return self._descriptor
+
+    def verify(self) -> None:
+        if self._owner != _owner() or self._descriptor is None:
+            raise OSError(
+                "Checkpoint directory is closed or belongs to another writer."
+            )
+        parent = self._ancestors[-1][1]
+        _verify_ancestors(self._ancestors)
+        _trusted_directory(parent, self._path.parent, parent=True)
+        _trusted_directory(self._descriptor, self._path, parent=False)
+        _require_run_permissions(self._descriptor)
+        _require_no_linux_acls(self._descriptor)
+        _same_mount(parent, self._descriptor)
+        _verify_ancestors(self._ancestors)
+
+    @contextmanager
+    def _open(self):
+        if sys.platform not in {"darwin", "linux"}:
+            raise OSError("Checkpoints require macOS or verified local Linux storage.")
+        output = self._output_dir.absolute()
+        if ".." in output.parts or output.resolve(strict=True) != output:
+            raise ValueError(
+                "Checkpoint output directory must be canonical and unlinked."
+            )
+        with _pin_output(output) as ancestors:
+            parent = ancestors[-1][1]
+            _trusted_directory(parent, output, parent=True)
+            _verify_ancestors(ancestors)
+            name = "checkpoint-" + self._run_id
+            created = None
+            if not self._resume:
+                # A parent default ACL would be inherited by the new directory.
+                _require_no_linux_acls(parent)
+                os.mkdir(name, 0o700, dir_fd=parent)
+                created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                os.fsync(parent)
+            _verify_ancestors(ancestors)
+            with _lock_run(name, parent) as directory:
+                if created is not None and not os.path.samestat(
+                    created, os.fstat(directory)
+                ):
+                    raise OSError("New checkpoint directory changed.")
+                self._path = output / name
+                self._ancestors, self._descriptor = ancestors, directory
+                self.verify()
+                yield self
+
+    def __enter__(self):
+        if self._context is not None or self._owner is not None:
+            raise OSError("Checkpoint directory context cannot be reused.")
+        self._owner = _owner()
+        context = self._open()
+        self._context = context
+        try:
+            return context.__enter__()
+        except BaseException:
+            self._descriptor = None
+            self._context = None
+            raise
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        owner = _owner()
+        if self._owner is not None and owner[0] != self._owner[0]:
+            # The child must leave the parent's shared flock and fd untouched.
+            return False
+        if self._owner != owner or self._context is None:
+            raise OSError("Checkpoint directory belongs to another writer.")
+        try:
+            return self._context.__exit__(exc_type, exc_value, traceback)
+        finally:
+            self._descriptor = None
+            self._context = None
+
+
+def open_checkpoint_directory(
+    output_dir: Path, run_id: str, *, resume: bool
+) -> CheckpointDirectory:
+    """Open a fresh or existing private checkpoint directory under output_dir."""
+    return CheckpointDirectory(output_dir, run_id, resume=resume)
