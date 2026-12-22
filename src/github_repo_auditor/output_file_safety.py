@@ -50,7 +50,6 @@ def _windows_open(
     *,
     write: bool,
     protected_file: os.stat_result | None = None,
-    create_mode: int = 0o666,
 ) -> Iterator[BinaryIO]:
     # Windows lacks dir_fd operations. Check identities before truncation and
     # reject reparse points. This does not pin the directory against renames.
@@ -62,7 +61,7 @@ def _windows_open(
     flags |= getattr(os, "O_BINARY", 0)
     if existing is None:
         flags |= os.O_CREAT | os.O_EXCL
-    fd = os.open(path, flags, create_mode)
+    fd = os.open(path, flags, 0o600)
     try:
         opened = os.fstat(fd)
         _check_regular(opened, path)
@@ -142,7 +141,6 @@ def open_output_file(
     path: Path,
     *,
     protected_file: os.stat_result | None = None,
-    create_mode: int = 0o666,
 ) -> Iterator[BinaryIO]:
     """Open a regular, singly linked output after checking its identity.
 
@@ -151,9 +149,7 @@ def open_output_file(
     Creation modes apply to POSIX permissions. Windows uses inherited ACLs.
     """
     if _is_windows():
-        with _windows_open(
-            path, write=True, protected_file=protected_file, create_mode=create_mode
-        ) as stream:
+        with _windows_open(path, write=True, protected_file=protected_file) as stream:
             yield stream
         return
     with _output_directory(path) as directory_fd:
@@ -161,7 +157,7 @@ def open_output_file(
         flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         if existing is None:
             flags |= os.O_CREAT | os.O_EXCL
-        fd = os.open(path.name, flags, create_mode, dir_fd=directory_fd)
+        fd = os.open(path.name, flags, 0o600, dir_fd=directory_fd)
         try:
             opened = os.fstat(fd)
             _check_regular(opened, path)

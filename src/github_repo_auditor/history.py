@@ -43,10 +43,9 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
                 if os.path.samestat(source_info, os.fstat(index.fileno())):
                     raise ValueError("Report input aliases the history index")
         except FileNotFoundError:
+            # First archive has no index that could alias the input.
             pass
-        with open_output_file(
-            dest, protected_file=source_info, create_mode=0o600
-        ) as output:
+        with open_output_file(dest, protected_file=source_info) as output:
             shutil.copyfileobj(source, output)
             output.flush()
             if os.utime in getattr(os, "supports_fd", set()):
@@ -355,9 +354,7 @@ def _update_index(
     # Keep sorted by date, most recent first
     index.sort(key=lambda e: e.get("generated_at", ""), reverse=True)
 
-    with open_output_file(
-        index_path, protected_file=protected_file, create_mode=0o600
-    ) as output:
+    with open_output_file(index_path, protected_file=protected_file) as output:
         output.write(json.dumps(index, indent=2).encode("utf-8"))
 
 

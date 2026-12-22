@@ -49,6 +49,23 @@ def test_reject_unsafe_outputs_without_touching_input(tmp_path, kind):
     assert victim.read_bytes() == b"preserve"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX creation mode")
+def test_new_json_is_private(tmp_path, monkeypatch):
+    # Verify the requested mode too, even when a restrictive umask is active.
+    opened = []
+    real_open = os.open
+
+    def observe(path, flags, mode=0o777, *, dir_fd=None):
+        if flags & os.O_CREAT and dir_fd is not None:
+            opened.append((path, mode))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", observe)
+    path = write_json_report(_make_report(), tmp_path)
+    assert opened == [(path.name, 0o600)]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def test_missing_and_regular_outputs(tmp_path):
     path = tmp_path / "new"
     validate_output_file(tmp_path / "missing-parent" / "new")
