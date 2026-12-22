@@ -243,3 +243,39 @@ def test_restored_implementation_hotspots_reach_warehouse(report_data, report_pa
         ) == {"count": 1}
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("location", "value"),
+    [
+        ("key", "token"),
+        ("key", "to\x01ken"),
+        ("key", "token\x01=synthetic-marker"),
+        ("value", "ghp_" + "a" * 36),
+        ("value", "token\x01=synthetic-marker"),
+        ("path", "token=synthetic-marker"),
+        ("path", "token\x01=synthetic-marker"),
+    ],
+)
+def test_rejects_credentials_before_opening_or_inserting(
+    report_data, report_path, monkeypatch, location, value
+):
+    from github_repo_auditor import checkpoint_warehouse as warehouse
+
+    if location == "path":
+        report_path = report_path.parent / value / report_path.name
+    elif location == "key":
+        report_data["baseline_context"] = {"nested": [{value: "example"}]}
+    else:
+        report_data["baseline_context"] = {"nested": [value]}
+    original = copy.deepcopy(report_data)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("credential-bearing input reached SQLite")
+
+    monkeypatch.setattr(warehouse.sqlite3, "connect", forbidden)
+    monkeypatch.setattr(warehouse, "_insert_run", forbidden)
+    with pytest.raises(ValueError, match="credential") as error:
+        warehouse.prepare_checkpoint_warehouse(report_data, report_path)
+    assert value not in str(error.value)
+    assert report_data == original
