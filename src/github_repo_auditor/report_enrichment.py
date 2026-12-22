@@ -546,6 +546,12 @@ def _repo_change_summary(
             or "Current-run hotspot pressure is present."
         )
 
+    if diff_data or _mapping(report_data).get("run_change_summary") not in (
+        None,
+        "",
+        NO_BASELINE_SUMMARY,
+    ):
+        return "No comparison detail was recorded for this repository."
     return no_baseline_summary()
 
 
@@ -2756,8 +2762,14 @@ def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] |
     return status, errors, warnings, entries
 
 
+def display_score_delta(value: object) -> str:
+    if type(value) in (int, float) and -1 <= value <= 1:
+        return f"{value:+.3f}"
+    return "Unknown"
+
+
 def displayed_run_counts(data: dict, diff_data: dict | None) -> dict:
-    """AuditReport uses an empty mapping until a comparison is available."""
+    """Prefer supplied evidence and distinguish first-run placeholders from counts."""
     saved = data.get("run_change_counts", {})
     if diff_data is None:
         if data.get("run_change_summary") == NO_BASELINE_SUMMARY:

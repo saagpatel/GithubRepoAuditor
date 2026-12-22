@@ -52,13 +52,13 @@ from github_repo_auditor.report_enrichment import (
     build_queue_pressure_summary,
     build_repo_briefing,
     build_risk_lookup,
+    display_score_delta,
     displayed_run_counts,
     displayed_change_summary,
     build_score_explanation,
     build_top_recommendation_summary,
     build_trust_actionability_summary,
     build_weekly_review_pack,
-    no_baseline_summary,
     no_linked_artifact_summary,
 )
 from github_repo_auditor.scorer import PARTIAL_RUN_BASIS_THRESHOLD, WEIGHTS
@@ -1166,7 +1166,7 @@ def _run_changes_section(report_data: dict, diff_data: dict | None) -> str:
         <div class="panel">
           <table class="compact-table">
             <thead><tr><th>Repo</th><th>Delta</th><th>Tier Change</th></tr></thead>
-            <tbody>{"".join(detail_rows) or f"<tr><td colspan='3'>{escape(no_baseline_summary())}</td></tr>"}</tbody>
+            <tbody>{"".join(detail_rows) or "<tr><td colspan='3'>No repository comparison rows were recorded.</td></tr>"}</tbody>
           </table>
         </div>
       </div>
@@ -1194,17 +1194,17 @@ def _compare_section(diff_data: dict | None) -> str:
       <h2>Compare</h2>
       <div class="analyst-grid">
         <div class="panel">
-          <div class="meta-line"><strong>Average score delta:</strong> {diff_data.get("average_score_delta", 0):+.3f}</div>
+          <div class="meta-line"><strong>Average score delta:</strong> {display_score_delta(diff_data.get("average_score_delta"))}</div>
           <table class="compact-table">
             <thead><tr><th>Lens</th><th>Delta</th></tr></thead>
-            <tbody>{"".join(lens_rows) or "<tr><td colspan='2'>No lens changes</td></tr>"}</tbody>
+            <tbody>{"".join(lens_rows) or "<tr><td colspan='2'>No lens comparisons were recorded.</td></tr>"}</tbody>
           </table>
         </div>
         <div class="panel">
           <h3>Top Movers</h3>
           <table class="compact-table">
             <thead><tr><th>Repo</th><th>Score Delta</th><th>Tier</th></tr></thead>
-            <tbody>{"".join(mover_rows) or "<tr><td colspan='3'>No significant changes</td></tr>"}</tbody>
+            <tbody>{"".join(mover_rows) or "<tr><td colspan='3'>No repository comparison rows were recorded.</td></tr>"}</tbody>
           </table>
         </div>
       </div>

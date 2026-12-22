@@ -45,6 +45,7 @@ from github_repo_auditor.report_enrichment import (
     build_queue_pressure_summary,
     build_repo_briefing,
     build_risk_lookup,
+    display_score_delta,
     displayed_run_counts,
     displayed_change_summary,
     build_top_recommendation_summary,
@@ -2054,7 +2055,9 @@ def write_markdown_report(
     if diff_data:
         _w("### Compare Summary")
         _w("")
-        _w(f"*Average score delta:* {diff_data.get('average_score_delta', 0):+.3f}")
+        _w(
+            f"*Average score delta:* {display_score_delta(diff_data.get('average_score_delta'))}"
+        )
         _w("")
         if diff_data.get("lens_deltas"):
             _w("| Lens | Delta |")

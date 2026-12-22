@@ -246,7 +246,9 @@ def test_supplied_diff_overrides_saved_first_run_in_all_panels(tmp_path, monkeyp
     markdown = write_markdown_report(report, tmp_path, diff_data=diff).read_text()
     assert html.count("1 meaningful improvements") >= 2
     assert "1 improvements" in markdown
-    assert "No prior baseline" not in pack["run_change_summary"]
+    for output in (html, markdown, pack["run_change_summary"]):
+        assert "No prior baseline" not in output
+        assert "No significant changes" not in output
 
 
 def test_malformed_outer_summary_keeps_diagnostics(tmp_path, monkeypatch):
@@ -278,3 +280,25 @@ def test_missing_audited_count_is_distinct_from_zero(present, expected):
     if present:
         data["repos_audited"] = 0
     assert f"{expected} repos audited" in _render_html(data, trend_data=[])
+
+
+@pytest.mark.parametrize(
+    "delta,expected", [(None, "Unknown"), (0.0, "+0.000"), (0.125, "+0.125")]
+)
+def test_comparison_delta_is_measured_or_unknown(
+    tmp_path, monkeypatch, delta, expected
+):
+    from github_repo_auditor.reporter import write_markdown_report
+    from tests.test_reporter import _make_report
+
+    monkeypatch.chdir(tmp_path)
+    report = _make_report()
+    comparison = {"score_improvements": [], "score_regressions": [], "tier_changes": []}
+    if delta is not None:
+        comparison["average_score_delta"] = delta
+    html = _render_html(report.to_dict(), trend_data=[], diff_data=comparison)
+    markdown = write_markdown_report(report, tmp_path, diff_data=comparison).read_text()
+    assert f"Average score delta:</strong> {expected}" in html
+    assert f"Average score delta:* {expected}" in markdown
+    for output in (html, markdown):
+        assert "No prior baseline" not in output
