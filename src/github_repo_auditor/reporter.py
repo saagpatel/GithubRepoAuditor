@@ -7,6 +7,8 @@ from pathlib import Path
 
 from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.report_enrichment import (
+    display_report_count,
+    preflight_diagnostics,
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
     build_follow_through_escalation_status_label,
@@ -86,16 +88,6 @@ def _sanitize_for_json(obj: object) -> object:
     if isinstance(obj, list):
         return [_sanitize_for_json(v) for v in obj]
     return obj
-
-
-def _has_preflight_issues(preflight_summary: dict) -> bool:
-    return bool(
-        preflight_summary
-        and (
-            preflight_summary.get("blocking_errors")
-            or preflight_summary.get("warnings")
-        )
-    )
 
 
 # ── JSON Report ──────────────────────────────────────────────────────
@@ -272,15 +264,13 @@ def write_markdown_report(
     _w(f"| Schema version | {report.schema_version} |")
     _w("")
 
-    if _has_preflight_issues(report.preflight_summary):
+    diagnostics = preflight_diagnostics(report.preflight_summary)
+    if diagnostics is not None:
+        status, errors, warnings, checks = diagnostics
         _w("### Preflight Diagnostics")
         _w("")
-        _w(
-            f"- Status: **{report.preflight_summary.get('status', 'unknown')}** | "
-            f"Errors: {report.preflight_summary.get('blocking_errors', 0)} | "
-            f"Warnings: {report.preflight_summary.get('warnings', 0)}"
-        )
-        for check in (report.preflight_summary.get("checks") or [])[:5]:
+        _w(f"- Status: **{status}** | Errors: {errors} | Warnings: {warnings}")
+        for check in checks[:5]:
             _w(
                 f"- {check.get('summary', 'Issue detected')} ({check.get('category', 'setup')})"
             )
@@ -1810,18 +1800,35 @@ def write_markdown_report(
         _w(
             f"- Repos with secrets: {', '.join(report.security_posture.get('repos_with_secrets', [])[:5]) or '—'}"
         )
+        from github_repo_auditor.portfolio_intelligence import (
+            historical_scanner_observations,
+            saved_provider_coverage,
+            saved_scanner_total,
+        )
+
         if provider_coverage:
+
+            def coverage_label(provider: str) -> str:
+                verified = saved_provider_coverage(report_dict, provider)
+                if verified is None:
+                    return "Unknown/Unknown"
+                return f"{verified}/{len(report_dict['audits'])}"
+
             _w(
-                f"- GitHub coverage: {provider_coverage.get('github', {}).get('available_repos', 0)}/"
-                f"{provider_coverage.get('github', {}).get('total_repos', 0)} repos | "
-                f"Scorecard coverage: {provider_coverage.get('scorecard', {}).get('available_repos', 0)}/"
-                f"{provider_coverage.get('scorecard', {}).get('total_repos', 0)} repos"
+                f"- GitHub coverage: {coverage_label('github')} repos | "
+                f"Scorecard coverage: {coverage_label('scorecard')} repos"
             )
         if open_alerts:
             _w(
-                f"- Open alerts: code scanning {open_alerts.get('code_scanning', 0)}, "
-                f"secret scanning {open_alerts.get('secret_scanning', 0)}"
+                f"- Open alerts: code scanning {display_report_count(saved_scanner_total(report_dict, 'code_scanning'))}, "
+                f"secret scanning {display_report_count(saved_scanner_total(report_dict, 'secret_scanning'))}"
             )
+        for scanner in ("code_scanning", "secret_scanning"):
+            observed = historical_scanner_observations(report_dict, scanner)
+            if observed is not None:
+                _w(
+                    f"- {scanner.replace('_', ' ').title()} historical observations: {observed} (total unverified)"
+                )
         _w("")
 
     if risk_lookup:
@@ -2269,13 +2276,18 @@ def write_markdown_report(
                 f"Score: {audit.security_posture.get('score', 0):.2f} | "
                 f"Secrets: {audit.security_posture.get('secrets_found', 0)}"
             )
-            github = audit.security_posture.get("github", {})
-            if github:
-                _w(
-                    f"- GitHub controls: code scanning {github.get('code_scanning_status', 'unavailable')}, "
-                    f"secret scanning {github.get('secret_scanning_status', 'unavailable')}, "
-                    f"SBOM {github.get('sbom_status', 'unavailable')}"
-                )
+            if "github" in audit.security_posture:
+                from github_repo_auditor.portfolio_intelligence import verified_provider
+
+                github = verified_provider(audit.security_posture, "github")
+                if github is None:
+                    _w("- GitHub controls: Unknown")
+                else:
+                    _w(
+                        f"- GitHub controls: code scanning {github.get('code_scanning_status', 'unavailable')}, "
+                        f"secret scanning {github.get('secret_scanning_status', 'unavailable')}, "
+                        f"SBOM {github.get('sbom_status', 'unavailable')}"
+                    )
             recommendations = audit.security_posture.get("recommendations", [])
             if recommendations:
                 _w("- Governance preview:")

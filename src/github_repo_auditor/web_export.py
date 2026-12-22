@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 
 from github_repo_auditor.analyst_views import build_analyst_context
 from github_repo_auditor.report_enrichment import (
+    display_report_count as _display_count,
+    preflight_diagnostics,
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
     build_follow_through_escalation_status_label,
@@ -322,22 +324,21 @@ def _risk_posture_section(risk_posture: dict) -> str:
 
 
 def _preflight_section(data: dict) -> str:
-    summary = data.get("preflight_summary") or {}
-    warnings = summary.get("warnings", 0)
-    errors = summary.get("blocking_errors", 0)
-    if not summary or (warnings == 0 and errors == 0):
+    diagnostics = preflight_diagnostics(data.get("preflight_summary"))
+    if diagnostics is None:
         return ""
+    status, errors, warnings, checks = diagnostics
     rows = []
-    for check in (summary.get("checks") or [])[:6]:
+    for check in checks[:6]:
         rows.append(
-            f"<li><strong>{escape(check.get('category', 'setup'))}</strong>: "
-            f"{escape(check.get('summary', 'Issue detected'))}</li>"
+            f"<li><strong>{escape(str(check.get('category', 'setup')))}</strong>: "
+            f"{escape(str(check.get('summary', 'Issue detected')))}</li>"
         )
     return f"""
     <div class="section">
       <h2>Preflight Diagnostics</h2>
       <div class="panel">
-        <div class="meta-line"><strong>Status:</strong> {escape(summary.get("status", "unknown"))}</div>
+        <div class="meta-line"><strong>Status:</strong> {escape(status)}</div>
         <div class="meta-line"><strong>Errors:</strong> {errors} | <strong>Warnings:</strong> {warnings}</div>
         <ul class="bullet-list">{"".join(rows)}</ul>
       </div>
@@ -906,35 +907,66 @@ def _lens_summary_section(report_data: dict) -> str:
     </div>"""
 
 
+def _combined_open_alerts(report: dict) -> str:
+    """Display totals only when both saved scanner aggregates are verified."""
+    from github_repo_auditor.portfolio_intelligence import saved_scanner_total
+
+    return _display_count(
+        saved_scanner_total(report, "code_scanning"),
+        saved_scanner_total(report, "secret_scanning"),
+    )
+
+
 def _security_overview_section(report_data: dict) -> str:
-    posture = report_data.get("security_posture", {})
-    coverage = posture.get("provider_coverage", {})
-    alerts = posture.get("open_alerts", {})
-    if not posture:
+    posture = report_data.get("security_posture")
+    if not isinstance(posture, dict) or not posture:
         return ""
+
+    def available_count(provider: str) -> str:
+        from github_repo_auditor.portfolio_intelligence import saved_provider_coverage
+
+        return _display_count(saved_provider_coverage(report_data, provider))
+
+    from github_repo_auditor.portfolio_intelligence import (
+        historical_scanner_observations,
+    )
+
+    historical = []
+    for scanner in ("code_scanning", "secret_scanning"):
+        observed = historical_scanner_observations(report_data, scanner)
+        if observed is not None:
+            historical.append(
+                f"{scanner.replace('_', ' ').title()}: {observed} historical observations (total unverified)"
+            )
+    historical_text = "<br>".join(historical)
+    score = posture.get("average_score")
+    score_label = (
+        f"{score:.2f}" if type(score) in (int, float) and 0 <= score <= 1 else "Unknown"
+    )
     return f"""
     <div class="section">
       <h2>Security Overview</h2>
       <div class="lens-grid">
         <div class="lens-card">
           <div class="kpi-label">Avg Security Score</div>
-          <div class="lens-score">{posture.get("average_score", 0):.2f}</div>
+          <div class="lens-score">{score_label}</div>
           <div class="lens-text">Portfolio-wide merged security posture.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">GitHub Coverage</div>
-          <div class="lens-score">{coverage.get("github", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{available_count("github")}</div>
           <div class="lens-text">Repos with GitHub-native security evidence available.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">Scorecard Coverage</div>
-          <div class="lens-score">{coverage.get("scorecard", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{available_count("scorecard")}</div>
           <div class="lens-text">Repos with external Scorecard evidence loaded.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">Open Alerts</div>
-          <div class="lens-score">{alerts.get("code_scanning", 0) + alerts.get("secret_scanning", 0)}</div>
+          <div class="lens-score">{_combined_open_alerts(report_data)}</div>
           <div class="lens-text">Combined code and secret scanning alerts.</div>
+          <div class="lens-text">{historical_text}</div>
         </div>
       </div>
     </div>"""
