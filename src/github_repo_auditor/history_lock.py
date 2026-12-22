@@ -47,50 +47,53 @@ def history_directory_lock(directory: Path):
 def _windows_history_lock(directory: Path):
     # Pin the directory without delete sharing and use its file identity for
     # the mutex name. Aliases of the same directory therefore share a lock.
-    import ctypes
-    from ctypes import wintypes
+    import ctypes.wintypes
 
     class FileInfo(ctypes.Structure):
         _fields_ = [
-            ("attributes", wintypes.DWORD),
-            ("creation", wintypes.FILETIME),
-            ("access", wintypes.FILETIME),
-            ("write", wintypes.FILETIME),
-            ("volume", wintypes.DWORD),
-            ("size_high", wintypes.DWORD),
-            ("size_low", wintypes.DWORD),
-            ("links", wintypes.DWORD),
-            ("index_high", wintypes.DWORD),
-            ("index_low", wintypes.DWORD),
+            ("attributes", ctypes.wintypes.DWORD),
+            ("creation", ctypes.wintypes.FILETIME),
+            ("access", ctypes.wintypes.FILETIME),
+            ("write", ctypes.wintypes.FILETIME),
+            ("volume", ctypes.wintypes.DWORD),
+            ("size_high", ctypes.wintypes.DWORD),
+            ("size_low", ctypes.wintypes.DWORD),
+            ("links", ctypes.wintypes.DWORD),
+            ("index_high", ctypes.wintypes.DWORD),
+            ("index_low", ctypes.wintypes.DWORD),
         ]
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     create_file = kernel.CreateFileW
     create_file.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
+        ctypes.wintypes.LPCWSTR,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.LPVOID,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.HANDLE,
     ]
-    create_file.restype = wintypes.HANDLE
+    create_file.restype = ctypes.wintypes.HANDLE
     get_info = kernel.GetFileInformationByHandle
-    get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(FileInfo)]
-    get_info.restype = wintypes.BOOL
+    get_info.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(FileInfo)]
+    get_info.restype = ctypes.wintypes.BOOL
     close = kernel.CloseHandle
-    close.argtypes = [wintypes.HANDLE]
-    close.restype = wintypes.BOOL
+    close.argtypes = [ctypes.wintypes.HANDLE]
+    close.restype = ctypes.wintypes.BOOL
     create_mutex = kernel.CreateMutexW
-    create_mutex.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-    create_mutex.restype = wintypes.HANDLE
+    create_mutex.argtypes = [
+        ctypes.wintypes.LPVOID,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.LPCWSTR,
+    ]
+    create_mutex.restype = ctypes.wintypes.HANDLE
     wait = kernel.WaitForSingleObject
-    wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    wait.restype = wintypes.DWORD
+    wait.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
+    wait.restype = ctypes.wintypes.DWORD
     release = kernel.ReleaseMutex
-    release.argtypes = [wintypes.HANDLE]
-    release.restype = wintypes.BOOL
+    release.argtypes = [ctypes.wintypes.HANDLE]
+    release.restype = ctypes.wintypes.BOOL
 
     handle = create_file(str(directory.absolute()), 0x80, 3, None, 3, 0x02200000, None)
     if handle == ctypes.c_void_p(-1).value:
