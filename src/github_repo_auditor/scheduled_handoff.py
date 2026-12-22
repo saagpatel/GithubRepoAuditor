@@ -18,7 +18,7 @@ def _latest_artifact(output_dir: Path, pattern: str) -> Path | None:
 def _load_json(path: Path | None) -> dict:
     if not path or not path.exists():
         return {}
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _first_present(*values):
@@ -2471,9 +2471,11 @@ def build_scheduled_handoff(
         "operator_recent_changes": control_center.get("operator_recent_changes", []),
         "issue_candidate": issue_candidate,
     }
-    markdown_path.write_text(render_scheduled_handoff_markdown(payload))
+    markdown_path.write_text(
+        render_scheduled_handoff_markdown(payload), encoding="utf-8"
+    )
     payload["markdown_path"] = str(markdown_path)
-    json_path.write_text(json.dumps(payload, indent=2))
+    json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     payload["json_path"] = str(json_path)
     return payload
 

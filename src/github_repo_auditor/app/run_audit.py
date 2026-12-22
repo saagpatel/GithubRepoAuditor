@@ -11,6 +11,7 @@ import os
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -1048,6 +1049,69 @@ def _apply_ops_writeback(
     report.campaign_history = report.action_runs + historical_entries[:20]
 
 
+def _comparison_paths_alias(first: Path, second: Path) -> bool:
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
+def _check_comparison_outputs(
+    paths: tuple[Path, Path], inputs: tuple[Path, Path]
+) -> None:
+    from github_repo_auditor.output_file_safety import validate_output_file
+
+    for path in paths:
+        validate_output_file(path)
+        if any(_comparison_paths_alias(path, source) for source in inputs):
+            raise ValueError(f"Comparison output aliases an input or report: {path}")
+    if _comparison_paths_alias(*paths):
+        raise ValueError("Comparison outputs alias each other")
+
+
+@contextmanager
+def _hold_comparison_outputs(paths: tuple[Path, Path], inputs: tuple[Path, Path]):
+    from github_repo_auditor.output_file_safety import (
+        open_output_file,
+        validate_open_output_file,
+    )
+
+    _check_comparison_outputs(paths, inputs)
+    original = [(path, path.stat()) for path in inputs if path.exists()]
+    with ExitStack() as stack:
+        streams = {}
+        for index in sorted(range(2), key=lambda i: not paths[i].exists()):
+            streams[index] = stack.enter_context(
+                open_output_file(paths[index], truncate=False)
+            )
+        first = validate_open_output_file(
+            paths[0], streams[0], protected_files=tuple(info for _, info in original)
+        )
+        validate_open_output_file(
+            paths[1],
+            streams[1],
+            protected_files=(*(info for _, info in original), first),
+        )
+        yield streams, original
+
+
+def _check_held_comparison(paths, inputs, held) -> tuple[os.stat_result, ...]:
+    from github_repo_auditor.output_file_safety import validate_open_output_file
+
+    streams, original = held
+    _check_comparison_outputs(paths, inputs)
+    if any(not os.path.samestat(path.stat(), info) for path, info in original):
+        raise ValueError("Comparison input changed before writing")
+    protected = tuple(path.stat() for path in inputs if path.exists())
+    first = validate_open_output_file(paths[0], streams[0], protected_files=protected)
+    second = validate_open_output_file(
+        paths[1], streams[1], protected_files=(*protected, first)
+    )
+    return first, second
+
+
 def _write_report_outputs(
     report: AuditReport,
     args,
@@ -1072,7 +1136,12 @@ def _write_report_outputs(
         save_fingerprints,
     )
     from github_repo_auditor.warehouse import write_warehouse_snapshot
-    from github_repo_auditor.reporter import _file_path, public_report_data
+    from github_repo_auditor.reporter import (
+        _file_path,
+        _write_report_payload,
+        public_report_data,
+        serialize_public_report,
+    )
 
     output_start = perf_counter()
     _apply_ops_writeback(report, args, client, output_dir)
@@ -1112,11 +1181,16 @@ def _write_report_outputs(
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.json"
         )
         # Validate the comparison before publishing any output.
+        json.dumps(diff_dict, ensure_ascii=False, allow_nan=False).encode(
+            "utf-8", "strict"
+        )
         diff_outputs = (
-            diff_md_path,
-            format_diff_markdown(diff).encode("utf-8", "strict"),
-            diff_json_path,
-            json.dumps(diff_dict, indent=2, allow_nan=False).encode("ascii"),
+            (diff_md_path, diff_json_path),
+            (
+                format_diff_markdown(diff).encode("utf-8", "strict"),
+                json.dumps(diff_dict, indent=2, allow_nan=False).encode("ascii"),
+            ),
+            (diff_source, json_path),
         )
         print_info(
             f"Diff: {len(diff.tier_changes)} tier changes, "
@@ -1138,12 +1212,30 @@ def _write_report_outputs(
     report.run_change_summary = build_run_change_summary(diff_dict)
     report.run_change_counts = build_run_change_counts(diff_dict)
     report_data = report.to_dict()
-    if write_json:
-        json_path = write_json_report(report, output_dir)
-    if diff_outputs is not None:
-        md_path, md_payload, diff_json_path, json_payload = diff_outputs
-        md_path.write_bytes(md_payload)
-        diff_json_path.write_bytes(json_payload)
+    # Complete serialization before opening any comparison destinations.
+    report_payload = serialize_public_report(report) if write_json else None
+    with ExitStack() as stack:
+        held = None
+        if diff_outputs is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            paths, payloads, inputs = diff_outputs
+            held = stack.enter_context(_hold_comparison_outputs(paths, inputs))
+        if write_json:
+            if held is None:
+                json_path = write_json_report(report, output_dir)
+            else:
+                protected = _check_held_comparison(paths, inputs, held)
+                json_path = _write_report_payload(
+                    report, output_dir, report_payload, protected_files=protected
+                )
+        if held is not None:
+            _check_held_comparison(paths, inputs, held)
+            streams, _ = held
+            for index, payload in enumerate(payloads):
+                output = streams[index]
+                os.ftruncate(output.fileno(), 0)
+                output.write(payload)
+                output.flush()
 
     trend_data = load_trend_data()
     score_history = load_repo_score_history()

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 from pathlib import Path
 
 from github_repo_auditor.models import AuditReport, RepoAudit
-from github_repo_auditor.output_file_safety import open_output_file
+from github_repo_auditor.output_file_safety import (
+    open_output_file,
+    validate_open_output_file,
+)
 from github_repo_auditor.report_enrichment import (
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
@@ -115,15 +119,32 @@ def public_report_data(report: AuditReport) -> dict:
 
 def write_json_report(report: AuditReport, output_dir: Path) -> Path:
     """Write the full audit report as JSON."""
-    # Serialize before opening the destination so invalid data cannot truncate it.
-    data = public_report_data(report)
-    payload = json.dumps(data, indent=2, allow_nan=False).encode("ascii")
+    return _write_report_payload(report, output_dir, serialize_public_report(report))
+
+
+def serialize_public_report(report: AuditReport) -> bytes:
+    """Serialize before opening any publication destinations."""
+    return json.dumps(public_report_data(report), indent=2, allow_nan=False).encode(
+        "ascii"
+    )
+
+
+def _write_report_payload(
+    report: AuditReport,
+    output_dir: Path,
+    payload: bytes,
+    *,
+    protected_files: tuple[os.stat_result, ...] = (),
+) -> Path:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
-    with open_output_file(path) as stream:
+    with open_output_file(path, truncate=not protected_files) as stream:
+        if protected_files:
+            validate_open_output_file(path, stream, protected_files=protected_files)
+            os.ftruncate(stream.fileno(), 0)
         stream.write(payload)
     return path
 

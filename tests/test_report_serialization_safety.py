@@ -215,3 +215,149 @@ def test_report_rewrite_in_searchable_unreadable_directory(tmp_path):
         assert json.loads(path.read_bytes())["lenses"]["café"]["average_score"] == 0.75
     finally:
         directory.chmod(0o700)
+
+
+@pytest.mark.parametrize("suffix", ["md", "json"])
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_linked_comparison_cannot_damage_completed_report(
+    tmp_path, monkeypatch, suffix, link_kind
+):
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    old = make_report()
+    old.average_score = 0.25
+    report_path = write_json_report(old, tmp_path)
+    original = report_path.read_bytes()
+    baseline = tmp_path / "baseline.json"
+    baseline.write_bytes(original)
+    comparison = tmp_path / f"audit-diff-example-2026-01-01.{suffix}"
+    companion = comparison.with_suffix(".json" if suffix == "md" else ".md")
+    companion.write_bytes(b"previous comparison")
+    if link_kind == "symlink":
+        comparison.symlink_to(report_path)
+    else:
+        os.link(report_path, comparison)
+    current = make_report()
+    current.average_score = 0.75
+    with pytest.raises((ValueError, OSError)):
+        run_audit._write_report_outputs(current, args, tmp_path, diff_source=baseline)
+    assert report_path.read_bytes() == original
+    assert baseline.read_bytes() == original
+    assert companion.read_bytes() == b"previous comparison"
+
+
+@pytest.mark.parametrize("suffix", ["md", "json"])
+def test_comparison_open_denial_preserves_report_and_companion(
+    tmp_path, monkeypatch, suffix
+):
+    from github_repo_auditor import output_file_safety
+
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    old = make_report()
+    old.average_score = 0.25
+    report_path = write_json_report(old, tmp_path)
+    original = report_path.read_bytes()
+    baseline = tmp_path / "baseline.json"
+    baseline.write_bytes(original)
+    denied = tmp_path / f"audit-diff-example-2026-01-01.{suffix}"
+    companion = denied.with_suffix(".json" if suffix == "md" else ".md")
+    denied.write_bytes(b"previous denied")
+    companion.write_bytes(b"previous companion")
+    real_open = output_file_safety.open_output_file
+
+    def open_output(path, **kwargs):
+        if path == denied:
+            raise PermissionError("Synthetic denial")
+        return real_open(path, **kwargs)
+
+    monkeypatch.setattr(output_file_safety, "open_output_file", open_output)
+    current = make_report()
+    current.average_score = 0.75
+    with pytest.raises(PermissionError):
+        run_audit._write_report_outputs(current, args, tmp_path, diff_source=baseline)
+    assert report_path.read_bytes() == original
+    assert denied.read_bytes() == b"previous denied"
+    assert companion.read_bytes() == b"previous companion"
+
+
+def test_serialization_failure_creates_no_comparison_outputs(tmp_path, monkeypatch):
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    old = make_report()
+    report_path = write_json_report(old, tmp_path)
+    original = report_path.read_bytes()
+    baseline = tmp_path / "baseline.json"
+    baseline.write_bytes(original)
+
+    def enrich(current, **kwargs):
+        current.lenses = {"invalid": float("nan")}
+        return current
+
+    monkeypatch.setattr(run_audit, "_enrich_report_with_operator_state", enrich)
+    with pytest.raises(ValueError):
+        run_audit._write_report_outputs(
+            make_report(), args, tmp_path, diff_source=baseline
+        )
+    assert report_path.read_bytes() == original
+    assert not list(tmp_path.glob("audit-diff-*"))
+
+
+def test_comparison_and_scheduled_handoff_use_explicit_utf8(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from github_repo_auditor.scheduled_handoff import build_scheduled_handoff
+    from tests.test_scheduled_handoff import _control_center_payload
+
+    run_audit, args, report_written = _isolate_cli(monkeypatch)
+    old = {
+        "generated_at": "2026-01-01T00:00:00Z",
+        "average_score": 1,
+        "repos_audited": 1,
+        "tier_distribution": {"shipped": 1},
+        "audits": [
+            {
+                "metadata": {"name": "café", "language": "Python"},
+                "overall_score": 1,
+                "completeness_tier": "shipped",
+            }
+        ],
+    }
+    current = json.loads(json.dumps(old))
+    current["average_score"] = 2
+    current["audits"][0]["overall_score"] = 2
+    baseline, report_path = tmp_path / "baseline.json", tmp_path / "current.json"
+    for path, data in ((baseline, old), (report_path, current)):
+        path.write_bytes(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+    control = _control_center_payload()
+    control["operator_summary"]["headline"] = "Résumé"
+    (tmp_path / "operator-control-center-example-2026-01-01.json").write_bytes(
+        json.dumps(control, ensure_ascii=False).encode("utf-8")
+    )
+    read_text, write_text = Path.read_text, Path.write_text
+
+    def read(path, encoding=None, errors=None):
+        return read_text(path, encoding=encoding or "ascii", errors=errors)
+
+    def write(path, data, encoding=None, errors=None, newline=None):
+        return write_text(
+            path, data, encoding=encoding or "ascii", errors=errors, newline=newline
+        )
+
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(Path, "write_text", write)
+    with pytest.raises(report_written):
+        run_audit._write_report_outputs(
+            make_report(),
+            args,
+            tmp_path,
+            json_path=report_path,
+            write_json=False,
+            diff_source=baseline,
+        )
+    markdown = tmp_path / "audit-diff-example-2026-01-01.md"
+    comparison = markdown.with_suffix(".json")
+    assert "café" in markdown.read_bytes().decode("utf-8")
+    assert b"\\u00e9" in comparison.read_bytes()
+    comparison.read_bytes().decode("ascii")
+    payload = build_scheduled_handoff(tmp_path)
+    assert payload["diff_data"]["score_improvements"][0]["name"] == "café"
+    assert payload["operator_summary"]["headline"] == "Résumé"
+    assert Path(payload["markdown_path"]).read_bytes().decode("utf-8")
