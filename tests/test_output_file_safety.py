@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+
+import pytest
+
+from github_repo_auditor.history import archive_report
+from github_repo_auditor.output_file_safety import (
+    open_existing_output_file,
+    open_output_file,
+    validate_output_file,
+)
+from github_repo_auditor.reporter import write_json_report
+from tests.test_reporter import _make_report
+
+
+def make_unsafe(path, victim, kind):
+    if kind == "symlink":
+        path.symlink_to(victim)
+    elif kind == "dangling":
+        path.symlink_to(victim.parent / "missing")
+    elif kind == "hardlink":
+        os.link(victim, path)
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        raise AssertionError(kind)
+
+
+@pytest.mark.parametrize(
+    "kind", ["symlink", "dangling", "hardlink", "fifo", "directory"]
+)
+def test_reject_unsafe_outputs_without_touching_input(tmp_path, kind):
+    victim = tmp_path / "input"
+    victim.write_bytes(b"preserve")
+    dest = tmp_path / "output"
+    make_unsafe(dest, victim, kind)
+    with pytest.raises(ValueError):
+        validate_output_file(dest)
+    with pytest.raises(ValueError), open_output_file(dest):
+        pytest.fail("unsafe output opened")
+    with pytest.raises(ValueError), open_existing_output_file(dest):
+        pytest.fail("unsafe output read")
+    assert victim.read_bytes() == b"preserve"
+
+
+def test_missing_and_regular_outputs(tmp_path):
+    path = tmp_path / "new"
+    validate_output_file(tmp_path / "missing-parent" / "new")
+    validate_output_file(path)
+    with open_output_file(path) as output:
+        output.write(b"long contents")
+    path.chmod(0o640)
+    with open_output_file(path) as output:
+        output.write(b"short")
+    assert path.read_bytes() == b"short"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    with open_existing_output_file(path) as source:
+        assert source.read() == b"short"
+
+
+def test_linked_parent_is_rejected(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(OSError):
+        validate_output_file(link / "new")
+    with pytest.raises(OSError), open_output_file(link / "new"):
+        pytest.fail("linked directory opened")
+    assert not (real / "new").exists()
+
+
+def test_protected_input_checked_before_truncation(tmp_path):
+    source = tmp_path / "source"
+    source.write_bytes(b"preserve")
+    with (
+        pytest.raises(ValueError),
+        open_output_file(source, protected_file=source.stat()),
+    ):
+        pytest.fail("input opened for output")
+    assert source.read_bytes() == b"preserve"
+
+
+def test_json_report_rejects_linked_destination(tmp_path):
+    report = _make_report()
+    path = write_json_report(report, tmp_path)
+    path.unlink()
+    victim = tmp_path / "input"
+    victim.write_bytes(b"preserve")
+    path.symlink_to(victim)
+    with pytest.raises(ValueError):
+        write_json_report(report, tmp_path)
+    assert victim.read_bytes() == b"preserve"
+
+
+@pytest.mark.parametrize("target", ["archive", "index"])
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "directory"])
+def test_archive_preflights_both_outputs(tmp_path, target, kind):
+    source = tmp_path / "audit-report-test.json"
+    source.write_text(json.dumps({"repos_audited": 2}))
+    history = tmp_path / "history"
+    history.mkdir()
+    archive = history / source.name
+    index = history / "index.json"
+    victim = tmp_path / "protected"
+    victim.write_bytes(b"preserve")
+    unsafe, other = (archive, index) if target == "archive" else (index, archive)
+    other.write_bytes(b"unchanged")
+    make_unsafe(unsafe, victim, kind)
+    with pytest.raises(ValueError):
+        archive_report(source, history)
+    assert other.read_bytes() == b"unchanged"
+    assert victim.read_bytes() == b"preserve"
+    assert json.loads(source.read_text()) == {"repos_audited": 2}
+
+
+def test_archive_repeated_and_same_source(tmp_path):
+    source = tmp_path / "audit-report-test.json"
+    source.write_text(json.dumps({"repos_audited": 2}))
+    history = tmp_path / "history"
+    archived = archive_report(source, history)
+    source.write_text(json.dumps({"repos_audited": 3}))
+    assert archive_report(source, history) == archived
+    assert json.loads(archived.read_text())["repos_audited"] == 3
+    assert json.loads((history / "index.json").read_text())[0]["repos_audited"] == 3
+    with pytest.raises(shutil.SameFileError):
+        archive_report(archived, history)
+    assert json.loads(archived.read_text())["repos_audited"] == 3
+
+
+def test_archive_input_aliasing_index_is_preserved(tmp_path):
+    history = tmp_path / "history"
+    history.mkdir()
+    index = history / "index.json"
+    index.write_text("[]")
+    source = tmp_path / "audit-report-test.json"
+    source.symlink_to(index)
+    with pytest.raises(ValueError, match="aliases"):
+        archive_report(source, history)
+    assert index.read_text() == "[]"
+    assert not (history / source.name).exists()
+
+
+@pytest.mark.parametrize("contents", ["{broken", "{}", '[{"filename": 3}]'])
+def test_invalid_index_preserved_before_archive_write(tmp_path, contents):
+    source = tmp_path / "audit-report-test.json"
+    source.write_text('{"repos_audited": 2}')
+    history = tmp_path / "history"
+    history.mkdir()
+    index = history / "index.json"
+    index.write_text(contents)
+    archive = history / source.name
+    archive.write_text("old archive")
+    with pytest.raises(ValueError):
+        archive_report(source, history)
+    assert index.read_text() == contents
+    assert archive.read_text() == "old archive"
+
+
+def test_archive_creates_restricted_files_and_preserves_existing_modes(tmp_path):
+    source = tmp_path / "audit-report-test.json"
+    source.write_text('{"repos_audited": 2}')
+    source.chmod(0o755)
+    history = tmp_path / "history"
+    archive = archive_report(source, history)
+    index = history / "index.json"
+    assert stat.S_IMODE(archive.stat().st_mode) & 0o077 == 0
+    assert stat.S_IMODE(archive.stat().st_mode) & 0o111 == 0
+    assert stat.S_IMODE(index.stat().st_mode) & 0o077 == 0
+    archive.chmod(0o600)
+    index.chmod(0o600)
+    archive_report(source, history)
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o600
+    assert stat.S_IMODE(index.stat().st_mode) == 0o600
+
+
+def test_windows_ordinary_fallback_checks_links_and_supports_archive(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor import output_file_safety
+
+    monkeypatch.setattr(output_file_safety, "_is_windows", lambda: True)
+    source = tmp_path / "audit-report-test.json"
+    source.write_text('{"repos_audited": 2}')
+    history = tmp_path / "history"
+    archive = archive_report(source, history)
+    assert json.loads(archive.read_text())["repos_audited"] == 2
+    archive.unlink()
+    archive.symlink_to(source)
+    with pytest.raises(ValueError):
+        archive_report(source, history)
+    assert json.loads(source.read_text())["repos_audited"] == 2
+
+
+def test_nonregular_report_input_does_not_create_archive(tmp_path):
+    source = tmp_path / "audit-report-test.json"
+    os.mkfifo(source)
+    history = tmp_path / "history"
+    with pytest.raises(ValueError, match="regular file"):
+        archive_report(source, history)
+    assert not (history / source.name).exists()
+    assert not (history / "index.json").exists()

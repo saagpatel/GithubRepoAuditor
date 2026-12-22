@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from github_repo_auditor.models import AuditReport, RepoAudit
+from github_repo_auditor.output_file_safety import open_output_file
 from github_repo_auditor.report_enrichment import (
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
@@ -108,8 +109,9 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
 
-    with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
+    payload = json.dumps(_sanitize_for_json(report.to_dict()), indent=2).encode("utf-8")
+    with open_output_file(path) as f:
+        f.write(payload)
 
     return path
 

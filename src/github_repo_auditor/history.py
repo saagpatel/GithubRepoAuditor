@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
+
+from github_repo_auditor.output_file_safety import (
+    open_existing_output_file,
+    open_output_file,
+    validate_output_file,
+)
 
 HISTORY_DIR = Path("output/history")
 
@@ -15,12 +23,56 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
     """
     history_dir.mkdir(parents=True, exist_ok=True)
     dest = history_dir / report_path.name
-    shutil.copy2(report_path, dest)
+    if dest.name == "index.json":
+        raise ValueError("Report name conflicts with history index")
+    validate_output_file(dest)
+    validate_output_file(history_dir / "index.json")
+    _read_index_for_update(history_dir)
+    if dest.exists() and report_path.samefile(dest):
+        raise shutil.SameFileError(f"{report_path} and {dest} are the same file")
+    with _open_report_input(report_path) as source:
+        source_info = os.fstat(source.fileno())
+        try:
+            with open_existing_output_file(history_dir / "index.json") as index:
+                if os.path.samestat(source_info, os.fstat(index.fileno())):
+                    raise ValueError("Report input aliases the history index")
+        except FileNotFoundError:
+            pass
+        with open_output_file(
+            dest, protected_file=source_info, create_mode=0o600
+        ) as output:
+            shutil.copyfileobj(source, output)
+            output.flush()
+            if os.utime in getattr(os, "supports_fd", set()):
+                os.utime(
+                    output.fileno(),
+                    ns=(source_info.st_atime_ns, source_info.st_mtime_ns),
+                )
 
     # Update the history index
-    _update_index(dest, history_dir)
+    _update_index(dest, history_dir, protected_file=source_info)
 
     return dest
+
+
+def _open_report_input(path: Path):
+    # Follow input links for existing CLI compatibility, but do not block on
+    # special files or copy a substituted file.
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Report input must be a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+            raise ValueError(f"Report input changed: {path}")
+        stream = os.fdopen(fd, "rb")
+        fd = -1
+        return stream
+    finally:
+        if fd != -1:
+            os.close(fd)
 
 
 def find_previous(current_name: str, history_dir: Path = HISTORY_DIR) -> Path | None:
@@ -240,13 +292,36 @@ def load_complexity_trends(output_dir: Path) -> dict[str, list[dict]]:
     return trends
 
 
-def _update_index(report_path: Path, history_dir: Path) -> None:
+def _read_index_for_update(history_dir: Path) -> list[dict]:
+    index_path = history_dir / "index.json"
+    try:
+        with open_existing_output_file(index_path) as source:
+            index = json.load(source)
+    except FileNotFoundError:
+        return []
+    if not isinstance(index, list) or any(
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("filename"), str)
+        or not isinstance(entry.get("generated_at", ""), str)
+        for entry in index
+    ):
+        raise ValueError("Invalid history index")
+    return index
+
+
+def _update_index(
+    report_path: Path,
+    history_dir: Path,
+    *,
+    protected_file: os.stat_result | None = None,
+) -> None:
     """Add an entry to the history index."""
     index_path = history_dir / "index.json"
-    index = load_history_index(history_dir)
+    index = _read_index_for_update(history_dir)
 
     try:
-        data = json.loads(report_path.read_text())
+        with open_existing_output_file(report_path) as source:
+            data = json.load(source)
         entry = {
             "filename": report_path.name,
             "generated_at": data.get("generated_at", ""),
@@ -267,7 +342,10 @@ def _update_index(report_path: Path, history_dir: Path) -> None:
     # Keep sorted by date, most recent first
     index.sort(key=lambda e: e.get("generated_at", ""), reverse=True)
 
-    index_path.write_text(json.dumps(index, indent=2))
+    with open_output_file(
+        index_path, protected_file=protected_file, create_mode=0o600
+    ) as output:
+        output.write(json.dumps(index, indent=2).encode("utf-8"))
 
 
 # ── Fingerprints for incremental audits ──────────────────────────────
