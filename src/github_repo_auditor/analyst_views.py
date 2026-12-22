@@ -35,7 +35,7 @@ def collection_membership_map(report_data: dict) -> dict[str, list[str]]:
     return memberships
 
 
-def _audit_memberships(report_data: dict) -> dict[int, list[str]]:
+def audit_memberships(report_data: dict) -> dict[int, list[str]]:
     """Resolve collection members only when a single audit owns the alias."""
     aliases: dict[str, set[int]] = defaultdict(set)
     for audit in report_data.get("audits", []):
@@ -47,11 +47,23 @@ def _audit_memberships(report_data: dict) -> dict[int, list[str]]:
     memberships: dict[int, list[str]] = defaultdict(list)
     for collection, data in report_data.get("collections", {}).items():
         for member in data.get("repos", []):
-            name = (
-                member.get("full_name") or member.get("name")
-                if isinstance(member, dict)
-                else member
-            )
+            if isinstance(member, dict):
+                full = member.get("full_name")
+                short = member.get("name")
+                if full is not None and full != "":
+                    if not isinstance(full, str) or "/" not in full:
+                        continue
+                    if short and (
+                        not isinstance(short, str)
+                        or short.casefold()
+                        not in (full.casefold(), full.rsplit("/", 1)[-1].casefold())
+                    ):
+                        continue
+                    name = full
+                else:
+                    name = short
+            else:
+                name = member
             if isinstance(name, str):
                 matches = aliases.get(name.casefold(), set())
                 if len(matches) == 1:
@@ -67,7 +79,7 @@ def filter_audits_by_collection(
     audits = list(report_data.get("audits", []))
     if not collection_name:
         return audits
-    memberships = _audit_memberships(report_data)
+    memberships = audit_memberships(report_data)
     return [
         audit for audit in audits if collection_name in memberships.get(id(audit), [])
     ]
@@ -95,7 +107,7 @@ def rank_audits_for_profile(
 ) -> list[dict]:
     normalized_profile = _normalize_profile_name(report_data, profile_name)
     profiles = report_data.get("profiles", {})
-    memberships = _audit_memberships(report_data)
+    memberships = audit_memberships(report_data)
     ranked: list[dict] = []
 
     for audit in filter_audits_by_collection(report_data, collection_name):

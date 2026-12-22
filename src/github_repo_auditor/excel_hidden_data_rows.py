@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 
+from github_repo_auditor.analyst_views import audit_memberships
 from github_repo_auditor.analyst_views import build_analyst_context
-from github_repo_auditor.excel_report_helpers import collection_memberships
 from github_repo_auditor.excel_timeline_helpers import (
     extend_portfolio_trend_with_current,
     extend_score_history_with_current,
@@ -20,7 +20,7 @@ def build_core_hidden_rows(
     trend_history_window: int,
     tier_order: list[str],
 ) -> dict[str, list[list[object]]]:
-    memberships = collection_memberships(data)
+    memberships = audit_memberships(data)
     extended_score_history = extend_score_history_with_current(data, score_history)
     extended_trends = extend_portfolio_trend_with_current(data, trend_data)
 
@@ -64,7 +64,7 @@ def build_core_hidden_rows(
                 audit.get("grade", ""),
                 audit.get("completeness_tier", ""),
                 audit.get("security_posture", {}).get("label", "unknown"),
-                ", ".join(memberships.get(repo_name, [])),
+                ", ".join(memberships.get(id(audit), [])),
                 lenses.get("ship_readiness", {}).get("score", 0.0),
                 lenses.get("maintenance_risk", {}).get("score", 0.0),
                 lenses.get("showcase_value", {}).get("score", 0.0),
