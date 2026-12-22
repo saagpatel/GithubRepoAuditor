@@ -137,14 +137,14 @@ def _require_writable_directory(fd: int) -> None:
         raise OSError("Checkpoint directory is not writable and searchable.")
 
 
-def _private_file(fd: int) -> os.stat_result:
+def _private_file(fd: int, *, creating: bool = False) -> os.stat_result:
     info = os.fstat(fd)
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.getuid()
         or info.st_nlink != 1
         or info.st_mode & 0o077
-        or not info.st_mode & stat.S_IRUSR
+        or (not creating and not info.st_mode & stat.S_IRUSR)
     ):
         raise OSError("Checkpoint record has unsafe ownership or permissions.")
     if sys.platform == "darwin":
@@ -387,8 +387,23 @@ class CheckpointStore:
         )
         try:
             _same_mount(self._directory, fd)
+            # The process mask can remove even the owner's read permission.
+            # Restore only the new, empty record through its exclusive handle.
+            created = _private_file(fd, creating=True)
+            if (
+                created.st_size
+                or stat.S_IMODE(created.st_mode) & ~0o600
+                or not os.path.samestat(created, self._record_info(name))
+            ):
+                raise OSError("Unexpected new checkpoint record.")
+            if stat.S_IMODE(created.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
             info = _private_file(fd)
-            if info.st_size or not os.path.samestat(info, self._record_info(name)):
+            if (
+                info.st_size
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or not os.path.samestat(info, self._record_info(name))
+            ):
                 raise OSError("Unexpected checkpoint record identity.")
             pending = memoryview(payload)
             while pending:
@@ -539,7 +554,10 @@ def open_checkpoint(
 ) -> Iterator[CheckpointStore]:
     """Open a private run under an existing canonical, trusted output directory.
 
-    New runs exclusively create their directory. Resume requires an existing
+    New runs exclusively create their directory. The process umask must
+    permit all owner directory permissions on first creation. A masked
+    directory is preserved empty rather than repaired by path.
+    Resume requires an existing
     partial run and an explicit load(). A nonblocking directory lock excludes
     cooperating writers. Failures preserve all files for manual inspection.
     Ancestor renames cannot be prohibited, but operations use pinned descriptors
@@ -565,6 +583,11 @@ def open_checkpoint(
             os.mkdir(name, 0o700, dir_fd=parent)
             created = os.stat(name, dir_fd=parent, follow_symlinks=False)
             os.fsync(parent)
+            if created.st_mode & 0o700 != 0o700:
+                raise OSError(
+                    "New checkpoint directory needs owner read, write and search access. "
+                    "Check the umask and preserve the directory for inspection."
+                )
         _verify_ancestors(ancestors)
         owner_pid = os.getpid()
         directory = os.open(

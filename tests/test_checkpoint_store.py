@@ -463,6 +463,15 @@ def test_forked_checkpoint_context(tmp_path, local_mount, mode):
                         os.dup2(replacement, reused)
                         os.close(replacement)
                     # Leave the inherited context with a reused descriptor.
+                elif child == 0:
+                    assert mode == "original-child"
+                    try:
+                        store.append({"metadata": {"name": "child"}})
+                    except OSError as exc:
+                        assert "belongs to another writer" in str(exc)
+                    else:
+                        raise AssertionError("inherited writer accepted")
+                    assert sorted(os.listdir(root / "checkpoint-one")) == ["00000000.json"]
                 elif child:
                     assert os.waitpid(child, 0)[1] == 0
                     store.append({"metadata": {"name": "repo"}})
@@ -491,3 +500,56 @@ def test_forked_checkpoint_context(tmp_path, local_mount, mode):
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("mask", [0o400, 0o200, 0o777])
+def test_resume_under_restrictive_mask(tmp_path, mask):
+    # Only this isolated interpreter changes its mask. The parent retains
+    # its normal permissions and can verify every record independently.
+    script = textwrap.dedent("""
+        import os
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+        from github_repo_auditor import checkpoint_store as c
+        from github_repo_auditor import linux_publication_mount as lm, report_exports as re
+
+        re.require_linux_mount = lambda *a, **kw: None
+        lm.require_linux_mount = lambda *a, **kw: None
+        lm._query_mount = lambda fd: SimpleNamespace(unique_id=1)
+        root, mask = Path(sys.argv[1]), int(sys.argv[2])
+        os.umask(0o077)
+        with c.open_checkpoint(root, "one", resume=False) as store:
+            store.start({"run": 1})
+        first = root / "checkpoint-one" / "00000000.json"
+        before = first.stat()
+        os.umask(mask)
+        with c.open_checkpoint(root, "one", resume=True) as store:
+            assert store.load() == ([], {"run": 1})
+            store.append({"metadata": {"name": "repo"}})
+            store.complete()
+        assert os.umask(mask) == mask
+        assert first.stat().st_ctime_ns == before.st_ctime_ns
+        try:
+            with c.open_checkpoint(root, "two", resume=False):
+                raise AssertionError("cannot trust masked directory")
+        except OSError as exc:
+            assert "umask" in str(exc)
+        assert (root / "checkpoint-two").is_dir()
+    """)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(tmp_path), str(mask)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    records = sorted((tmp_path / "checkpoint-one").iterdir())
+    assert len(records) == 3
+    assert all(record.stat().st_mode & 0o777 == 0o600 for record in records)
+    assert [json.loads(record.read_bytes())["kind"] for record in records] == [
+        "metadata",
+        "audit",
+        "complete",
+    ]
