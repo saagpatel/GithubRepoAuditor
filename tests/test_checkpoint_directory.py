@@ -574,7 +574,6 @@ def test_directory_requires_worker(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("blocked_alarm", [False, True])
 @requires_supported_worker
 def test_guarded_directory_import_needs_no_event_loop(tmp_path):
     script = textwrap.dedent("""
@@ -597,6 +596,7 @@ def test_guarded_directory_import_needs_no_event_loop(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("blocked_alarm", [False, True])
 @requires_supported_worker
 def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(
     tmp_path, blocked_alarm
