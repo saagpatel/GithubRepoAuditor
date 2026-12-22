@@ -111,6 +111,18 @@ def test_rejects_invalid_database_and_duplicate_identity(report_data, report_pat
         prepare_checkpoint_warehouse(report_data, report_path)
 
 
+def test_rejects_case_ambiguous_repository_names(report_data, report_path):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    first, second = report_data["audits"]
+    first["metadata"].update(name="service", full_name="owner/service")
+    second["metadata"].update(name="Service", full_name="other/Service")
+    assert report_data["repos_audited"] == len(report_data["audits"]) == 2
+    with pytest.raises(ValueError, match="ambiguous short name"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+    with pytest.raises(ValueError, match="ambiguous short name"):
+        verify_checkpoint_warehouse(data, report_data, report_path)
+
+
 @pytest.mark.parametrize(
     ("table", "column", "foreign"),
     [
