@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import stat
+from unittest.mock import patch
 
 import pytest
 
@@ -50,19 +51,19 @@ def test_reject_unsafe_outputs_without_touching_input(tmp_path, kind):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX creation mode")
-def test_new_json_is_private(tmp_path, monkeypatch):
-    # Verify the requested mode too, even when a restrictive umask is active.
-    opened = []
-    real_open = os.open
-
-    def observe(path, flags, mode=0o777, *, dir_fd=None):
-        if flags & os.O_CREAT and dir_fd is not None:
-            opened.append((path, mode))
-        return real_open(path, flags, mode, dir_fd=dir_fd)
-
-    monkeypatch.setattr(os, "open", observe)
-    path = write_json_report(_make_report(), tmp_path)
-    assert opened == [(path.name, 0o600)]
+def test_new_json_is_private(tmp_path):
+    # Observe the real call without supplying a fallback mode. A restrictive
+    # test umask could otherwise mask a missing or overly broad creation mode.
+    with patch.object(os, "open", wraps=os.open) as observed:
+        path = write_json_report(_make_report(), tmp_path)
+    creations = [
+        call.args
+        for call in observed.call_args_list
+        if call.args[1] & os.O_CREAT and call.kwargs.get("dir_fd") is not None
+    ]
+    assert len(creations) == 1
+    name, _, requested_mode = creations[0]
+    assert (name, requested_mode) == (path.name, 0o600)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
