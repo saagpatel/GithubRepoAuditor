@@ -281,6 +281,37 @@ def test_dotdot_output_is_rejected(tmp_path, local_mount):
         pytest.fail("noncanonical output admitted")
 
 
+@pytest.mark.parametrize("outcome", ["walk-failure", "body-failure", "success"])
+def test_pinned_directory_descriptors_close(tmp_path, monkeypatch, outcome):
+    opened = []
+    original_open = os.open
+
+    def observe(*args, **kwargs):
+        fd = original_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", observe)
+    if outcome == "walk-failure":
+        with (
+            pytest.raises(FileNotFoundError),
+            checkpoints._pin_output(tmp_path / "missing"),
+        ):
+            pytest.fail("missing directory admitted")
+    elif outcome == "body-failure":
+        with pytest.raises(RuntimeError), checkpoints._pin_output(tmp_path):
+            raise RuntimeError("simulated body failure")
+    else:
+        with checkpoints._pin_output(tmp_path) as chain:
+            assert len(chain) == len(opened)
+            for _, fd in chain:
+                os.fstat(fd)
+    assert opened
+    for fd in opened:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
 def test_linked_output_directory_and_unsafe_permissions_rejected(tmp_path, local_mount):
     real = tmp_path / "real"
     real.mkdir(mode=0o700)

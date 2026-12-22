@@ -62,6 +62,15 @@ def _verify_ancestors(chain: list[tuple[str, int]]) -> None:
 
 
 @contextmanager
+def _open_directory(name: str, flags: int, parent: int | None) -> Iterator[int]:
+    fd = os.open(name, flags, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def _pin_output(output: Path) -> Iterator[list[tuple[str, int]]]:
     # Resolve every component relative to its already-pinned parent. A final
     # O_NOFOLLOW alone cannot protect intermediate path components.
@@ -72,8 +81,9 @@ def _pin_output(output: Path) -> Iterator[list[tuple[str, int]]]:
             access = os.O_RDONLY
             if index < len(output.parts) - 1:
                 access = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
-            fd = os.open(name, access | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-            stack.callback(os.close, fd)
+            fd = stack.enter_context(
+                _open_directory(name, access | os.O_DIRECTORY | os.O_NOFOLLOW, parent)
+            )
             chain.append((name, fd))
         _verify_ancestors(chain)
         yield chain
