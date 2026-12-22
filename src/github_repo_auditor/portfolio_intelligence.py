@@ -652,14 +652,22 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
         for audit in audits
         if audit.security_posture.get("scorecard", {}).get("available")
     )
-    code_alerts = sum(
-        audit.security_posture.get("github", {}).get("code_scanning_alerts") or 0
-        for audit in audits
-    )
-    secret_alerts = sum(
-        audit.security_posture.get("github", {}).get("secret_scanning_alerts") or 0
-        for audit in audits
-    )
+
+    def complete_alert_count(field: str) -> int | None:
+        if not audits:
+            return None
+        total = 0
+        for audit in audits:
+            posture = audit.security_posture
+            github = posture.get("github") if isinstance(posture, dict) else None
+            count = github.get(field) if isinstance(github, dict) else None
+            if type(count) is not int or count < 0:
+                return None
+            total += count
+        return total
+
+    code_alerts = complete_alert_count("code_scanning_alerts")
+    secret_alerts = complete_alert_count("secret_scanning_alerts")
     return {
         "average_score": round(
             sum(audit.security_posture.get("score", 0.0) for audit in audits)

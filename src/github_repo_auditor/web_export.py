@@ -949,28 +949,40 @@ def _combined_open_alerts(alerts: object) -> str:
 
 
 def _security_overview_section(report_data: dict) -> str:
-    posture = report_data.get("security_posture", {})
-    coverage = posture.get("provider_coverage", {})
-    alerts = posture.get("open_alerts", {})
-    if not posture:
+    posture = report_data.get("security_posture")
+    if not isinstance(posture, dict) or not posture:
         return ""
+    coverage = posture.get("provider_coverage")
+    if not isinstance(coverage, dict):
+        coverage = {}
+    alerts = posture.get("open_alerts")
+
+    def available_count(provider: str) -> str:
+        entry = coverage.get(provider)
+        count = entry.get("available_repos") if isinstance(entry, dict) else None
+        return str(count) if type(count) is int and count >= 0 else "Unknown"
+
+    score = posture.get("average_score")
+    score_label = (
+        f"{score:.2f}" if type(score) in (int, float) and 0 <= score <= 1 else "Unknown"
+    )
     return f"""
     <div class="section">
       <h2>Security Overview</h2>
       <div class="lens-grid">
         <div class="lens-card">
           <div class="kpi-label">Avg Security Score</div>
-          <div class="lens-score">{posture.get("average_score", 0):.2f}</div>
+          <div class="lens-score">{score_label}</div>
           <div class="lens-text">Portfolio-wide merged security posture.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">GitHub Coverage</div>
-          <div class="lens-score">{coverage.get("github", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{available_count("github")}</div>
           <div class="lens-text">Repos with GitHub-native security evidence available.</div>
         </div>
         <div class="lens-card">
           <div class="kpi-label">Scorecard Coverage</div>
-          <div class="lens-score">{coverage.get("scorecard", {}).get("available_repos", 0)}</div>
+          <div class="lens-score">{available_count("scorecard")}</div>
           <div class="lens-text">Repos with external Scorecard evidence loaded.</div>
         </div>
         <div class="lens-card">
