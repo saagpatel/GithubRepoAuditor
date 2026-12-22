@@ -1166,6 +1166,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allow-github-sbom-generation",
+        action="store_true",
+        help="Explicitly allow GitHub to generate SBOM reports for audited repositories",
+    )
+    parser.add_argument(
         "--security-offline",
         action="store_true",
         help="Use local security analysis only and skip GitHub-native or external security enrichment",
@@ -2134,6 +2139,15 @@ def _run_pr_head_evidence_mode(args) -> None:
     run_pr_head_evidence_mode(args)
 
 
+def _explicit_sbom_authority(args: object, raw_argv: list[str]) -> bool:
+    """Only the parsed, fully spelled command-line flag grants authority."""
+    option_argv = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    return (
+        getattr(args, "allow_github_sbom_generation", False) is True
+        and "--allow-github-sbom-generation" in option_argv
+    )
+
+
 # ── Main entry point ──────────────────────────────────────────────────
 def main() -> None:
     raw_argv = sys.argv[1:]
@@ -2202,6 +2216,12 @@ def main() -> None:
     config_inspection = inspect_config(Path(args.config) if args.config else None)
     if config_inspection.data:
         merge_config_with_args(args, config_inspection.data)
+    explicit_sbom = _explicit_sbom_authority(args, raw_argv)
+    if getattr(args, "allow_github_sbom_generation", False) and not explicit_sbom:
+        parser.error(
+            "use the full --allow-github-sbom-generation flag to authorize generation"
+        )
+    setattr(args, "_explicit_github_sbom_generation", explicit_sbom)
     setattr(args, "_preflight_summary", {})
     if not getattr(args, "approval_reviewer", None):
         args.approval_reviewer = default_approval_reviewer()

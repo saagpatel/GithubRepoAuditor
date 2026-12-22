@@ -587,7 +587,16 @@ def _analyze_repos(
             _warehouse_conn = None
 
     def _analyze_one(repo_meta: RepoMetadata, repo_path: Path) -> RepoAudit:
-        worker_client = GitHubClient(token=client.token, cache=client.cache)
+        worker_client = GitHubClient(
+            token=client.token,
+            cache=client.cache,
+            allow_github_sbom_generation=getattr(
+                args, "_explicit_github_sbom_generation", False
+            )
+            is True
+            and not getattr(args, "security_offline", False)
+            and not getattr(args, "dry_run", False),
+        )
         _commit_sha = repo_meta.pushed_at.isoformat() if repo_meta.pushed_at else ""
         results = run_all_analyzers(
             repo_path,

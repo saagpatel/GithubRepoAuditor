@@ -108,6 +108,11 @@ def run_with_cache(
     """
     from github_repo_auditor.analyzer_cache import lookup, store
 
+    # GitHub SBOMs are external, opt-in observations. Never reuse or store
+    # dependency cache entries for that source, including fallback results.
+    if isinstance(analyzer, DependenciesAnalyzer) and sbom_source == "github":
+        conn = None
+
     inputs_hash: str | None = None
     if conn is not None:
         try:
@@ -119,6 +124,11 @@ def run_with_cache(
                 metadata.name,
                 exc,
             )
+
+    # Old dependency cache entries may contain GitHub results keyed only by
+    # local files. Namespace the local-only cache to prevent their reuse.
+    if inputs_hash is not None and isinstance(analyzer, DependenciesAnalyzer):
+        inputs_hash = f"lockfile-v2:{inputs_hash}"
 
     if inputs_hash is not None and conn is not None:
         cached = lookup(conn, metadata.name, commit_sha, analyzer.name, inputs_hash)

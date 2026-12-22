@@ -11,7 +11,6 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
-import requests
 
 from github_repo_auditor.analyzers.dependencies import DependenciesAnalyzer
 from github_repo_auditor.github_client import GitHubClient
@@ -93,80 +92,12 @@ def _make_mock_client(sbom_result: dict) -> MagicMock:
 # ---------------------------------------------------------------------------
 
 
-class TestGetDependencySbom:
-    def test_happy_path_parses_packages(self):
-        """SPDX payload is parsed into packages list with name/version/purl."""
-        client = GitHubClient.__new__(GitHubClient)
-        client.cache = None
-
-        with patch.object(client, "_fetch_json", return_value=_spdx_payload()):
-            result = client.get_dependency_sbom("owner", "myrepo")
-
-        assert result["available"] is True
-        assert result["package_count"] == 2
-        pkgs = result["packages"]
-        assert pkgs[0]["name"] == "requests"
-        assert pkgs[0]["version"] == "2.31.0"
-        assert pkgs[0]["purl"] == "pkg:pypi/requests@2.31.0"
-        assert result["spdx_version"] == "SPDX-2.3"
-
-    def test_403_returns_unavailable_with_reason(self):
-        """HTTP 403 (dependency graph disabled) returns available=False, no exception."""
-        client = GitHubClient.__new__(GitHubClient)
-        client.cache = None
-
-        mock_resp = MagicMock(spec=requests.Response)
-        mock_resp.status_code = 403
-        http_err = requests.HTTPError(response=mock_resp)
-
-        with patch.object(client, "_fetch_json", side_effect=http_err):
-            result = client.get_dependency_sbom("owner", "myrepo")
-
-        assert result["available"] is False
-        assert result["http_status"] == 403
-
-    def test_404_returns_unavailable(self):
-        """HTTP 404 also treated as 'unavailable'."""
-        client = GitHubClient.__new__(GitHubClient)
-        client.cache = None
-
-        mock_resp = MagicMock(spec=requests.Response)
-        mock_resp.status_code = 404
-        http_err = requests.HTTPError(response=mock_resp)
-
-        with patch.object(client, "_fetch_json", side_effect=http_err):
-            result = client.get_dependency_sbom("owner", "myrepo")
-
-        assert result["available"] is False
-        assert result["http_status"] == 404
-
-    def test_network_error_returns_unavailable(self):
-        """RequestException (non-HTTP) is caught and returned as unavailable."""
-        client = GitHubClient.__new__(GitHubClient)
-        client.cache = None
-
-        with patch.object(
-            client, "_fetch_json", side_effect=requests.ConnectionError("timeout")
-        ):
-            result = client.get_dependency_sbom("owner", "myrepo")
-
-        assert result["available"] is False
-        assert result["http_status"] is None
-        assert "timeout" in result["reason"]
-
-    def test_empty_packages_list(self):
-        """SBOM with zero packages is handled gracefully."""
-        client = GitHubClient.__new__(GitHubClient)
-        client.cache = None
-
-        with patch.object(
-            client, "_fetch_json", return_value=_spdx_payload(packages=[])
-        ):
-            result = client.get_dependency_sbom("owner", "myrepo")
-
-        assert result["available"] is True
-        assert result["package_count"] == 0
-        assert result["packages"] == []
+def test_generation_requires_explicit_opt_in():
+    client = GitHubClient()
+    with patch("github_repo_auditor.github_client.generate_sbom") as generate:
+        assert client.get_dependency_sbom("owner", "myrepo")["available"] is False
+        assert client.get_sbom_exportability("owner", "myrepo")["available"] is False
+        generate.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

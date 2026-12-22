@@ -105,15 +105,20 @@ Override the endpoint with `OSSF_SCORECARD_BASE_URL` (useful for test isolation)
 
 ## GitHub SBOM as Dependency Source
 
-Pass `--sbom-source github` to switch `DependenciesAnalyzer` from manifest counts to GitHub's dependency-graph SBOM endpoint.
+GitHub SBOM generation requires the explicit CLI flag
+`--allow-github-sbom-generation`. Without it, GitHub SBOM evidence is
+unavailable and the dependency analyzer falls back to local manifests, even
+when `--sbom-source github` is set. Configuration and saved reports cannot
+enable generation. `--security-offline` and `--dry-run` suppress generation even with the flag.
 
-Endpoint: `GET /repos/{owner}/{repo}/dependency-graph/sbom` — returns an SPDX 2.3 document. Required scope: `repo` for private repos (same token used elsewhere).
-
-Failure behavior: a 403 or 404 falls back to manifest counts for that repo and continues without raising an exception.
-
-Advantages over manifest counts: includes transitive dependencies absent from manifests; does not require a local clone for the dep pass.
-
-Default is `--sbom-source lockfile`, which preserves existing behavior.
+With opt-in, the client requests a report through GitHub's asynchronous
+`generate-report` endpoint, polls the repository-bound `fetch-report` URL
+a bounded number of times, and downloads the SPDX document without GitHub
+credentials or redirects. Only supported HTTPS download hosts and bounded
+responses are accepted. Unavailable, pending, malformed, or mismatched
+reports remain unavailable. The dependency analyzer falls back to lockfiles.
+The two readers share an in-memory result during the repository audit.
+See [GitHub's SBOM API documentation](https://docs.github.com/en/rest/dependency-graph/sboms).
 
 ## Governed Controls
 
