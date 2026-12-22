@@ -165,7 +165,7 @@ def _render_html(
         report_data = {**report_data, "operator_summary": {"counts": None}}
     username = report_data.get("username", "unknown")
     date = report_data.get("generated_at", "")[:10]
-    repos_audited = report_data.get("repos_audited", 0)
+    repos_audited = report_data.get("repos_audited")
     grade = report_data.get("portfolio_grade", "F")
     analyst_context = build_analyst_context(
         report_data,
@@ -223,7 +223,7 @@ def _render_html(
         _kpi_section(report_data),
         _risk_posture_section(risk_posture or {}),
         _preflight_section(report_data),
-        _operator_section(report_data),
+        _operator_section(report_data, diff_data),
         _weekly_review_pack_section(report_data, diff_data),
         _top_attention_section(report_data),
         _analyst_summary_section(analyst_context),
@@ -352,15 +352,15 @@ def _preflight_section(data: dict) -> str:
     </div>"""
 
 
-def _operator_section(data: dict) -> str:
+def _operator_section(data: dict, diff_data: dict | None = None) -> str:
     summary = data.get("operator_summary") or {}
     queue = data.get("operator_queue") or []
     if not summary and not queue:
         return ""
-    queue_pressure_summary = build_queue_pressure_summary(data)
+    queue_pressure_summary = build_queue_pressure_summary(data, diff_data)
     top_recommendation_summary = build_top_recommendation_summary(data)
     trust_actionability_summary = build_trust_actionability_summary(data)
-    run_change_summary = displayed_change_summary(data, None)
+    run_change_summary = displayed_change_summary(data, diff_data)
     counts = summary.get("counts") if isinstance(summary, dict) else None
     if not isinstance(counts, dict):
         counts = {}

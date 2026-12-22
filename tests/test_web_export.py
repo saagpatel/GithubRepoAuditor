@@ -703,7 +703,8 @@ class TestRenderHtml:
             report, diff_data={"repo_changes": [], "score_changes": []}
         )
         assert "Run Changes" in html
-        assert "One repo improved and one regressed." in html
+        assert "One repo improved and one regressed." not in html
+        assert "incomplete change counts" in html
         assert (
             f"Why It Matters:</strong> {weekly_pack['weekly_story_v1']['why_this_week']}"
             in html

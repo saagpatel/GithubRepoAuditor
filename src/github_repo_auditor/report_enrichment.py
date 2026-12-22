@@ -2759,11 +2759,11 @@ def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] |
 def displayed_run_counts(data: dict, diff_data: dict | None) -> dict:
     """AuditReport uses an empty mapping until a comparison is available."""
     saved = data.get("run_change_counts", {})
-    if not isinstance(saved, dict):
-        return {}
-    if saved:
-        return saved
-    if not isinstance(diff_data, dict):
+    if diff_data is None:
+        if data.get("run_change_summary") == NO_BASELINE_SUMMARY:
+            return {}
+        return saved if isinstance(saved, dict) else {}
+    if not isinstance(diff_data, dict) or not diff_data:
         return {}
     result = {}
     for key in (
@@ -2795,7 +2795,7 @@ def displayed_run_counts(data: dict, diff_data: dict | None) -> dict:
 
 def displayed_change_summary(data: dict, diff_data: dict | None) -> str:
     saved = data.get("run_change_summary")
-    if isinstance(saved, str) and saved:
+    if diff_data is None and isinstance(saved, str) and saved:
         return saved
     if not diff_data:
         return NO_BASELINE_SUMMARY

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -234,6 +235,8 @@ def write_markdown_report(
     diff_data: dict | None = None,
 ) -> Path:
     """Write human-readable Markdown audit report."""
+    if not isinstance(report.operator_summary, dict):
+        report = replace(report, operator_summary={"counts": None})
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "md"
