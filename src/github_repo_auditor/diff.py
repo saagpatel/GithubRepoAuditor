@@ -9,6 +9,8 @@ from github_repo_auditor.analyst_views import (
     audit_collection_identity,
     audit_memberships,
     collection_aliases,
+    collection_member_identity,
+    rank_audits_for_profile,
     summarize_scenario_preview,
 )
 
@@ -63,6 +65,25 @@ class AuditDiff:
         }
 
 
+def _membership_state(snapshot, aliases, memberships, audit, collection):
+    if collection in memberships.get(id(audit), []):
+        return True
+    short, full = audit_collection_identity(audit)
+    for member in snapshot.get("collections", {}).get(collection, {}).get("repos", []):
+        declared = collection_member_identity(member)
+        if not declared or not short:
+            continue
+        if "/" in declared:
+            if not full and declared.rsplit("/", 1)[-1].casefold() == short.casefold():
+                return None
+        elif (
+            declared.casefold() == short.casefold()
+            and aliases.get(declared.casefold()) is None
+        ):
+            return None
+    return False
+
+
 def diff_reports(
     previous_path: Path,
     current_path: Path,
@@ -79,35 +100,81 @@ def diff_reports(
     prev_aliases = collection_aliases(prev)
     curr_aliases = collection_aliases(curr)
 
-    def comparison_map(snapshot: dict) -> dict[str, dict]:
-        # Retain explicitly qualified keys. Never let a full-name-only record
-        # replace another owner's comparison row under their shared short name.
+    def comparison_map(snapshot: dict, aliases: dict) -> dict[str, dict]:
         result = {}
         for audit in snapshot["audits"]:
             short, full = audit_collection_identity(audit)
-            if not short:
-                continue
-            explicit = audit["metadata"].get("name")
-            ambiguous = any(
-                short.casefold() in aliases and aliases[short.casefold()] is None
-                for aliases in (prev_aliases, curr_aliases)
-            )
-            if ambiguous:
-                if not full:
-                    continue
-                key = full
-            else:
-                key = explicit or short
-            result[key] = audit
+            identity = full or short
+            if identity and aliases.get(identity.casefold()) is audit:
+                result[identity.casefold()] = audit
         return result
 
-    prev_map = comparison_map(prev)
-    curr_map = comparison_map(curr)
-    prev_names = set(prev_map.keys())
-    curr_names = set(curr_map.keys())
+    prev_map = comparison_map(prev, prev_aliases)
+    curr_map = comparison_map(curr, curr_aliases)
+    # A legacy short-only row may match a qualified row only when the short
+    # alias is unique in both snapshots. Two qualified owners never match.
+    for key in list(prev_map):
+        old = prev_map[key]
+        short, full = audit_collection_identity(old)
+        if not short:
+            continue
+        candidate = curr_aliases.get(short.casefold())
+        if candidate is None or prev_aliases.get(short.casefold()) is not old:
+            continue
+        _, other_full = audit_collection_identity(candidate)
+        if full and other_full:
+            continue
+        other_key = (other_full or short).casefold()
+        if other_key not in curr_map:
+            continue
+        if full and not other_full:
+            curr_map[key] = curr_map.pop(other_key)
+        elif not full and other_full:
+            prev_map[other_key] = prev_map.pop(key)
 
-    new_repos = sorted(curr_names - prev_names)
-    removed_repos = sorted(prev_names - curr_names)
+    def display_name(key: str) -> str:
+        audit = curr_map.get(key) or prev_map[key]
+        short, full = audit_collection_identity(audit)
+        if short and all(
+            aliases.get(short.casefold()) is not None
+            and (
+                aliases[short.casefold()] is None
+                or audit_collection_identity(aliases[short.casefold()])[1] is None
+                or full is None
+                or audit_collection_identity(aliases[short.casefold()])[1].casefold()
+                == full.casefold()
+            )
+            for aliases in (prev_aliases, curr_aliases)
+            if short.casefold() in aliases
+        ):
+            return short
+        return full or short or key
+
+    prev_names = set(prev_map)
+    curr_names = set(curr_map)
+
+    # A duplicate or conflicting identity in the other snapshot is unknown.
+    # Do not report its disappearance or arrival as a verified change.
+    def unresolved(key: str, audit: dict, aliases: dict) -> bool:
+        if key in aliases and aliases[key] is None:
+            return True
+        short, full = audit_collection_identity(audit)
+        if short and full:
+            legacy = aliases.get(short.casefold())
+            if legacy is not None and audit_collection_identity(legacy)[1] is None:
+                return True
+        return False
+
+    new_repos = sorted(
+        display_name(key)
+        for key in curr_names - prev_names
+        if not unresolved(key, curr_map[key], prev_aliases)
+    )
+    removed_repos = sorted(
+        display_name(key)
+        for key in prev_names - curr_names
+        if not unresolved(key, prev_map[key], curr_aliases)
+    )
 
     # Score and tier changes for repos in both
     tier_changes: list[dict] = []
@@ -117,9 +184,10 @@ def diff_reports(
     security_changes: list[dict] = []
     collection_changes: list[dict] = []
 
-    for name in sorted(prev_names & curr_names):
-        old = prev_map[name]
-        new = curr_map[name]
+    for key in sorted(prev_names & curr_names):
+        name = display_name(key)
+        old = prev_map[key]
+        new = curr_map[key]
         old_score = old["overall_score"]
         new_score = new["overall_score"]
         old_tier = old["completeness_tier"]
@@ -191,36 +259,28 @@ def diff_reports(
         ):
             hotspot_changes.append(hotspot_change)
 
-        # Only compare memberships when the key identifies the same audit on both sides.
-        old_short, old_full = audit_collection_identity(old)
-        new_short, new_full = audit_collection_identity(new)
-        same_identity = (
-            old_short is not None
-            and new_short is not None
-            and prev_aliases.get(old_short.casefold()) is old
-            and curr_aliases.get(new_short.casefold()) is new
-            and prev_aliases.get(name.casefold()) is old
-            and curr_aliases.get(name.casefold()) is new
-            and (
-                (old_full is None and new_full is None)
-                or (
-                    old_full is not None
-                    and new_full is not None
-                    and old_full.casefold() == new_full.casefold()
-                )
+        # Resolve each collection separately. Ambiguous legacy declarations
+        # withhold only that collection's comparison.
+
+        comparable = []
+        for collection in sorted(
+            set(prev.get("collections", {})) | set(curr.get("collections", {}))
+        ):
+            before = _membership_state(
+                prev, prev_aliases, prev_collections, old, collection
             )
-        )
-        collection_change = {}
-        if same_identity:
-            old_memberships = sorted(prev_collections.get(id(old), []))
-            new_memberships = sorted(curr_collections.get(id(new), []))
-            collection_change = {
-                "name": name,
-                "old": old_memberships,
-                "new": new_memberships,
-            }
-            if old_memberships != new_memberships:
-                collection_changes.append(collection_change)
+            after = _membership_state(
+                curr, curr_aliases, curr_collections, new, collection
+            )
+            if before is not None and after is not None:
+                comparable.append((collection, before, after))
+        collection_change = {
+            "name": name,
+            "old": [c for c, before, _ in comparable if before],
+            "new": [c for c, _, after in comparable if after],
+        }
+        if collection_change["old"] != collection_change["new"]:
+            collection_changes.append(collection_change)
 
         repo_changes.append(
             {
@@ -274,14 +334,53 @@ def diff_reports(
 
     prev_board = build_profile_leaderboard(prev, portfolio_profile, collection_name)
     curr_board = build_profile_leaderboard(curr, portfolio_profile, collection_name)
-    prev_names_ranked = {entry["name"] for entry in prev_board.get("leaders", [])}
-    curr_names_ranked = {entry["name"] for entry in curr_board.get("leaders", [])}
+
+    def ranked_keys(snapshot, mapping):
+        keys = {id(audit): key for key, audit in mapping.items()}
+        return {
+            keys[id(row["audit"])]
+            for row in rank_audits_for_profile(
+                snapshot, portfolio_profile, collection_name
+            )[:5]
+            if id(row["audit"]) in keys
+        }
+
+    prev_names_ranked = ranked_keys(prev, prev_map)
+    curr_names_ranked = ranked_keys(curr, curr_map)
+    # A filtered leaderboard cannot establish entry or exit when the
+    # collection membership or repository identity is unknown on either side.
+    uncertain = set()
+    for key in prev_names_ranked | curr_names_ranked:
+        old, new = prev_map.get(key), curr_map.get(key)
+        if old is None:
+            if unresolved(key, new, prev_aliases):
+                uncertain.add(key)
+        elif new is None:
+            if unresolved(key, old, curr_aliases):
+                uncertain.add(key)
+        elif collection_name and (
+            _membership_state(
+                prev, prev_aliases, prev_collections, old, collection_name
+            )
+            is None
+            or _membership_state(
+                curr, curr_aliases, curr_collections, new, collection_name
+            )
+            is None
+        ):
+            uncertain.add(key)
+    prev_names_ranked -= uncertain
+    curr_names_ranked -= uncertain
     profile_leaderboards = {
         curr_board.get("profile_name", portfolio_profile): {
             "current": curr_board.get("leaders", []),
             "previous": prev_board.get("leaders", []),
-            "entered": sorted(curr_names_ranked - prev_names_ranked),
-            "exited": sorted(prev_names_ranked - curr_names_ranked),
+            "entered": sorted(
+                display_name(key) for key in curr_names_ranked - prev_names_ranked
+            ),
+            "exited": sorted(
+                display_name(key) for key in prev_names_ranked - curr_names_ranked
+            ),
             "collection_name": collection_name,
         }
     }

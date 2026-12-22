@@ -42,23 +42,41 @@ def collection_membership_map(report_data: dict) -> dict[str, list[str]]:
 
 def collection_member_identity(member: object) -> str | None:
     """Return the declared identity without discarding an explicit owner."""
+
+    def valid(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and bool(value)
+            and not any(
+                char.isspace()
+                or ord(char) < 32
+                or 0xD800 <= ord(char) <= 0xDFFF
+                or ord(char) in (0xFFFE, 0xFFFF)
+                for char in value
+            )
+        )
+
     if isinstance(member, dict):
         full = member.get("full_name")
         short = member.get("name")
         if full is not None and full != "":
-            if not isinstance(full, str) or full.count("/") != 1:
+            if not valid(full) or full.count("/") != 1:
                 return None
             owner, name = full.split("/")
             if not owner or not name:
                 return None
             if short and (
-                not isinstance(short, str)
+                not valid(short)
                 or short.casefold() not in (full.casefold(), name.casefold())
             ):
                 return None
             return full
         member = short
-    return member if isinstance(member, str) and member else None
+    if not valid(member):
+        return None
+    if "/" in member and (member.count("/") != 1 or not all(member.split("/"))):
+        return None
+    return member
 
 
 def audit_collection_identity(audit: dict) -> tuple[str | None, str | None]:
@@ -72,7 +90,10 @@ def audit_collection_identity(audit: dict) -> tuple[str | None, str | None]:
     if full is not None and (not isinstance(full, str) or full != full.strip()):
         return None, None
     if any(
-        char.isspace() or ord(char) < 32
+        char.isspace()
+        or ord(char) < 32
+        or 0xD800 <= ord(char) <= 0xDFFF
+        or ord(char) in (0xFFFE, 0xFFFF)
         for value in (name, full)
         if value
         for char in value
@@ -166,15 +187,12 @@ def rank_audits_for_profile(
     normalized_profile = _normalize_profile_name(report_data, profile_name)
     profiles = report_data.get("profiles", {})
     memberships = audit_memberships(report_data)
+    aliases = collection_aliases(report_data)
     ranked: list[dict] = []
 
     for audit in filter_audits_by_collection(report_data, collection_name):
         short, full = audit_collection_identity(audit)
-        name = (
-            ((audit.get("metadata") or {}).get("name") or full or short)
-            if short
-            else ""
-        )
+        name = short if short and aliases.get(short.casefold()) is audit else full or ""
         ranked.append(
             {
                 "name": name,

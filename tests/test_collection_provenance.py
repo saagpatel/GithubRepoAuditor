@@ -200,3 +200,129 @@ def test_ambiguous_legacy_reference_never_implies_removal(tmp_path):
     current.write_text(json.dumps(report([first, second], ["service"])))
     assert diff_reports(previous, current).collection_changes == []
     assert diff_reports(current, previous).collection_changes == []
+
+
+def compare_reports(tmp_path, before, after, **kwargs):
+    previous, current = tmp_path / "previous.json", tmp_path / "current.json"
+    previous.write_text(json.dumps(before))
+    current.write_text(json.dumps(after))
+    return diff_reports(previous, current, **kwargs)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_owner_replacement_is_not_a_score_change(tmp_path, reverse):
+    alpha, beta = audit("alpha"), audit("beta")
+    alpha["metadata"] = {"full_name": "alpha/service"}
+    beta["metadata"] = {"full_name": "beta/service"}
+    alpha["overall_score"], beta["overall_score"] = 0.2, 0.9
+    before, after = report([alpha], []), report([beta], [])
+    if reverse:
+        before, after = after, before
+    result = compare_reports(tmp_path, before, after)
+    assert result.score_changes == []
+    assert result.new_repos == [("alpha" if reverse else "beta") + "/service"]
+    assert result.removed_repos == [("beta" if reverse else "alpha") + "/service"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_qualified_spelling_change_is_not_a_replacement(tmp_path, reverse):
+    before = report([audit("alpha")], ["alpha/service"])
+    after = report([audit("ALPHA")], ["ALPHA/SERVICE"])
+    after["audits"][0]["metadata"]["name"] = "ALPHA/SERVICE"
+    if reverse:
+        before, after = after, before
+    result = compare_reports(tmp_path, before, after)
+    assert result.new_repos == result.removed_repos == []
+    assert len(result.score_changes) == 1
+    assert result.collection_changes == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_qualified_transfer_and_filtered_leaders(tmp_path, reverse):
+    audits = [audit("alpha"), audit("beta")]
+    before = report(audits, ["alpha/service"])
+    after = report(audits, ["beta/service"])
+    if reverse:
+        before, after = after, before
+    result = compare_reports(tmp_path, before, after, collection_name="ops")
+    old, new = ("beta", "alpha") if reverse else ("alpha", "beta")
+    assert {
+        entry["name"]: (entry["old"], entry["new"])
+        for entry in result.collection_changes
+    } == {
+        old + "/service": (["ops"], []),
+        new + "/service": ([], ["ops"]),
+    }
+    board = result.profile_leaderboards["default"]
+    assert board["entered"] == [new + "/service"]
+    assert board["exited"] == [old + "/service"]
+
+
+def test_ambiguous_reference_withholds_only_affected_collection(tmp_path):
+    audits = [audit("alpha"), audit("beta")]
+    before = report(audits, ["service"])
+    before["collections"]["known"] = {"repos": ["alpha/service"]}
+    after = report(audits, ["beta/service"])
+    after["collections"]["known"] = {"repos": []}
+    result = compare_reports(tmp_path, before, after)
+    assert result.collection_changes == [
+        {"name": "alpha/service", "old": ["known"], "new": []}
+    ]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["bad\x01/service", "bad\ufffe/service", "bad /service", "bad/service\x00"],
+)
+def test_malformed_collection_members_do_not_break_workbook(tmp_path, invalid):
+    data = report(
+        [audit("alpha")],
+        [
+            "alpha/service",
+            {"name": "service", "full_name": invalid},
+            invalid,
+        ],
+    )
+    source = tmp_path / "report.json"
+    source.write_text(json.dumps(data))
+    output = export_excel(source, tmp_path / "report.xlsx", truth_dir=tmp_path)
+    workbook = load_workbook(output, read_only=True)
+    try:
+        rows = list(workbook["Data_Collections"].iter_rows(min_row=2, values_only=True))
+        assert len(rows) == 1
+        assert rows[0][1] == "service"
+    finally:
+        workbook.close()
+
+
+def test_duplicate_qualified_rows_never_match_silently(tmp_path):
+    before = report([audit("alpha"), audit("ALPHA")], ["alpha/service"])
+    after = report([audit("alpha")], ["alpha/service"])
+    result = compare_reports(tmp_path, before, after)
+    assert result.score_changes == []
+    assert result.collection_changes == []
+    assert result.new_repos == result.removed_repos == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_filtered_board_withholds_unknown_membership(tmp_path, reverse):
+    partial = audit("alpha")
+    partial["metadata"] = {"name": "service"}
+    before = report([partial], ["alpha/service"])
+    after = report([audit("alpha")], ["alpha/service"])
+    if reverse:
+        before, after = after, before
+    result = compare_reports(tmp_path, before, after, collection_name="ops")
+    board = result.profile_leaderboards["default"]
+    assert board["entered"] == board["exited"] == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_filtered_board_withholds_duplicate_qualified_identity(tmp_path, reverse):
+    before = report([audit("alpha"), audit("ALPHA")], ["alpha/service"])
+    after = report([audit("alpha")], ["alpha/service"])
+    if reverse:
+        before, after = after, before
+    result = compare_reports(tmp_path, before, after, collection_name="ops")
+    board = result.profile_leaderboards["default"]
+    assert board["entered"] == board["exited"] == []
