@@ -918,7 +918,9 @@ def _lens_summary_section(report_data: dict) -> str:
     </div>"""
 
 
-def _combined_open_alerts(alerts: object, coverage: dict, audits: object) -> str:
+def _combined_open_alerts(
+    alerts: object, coverage: dict, audits: object, report: dict
+) -> str:
     """Display a total only for two observed counts with no coverage gap."""
     if not isinstance(alerts, dict):
         return "Unknown"
@@ -938,6 +940,12 @@ def _combined_open_alerts(alerts: object, coverage: dict, audits: object) -> str
         return "Unknown"
     if not isinstance(audits, list) or len(audits) != total:
         return "Unknown"
+    if "repos_audited" in report and (
+        not _is_count(report["repos_audited"]) or report["repos_audited"] != total
+    ):
+        return "Unknown"
+    from github_repo_auditor.portfolio_intelligence import observed_scanner_count
+
     sums = {"code_scanning": 0, "secret_scanning": 0}
     for audit in audits:
         posture = audit.get("security_posture") if isinstance(audit, dict) else None
@@ -948,8 +956,8 @@ def _combined_open_alerts(alerts: object, coverage: dict, audits: object) -> str
         ):
             return "Unknown"
         for scanner in sums:
-            count = provider.get(scanner + "_alerts")
-            if not _is_count(count):
+            count = observed_scanner_count(provider, scanner)
+            if count is None:
                 return "Unknown"
             sums[scanner] += count
     if any(
@@ -999,7 +1007,7 @@ def _security_overview_section(report_data: dict) -> str:
         </div>
         <div class="lens-card">
           <div class="kpi-label">Open Alerts</div>
-          <div class="lens-score">{_combined_open_alerts(alerts, coverage, report_data.get("audits"))}</div>
+          <div class="lens-score">{_combined_open_alerts(alerts, coverage, report_data.get("audits"), report_data)}</div>
           <div class="lens-text">Combined code and secret scanning alerts.</div>
         </div>
       </div>

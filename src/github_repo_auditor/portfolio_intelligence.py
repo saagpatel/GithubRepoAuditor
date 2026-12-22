@@ -633,6 +633,22 @@ def build_portfolio_hotspots(audits: list[RepoAudit]) -> list[dict]:
     return hotspots[:12]
 
 
+def observed_scanner_count(provider: object, scanner: str) -> int | None:
+    """Accept only explicitly available, complete observations."""
+    if not isinstance(provider, dict) or provider.get("provider_available") is not True:
+        return None
+    status = provider.get(scanner + "_status")
+    count = provider.get(scanner + "_alerts")
+    # Counts at the former page limit have no evidence of completeness.
+    if type(count) is not int or not 0 <= count < 100:
+        return None
+    # Secret scanning may report the configured state as enabled even
+    # when the alert endpoint observed open alerts.
+    if status != "enabled" and not (status == "alerts-open" and count > 0):
+        return None
+    return count
+
+
 def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
     posture_counts = Counter(
         audit.security_posture.get("label", "unknown") for audit in audits
@@ -667,8 +683,8 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
                 or github.get("provider_available") is not True
             ):
                 return None
-            count = github.get(field)
-            if type(count) is not int or not 0 <= count <= 2**63 - 1 - total:
+            count = observed_scanner_count(github, field.removesuffix("_alerts"))
+            if count is None or count > 2**63 - 1 - total:
                 return None
             total += count
         return total

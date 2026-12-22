@@ -13,6 +13,8 @@ def audit(code, secret):
             "score": 0.5,
             "github": {
                 "provider_available": True,
+                "code_scanning_status": "enabled" if code == 0 else "alerts-open",
+                "secret_scanning_status": "enabled" if secret == 0 else "alerts-open",
                 "code_scanning_alerts": code,
                 "secret_scanning_alerts": secret,
             },
@@ -76,3 +78,80 @@ def test_missing_audits_cannot_prove_totals():
         'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
         in render([], posture)
     )
+
+
+@pytest.mark.parametrize(
+    ("code", "secret", "expected"),
+    [
+        (0, 0, {"code_scanning": 0, "secret_scanning": 0}),
+        (2, None, {"code_scanning": 2, "secret_scanning": None}),
+        (None, 3, {"code_scanning": None, "secret_scanning": 3}),
+        (None, None, {"code_scanning": None, "secret_scanning": None}),
+        (100, 0, {"code_scanning": None, "secret_scanning": 0}),
+    ],
+)
+def test_producer_totals_are_independently_complete(code, secret, expected):
+    assert (
+        build_portfolio_security_posture([audit(code, secret)])["open_alerts"]
+        == expected
+    )
+
+
+def test_empty_producer_totals_are_unknown():
+    assert build_portfolio_security_posture([])["open_alerts"] == {
+        "code_scanning": None,
+        "secret_scanning": None,
+    }
+
+
+def test_contradictory_scanner_status_blocks_producer_and_saved_total():
+    audits = [audit(0, 0)]
+    audits[0].security_posture["github"]["code_scanning_status"] = "unavailable"
+    posture = build_portfolio_security_posture(audits)
+    assert posture["open_alerts"] == {"code_scanning": None, "secret_scanning": 0}
+    posture["open_alerts"]["code_scanning"] = 0
+    assert (
+        'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
+        in render(audits, posture)
+    )
+
+
+@pytest.mark.parametrize("declared", [2, True, "1", None])
+def test_declared_audit_denominator_must_match(declared):
+    audits = [audit(0, 0)]
+    posture = build_portfolio_security_posture(audits)
+    html = _security_overview_section(
+        {
+            "repos_audited": declared,
+            "audits": [{"security_posture": audits[0].security_posture}],
+            "security_posture": posture,
+        }
+    )
+    assert 'Open Alerts</div>\n          <div class="lens-score">Unknown</div>' in html
+
+
+@pytest.mark.parametrize(
+    "method", ["get_code_scanning_alert_count", "get_secret_scanning_alert_count"]
+)
+@pytest.mark.parametrize(
+    "second_page", [[{"number": 101}], RuntimeError("unavailable")]
+)
+def test_full_first_page_never_claims_complete_count(monkeypatch, method, second_page):
+    from github_repo_auditor.github_client import GitHubClient
+
+    client = GitHubClient()
+    calls = []
+
+    def fetch(url, params=None):
+        calls.append(params)
+        if len(calls) == 1:
+            return [{"number": n} for n in range(100)]
+        if isinstance(second_page, Exception):
+            raise second_page
+        return second_page
+
+    monkeypatch.setattr(client, "_fetch_json", fetch)
+    result = getattr(client, method)("example", "example")
+    assert result["open_alerts"] is None
+    assert result["available"] is False
+    assert len(calls) == 1

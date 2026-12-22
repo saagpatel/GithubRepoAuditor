@@ -414,7 +414,11 @@ class GitHubClient:
                 f"{API_BASE}/repos/{owner}/{repo}/secret-scanning/alerts",
                 {"state": "open", "per_page": "100"},
             )
-            alerts = data if isinstance(data, list) else []
+            # A full first page may have a successor. No complete count is
+            # established until the endpoint has been read to exhaustion.
+            if not isinstance(data, list) or len(data) >= 100:
+                return {"available": False, "http_status": 200, "open_alerts": None}
+            alerts = data
             return {
                 "available": True,
                 "http_status": 200,
@@ -441,7 +445,11 @@ class GitHubClient:
                 f"{API_BASE}/repos/{owner}/{repo}/code-scanning/alerts",
                 {"state": "open", "per_page": "100"},
             )
-            alerts = data if isinstance(data, list) else []
+            # A full first page may have a successor. No complete count is
+            # established until the endpoint has been read to exhaustion.
+            if not isinstance(data, list) or len(data) >= 100:
+                return {"available": False, "http_status": 200, "open_alerts": None}
+            alerts = data
             severity_counts = {"critical": 0, "high": 0, "warning": 0, "note": 0}
             high_rule_counts: dict[str, int] = {}
             contextual_high = 0
