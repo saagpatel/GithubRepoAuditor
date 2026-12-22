@@ -254,13 +254,32 @@ def test_resume_accepts_known_matching_sbom_settings(
         lambda _: ([audit.to_dict()], {"baseline_context": context(options)}),
     )
 
-    class ReachedAnalysis(Exception):
-        pass
+    captured = []
 
     def analyze(repos, **kwargs):
         assert repos == []
-        raise ReachedAnalysis
+        assert kwargs["portfolio_lang_freq"] == {"Example": 1.0}
+        return []
 
+    def capture(report, *args, **kwargs):
+        captured.append(report)
+        return {}
+
+    def frequencies(repos):
+        assert repos == [sample_metadata]
+        return {"Example": 1.0}
+
+    monkeypatch.setattr(
+        run_audit, "_portfolio_lang_freq_for_filtered_baseline", frequencies
+    )
     monkeypatch.setattr(run_audit, "_analyze_repos", analyze)
-    with pytest.raises(ReachedAnalysis):
-        run_audit._run_main_audit_cycle(options, None)
+    monkeypatch.setattr(run_audit, "_apply_requested_reconciliation", lambda *a: None)
+    monkeypatch.setattr(run_audit, "_write_report_outputs", capture)
+    monkeypatch.setattr(run_audit, "_print_output_summary", lambda *a: None)
+    run_audit._run_main_audit_cycle(options, None)
+
+    (report,) = captured
+    assert report.portfolio_baseline_size == report.repos_audited == 1
+    expected = context(options)
+    assert report.watch_state["baseline_context"] == report.baseline_context == expected
+    assert run_audit._ensure_partial_run_baseline_compatible(report.to_dict(), expected)

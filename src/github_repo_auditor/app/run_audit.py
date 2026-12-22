@@ -267,6 +267,8 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         )
         return
 
+    # Resume changes the work queue, never the portfolio used for scoring.
+    pending_repos = repos
     resumed_names: set[str] = set()
     resumed_audits: list[RepoAudit] = []
     if getattr(args, "resume", False):
@@ -303,11 +305,11 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
                 print_info(
                     f"Resumed {len(resumed_audits)} previously completed repo(s)"
                 )
-                repos = [r for r in repos if r.name not in resumed_names]
+                pending_repos = [r for r in repos if r.name not in resumed_names]
 
     runtime_stats: dict[str, float] = {}
     audits = _analyze_repos(
-        repos,
+        pending_repos,
         args=args,
         client=client,
         portfolio_lang_freq=_portfolio_lang_freq_for_filtered_baseline(repos),
