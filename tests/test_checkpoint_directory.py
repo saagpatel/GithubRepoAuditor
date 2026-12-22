@@ -744,6 +744,17 @@ def serve():
         signal.setitimer = interrupt
     for name in ("one", "two"):
         leaked.enter_context(d._open_checkpoint_directory(root, name, resume=False))
+    if mode == "registration":
+        # All closers must already belong to the worker before serve returns.
+        def too_late(*args, **kwargs):
+            raise KeyboardInterrupt
+        ExitStack.callback = too_late
+    if mode == "drain":
+        original = d._verify_ancestors
+        def interrupted(chain):
+            d._verify_ancestors = original
+            raise KeyboardInterrupt
+        d._verify_ancestors = interrupted
     if mode == "rebound":
         (root / "checkpoint-two").rename(root / "evidence")
         # Fail final ancestor verification when the last context is released.
@@ -761,9 +772,9 @@ except ValueError as exc:
 except OSError as exc:
     assert mode == "rebound" and str(exc) == "changed"
 except KeyboardInterrupt:
-    assert mode == "interrupt"
+    assert mode in ("interrupt", "drain", "registration")
 else:
-    assert mode not in ("interrupt", "raise", "rebound")
+    assert mode not in ("interrupt", "raise", "rebound", "drain")
 if mode != "resume":
     for check in (w._require_checkpoint_worker,
                   lambda: w._run_checkpoint_worker(serve, parent_pid=os.getppid())):
@@ -778,7 +789,10 @@ if mode != "resume":
 """
 
 
-@pytest.mark.parametrize("mode", ["create", "return", "raise", "interrupt", "rebound"])
+@pytest.mark.parametrize(
+    "mode",
+    ["create", "return", "raise", "interrupt", "rebound", "registration", "drain"],
+)
 def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
     import select
     import fcntl

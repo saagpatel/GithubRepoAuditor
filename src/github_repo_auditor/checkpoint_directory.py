@@ -21,7 +21,7 @@ from pathlib import Path
 
 from github_repo_auditor import linux_publication_mount
 from github_repo_auditor.checkpoint_worker import (
-    _open_directories,
+    _register_directory,
     _require_checkpoint_worker,
 )
 from github_repo_auditor.replacement_metadata import require_ownership_mount
@@ -302,10 +302,9 @@ class _CheckpointDirectory:
             context = self._open()
             self._context = context
         try:
-            _open_directories[self] = self._revoke
+            _register_directory(self._revoke)
             return context.__enter__()
         except BaseException:
-            _open_directories.pop(self, None)
             self._descriptor = None
             self._context = None
             raise
@@ -313,8 +312,9 @@ class _CheckpointDirectory:
     def _revoke(self):
         # Session cleanup may run outside the task that entered the context.
         # Close the actual context, never a saved descriptor number.
-        self._revoked = True
-        self._close(None, None, None)
+        if self._context is not None:
+            self._revoked = True
+            self._close(None, None, None)
 
     def __exit__(self, exc_type, exc_value, traceback):
         if self._revoked:
@@ -331,7 +331,6 @@ class _CheckpointDirectory:
         try:
             return self._context.__exit__(exc_type, exc_value, traceback)
         finally:
-            _open_directories.pop(self, None)
             self._descriptor = None
             self._context = None
 

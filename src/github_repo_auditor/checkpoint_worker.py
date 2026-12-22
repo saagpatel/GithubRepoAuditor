@@ -20,9 +20,15 @@ _Result = TypeVar("_Result")
 _worker_pid: int | None = None
 _parent_pid: int | None = None
 
-# Only the isolated main thread owns directory contexts. Keep a strong
-# reference even if the caller loses its ExitStack or abandons a context.
-_open_directories: dict[object, Callable[[], None]] = {}
+# Register before acquiring any handles. Even a caller-owned stack cannot
+# extend the lock lifetime beyond this one isolated process session.
+_session_cleanup: ExitStack | None = None
+
+
+def _register_directory(close: Callable[[], None]) -> None:
+    if _session_cleanup is not None:
+        _session_cleanup.callback(close)
+
 
 _PROCESS_EVENTS = frozenset(
     {
@@ -42,7 +48,8 @@ _PROCESS_EVENTS = frozenset(
 
 def _require_checkpoint_worker() -> None:
     if (
-        _worker_pid != os.getpid()
+        _session_cleanup is None
+        or _worker_pid != os.getpid()
         or _parent_pid != os.getppid()
         or threading.current_thread() is not threading.main_thread()
         or threading.active_count() != 1
@@ -57,7 +64,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     checkpoint descriptors. The worker exits if its original parent disappears,
     even when a forked parent child has retained the transport socket.
     """
-    global _worker_pid, _parent_pid
+    global _worker_pid, _parent_pid, _session_cleanup
     if (
         not sys.flags.isolated
         or os.name != "posix"
@@ -93,7 +100,9 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     if not installed:
         raise OSError("Cannot install checkpoint worker process guard.")
     previous_mask = None
+    cleanup = ExitStack()
     try:
+        _session_cleanup = cleanup
         _worker_pid, _parent_pid = os.getpid(), parent_pid
         signal.signal(signal.SIGALRM, check_parent)
         # The launching thread may have blocked SIGALRM. The signal mask
@@ -104,11 +113,9 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         return serve()
     finally:
         _parent_pid = None  # Revoke first. The worker PID stays spent.
+        _session_cleanup = None
         try:
-            with ExitStack() as cleanup:
-                for close in _open_directories.values():
-                    cleanup.callback(close)
-                _open_directories.clear()
+            cleanup.close()
         finally:
             try:
                 signal.setitimer(signal.ITIMER_REAL, 0)
