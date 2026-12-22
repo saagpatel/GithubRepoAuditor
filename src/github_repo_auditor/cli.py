@@ -97,6 +97,7 @@ def _prepare_reckoning_export(
 
     # export_excel accepts an already validated object, avoiding environment
     # lookup or overlay parsing anywhere below the CLI boundary.
+    args._reckoning_overlay_path = overlay_path
     args.reckoning_overlay = overlay
 
 

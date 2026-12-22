@@ -15,9 +15,11 @@ from github_repo_auditor.history import (
     find_previous,
     paths_alias,
 )
+from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.report_state import report_from_dict
 from github_repo_auditor.reporter import write_json_report
-from github_repo_auditor.models import AuditReport, RepoAudit
+
+REAL_RECONCILIATION = run_audit._apply_requested_reconciliation
 
 
 def report_data(metadata):
@@ -791,6 +793,171 @@ def test_completion_day_destination_checked_after_midnight(
     assert archive.read_text() == "preserved"
 
 
+def test_targeted_explicit_diff_rejects_reverse_history_symlink(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, history = comparison_files(tmp_path, sample_metadata)
+    comparison = tmp_path / "comparison.json"
+    comparison.write_bytes(history.read_bytes())
+    history.unlink()
+    history.symlink_to(current)
+    original = current.read_bytes()
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--repos",
+            sample_metadata.name,
+            "--diff",
+            str(comparison),
+        ]
+    )
+    monkeypatch.setattr(
+        run_audit, "_ensure_partial_run_baseline_compatible", lambda *a: True
+    )
+    monkeypatch.setattr(
+        run_audit,
+        "_analyze_repos",
+        lambda *a, **k: [
+            RepoAudit(
+                metadata=sample_metadata,
+                analyzer_results=[],
+                overall_score=0.8,
+                completeness_tier="functional",
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    with pytest.raises(ValueError, match="historical evidence"):
+        run_audit._run_targeted_audit(
+            args,
+            None,
+            current.parent,
+            all_repos=[sample_metadata],
+            errors=[],
+            custom_weights=None,
+            scoring_profile_name="baseline",
+        )
+    assert current.read_bytes() == history.read_bytes() == original
+
+
+def test_fractional_tier_count_rejected_before_writeback(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    data = json.loads(baseline.read_text())
+    data["tier_distribution"] = {"functional": 1.5}
+    baseline.write_text(json.dumps(data))
+    original = current.read_bytes()
+    args = cli.build_parser().parse_args(["testuser", "--diff", str(baseline)])
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    with pytest.raises(ValueError, match="Invalid audit report input"):
+        run_audit._write_report_outputs(
+            report_from_dict(json.loads(original)), args, current.parent
+        )
+    assert current.read_bytes() == original
+
+
+@pytest.mark.parametrize("mode", ["full", "targeted"])
+def test_registry_sync_waits_for_output_preflight(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs, mode
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    (current.parent / "raw_metadata.json").hardlink_to(baseline)
+    registry = tmp_path / "registry.md"
+    registry.write_text(
+        "## Standalone Projects\n\n| Project | Status | Notes |\n|---|---|---|\n\n---\n"
+    )
+    original = registry.read_bytes()
+    current_bytes = current.read_bytes()
+    monkeypatch.setattr(
+        run_audit, "_apply_requested_reconciliation", REAL_RECONCILIATION
+    )
+    monkeypatch.setattr(
+        run_audit, "_fetch_repo_metadata", lambda *a: ([sample_metadata], [])
+    )
+    monkeypatch.setattr(run_audit, "_print_filter_summary", lambda *a: None)
+    monkeypatch.setattr(run_audit, "GitHubClient", lambda **k: None)
+    monkeypatch.setattr(
+        run_audit, "_ensure_partial_run_baseline_compatible", lambda *a: True
+    )
+    monkeypatch.setattr(
+        run_audit,
+        "_analyze_repos",
+        lambda *a, **k: [
+            RepoAudit(
+                metadata=sample_metadata,
+                analyzer_results=[],
+                overall_score=0.8,
+                completeness_tier="functional",
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.registry_parser.sync_new_repos",
+        lambda *a: pytest.fail("registry sync"),
+    )
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--output-dir",
+            str(current.parent),
+            "--diff",
+            str(baseline),
+            "--registry",
+            str(registry),
+            "--sync-registry",
+            "--no-cache",
+            "--preflight-mode",
+            "off",
+        ]
+    )
+    with pytest.raises(ValueError, match="baseline aliases"):
+        if mode == "full":
+            run_audit._run_main_audit_cycle(args, None)
+        else:
+            args.repos = [sample_metadata.name]
+            run_audit._run_targeted_audit(
+                args,
+                None,
+                current.parent,
+                all_repos=[sample_metadata],
+                errors=[],
+                custom_weights=None,
+                scoring_profile_name="baseline",
+            )
+    assert registry.read_bytes() == original
+    assert current.read_bytes() == current_bytes
+
+
+def test_registry_sync_runs_after_successful_preflight(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    registry = tmp_path / "registry.md"
+    registry.write_text(
+        "## Standalone Projects\n\n| Project | Status | Notes |\n|---|---|---|\n\n---\n"
+    )
+    report = report_from_dict(report_data(sample_metadata))
+    args = cli.build_parser().parse_args(
+        ["testuser", "--registry", str(registry), "--sync-registry"]
+    )
+    REAL_RECONCILIATION(report, args, report.audits)
+    run_audit._write_report_outputs(
+        report,
+        args,
+        tmp_path / "output",
+        baseline_resolved=True,
+        registry_audits=report.audits,
+    )
+    assert sample_metadata.name in registry.read_text()
+
+
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
 def test_archive_collision_detected(tmp_path, alias):
     history = tmp_path / "history"
@@ -994,7 +1161,7 @@ def test_same_day_targeted_run_preserves_linked_history(
     monkeypatch.setattr(
         run_audit, "_apply_ops_writeback", lambda *a, **k: pytest.fail("writeback")
     )
-    with pytest.raises(ValueError, match="baseline aliases|Report output is"):
+    with pytest.raises(ValueError, match="baseline aliases|Report output"):
         run_audit._write_report_outputs(
             report,
             object(),

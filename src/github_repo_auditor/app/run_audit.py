@@ -237,6 +237,11 @@ def _validated_report_input(
                 raise ValueError("invalid repository tier")
         if type(data.get("average_score")) not in (int, float):
             raise ValueError("invalid average score")
+        tiers = data.get("tier_distribution", {})
+        if not isinstance(tiers, dict) or any(
+            type(count) is not int or count < 0 for count in tiers.values()
+        ):
+            raise ValueError("invalid tier distribution")
         if merge:
             _report_from_dict(data)
         diff_report_data(
@@ -305,6 +310,36 @@ def _load_comparison_data(
     return _validated_report_input(baseline, args=args)
 
 
+def _config_inputs(args, output_dir: Path) -> list[Path]:
+    """Return file inputs selected by the operator for this audit."""
+    paths = []
+    registry = getattr(args, "registry", None)
+    if registry is not None:
+        paths.append(Path(registry))
+    overlay = getattr(args, "_reckoning_overlay_path", None)
+    if overlay is None and isinstance(getattr(args, "reckoning_overlay", None), Path):
+        overlay = args.reckoning_overlay
+    if overlay is not None:
+        from github_repo_auditor.portfolio_truth_types import truth_latest_path
+
+        paths.extend((Path(overlay).expanduser(), truth_latest_path(output_dir)))
+    if getattr(args, "github_projects", False) and getattr(args, "campaign", None):
+        from github_repo_auditor.github_projects import (
+            DEFAULT_GITHUB_PROJECTS_CONFIG_PATH,
+        )
+
+        paths.append(
+            Path(
+                getattr(args, "github_projects_config", None)
+                or DEFAULT_GITHUB_PROJECTS_CONFIG_PATH
+            )
+        )
+    profile = getattr(args, "scoring_profile", None)
+    if profile:
+        paths.append(Path(f"config/scoring-profiles/{profile}.json"))
+    return paths
+
+
 def _expected_report_name(username: str) -> str:
     """Name used for baseline discovery at the start of an audit."""
     return f"audit-report-{username}-{datetime.now(timezone.utc):%Y-%m-%d}.json"
@@ -317,6 +352,9 @@ def _prepare_analysis_outputs(
 
     _check_warehouse_baseline(baseline, output_dir)
     _check_warehouse_baseline(merge_source, output_dir)
+    config_inputs = _config_inputs(args, output_dir)
+    for source in config_inputs:
+        _check_warehouse_baseline(source, output_dir)
     if not getattr(args, "reconcile_cache", False):
         return None
     # Bind the local-date filename before analysis, including across midnight.
@@ -325,7 +363,7 @@ def _prepare_analysis_outputs(
     )
     if any(
         source is not None and paths_alias(source, path)
-        for source in (baseline, merge_source)
+        for source in (baseline, merge_source, *config_inputs)
     ):
         raise ValueError("Comparison baseline aliases the cache reconciliation output")
     return path
@@ -486,6 +524,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
             diff_source=baseline,
             baseline_resolved=True,
             comparison_data=comparison_data,
+            registry_audits=audits,
         )
         _print_output_summary(
             f"Audited {report.repos_audited} repos for {report.username}",
@@ -971,11 +1010,7 @@ def _apply_requested_reconciliation(
     report: AuditReport, args, audits: list[RepoAudit]
 ) -> None:
     if args.registry:
-        from github_repo_auditor.registry_parser import (
-            parse_registry,
-            reconcile,
-            sync_new_repos,
-        )
+        from github_repo_auditor.registry_parser import parse_registry, reconcile
 
         registry = parse_registry(args.registry)
         report.reconciliation = reconcile(registry, audits)
@@ -983,17 +1018,6 @@ def _apply_requested_reconciliation(
             f"Registry: {report.reconciliation.registry_total} projects, "
             f"{len(report.reconciliation.matched)} matched"
         )
-        if args.sync_registry and report.reconciliation.on_github_not_registry:
-            added = sync_new_repos(
-                args.registry,
-                report.reconciliation.on_github_not_registry,
-                audits,
-            )
-            if added:
-                print_info(
-                    f"Synced {len(added)} repos to registry: {', '.join(added[:5])}"
-                    + (f"... (+{len(added) - 5})" if len(added) > 5 else "")
-                )
         return
 
     if args.notion_registry:
@@ -1006,6 +1030,28 @@ def _apply_requested_reconciliation(
             print_info(
                 f"Notion registry: {len(notion_projects)} projects, "
                 f"{len(report.reconciliation.matched)} matched"
+            )
+
+
+def _sync_requested_registry(
+    report: AuditReport, args, audits: list[RepoAudit] | None
+) -> None:
+    if (
+        not audits
+        or not getattr(args, "registry", None)
+        or not getattr(args, "sync_registry", False)
+    ):
+        return
+    if report.reconciliation and report.reconciliation.on_github_not_registry:
+        from github_repo_auditor.registry_parser import sync_new_repos
+
+        added = sync_new_repos(
+            args.registry, report.reconciliation.on_github_not_registry, audits
+        )
+        if added:
+            print_info(
+                f"Synced {len(added)} repos to registry: {', '.join(added[:5])}"
+                + (f"... (+{len(added) - 5})" if len(added) > 5 else "")
             )
 
 
@@ -1216,6 +1262,7 @@ def _write_report_outputs(
     baseline_resolved: bool = False,
     comparison_data: dict | None = None,
     merge_source: Path | None = None,
+    registry_audits: list[RepoAudit] | None = None,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_report_data, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1249,8 +1296,37 @@ def _write_report_outputs(
         diff_source = getattr(args, "diff", None)
     _check_warehouse_baseline(diff_source, output_dir)
     _check_warehouse_baseline(merge_source, output_dir)
+    registry = getattr(args, "registry", None)
+    config_inputs = _config_inputs(args, output_dir)
+    for source in config_inputs:
+        _check_warehouse_baseline(source, output_dir)
+    protected_sources = (diff_source, merge_source, *config_inputs)
     if write_json:
         _check_merge_destination(merge_source, destination)
+        if archive_conflicts_with_baseline(destination, destination):
+            raise ValueError(
+                "Report output aliases historical evidence; preserve it for manual review"
+            )
+        if any(paths_alias(source, destination) for source in config_inputs):
+            raise ValueError("Configuration input aliases the report output")
+    if (
+        registry is not None
+        and getattr(args, "sync_registry", False)
+        and registry_audits
+    ):
+        if (
+            registry.is_symlink()
+            or not registry.is_file()
+            or registry.stat().st_nlink != 1
+        ):
+            raise ValueError("Registry sync requires an unlinked regular file")
+        if any(
+            source is not None and paths_alias(registry, source)
+            for source in (diff_source, merge_source, *config_inputs[1:])
+        ):
+            raise ValueError("Registry sync aliases a protected report input")
+        if archive_conflicts_with_baseline(destination, registry):
+            raise ValueError("Registry sync aliases historical evidence")
     archive_path = (
         output_dir / f"archive-candidates-{datetime.now(timezone.utc):%Y-%m-%d}.md"
         if getattr(args, "auto_archive", False)
@@ -1260,7 +1336,7 @@ def _write_report_outputs(
     # Resolve protected inputs before any output or writeback. Targeted runs
     # intentionally replace the current report. Its validated data is already
     # held in memory for the comparison.
-    if diff_source is not None or merge_source is not None:
+    if any(source is not None for source in protected_sources):
         date = _date_str(report.generated_at)
         username = report.username
         diff_name = f"audit-diff-{username}-{date}"
@@ -1322,7 +1398,7 @@ def _write_report_outputs(
                     )
         if any(
             paths_alias(source, candidate)
-            for source in (diff_source, merge_source)
+            for source in protected_sources
             if source is not None
             for candidate in candidates
         ):
@@ -1358,13 +1434,16 @@ def _write_report_outputs(
         comparison_data = _validated_report_input(diff_source, args=args)
     if comparison_data is not None:
         # Exercise the real comparator before any external writeback or local output.
-        diff_report_data(
+        planned_diff = diff_report_data(
             comparison_data,
             report.to_dict(),
             portfolio_profile=args.portfolio_profile,
             collection_name=args.collection,
         )
+        format_diff_markdown(planned_diff)
+        json.dumps(planned_diff.to_dict(), allow_nan=False)
     output_start = perf_counter()
+    _sync_requested_registry(report, args, registry_audits)
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
@@ -1456,7 +1535,7 @@ def _write_report_outputs(
         protected = next(
             (
                 source
-                for source in (diff_source, merge_source)
+                for source in protected_sources
                 if source is not None
                 and archive_conflicts_with_baseline(json_path, source)
             ),
@@ -2009,6 +2088,7 @@ def _run_targeted_audit(
         baseline_resolved=True,
         comparison_data=comparison_data,
         merge_source=existing_report_path,
+        registry_audits=merged_audits,
     )
     _print_output_summary(
         f"Targeted audit: {len(new_audits)} new/updated + {len(kept_audits)} existing = {len(merged_audits)} total",
