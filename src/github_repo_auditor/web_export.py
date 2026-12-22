@@ -1008,7 +1008,7 @@ def _repo_table(
             f'data-risk="{escape(risk_tier, quote=True)}" '
             f'data-grade="{escape(grade_letter, quote=True)}" '
             f'data-name="{escape(name, quote=True)}" '
-            f'data-collections="{escape(collections.lower(), quote=True)}" '
+            f'data-collections="{escape(json.dumps(entry["collections"]), quote=True)}" '
             f'data-overall="{score:.3f}" '
             f'data-profile="{profile_score:.3f}">'
             f"<td>{link}</td>"
@@ -1747,12 +1747,12 @@ def _js() -> str:
     function filterTable() {
       const tier = document.getElementById('filter-tier').value;
       const grade = document.getElementById('filter-grade').value;
-      const collection = document.getElementById('filter-collection').value;
+      const collection = document.getElementById('filter-collection');
       const search = document.getElementById('search').value.toLowerCase();
       document.querySelectorAll('#repo-table tbody tr').forEach(row => {
         const show = (tier === 'all' || row.dataset.tier === tier)
           && (grade === 'all' || row.dataset.grade === grade)
-          && (collection === 'all' || row.dataset.collections.includes(collection.toLowerCase()))
+          && (collection.selectedIndex === 0 || JSON.parse(row.dataset.collections).includes(collection.value))
           && row.dataset.name.toLowerCase().includes(search);
         row.style.display = show ? '' : 'none';
       });
