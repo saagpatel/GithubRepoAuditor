@@ -2725,35 +2725,25 @@ def display_report_count(*values: object) -> str:
 
 
 def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] | None:
-    """Do not infer a clean preflight from missing counts or hide recorded failures."""
-    if summary is None or summary == {}:
+    """Render recorded counts and retain diagnostics about unreadable evidence."""
+    from github_repo_auditor.preflight_evidence import interpret_preflight
+
+    evidence = interpret_preflight(summary)
+    if evidence.absent:
         return None
-    if not isinstance(summary, dict):
-        return (
-            "unknown",
-            "Unknown",
-            "Unknown",
-            [{"summary": "Preflight summary is unreadable"}],
+    entries = [dict(check) for check in evidence.checks]
+    if not evidence.readable:
+        message = (
+            "Preflight summary is unreadable"
+            if not isinstance(summary, dict)
+            else "Preflight checks or summary are unreadable or inconsistent"
         )
-    warnings = display_report_count(summary.get("warnings"))
-    errors = display_report_count(summary.get("blocking_errors"))
-    checks = summary.get("checks")
-    entries = (
-        [check for check in checks if isinstance(check, dict)]
-        if isinstance(checks, list)
-        else []
-    )
-    status = summary.get("status")
-    if not isinstance(status, str):
-        status = "unknown"
-    if (
-        warnings == errors == "0"
-        and status.casefold()
-        not in {"blocked", "warning", "error", "failed", "failure"}
-        and not entries
-    ):
+        entries.append({"summary": message, "category": "setup"})
+    errors = display_report_count(evidence.errors)
+    warnings = display_report_count(evidence.warnings)
+    if evidence.readable and errors == warnings == "0" and not entries:
         return None
-    return status, errors, warnings, entries
+    return evidence.status, errors, warnings, entries
 
 
 def build_queue_pressure_summary(

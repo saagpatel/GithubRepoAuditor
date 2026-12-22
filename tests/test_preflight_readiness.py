@@ -23,6 +23,14 @@ from tests.test_action_sync_readiness import _campaign, _report_data
         {"checks": [{"status": "error", "category": "github"}], "blocking_errors": 0},
         {"checks": [], "blocking_errors": True},
         {"checks": [], "status": "error"},
+        {"status": None, "checks": []},
+        {
+            "status": "blocked",
+            "blocking_errors": 1,
+            "checks": [{"status": "error", "summary": "Permission denied"}],
+        },
+        {"checks": [{"status": "ok", "severity": "error"}]},
+        {"checks": [{"status": "error", "severity": "info", "category": "notion"}]},
     ],
 )
 def test_malformed_preflight_blocks_readiness_and_operator_handoff(tmp_path, summary):

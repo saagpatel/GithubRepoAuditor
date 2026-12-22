@@ -1682,8 +1682,8 @@ def _regenerate_outputs_from_latest_report(
     watch_state_override: dict | None = None,
 ) -> None:
     report = _report_from_dict(existing_report_data)
-    if getattr(args, "_preflight_summary", {}):
-        report.preflight_summary = getattr(args, "_preflight_summary", {})
+    # Regeneration describes the saved run. A fresh preflight describes the
+    # current invocation and must not replace its recorded diagnostics.
     if watch_state_override:
         report.watch_state = watch_state_override
     needs_fresh_json = bool(args.campaign)

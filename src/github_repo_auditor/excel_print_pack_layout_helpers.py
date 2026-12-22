@@ -293,16 +293,20 @@ def build_print_pack_page2_content(
     summarize_top_issue_families,
 ) -> dict[str, Any]:
     governance_summary = data.get("governance_summary", {}) or {}
-    from github_repo_auditor.report_enrichment import preflight_diagnostics
+    from github_repo_auditor.preflight_evidence import interpret_preflight
 
-    diagnostics = preflight_diagnostics(data.get("preflight_summary"))
+    evidence = interpret_preflight(data.get("preflight_summary"))
     preflight = (
         {
-            "status": diagnostics[0],
-            "blocking_errors": diagnostics[1],
-            "warnings": diagnostics[2],
+            "status": evidence.status,
+            "blocking_errors": evidence.errors
+            if evidence.errors is not None
+            else "Unknown",
+            "warnings": evidence.warnings
+            if evidence.warnings is not None
+            else "Unknown",
         }
-        if diagnostics is not None
+        if not evidence.absent
         else {}
     )
     return {

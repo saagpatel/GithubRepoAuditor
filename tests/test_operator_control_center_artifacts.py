@@ -151,11 +151,7 @@ def test_control_center_markdown_projection_drops_unlabelled_free_text():
 
     assert projection == {
         "operator_summary": {"headline": "<redacted>"},
-        "operator_setup_health": {
-            "status": "unknown",
-            "blocking_errors": 0,
-            "warnings": 0,
-        },
+        "operator_setup_health": {"status": "unknown"},
         "operator_queue": [
             {
                 "lane": "urgent",

@@ -1,6 +1,7 @@
 """Exercise saved preflight diagnostics through incremental output regeneration."""
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -31,6 +32,34 @@ from tests.test_cli_hardening import _make_args, _make_report_dict
             "Unknown",
             "2",
         ),
+        (
+            {
+                "status": "error",
+                "blocking_errors": 2,
+                "warnings": 0,
+                "checks": [
+                    {"key": "github", "status": "error", "summary": "Review required"},
+                    {"key": "notion", "status": "error", "summary": 42},
+                ],
+            },
+            "Review required",
+            "2",
+            "0",
+        ),
+        (
+            {
+                "status": "warning",
+                "blocking_errors": 0,
+                "warnings": 2,
+                "checks": [
+                    {"status": "warning", "summary": "Review required"},
+                    {"status": "warning", "summary": "Check configuration"},
+                ],
+            },
+            "Review required",
+            "0",
+            "2",
+        ),
     ],
 )
 def test_saved_preflight_regenerates_real_outputs(
@@ -46,6 +75,12 @@ def test_saved_preflight_regenerates_real_outputs(
     path = output / "audit-report-testuser-2026-03-29.json"
     path.write_text(json.dumps(data))
     args = _make_args(username="testuser", html=True)
+    args._preflight_summary = {
+        "status": "ok",
+        "blocking_errors": 0,
+        "warnings": 0,
+        "checks": [],
+    }
 
     monkeypatch.setattr(run_audit, "_apply_ops_writeback", lambda *a: None)
     monkeypatch.setattr(run_audit, "_apply_governance_view_filter", lambda *a: None)
@@ -82,12 +117,64 @@ def test_saved_preflight_regenerates_real_outputs(
             position = next(
                 i for i, row in enumerate(rows) if row[0] == "Preflight Diagnostics"
             )
-            assert rows[position + 2][:2] == ("Errors", errors)
-            assert rows[position + 3][:2] == ("Warnings", warnings)
+            error_cell = int(errors) if errors.isdecimal() else errors
+            warning_cell = int(warnings) if warnings.isdecimal() else warnings
+            assert rows[position + 2][:2] == ("Errors", error_cell)
+            assert rows[position + 3][:2] == ("Warnings", warning_cell)
     finally:
         workbook.close()
     snapshot = build_operator_snapshot(data, output_dir=output)
-    assert snapshot["operator_setup_health"]["blocking_errors"] is None
-    if expected == "Review required":
+    assert snapshot["operator_setup_health"]["blocking_errors"] == (
+        int(errors) if errors.isdecimal() else None
+    )
+    if isinstance(summary, dict) and summary.get("status") == "error":
         assert any(item["title"] == expected for item in snapshot["operator_queue"])
     assert json.loads(path.read_text())["preflight_summary"] == summary
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        (
+            {"status": "ready", "blocking_errors": 0, "warnings": 0, "checks": [None]},
+            {"blocking_errors": 0, "warnings": 0},
+        ),
+        (
+            {"status": "blocked", "blocking_errors": None, "warnings": 2, "checks": []},
+            {"warnings": 2},
+        ),
+    ],
+)
+def test_durable_control_center_keeps_unknown_counts(
+    tmp_path, monkeypatch, summary, expected
+):
+    from github_repo_auditor import operator_control_center_artifacts as artifacts
+
+    monkeypatch.setattr(
+        artifacts, "load_latest_portfolio_truth", lambda *_: (None, None)
+    )
+    monkeypatch.setattr(
+        artifacts, "build_weekly_command_center_digest", lambda *a, **k: {}
+    )
+    monkeypatch.setattr(
+        artifacts,
+        "write_weekly_command_center_artifacts",
+        lambda *a, **k: (tmp_path / "weekly.json", tmp_path / "weekly.md"),
+    )
+    report = {"preflight_summary": summary}
+    snapshot = build_operator_snapshot(report, output_dir=tmp_path)
+    json_path, md_path, *_ = artifacts.write_control_center_artifacts(
+        report,
+        snapshot,
+        tmp_path,
+        username="testuser",
+        generated_at=datetime(2026, 12, 21, tzinfo=timezone.utc),
+        report_reference="report",
+    )
+    health = json.loads(json_path.read_text())["operator_setup_health"]
+    assert {
+        k: health[k] for k in ("blocking_errors", "warnings") if k in health
+    } == expected
+    markdown = md_path.read_text()
+    assert f"Errors: {expected.get('blocking_errors', 'Unknown')}" in markdown
+    assert f"Warnings: {expected.get('warnings', 'Unknown')}" in markdown

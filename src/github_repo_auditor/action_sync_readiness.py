@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from github_repo_auditor.preflight_evidence import interpret_preflight
 from github_repo_auditor.ops_writeback import (
     CAMPAIGN_DEFINITIONS,
     build_campaign_bundle,
@@ -33,71 +34,15 @@ QUEUE_CAMPAIGN_PRIORITY = [
 
 
 def _preflight_checks(report_data: dict[str, Any]) -> list[dict[str, Any]]:
-    summary = report_data.get("preflight_summary")
-    if not isinstance(summary, dict):
-        return []
-    checks = summary.get("checks")
-    return (
-        [check for check in checks if isinstance(check, dict)]
-        if isinstance(checks, list)
-        else []
-    )
+    return list(interpret_preflight(report_data.get("preflight_summary")).checks)
 
 
 def _preflight_evidence_readable(report_data: dict[str, Any]) -> bool:
-    """Reject malformed or contradictory saved evidence before recommending sync."""
     if "preflight_summary" not in report_data:
         return True
-    summary = report_data["preflight_summary"]
-    if not isinstance(summary, dict):
+    if report_data["preflight_summary"] is None:
         return False
-    if not summary:
-        return True
-    checks = summary.get("checks")
-    if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
-        return False
-    counts = {"error": 0, "warning": 0}
-    for check in checks:
-        status = check.get("status", check.get("severity"))
-        if not isinstance(status, str) or status.lower() not in (
-            "ok",
-            "info",
-            "warning",
-            "error",
-        ):
-            return False
-        fields = ("key", "category", "summary", "details")
-        if any(key in check and not isinstance(check[key], str) for key in fields):
-            return False
-        if status.lower() == "error" and not any(
-            check.get(key, "").strip() for key in fields
-        ):
-            return False
-        if status.lower() in counts:
-            counts[status.lower()] += 1
-    for key, status in (("blocking_errors", "error"), ("warnings", "warning")):
-        if key in summary:
-            value = summary[key]
-            if type(value) is not int or value < 0 or value != counts[status]:
-                return False
-    status = summary.get("status")
-    if status is not None:
-        if not isinstance(status, str) or status.lower() not in (
-            "ok",
-            "ready",
-            "warning",
-            "error",
-            "blocked",
-        ):
-            return False
-        status = status.lower()
-        if status in ("error", "blocked") and not counts["error"]:
-            return False
-        if status in ("ok", "ready") and (counts["error"] or counts["warning"]):
-            return False
-        if status == "warning" and (not counts["warning"] or counts["error"]):
-            return False
-    return True
+    return interpret_preflight(report_data["preflight_summary"]).readable
 
 
 def _has_blocking_check(report_data: dict[str, Any], keywords: tuple[str, ...]) -> bool:
