@@ -396,6 +396,47 @@ def test_worker_rechecks_original_parent_before_exit(tmp_path, when):
 
 
 @requires_supported_worker
+def test_join_cannot_accept_an_already_exited_late_monitor(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os, threading
+        from types import SimpleNamespace
+        from github_repo_auditor import checkpoint_worker as worker
+
+        # Model a delayed monitor exit and an interrupted main thread.
+        # Use the real monitor, stop signal and join, with a synthetic clock.
+        now = [0.0]
+        worker.time = SimpleNamespace(monotonic=lambda: now[0])
+        wait = worker._Signal.wait
+        signal = worker._Signal.signal
+        join = threading.Thread.join
+        def delayed_exit(self, timeout):
+            stopped = wait(self, timeout)
+            if stopped and threading.current_thread() is not threading.main_thread():
+                now[0] = 1.125
+            return stopped
+        worker._Signal.wait = delayed_exit
+        def serve():
+            def delayed_stop(self):
+                now[0] = 0.25
+                signal(self)
+            def interrupted_join(self, timeout=None):
+                join(self, timeout=3)
+                assert not self.is_alive() and now[0] == 1.125
+                os.write(1, f"joined {timeout}".encode())
+            worker._Signal.signal = delayed_stop
+            threading.Thread.join = interrupted_join
+            return 42
+        worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        raise AssertionError("accepted a late teardown")
+        """,
+    )
+    assert result.stdout == "joined 0.75", (result.stdout, result.stderr)
+    assert result.returncode == 74, result.stderr
+
+
+@requires_supported_worker
 def test_failed_teardown_exits_74(tmp_path):
     result = _run(
         tmp_path,
@@ -627,6 +668,36 @@ def test_preloaded_forbidden_module_rejects_admission(tmp_path, module):
         assert worker._worker_pid == os.getpid()
     """,
         module,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@requires_supported_worker
+def test_import_during_guard_installation_cannot_escape_admission(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import importlib, os, sys
+        from github_repo_auditor import checkpoint_worker as worker
+        attempts = []
+        class Hooks(list):
+            def insert(self, index, finder):
+                # Exercise the reentrant import immediately before insertion.
+                # It must be visible to the subsequent preload check.
+                attempts.append(importlib.import_module("pty").fork)
+                super().insert(index, finder)
+        sys.meta_path = Hooks(sys.meta_path)
+        def unexpected(*args, **kwargs):
+            raise AssertionError("worker admitted a preloaded module")
+        worker._launch_monitor = unexpected
+        try:
+            worker._run_checkpoint_worker(unexpected, parent_pid=os.getppid())
+        except OSError as exc:
+            assert "preloaded" in str(exc)
+        else:
+            raise AssertionError("worker accepted an import during admission")
+        assert attempts == [sys.modules["pty"].fork] and not worker._active
+        """,
     )
     assert result.returncode == 0, result.stderr
 

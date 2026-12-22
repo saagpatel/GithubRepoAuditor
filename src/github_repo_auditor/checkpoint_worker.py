@@ -79,9 +79,11 @@ class _WorkerImportGuard:
 def _guard_worker_imports() -> None:
     # Site initialization is part of the trusted installation. A module
     # already loaded there could have exposed aliases before this guard.
-    if any(_forbidden_module(name) for name in sys.modules):
-        raise OSError("Checkpoint worker has a forbidden module preloaded.")
+    # Install first. A reentrant import just before installation must be
+    # observed in the cache, which ordinary imports consult before finders.
     sys.meta_path.insert(0, _WorkerImportGuard())
+    if any(_forbidden_module(name) for name in tuple(sys.modules)):
+        raise OSError("Checkpoint worker has a forbidden module preloaded.")
 
 
 def _guard_subprocess() -> None:
@@ -307,12 +309,16 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
                 os._exit(74)
             if _monitor_thread is None or not _monitor_thread.is_alive():
                 os._exit(74)
+            # A delayed return from join can observe an already dead monitor
+            # even when it missed the deadline. Bound the whole handshake.
+            deadline = time.monotonic() + 1
             stop_monitor.signal()
-            _monitor_thread.join(timeout=1)
+            _monitor_thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if (
                 _monitor_thread.is_alive()
                 or not _only_expected_threads(None)
                 or os.getppid() != parent_pid
+                or time.monotonic() >= deadline
             ):
                 os._exit(74)
             _monitor_thread = None
