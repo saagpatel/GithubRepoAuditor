@@ -8,6 +8,7 @@ It is not a sandbox for untrusted native code.
 
 from __future__ import annotations
 
+import _thread
 import contextvars
 import os
 import sys
@@ -161,6 +162,22 @@ def _launch_monitor(thread: threading.Thread) -> None:
         threading._start_new_thread(thread._bootstrap, ())
 
 
+def _only_expected_threads(monitor: threading.Thread | None) -> bool:
+    """Check CPython thread states as well as threading's Python registry.
+
+    The low-level count excludes the main thread. Frame identities also cover
+    Python thread states not created through the threading registry.
+    """
+    main = threading.main_thread()
+    expected = {main} if monitor is None else {main, monitor}
+    return (
+        _thread._count() == len(expected) - 1
+        and set(threading.enumerate()) == expected
+        and all(thread.ident is not None for thread in expected)
+        and set(sys._current_frames()) == {thread.ident for thread in expected}
+    )
+
+
 def _require_checkpoint_worker() -> None:
     if (
         _session_cleanup is None
@@ -169,7 +186,7 @@ def _require_checkpoint_worker() -> None:
         or threading.current_thread() is not threading.main_thread()
         or _monitor_thread is None
         or not _monitor_thread.is_alive()
-        or set(threading.enumerate()) != {threading.main_thread(), _monitor_thread}
+        or not _only_expected_threads(_monitor_thread)
     ):
         raise OSError("Checkpoint directories require the isolated worker.")
 
@@ -179,7 +196,8 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
 
     A single owned monitor checks the parent independently of service timers.
     The service runs on the main thread and cannot create other threads or
-    processes. Native code that holds the GIL can delay the monitor.
+    processes. Trusted site initialization must leave no native launches in
+    flight. Native code that holds the GIL can delay the monitor.
     """
     global _worker_pid, _parent_pid, _session_cleanup, _monitor_thread
     if (
@@ -187,6 +205,8 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         or sys.flags.no_site
         or sys.implementation.name != "cpython"
         or sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)}
+        # Thread-state sampling and the launch handshake assume the GIL.
+        or (hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled())
         or os.name != "posix"
         or type(parent_pid) is not int
         or parent_pid <= 1
@@ -226,7 +246,13 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     sys.audit("github_repo_auditor.checkpoint_worker.ready")
     if not installed:
         raise OSError("Cannot install checkpoint worker process guard.")
+    # The audit guard is installed before sampling, so no new Python
+    # threads can be launched after this point except the owned monitor.
+    if not _only_expected_threads(None):
+        raise OSError("Checkpoint workers require a single Python thread.")
     _guard_multiprocessing()
+    if not _only_expected_threads(None):
+        raise OSError("Checkpoint workers require a single Python thread.")
     cleanup = ExitStack()
     ready = threading.Event()
     stop_monitor = threading.Event()
@@ -283,6 +309,8 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
             # leaves ownership uncertain, so the dedicated process must exit.
             _parent_pid = None
             _session_cleanup = None
+            if not _only_expected_threads(_monitor_thread):
+                os._exit(74)
             cleanup.close()
             if os.getppid() != parent_pid:
                 os._exit(74)
@@ -290,7 +318,11 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
                 os._exit(74)
             stop_monitor.set()
             _monitor_thread.join(timeout=1)
-            if _monitor_thread.is_alive() or os.getppid() != parent_pid:
+            if (
+                _monitor_thread.is_alive()
+                or not _only_expected_threads(None)
+                or os.getppid() != parent_pid
+            ):
                 os._exit(74)
             _monitor_thread = None
             disposed = True

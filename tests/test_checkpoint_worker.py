@@ -8,7 +8,12 @@ import textwrap
 
 import pytest
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX")
+requires_supported_worker = pytest.mark.skipif(
+    sys.implementation.name != "cpython"
+    or sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)},
+    reason="requires supported CPython worker",
+)
 
 
 def _run(tmp_path, script, *args, timeout=15):
@@ -23,6 +28,7 @@ def _run(tmp_path, script, *args, timeout=15):
     )
 
 
+@requires_supported_worker
 def test_public_multiprocessing_constructors_reject_before_allocation(tmp_path):
     result = _run(
         tmp_path,
@@ -92,6 +98,7 @@ def test_public_multiprocessing_constructors_reject_before_allocation(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@requires_supported_worker
 def test_failed_setup_spends_interpreter(tmp_path):
     result = _run(
         tmp_path,
@@ -118,6 +125,7 @@ def test_failed_setup_spends_interpreter(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@requires_supported_worker
 def test_worker_leaves_inherited_signal_state_untouched(tmp_path):
     result = _run(
         tmp_path,
@@ -153,6 +161,7 @@ def test_worker_leaves_inherited_signal_state_untouched(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@requires_supported_worker
 def test_worker_exits_when_original_parent_dies(tmp_path):
     import time
 
@@ -206,6 +215,7 @@ def test_worker_exits_when_original_parent_dies(tmp_path):
 
 
 @pytest.mark.parametrize("after", [False, True])
+@requires_supported_worker
 def test_interrupted_monitor_start_exits_74(tmp_path, after):
     result = _run(
         tmp_path,
@@ -227,6 +237,7 @@ def test_interrupted_monitor_start_exits_74(tmp_path, after):
 
 
 @pytest.mark.parametrize("fail", [False, True])
+@requires_supported_worker
 def test_worker_is_spent_after_one_session(fail):
     script = textwrap.dedent("""
         import os, sys
@@ -259,6 +270,7 @@ def test_worker_is_spent_after_one_session(fail):
     )
 
 
+@requires_supported_worker
 def test_worker_rejects_multiprocessing_before_launch():
     script = textwrap.dedent("""
         import multiprocessing as mp
@@ -298,6 +310,7 @@ def test_worker_rejects_multiprocessing_before_launch():
 
 
 @pytest.mark.parametrize("when", ["return", "exception", "cleanup", "join"])
+@requires_supported_worker
 def test_worker_rechecks_original_parent_before_exit(tmp_path, when):
     result = _run(
         tmp_path,
@@ -339,6 +352,7 @@ def test_worker_rechecks_original_parent_before_exit(tmp_path, when):
 
 
 @pytest.mark.parametrize("failure", ["cleanup", "join", "join_timeout"])
+@requires_supported_worker
 def test_failed_teardown_exits_74(tmp_path, failure):
     result = _run(
         tmp_path,
@@ -370,6 +384,7 @@ def test_failed_teardown_exits_74(tmp_path, failure):
 @pytest.mark.parametrize(
     "assignment", ["_parent_pid = None", "_session_cleanup = None"]
 )
+@requires_supported_worker
 def test_interrupted_revocation_exits_74(tmp_path, assignment):
     result = _run(
         tmp_path,
@@ -402,6 +417,7 @@ def test_interrupted_revocation_exits_74(tmp_path, assignment):
 
 
 @pytest.mark.parametrize("phase", ["startup", "running"])
+@requires_supported_worker
 def test_monitor_failure_exits_74(tmp_path, phase):
     result = _run(
         tmp_path,
@@ -429,6 +445,7 @@ def test_monitor_failure_exits_74(tmp_path, phase):
     assert result.returncode == 74, result.stderr
 
 
+@requires_supported_worker
 def test_service_exception_propagates_after_successful_cleanup(tmp_path):
     result = _run(
         tmp_path,
@@ -461,6 +478,7 @@ def test_service_exception_propagates_after_successful_cleanup(tmp_path):
 @pytest.mark.parametrize(
     "module", ["faulthandler", "_interpreters", "concurrent.interpreters"]
 )
+@requires_supported_worker
 def test_preloaded_forbidden_module_rejects_admission(tmp_path, module):
     result = _run(
         tmp_path,
@@ -492,6 +510,7 @@ def test_preloaded_forbidden_module_rejects_admission(tmp_path, module):
     assert result.returncode == 0, result.stderr
 
 
+@requires_supported_worker
 def test_watchdog_and_subinterpreter_imports_denied(tmp_path):
     result = _run(
         tmp_path,
@@ -516,6 +535,7 @@ def test_watchdog_and_subinterpreter_imports_denied(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@requires_supported_worker
 def test_signal_handler_cannot_use_monitor_launch_exemption(tmp_path):
     result = _run(
         tmp_path,
@@ -544,6 +564,7 @@ def test_signal_handler_cannot_use_monitor_launch_exemption(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@requires_supported_worker
 def test_worker_rejects_no_site_before_service(tmp_path):
     source = (
         Path(__file__).resolve().parents[1]
@@ -572,6 +593,7 @@ def test_worker_rejects_no_site_before_service(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@requires_supported_worker
 def test_stalled_bootstrap_has_bounded_startup(tmp_path):
     result = _run(
         tmp_path,
@@ -613,6 +635,7 @@ def test_stalled_bootstrap_has_bounded_startup(tmp_path):
         "_thread.start_joinable_thread",
     ],
 )
+@requires_supported_worker
 def test_process_audit_events_are_denied(tmp_path, event):
     result = _run(
         tmp_path,
@@ -633,6 +656,7 @@ def test_process_audit_events_are_denied(tmp_path, event):
     assert result.returncode == 0, result.stderr
 
 
+@requires_supported_worker
 def test_late_launch_rejected_even_when_monitor_is_ready(tmp_path):
     result = _run(
         tmp_path,
@@ -652,3 +676,89 @@ def test_late_launch_rejected_even_when_monitor_is_ready(tmp_path):
     """,
     )
     assert result.returncode == 74, result.stderr
+
+
+@requires_supported_worker
+def test_raw_thread_held_on_lock_rejects_admission(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import _thread, os, sys, threading
+        from github_repo_auditor import checkpoint_worker as worker
+        gate = _thread.allocate_lock()
+        gate.acquire()
+        ready = _thread.allocate_lock()
+        ready.acquire()
+        done = _thread.allocate_lock()
+        done.acquire()
+        def raw():
+            ready.release()
+            gate.acquire()
+            gate.release()
+            done.release()
+        _thread.start_new_thread(raw, ())
+        ready.acquire()
+        assert threading.active_count() == 1
+        assert _thread._count() == 1
+        assert len(sys._current_frames()) == 2
+        try:
+            worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
+        except OSError as exc:
+            assert "single Python thread" in str(exc)
+        else:
+            raise AssertionError("raw thread admitted")
+        finally:
+            gate.release()
+            done.acquire(timeout=2)
+    """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_unsupported_interpreter_rejects_admission(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os, sys
+        from types import SimpleNamespace
+        from github_repo_auditor import checkpoint_worker as worker
+        assert sys.flags.isolated and not sys.flags.no_site
+        # Exercise the range check even when this test runs on a supported
+        # interpreter. On a newer interpreter, first check its actual version.
+        versions = [sys.version_info]
+        if sys.implementation.name == "cpython" and sys.version_info[:2] in {(3,12),(3,13),(3,14)}:
+            versions = [(3, 15, 0)]
+        for version in versions:
+            worker.sys = SimpleNamespace(flags=sys.flags, implementation=sys.implementation,
+                                         version_info=version)
+            try:
+                worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
+            except OSError:
+                pass
+            else:
+                raise AssertionError("unsupported interpreter admitted")
+    """,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@requires_supported_worker
+def test_worker_rejects_disabled_gil_before_admission(tmp_path):
+    result = _run(
+        tmp_path,
+        """
+        import os, sys
+        from types import SimpleNamespace
+        from github_repo_auditor import checkpoint_worker as worker
+        assert sys.flags.isolated and not sys.flags.no_site
+        worker.sys = SimpleNamespace(flags=sys.flags, implementation=sys.implementation,
+                                     version_info=sys.version_info, _is_gil_enabled=lambda: False)
+        try:
+            worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
+        except OSError:
+            assert worker._worker_pid is None
+        else:
+            raise AssertionError("free-threaded runtime admitted")
+    """,
+    )
+    assert result.returncode == 0, result.stderr
