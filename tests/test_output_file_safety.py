@@ -18,6 +18,15 @@ from github_repo_auditor.reporter import write_json_report
 from tests.test_reporter import _make_report
 
 
+def _history_report(count=2):
+    return {
+        "generated_at": "2026-12-15T00:00:00Z",
+        "average_score": 0.5,
+        "repos_audited": count,
+        "audits": [],
+    }
+
+
 def make_unsafe(path, victim, kind):
     if kind == "symlink":
         path.symlink_to(victim)
@@ -126,7 +135,7 @@ def test_json_report_rejects_linked_destination(tmp_path):
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "directory"])
 def test_archive_preflights_both_outputs(tmp_path, target, kind):
     source = tmp_path / "audit-report-test.json"
-    source.write_text(json.dumps({"repos_audited": 2}))
+    source.write_text(json.dumps(_history_report()))
     history = tmp_path / "history"
     history.mkdir()
     archive = history / source.name
@@ -140,15 +149,15 @@ def test_archive_preflights_both_outputs(tmp_path, target, kind):
         archive_report(source, history)
     assert other.read_bytes() == b"unchanged"
     assert victim.read_bytes() == b"preserve"
-    assert json.loads(source.read_text()) == {"repos_audited": 2}
+    assert json.loads(source.read_text()) == _history_report()
 
 
 def test_archive_repeated_and_same_source(tmp_path):
     source = tmp_path / "audit-report-test.json"
-    source.write_text(json.dumps({"repos_audited": 2}))
+    source.write_text(json.dumps(_history_report()))
     history = tmp_path / "history"
     archived = archive_report(source, history)
-    source.write_text(json.dumps({"repos_audited": 3}))
+    source.write_text(json.dumps(_history_report(3)))
     assert archive_report(source, history) == archived
     assert json.loads(archived.read_text())["repos_audited"] == 3
     assert json.loads((history / "index.json").read_text())[0]["repos_audited"] == 3
@@ -173,7 +182,7 @@ def test_archive_input_aliasing_index_is_preserved(tmp_path):
 @pytest.mark.parametrize("contents", ["{broken", "{}", '[{"filename": 3}]'])
 def test_invalid_index_preserved_before_archive_write(tmp_path, contents):
     source = tmp_path / "audit-report-test.json"
-    source.write_text('{"repos_audited": 2}')
+    source.write_text(json.dumps(_history_report()))
     history = tmp_path / "history"
     history.mkdir()
     index = history / "index.json"
@@ -189,7 +198,7 @@ def test_invalid_index_preserved_before_archive_write(tmp_path, contents):
 @pytest.mark.skipif(os.name != "posix", reason="POSIX archive permission bits")
 def test_archive_creates_restricted_files_and_preserves_existing_modes(tmp_path):
     source = tmp_path / "audit-report-test.json"
-    source.write_text('{"repos_audited": 2}')
+    source.write_text(json.dumps(_history_report()))
     source.chmod(0o755)
     history = tmp_path / "history"
     archive = archive_report(source, history)
@@ -211,7 +220,7 @@ def test_windows_ordinary_fallback_checks_links_and_supports_archive(
 
     monkeypatch.setattr(output_file_safety, "_is_windows", lambda: True)
     source = tmp_path / "audit-report-test.json"
-    source.write_text('{"repos_audited": 2}')
+    source.write_text(json.dumps(_history_report()))
     history = tmp_path / "history"
     archive = archive_report(source, history)
     assert json.loads(archive.read_text())["repos_audited"] == 2
@@ -243,7 +252,7 @@ def test_archive_rejects_portable_index_aliases_before_writing(tmp_path, name):
     source = tmp_path / name
     create_source = os.name != "nt" or name in {"index.json", "Index.JSON"}
     if create_source:
-        source.write_text('{"repos_audited": 2}')
+        source.write_text(json.dumps(_history_report()))
     history = tmp_path / "history"
     history.mkdir()
     index = history / "index.json"
@@ -252,7 +261,7 @@ def test_archive_rejects_portable_index_aliases_before_writing(tmp_path, name):
         archive_report(source, history)
     assert index.read_text() == "[]"
     if create_source:
-        assert source.read_text() == '{"repos_audited": 2}'
+        assert json.loads(source.read_text()) == _history_report()
 
 
 @pytest.mark.parametrize(
@@ -266,19 +275,168 @@ def test_archive_rejects_portable_index_aliases_before_writing(tmp_path, name):
         '{"generated_at": 42}',
     ],
 )
-def test_invalid_report_metadata_does_not_poison_index(tmp_path, contents):
+def test_invalid_report_metadata_is_preserved_and_skipped(tmp_path, contents):
+    from github_repo_auditor.history import (
+        find_previous,
+        load_language_trends,
+        load_repo_score_history,
+        load_trend_data,
+    )
+
     source = tmp_path / "audit-report-test.json"
     source.write_text(contents)
     history = tmp_path / "history"
-    archive = archive_report(source, history)
-    assert archive.read_text() == contents
+    history.mkdir()
+    archive = history / source.name
+    archive.write_bytes(b"existing archive")
     index = history / "index.json"
-    entry = json.loads(index.read_text())[0]
-    assert entry["filename"] == source.name
-    assert "archived_at" in entry
-    assert "generated_at" not in entry
+    index.write_text("[]")
+    with pytest.raises(ValueError):
+        archive_report(source, history)
+    assert archive.read_bytes() == b"existing archive"
+    assert index.read_text() == "[]"
+    assert source.read_text() == contents
 
-    other = tmp_path / "audit-report-other.json"
-    other.write_text('{"generated_at": "2026-12-15T00:00:00Z"}')
-    archive_report(other, history)
-    assert len(json.loads(index.read_text())) == 2
+    # Old malformed archives can already exist and must not become evidence.
+    archive.write_text(contents)
+    other = history / "audit-report-valid.json"
+    other.write_text(json.dumps(_history_report()))
+    assert find_previous("current.json", history) == other
+    assert len(load_trend_data(history)) == 1
+    assert load_repo_score_history(history) == {}
+    assert load_language_trends(history) == []
+
+
+def test_index_serialization_failure_preserves_both_outputs(tmp_path, monkeypatch):
+    from github_repo_auditor import history
+
+    source = tmp_path / "audit-report-test.json"
+    source.write_text(json.dumps(_history_report()))
+    directory = tmp_path / "history"
+    directory.mkdir()
+    archive = directory / source.name
+    archive.write_bytes(b"previous archive")
+    index = directory / "index.json"
+    index.write_bytes(b"[]")
+    real_dumps = history.json.dumps
+
+    def fail_index(value, *args, **kwargs):
+        if isinstance(value, list):
+            raise ValueError("simulated index serialization failure")
+        return real_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(history.json, "dumps", fail_index)
+    with pytest.raises(ValueError, match="serialization failure"):
+        archive_report(source, directory)
+    assert archive.read_bytes() == b"previous archive"
+    assert index.read_bytes() == b"[]"
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="Simulates Windows using POSIX fd timestamps"
+)
+def test_windows_archive_times_use_checked_handle_and_preserve_order(
+    tmp_path, monkeypatch
+):
+    from github_repo_auditor import history
+
+    calls = []
+
+    def set_windows_times(fd, info):
+        calls.append(os.fstat(fd))
+        os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    monkeypatch.setattr(history, "_is_windows", lambda: True)
+    monkeypatch.setattr(history, "_set_windows_file_times", set_windows_times)
+    directory = tmp_path / "history"
+    older = tmp_path / "audit-report-older.json"
+    newer = tmp_path / "audit-report-newer.json"
+    for path, timestamp in ((older, 1_700_000_000), (newer, 1_710_000_000)):
+        path.write_text(json.dumps(_history_report()))
+        os.utime(path, (timestamp, timestamp))
+    new_archive = archive_report(newer, directory)
+    old_archive = archive_report(older, directory)
+    assert len(calls) == 2
+    assert new_archive.stat().st_mtime_ns == newer.stat().st_mtime_ns
+    assert old_archive.stat().st_mtime_ns == older.stat().st_mtime_ns
+    assert history.find_previous("current.json", directory) == new_archive
+    assert [p for p, _ in history._history_reports(directory)] == [
+        new_archive,
+        old_archive,
+    ]
+
+
+def test_legacy_invalid_indexed_reports_are_not_complexity_evidence(tmp_path):
+    from github_repo_auditor.history import load_complexity_trends
+
+    directory = tmp_path / "history"
+    directory.mkdir()
+    (directory / "audit-report-invalid.json").write_text("null")
+    (directory / "index.json").write_text(
+        json.dumps([{"filename": "audit-report-invalid.json"}])
+    )
+    assert load_complexity_trends(tmp_path) == {}
+    assert (directory / "audit-report-invalid.json").read_text() == "null"
+
+
+def test_previous_skips_reports_with_invalid_comparison_fields(tmp_path):
+    from github_repo_auditor.history import find_previous
+
+    directory = tmp_path / "history"
+    directory.mkdir()
+    good = directory / "audit-report-good.json"
+    bad = directory / "audit-report-bad.json"
+    good.write_text(json.dumps(_history_report()))
+    malformed = _history_report()
+    malformed["audits"] = [
+        {
+            "metadata": {"name": "repo", "full_name": "owner/repo"},
+            "overall_score": 0.5,
+            "completeness_tier": "functional",
+            "lenses": {"security": None},
+        }
+    ]
+    bad.write_text(json.dumps(malformed))
+    os.utime(good, (1_700_000_000, 1_700_000_000))
+    os.utime(bad, (1_710_000_000, 1_710_000_000))
+    assert find_previous("current.json", directory) == good
+
+
+def test_windows_timestamp_uses_os_handle_without_reopening_path(monkeypatch):
+    import ctypes
+    import sys
+    from types import SimpleNamespace
+
+    from github_repo_auditor.history import _set_windows_file_times
+
+    calls = []
+
+    class SetFileTime:
+        def __call__(self, handle, creation, access, modified):
+            calls.append(
+                (
+                    handle,
+                    creation,
+                    access._obj.dwLowDateTime,
+                    access._obj.dwHighDateTime,
+                    modified._obj.dwLowDateTime,
+                    modified._obj.dwHighDateTime,
+                )
+            )
+            return True
+
+    kernel = SimpleNamespace(SetFileTime=SetFileTime())
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: kernel, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "msvcrt",
+        SimpleNamespace(get_osfhandle=lambda fd: 12345 if fd == 7 else 0),
+    )
+    info = SimpleNamespace(st_atime_ns=1_000_000_000, st_mtime_ns=2_000_000_000)
+    _set_windows_file_times(7, info)
+
+    def parts(ns):
+        ticks = ns // 100 + 116444736000000000
+        return ticks & 0xFFFFFFFF, ticks >> 32
+
+    assert calls == [(12345, None, *parts(info.st_atime_ns), *parts(info.st_mtime_ns))]

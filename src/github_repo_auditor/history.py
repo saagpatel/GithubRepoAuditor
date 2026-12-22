@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import stat
-from datetime import datetime, timezone
 from pathlib import Path
 
 from github_repo_auditor.output_file_safety import (
@@ -39,25 +38,185 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
     with _open_report_input(report_path) as source:
         source_info = os.fstat(source.fileno())
         try:
-            with open_existing_output_file(history_dir / "index.json") as index:
+            with open_existing_output_file(index_path) as index:
                 if os.path.samestat(source_info, os.fstat(index.fileno())):
                     raise ValueError("Report input aliases the history index")
         except FileNotFoundError:
-            # First archive has no index that could alias the input.
             pass
+        # Validate and serialize before opening either destination for writing.
+        data = _validate_history_report(json.load(source))
+        index_payload = _index_payload(dest, history_dir, data)
+        source.seek(0)
         with open_output_file(dest, protected_file=source_info) as output:
             shutil.copyfileobj(source, output)
             output.flush()
-            if os.utime in getattr(os, "supports_fd", set()):
-                os.utime(
-                    output.fileno(),
-                    ns=(source_info.st_atime_ns, source_info.st_mtime_ns),
-                )
+            _set_archive_times(output.fileno(), source_info)
 
-    # Update the history index
-    _update_index(dest, history_dir, protected_file=source_info)
+    with open_output_file(index_path, protected_file=source_info) as output:
+        output.write(index_payload)
 
     return dest
+
+
+def _set_windows_file_times(fd: int, source_info: os.stat_result) -> None:
+    """Set timestamps on the already-checked Windows file handle."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    def filetime(ns: int) -> wintypes.FILETIME:
+        ticks = ns // 100 + 116444736000000000
+        return wintypes.FILETIME(ticks & 0xFFFFFFFF, ticks >> 32)
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_file_time = kernel.SetFileTime
+    set_file_time.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    set_file_time.restype = wintypes.BOOL
+    atime = filetime(source_info.st_atime_ns)
+    mtime = filetime(source_info.st_mtime_ns)
+    if not set_file_time(
+        msvcrt.get_osfhandle(fd), None, ctypes.byref(atime), ctypes.byref(mtime)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _set_archive_times(fd: int, source_info: os.stat_result) -> None:
+    if _is_windows():
+        _set_windows_file_times(fd, source_info)
+    elif os.utime in getattr(os, "supports_fd", set()):
+        os.utime(fd, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
+    else:
+        raise NotImplementedError("File descriptor timestamps are unavailable")
+
+
+def _validate_history_report(data: object) -> dict:
+    """Validate the fields consumed by history readers, including legacy reports."""
+    if not isinstance(data, dict):
+        raise ValueError("Invalid history report")
+    # Reject NaN and infinity even in nested metadata.
+    json.dumps(data, allow_nan=False)
+    if not isinstance(data.get("generated_at"), str) or not data["generated_at"]:
+        raise ValueError("Invalid history report date")
+    if type(data.get("average_score")) not in (int, float):
+        raise ValueError("Invalid history report score")
+    if type(data.get("repos_audited", 0)) is not int:
+        raise ValueError("Invalid history report count")
+    if not isinstance(data.get("tier_distribution", {}), dict):
+        raise ValueError("Invalid history report tiers")
+
+    def number(value):
+        return type(value) in (int, float)
+
+    def scored_mapping(value, score_key):
+        return isinstance(value, dict) and all(
+            isinstance(item, dict) and number(item.get(score_key, 0))
+            for item in value.values()
+        )
+
+    if not scored_mapping(data.get("lenses", {}), "average_score"):
+        raise ValueError("Invalid history portfolio lenses")
+    if any(not number(v) for v in data.get("tier_distribution", {}).values()):
+        raise ValueError("Invalid history tier counts")
+    profiles = data.get("profiles", {})
+    if not isinstance(profiles, dict) or any(
+        not isinstance(profile, dict)
+        or not isinstance(profile.get("lens_weights", {}), dict)
+        or any(not number(v) for v in profile.get("lens_weights", {}).values())
+        for profile in profiles.values()
+    ):
+        raise ValueError("Invalid history profiles")
+    collections = data.get("collections", {})
+    if not isinstance(collections, dict) or any(
+        not isinstance(collection, dict)
+        or not isinstance(collection.get("repos", []), list)
+        or any(
+            not isinstance(repo, (str, dict))
+            or (isinstance(repo, dict) and not isinstance(repo.get("name"), str))
+            for repo in collection.get("repos", [])
+        )
+        for collection in collections.values()
+    ):
+        raise ValueError("Invalid history collections")
+    audits = data.get("audits")
+    if not isinstance(audits, list):
+        raise ValueError("Invalid history report audits")
+    for audit in audits:
+        if not isinstance(audit, dict):
+            raise ValueError("Invalid history audit")
+        metadata = audit.get("metadata")
+        if (
+            not isinstance(metadata, dict)
+            or not isinstance(metadata.get("name"), str)
+            or not metadata["name"]
+            or not isinstance(metadata.get("language") or "", str)
+            or type(audit.get("overall_score")) not in (int, float)
+        ):
+            raise ValueError("Invalid history audit metadata or score")
+        if (
+            not scored_mapping(audit.get("lenses", {}), "score")
+            or not isinstance(audit.get("security_posture", {}), dict)
+            or not number(audit.get("security_posture", {}).get("score", 0))
+            or not number(audit.get("interest_score", 0))
+            or not isinstance(audit.get("hotspots", []), list)
+            or any(not isinstance(h, dict) for h in audit.get("hotspots", []))
+        ):
+            raise ValueError("Invalid history audit comparison fields")
+        actions = audit.get("action_candidates", [])
+        if not isinstance(actions, list) or any(
+            not isinstance(action, dict)
+            or not isinstance(action.get("key", action.get("title", "")), str)
+            or not isinstance(action.get("lens", ""), str)
+            or not number(action.get("expected_lens_delta", 0))
+            for action in actions
+        ):
+            raise ValueError("Invalid history action candidates")
+        results = audit.get("analyzer_results", [])
+        if not isinstance(results, list) or any(
+            not isinstance(result, dict)
+            or not isinstance(result.get("details", {}), dict)
+            for result in results
+        ):
+            raise ValueError("Invalid history analyzer results")
+    return data
+
+
+def _read_history_report(path: Path) -> dict:
+    with open_existing_output_file(path) as source:
+        return _validate_history_report(json.load(source))
+
+
+def _history_reports(history_dir: Path, limit: int | None = None):
+    """Yield valid history newest first, reading only as many reports as needed."""
+    if limit is not None and limit <= 0:
+        return
+    candidates = []
+    for path in history_dir.glob("audit-report-*.json"):
+        try:
+            info = path.stat(follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                candidates.append((info.st_mtime_ns, path))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    count = 0
+    for _, path in candidates:
+        try:
+            data = _read_history_report(path)
+        except (OSError, ValueError, TypeError):
+            continue
+        yield path, data
+        count += 1
+        if limit is not None and count >= limit:
+            return
 
 
 def _open_report_input(path: Path):
@@ -81,30 +240,23 @@ def _open_report_input(path: Path):
 
 
 def find_previous(current_name: str, history_dir: Path = HISTORY_DIR) -> Path | None:
-    """Find the most recent archived report that isn't the current one.
-
-    Returns the path, or None if no previous report exists.
-    """
-    if not history_dir.exists():
-        return None
-
-    reports = sorted(
-        [f for f in history_dir.glob("audit-report-*.json") if f.name != current_name],
-        key=lambda f: f.stat().st_mtime,
-        reverse=True,
+    """Return the newest archived report with comparable audit rows."""
+    return next(
+        (
+            path
+            for path, data in _history_reports(history_dir)
+            if path.name != current_name
+            and all(isinstance(a.get("completeness_tier"), str) for a in data["audits"])
+        ),
+        None,
     )
-
-    return reports[0] if reports else None
 
 
 def load_history_index(history_dir: Path = HISTORY_DIR) -> list[dict]:
     """Load the history index, or return empty list if none exists."""
-    index_path = history_dir / "index.json"
-    if not index_path.is_file():
-        return []
     try:
-        return json.loads(index_path.read_text())
-    except (json.JSONDecodeError, OSError):
+        return _read_index_for_update(history_dir)
+    except (OSError, ValueError, TypeError):
         return []
 
 
@@ -113,39 +265,26 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
 
     Returns list of {date, average_score, tier_distribution, top_repos: {name: score}}.
     """
-    if not history_dir.exists():
-        return []
-
-    reports = sorted(
-        history_dir.glob("audit-report-*.json"),
-        key=lambda f: f.stat().st_mtime,
-        reverse=True,
-    )[:max_runs]
-
+    reports = list(_history_reports(history_dir, max_runs))
     trends: list[dict] = []
-    for report_path in reversed(reports):  # chronological order
-        try:
-            data = json.loads(report_path.read_text())
-            # Extract per-repo scores for top 20
-            top_repos: dict[str, float] = {}
+    for _, data in reversed(reports):
+        top_repos = {
+            audit["metadata"]["name"]: audit["overall_score"]
             for audit in sorted(
                 data.get("audits", []),
-                key=lambda a: a.get("overall_score", 0),
+                key=lambda a: a["overall_score"],
                 reverse=True,
-            )[:20]:
-                top_repos[audit["metadata"]["name"]] = audit["overall_score"]
-
-            trends.append(
-                {
-                    "date": data.get("generated_at", "")[:10],
-                    "average_score": data.get("average_score", 0),
-                    "repos_audited": data.get("repos_audited", 0),
-                    "tier_distribution": data.get("tier_distribution", {}),
-                    "top_repos": top_repos,
-                }
-            )
-        except (json.JSONDecodeError, OSError, KeyError):
-            continue
+            )[:20]
+        }
+        trends.append(
+            {
+                "date": data.get("generated_at", "")[:10],
+                "average_score": data.get("average_score", 0),
+                "repos_audited": data.get("repos_audited", 0),
+                "tier_distribution": data.get("tier_distribution", {}),
+                "top_repos": top_repos,
+            }
+        )
 
     return trends
 
@@ -158,25 +297,12 @@ def load_repo_score_history(
 
     Returns {repo_name: [score_run1, score_run2, ...]} in chronological order.
     """
-    if not history_dir.exists():
-        return {}
-
-    reports = sorted(
-        history_dir.glob("audit-report-*.json"),
-        key=lambda f: f.stat().st_mtime,
-        reverse=True,
-    )[:max_runs]
-
     history: dict[str, list[float]] = {}
-    for report_path in reversed(reports):  # chronological order
-        try:
-            data = json.loads(report_path.read_text())
-            for audit in data.get("audits", []):
-                name = audit.get("metadata", {}).get("name", "")
-                if name:
-                    history.setdefault(name, []).append(audit.get("overall_score", 0))
-        except (json.JSONDecodeError, OSError, KeyError):
-            continue
+    for _, data in reversed(list(_history_reports(history_dir, max_runs))):
+        for audit in data.get("audits", []):
+            name = audit["metadata"]["name"]
+            if name:
+                history.setdefault(name, []).append(audit["overall_score"])
 
     return history
 
@@ -191,30 +317,16 @@ def load_language_trends(
     sorted by current_count descending.
     Category: "Adopt" (growing >20%), "Trial" (new), "Hold" (stable), "Decline" (shrinking >20%).
     """
-    if not history_dir.exists():
-        return []
-
-    reports = sorted(
-        history_dir.glob("audit-report-*.json"),
-        key=lambda f: f.stat().st_mtime,
-        reverse=True,
-    )[:max_runs]
-
-    # Collect language counts per run (chronological)
     all_languages: set[str] = set()
     runs: list[dict[str, int]] = []
-    for report_path in reversed(reports):
-        try:
-            data = json.loads(report_path.read_text())
-            lang_counts: dict[str, int] = {}
-            for audit in data.get("audits", []):
-                lang = audit.get("metadata", {}).get("language")
-                if lang:
-                    lang_counts[lang] = lang_counts.get(lang, 0) + 1
-                    all_languages.add(lang)
-            runs.append(lang_counts)
-        except (json.JSONDecodeError, OSError, KeyError):
-            continue
+    for _, data in reversed(list(_history_reports(history_dir, max_runs))):
+        lang_counts: dict[str, int] = {}
+        for audit in data.get("audits", []):
+            lang = audit["metadata"].get("language")
+            if lang:
+                lang_counts[lang] = lang_counts.get(lang, 0) + 1
+                all_languages.add(lang)
+        runs.append(lang_counts)
 
     if not runs:
         return []
@@ -268,12 +380,13 @@ def load_complexity_trends(output_dir: Path) -> dict[str, list[dict]]:
     trends: dict[str, list[dict]] = {}
 
     for entry in index:
-        report_path = history_dir / entry["filename"]
-        if not report_path.is_file():
+        filename = entry["filename"]
+        if Path(filename).name != filename or "\\" in filename:
             continue
+        report_path = history_dir / filename
         try:
-            data = json.loads(report_path.read_text())
-        except (json.JSONDecodeError, OSError):
+            data = _read_history_report(report_path)
+        except (OSError, ValueError, TypeError):
             continue
 
         for audit in data.get("audits", []):
@@ -314,48 +427,20 @@ def _read_index_for_update(history_dir: Path) -> list[dict]:
     return index
 
 
-def _update_index(
-    report_path: Path,
-    history_dir: Path,
-    *,
-    protected_file: os.stat_result | None = None,
-) -> None:
-    """Add an entry to the history index."""
-    index_path = history_dir / "index.json"
+def _index_payload(report_path: Path, history_dir: Path, data: dict) -> bytes:
+    """Construct the complete index before opening any output for writing."""
     index = _read_index_for_update(history_dir)
-
-    try:
-        with open_existing_output_file(report_path) as source:
-            try:
-                data = json.load(source)
-            except ValueError:
-                data = None
-    except OSError:
-        data = None
-
-    if not isinstance(data, dict) or not isinstance(data.get("generated_at", ""), str):
-        entry = {
-            "filename": report_path.name,
-            "archived_at": datetime.now(timezone.utc).isoformat(),
-        }
-    else:
-        entry = {
-            "filename": report_path.name,
-            "generated_at": data.get("generated_at", ""),
-            "repos_audited": data.get("repos_audited", 0),
-            "average_score": data.get("average_score", 0),
-            "tier_distribution": data.get("tier_distribution", {}),
-        }
-
-    # Avoid duplicates
+    entry = {
+        "filename": report_path.name,
+        "generated_at": data.get("generated_at", ""),
+        "repos_audited": data.get("repos_audited", 0),
+        "average_score": data.get("average_score", 0),
+        "tier_distribution": data.get("tier_distribution", {}),
+    }
     index = [e for e in index if e.get("filename") != report_path.name]
     index.append(entry)
-
-    # Keep sorted by date, most recent first
     index.sort(key=lambda e: e.get("generated_at", ""), reverse=True)
-
-    with open_output_file(index_path, protected_file=protected_file) as output:
-        output.write(json.dumps(index, indent=2).encode("utf-8"))
+    return json.dumps(index, indent=2, allow_nan=False).encode("utf-8")
 
 
 # ── Fingerprints for incremental audits ──────────────────────────────

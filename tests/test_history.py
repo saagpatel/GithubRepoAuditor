@@ -19,6 +19,7 @@ class TestArchive:
             json.dumps(
                 {
                     "generated_at": "2026-03-25T00:00:00+00:00",
+                    "audits": [],
                     "repos_audited": 10,
                     "average_score": 0.5,
                     "tier_distribution": {"shipped": 5, "wip": 5},
@@ -37,6 +38,7 @@ class TestArchive:
             json.dumps(
                 {
                     "generated_at": "2026-03-25T00:00:00+00:00",
+                    "audits": [],
                     "repos_audited": 10,
                     "average_score": 0.5,
                     "tier_distribution": {},
@@ -57,7 +59,9 @@ class TestFindPrevious:
 
         # Create two archived reports
         old = history_dir / "audit-report-user-2026-03-20.json"
-        old.write_text("{}")
+        old.write_text(
+            json.dumps({"generated_at": "2026-03-20", "average_score": 0, "audits": []})
+        )
 
         result = find_previous("audit-report-user-2026-03-25.json", history_dir)
         assert result is not None
