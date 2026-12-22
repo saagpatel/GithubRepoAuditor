@@ -1,6 +1,7 @@
 """Synthetic checkpoint lifecycle and failure-boundary tests."""
 
 import json
+import hashlib
 import os
 import sys
 from types import SimpleNamespace
@@ -147,15 +148,137 @@ def test_linked_or_unexpected_records_fail_closed(tmp_path, local_mount, kind):
     assert victim.read_bytes() == before
 
 
-def test_total_limit_reserves_completion_and_preserves_partial(
-    tmp_path, local_mount, monkeypatch
+@pytest.mark.parametrize("fits", [False, True])
+def test_total_limit_reserves_completion_exactly(
+    tmp_path, local_mount, monkeypatch, fits
 ):
     with checkpoints.open_checkpoint(tmp_path, "one", resume=False) as store:
         store.start({})
-        monkeypatch.setattr(checkpoints, "MAX_CHECKPOINT_BYTES", store._size + 400)
-        with pytest.raises(ValueError, match="64 MiB"):
-            store.append({**audit("repo"), "extra": "x" * 1000})
-    assert len(list((tmp_path / "checkpoint-one").iterdir())) == 1
+        row = audit("repo")
+        payload = store._envelope("audit", row, 1, store._records[-1][1].hex())
+        terminal = store._envelope(
+            "complete", {"audits": 1}, 2, hashlib.sha256(payload).hexdigest()
+        )
+        limit = store._size + len(payload) + len(terminal) - (0 if fits else 1)
+        assert store._size + len(payload) < limit
+        monkeypatch.setattr(checkpoints, "MAX_CHECKPOINT_BYTES", limit)
+        if fits:
+            store.append(row)
+            store.complete()
+        else:
+            with pytest.raises(ValueError, match="64 MiB"):
+                store.append(row)
+    assert len(list((tmp_path / "checkpoint-one").iterdir())) == (3 if fits else 1)
+
+
+@pytest.mark.parametrize("failure", [None, "file", "directory"])
+def test_resume_syncs_recovered_files_and_directory(
+    tmp_path, local_mount, monkeypatch, failure
+):
+    with checkpoints.open_checkpoint(tmp_path, "one", resume=False) as store:
+        store.start({})
+        with monkeypatch.context() as patch:
+
+            def interrupted(fd):
+                raise OSError("interrupted before file sync")
+
+            patch.setattr(os, "fsync", interrupted)
+            with pytest.raises(OSError, match="interrupted"):
+                store.append(audit("repo"))
+    directory = tmp_path / "checkpoint-one"
+    record = directory / "00000001.json"
+    assert json.loads(record.read_bytes())["kind"] == "audit"
+    file_info, dir_info = record.stat(), directory.stat()
+    calls = []
+    original_sync = os.fsync
+
+    def sync(fd):
+        info = os.fstat(fd)
+        kind = (
+            "directory"
+            if os.path.samestat(info, dir_info)
+            else "file"
+            if os.path.samestat(info, file_info)
+            else "other"
+        )
+        calls.append(kind)
+        if kind == failure:
+            raise OSError("recovery sync failed")
+        original_sync(fd)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    with checkpoints.open_checkpoint(tmp_path, "one", resume=True) as store:
+        if failure:
+            with pytest.raises(OSError, match="recovery sync failed"):
+                store.load()
+            with pytest.raises(OSError, match="failed"):
+                store.complete()
+            assert len(list(directory.iterdir())) == 2
+        else:
+            assert store.load()[0] == [audit("repo")]
+            assert calls[-2:] == ["file", "directory"]
+            assert calls.count("other") == 1  # metadata file
+            store.complete()
+
+
+def test_start_detaches_metadata_before_checksum(tmp_path, local_mount, monkeypatch):
+    metadata = {"nested": {"value": "original"}}
+    original_encode = checkpoints._encode
+    changed = False
+
+    def mutate(value):
+        nonlocal changed
+        if value.get("kind") == "metadata" and not changed:
+            metadata["nested"]["value"] = "changed"
+            changed = True
+        return original_encode(value)
+
+    monkeypatch.setattr(checkpoints, "_encode", mutate)
+    with checkpoints.open_checkpoint(tmp_path, "one", resume=False) as store:
+        store.start(metadata)
+    assert changed
+    with checkpoints.open_checkpoint(tmp_path, "one", resume=True) as store:
+        assert store.load() == ([], {"nested": {"value": "original"}})
+
+
+def test_ancestor_rebinding_never_creates_redirected_run(
+    tmp_path, local_mount, monkeypatch
+):
+    ancestor = tmp_path / "ancestor"
+    output = ancestor / "output"
+    output.mkdir(parents=True, mode=0o700)
+    redirected = tmp_path / "redirected"
+    (redirected / "output").mkdir(parents=True, mode=0o700)
+    moved = tmp_path / "moved"
+    original_open = os.open
+    changed = False
+
+    def replace(path, flags, *args, **kwargs):
+        nonlocal changed
+        if path == "output" and kwargs.get("dir_fd") is not None and not changed:
+            ancestor.rename(moved)
+            ancestor.symlink_to(redirected, target_is_directory=True)
+            changed = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace)
+    with (
+        pytest.raises(OSError),
+        checkpoints.open_checkpoint(output, "one", resume=False),
+    ):
+        pytest.fail("redirected ancestor admitted")
+    assert changed
+    assert not list((redirected / "output").iterdir())
+    assert not list((moved / "output").iterdir())
+
+
+def test_dotdot_output_is_rejected(tmp_path, local_mount):
+    (tmp_path / "child").mkdir()
+    with (
+        pytest.raises(ValueError, match="canonical"),
+        checkpoints.open_checkpoint(tmp_path / "child" / "..", "one", resume=False),
+    ):
+        pytest.fail("noncanonical output admitted")
 
 
 def test_linked_output_directory_and_unsafe_permissions_rejected(tmp_path, local_mount):

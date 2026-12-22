@@ -4,6 +4,9 @@ A run consists of an immutable metadata record, ordered audit records, and an
 optional terminal record. Failed or uncertain writes are preserved for manual
 inspection. This is local consistency evidence, not authentication against a
 process running as the same user. No legacy progress files are modified.
+The output directory must be canonical, owned by the current user, and on a
+verified local writable filesystem. Ancestors must be searchable, and readable
+on platforms without search-only directory descriptors.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ import stat
 import sys
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from github_repo_auditor import linux_publication_mount
@@ -48,6 +51,33 @@ def _task():
 
 def _version(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _verify_ancestors(chain: list[tuple[str, int]]) -> None:
+    for index, (name, fd) in enumerate(chain):
+        parent = chain[index - 1][1] if index else None
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISDIR(named.st_mode) or not os.path.samestat(named, os.fstat(fd)):
+            raise OSError("Checkpoint output ancestor changed.")
+
+
+@contextmanager
+def _pin_output(output: Path) -> Iterator[list[tuple[str, int]]]:
+    # Resolve every component relative to its already-pinned parent. A final
+    # O_NOFOLLOW alone cannot protect intermediate path components.
+    with ExitStack() as stack:
+        chain = []
+        for index, name in enumerate(output.parts):
+            parent = chain[-1][1] if chain else None
+            access = os.O_RDONLY
+            if index < len(output.parts) - 1:
+                access = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+            fd = os.open(name, access | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            chain.append((name, fd))
+        _verify_ancestors(chain)
+        yield chain
+        _verify_ancestors(chain)
 
 
 def _same_mount(parent: int, child: int) -> None:
@@ -163,10 +193,12 @@ class CheckpointStore:
         directory: int,
         run_id: str,
         resume: bool,
+        ancestors: list[tuple[str, int]],
     ):
         self._output, self._parent = output, parent
         self._path, self._directory = path, directory
         self._run_id, self._resume = run_id, resume
+        self._ancestors = ancestors
         self._owner = (os.getpid(), threading.current_thread(), _task())
         self._active, self._failed = True, False
         self._started, self._loaded, self._completed = False, False, False
@@ -181,9 +213,11 @@ class CheckpointStore:
             _task(),
         ):
             raise OSError("Checkpoint store is closed or belongs to another writer.")
+        _verify_ancestors(self._ancestors)
         _trusted_directory(self._parent, self._output, parent=True)
         _trusted_directory(self._directory, self._path, parent=False)
         _same_mount(self._parent, self._directory)
+        _verify_ancestors(self._ancestors)
         if sys.platform == "linux" and "system.posix_acl_access" in os.listxattr(
             self._directory
         ):
@@ -195,17 +229,29 @@ class CheckpointStore:
             raise OSError("Checkpoint record is linked or nonregular.")
         return info
 
+    def _record_names(self) -> set[str]:
+        # Each valid record contains two 64-character hashes alone. Bound
+        # directory enumeration even if unrelated entries were inserted.
+        limit = MAX_CHECKPOINT_BYTES // 128
+        names = set()
+        with os.scandir(self._directory) as entries:
+            for entry in entries:
+                if len(names) >= limit:
+                    raise ValueError("Too many checkpoint records for the byte limit.")
+                names.add(entry.name)
+        return names
+
     def _verify(self) -> None:
         self._verify_dirs()
         expected = {f"{i:08d}.json" for i in range(len(self._records))}
-        if set(os.listdir(self._directory)) != expected:
+        if self._record_names() != expected:
             raise OSError("Unexpected checkpoint records.")
         for i, (info, _) in enumerate(self._records):
             if _version(self._record_info(f"{i:08d}.json")) != _version(info):
                 raise OSError("Checkpoint record changed.")
 
     def _read_record(
-        self, name: str, remaining: int
+        self, name: str, remaining: int, *, sync: bool = False
     ) -> tuple[dict, os.stat_result, bytes]:
         before = self._record_info(name)
         if before.st_size > remaining:
@@ -233,7 +279,20 @@ class CheckpointStore:
             ) != _version(opened):
                 raise OSError("Checkpoint record changed during read.")
             payload = bytes(chunks)
-            return _decode(payload), opened, hashlib.sha256(payload).digest()
+            record = _decode(payload)
+            checksum = record.get("checksum")
+            body = {key: value for key, value in record.items() if key != "checksum"}
+            if checksum != hashlib.sha256(_encode(body)).hexdigest():
+                raise ValueError("Invalid checkpoint record checksum.")
+            if sync:
+                # A prior process may have died after write but before fsync.
+                # Sync the same descriptor whose contents were validated.
+                os.fsync(fd)
+                if _version(_private_file(fd)) != _version(opened) or _version(
+                    self._record_info(name)
+                ) != _version(opened):
+                    raise OSError("Checkpoint record changed during recovery sync.")
+            return record, opened, hashlib.sha256(payload).digest()
         finally:
             os.close(fd)
 
@@ -313,7 +372,7 @@ class CheckpointStore:
             if self._failed or self._completed or not self._resume or self._loaded:
                 raise ValueError("Load is available once for a resume only.")
             self._verify_dirs()
-            names = os.listdir(self._directory)
+            names = self._record_names()
             if not names or any(not _RECORD.fullmatch(name) for name in names):
                 raise ValueError("Missing or invalid checkpoint records.")
             # A fresh resume has not yet populated its in-memory record list.
@@ -322,17 +381,17 @@ class CheckpointStore:
             self._failed = True
             raise
 
-    def _load_records(self, names: list[str]) -> tuple[list[dict], dict]:
+    def _load_records(self, names: set[str]) -> tuple[list[dict], dict]:
         if sorted(names) != [f"{i:08d}.json" for i in range(len(names))]:
             raise ValueError("Checkpoint record sequence has gaps.")
         records, audits, identities = [], [], []
         total, previous, metadata = 0, _ZERO, None
         for seq, name in enumerate(sorted(names)):
-            record, info, digest = self._read_record(name, MAX_CHECKPOINT_BYTES - total)
+            record, info, digest = self._read_record(
+                name, MAX_CHECKPOINT_BYTES - total, sync=True
+            )
             total += info.st_size
-            checksum = record.pop("checksum", None)
-            if checksum != hashlib.sha256(_encode(record)).hexdigest():
-                raise ValueError("Invalid checkpoint record checksum.")
+            record.pop("checksum")
             if (
                 set(record)
                 != {"version", "run_id", "sequence", "previous", "kind", "value"}
@@ -363,6 +422,8 @@ class CheckpointStore:
         self._records, self._size, self._identities = records, total, identities
         self._started, self._loaded = True, True
         self._verify()
+        os.fsync(self._directory)
+        self._verify()
         return audits, metadata
 
     def start(self, run_metadata: dict) -> None:
@@ -370,7 +431,10 @@ class CheckpointStore:
             self._guard()
             if self._resume or self._started:
                 raise ValueError("Start is available once for a new checkpoint only.")
-            self._append_record("metadata", run_metadata)
+            if type(run_metadata) is not dict:
+                raise ValueError("Checkpoint metadata must be an object.")
+            metadata = _decode(_encode(run_metadata))
+            self._append_record("metadata", metadata)
             self._started = True
         except BaseException:
             self._failed = True
@@ -424,6 +488,8 @@ def open_checkpoint(
     New runs exclusively create their directory. Resume requires an existing
     partial run and an explicit load(). A nonblocking directory lock excludes
     cooperating writers. Failures preserve all files for manual inspection.
+    Ancestor renames cannot be prohibited, but operations use pinned descriptors
+    and reject observed changes to their path bindings.
     """
     if sys.platform not in {"darwin", "linux"}:
         raise OSError("Checkpoints require macOS or verified local Linux storage.")
@@ -431,17 +497,19 @@ def open_checkpoint(
     if type(resume) is not bool:
         raise ValueError("Expected a boolean resume flag.")
     output = output_dir.absolute()
-    if output.resolve(strict=True) != output:
+    if ".." in output.parts or output.resolve(strict=True) != output:
         raise ValueError("Checkpoint output directory must be canonical and unlinked.")
-    parent = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
+    with _pin_output(output) as ancestors:
+        parent = ancestors[-1][1]
         _trusted_directory(parent, output, parent=True)
+        _verify_ancestors(ancestors)
         name = "checkpoint-" + run_id
         created = None
         if not resume:
             os.mkdir(name, 0o700, dir_fd=parent)
             created = os.stat(name, dir_fd=parent, follow_symlinks=False)
             os.fsync(parent)
+        _verify_ancestors(ancestors)
         directory = os.open(
             name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
         )
@@ -456,16 +524,14 @@ def open_checkpoint(
                 raise OSError("New checkpoint directory changed.")
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
             store = CheckpointStore(
-                output, parent, output / name, directory, run_id, resume
+                output, parent, output / name, directory, run_id, resume, ancestors
             )
             try:
                 store._verify_dirs()
-                if not resume and os.listdir(directory):
+                if not resume and store._record_names():
                     raise OSError("New checkpoint directory is not empty.")
                 yield store
             finally:
                 store._active = False
         finally:
             os.close(directory)
-    finally:
-        os.close(parent)
