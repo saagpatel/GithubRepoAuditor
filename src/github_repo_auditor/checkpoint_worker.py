@@ -46,6 +46,26 @@ _PROCESS_EVENTS = frozenset(
 )
 
 
+def _guard_multiprocessing() -> None:
+    # CPython's spawn and forkserver backends may start helpers directly,
+    # without a subprocess.Popen or os.fork audit event. Reject public starts
+    # before any tracker state changes, and guard the common launch helper.
+    # This interpreter is dedicated to one session and cannot be reused.
+    from multiprocessing import forkserver, process, resource_tracker, util
+
+    def denied(*args, **kwargs):
+        raise OSError("Checkpoint workers cannot start multiprocessing helpers.")
+
+    process.BaseProcess.start = denied
+    util.spawnv_passfds = denied
+    forkserver.ForkServer.ensure_running = denied
+    forkserver.ensure_running = denied
+    resource_tracker.ResourceTracker.ensure_running = denied
+    resource_tracker.ensure_running = denied
+    if hasattr(resource_tracker.ResourceTracker, "_ensure_running_and_write"):
+        resource_tracker.ResourceTracker._ensure_running_and_write = denied
+
+
 def _require_checkpoint_worker() -> None:
     if (
         _session_cleanup is None
@@ -99,7 +119,8 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     sys.audit("github_repo_auditor.checkpoint_worker.ready")
     if not installed:
         raise OSError("Cannot install checkpoint worker process guard.")
-    # Snapshot before the first mutation. A signal can interrupt the return
+    _guard_multiprocessing()
+    # Snapshot before the first signal mutation. A signal can interrupt the return
     # from pthread_sigmask after the kernel already applied the new mask.
     previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
     if signal.SIGALRM in signal.sigpending():
@@ -115,7 +136,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
             signal.setitimer(signal.ITIMER_REAL, 0.5, 0.5)
             _require_checkpoint_worker()
-            return serve()
+            result = serve()
         finally:
             _parent_pid = None  # Revoke before disposal. Keep the PID spent.
             _session_cleanup = None
@@ -142,3 +163,9 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         # treats a lost response as uncertain and preserves all records.
         if not restored:
             os._exit(74)
+
+    # The parent may have exited since the last timer tick, including
+    # during disposal. Sample it after restoration, right before success.
+    if os.getppid() != parent_pid:
+        os._exit(74)
+    return result

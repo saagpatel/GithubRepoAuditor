@@ -166,15 +166,19 @@ def _pin_run(name: str, parent: int) -> Iterator[int]:
 
 
 @contextmanager
-def _lock_run(fd: int) -> Iterator[None]:
+def _lock_run(fd: int) -> Iterator[bool]:
     import fcntl
 
     owner_pid = os.getpid()
     locked = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
         locked = True
-        yield
+        yield True
     finally:
         if locked and os.getpid() == owner_pid:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -245,6 +249,40 @@ class _CheckpointDirectory:
         _same_mount(parent, self._descriptor)
         _verify_ancestors(self._ancestors)
 
+    def _acquire(self, output: Path, stack: ExitStack) -> bool:
+        ancestors = stack.enter_context(_pin_output(output))
+        parent = ancestors[-1][1]
+        _trusted_directory(parent, output, parent=True)
+        _require_no_linux_acls(parent)
+        _verify_ancestors(ancestors)
+        # Keep the parent locked from before creation until the verified run
+        # lock belongs to the outer stack. Different runs can then coexist.
+        with _lock_run(parent) as admitted:
+            if not admitted:
+                return False
+            _verify_ancestors(ancestors)
+            _trusted_directory(parent, output, parent=True)
+            _require_no_linux_acls(parent)
+            name = "checkpoint-" + self._run_id
+            created = None
+            if not self._resume:
+                os.mkdir(name, 0o700, dir_fd=parent)
+                created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                os.fsync(parent)
+            _verify_ancestors(ancestors)
+            directory = stack.enter_context(_pin_run(name, parent))
+            if created is not None and not os.path.samestat(
+                created, os.fstat(directory)
+            ):
+                raise OSError("New checkpoint directory changed.")
+            self._path = output / name
+            self._ancestors, self._descriptor = ancestors, directory
+            self._verify_candidate()
+            if not stack.enter_context(_lock_run(directory)):
+                return False
+            self._verify_candidate()
+        return True
+
     @contextmanager
     def _open(self):
         _require_checkpoint_worker()
@@ -255,46 +293,26 @@ class _CheckpointDirectory:
             raise ValueError(
                 "Checkpoint output directory must be canonical and unlinked."
             )
-        with _pin_output(output) as ancestors:
-            parent = ancestors[-1][1]
-            _trusted_directory(parent, output, parent=True)
-            _require_no_linux_acls(parent)
-            _verify_ancestors(ancestors)
-            # A resumer must not enter between mkdir and the first run lock.
-            # Only serialize acquisition. Different active runs can coexist.
-            with ExitStack() as acquisition:
-                acquisition.enter_context(_lock_run(parent))
-                _verify_ancestors(ancestors)
-                _trusted_directory(parent, output, parent=True)
-                _require_no_linux_acls(parent)
-                name = "checkpoint-" + self._run_id
-                created = None
-                if not self._resume:
-                    os.mkdir(name, 0o700, dir_fd=parent)
-                    created = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                    os.fsync(parent)
-                _verify_ancestors(ancestors)
-                with _pin_run(name, parent) as directory:
-                    if created is not None and not os.path.samestat(
-                        created, os.fstat(directory)
-                    ):
-                        raise OSError("New checkpoint directory changed.")
-                    self._path = output / name
-                    self._ancestors, self._descriptor = ancestors, directory
+        with ExitStack() as stack:
+            if self._acquire(output, stack):
+                self._locked = True
+                try:
+                    _require_checkpoint_worker()
                     self._verify_candidate()
-                    with _lock_run(directory):
-                        self._verify_candidate()
-                        acquisition.close()
-                        self._locked = True
-                        try:
-                            _require_checkpoint_worker()
-                            self._verify_candidate()
-                            yield self
-                            # Session teardown revokes user access first. Check the
-                            # binding internally while the run lock is still held.
-                            self._verify_candidate()
-                        finally:
-                            self._locked = False
+                    yield self
+                    # Recheck the named binding before releasing the lock.
+                    self._verify_candidate()
+                finally:
+                    self._locked = False
+                return
+
+        # Only clean contention reaches here. Both the acquisition and
+        # directory stacks have unwound successfully. Any exception instead
+        # leaves disposal uncertain and forces the isolated worker to exit.
+        self._descriptor = None
+        self._context = None
+        self._disposal_uncertain = False
+        raise BlockingIOError("Checkpoint directory is busy.")
 
     def __enter__(self):
         _require_checkpoint_worker()
@@ -311,16 +329,7 @@ class _CheckpointDirectory:
         # and deny access until the handoff has definitely completed.
         self._disposal_uncertain = True
         _register_directory(self._revoke)
-        try:
-            result = context.__enter__()
-        except (OSError, ValueError):
-            # Ordinary validation and contention failures unwind before
-            # admission. A still-live lock is never an ordinary rejection.
-            if not self._locked:
-                self._descriptor = None
-                self._context = None
-                self._disposal_uncertain = False
-            raise
+        result = context.__enter__()
         self._disposal_uncertain = False
         return result
 
