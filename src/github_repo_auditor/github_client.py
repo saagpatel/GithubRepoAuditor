@@ -449,7 +449,7 @@ class GitHubClient:
         identities: dict[int, bool | None] = {}
         complete = False
         status = None
-        advertised_last = 1
+        advertised_last = None
         for page in range(1, 21):
             try:
                 response = self._scanner_request(
@@ -504,11 +504,16 @@ class GitHubClient:
                     response.headers.get("Link"), endpoint, page
                 )
                 if last_page is not None:
-                    advertised_last = max(advertised_last, last_page)
+                    if advertised_last is not None and advertised_last != last_page:
+                        valid_link = False
+                    advertised_last = last_page
                 # Probe a full page with no next link using the fixed endpoint.
                 if valid_link and next_page is None and len(data) == 100:
                     next_page = page + 1
-                if next_page is None and page < advertised_last:
+                if advertised_last is not None and (
+                    (next_page is None and page < advertised_last)
+                    or (next_page is not None and next_page > advertised_last)
+                ):
                     valid_link = False
                 complete = valid_page and valid_link and next_page is None
                 # A damaged page can never establish completeness, even on a later page.

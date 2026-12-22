@@ -47,10 +47,11 @@ def next_scanner_page(
     """Validate Link metadata and return only the next sequential page number.
 
     The caller constructs the request itself and never follows a supplied URL.
+    Numeric repository paths remain unsupported without a verified repository ID.
     """
     if header is None:
         return None, True, None
-    if not isinstance(header, str) or not header:
+    if not isinstance(header, str) or not header or len(header) > 8192:
         return None, False, None
     expected = urlsplit(endpoint)
     found = None
@@ -80,7 +81,7 @@ def next_scanner_page(
             or query.get("per_page", ["100"]) != ["100"]
             or query.get("state", ["open"]) != ["open"]
             or len(query.get("page", [])) != 1
-            or not query["page"][0].isdigit()
+            or not re.fullmatch(r"[0-9]{1,6}", query["page"][0])
         ):
             return None, False, None
         number = int(query["page"][0])
@@ -96,6 +97,9 @@ def next_scanner_page(
             last_page = number
         if relation == "next":
             found = number
-    if last_page is not None and found is None and last_page > page:
+    if last_page is not None and (
+        (found is None and last_page > page)
+        or (found is not None and found > last_page)
+    ):
         return None, False, last_page
     return found, True, last_page

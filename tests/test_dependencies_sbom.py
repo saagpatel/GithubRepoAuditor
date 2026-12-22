@@ -324,7 +324,25 @@ def test_malformed_package_metadata_falls_back(
 
 
 @pytest.mark.parametrize(
-    "locator", ["   ", "not-a-package-url", "https://example.test/package"]
+    "locator",
+    [
+        "   ",
+        "not-a-package-url",
+        "https://example.test/package",
+        "pkg:npm/foo@",
+        "pkg:npm/foo@@1",
+        "pkg:npm/foo@1/other",
+        "pkg:npm//foo",
+        "pkg:npm/../foo",
+        "pkg:npm/foo%2Fbar",
+        "pkg:npm/foo%ZZ",
+        "pkg:npm/foo%FF",
+        "pkg:npm/foo@1%00",
+        "pkg:npm/foo?arch=",
+        "pkg:npm/foo?arch=x&arch=y",
+        "pkg:npm/foo#../bar",
+        "pkg:npm/foo#bar//baz",
+    ],
 )
 def test_invalid_purl_falls_back(tmp_path, sbom_metadata, monkeypatch, locator):
     client = GitHubClient()
@@ -347,3 +365,17 @@ def test_invalid_purl_falls_back(tmp_path, sbom_metadata, monkeypatch, locator):
     )
     assert result.details["sbom_source"] == "lockfile"
     assert result.details["dep_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "locator",
+    [
+        "pkg:pypi/requests@2.31.0",
+        "pkg:npm/%40scope/name@1.2.3",
+        "pkg:maven/org.example/artifact@1.0?classifier=sources&type=jar#src/main",
+    ],
+)
+def test_supported_purl_syntax(locator):
+    from github_repo_auditor.github_endpoint_evidence import valid_purl
+
+    assert valid_purl(locator)

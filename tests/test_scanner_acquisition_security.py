@@ -146,12 +146,32 @@ def test_missing_advertised_page_is_incomplete(monkeypatch):
     assert result["critical"] == 1
 
 
+def test_changing_last_page_is_incomplete(monkeypatch):
+    def pages(page, url):
+        if page == 1:
+            return response(
+                [alert(1, "note")],
+                f'<{url}?page=2>; rel="next", <{url}?page=3>; rel="last"',
+            )
+        return response([alert(2, "critical")], f'<{url}?page=2>; rel="last"')
+
+    client = install(monkeypatch, "code_scanning", [], pages=pages)
+    result = client.get_code_scanning_alert_count("owner", "repo")
+    assert result["complete"] is False
+    assert result["open_alerts"] is None
+    assert result["critical"] == 1
+
+
 @pytest.mark.parametrize(
     "link",
     [
         '<https://evil.example/repos/owner/repo/code-scanning/alerts?page=2>; rel="next"',
         '<https://api.github.com/repos/other/repo/code-scanning/alerts?page=2>; rel="next"',
         '<https://api.github.com/repos/owner/repo/code-scanning/alerts?page=3>; rel="next"',
+        '<https://api.github.com/repositories/123/code-scanning/alerts?page=2>; rel="next"',
+        '<https://api.github.com/repos/owner/repo/code-scanning/alerts?page=%C2%B2>; rel="next"',
+        '<https://api.github.com/repos/owner/repo/code-scanning/alerts?page=99999999999999999999>; rel="next"',
+        '<https://api.github.com/repos/owner/repo/code-scanning/alerts?page=2>; rel="next", <https://api.github.com/repos/owner/repo/code-scanning/alerts?page=1>; rel="last"',
         "malformed",
     ],
 )
