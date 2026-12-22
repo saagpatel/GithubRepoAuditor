@@ -77,6 +77,11 @@ assert chr(0x2192) in output["html_path"].read_bytes().decode("utf-8")
     )
 
 
+@pytest.fixture(autouse=True)
+def isolate_dashboard_history(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+
+
 def test_snapshot_counts_projects_before_aliasing(tmp_path):
     snapshot = {
         "projects": [
@@ -349,3 +354,49 @@ def test_duplicate_identity_fragments_are_unique():
     audit = {"metadata": {"name": "service", "full_name": "alpha/service"}}
     fragments, labels = _repo_fragments([audit, audit])
     assert len(set(fragments)) == len(set(labels)) == 2
+
+
+@pytest.mark.parametrize(
+    "value", ["<mark>untrusted</mark>", -2, True, 2.5, None, 2**64]
+)
+@pytest.mark.parametrize("source", ["language_trends", "language_distribution"])
+def test_radar_count_requires_an_observed_integer(value, source):
+    from html.parser import HTMLParser
+
+    class Parsed(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.tags = []
+
+        def handle_starttag(self, tag, attrs):
+            self.tags.append(tag)
+
+    report = {"audits": [], "language_trends": []}
+    if source == "language_trends":
+        report[source] = [{"language": "Sample", "current_count": value}]
+    else:
+        report[source] = {"Sample": value, "Known": 0}
+    html = render_demo_dashboard(report, {}, {}).decode("utf-8")
+    parser = Parsed()
+    parser.feed(html)
+    assert "mark" not in parser.tags
+    assert 'Sample</td><td class="num">Unknown</td>' in html
+    if source == "language_distribution":
+        assert 'Known</td><td class="num">0</td>' in html
+
+
+def test_dashboard_renders_only_valid_counts_in_html():
+    marker = "<mark>untrusted</mark>"
+    report = {
+        "audits": [],
+        "repos_audited": marker,
+        "preflight_summary": {"warnings": marker, "blocking_errors": 1},
+        "tier_distribution": {"shipped": marker, "functional": 1},
+        "campaign_summary": {"action_count": marker},
+        "governance_summary": {"drift_count": marker},
+        "governance_drift": ["item"],
+    }
+    html = render_demo_dashboard(report, {}, {}).decode("utf-8")
+    assert marker not in html.split('<script id="dashboard-data"')[0]
+    assert "Unknown repos audited" in html
+    assert "<strong>Warnings:</strong> Unknown" in html
