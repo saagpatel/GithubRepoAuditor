@@ -494,3 +494,55 @@ def test_failure_after_commit_is_uncertain_and_preserves_evidence(
             monkeypatch.setattr(os, "fsync", fail_sync)
     assert marker.is_file()
     assert data.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("child", ["output", "output/demo-runs"])
+def test_retry_reconfirms_parent_before_using_retained_directory(
+    tmp_path, synthetic_mount, monkeypatch, child
+):
+    retained = tmp_path / child
+    parent = retained.parent
+    sync = os.fsync
+    confirmations = []
+    fail = True
+
+    def record(fd):
+        if parent.is_dir() and os.path.samestat(os.fstat(fd), parent.stat()):
+            assert retained.is_dir()
+            if fail:
+                raise OSError("parent sync failed")
+            sync(fd)
+            confirmations.append(retained.stat())
+        else:
+            sync(fd)
+
+    monkeypatch.setattr(os, "fsync", record)
+    with pytest.raises(OSError, match="parent sync failed"):
+        with demo_storage.open_demo_run(tmp_path):
+            pytest.fail("admitted a run without parent sync")
+    original = retained.stat()
+    assert not confirmations
+    fail = False
+    with demo_storage.open_demo_run(tmp_path) as run:
+        assert len(confirmations) == 1
+        assert os.path.samestat(confirmations[0], original)
+        run.write("payload", b"original")
+        marker = run.complete()
+    assert marker.is_file()
+    assert os.path.samestat(retained.stat(), original)
+
+
+def test_run_path_is_bound_to_the_pinned_directory(tmp_path, synthetic_mount):
+    with demo_storage.open_demo_run(tmp_path) as run:
+        original = run.path
+        with pytest.raises(AttributeError):
+            run.path = tmp_path / "other"
+        artifact = run.write("payload", b"original")
+        marker = run.complete()
+    assert marker.parent == artifact.parent == run.path == original
+    assert marker.is_file()
+    assert marker.name == demo_storage.completion_name(
+        original.name,
+        original.stat(),
+        {"payload": hashlib.sha256(artifact.read_bytes()).digest()},
+    )

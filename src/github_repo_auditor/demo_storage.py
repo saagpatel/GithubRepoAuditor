@@ -88,8 +88,13 @@ class DemoRun:
         self._marker: str | None = None
         self._failed = False
         self._chain = chain
-        self.path = chain[-1][0]
+        self._path = chain[-1][0]
         self._files: dict[str, tuple[int, os.stat_result, bytes]] = {}
+
+    @property
+    def path(self) -> Path:
+        """The original run location, retained for diagnostics after closure."""
+        return self._path
 
     def _file_info(self, name: str, fd: int) -> os.stat_result:
         directory = self._chain[-1][1]
@@ -261,20 +266,22 @@ def _pinned_directory(
 ) -> Iterator[int]:
     name = path if parent is None else path.name
     if create:
+        if parent is None:
+            raise OSError("Creating a directory requires its pinned parent.")
         try:
             os.mkdir(name, 0o700, dir_fd=parent)
         except FileExistsError:
             # Reuse a parent only after the same no-follow open and checks.
             pass
-        else:
-            if parent is None:
-                raise OSError("Creating a directory requires its pinned parent.")
-            os.fsync(parent)
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         if parent is not None:
             _same_mount(parent, fd)
         _trusted_directory(fd, path, parent=True)
+        if create and parent is not None:
+            # A previous run may have left this name visible after a failed
+            # directory sync. Establish durability even on reuse.
+            os.fsync(parent)
         yield fd
     finally:
         os.close(fd)
