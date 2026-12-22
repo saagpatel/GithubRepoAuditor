@@ -18,7 +18,6 @@ from typing import TypeVar
 _Result = TypeVar("_Result")
 _worker_pid: int | None = None
 _parent_pid: int | None = None
-_started = False
 
 _PROCESS_EVENTS = frozenset(
     {
@@ -53,7 +52,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     checkpoint descriptors. The worker exits if its original parent disappears,
     even when a forked parent child has retained the transport socket.
     """
-    global _worker_pid, _parent_pid, _started
+    global _worker_pid, _parent_pid
     if (
         not sys.flags.isolated
         or os.name != "posix"
@@ -62,7 +61,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         or os.getppid() != parent_pid
         or threading.current_thread() is not threading.main_thread()
         or threading.active_count() != 1
-        or _started
+        or _worker_pid is not None
     ):
         raise OSError("Checkpoint worker requires a fresh isolated child process.")
     if signal.getsignal(signal.SIGALRM) != signal.SIG_DFL or any(
@@ -88,7 +87,6 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     sys.audit("github_repo_auditor.checkpoint_worker.ready")
     if not installed:
         raise OSError("Cannot install checkpoint worker process guard.")
-    _started = True
     _worker_pid, _parent_pid = os.getpid(), parent_pid
     previous_mask = None
     try:
@@ -104,4 +102,6 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         if previous_mask is not None:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
-        _worker_pid = _parent_pid = None
+        # Clearing the parent revokes access. Keep the worker PID set to
+        # prevent a second session in this interpreter, including after failure.
+        _parent_pid = None

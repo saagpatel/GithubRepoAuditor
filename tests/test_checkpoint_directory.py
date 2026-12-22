@@ -401,13 +401,12 @@ def test_concurrent_entry_cannot_displace_owner(tmp_path, local_mount, monkeypat
     context = directories._open_checkpoint_directory(tmp_path, "one", resume=False)
     owner_started, continue_owner = threading.Event(), threading.Event()
     entered, finish, attempted = threading.Event(), threading.Event(), threading.Event()
-    failures = []
     original_owner = directories._owner
     paused = False
 
     def owner():
         nonlocal paused
-        if threading.current_thread().name == "winner" and not paused:
+        if not paused:
             paused = True
             owner_started.set()
             assert continue_owner.wait(5)
@@ -416,46 +415,34 @@ def test_concurrent_entry_cannot_displace_owner(tmp_path, local_mount, monkeypat
     monkeypatch.setattr(directories, "_owner", owner)
 
     def winner():
-        try:
-            with context as directory:
-                entered.set()
-                assert finish.wait(5)
-                os.fstat(directory.fd)
-        except BaseException as error:
-            failures.append(error)
+        with context as directory:
+            entered.set()
+            assert finish.wait(5)
+            os.fstat(directory.fd)
 
     def loser():
         attempted.set()
-        try:
-            with pytest.raises(OSError, match="cannot be reused"):
-                context.__enter__()
-        except BaseException as error:
-            failures.append(error)
+        with pytest.raises(OSError, match="cannot be reused"):
+            context.__enter__()
 
-    first = threading.Thread(target=winner, name="winner")
-    second = threading.Thread(target=loser, name="loser")
-    first.start()
-    try:
-        assert owner_started.wait(5)
-        second.start()
-        assert attempted.wait(5)
-        continue_owner.set()
-        assert entered.wait(5)
-        second.join(5)
-        assert not second.is_alive()
-        with (
-            pytest.raises(BlockingIOError),
-            directories._open_checkpoint_directory(tmp_path, "one", resume=True),
-        ):
-            pytest.fail("winning lock lost")
-    finally:
-        continue_owner.set()
-        finish.set()
-        first.join(5)
-        if second.ident is not None:
-            second.join(5)
-    assert not first.is_alive()
-    assert not failures
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="winner") as pool:
+        first = pool.submit(winner)
+        try:
+            assert owner_started.wait(5)
+            second = pool.submit(loser)
+            assert attempted.wait(5)
+            continue_owner.set()
+            assert entered.wait(5)
+            second.result(timeout=5)
+            with (
+                pytest.raises(BlockingIOError),
+                directories._open_checkpoint_directory(tmp_path, "one", resume=True),
+            ):
+                pytest.fail("winning lock lost")
+        finally:
+            continue_owner.set()
+            finish.set()
+        first.result(timeout=5)
 
 
 @pytest.mark.parametrize("binding", ["ancestor", "run"])
@@ -683,3 +670,36 @@ def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(
     assert result.returncode == 0, result.stderr
     assert "worker lock released without inherited checkpoint fds" in result.stdout
     assert not result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_worker_is_spent_after_one_session(fail):
+    script = textwrap.dedent("""
+        import os, sys
+        from github_repo_auditor import checkpoint_worker as worker
+        def serve():
+            worker._require_checkpoint_worker()
+            if sys.argv[1] == "True":
+                raise ValueError("interrupted")
+        try:
+            worker._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        except ValueError as exc:
+            assert str(exc) == "interrupted" and sys.argv[1] == "True"
+        else:
+            assert sys.argv[1] == "False"
+        for action in (
+            worker._require_checkpoint_worker,
+            lambda: worker._run_checkpoint_worker(lambda: None, parent_pid=os.getppid()),
+        ):
+            try:
+                action()
+            except OSError:
+                pass
+            else:
+                raise AssertionError("worker session remained usable")
+    """)
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(fail)],
+        timeout=10,
+        check=True,
+    )
