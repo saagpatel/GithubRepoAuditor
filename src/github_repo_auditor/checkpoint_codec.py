@@ -33,6 +33,7 @@ def _bounded_json(value: dict, limit: int) -> bytes:
     if type(value) is not dict:
         raise ValueError("Checkpoint data must be an object.")
     output = bytearray()
+    active: set[int] = set()
 
     def require(count: int) -> None:
         if count > limit - len(output):
@@ -53,27 +54,37 @@ def _bounded_json(value: dict, limit: int) -> bytes:
         emit(b'"')
 
     def write(item: object) -> None:
-        if type(item) is dict:
-            # Even a one-digit value with an empty key needs four bytes.
-            require(2 if not item else 1 + 5 * len(item))
-            if any(type(key) is not str for key in item):
-                raise ValueError("Checkpoint object keys must be strings.")
-            emit(b"{")
-            for index, key in enumerate(sorted(item)):
-                if index:
-                    emit(b",")
-                string(key)
-                emit(b":")
-                write(item[key])
-            emit(b"}")
-        elif type(item) is list:
-            require(2 if not item else 1 + 2 * len(item))
-            emit(b"[")
-            for index, element in enumerate(item):
-                if index:
-                    emit(b",")
-                write(element)
-            emit(b"]")
+        if type(item) is dict or type(item) is list:
+            # Reject cycles before inspecting keys or allocating a sorted copy.
+            # A shared subtree can appear again once this branch has returned.
+            marker = id(item)
+            if marker in active:
+                raise ValueError("Cyclic checkpoint JSON value.")
+            active.add(marker)
+            try:
+                if type(item) is dict:
+                    # Even a one-digit value with an empty key needs four bytes.
+                    require(2 if not item else 1 + 5 * len(item))
+                    if any(type(key) is not str for key in item):
+                        raise ValueError("Checkpoint object keys must be strings.")
+                    emit(b"{")
+                    for index, key in enumerate(sorted(item)):
+                        if index:
+                            emit(b",")
+                        string(key)
+                        emit(b":")
+                        write(item[key])
+                    emit(b"}")
+                else:
+                    require(2 if not item else 1 + 2 * len(item))
+                    emit(b"[")
+                    for index, element in enumerate(item):
+                        if index:
+                            emit(b",")
+                        write(element)
+                    emit(b"]")
+            finally:
+                active.remove(marker)
         elif type(item) is str:
             string(item)
         elif item is None or type(item) in (bool, int, float):

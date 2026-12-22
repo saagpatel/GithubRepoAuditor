@@ -241,13 +241,16 @@ def test_exact_terminal_reserve_and_one_byte_short_at_digit_boundaries(
 ):
     state = codec.new_state("run-1")
     payloads = []
-    payload, state = codec.encode_record(state, "metadata", {})
+    before, kind, value = state, "metadata", {}
+    payload, state = codec.encode_record(before, kind, value)
     payloads.append(payload)
     for index in range(count):
-        payload, state = codec.encode_record(state, "audit", audit(f"r{index}"))
+        before, kind, value = state, "audit", audit(f"r{index}")
+        payload, state = codec.encode_record(before, kind, value)
         payloads.append(payload)
     terminal, final = codec.encode_record(state, "complete", {"audits": count})
     monkeypatch.setattr(codec, "MAX_CHECKPOINT_BYTES", final.size)
+    assert codec.encode_record(before, kind, value) == (payloads[-1], state)
     recovered = codec.new_state("run-1")
     for payload in payloads:
         _, _, recovered = codec.decode_record(recovered, payload)
@@ -256,6 +259,8 @@ def test_exact_terminal_reserve_and_one_byte_short_at_digit_boundaries(
     monkeypatch.setattr(codec, "MAX_CHECKPOINT_BYTES", final.size - 1)
     with pytest.raises(ValueError, match="64 MiB"):
         codec.require_resumable(recovered)
+    with pytest.raises(ValueError, match="64 MiB"):
+        codec.encode_record(before, kind, value)
     recovered = codec.new_state("run-1")
     with pytest.raises(ValueError, match="64 MiB"):
         for payload in payloads:
@@ -334,3 +339,32 @@ def test_capacity_counts_escaped_bytes_and_multibyte_characters(monkeypatch):
     monkeypatch.setattr(codec, "MAX_CHECKPOINT_BYTES", len(expected) - 1)
     with pytest.raises(ValueError, match="64 MiB"):
         codec.encode_json(value)
+
+
+@pytest.mark.parametrize("via_list", [False, True])
+def test_reject_cycle_before_sorting_the_same_wide_object_twice(monkeypatch, via_list):
+    wide = {f"field-{index}": index for index in range(4096)}
+    wide["a"] = [wide] if via_list else wide
+    visits = 0
+
+    def count_sort(obj):
+        nonlocal visits
+        if obj is wide:
+            visits += 1
+            assert visits == 1
+        return sorted(obj)
+
+    monkeypatch.setattr(codec, "sorted", count_sort, raising=False)
+    with pytest.raises(ValueError, match="yclic"):
+        codec.encode_json(wide)
+    assert visits <= 1
+
+
+def test_shared_acyclic_containers_emit_each_occurrence():
+    leaf = {"v": [1, True, None]}
+    items = [leaf, leaf]
+    value = {"list": [items, items], "tail": leaf}
+    assert (
+        codec.encode_json(value)
+        == json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    )
