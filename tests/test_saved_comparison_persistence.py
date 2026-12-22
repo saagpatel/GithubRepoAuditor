@@ -110,3 +110,28 @@ def test_campaign_regeneration_keeps_comparison_and_honors_baseline(
         ]
     assert selected == ([baseline, baseline] if explicit else [])
     assert baseline.read_text() == "{}"
+
+
+@pytest.mark.parametrize("mode", ["standard", "template"])
+@pytest.mark.parametrize("tiers", [None, {"skeleton": None}, {"functional": 1}])
+def test_missing_audited_count_still_exports_workbook(
+    tmp_path, mode, sample_metadata, tiers
+):
+    from openpyxl import load_workbook
+    from github_repo_auditor.excel_export import export_excel
+
+    data = report_data(sample_metadata)
+    data.pop("repos_audited")
+    data["tier_distribution"] = tiers
+    source = write_json_report(report_from_dict(data), tmp_path)
+    original = source.read_bytes()
+    path = export_excel(
+        source, tmp_path / "audit.xlsx", excel_mode=mode, truth_dir=tmp_path
+    )
+    book = load_workbook(path, read_only=True)
+    try:
+        assert "Unknown repos audited" in book["Dashboard"]["A2"].value
+    finally:
+        book.close()
+    assert source.read_bytes() == original
+    assert "repos_audited" not in json.loads(original)
