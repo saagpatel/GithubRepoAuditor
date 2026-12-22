@@ -639,43 +639,40 @@ def build_portfolio_hotspots(audits: list[RepoAudit]) -> list[dict]:
     return hotspots[:12]
 
 
-def _github_endpoints_support_availability(provider: dict) -> bool:
-    """The collector needs one successful endpoint, not four working services.
-
-    Older rows can omit endpoint outcomes. When all four are represented,
-    require one positive measurement instead of trusting a status by itself.
-    """
-    if "security_and_analysis_available" not in provider:
-        return True
-    if provider["security_and_analysis_available"] is True:
-        return True
-    if not any(k in provider for k in ("sbom_status", "sbom_exportable")):
-        return True
-    if (
-        provider.get("sbom_exportable", True) is True
-        and provider.get("sbom_status", "enabled") == "enabled"
-        and provider.get("dependency_graph_enabled", True) is True
-        and provider.get("dependency_graph_status", "enabled") == "enabled"
+def sbom_status_label(provider: dict) -> str:
+    """The dependency graph and SBOM share one endpoint and one outcome."""
+    flags = [
+        provider[key]
+        for key in ("sbom_exportable", "dependency_graph_enabled")
+        if key in provider
+    ]
+    labels = [
+        provider[key]
+        for key in ("sbom_status", "dependency_graph_status")
+        if key in provider
+    ]
+    for value, status in (
+        (True, "enabled"),
+        (False, "not-configured"),
+        (None, "unavailable"),
     ):
-        return True
-    for scanner in ("code_scanning", "secret_scanning"):
-        status_key = scanner + "_status"
-        count_key = scanner + "_alerts"
-        observed_key = scanner + "_observed_alerts"
-        if not any(key in provider for key in (status_key, count_key, observed_key)):
-            return True
-        status = provider.get(status_key)
-        count = provider.get(count_key)
-        observed = provider.get(observed_key, count)
-        if type(observed) is not int or not 0 <= observed <= 100:
-            continue
-        if count is not None and (type(count) is not int or count != observed):
-            continue
-        if (status == "enabled" and observed == 0 and count is not None) or (
-            status == "alerts-open" and observed > 0
+        if (
+            flags
+            and all(flag is value for flag in flags)
+            and all(label == status for label in labels)
         ):
-            return True
-    return False
+            return status
+    return "Unknown"
+
+
+def _github_endpoints_support_availability(provider: dict) -> bool:
+    """Require one affirmative result. Missing outcomes cannot prove access."""
+    return (
+        provider.get("security_and_analysis_available") is True
+        or sbom_status_label(provider) == "enabled"
+        or _scanner_observation(provider, "code_scanning") is not None
+        or _scanner_observation(provider, "secret_scanning") is not None
+    )
 
 
 def github_provider_available(provider: object) -> bool:
@@ -742,6 +739,19 @@ def _scanner_value(provider: object, scanner: str, *, historical: bool) -> int |
     if not github_provider_available(provider):
         return None
     assert isinstance(provider, dict)
+    observation = _scanner_observation(provider, scanner)
+    if observation is None:
+        return None
+    kind, count = observation
+    if historical:
+        return count if kind == "historical" and count > 0 else None
+    return count if kind == "exact" else None
+
+
+def _scanner_observation(provider: dict, scanner: str) -> tuple[str, int] | None:
+    """Interpret the endpoint once for availability, status, and totals."""
+    if scanner not in ("code_scanning", "secret_scanning"):
+        return None
     analysis = provider.get("security_and_analysis", {})
     if not isinstance(analysis, dict):
         return None
@@ -753,24 +763,31 @@ def _scanner_value(provider: object, scanner: str, *, historical: bool) -> int |
             return None
     complete_key = scanner + "_alerts_complete"
     status = provider.get(scanner + "_status")
-    count = provider.get(scanner + "_alerts")
-    if type(count) is not int:
+    recorded = provider.get(scanner + "_alerts")
+    count = provider.get(scanner + "_observed_alerts", recorded)
+    if type(count) is not int or not 0 <= count <= 100:
         return None
-    if historical:
-        # A full legacy page records observations but cannot establish a total.
-        if complete_key in provider or not 0 < count <= 100:
-            return None
-        if scanner == "secret_scanning" and status == "enabled":
-            status = "alerts-open"
-    elif provider.get(complete_key) is not True or not 0 <= count < 100:
+    if recorded is not None and (type(recorded) is not int or recorded != count):
         return None
-    observed_key = scanner + "_observed_alerts"
-    if observed_key in provider:
-        observed = provider[observed_key]
-        if type(observed) is not int or observed != count:
+    if complete_key not in provider:
+        # Old readers could turn an unreadable response into zero. That
+        # placeholder establishes neither a measurement nor endpoint access.
+        if recorded is None or count == 0:
             return None
+        kind = "historical"
+    elif provider[complete_key] is True:
+        if recorded is None or count == 100:
+            return None
+        kind = "exact"
+    elif provider[complete_key] is False and count > 0:
+        kind = "partial"
+    else:
+        return None
+    # Older clients reported enabled for secret scanning even on a positive page.
     if not (
-        status == "enabled" and count == 0 or status == "alerts-open" and count > 0
+        (status == "enabled" and count == 0)
+        or (status == "alerts-open" and count > 0)
+        or (scanner == "secret_scanning" and status == "enabled" and kind != "exact")
     ):
         return None
     if scanner == "code_scanning":
@@ -798,7 +815,7 @@ def _scanner_value(provider: object, scanner: str, *, historical: bool) -> int |
             and sum(subsets) != high
         ):
             return None
-    return count
+    return kind, count
 
 
 def scanner_status_label(provider: dict, scanner: str) -> str:
@@ -807,31 +824,38 @@ def scanner_status_label(provider: dict, scanner: str) -> str:
     if exact is not None:
         return "alerts-open" if exact else "enabled"
     legacy = _scanner_value(provider, scanner, historical=True)
-    if legacy is not None:
-        return f"{legacy} historical observations (total unverified)"
-    # A measured configuration is independent of alert-page completeness.
     analysis = provider.get("security_and_analysis")
     config = analysis.get(scanner) if isinstance(analysis, dict) else None
     status = provider.get(scanner + "_status")
-
-    def absent_or_zero(value: object) -> bool:
-        return value is None or (type(value) is int and value == 0)
-
-    if (
-        isinstance(config, dict)
-        and status in ("enabled", "disabled")
-        and config.get("status") == status
+    configured = (
+        config.get("status")
+        if isinstance(config, dict)
         and provider.get("security_and_analysis_available", True) is True
+        else None
+    )
+    if legacy is not None:
+        suffix = " (configured enabled)" if configured == "enabled" else ""
+        return f"{legacy} historical observations (total unverified){suffix}"
+    observation = _scanner_observation(provider, scanner)
+    if observation and observation[0] == "partial":
+        prefix = "enabled, " if configured == "enabled" else ""
+        return f"{prefix}{observation[1]} partial observations (total unverified)"
+    # Positive observations and incomplete pages are consistent with an
+    # enabled configuration. They do not establish the current alert count.
+    if configured == "enabled" and status in ("enabled", "alerts-open"):
+        return "enabled"
+    if (
+        configured == status == "disabled"
         and provider.get(scanner + "_alerts_complete", False) is False
         and all(
-            absent_or_zero(value)
+            value is None or (type(value) is int and value == 0)
             for key, value in provider.items()
             if isinstance(key, str)
             and key.startswith(scanner + "_")
             and key.endswith("_alerts")
         )
     ):
-        return status
+        return "disabled"
     return "Unknown"
 
 

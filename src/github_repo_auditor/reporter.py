@@ -2276,6 +2276,7 @@ def write_markdown_report(
             )
             if "github" in audit.security_posture:
                 from github_repo_auditor.portfolio_intelligence import (
+                    sbom_status_label,
                     scanner_status_label,
                     verified_provider,
                 )
@@ -2287,7 +2288,7 @@ def write_markdown_report(
                     _w(
                         f"- GitHub controls: code scanning {scanner_status_label(github, 'code_scanning')}, "
                         f"secret scanning {scanner_status_label(github, 'secret_scanning')}, "
-                        f"SBOM {github.get('sbom_status', 'unavailable')}"
+                        f"SBOM {sbom_status_label(github)}"
                     )
             recommendations = audit.security_posture.get("recommendations", [])
             if recommendations:

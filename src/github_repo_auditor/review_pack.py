@@ -465,20 +465,28 @@ def export_review_pack(
         _w(f"- {item['name']} ({item['count']}): {', '.join(item['repos']) or '—'}")
     _w("")
 
-    security = report_data.get("security_posture", {})
-    if security:
+    from github_repo_auditor.portfolio_intelligence import (
+        coverage_label,
+        security_overview,
+        security_score_label,
+    )
+
+    security = security_overview(report_data)
+    if security is not None:
         _w("## Security")
         _w("")
-        _w(f"- Average posture score: {security.get('average_score', 0):.2f}")
         _w(
-            f"- Critical repos: {', '.join(security.get('critical_repos', [])[:5]) or '—'}"
+            f"- Average posture score: {security_score_label(security.get('average_score'))}"
         )
-        provider_coverage = security.get("provider_coverage", {})
-        if provider_coverage:
-            from github_repo_auditor.portfolio_intelligence import coverage_label
-
-            _w(f"- GitHub coverage: {coverage_label(report_data, 'github')}")
-            _w(f"- Scorecard coverage: {coverage_label(report_data, 'scorecard')}")
+        critical = security.get("critical_repos")
+        label = "Unknown"
+        if isinstance(critical, list) and all(
+            isinstance(name, str) for name in critical
+        ):
+            label = ", ".join(critical[:5]) or "—"
+        _w(f"- Critical repos: {label}")
+        _w(f"- GitHub coverage: {coverage_label(report_data, 'github')}")
+        _w(f"- Scorecard coverage: {coverage_label(report_data, 'scorecard')}")
         _w("")
 
     if diff_data:

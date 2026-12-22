@@ -251,7 +251,11 @@ def test_configuration_separate_from_unmeasured_alert_total(tmp_path, status):
         {},
         {"security_and_analysis_available": True},
         {"sbom_exportable": True, "sbom_status": "enabled"},
-        {"secret_scanning_status": "enabled", "secret_scanning_alerts": 0},
+        {
+            "secret_scanning_status": "enabled",
+            "secret_scanning_alerts": 0,
+            "secret_scanning_alerts_complete": True,
+        },
         {"code_scanning_status": "alerts-open", "code_scanning_alerts": 1},
     ],
 )
@@ -400,3 +404,127 @@ def test_partial_observation_can_prove_coverage_without_an_exact_total():
     report = saved(item)
     assert saved_provider_coverage(report, "github") == 1
     assert saved_scanner_total(report, "code_scanning") is None
+
+
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        ({}, None),
+        ({"sbom_status": "enabled"}, None),
+        ({"dependency_graph_status": "enabled"}, None),
+        (
+            {
+                "dependency_graph_enabled": False,
+                "dependency_graph_status": "not-configured",
+            },
+            None,
+        ),
+        ({"sbom_exportable": True, "dependency_graph_enabled": False}, None),
+        ({"sbom_exportable": True, "dependency_graph_status": "unavailable"}, None),
+        ({"sbom_exportable": 1, "sbom_status": "enabled"}, None),
+        ({"sbom_exportable": True}, 1),
+        ({"dependency_graph_enabled": True}, 1),
+        (
+            {
+                "sbom_exportable": True,
+                "dependency_graph_enabled": True,
+                "sbom_status": "enabled",
+                "dependency_graph_status": "enabled",
+            },
+            1,
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "failed",
+    [
+        {},
+        {
+            "security_and_analysis_available": False,
+            "code_scanning_status": "unavailable",
+            "secret_scanning_status": "unavailable",
+        },
+    ],
+)
+def test_shared_sbom_endpoint_requires_measurement_and_consistent_aliases(
+    fields, expected, failed
+):
+    item = audit(0, 0)
+    item.security_posture["github"] = {
+        "available": True,
+        "provider_available": True,
+        **failed,
+        **fields,
+    }
+    report = saved(item)
+    coverage = report["security_posture"]["provider_coverage"]["github"]
+    assert coverage["available_repos"] == expected
+    coverage["available_repos"] = 1
+    assert saved_provider_coverage(report, "github") == expected
+
+
+@pytest.mark.parametrize("status", ["enabled", "alerts-open"])
+@pytest.mark.parametrize("stored", [None, 100])
+def test_partial_page_keeps_confirmed_configuration_in_markdown(
+    tmp_path, status, stored
+):
+    report = _make_report()
+    item = audit(0, stored)
+    github = item.security_posture["github"]
+    github.update(
+        security_and_analysis_available=True,
+        security_and_analysis={"secret_scanning": {"status": "enabled"}},
+        secret_scanning_status=status,
+        secret_scanning_alerts_complete=False,
+        secret_scanning_observed_alerts=100,
+    )
+    report.audits[0].security_posture = item.security_posture
+    report.security_posture = build_portfolio_security_posture(report.audits)
+    md = write_markdown_report(report, tmp_path).read_text()
+    assert "GitHub controls: code scanning enabled, secret scanning enabled" in md
+    assert "100 partial observations (total unverified)" in md
+    assert "Open alerts: code scanning 0, secret scanning Unknown" in md
+    assert "Secret Scanning historical observations" not in md
+
+
+@pytest.mark.parametrize(
+    "security",
+    [
+        None,
+        {},
+        {"average_score": None, "critical_repos": None},
+        {"provider_coverage": {}},
+    ],
+)
+def test_review_pack_shows_unknown_when_only_repository_evidence_remains(
+    tmp_path, security
+):
+    from tests.test_review_pack import _make_report as make_pack
+    from github_repo_auditor.review_pack import export_review_pack
+
+    data = make_pack()
+    data["audits"][0]["security_posture"] = audit(0, 0).security_posture
+    data["security_posture"] = security
+    content = export_review_pack(data, tmp_path)["review_pack_path"].read_text()
+    assert "Average posture score: Unknown" in content
+    assert "GitHub coverage: Unknown/Unknown" in content
+    assert "Scorecard coverage: Unknown/Unknown" in content
+
+
+@pytest.mark.parametrize("scanner", ["code_scanning", "secret_scanning"])
+def test_legacy_zero_cannot_establish_endpoint_coverage_by_itself(scanner):
+    item = audit(0, 0)
+    github = {
+        "provider_available": True,
+        scanner + "_status": "enabled",
+        scanner + "_alerts": 0,
+    }
+    item.security_posture["github"] = github
+    report = saved(item)
+    entry = report["security_posture"]["provider_coverage"]["github"]
+    assert entry["available_repos"] is None
+    entry["available_repos"] = 1
+    assert saved_provider_coverage(report, "github") is None
+    github["security_and_analysis_available"] = True
+    assert saved_provider_coverage(report, "github") == 1
+    assert saved_scanner_total(report, scanner) is None
