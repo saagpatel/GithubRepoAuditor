@@ -237,3 +237,19 @@ def test_rejects_selector_changed_by_sanitization():
     data["audits"][0]["metadata"]["name"] = "ser\x01vice"
     with pytest.raises(ValueError, match="identity"):
         checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "value", ["token=synthetic-marker", "token\x01=synthetic-marker"]
+)
+def test_direct_workbook_rejects_sensitive_or_unfinished_report(value, monkeypatch):
+    data = report()
+    data["audits"][0]["metadata"]["description"] = value
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("sensitive input reached workbook rendering")
+
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
+    with pytest.raises(ValueError) as error:
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+    assert "synthetic-marker" not in str(error.value)
