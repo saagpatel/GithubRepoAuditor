@@ -26,6 +26,8 @@ def make_unsafe(path, victim, kind):
     elif kind == "hardlink":
         os.link(victim, path)
     elif kind == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("Platform has no filesystem FIFOs")
         os.mkfifo(path)
     elif kind == "directory":
         path.mkdir()
@@ -73,11 +75,13 @@ def test_missing_and_regular_outputs(tmp_path):
     validate_output_file(path)
     with open_output_file(path) as output:
         output.write(b"long contents")
-    path.chmod(0o640)
+    if os.name == "posix":
+        path.chmod(0o640)
+    original_mode = stat.S_IMODE(path.stat().st_mode)
     with open_output_file(path) as output:
         output.write(b"short")
     assert path.read_bytes() == b"short"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert stat.S_IMODE(path.stat().st_mode) == original_mode
     with open_existing_output_file(path) as source:
         assert source.read() == b"short"
 
@@ -87,9 +91,10 @@ def test_linked_parent_is_rejected(tmp_path):
     real.mkdir()
     link = tmp_path / "link"
     link.symlink_to(real, target_is_directory=True)
-    with pytest.raises(OSError):
+    error = ValueError if os.name == "nt" else OSError
+    with pytest.raises(error):
         validate_output_file(link / "new")
-    with pytest.raises(OSError), open_output_file(link / "new"):
+    with pytest.raises(error), open_output_file(link / "new"):
         pytest.fail("linked directory opened")
     assert not (real / "new").exists()
 
@@ -181,6 +186,7 @@ def test_invalid_index_preserved_before_archive_write(tmp_path, contents):
     assert archive.read_text() == "old archive"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX archive permission bits")
 def test_archive_creates_restricted_files_and_preserves_existing_modes(tmp_path):
     source = tmp_path / "audit-report-test.json"
     source.write_text('{"repos_audited": 2}')
@@ -216,6 +222,9 @@ def test_windows_ordinary_fallback_checks_links_and_supports_archive(
     assert json.loads(source.read_text())["repos_audited"] == 2
 
 
+@pytest.mark.skipif(
+    not hasattr(os, "mkfifo"), reason="Platform has no filesystem FIFOs"
+)
 def test_nonregular_report_input_does_not_create_archive(tmp_path):
     source = tmp_path / "audit-report-test.json"
     os.mkfifo(source)
