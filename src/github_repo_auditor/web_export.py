@@ -941,19 +941,18 @@ def _combined_open_alerts(alerts: object, coverage: dict) -> str:
         return "Unknown"
     # Historic snapshots may explicitly document incomplete GitHub coverage
     # even when their aggregate fields contain numeric placeholders.
-    if "github" in coverage:
-        github = coverage["github"]
-        if not isinstance(github, dict):
-            return "Unknown"
-        available = github.get("available_repos")
-        total = github.get("total_repos")
-        if (
-            not _is_count(available)
-            or not _is_count(total)
-            or not total
-            or available != total
-        ):
-            return "Unknown"
+    github = coverage.get("github")
+    if not isinstance(github, dict):
+        return "Unknown"
+    available = github.get("available_repos")
+    total = github.get("total_repos")
+    if (
+        not _is_count(available)
+        or not _is_count(total)
+        or not total
+        or available != total
+    ):
+        return "Unknown"
     return _display_count(alerts.get("code_scanning"), alerts.get("secret_scanning"))
 
 

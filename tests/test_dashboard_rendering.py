@@ -21,7 +21,16 @@ def test_dashboard_displays_only_verified_numeric_alert_totals():
     from github_repo_auditor.web_export import _security_overview_section
 
     def render(alerts):
-        return _security_overview_section({"security_posture": {"open_alerts": alerts}})
+        return _security_overview_section(
+            {
+                "security_posture": {
+                    "open_alerts": alerts,
+                    "provider_coverage": {
+                        "github": {"available_repos": 1, "total_repos": 1}
+                    },
+                }
+            }
+        )
 
     assert 'class="lens-score">5</div>' in render(
         {"code_scanning": 2, "secret_scanning": 3}

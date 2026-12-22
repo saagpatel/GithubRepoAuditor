@@ -48,3 +48,16 @@ def test_unique_short_name_remains_supported():
     data["audits"].pop()
     cards = build_weekly_review_pack(data)["repo_briefings"]
     assert [card["repo"] for card in cards] == ["service"]
+
+
+def test_weekly_queue_and_change_inputs_use_the_selected_owner():
+    data = report()
+    data["operator_queue"][1]["repo"] = "Beta/Service"
+    cards = build_weekly_review_pack(data)["repo_briefings"]
+    assert cards[0]["what_changed_line"] == "Current run Beta only"
+    assert data["operator_queue"][1]["repo"] == "Beta/Service"
+    data["audits"].pop(0)
+    data["operator_queue"].pop(0)
+    card = build_weekly_review_pack(data)["repo_briefings"][0]
+    assert card["repo"] == "service"
+    assert card["what_changed_line"] == "Current run Beta only"

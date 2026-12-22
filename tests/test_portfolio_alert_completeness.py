@@ -78,3 +78,9 @@ def test_no_numeric_placeholder_for_unavailable_provider(github):
     posture["open_alerts"] = {"code_scanning": 0, "secret_scanning": 0}
     html = _security_overview_section({"security_posture": posture})
     assert 'Open Alerts</div>\n          <div class="lens-score">Unknown</div>' in html
+
+
+def test_old_totals_without_coverage_cannot_claim_verified_zero():
+    posture = {"open_alerts": {"code_scanning": 0, "secret_scanning": 0}}
+    html = _security_overview_section({"security_posture": posture})
+    assert 'Open Alerts</div>\n          <div class="lens-score">Unknown</div>' in html

@@ -1103,6 +1103,34 @@ def build_weekly_review_pack(
         for alias in {short.casefold(), full.casefold()} - {""}:
             aliases.setdefault(alias, []).append(index)
 
+    def canonical_ref(item: Any, primary: str, fallback: str) -> dict:
+        row = _mapping(item)
+        raw = row.get(primary) or row.get(fallback) or ""
+        matches = aliases.get(str(raw).strip().casefold(), [])
+        if len(matches) != 1:
+            return {}
+        return {**row, primary: identities[matches[0]]}
+
+    # Align the references consumed by briefing helpers with the identity
+    # used for selection. Keep the original report and its queues intact.
+    briefing_data = {
+        **data,
+        "operator_queue": [
+            canonical_ref(row, "repo", "repo_name") for row in operator_queue
+        ],
+        "review_targets": [
+            canonical_ref(row, "repo", "repo_name")
+            for row in data.get("review_targets") or []
+        ],
+    }
+    briefing_diff = dict(diff_data or {})
+    for section in ("repo_changes", "tier_changes", "score_changes"):
+        if section in briefing_diff:
+            briefing_diff[section] = [
+                canonical_ref(row, "name", "repo")
+                for row in briefing_diff[section] or []
+            ]
+
     selected: list[int] = []
     for item in operator_queue:
         repo = _mapping(item).get("repo") or _mapping(item).get("repo_name") or ""
@@ -1123,8 +1151,8 @@ def build_weekly_review_pack(
     repo_briefings = [
         build_repo_briefing(
             audits[index],
-            data,
-            diff_data,
+            briefing_data,
+            briefing_diff or None,
             repo_identity=identities[index],
         )
         for index in selected[:repo_limit]
