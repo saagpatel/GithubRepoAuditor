@@ -14,9 +14,7 @@ from github_repo_auditor import (
     excel_export,
     excel_initiative_tracker_helpers,
 )
-from github_repo_auditor.checkpoint_workbook import render_checkpoint_workbook
 from github_repo_auditor.checkpoint_outputs import CHECKPOINT_SCOPE_NOTICE
-from github_repo_auditor.excel_export import export_excel
 
 
 def report():
@@ -54,7 +52,7 @@ def test_checkpoint_uses_exact_report_without_file_access(monkeypatch):
         patch.setattr(worksheet_writer, "create_temporary_file", forbidden)
         patch.setattr(excel_initiative_tracker_helpers, "load_initiatives", forbidden)
         patch.setattr(excel_export, "load_trend_data", forbidden)
-        content = render_checkpoint_workbook(payload)
+        content = checkpoint_workbook.render_checkpoint_workbook(payload)
 
     workbook = load_workbook(io.BytesIO(content))
     try:
@@ -73,8 +71,10 @@ def test_checkpoint_matches_standard_export_without_supplemental_data(
     source = tmp_path / "report.json"
     payload = json.dumps(report()).encode("utf-8")
     source.write_bytes(payload)
-    ordinary = export_excel(source, tmp_path / "ordinary.xlsx", truth_dir=tmp_path)
-    checkpoint = render_checkpoint_workbook(payload)
+    ordinary = excel_export.export_excel(
+        source, tmp_path / "ordinary.xlsx", truth_dir=tmp_path
+    )
+    checkpoint = checkpoint_workbook.render_checkpoint_workbook(payload)
     expected = load_workbook(ordinary)
     actual = load_workbook(io.BytesIO(checkpoint))
     try:
@@ -101,7 +101,7 @@ def test_checkpoint_rejects_oversized_workbook(monkeypatch):
         lambda populate: b"x" * (len(payload) + 1),
     )
     with pytest.raises(ValueError, match="workbook exceeds"):
-        render_checkpoint_workbook(payload)
+        checkpoint_workbook.render_checkpoint_workbook(payload)
 
 
 @pytest.mark.parametrize(
@@ -121,13 +121,15 @@ def test_checkpoint_rejects_oversized_workbook(monkeypatch):
 )
 def test_checkpoint_rejects_unsupported_or_ambiguous_input(payload):
     with pytest.raises(ValueError):
-        render_checkpoint_workbook(payload)
+        checkpoint_workbook.render_checkpoint_workbook(payload)
 
 
 def test_scope_notice_precedes_long_dashboard_narrative(monkeypatch):
     narrative = "Review the remaining project findings and coverage gaps. " * 12
     monkeypatch.setattr(excel_export, "_generate_narrative", lambda *_: narrative)
-    data = render_checkpoint_workbook(json.dumps(report()).encode("utf-8"))
+    data = checkpoint_workbook.render_checkpoint_workbook(
+        json.dumps(report()).encode("utf-8")
+    )
     workbook = load_workbook(io.BytesIO(data))
     try:
         sheet = workbook["Dashboard"]
@@ -182,4 +184,4 @@ def test_rejects_enriched_workbook_input_before_rendering(
 
     monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
     with pytest.raises(ValueError, match="supplemental"):
-        render_checkpoint_workbook(json.dumps(data).encode("utf-8"))
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode("utf-8"))

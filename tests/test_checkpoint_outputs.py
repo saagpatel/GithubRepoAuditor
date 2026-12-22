@@ -5,13 +5,9 @@ from io import BytesIO
 import pytest
 from openpyxl import load_workbook
 
-from github_repo_auditor.checkpoint_outputs import (
-    CHECKPOINT_SCOPE_NOTICE,
-    prepare_checkpoint_outputs,
-)
+from github_repo_auditor import checkpoint_outputs, reporter
 from github_repo_auditor.checkpoint_workbook import render_checkpoint_workbook
 from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
-from github_repo_auditor import reporter
 
 
 @pytest.fixture
@@ -57,7 +53,7 @@ def report():
 
 
 def test_prepared_outputs_match_ordinary_renderers(report, tmp_path):
-    prepared = prepare_checkpoint_outputs(report)
+    prepared = checkpoint_outputs.prepare_checkpoint_outputs(report)
     paths = [
         reporter.write_json_report(report, tmp_path),
         reporter.write_markdown_report(report, tmp_path),
@@ -81,7 +77,9 @@ def test_prepared_outputs_match_ordinary_renderers(report, tmp_path):
         elif path.suffix == ".md":
             assert (
                 prepared[path.name].replace(
-                    f"\n> {CHECKPOINT_SCOPE_NOTICE}\n".encode(), b"", 1
+                    f"\n> {checkpoint_outputs.CHECKPOINT_SCOPE_NOTICE}\n".encode(),
+                    b"",
+                    1,
                 )
                 == path.read_bytes()
             )
@@ -111,21 +109,21 @@ def test_preparation_never_reads_risk_snapshot(report, monkeypatch):
         raise AssertionError("unexpected filesystem lookup")
 
     monkeypatch.setattr(reporter, "build_risk_lookup", forbidden)
-    prepare_checkpoint_outputs(report)
+    checkpoint_outputs.prepare_checkpoint_outputs(report)
 
 
 @pytest.mark.parametrize("username", ["../escape", "a/b", r"a\b", ".", "a\n"])
 def test_rejects_unsafe_names(report, username):
     report.username = username
     with pytest.raises(ValueError, match="username"):
-        prepare_checkpoint_outputs(report)
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), "\ud800", {1: "bad"}])
 def test_rejects_invalid_json(report, bad):
     report.baseline_context = {"value": bad}
     with pytest.raises((ValueError, UnicodeError)):
-        prepare_checkpoint_outputs(report)
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
 
 
 @pytest.mark.parametrize(
@@ -139,14 +137,14 @@ def test_rejects_invalid_json(report, bad):
 def test_rejects_credentials_without_disclosing(report, value):
     report.baseline_context = {"value": value}
     with pytest.raises(ValueError, match="credential") as exc:
-        prepare_checkpoint_outputs(report)
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
     assert value not in str(exc.value)
 
 
 @pytest.mark.parametrize("field", ["diff_data", "risk_lookup"])
 def test_rejects_supplemental_inputs(report, field):
     with pytest.raises(ValueError, match="supplemental"):
-        prepare_checkpoint_outputs(report, **{field: {}})
+        checkpoint_outputs.prepare_checkpoint_outputs(report, **{field: {}})
 
 
 def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypatch):
@@ -165,7 +163,7 @@ def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypa
     ]
     for path in files:
         path.write_text('{"version": 1}', encoding="utf-8")
-    first = prepare_checkpoint_outputs(report)
+    first = checkpoint_outputs.prepare_checkpoint_outputs(report)
     name = next(
         name
         for name in first
@@ -174,14 +172,17 @@ def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypa
     first_workbook = render_checkpoint_workbook(first[name])
     for path in files:
         path.write_text('{"version": 2}', encoding="utf-8")
-    second = prepare_checkpoint_outputs(report)
+    second = checkpoint_outputs.prepare_checkpoint_outputs(report)
     assert first == second
     second_workbook = render_checkpoint_workbook(second[name])
     books = [
         load_workbook(BytesIO(content)) for content in (first_workbook, second_workbook)
     ]
     try:
-        assert CHECKPOINT_SCOPE_NOTICE in books[0]["Dashboard"]["A3"].value
+        assert (
+            checkpoint_outputs.CHECKPOINT_SCOPE_NOTICE
+            in books[0]["Dashboard"]["A3"].value
+        )
         for sheet in books[0].sheetnames:
             assert list(books[0][sheet].values) == list(books[1][sheet].values), sheet
     finally:
@@ -202,7 +203,7 @@ def test_accepts_clean_report_from_audits(report):
     clean.generated_at = report.generated_at
     clean.watch_state = {"chosen_mode": "full"}
     clean.audits[0].security_posture = {"label": "observed"}
-    outputs = prepare_checkpoint_outputs(clean)
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(clean)
     data = json.loads(outputs["audit-report-owner-2026-12-15.json"])
     assert data["watch_state"] == clean.watch_state
     assert data["baseline_context"] == clean.baseline_context
@@ -237,27 +238,23 @@ def test_accepts_clean_report_from_audits(report):
     ],
 )
 def test_rejects_enriched_report_before_rendering(report, monkeypatch, field, value):
-    import github_repo_auditor.checkpoint_outputs as outputs
-
     def forbidden(*args, **kwargs):
         pytest.fail("enriched report reached rendering")
 
     setattr(report, field, value)
-    monkeypatch.setattr(outputs, "render_markdown_report", forbidden)
+    monkeypatch.setattr(checkpoint_outputs, "render_markdown_report", forbidden)
     with pytest.raises(ValueError, match="supplemental"):
-        prepare_checkpoint_outputs(report)
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
 
 
 @pytest.mark.parametrize("field", ["portfolio_catalog", "scorecard"])
 def test_rejects_per_audit_enrichment(report, field):
     setattr(report.audits[0], field, {"source": "local"})
     with pytest.raises(ValueError, match="supplemental"):
-        prepare_checkpoint_outputs(report)
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
 
 
 def test_rejects_enriched_raw_metadata_before_labeling(report, monkeypatch):
-    from github_repo_auditor import checkpoint_outputs
-
     raw_metadata_data = checkpoint_outputs.raw_metadata_data
 
     def enriched_raw_metadata(source):
@@ -267,10 +264,10 @@ def test_rejects_enriched_raw_metadata_before_labeling(report, monkeypatch):
 
     monkeypatch.setattr(checkpoint_outputs, "raw_metadata_data", enriched_raw_metadata)
     with pytest.raises(ValueError, match="supplemental"):
-        prepare_checkpoint_outputs(report)
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
 
 
 def test_rejects_external_scorecard_evidence(report):
     report.audits[0].ossf_scorecard = {"score": 9}
     with pytest.raises(ValueError, match="supplemental"):
-        prepare_checkpoint_outputs(report)
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
