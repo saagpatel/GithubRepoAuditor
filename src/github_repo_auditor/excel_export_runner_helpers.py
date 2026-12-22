@@ -191,6 +191,27 @@ def build_excel_workbook(
     )
 
 
+class WorkbookSelectorError(ValueError):
+    """The report cannot be represented by the workbook's short selectors."""
+
+
+def _require_unique_workbook_repo_names(data: dict[str, Any]) -> None:
+    """Reject ambiguous short names used by workbook formulas and selectors."""
+    names: set[str] = set()
+    for audit in data.get("audits", []):
+        name = (audit.get("metadata") or {}).get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise WorkbookSelectorError(
+                "Repository selector requires a nonempty short name."
+            )
+        key = name.casefold()
+        if key in names:
+            raise WorkbookSelectorError(
+                "Repository identities have an ambiguous short name."
+            )
+        names.add(key)
+
+
 def export_excel_workbook(
     report_path: Path,
     output_path: Path,
@@ -215,6 +236,7 @@ def export_excel_workbook(
     reckoning_overlay: ReckoningOverlay | None = None,
 ) -> Path:
     data = json.loads(report_path.read_text())
+    _require_unique_workbook_repo_names(data)
 
     portfolio_truth = None
     if reckoning_overlay is not None:
