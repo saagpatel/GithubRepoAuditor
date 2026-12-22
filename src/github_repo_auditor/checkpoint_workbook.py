@@ -15,9 +15,6 @@ from github_repo_auditor.checkpoint_outputs import (
 from github_repo_auditor.excel_export import (
     _build_excel_workbook,
 )
-from github_repo_auditor.excel_export_runner_helpers import (
-    _require_unique_workbook_repo_names,
-)
 from github_repo_auditor.excel_formula_safety import track_workbook_formulas
 from github_repo_auditor.excel_memory_writer import render_private_workbook
 
@@ -71,7 +68,6 @@ def render_checkpoint_workbook(report_json: bytes) -> bytes:
     if not all(isinstance(audit.get("metadata"), dict) for audit in report["audits"]):
         raise ValueError("Checkpoint audit metadata must be an object.")
     require_checkpoint_report_scope(report)
-    _require_unique_workbook_repo_names(report)
 
     def populate(workbook):
         with track_workbook_formulas(workbook):

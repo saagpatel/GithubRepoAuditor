@@ -185,3 +185,55 @@ def test_rejects_enriched_workbook_input_before_rendering(
     monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
     with pytest.raises(ValueError, match="supplemental"):
         checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("diff_data", {"average_score_delta": 0.417}),
+        ("score_history", {"service": [0.1, 0.8]}),
+        ("campaign_actions", [{"name": "prior"}]),
+        ("unknown_overlay", {"value": 1}),
+        ("run_mode", "targeted"),
+        ("run_mode", "incremental"),
+        ("run_mode", None),
+        ("watch_state", {"chosen_mode": "incremental"}),
+        ("watch_state", {"watch_enabled": True, "chosen_mode": "full"}),
+        ("watch_state", {"requested_strategy": "adaptive"}),
+        ("watch_state", {"reason": "manual-incremental-run"}),
+        ("watch_state", {"reason_summary": "This was a manual targeted rerun."}),
+        ("watch_state", {"full_refresh_due": True}),
+        ("watch_state", []),
+        ("operator_queue", {}),
+    ],
+)
+def test_rejects_embedded_comparisons_modes_and_malformed_fields(
+    field, value, monkeypatch
+):
+    data = report()
+    data[field] = value
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unsupported report reached workbook rendering")
+
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
+    with pytest.raises(ValueError):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode("utf-8"))
+
+
+@pytest.mark.parametrize("location", ["audit", "metadata"])
+def test_rejects_unknown_nested_report_fields(location):
+    data = report()
+    target = data["audits"][0]
+    if location == "metadata":
+        target = target["metadata"]
+    target["unexpected_enrichment"] = {"prior": True}
+    with pytest.raises(ValueError, match="unsupported"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode("utf-8"))
+
+
+def test_rejects_selector_changed_by_sanitization():
+    data = report()
+    data["audits"][0]["metadata"]["name"] = "ser\x01vice"
+    with pytest.raises(ValueError, match="identity"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode("utf-8"))

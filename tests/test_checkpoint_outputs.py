@@ -271,3 +271,58 @@ def test_rejects_external_scorecard_evidence(report):
     report.audits[0].ossf_scorecard = {"score": 9}
     with pytest.raises(ValueError, match="supplemental"):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize(
+    "mode,watch",
+    [
+        ("targeted", {}),
+        ("incremental", {}),
+        ("full", {"chosen_mode": "incremental"}),
+        ("full", {"watch_enabled": True, "chosen_mode": "full"}),
+        ("full", {"requested_strategy": "adaptive"}),
+        ("full", {"reason": "manual-incremental-run"}),
+        ("full", {"reason_summary": "This was a manual targeted rerun."}),
+        ("full", {"full_refresh_due": True}),
+        ("full", {"next_recommended_run_mode": "incremental"}),
+        ("full", []),
+    ],
+)
+def test_rejects_nonfull_or_watch_reports(report, mode, watch):
+    report.run_mode = mode
+    report.watch_state = watch
+    with pytest.raises(ValueError, match="full|watch|supplemental"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_rejects_credential_created_by_json_sanitization(report):
+    from github_repo_auditor.cache import contains_sensitive_data
+
+    value = "token\x01=synthetic-marker"
+    assert not contains_sensitive_data(value)
+    report.baseline_context = {"value": value}
+    with pytest.raises(ValueError, match="credential") as exc:
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert "synthetic-marker" not in str(exc.value)
+
+
+def test_rejects_ambiguous_short_names_before_fingerprinting(report, monkeypatch):
+    from copy import deepcopy
+
+    other = deepcopy(report.audits[0])
+    other.metadata.name = "Example"
+    other.metadata.full_name = "second/Example"
+    report.audits.append(other)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ambiguous selector reached fingerprinting")
+
+    monkeypatch.setattr(checkpoint_outputs, "_fingerprints", forbidden)
+    with pytest.raises(ValueError, match="ambiguous"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_rejects_selector_changed_by_sanitization(report):
+    report.audits[0].metadata.name = "exam\x01ple"
+    with pytest.raises(ValueError, match="identity"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
