@@ -597,6 +597,7 @@ def build_operator_snapshot(
         report_data.get("username", ""),
         limit=HISTORY_WINDOW_RUNS - 1,
     )
+
     def preflight_count(key: str) -> int | None:
         value = preflight.get(key)
         return value if type(value) is int and value >= 0 else None
