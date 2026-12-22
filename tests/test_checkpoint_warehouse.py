@@ -404,3 +404,81 @@ def test_checks_nested_security_evidence_and_provider_keys(report_data, report_p
     posture["recommendations"].append({"key": "review", "title": "Other"})
     with pytest.raises(ValueError, match="without data loss"):
         prepare_checkpoint_warehouse(report_data, report_path)
+
+
+@pytest.mark.parametrize("member", ["absent-repo", {"name": "One"}])
+def test_rejects_collection_members_outside_audits(report_data, report_path, member):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    report_data["collections"] = {"showcase": {"repos": [member]}}
+    with pytest.raises(ValueError, match="foreign repository"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+    with pytest.raises(ValueError, match="foreign repository"):
+        verify_checkpoint_warehouse(data, report_data, report_path)
+
+
+def test_rejects_noncheckpoint_slug(report_data, report_path):
+    report_data["audits"][0]["metadata"].update(
+        name="test+repo", full_name="owner/test+repo"
+    )
+    with pytest.raises(ValueError, match="repository identity"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+
+
+def test_uses_final_publisher_json_size(report_data, report_path, monkeypatch):
+    from github_repo_auditor import checkpoint_codec
+    from github_repo_auditor.checkpoint_outputs import _json_bytes
+
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    report_data["audits"][0]["metadata"]["description"] = "é" * 5000
+    compact_size = len(checkpoint_codec.encode_json(report_data))
+    final_size = len(_json_bytes(report_data))
+    assert compact_size < final_size
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", compact_size + 1)
+    with pytest.raises(ValueError, match="byte limit"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+    with pytest.raises(ValueError, match="byte limit"):
+        verify_checkpoint_warehouse(data, report_data, report_path)
+
+
+def test_bounds_database_before_serializing_expanded_rows(
+    report_data, report_path, monkeypatch
+):
+    from github_repo_auditor import checkpoint_warehouse as warehouse
+
+    initial = prepare_checkpoint_warehouse(report_data, report_path)
+    monkeypatch.setattr(warehouse, "MAX_CHECKPOINT_BYTES", len(initial) + 4096)
+    report_data["collections"] = {
+        f"group-{i}": {"description": "x" * 16000, "repos": ["one", "two"]}
+        for i in range(20)
+    }
+    connect = sqlite3.connect
+
+    class NoSerialize(sqlite3.Connection):
+        def serialize(self, *args, **kwargs):
+            pytest.fail("oversized database reached serialization")
+
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: connect(*a, factory=NoSerialize, **kw)
+    )
+    with pytest.raises(ValueError, match="without data loss"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+
+
+def test_rejects_matching_live_rows_with_retained_free_pages(report_data, report_path):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    assert prepare_checkpoint_warehouse(report_data, report_path) == data
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.deserialize(data)
+        conn.execute("PRAGMA secure_delete=OFF")
+        conn.execute("CREATE TABLE discarded (value TEXT)")
+        conn.execute("INSERT INTO discarded VALUES (?)", ("synthetic residue" * 5000,))
+        conn.execute("DROP TABLE discarded")
+        conn.commit()
+        changed = conn.serialize()
+        assert changed != data
+        assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
+    finally:
+        conn.close()
+    with pytest.raises(ValueError, match="bytes do not match"):
+        verify_checkpoint_warehouse(changed, report_data, report_path)

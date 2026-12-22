@@ -7,13 +7,17 @@ existing warehouse is opened, modified, or used as a source here.
 from __future__ import annotations
 
 import math
-from collections import Counter
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from github_repo_auditor.checkpoint_codec import MAX_CHECKPOINT_BYTES, encode_json
+from github_repo_auditor.checkpoint_codec import (
+    MAX_CHECKPOINT_BYTES,
+    encode_json,
+    qualified_identity,
+)
 from github_repo_auditor.checkpoint_outputs import (
+    _json_bytes,
     require_checkpoint_report_scope,
     validate_finalized_checkpoint_report,
 )
@@ -22,7 +26,7 @@ from github_repo_auditor.report_state import report_from_dict
 from github_repo_auditor.warehouse import _ensure_schema, _insert_run
 
 
-def _validate_report(report_data: dict, report_path: Path) -> None:
+def _validate_report(report_data: dict, report_path: Path) -> dict:
     if type(report_data) is not dict or not isinstance(report_path, Path):
         raise ValueError("Invalid checkpoint warehouse input.")
     # Bound expanded JSON before passing caller-owned data to the SQLite writer.
@@ -30,7 +34,10 @@ def _validate_report(report_data: dict, report_path: Path) -> None:
     require_checkpoint_credential_free(report_data)
     require_checkpoint_credential_free(str(report_path))
     require_checkpoint_report_scope(report_data)
-    validate_finalized_checkpoint_report(encoded)
+    # Use the publisher's exact indented, ASCII-escaped representation.
+    finalized = validate_finalized_checkpoint_report(_json_bytes(report_data))
+    if encode_json(finalized) != encoded:
+        raise ValueError("Checkpoint warehouse report requires sanitized JSON.")
     username = report_data.get("username")
     timestamp = report_data.get("generated_at")
     if (
@@ -73,17 +80,8 @@ def _validate_report(report_data: dict, report_path: Path) -> None:
             raise ValueError("Invalid checkpoint warehouse repository.")
         metadata = audit["metadata"]
         name, full = metadata.get("name"), metadata.get("full_name")
-        if (
-            type(name) is not str
-            or type(full) is not str
-            or not name
-            or any(c.isspace() for c in full)
-            or len(parts := full.split("/")) != 2
-            or not all(parts)
-            or parts[1].casefold() != name.casefold()
-            or full.casefold() in folded_full
-            or name.casefold() in folded_short
-        ):
+        identity = qualified_identity(name, full)
+        if identity in folded_full or name.casefold() in folded_short:
             raise ValueError("Invalid or ambiguous checkpoint warehouse repository.")
         score, interest = audit.get("overall_score"), audit.get("interest_score")
         if any(
@@ -96,27 +94,26 @@ def _validate_report(report_data: dict, report_path: Path) -> None:
             for k in ("completeness_tier", "interest_tier", "grade", "interest_grade")
         ):
             raise ValueError("Invalid checkpoint warehouse grades.")
-        folded_full.add(full.casefold())
+        folded_full.add(identity)
         folded_short.add(name.casefold())
 
-
-def _quoted(identifier: str) -> str:
-    return '"' + identifier.replace('"', '""') + '"'
-
-
-def _schema(conn: sqlite3.Connection) -> list[tuple]:
-    return conn.execute(
-        "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name"
-    ).fetchall()
-
-
-def _reference_schema() -> list[tuple]:
-    conn = sqlite3.connect(":memory:")
-    try:
-        _ensure_schema(conn)
-        return _schema(conn)
-    finally:
-        conn.close()
+    collections = finalized.get("collections", {})
+    if type(collections) is not dict:
+        raise ValueError("Invalid checkpoint warehouse collections.")
+    names = {audit["metadata"]["name"] for audit in finalized["audits"]}
+    for collection in collections.values():
+        if (
+            type(collection) is not dict
+            or type(collection.get("repos", [])) is not list
+        ):
+            raise ValueError("Invalid checkpoint warehouse collection.")
+        for member in collection.get("repos", []):
+            name = member.get("name") if type(member) is dict else member
+            if type(name) is not str or name not in names:
+                raise ValueError(
+                    "Checkpoint warehouse collection contains a foreign repository."
+                )
+    return finalized
 
 
 def _build_reference(report_data: dict, report_path: Path) -> bytes:
@@ -128,16 +125,27 @@ def _build_reference(report_data: dict, report_path: Path) -> bytes:
     conn = sqlite3.connect(":memory:")
     try:
         conn.execute("PRAGMA temp_store=MEMORY")
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        pages = MAX_CHECKPOINT_BYTES // page_size
+        if pages < 1:
+            raise ValueError("Checkpoint warehouse exceeds the byte limit.")
+        conn.execute(f"PRAGMA max_page_count={pages}")
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_CHECKPOINT_BYTES)
         conn.execute("PRAGMA journal_mode=MEMORY")
         conn.execute("PRAGMA recursive_triggers=ON")
         _ensure_schema(conn)
-        # REPLACE deletes a conflicting row. SQLite fires these temporary
-        # triggers for that deletion with recursive_triggers enabled.
-        tables = [name for kind, name, _, _ in _schema(conn) if kind == "table"]
+        # REPLACE deletes a conflicting row. Reject it before any data is lost.
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+            )
+        ]
         for index, name in enumerate(tables):
+            quoted = '"' + name.replace('"', '""') + '"'
             conn.execute(
                 f"CREATE TEMP TRIGGER guard_replace_{index} BEFORE DELETE ON "
-                f"main.{_quoted(name)} BEGIN "
+                f"main.{quoted} BEGIN "
                 "SELECT RAISE(ABORT, 'Duplicate checkpoint warehouse key'); END"
             )
         _insert_run(conn, report, str(report_path))
@@ -154,44 +162,19 @@ def _build_reference(report_data: dict, report_path: Path) -> bytes:
 def verify_checkpoint_warehouse(
     data: bytes, report_data: dict, report_path: Path
 ) -> None:
-    """Compare the complete schema and every persisted row to the report."""
-    _validate_report(report_data, report_path)
+    """Accept only the exact clean bytes produced from this finalized report."""
+    finalized = _validate_report(report_data, report_path)
     if type(data) is not bytes or not 0 < len(data) <= MAX_CHECKPOINT_BYTES:
         raise ValueError("Invalid checkpoint warehouse bytes.")
-    schema = _reference_schema()
-    reference = _build_reference(report_data, report_path)
-    if len(reference) > MAX_CHECKPOINT_BYTES:
-        raise ValueError("Checkpoint warehouse exceeds the byte limit.")
-    actual_conn = sqlite3.connect(":memory:")
-    reference_conn = sqlite3.connect(":memory:")
-    try:
-        for conn, payload in ((actual_conn, data), (reference_conn, reference)):
-            conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA trusted_schema=OFF")
-            conn.deserialize(payload)
-            conn.execute("PRAGMA query_only=ON")
-            if _schema(conn) != schema:
-                raise ValueError("Unexpected checkpoint warehouse schema.")
-            if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                raise ValueError("Invalid checkpoint warehouse integrity.")
-        for kind, name, _, _ in schema:
-            if kind != "table":
-                continue
-            query = f"SELECT * FROM {_quoted(name)}"
-            if Counter(actual_conn.execute(query)) != Counter(
-                reference_conn.execute(query)
-            ):
-                raise ValueError("Checkpoint warehouse rows do not match the report.")
-    except (sqlite3.Error, KeyError, TypeError, OverflowError) as exc:
-        raise ValueError("Invalid checkpoint warehouse database.") from exc
-    finally:
-        actual_conn.close()
-        reference_conn.close()
+    reference = _build_reference(finalized, report_path)
+    if data != reference:
+        raise ValueError("Checkpoint warehouse bytes do not match the fresh report.")
 
 
 def prepare_checkpoint_warehouse(report_data: dict, report_path: Path) -> bytes:
     """Create a new warehouse for the intended final report, without file I/O."""
-    _validate_report(report_data, report_path)
-    data = _build_reference(report_data, report_path)
-    verify_checkpoint_warehouse(data, report_data, report_path)
+    finalized = _validate_report(report_data, report_path)
+    data = _build_reference(finalized, report_path)
+    if len(data) > MAX_CHECKPOINT_BYTES:
+        raise ValueError("Checkpoint warehouse exceeds the byte limit.")
     return data
