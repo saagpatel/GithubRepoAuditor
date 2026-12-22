@@ -223,7 +223,7 @@ class _CheckpointDirectory:
 
     def verify(self) -> None:
         _require_checkpoint_worker()
-        if not self._locked:
+        if self._disposal_uncertain or not self._locked:
             raise OSError(
                 "Checkpoint directory is closed or belongs to another writer."
             )
@@ -287,7 +287,8 @@ class _CheckpointDirectory:
                         acquisition.close()
                         self._locked = True
                         try:
-                            self.verify()
+                            _require_checkpoint_worker()
+                            self._verify_candidate()
                             yield self
                             # Session teardown revokes user access first. Check the
                             # binding internally while the run lock is still held.
@@ -305,13 +306,23 @@ class _CheckpointDirectory:
             self._owner = _owner()
             context = self._open()
             self._context = context
+        # An interrupt can arrive after the generator yields a locked
+        # directory but before __enter__ returns. Keep the context reachable
+        # and deny access until the handoff has definitely completed.
+        self._disposal_uncertain = True
+        _register_directory(self._revoke)
         try:
-            _register_directory(self._revoke)
-            return context.__enter__()
-        except BaseException:
-            self._descriptor = None
-            self._context = None
+            result = context.__enter__()
+        except (OSError, ValueError):
+            # Ordinary validation and contention failures unwind before
+            # admission. A still-live lock is never an ordinary rejection.
+            if not self._locked:
+                self._descriptor = None
+                self._context = None
+                self._disposal_uncertain = False
             raise
+        self._disposal_uncertain = False
+        return result
 
     def _revoke(self):
         # Session cleanup may run outside the task that entered the context.
@@ -329,7 +340,7 @@ class _CheckpointDirectory:
         if self._owner is not None and owner[0] != self._owner[0]:
             # The child must leave the parent's shared flock and fd untouched.
             return False
-        if self._owner != owner or self._context is None:
+        if self._disposal_uncertain or self._owner != owner or self._context is None:
             raise OSError("Checkpoint directory belongs to another writer.")
         return self._close(exc_type, exc_value, traceback)
 

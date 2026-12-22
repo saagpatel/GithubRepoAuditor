@@ -759,6 +759,27 @@ def serve():
         signal.setitimer = interrupt
     for name in ("one", "two"):
         leaked.enter_context(d._open_checkpoint_directory(root, name, resume=False))
+    if mode == "entry":
+        target = d._open_checkpoint_directory(root, "other", resume=False)
+        keep = target._open()
+        class InterruptedEntry:
+            def __enter__(self):
+                keep.__enter__()
+                raise KeyboardInterrupt
+        target._open = InterruptedEntry
+        try:
+            target.__enter__()
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("interruption lost")
+        try:
+            target.verify()
+        except OSError:
+            pass
+        else:
+            raise AssertionError("access after interrupted entry")
+        leaked.callback(lambda: keep)
     if mode == "registration":
         # All closers must already belong to the worker before serve returns.
         def too_late(*args, **kwargs):
@@ -797,7 +818,7 @@ except ValueError as exc:
 except KeyboardInterrupt:
     assert mode in ("interrupt", "setup", "before_setup")
 else:
-    assert mode in ("create", "return", "resume", "registration")
+    assert mode in ("create", "return", "resume", "registration", "entry")
 assert not any(signal.getitimer(signal.ITIMER_REAL))
 assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
 assert mask(signal.SIG_BLOCK, set()) == initial_mask
@@ -829,6 +850,7 @@ if mode != "resume":
         "armed",
         "setup",
         "before_setup",
+        "entry",
         "explicit_close",
     ],
 )
@@ -863,8 +885,20 @@ def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
                 "rebound",
                 "dispose",
                 "armed",
+                "entry",
                 "explicit_close",
             }
+            if mode == "entry":
+                assert select.select([process.stdout], [], [], 10)[0]
+                if process.stdout.readline().strip() == "spent":
+                    fd = os.open(
+                        tmp_path / "checkpoint-other", os.O_RDONLY | os.O_DIRECTORY
+                    )
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
+                    pytest.fail("uncertain acquisition returned to caller")
             if failed_closed:
                 assert process.wait(timeout=10) == 74
             else:
@@ -875,7 +909,7 @@ def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
             ]
             if mode in ("setup", "before_setup"):
                 names = []
-            if mode == "explicit_close":
+            if mode in ("entry", "explicit_close"):
                 names.append("checkpoint-other")
             for name in names:
                 fd = os.open(tmp_path / name, os.O_RDONLY | os.O_DIRECTORY)
