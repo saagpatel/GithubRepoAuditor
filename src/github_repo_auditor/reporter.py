@@ -119,7 +119,11 @@ def public_report_data(report: AuditReport) -> dict:
 
 
 def write_json_report(
-    report: AuditReport, output_dir: Path, selection=None, input_snapshots=()
+    report: AuditReport,
+    output_dir: Path,
+    selection=None,
+    input_snapshots=(),
+    partial_baseline=None,
 ) -> Path:
     """Write the full audit report as JSON."""
     if selection is not None:
@@ -133,6 +137,7 @@ def write_json_report(
             require_new=snapshot is None,
             require_existing=snapshot is not None,
             input_snapshots=input_snapshots,
+            partial_baseline=partial_baseline,
         )
     return _write_report_payload(report, output_dir, serialize_public_report(report))
 
@@ -155,6 +160,7 @@ def _write_report_payload(
     require_existing: bool = False,
     selected_path: Path | None = None,
     input_snapshots=(),
+    partial_baseline=None,
 ) -> Path:
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -166,9 +172,17 @@ def _write_report_payload(
         for source, snapshot in input_snapshots:
             if not same_file_snapshot(source.stat(), snapshot):
                 raise ValueError("Comparison input changed before publication")
+        if partial_baseline is not None:
+            from github_repo_auditor.report_state import validate_partial_baseline
+
+            directory, baseline = partial_baseline
+            validate_partial_baseline(directory, baseline)
 
     check_inputs()
-    held = bool(protected_files or input_snapshots) or expected_file is not None
+    held = (
+        bool(protected_files or input_snapshots or partial_baseline)
+        or expected_file is not None
+    )
     with open_output_file(
         path,
         truncate=not held,
@@ -179,7 +193,18 @@ def _write_report_payload(
             opened = validate_open_output_file(
                 path, stream, protected_files=protected_files
             )
-            check_inputs()
+            if partial_baseline is not None and require_new:
+                # The exclusive new report is visible now, so exclude only
+                # that held destination while checking the original baseline.
+                directory, baseline = partial_baseline
+                from github_repo_auditor.report_state import validate_partial_baseline
+
+                validate_partial_baseline(directory, baseline, created_path=path)
+                for source, snapshot in input_snapshots:
+                    if not same_file_snapshot(source.stat(), snapshot):
+                        raise ValueError("Comparison input changed before publication")
+            else:
+                check_inputs()
             if expected_file is not None and not same_file_snapshot(
                 opened, expected_file
             ):

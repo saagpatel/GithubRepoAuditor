@@ -182,15 +182,37 @@ def report_from_dict(data: dict) -> AuditReport:
     )
 
 
-def load_latest_report(output_dir: Path) -> tuple[Path | None, dict | None]:
-    reports = sorted(
-        output_dir.glob("audit-report-*.json"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
+def latest_audit_report_path(output_dir: Path, *, exclude=None) -> Path | None:
+    reports = (
+        path
+        for path in output_dir.glob("audit-report-*.json")
+        if exclude is None or path.absolute() != exclude.absolute()
     )
-    if not reports:
+    return max(reports, key=lambda path: path.stat().st_mtime, default=None)
+
+
+def validate_partial_baseline(output_dir: Path, snapshot, *, created_path=None) -> None:
+    """Reject a newer report or a changed merge baseline before partial publication."""
+    from github_repo_auditor.output_file_safety import same_file_snapshot
+
+    latest = latest_audit_report_path(output_dir, exclude=created_path)
+    if snapshot is None:
+        if latest is not None:
+            raise ValueError("Latest audit baseline changed before publication")
+        return
+    path, info = snapshot
+    if (
+        latest is None
+        or latest.absolute() != path.absolute()
+        or not same_file_snapshot(latest.lstat(), info)
+    ):
+        raise ValueError("Latest audit baseline changed before publication")
+
+
+def load_latest_report(output_dir: Path) -> tuple[Path | None, dict | None]:
+    latest = latest_audit_report_path(output_dir)
+    if latest is None:
         return None, None
-    latest = reports[0]
     return latest, json.loads(latest.read_text())
 
 

@@ -403,7 +403,7 @@ def test_same_path_baseline_changed_during_enrichment_is_preserved(
     monkeypatch.setattr(run_audit, "_enrich_report_with_operator_state", enrich)
     original = path.read_bytes()
     try:
-        with pytest.raises(ValueError, match="input changed"):
+        with pytest.raises(ValueError, match="input changed|baseline changed"):
             run_audit._write_report_outputs(report, args, tmp_path, diff_source=path)
     except PermissionError:
         if os.name != "nt" or change != "replace":
@@ -655,7 +655,7 @@ def test_partial_audit_preserves_baseline_updated_during_analysis(
         else run_audit._run_incremental_audit
     )
     try:
-        with pytest.raises(ValueError, match="input changed"):
+        with pytest.raises(ValueError, match="input changed|baseline changed"):
             entry(
                 args,
                 None,
@@ -703,7 +703,7 @@ def test_incremental_no_change_preserves_updated_baseline(
 
     monkeypatch.setattr(run_audit, "_enrich_report_with_operator_state", enrich)
     try:
-        with pytest.raises(ValueError, match="input changed"):
+        with pytest.raises(ValueError, match="input changed|baseline changed"):
             run_audit._run_incremental_audit(
                 _make_args(username="testuser", campaign=campaign),
                 None,
@@ -786,3 +786,80 @@ def test_no_comparison_rechecks_baseline_after_serialization(tmp_path, monkeypat
         )
     assert baseline.read_bytes() == b"another completed baseline"
     assert not (tmp_path / "audit-report-example-2026-01-01.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["targeted", "incremental"])
+@pytest.mark.parametrize(
+    "competing", [None, "destination", "older_destination", "other"]
+)
+def test_partial_run_across_dates_preserves_newer_report(
+    tmp_path, monkeypatch, sample_metadata, mode, competing
+):
+    from datetime import timedelta
+
+    from github_repo_auditor.models import RepoAudit
+    from tests.test_cli_hardening import _make_args, _make_report_dict
+
+    run_audit, _, report_written = _isolate_cli(monkeypatch)
+    now = datetime.now(timezone.utc)
+    previous_date = (now - timedelta(days=2)).date().isoformat()
+    intermediate_date = (now - timedelta(days=1)).date().isoformat()
+    current_date = now.date().isoformat()
+    baseline = tmp_path / f"audit-report-testuser-{previous_date}.json"
+    destination = tmp_path / f"audit-report-testuser-{current_date}.json"
+    intermediate = tmp_path / f"audit-report-testuser-{intermediate_date}.json"
+    data = _make_report_dict(sample_metadata)
+    baseline.write_bytes(json.dumps(data).encode("utf-8"))
+    original = baseline.read_bytes()
+    other_report = b"independent completed report"
+
+    def analyze(repos, **kwargs):
+        if competing:
+            target = intermediate if competing == "other" else destination
+            target.write_bytes(other_report)
+            if competing == "older_destination":
+                os.utime(target, (1, 1))
+        return [
+            RepoAudit(
+                metadata=repos[0],
+                analyzer_results=[],
+                overall_score=0.75,
+                completeness_tier="functional",
+            )
+        ]
+
+    monkeypatch.setattr(run_audit, "_analyze_repos", analyze)
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_fingerprints",
+        lambda *_: {sample_metadata.name: {"pushed_at": "old"}},
+    )
+    args = _make_args(username="testuser", repos=[sample_metadata.name])
+    entry = (
+        run_audit._run_targeted_audit
+        if mode == "targeted"
+        else run_audit._run_incremental_audit
+    )
+    expected = ValueError if competing else report_written
+    with pytest.raises(expected):
+        entry(
+            args,
+            None,
+            tmp_path,
+            all_repos=[sample_metadata],
+            errors=[],
+            custom_weights=None,
+            scoring_profile_name="baseline",
+        )
+    assert baseline.read_bytes() == original
+    if competing:
+        assert (
+            intermediate if competing == "other" else destination
+        ).read_bytes() == other_report
+        if competing == "other":
+            assert not destination.exists()
+        assert not list(tmp_path.glob("audit-diff-*"))
+    else:
+        assert (
+            json.loads(destination.read_bytes())["audits"][0]["overall_score"] == 0.75
+        )
+        assert (tmp_path / f"audit-diff-testuser-{current_date}.json").exists()

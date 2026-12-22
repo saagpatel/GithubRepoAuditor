@@ -1169,6 +1169,7 @@ def _write_report_outputs(
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
     baseline_snapshot=None,
+    partial_run: bool = False,
 ) -> dict[str, object]:
     with ExitStack() as input_stack:
         return _write_report_outputs_held(
@@ -1184,6 +1185,7 @@ def _write_report_outputs(
             save_fingerprint_data=save_fingerprint_data,
             diff_source=diff_source,
             baseline_snapshot=baseline_snapshot,
+            partial_run=partial_run,
         )
 
 
@@ -1201,6 +1203,7 @@ def _write_report_outputs_held(
     save_fingerprint_data=True,
     diff_source=None,
     baseline_snapshot=None,
+    partial_run=False,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_report_data, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1231,6 +1234,19 @@ def _write_report_outputs_held(
 
     # Record the selected destination before comparison or enrichment can run.
     report_snapshot = _destination_snapshot(json_path) if write_json else None
+    if partial_run:
+        from github_repo_auditor.report_state import validate_partial_baseline
+
+        validate_partial_baseline(output_dir, baseline_snapshot)
+        if (
+            write_json
+            and report_snapshot is not None
+            and (
+                baseline_snapshot is None
+                or json_path.absolute() != baseline_snapshot[0].absolute()
+            )
+        ):
+            raise ValueError("Partial report destination is not the merge baseline")
     if diff_source is None and write_json:
         diff_source = find_previous(json_path.name)
 
@@ -1302,11 +1318,17 @@ def _write_report_outputs_held(
         if write_json and diff_outputs is not None
         else None
     )
+    if partial_run:
+        validate_partial_baseline(output_dir, baseline_snapshot)
     if diff_outputs is None:
         _check_comparison_inputs(snapshots)
         if write_json:
             json_path = write_json_report(
-                report, output_dir, (json_path, report_snapshot), snapshots
+                report,
+                output_dir,
+                (json_path, report_snapshot),
+                snapshots,
+                (output_dir, baseline_snapshot) if partial_run else None,
             )
     else:
         from github_repo_auditor.output_file_safety import (
@@ -1345,6 +1367,8 @@ def _write_report_outputs_held(
             published_snapshot = None
             if write_json:
                 assert report_payload is not None
+                if partial_run:
+                    validate_partial_baseline(output_dir, baseline_snapshot)
                 report_stream = stack.enter_context(
                     open_output_file(
                         json_path,
@@ -1361,6 +1385,12 @@ def _write_report_outputs_held(
                 ):
                     raise ValueError("Comparison report changed before publication")
                 _check_comparison_handles(paths, inputs, streams, snapshots)
+                if partial_run:
+                    validate_partial_baseline(
+                        output_dir,
+                        baseline_snapshot,
+                        created_path=json_path if report_snapshot is None else None,
+                    )
                 os.ftruncate(report_stream.fileno(), 0)
                 report_stream.write(report_payload)
                 report_stream.flush()
@@ -1373,11 +1403,27 @@ def _write_report_outputs_held(
                 snapshots,
                 published_report=json_path if write_json else None,
             )
+
+            def check_partial_publication():
+                if not partial_run:
+                    return
+                if write_json and report_snapshot is not None:
+                    validate_partial_baseline(
+                        output_dir, (json_path, published_snapshot)
+                    )
+                else:
+                    validate_partial_baseline(
+                        output_dir,
+                        baseline_snapshot,
+                        created_path=json_path if write_json else None,
+                    )
+
             for index, payload in enumerate(payloads):
                 if report_stream is not None:
                     _check_published_report(
                         json_path, report_stream, published_snapshot
                     )
+                check_partial_publication()
                 if index not in streams:
                     stream = stack.enter_context(
                         open_output_file(paths[index], truncate=False, require_new=True)
@@ -1397,6 +1443,7 @@ def _write_report_outputs_held(
                     _check_published_report(
                         json_path, report_stream, published_snapshot
                     )
+                check_partial_publication()
                 stream, _ = streams[index]
                 os.ftruncate(stream.fileno(), 0)
                 stream.write(payload)
@@ -1825,10 +1872,11 @@ def _print_output_summary(
 
 def _load_audit_baseline(output_dir: Path, stack: ExitStack):
     """Read the selected merge baseline and retain its checked handle."""
-    reports = list(output_dir.glob("audit-report-*.json"))
-    if not reports:
+    from github_repo_auditor.report_state import latest_audit_report_path
+
+    path = latest_audit_report_path(output_dir)
+    if path is None:
         return None, None, None
-    path = max(reports, key=lambda candidate: candidate.stat().st_mtime)
     data, snapshot = _read_comparison_input(stack, path)
     return path, data, snapshot
 
@@ -1963,6 +2011,7 @@ def _run_targeted_audit(
             cache=None,
             diff_source=args.diff or existing_report_path,
             baseline_snapshot=existing_report_snapshot,
+            partial_run=True,
         )
         _print_output_summary(
             f"Targeted audit: {len(new_audits)} new/updated + {len(kept_audits)} existing = {len(merged_audits)} total",
@@ -1997,6 +2046,7 @@ def _regenerate_outputs_from_latest_report(
         archive=needs_fresh_json,
         save_fingerprint_data=False,
         baseline_snapshot=baseline_snapshot,
+        partial_run=True,
     )
     print(
         f"\n✓ Regenerated outputs from latest audit for {report.username}\n"
