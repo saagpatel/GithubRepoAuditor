@@ -1,0 +1,194 @@
+"""Pure compatibility and boundary tests for checkpoint records."""
+
+import hashlib
+import json
+
+import pytest
+
+from github_repo_auditor import checkpoint_codec as codec
+from github_repo_auditor.models import AnalyzerResult, RepoAudit
+
+
+def wire(kind, value, sequence, previous, run_id="run-1"):
+    # Independent implementation of the original version-one wire format.
+    def canonical(obj):
+        return json.dumps(
+            obj,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+    body = {
+        "version": 1,
+        "run_id": run_id,
+        "sequence": sequence,
+        "previous": previous,
+        "kind": kind,
+        "value": value,
+    }
+    return canonical({**body, "checksum": hashlib.sha256(canonical(body)).hexdigest()})
+
+
+def audit(name, full=None):
+    return {"metadata": {"name": name, "full_name": full}, "score": 0.123456789}
+
+
+def test_wire_matches_existing_records_and_round_trips():
+    state = codec.new_state("run-1")
+    previous = "0" * 64
+    for seq, (kind, value) in enumerate(
+        [
+            ("metadata", {"nested": ["café", True, None, 0.25]}),
+            ("audit", audit("one", "owner/one")),
+            ("audit", audit("two", "owner/two")),
+            ("complete", {"audits": 2}),
+        ]
+    ):
+        expected = wire(kind, value, seq, previous)
+        payload, next_state = codec.encode_record(state, kind, value)
+        assert payload == expected
+        decoded_kind, decoded, recovered = codec.decode_record(state, expected)
+        assert (decoded_kind, decoded, recovered) == (kind, value, next_state)
+        assert recovered.size == state.size + len(payload)
+        assert recovered.remaining_bytes == codec.MAX_CHECKPOINT_BYTES - recovered.size
+        state = next_state
+        previous = hashlib.sha256(payload).hexdigest()
+    assert state.complete
+    with pytest.raises(ValueError, match="complete"):
+        codec.require_resumable(state)
+    with pytest.raises(ValueError, match="complete"):
+        codec.decode_record(state, payload)
+
+
+def test_real_audit_representation_is_supported(sample_metadata):
+    original = RepoAudit(
+        sample_metadata,
+        [AnalyzerResult("security", 0.75, 1.0, ["synthetic"], {"alerts": [1, 2]})],
+        0.5123456789,
+        "shipped",
+    ).to_dict()
+    _, state = codec.encode_record(codec.new_state("run-1"), "metadata", {})
+    payload, _ = codec.encode_record(state, "audit", original)
+    kind, restored, _ = codec.decode_record(state, payload)
+    assert kind == "audit"
+    assert restored == original
+
+
+@pytest.mark.parametrize("run_id", ["", "../run", "A", "é", "-a", "a" * 65, None, 1])
+def test_run_id_is_literal_ascii(run_id):
+    with pytest.raises(ValueError, match="run ID"):
+        codec.new_state(run_id)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"x": float("nan")},
+        {"x": float("inf")},
+        {"x": (1, 2)},
+        {1: "x"},
+        {"x": "\ud800"},
+        {"x": object()},
+    ],
+)
+def test_rejects_non_json_values(value):
+    with pytest.raises(ValueError):
+        codec.encode_record(codec.new_state("run-1"), "metadata", value)
+
+
+def test_rejects_cycles_and_noncanonical_bytes():
+    cyclic = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(ValueError):
+        codec.encode_json(cyclic)
+    for payload in (b'{"a":1,"a":2}', b'{"a": 1}', b'{"a":NaN}', b"[]", b"\xff"):
+        with pytest.raises(ValueError):
+            codec.decode_json(payload)
+
+
+def test_chain_identity_checksum_and_order_are_verified():
+    state = codec.new_state("run-1")
+    initial = wire("metadata", {}, 0, "0" * 64)
+    _, _, state = codec.decode_record(state, initial)
+    for payload in (
+        wire("audit", audit("a"), 1, state.previous, "other"),
+        wire("audit", audit("a"), 2, state.previous),
+        wire("audit", audit("a"), 1, "0" * 64),
+        wire("metadata", {}, 1, state.previous),
+        wire("complete", {"audits": True}, 1, state.previous),
+        wire("complete", {"audits": 1}, 1, state.previous),
+        initial,
+    ):
+        with pytest.raises(ValueError):
+            codec.decode_record(state, payload)
+    data = json.loads(wire("audit", audit("a"), 1, state.previous))
+    data["value"]["score"] = 1
+    with pytest.raises(ValueError, match="checksum"):
+        codec.decode_record(state, codec.encode_json(data))
+
+
+def test_repository_identity_comes_from_published_snapshot(monkeypatch):
+    _, state = codec.encode_record(codec.new_state("run-1"), "metadata", {})
+    value = audit("one", "owner/one")
+    original = codec._envelope
+
+    def mutate_after_encoding(run_id, kind, data, seq, previous):
+        payload = original(run_id, kind, data, seq, previous)
+        if kind == "audit":
+            value["metadata"]["name"] = "changed"
+            value["metadata"]["full_name"] = "owner/changed"
+        return payload
+
+    monkeypatch.setattr(codec, "_envelope", mutate_after_encoding)
+    payload, state = codec.encode_record(state, "audit", value)
+    assert state.identities == (("one", "owner/one"),)
+    assert codec.decode_json(payload)["value"]["metadata"]["name"] == "one"
+    for duplicate in (
+        audit("ONE", "OWNER/ONE"),
+        audit("other", "owner/one"),
+        audit("one"),
+    ):
+        with pytest.raises(ValueError, match="Duplicate"):
+            codec.encode_record(state, "audit", duplicate)
+
+
+def test_qualified_and_unqualified_identity_ambiguity():
+    _, state = codec.encode_record(codec.new_state("run-1"), "metadata", {})
+    _, state = codec.encode_record(state, "audit", audit("service", "a/service"))
+    _, state = codec.encode_record(state, "audit", audit("service", "b/service"))
+    with pytest.raises(ValueError, match="ambiguous"):
+        codec.encode_record(state, "audit", audit("service"))
+    for bad in ({}, {"metadata": {}}, {"metadata": {"name": ""}}):
+        with pytest.raises(ValueError):
+            codec.encode_record(state, "audit", bad)
+
+
+@pytest.mark.parametrize("count", [0, 8, 9, 98, 99])
+def test_exact_terminal_reserve_and_one_byte_short_at_digit_boundaries(
+    monkeypatch, count
+):
+    state = codec.new_state("run-1")
+    payloads = []
+    payload, state = codec.encode_record(state, "metadata", {})
+    payloads.append(payload)
+    for index in range(count):
+        payload, state = codec.encode_record(state, "audit", audit(f"r{index}"))
+        payloads.append(payload)
+    terminal, final = codec.encode_record(state, "complete", {"audits": count})
+    monkeypatch.setattr(codec, "MAX_CHECKPOINT_BYTES", final.size)
+    recovered = codec.new_state("run-1")
+    for payload in payloads:
+        _, _, recovered = codec.decode_record(recovered, payload)
+    codec.require_resumable(recovered)
+    assert codec.encode_record(recovered, "complete", {"audits": count})[0] == terminal
+    monkeypatch.setattr(codec, "MAX_CHECKPOINT_BYTES", final.size - 1)
+    with pytest.raises(ValueError, match="64 MiB"):
+        codec.require_resumable(recovered)
+    recovered = codec.new_state("run-1")
+    with pytest.raises(ValueError, match="64 MiB"):
+        for payload in payloads:
+            _, _, recovered = codec.decode_record(recovered, payload)
+    with pytest.raises(ValueError, match="64 MiB"):
+        codec.encode_record(state, "complete", {"audits": count})
