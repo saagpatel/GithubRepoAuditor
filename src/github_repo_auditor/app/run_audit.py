@@ -1263,6 +1263,7 @@ def _write_report_outputs(
     comparison_data: dict | None = None,
     merge_source: Path | None = None,
     registry_audits: list[RepoAudit] | None = None,
+    current_data: dict | None = None,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_report_data, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1430,17 +1431,27 @@ def _write_report_outputs(
                 "Comparison baseline aliases the report output; choose a separate baseline"
             )
 
+    from github_repo_auditor.reporter import public_report_data
+
+    # Use the same JSON projection as the writer. Writeback and the governance
+    # view update campaign/governance fields, which the comparator does not read.
+    projected = public_report_data(report)
+    if not write_json and diff_source is not None:
+        if current_data is None:
+            current_data = _validated_report_input(destination, args=args)
+        projected = current_data
     if diff_source is not None and comparison_data is None:
         comparison_data = _validated_report_input(diff_source, args=args)
+    planned_diff = None
+    planned_markdown = None
     if comparison_data is not None:
-        # Exercise the real comparator before any external writeback or local output.
         planned_diff = diff_report_data(
             comparison_data,
-            report.to_dict(),
+            projected,
             portfolio_profile=args.portfolio_profile,
             collection_name=args.collection,
         )
-        format_diff_markdown(planned_diff)
+        planned_markdown = format_diff_markdown(planned_diff)
         json.dumps(planned_diff.to_dict(), allow_nan=False)
     output_start = perf_counter()
     _sync_requested_registry(report, args, registry_audits)
@@ -1454,12 +1465,7 @@ def _write_report_outputs(
 
     diff_dict = None
     if diff_source:
-        diff = diff_report_data(
-            comparison_data,
-            json.loads(json_path.read_text(encoding="utf-8")),
-            portfolio_profile=args.portfolio_profile,
-            collection_name=args.collection,
-        )
+        diff = planned_diff
         diff_dict = diff.to_dict()
         if getattr(args, "summary", False):
             from github_repo_auditor.diff import print_diff_summary
@@ -1469,7 +1475,7 @@ def _write_report_outputs(
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.md"
         )
-        diff_md_path.write_text(format_diff_markdown(diff))
+        diff_md_path.write_text(planned_markdown)
         diff_json_path = (
             output_dir
             / f"audit-diff-{report.username}-{_date_str(report.generated_at)}.json"
@@ -2135,6 +2141,7 @@ def _regenerate_outputs_from_latest_report(
         client=client,
         json_path=None if needs_fresh_json else existing_report_path,
         write_json=needs_fresh_json,
+        current_data=existing_report_data if not needs_fresh_json else None,
         archive=needs_fresh_json,
         save_fingerprint_data=False,
         diff_source=baseline,

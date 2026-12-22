@@ -2,6 +2,7 @@
 
 import json
 import os
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -956,6 +957,80 @@ def test_registry_sync_runs_after_successful_preflight(
         registry_audits=report.audits,
     )
     assert sample_metadata.name in registry.read_text()
+
+
+def test_sanitized_identity_collision_rejected_before_sync_or_writeback(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    original = current.read_bytes()
+    report = report_from_dict(json.loads(original))
+    report.audits[0].metadata.name = "service"
+    report.audits[0].metadata.full_name = "user/service"
+    duplicate = deepcopy(report.audits[0])
+    duplicate.metadata.name = "service\x01"
+    duplicate.metadata.full_name = "user/service\x01"
+    report.audits.append(duplicate)
+    registry = tmp_path / "registry.md"
+    registry.write_text("## Standalone Projects\n\n---\n")
+    registry_before = registry.read_bytes()
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--diff",
+            str(baseline),
+            "--registry",
+            str(registry),
+            "--sync-registry",
+        ]
+    )
+    REAL_RECONCILIATION(report, args, report.audits)
+    monkeypatch.setattr(
+        "github_repo_auditor.registry_parser.sync_new_repos",
+        lambda *a: pytest.fail("sync"),
+    )
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    with pytest.raises(ValueError, match="sanitization changes a repository identity"):
+        run_audit._write_report_outputs(
+            report, args, current.parent, registry_audits=report.audits
+        )
+    assert current.read_bytes() == original
+    assert registry.read_bytes() == registry_before
+
+
+def test_planned_diff_matches_serialized_report_after_campaign_and_view_updates(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    report = report_from_dict(json.loads(current.read_text()))
+    report.audits[0].metadata.description = "hello\x01world"
+    report.governance_preview = {"actions": [{"applyable": False}]}
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--diff",
+            str(baseline),
+            "--governance-view",
+            "ready",
+        ]
+    )
+
+    def campaign_update(updated, *a):
+        updated.campaign_summary = {"updated": True}
+        updated.action_runs = [{"status": "applied"}]
+
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", campaign_update)
+    run_audit._write_report_outputs(report, args, current.parent)
+    from github_repo_auditor.diff import diff_reports
+
+    actual = json.loads(next(current.parent.glob("audit-diff-*.json")).read_text())
+    assert actual == diff_reports(baseline, current).to_dict()
+    published = json.loads(current.read_text())
+    assert published["audits"][0]["metadata"]["description"] == "helloworld"
+    assert published["campaign_summary"]["updated"] is True
+    assert published["governance_preview"]["actions"] == []
 
 
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
