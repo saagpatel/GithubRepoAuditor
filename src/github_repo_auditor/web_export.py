@@ -323,6 +323,8 @@ def _risk_posture_section(risk_posture: dict) -> str:
 
 
 def _preflight_section(data: dict) -> str:
+    from github_repo_auditor.preflight_evidence import diagnostic_fields
+
     diagnostics = preflight_diagnostics(data.get("preflight_summary", {}))
     if diagnostics is None:
         return ""
@@ -331,14 +333,16 @@ def _preflight_section(data: dict) -> str:
     notices = [check for check in checks if check.get("_notice")]
     details = [check for check in checks if not check.get("_notice")]
     for check in notices + details[:6]:
+        heading, detail, fix = diagnostic_fields(check)
+        category = (check.get("category") or "").strip() or "setup"
         extra = ""
-        if check.get("details") and check.get("summary"):
-            extra += f"<br>{escape(check['details'])}"
-        if check.get("recommended_fix"):
-            extra += f"<br>Suggested fix: {escape(check['recommended_fix'])}"
+        if detail:
+            extra += f"<br>{escape(detail)}"
+        if fix and fix != heading:
+            extra += f"<br>Suggested fix: {escape(fix)}"
         rows.append(
-            f"<li><strong>{escape(str(check.get('category', 'setup')))}</strong>: "
-            f"{escape(check.get('summary') or check.get('details') or check.get('key') or 'Issue detected')}{extra}</li>"
+            f"<li><strong>{escape(category)}</strong>: "
+            f"{escape(heading or 'Issue detected')}{extra}</li>"
         )
     return f"""
     <div class="section">

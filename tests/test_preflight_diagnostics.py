@@ -158,3 +158,100 @@ def test_markdown_diagnostic_fields_are_literal(tmp_path, monkeypatch):
     assert r"\# Heading" in section
     assert r"\!\[image\]\(" in section
     assert "example" in section and "Text" in section
+
+
+def test_categories_do_not_displace_actionable_text(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    summary = {
+        "status": "warning",
+        "blocking_errors": 0,
+        "warnings": 7,
+        "checks": [{"status": "warning", "category": "notion"}] * 3
+        + [{"status": "warning", "category": "unknown-category"}] * 3
+        + [
+            {
+                "status": "warning",
+                "summary": "   ",
+                "details": "Useful warning",
+                "recommended_fix": "Fix the warning",
+            }
+        ],
+    }
+    report = _make_report()
+    report.preflight_summary = summary
+    for output in (
+        _preflight_section({"preflight_summary": summary}),
+        write_markdown_report(report, tmp_path).read_text(),
+    ):
+        assert "Useful warning" in output
+        assert "Fix the warning" in output
+        assert "Issue detected" not in output
+        assert "unreadable or inconsistent" in output
+
+
+@pytest.mark.parametrize(
+    "check,heading,detail,fix",
+    [
+        (
+            {"summary": "  ", "details": " Details ", "recommended_fix": " Fix "},
+            "Details",
+            "",
+            "Fix",
+        ),
+        (
+            {
+                "summary": "\n",
+                "details": "  ",
+                "key": " key ",
+                "recommended_fix": " Fix ",
+            },
+            "key",
+            "",
+            "Fix",
+        ),
+        (
+            {
+                "summary": "  ",
+                "details": "\n",
+                "key": " ",
+                "recommended_fix": " Fix only ",
+            },
+            "Fix only",
+            "",
+            "Fix only",
+        ),
+        (
+            {
+                "summary": " Summary ",
+                "details": " Details ",
+                "recommended_fix": " Fix ",
+            },
+            "Summary",
+            "Details",
+            "Fix",
+        ),
+    ],
+)
+def test_nonblank_fields_are_selected_consistently(
+    tmp_path, monkeypatch, check, heading, detail, fix
+):
+    from github_repo_auditor.preflight_evidence import diagnostic_fields
+
+    monkeypatch.chdir(tmp_path)
+    assert diagnostic_fields(check) == (heading, detail, fix)
+    summary = {
+        "status": "warning",
+        "blocking_errors": 0,
+        "warnings": 1,
+        "checks": [{**check, "status": "warning", "category": "  "}],
+    }
+    report = _make_report()
+    report.preflight_summary = summary
+    for output in (
+        _preflight_section({"preflight_summary": summary}),
+        write_markdown_report(report, tmp_path).read_text(),
+    ):
+        assert heading in output and fix in output
+        if detail:
+            assert detail in output
+        assert "Issue detected" not in output

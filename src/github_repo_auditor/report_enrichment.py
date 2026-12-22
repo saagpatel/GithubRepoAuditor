@@ -2729,6 +2729,7 @@ def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] |
     from github_repo_auditor.preflight_evidence import (
         has_diagnostic_text,
         interpret_preflight,
+        provider_scope,
     )
 
     evidence = interpret_preflight(summary)
@@ -2749,6 +2750,20 @@ def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] |
             "_notice": True,
         }
         for index in evidence.unreadable_rows[:2]
+    )
+    category_only = [
+        check
+        for check in evidence.checks
+        if not has_diagnostic_text(check)
+        and provider_scope(check) in ("github", "notion")
+    ]
+    notices.extend(
+        {
+            "summary": f"Preflight {check['status']} category: {check['category'].strip()}",
+            "category": "setup",
+            "_notice": True,
+        }
+        for check in category_only[:2]
     )
     # Empty or malformed rows must not consume the display budget. Retain
     # usable text even when another field in the same row was malformed.

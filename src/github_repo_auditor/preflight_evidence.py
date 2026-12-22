@@ -26,12 +26,22 @@ def workbook_count(value: object) -> int | str:
     return count if count < 10**15 else str(count)
 
 
-def has_diagnostic_text(check: dict) -> bool:
-    """Whether a normalized check has anything useful to display."""
-    return any(
-        isinstance(check.get(key), str) and bool(check[key].strip())
-        for key in ("summary", "details", "recommended_fix", "key", "category")
+def diagnostic_fields(check: dict) -> tuple[str, str, str]:
+    """Select nonblank text for both renderers without using category as detail."""
+
+    def field(key: str) -> str:
+        value = check.get(key)
+        return value.strip() if isinstance(value, str) else ""
+
+    summary, details, key, fix = (
+        field(name) for name in ("summary", "details", "key", "recommended_fix")
     )
+    heading = summary or details or key or fix
+    return heading, details if details != heading else "", fix
+
+
+def has_diagnostic_text(check: dict) -> bool:
+    return bool(diagnostic_fields(check)[0])
 
 
 _KEY_SCOPES = {
@@ -151,7 +161,12 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
             if not isinstance(severity, str) or severity.lower() != expected:
                 readable = False
                 row_readable = False
-        if not has_diagnostic_text(check):
+        # Older provider summaries sometimes contain only a recognized
+        # category. It can route a blocker, but has no detailed text to render.
+        category_only_provider = not has_diagnostic_text(check) and provider_scope(
+            check
+        ) in ("github", "notion")
+        if not has_diagnostic_text(check) and not category_only_provider:
             readable = False
             row_readable = False
         if row_readable and check_status in totals:

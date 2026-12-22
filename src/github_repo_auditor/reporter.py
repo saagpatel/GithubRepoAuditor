@@ -6,6 +6,7 @@ import string
 from datetime import datetime
 from pathlib import Path
 from github_repo_auditor.models import AuditReport, RepoAudit
+from github_repo_auditor.preflight_evidence import diagnostic_fields
 from github_repo_auditor.report_enrichment import (
     preflight_diagnostics,
     build_follow_through_checkpoint,
@@ -278,14 +279,16 @@ def write_markdown_report(
         notices = [check for check in checks if check.get("_notice")]
         details = [check for check in checks if not check.get("_notice")]
         for check in notices + details[:5]:
+            heading, detail, fix = diagnostic_fields(check)
+            category = (check.get("category") or "").strip() or "setup"
             _w(
-                f"- {_markdown_literal(check.get('summary') or check.get('details') or check.get('key') or 'Issue detected')} "
-                f"({_markdown_literal(check.get('category') or 'setup')})"
+                f"- {_markdown_literal(heading or 'Issue detected')} "
+                f"({_markdown_literal(category)})"
             )
-            if check.get("details") and check.get("summary"):
-                _w(f"  {_markdown_literal(check['details'])}")
-            if check.get("recommended_fix"):
-                _w(f"  Suggested fix: {_markdown_literal(check['recommended_fix'])}")
+            if detail:
+                _w(f"  {_markdown_literal(detail)}")
+            if fix and fix != heading:
+                _w(f"  Suggested fix: {_markdown_literal(fix)}")
         _w("")
 
     report_dict = report.to_dict()

@@ -206,3 +206,29 @@ def test_shared_filesystem_diagnostic_is_readable_and_blocks_both(tmp_path):
     assert [item["title"] for item in setup] == ["Output location is not writable."]
     diagnostics = preflight_diagnostics(summary)
     assert not any(row.get("_notice") for row in diagnostics[3])
+
+
+@pytest.mark.parametrize(
+    "category,readable,target",
+    [
+        ("notion-auth", True, "github"),
+        ("unknown-category", False, "none"),
+        ("filesystem", False, "none"),
+    ],
+)
+def test_category_only_legacy_scope_is_separate_from_display(
+    category, readable, target
+):
+    from github_repo_auditor.preflight_evidence import interpret_preflight
+
+    summary = {"checks": [{"status": "error", "category": category}]}
+    evidence = interpret_preflight(summary)
+    assert evidence.readable is readable
+    assert bool(evidence.unreadable_rows) is not readable
+    data = _report_data(
+        preflight_summary=summary, campaign_summary={"campaign_type": "security-review"}
+    )
+    security = _campaign(
+        build_action_sync_readiness_bundle(data, []), "security-review"
+    )
+    assert security["recommended_target"] == target

@@ -216,7 +216,10 @@ def build_operator_snapshot(
     age_reference = _parse_report_datetime(
         report_data.get("generated_at")
     ) or datetime.now(timezone.utc)
-    from github_repo_auditor.preflight_evidence import interpret_preflight
+    from github_repo_auditor.preflight_evidence import (
+        diagnostic_fields,
+        interpret_preflight,
+    )
 
     preflight_evidence = interpret_preflight(report_data.get("preflight_summary", {}))
     checks = preflight_evidence.checks
@@ -252,6 +255,7 @@ def build_operator_snapshot(
         status = check.get("status", check.get("severity", "warning"))
         if status != "error":
             continue
+        heading, detail, fix = diagnostic_fields(check)
         queue.append(
             _queue_item(
                 item_id=f"setup:{check.get('key', check.get('category', 'issue'))}",
@@ -259,11 +263,10 @@ def build_operator_snapshot(
                 lane="blocked",
                 priority=100,
                 repo="",
-                title=check.get("summary", "Setup issue"),
-                summary=check.get("details") or check.get("summary", "Setup issue"),
-                recommended_action=check.get(
-                    "recommended_fix", "Resolve the setup blocker before the next run."
-                ),
+                title=heading or "Setup issue",
+                summary=detail or heading or "Setup issue",
+                recommended_action=fix
+                or "Resolve the setup blocker before the next run.",
                 source_run_id=review_summary.get("source_run_id", ""),
                 age_reference=age_reference,
                 links=[],
