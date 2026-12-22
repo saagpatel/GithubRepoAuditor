@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -12,6 +13,10 @@ from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
 from github_repo_auditor.github_endpoint_evidence import valid_sbom_document
+from github_repo_auditor.github_scanner_evidence import (
+    alert_identity,
+    next_scanner_page,
+)
 from github_repo_auditor.cache import ResponseCache
 from github_repo_auditor.http_link_header import next_link_from_header
 from github_repo_auditor.models import RepoMetadata
@@ -31,6 +36,23 @@ EXPECTED_SECURITY_ENDPOINT_UNAVAILABLE_STATUSES = {403, 404}
 EXPECTED_TREE_UNAVAILABLE_STATUSES = {404, 409, 410, 451}
 # Contents API: 404 = missing file (expected). Other statuses are logged.
 EXPECTED_CONTENT_UNAVAILABLE_STATUSES = {404}
+
+
+def _scanner_alert_rank(row: dict) -> tuple[int, str]:
+    rule = row["rule"]
+    severity = (
+        rule.get("security_severity_level") or rule.get("severity") or ""
+    ).lower()
+    rank = {
+        "critical": 5,
+        "high": 4,
+        "error": 4,
+        "medium": 3,
+        "warning": 3,
+        "low": 3,
+        "note": 2,
+    }.get(severity, 1)
+    return rank, rule.get("id") or ""
 
 
 class GitHubClientError(Exception):
@@ -410,132 +432,156 @@ class GitHubClient:
         except requests.RequestException:
             return {"available": False, "http_status": None, "data": {}}
 
-    def get_secret_scanning_alert_count(self, owner: str, repo: str) -> dict:
-        """Fetch count of open secret scanning alerts when accessible."""
-        try:
-            data = self._fetch_json(
-                f"{API_BASE}/repos/{owner}/{repo}/secret-scanning/alerts",
-                {"state": "open", "per_page": "100"},
-            )
-            if (
-                not isinstance(data, list)
-                or any(
-                    not isinstance(alert, dict)
-                    or type(alert.get("number")) is not int
-                    or alert["number"] <= 0
-                    or alert.get("state") != "open"
-                    for alert in data
-                )
-                or len({alert["number"] for alert in data}) != len(data)
-            ):
-                return {"available": False, "http_status": 200, "open_alerts": None}
-            alerts = data
-            return {
-                "available": True,
-                "http_status": 200,
-                "open_alerts": len(alerts),
-            }
-        except requests.HTTPError as exc:
-            status = self._http_error_status(exc)
-            self._log_security_endpoint_error(
-                endpoint="secret scanning alerts",
-                owner=owner,
-                repo=repo,
-                exc=exc,
-            )
-            return {
-                "available": False,
-                "http_status": status,
-                "open_alerts": None,
-            }
-        except requests.RequestException:
+    def _scanner_request(self, url: str, params: dict) -> requests.Response:
+        """Never follow redirects or trust an alert pagination URL as a request target."""
+        response = self.session.get(
+            url, params=params, timeout=30, allow_redirects=False
+        )
+        self._check_rate_limit(response)
+        response.raise_for_status()
+        return response
+
+    def _scanner_alerts(self, owner: str, repo: str, scanner: str) -> dict:
+        endpoint = f"{API_BASE}/repos/{owner}/{repo}/{scanner}/alerts"
+        if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in (owner, repo)):
             return {"available": False, "http_status": None, "open_alerts": None}
+        rows: dict[int, dict] = {}
+        identities: dict[int, bool | None] = {}
+        complete = False
+        status = None
+        advertised_last = 1
+        for page in range(1, 21):
+            try:
+                response = self._scanner_request(
+                    endpoint, {"state": "open", "per_page": "100", "page": str(page)}
+                )
+                status = response.status_code
+                if status != 200:
+                    break
+                data = response.json()
+                if not isinstance(data, list):
+                    break
+                valid_page = len(data) <= 100
+                for row in data[:100]:
+                    if (
+                        not isinstance(row, dict)
+                        or row.get("state") != "open"
+                        or type(row.get("number")) is not int
+                        or row["number"] <= 0
+                    ):
+                        valid_page = False
+                        continue
+                    identity = alert_identity(row, owner, repo, scanner)
+                    if identity is False:
+                        valid_page = False
+                        continue
+                    if scanner == "code-scanning":
+                        rule = row.get("rule")
+                        if not isinstance(rule, dict) or any(
+                            value is not None and not isinstance(value, str)
+                            for value in (
+                                rule.get("id"),
+                                rule.get("severity"),
+                                rule.get("security_severity_level"),
+                            )
+                        ):
+                            valid_page = False
+                            continue
+                    number = row["number"]
+                    if number in rows:
+                        valid_page = False
+                        if scanner == "code-scanning" and _scanner_alert_rank(
+                            row
+                        ) > _scanner_alert_rank(rows[number]):
+                            rows[number] = row
+                        identities[number] = (
+                            identities[number] is True and identity is True
+                        )
+                    else:
+                        rows[number] = row
+                        identities[number] = identity
+                next_page, valid_link, last_page = next_scanner_page(
+                    response.headers.get("Link"), endpoint, page
+                )
+                if last_page is not None:
+                    advertised_last = max(advertised_last, last_page)
+                # Probe a full page with no next link using the fixed endpoint.
+                if valid_link and next_page is None and len(data) == 100:
+                    next_page = page + 1
+                if next_page is None and page < advertised_last:
+                    valid_link = False
+                complete = valid_page and valid_link and next_page is None
+                # A damaged page can never establish completeness, even on a later page.
+                if not valid_page or not valid_link or next_page is None:
+                    break
+            except requests.HTTPError as exc:
+                status = self._http_error_status(exc)
+                self._log_security_endpoint_error(
+                    endpoint=scanner.replace("-", " ") + " alerts",
+                    owner=owner,
+                    repo=repo,
+                    exc=exc,
+                )
+                break
+            except (requests.RequestException, ValueError):
+                break
+        if not rows and not complete:
+            return {"available": False, "http_status": status, "open_alerts": None}
+        return {
+            "available": True,
+            "http_status": status,
+            "open_alerts": len(rows) if complete else None,
+            "observed_alerts": len(rows),
+            "complete": complete,
+            "target_verified": bool(rows)
+            and all(value is True for value in identities.values()),
+            "rows": list(rows.values()),
+        }
+
+    def get_secret_scanning_alert_count(self, owner: str, repo: str) -> dict:
+        """Fetch open secret-scanning evidence, retaining incomplete observations."""
+        result = self._scanner_alerts(owner, repo, "secret-scanning")
+        result.pop("rows", None)
+        return result
 
     def get_code_scanning_alert_count(self, owner: str, repo: str) -> dict:
-        """Fetch open code scanning alert counts when accessible."""
-        try:
-            data = self._fetch_json(
-                f"{API_BASE}/repos/{owner}/{repo}/code-scanning/alerts",
-                {"state": "open", "per_page": "100"},
-            )
-            if (
-                not isinstance(data, list)
-                or any(
-                    not isinstance(alert, dict)
-                    or type(alert.get("number")) is not int
-                    or alert["number"] <= 0
-                    or alert.get("state") != "open"
-                    or not isinstance(alert.get("rule"), dict)
-                    or any(
-                        value is not None and not isinstance(value, str)
-                        for value in (
-                            alert["rule"].get("security_severity_level"),
-                            alert["rule"].get("severity"),
-                        )
-                    )
-                    for alert in data
-                )
-                or len({alert["number"] for alert in data}) != len(data)
-            ):
-                return {"available": False, "http_status": 200, "open_alerts": None}
-            alerts = data
-            severity_counts = {
-                "critical": 0,
-                "high": 0,
-                "warning": 0,
-                "note": 0,
-                "unclassified": 0,
-            }
-            high_rule_counts: dict[str, int] = {}
-            contextual_high = 0
-            for alert in alerts:
-                rule = alert.get("rule", {}) if isinstance(alert, dict) else {}
-                raw = (
-                    rule.get("security_severity_level") or rule.get("severity") or ""
-                ).lower()
-                rule_id = str(rule.get("id") or "")
-                if raw == "critical":
-                    severity_counts["critical"] += 1
-                elif raw in {"high", "error"}:
-                    severity_counts["high"] += 1
-                    if rule_id:
-                        high_rule_counts[rule_id] = high_rule_counts.get(rule_id, 0) + 1
-                    if rule_id in _CONTEXTUAL_SCORECARD_HIGH_RULES:
-                        contextual_high += 1
-                elif raw in {"medium", "low", "warning"}:
-                    severity_counts["warning"] += 1
-                elif raw == "note":
-                    severity_counts["note"] += 1
-                else:
-                    severity_counts["unclassified"] += 1
-            return {
-                "available": True,
-                "http_status": 200,
-                "open_alerts": len(alerts),
-                **severity_counts,
-                "high_rule_counts": high_rule_counts,
-                "contextual_high": contextual_high,
-                "actionable_high": max(0, severity_counts["high"] - contextual_high),
-            }
-        except requests.HTTPError as exc:
-            status = self._http_error_status(exc)
-            self._log_security_endpoint_error(
-                endpoint="code scanning alerts",
-                owner=owner,
-                repo=repo,
-                exc=exc,
-            )
-            return {
-                "available": False,
-                "http_status": status,
-                "open_alerts": None,
-                "critical": 0,
-                "high": 0,
-                "warning": 0,
-                "note": 0,
-            }
-        except requests.RequestException:
-            return {"available": False, "http_status": None, "open_alerts": None}
+        """Fetch open code-scanning evidence, retaining incomplete observations."""
+        result = self._scanner_alerts(owner, repo, "code-scanning")
+        alerts = result.pop("rows", [])
+        if not result.get("available"):
+            return result
+        counts = dict.fromkeys(
+            ("critical", "high", "warning", "note", "unclassified"), 0
+        )
+        high_rules: dict[str, int] = {}
+        contextual_high = 0
+        for alert in alerts:
+            rule = alert["rule"]
+            severity = (
+                rule.get("security_severity_level") or rule.get("severity") or ""
+            ).lower()
+            rule_id = rule.get("id") or ""
+            if severity == "critical":
+                counts["critical"] += 1
+            elif severity in {"high", "error"}:
+                counts["high"] += 1
+                if rule_id:
+                    high_rules[rule_id] = high_rules.get(rule_id, 0) + 1
+                if rule_id in _CONTEXTUAL_SCORECARD_HIGH_RULES:
+                    contextual_high += 1
+            elif severity in {"medium", "low", "warning"}:
+                counts["warning"] += 1
+            elif severity == "note":
+                counts["note"] += 1
+            else:
+                counts["unclassified"] += 1
+        return {
+            **result,
+            **counts,
+            "high_rule_counts": high_rules,
+            "contextual_high": contextual_high,
+            "actionable_high": max(0, counts["high"] - contextual_high),
+        }
 
     def get_sbom_exportability(self, owner: str, repo: str) -> dict:
         """Check whether the SBOM export endpoint is available for a repo."""

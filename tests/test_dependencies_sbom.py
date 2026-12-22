@@ -321,3 +321,29 @@ def test_malformed_package_metadata_falls_back(
     assert result.details["sbom_source"] == "lockfile"
     assert result.details["dep_count"] == 2
     assert "sbom_packages" not in result.details
+
+
+@pytest.mark.parametrize(
+    "locator", ["   ", "not-a-package-url", "https://example.test/package"]
+)
+def test_invalid_purl_falls_back(tmp_path, sbom_metadata, monkeypatch, locator):
+    client = GitHubClient()
+    payload = _spdx_payload(
+        [
+            {
+                "name": "foreign",
+                "externalRefs": [
+                    {"referenceType": "purl", "referenceLocator": locator}
+                ],
+            }
+        ]
+    )
+    monkeypatch.setattr(client, "_fetch_json", lambda *args: payload)
+    assert client.get_sbom_exportability("owner", "myrepo")["available"] is False
+    assert client.get_dependency_sbom("owner", "myrepo")["available"] is False
+    (tmp_path / "requirements.txt").write_text("requests\n")
+    result = DependenciesAnalyzer().analyze(
+        tmp_path, sbom_metadata, github_client=client, sbom_source="github"
+    )
+    assert result.details["sbom_source"] == "lockfile"
+    assert result.details["dep_count"] == 1

@@ -1,6 +1,7 @@
 """Validate the GitHub security endpoint evidence retained in reports."""
 
 import re
+from urllib.parse import urlsplit
 
 # Status-bearing repository security settings, including legacy response keys.
 # GitHub REST API version 2022-11-28, repository security_and_analysis properties.
@@ -70,8 +71,26 @@ def _valid_package(package: object) -> bool:
         isinstance(ref, dict)
         and ("referenceType" not in ref or isinstance(ref["referenceType"], str))
         and ("referenceLocator" not in ref or isinstance(ref["referenceLocator"], str))
-        and (ref.get("referenceType") != "purl" or bool(ref.get("referenceLocator")))
+        and (
+            ref.get("referenceType") != "purl"
+            or valid_purl(ref.get("referenceLocator"))
+        )
         for ref in refs
+    )
+
+
+def valid_purl(value: object) -> bool:
+    """Check the package URL scheme, type and nonempty package path."""
+    return (
+        isinstance(value, str)
+        and value.isascii()
+        and bool(
+            re.fullmatch(
+                r"pkg:[a-z][a-z0-9.+-]*/[^\s?#/]+(?:/[^\s?#/]+)*(?:\?[^\s#]+)?(?:#[^\s]+)?",
+                value,
+            )
+        )
+        and not urlsplit(value).netloc
     )
 
 

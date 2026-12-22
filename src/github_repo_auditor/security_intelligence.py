@@ -222,6 +222,16 @@ def load_github_security(
     )
     secret_scan = github_client.get_secret_scanning_alert_count(owner, repo)
     code_scan = github_client.get_code_scanning_alert_count(owner, repo)
+    identity_conflict = (
+        isinstance(repo_data, dict)
+        and "full_name" in repo_data
+        and not same_repository(repo_data["full_name"], metadata.full_name)
+    )
+    if identity_conflict:
+        if secret_scan.get("target_verified") is not True:
+            secret_scan = {"available": False, "open_alerts": None}
+        if code_scan.get("target_verified") is not True:
+            code_scan = {"available": False, "open_alerts": None}
     sbom = github_client.get_sbom_exportability(owner, repo)
     if not (
         sbom.get("available") is True
@@ -236,7 +246,7 @@ def load_github_security(
         dependency_graph_status = "enabled"
 
     def scan_count(scan: dict) -> int | None:
-        count = scan.get("open_alerts")
+        count = scan.get("observed_alerts", scan.get("open_alerts"))
         return (
             count
             if scan.get("available") is True and type(count) is int and count >= 0
@@ -264,7 +274,7 @@ def load_github_security(
         evidence.append(
             "Code scanning: "
             + (
-                f"{code_scanning_status} ({code_scan.get('open_alerts', 0)} alerts)"
+                f"{code_scanning_status} ({'at least ' if code_scan.get('open_alerts') is None else ''}{scan_count(code_scan)} alerts)"
                 if scan_count(code_scan) is not None
                 else code_scanning_status
             )
@@ -273,7 +283,7 @@ def load_github_security(
         evidence.append(
             "Secret scanning: "
             + (
-                f"{secret_scanning_status} ({secret_scan.get('open_alerts', 0)} alerts)"
+                f"{secret_scanning_status} ({'at least ' if secret_scan.get('open_alerts') is None else ''}{scan_count(secret_scan)} alerts)"
                 if scan_count(secret_scan) is not None
                 else secret_scanning_status
             )
@@ -297,6 +307,8 @@ def load_github_security(
         "sbom_status": "enabled" if sbom.get("available") else "unavailable",
         "code_scanning_status": code_scanning_status,
         "code_scanning_alerts": code_scan.get("open_alerts"),
+        "code_scanning_observed_alerts": scan_count(code_scan),
+        "code_scanning_alerts_complete": code_scan.get("complete") is True,
         "code_scanning_critical_alerts": code_scan.get("critical", 0),
         "code_scanning_high_alerts": code_scan.get("high", 0),
         "code_scanning_actionable_high_alerts": code_scan.get("actionable_high"),
@@ -306,9 +318,19 @@ def load_github_security(
         "code_scanning_unclassified_alerts": code_scan.get("unclassified"),
         "secret_scanning_status": secret_scanning_status,
         "secret_scanning_alerts": secret_scan.get("open_alerts"),
+        "secret_scanning_observed_alerts": scan_count(secret_scan),
+        "secret_scanning_alerts_complete": secret_scan.get("complete") is True,
         "security_and_analysis": analysis,
         "evidence": evidence,
     }
+
+
+def _configured_disabled(github: dict, key: str) -> bool:
+    configuration = github.get("security_and_analysis")
+    setting = configuration.get(key) if isinstance(configuration, dict) else None
+    return github.get(key + "_status") in ("disabled", "not-configured") or (
+        isinstance(setting, dict) and setting.get("status") == "disabled"
+    )
 
 
 def _github_provider_score(github: dict) -> float | None:
@@ -329,21 +351,37 @@ def _github_provider_score(github: dict) -> float | None:
         score -= 0.05
 
     code_status = github.get("code_scanning_status")
-    code_alerts = github.get("code_scanning_alerts") or 0
-    if code_status == "enabled":
+    code_alerts = (
+        github.get("code_scanning_observed_alerts", github.get("code_scanning_alerts"))
+        or 0
+    )
+    code_disabled = _configured_disabled(github, "code_scanning")
+    if code_disabled:
+        score -= 0.08
+    if code_status == "enabled" and not code_disabled:
         score += 0.10
     elif code_status == "alerts-open":
         score -= min(0.18, code_alerts * 0.03)
-    elif code_status in {"not-configured", "disabled"}:
-        score -= 0.08
 
     secret_status = github.get("secret_scanning_status")
-    secret_alerts = github.get("secret_scanning_alerts") or 0
-    if secret_status == "enabled":
+    secret_alerts = (
+        github.get(
+            "secret_scanning_observed_alerts", github.get("secret_scanning_alerts")
+        )
+        or 0
+    )
+    secret_disabled = _configured_disabled(github, "secret_scanning")
+    if secret_disabled:
+        score -= 0.08
+    if secret_status == "enabled" and not secret_disabled:
         score += 0.10
     elif secret_status == "alerts-open":
         score -= min(0.20, secret_alerts * 0.05)
-    elif secret_status not in {"enabled", "alerts-open", "unavailable"}:
+    elif not secret_disabled and secret_status not in {
+        "enabled",
+        "alerts-open",
+        "unavailable",
+    }:
         score -= 0.08
 
     return _clamp(score)
@@ -401,7 +439,7 @@ def _build_security_recommendations(
         )
 
     if github.get("provider_available"):
-        if github.get("code_scanning_status") in {"not-configured", "disabled"}:
+        if _configured_disabled(github, "code_scanning"):
             recommendations.append(
                 {
                     "key": "enable-codeql-default-setup",
@@ -413,7 +451,7 @@ def _build_security_recommendations(
                     "source": "github",
                 }
             )
-        elif github.get("code_scanning_status") == "alerts-open":
+        if github.get("code_scanning_status") == "alerts-open":
             critical_high = (github.get("code_scanning_critical_alerts") or 0) + (
                 github.get("code_scanning_actionable_high_alerts")
                 if github.get("code_scanning_actionable_high_alerts") is not None
@@ -432,6 +470,7 @@ def _build_security_recommendations(
             only_notes = (
                 type(total) is int
                 and total > 0
+                and github.get("code_scanning_alerts_complete") is True
                 and type(notes) is int
                 and notes == total
                 and not critical_high
@@ -469,7 +508,9 @@ def _build_security_recommendations(
                 }
             )
 
-        if github.get("secret_scanning_status") not in {
+        if _configured_disabled(github, "secret_scanning") or github.get(
+            "secret_scanning_status"
+        ) not in {
             "enabled",
             "alerts-open",
             "unavailable",
@@ -485,7 +526,7 @@ def _build_security_recommendations(
                     "source": "github",
                 }
             )
-        elif github.get("secret_scanning_status") == "alerts-open":
+        if github.get("secret_scanning_status") == "alerts-open":
             recommendations.append(
                 {
                     "key": "review-secret-scanning-alerts",

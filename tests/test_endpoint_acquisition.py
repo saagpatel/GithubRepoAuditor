@@ -13,6 +13,17 @@ from github_repo_auditor.github_endpoint_evidence import (
 from github_repo_auditor.security_intelligence import load_github_security
 
 
+@pytest.fixture(autouse=True)
+def scanner_json_stub(monkeypatch):
+    # Existing endpoint tests supply JSON stubs. Pagination tests replace this method.
+    def request(client, url, params):
+        return SimpleNamespace(
+            status_code=200, headers={}, json=lambda: client._fetch_json(url, params)
+        )
+
+    monkeypatch.setattr(GitHubClient, "_scanner_request", request)
+
+
 def document(packages, name="owner/repo"):
     return {
         "name": name,
@@ -400,7 +411,11 @@ def test_disabled_code_scanning_is_scored_and_recommended(monkeypatch):
     monkeypatch.setattr(client, "_fetch_json", fetch)
     metadata = SimpleNamespace(full_name="owner/repo", private=True)
     disabled = load_github_security(metadata, client)
-    unavailable = {**disabled, "code_scanning_status": "unavailable"}
+    unavailable = {
+        **disabled,
+        "code_scanning_status": "unavailable",
+        "security_and_analysis": {},
+    }
     assert disabled["code_scanning_status"] == "disabled"
     assert _github_provider_score(disabled) < _github_provider_score(unavailable)
     keys = {
