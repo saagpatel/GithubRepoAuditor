@@ -576,6 +576,28 @@ def test_directory_requires_worker(tmp_path):
 
 @pytest.mark.parametrize("blocked_alarm", [False, True])
 @requires_supported_worker
+def test_guarded_directory_import_needs_no_event_loop(tmp_path):
+    script = textwrap.dedent("""
+        import os, sys
+        from github_repo_auditor import checkpoint_worker as w
+        def serve():
+            from github_repo_auditor import checkpoint_directory as d
+            assert d._task() is None
+            assert "asyncio" not in sys.modules
+            assert not any(w._forbidden_module(name) for name in tuple(sys.modules))
+        w._run_checkpoint_worker(serve, parent_pid=os.getppid())
+    """)
+    result = subprocess.run(
+        [sys.executable, *_GIL_ARGS, "-I", "-B", "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@requires_supported_worker
 def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(
     tmp_path, blocked_alarm
 ):

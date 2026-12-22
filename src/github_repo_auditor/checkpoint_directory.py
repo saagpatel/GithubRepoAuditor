@@ -9,7 +9,6 @@ contexts on session exit. The analysis parent never inherits the locks.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import re
 import stat
@@ -40,6 +39,12 @@ def validate_run_id(run_id: str) -> None:
 
 
 def _task():
+    # The synchronous service has no event loop. Importing asyncio just to
+    # check can preload a prohibited interpreter adapter on Python 3.14.
+    # If a caller already uses asyncio, retain the task ownership check.
+    asyncio = sys.modules.get("asyncio")
+    if asyncio is None:
+        return None
     try:
         return asyncio.current_task()
     except RuntimeError:
