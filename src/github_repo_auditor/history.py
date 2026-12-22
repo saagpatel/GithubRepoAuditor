@@ -44,11 +44,11 @@ def archive_report(report_path: Path, history_dir: Path = HISTORY_DIR) -> Path:
         except FileNotFoundError:
             pass
         # Validate and serialize before opening either destination for writing.
-        data = _validate_history_report(json.load(source))
+        report_payload = source.read()
+        data = _validate_history_report(json.loads(report_payload))
         index_payload = _index_payload(dest, history_dir, data)
-        source.seek(0)
         with open_output_file(dest, protected_file=source_info) as output:
-            shutil.copyfileobj(source, output)
+            output.write(report_payload)
             output.flush()
             _set_archive_times(output.fileno(), source_info)
 

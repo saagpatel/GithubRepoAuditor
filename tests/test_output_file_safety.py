@@ -440,3 +440,23 @@ def test_windows_timestamp_uses_os_handle_without_reopening_path(monkeypatch):
         return ticks & 0xFFFFFFFF, ticks >> 32
 
     assert calls == [(12345, None, *parts(info.st_atime_ns), *parts(info.st_mtime_ns))]
+
+
+def test_archive_and_index_use_the_same_captured_source_bytes(tmp_path, monkeypatch):
+    from github_repo_auditor import history
+
+    source = tmp_path / "audit-report-test.json"
+    original = json.dumps(_history_report(2)).encode()
+    source.write_bytes(original)
+    real_index_payload = history._index_payload
+
+    def mutate_source(*args, **kwargs):
+        source.write_text(json.dumps(_history_report(99)))
+        return real_index_payload(*args, **kwargs)
+
+    monkeypatch.setattr(history, "_index_payload", mutate_source)
+    directory = tmp_path / "history"
+    archive = history.archive_report(source, directory)
+    assert archive.read_bytes() == original
+    assert json.loads((directory / "index.json").read_text())[0]["repos_audited"] == 2
+    assert json.loads(source.read_text())["repos_audited"] == 99
