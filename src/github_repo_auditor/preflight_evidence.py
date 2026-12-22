@@ -18,6 +18,14 @@ def count_value(value: object) -> int | None:
     return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
 
 
+def workbook_count(value: object) -> int | str:
+    """Preserve large counts beyond Excel's 15-digit numeric precision."""
+    count = count_value(value)
+    if count is None:
+        return "Unknown"
+    return count if count < 10**15 else str(count)
+
+
 _KEY_SCOPES = {
     "github": "github",
     "github-token": "github",

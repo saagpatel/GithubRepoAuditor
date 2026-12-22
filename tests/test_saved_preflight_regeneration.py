@@ -34,6 +34,17 @@ from tests.test_cli_hardening import _make_args, _make_report_dict
         (
             {
                 "status": "blocked",
+                "blocking_errors": 9007199254740993,
+                "warnings": 0,
+                "checks": [],
+            },
+            "unreadable or inconsistent",
+            "9007199254740993",
+            "0",
+        ),
+        (
+            {
+                "status": "blocked",
                 "blocking_errors": None,
                 "warnings": 2,
                 "checks": [
@@ -134,10 +145,16 @@ def test_saved_preflight_regenerates_real_outputs(
             position = next(
                 i for i, row in enumerate(rows) if row[0] == "Preflight Diagnostics"
             )
-            error_cell = int(errors) if errors.isdecimal() else errors
-            warning_cell = int(warnings) if warnings.isdecimal() else warnings
+
+            def expected_cell(value):
+                return int(value) if value.isdecimal() and len(value) <= 15 else value
+
+            error_cell = expected_cell(errors)
+            warning_cell = expected_cell(warnings)
             assert rows[position + 2][:2] == ("Errors", error_cell)
             assert rows[position + 3][:2] == ("Warnings", warning_cell)
+            if errors == "9007199254740993":
+                assert workbook[sheet].cell(row=position + 3, column=2).data_type == "s"
             if isinstance(summary, dict) and summary.get("status") == "=1+1":
                 assert rows[position + 1][:2] == ("Status", "unknown")
                 cell = workbook[sheet].cell(row=position + 2, column=2)

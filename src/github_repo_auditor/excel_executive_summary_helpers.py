@@ -820,18 +820,17 @@ def build_executive_sheet_content(
         )
         or "Start with the top review queue item, then protect the current profile leaders."
     )
-    from github_repo_auditor.preflight_evidence import interpret_preflight
+    from github_repo_auditor.preflight_evidence import (
+        interpret_preflight,
+        workbook_count,
+    )
 
     evidence = interpret_preflight(data.get("preflight_summary", {}))
     preflight = (
         {
             "status": evidence.status,
-            "blocking_errors": evidence.errors
-            if evidence.errors is not None
-            else "Unknown",
-            "warnings": evidence.warnings
-            if evidence.warnings is not None
-            else "Unknown",
+            "blocking_errors": workbook_count(evidence.errors),
+            "warnings": workbook_count(evidence.warnings),
         }
         if not evidence.absent
         else {}
