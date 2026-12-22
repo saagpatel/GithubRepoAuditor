@@ -590,3 +590,199 @@ def test_comparison_destination_selection_survives_enrichment_race(
     assert destination.read_bytes() == b"another completed comparison"
     assert not companion.exists()
     assert not (tmp_path / baseline.name).exists()
+
+
+@pytest.mark.parametrize("mode", ["targeted", "incremental"])
+@pytest.mark.parametrize("explicit_diff", [False, True])
+def test_partial_audit_preserves_baseline_updated_during_analysis(
+    tmp_path, monkeypatch, sample_metadata, mode, explicit_diff
+):
+    from dataclasses import replace
+
+    from github_repo_auditor.models import RepoAudit
+    from tests.test_cli_hardening import _make_args, _make_report_dict
+
+    run_audit, _, _ = _isolate_cli(monkeypatch)
+    other = replace(
+        sample_metadata,
+        name="other-repo",
+        full_name="user/other-repo",
+        html_url="https://github.com/user/other-repo",
+        clone_url="https://github.com/user/other-repo.git",
+    )
+    data = _make_report_dict(sample_metadata, baseline_size=2)
+    second = json.loads(json.dumps(data["audits"][0]))
+    second["metadata"].update(name=other.name, full_name=other.full_name)
+    data["audits"].append(second)
+    baseline = tmp_path / "audit-report-testuser-2026-01-01.json"
+    baseline.write_bytes(json.dumps(data).encode("utf-8"))
+    original_bytes = baseline.read_bytes()
+    alternative = tmp_path / "alternative.json"
+    alternative.write_bytes(baseline.read_bytes())
+    args = _make_args(
+        username="testuser",
+        repos=[sample_metadata.name],
+        diff=alternative if explicit_diff else None,
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_fingerprints",
+        lambda *_: {
+            sample_metadata.name: {"pushed_at": "old"},
+            other.name: {"pushed_at": other.pushed_at.isoformat()},
+        },
+    )
+    updated = json.loads(json.dumps(data))
+    updated["audits"][1]["overall_score"] = 0.99
+    competing_bytes = json.dumps(updated).encode("utf-8")
+    attempted = []
+
+    def analyze(repos, **kwargs):
+        attempted.append(True)
+        baseline.write_bytes(competing_bytes)
+        return [
+            RepoAudit(
+                metadata=repos[0],
+                analyzer_results=[],
+                overall_score=0.75,
+                completeness_tier="functional",
+            )
+        ]
+
+    monkeypatch.setattr(run_audit, "_analyze_repos", analyze)
+    entry = (
+        run_audit._run_targeted_audit
+        if mode == "targeted"
+        else run_audit._run_incremental_audit
+    )
+    try:
+        with pytest.raises(ValueError, match="input changed"):
+            entry(
+                args,
+                None,
+                tmp_path,
+                all_repos=[sample_metadata, other],
+                errors=[],
+                custom_weights=None,
+                scoring_profile_name="baseline",
+            )
+    except PermissionError:
+        if os.name != "nt" or not attempted:
+            raise
+        assert baseline.read_bytes() == original_bytes
+        assert not list(tmp_path.glob("audit-diff-*"))
+        return
+    assert baseline.read_bytes() == competing_bytes
+    assert not list(tmp_path.glob("audit-diff-*"))
+    assert list(tmp_path.glob("audit-report-*.json")) == [baseline]
+
+
+@pytest.mark.parametrize("campaign", [None, "security-review"])
+def test_incremental_no_change_preserves_updated_baseline(
+    tmp_path, monkeypatch, sample_metadata, campaign
+):
+    from tests.test_cli_hardening import _make_args, _make_report_dict
+
+    run_audit, _, _ = _isolate_cli(monkeypatch)
+    data = _make_report_dict(sample_metadata)
+    baseline = tmp_path / "audit-report-testuser-2026-01-01.json"
+    baseline.write_bytes(json.dumps(data).encode("utf-8"))
+    original_bytes = baseline.read_bytes()
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_fingerprints",
+        lambda *_: {
+            sample_metadata.name: {"pushed_at": sample_metadata.pushed_at.isoformat()}
+        },
+    )
+    competing_bytes = b'{"independent": "update"}'
+    attempted = []
+
+    def enrich(current, **kwargs):
+        attempted.append(True)
+        baseline.write_bytes(competing_bytes)
+        return current
+
+    monkeypatch.setattr(run_audit, "_enrich_report_with_operator_state", enrich)
+    try:
+        with pytest.raises(ValueError, match="input changed"):
+            run_audit._run_incremental_audit(
+                _make_args(username="testuser", campaign=campaign),
+                None,
+                tmp_path,
+                all_repos=[sample_metadata],
+                errors=[],
+                custom_weights=None,
+                scoring_profile_name="baseline",
+            )
+    except PermissionError:
+        if os.name != "nt" or not attempted:
+            raise
+        assert baseline.read_bytes() == original_bytes
+        assert not list(tmp_path.glob("audit-diff-*"))
+        return
+    assert baseline.read_bytes() == competing_bytes
+    assert not list(tmp_path.glob("audit-diff-*"))
+
+
+@pytest.mark.parametrize("change", ["replace", "in_place"])
+@pytest.mark.parametrize("same_path", [False, True])
+def test_published_report_change_stops_comparison_publication(
+    tmp_path, monkeypatch, change, same_path
+):
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    baseline = write_json_report(
+        report, tmp_path if same_path else tmp_path / "history"
+    )
+    destination = tmp_path / baseline.name
+    original_check = run_audit._check_published_report
+    saved = []
+
+    def change_then_check(path, stream, snapshot):
+        if not saved:
+            saved.append(path.read_bytes())
+            if change == "replace":
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(b"independent report")
+                replacement.replace(path)
+            else:
+                path.write_bytes(b"independent report")
+        return original_check(path, stream, snapshot)
+
+    monkeypatch.setattr(run_audit, "_check_published_report", change_then_check)
+    try:
+        with pytest.raises(
+            ValueError, match="Published report changed|Output file changed"
+        ):
+            run_audit._write_report_outputs(
+                report, args, tmp_path, diff_source=baseline
+            )
+    except PermissionError:
+        if os.name != "nt" or change != "replace":
+            raise
+        assert destination.read_bytes() == saved[0]
+    else:
+        assert destination.read_bytes() == b"independent report"
+    assert not list(tmp_path.glob("audit-diff-*"))
+
+
+def test_no_comparison_rechecks_baseline_after_serialization(tmp_path, monkeypatch):
+    from github_repo_auditor import reporter
+
+    run_audit, args, _ = _isolate_cli(monkeypatch)
+    report = make_report()
+    baseline = write_json_report(report, tmp_path / "history")
+    snapshot = (baseline, baseline.stat())
+    serialize = reporter.serialize_public_report
+
+    def serialize_then_change(current):
+        payload = serialize(current)
+        baseline.write_bytes(b"another completed baseline")
+        return payload
+
+    monkeypatch.setattr(reporter, "serialize_public_report", serialize_then_change)
+    with pytest.raises(ValueError, match="input changed"):
+        run_audit._write_report_outputs(
+            report, args, tmp_path, baseline_snapshot=snapshot
+        )
+    assert baseline.read_bytes() == b"another completed baseline"
+    assert not (tmp_path / "audit-report-example-2026-01-01.json").exists()

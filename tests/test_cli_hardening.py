@@ -1601,7 +1601,13 @@ def test_incremental_noop_regenerates_from_latest_report(
     report_data["audits"][0]["metadata"]["name"] = sample_metadata.name
 
     monkeypatch.setattr(
-        run_audit, "_load_latest_report", lambda _output_dir: (report_path, report_data)
+        run_audit,
+        "_load_audit_baseline",
+        lambda _output_dir, _stack: (
+            report_path,
+            report_data,
+            (report_path, report_path.stat()),
+        ),
     )
     monkeypatch.setattr(
         "github_repo_auditor.history.load_fingerprints",
@@ -1620,6 +1626,7 @@ def test_incremental_noop_regenerates_from_latest_report(
         existing_report_path,
         existing_report_data,
         watch_state_override=None,
+        baseline_snapshot=None,
     ):
         calls.append(
             {
@@ -1666,6 +1673,8 @@ def test_targeted_audit_uses_full_filtered_portfolio_for_baseline(
         language="Rust",
     )
     report_data = _make_report_dict(sample_metadata, baseline_size=2)
+    report_path = tmp_path / "audit-report-testuser-2026-03-29.json"
+    report_path.write_text(json.dumps(report_data), encoding="utf-8")
     captured: dict[str, object] = {}
 
     def _record_baseline(repos):
@@ -1722,7 +1731,7 @@ def test_targeted_audit_uses_full_filtered_portfolio_for_baseline(
         errors=[],
         custom_weights=None,
         scoring_profile_name="baseline",
-        existing_report_path=tmp_path / "audit-report-testuser-2026-03-29.json",
+        existing_report_path=report_path,
         existing_report_data=report_data,
     )
 
@@ -1747,7 +1756,13 @@ def test_incremental_audit_delegates_changed_repos_to_targeted_path(
     captured: dict[str, object] = {}
 
     monkeypatch.setattr(
-        run_audit, "_load_latest_report", lambda _output_dir: (report_path, report_data)
+        run_audit,
+        "_load_audit_baseline",
+        lambda _output_dir, _stack: (
+            report_path,
+            report_data,
+            (report_path, report_path.stat()),
+        ),
     )
     monkeypatch.setattr(
         "github_repo_auditor.history.load_fingerprints",

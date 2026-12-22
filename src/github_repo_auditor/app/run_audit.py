@@ -44,7 +44,6 @@ from github_repo_auditor.report_enrichment import (
 )
 from github_repo_auditor.report_state import (
     audit_from_dict as _audit_from_dict,
-    load_latest_report as _load_latest_report,
     report_from_dict as _report_from_dict,
 )
 from github_repo_auditor.report_operating_paths import (
@@ -1075,8 +1074,8 @@ def _check_comparison_inputs(snapshots, published_report=None):
     from github_repo_auditor.output_file_safety import same_file_snapshot
 
     for path, info in snapshots:
-        if published_report is not None and _comparison_paths_alias(
-            path, published_report
+        if published_report is not None and os.path.abspath(path) == os.path.abspath(
+            published_report
         ):
             continue
         if not same_file_snapshot(path.stat(), info):
@@ -1125,6 +1124,22 @@ def _check_comparison_handles(paths, inputs, streams, snapshots, published_repor
     return tuple(checked)
 
 
+def _check_published_report(path, stream, snapshot):
+    from github_repo_auditor.output_file_safety import (
+        same_file_snapshot,
+        validate_open_output_file,
+    )
+
+    try:
+        opened = validate_open_output_file(path, stream, protected_files=())
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            "Published report changed before comparison publication"
+        ) from exc
+    if not same_file_snapshot(opened, snapshot):
+        raise ValueError("Published report changed before comparison publication")
+
+
 def _read_comparison_input(stack: ExitStack, path: Path):
     from github_repo_auditor.output_file_safety import (
         open_existing_output_file,
@@ -1153,6 +1168,7 @@ def _write_report_outputs(
     archive: bool = True,
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
+    baseline_snapshot=None,
 ) -> dict[str, object]:
     with ExitStack() as input_stack:
         return _write_report_outputs_held(
@@ -1167,6 +1183,7 @@ def _write_report_outputs(
             archive=archive,
             save_fingerprint_data=save_fingerprint_data,
             diff_source=diff_source,
+            baseline_snapshot=baseline_snapshot,
         )
 
 
@@ -1183,6 +1200,7 @@ def _write_report_outputs_held(
     archive=True,
     save_fingerprint_data=True,
     diff_source=None,
+    baseline_snapshot=None,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_report_data, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1227,10 +1245,12 @@ def _write_report_outputs_held(
 
     diff_dict = None
     diff_outputs = None
-    snapshots = []
+    snapshots = [baseline_snapshot] if baseline_snapshot is not None else []
+    _check_comparison_inputs(snapshots)
     if diff_source:
         previous_data, snapshot = _read_comparison_input(input_stack, diff_source)
         snapshots.append(snapshot)
+        _check_comparison_inputs(snapshots)
         if write_json:
             current_data = public_report_data(report)
         else:
@@ -1253,7 +1273,7 @@ def _write_report_outputs_held(
                 format_diff_markdown(diff).encode("utf-8", "strict"),
                 json.dumps(diff_dict, indent=2, allow_nan=False).encode("ascii"),
             ),
-            (diff_source, json_path),
+            (diff_source, json_path, *(path for path, _ in snapshots)),
         )
         print_info(
             f"Diff: {len(diff.tier_changes)} tier changes, "
@@ -1283,9 +1303,10 @@ def _write_report_outputs_held(
         else None
     )
     if diff_outputs is None:
+        _check_comparison_inputs(snapshots)
         if write_json:
             json_path = write_json_report(
-                report, output_dir, (json_path, report_snapshot)
+                report, output_dir, (json_path, report_snapshot), snapshots
             )
     else:
         from github_repo_auditor.output_file_safety import (
@@ -1320,6 +1341,8 @@ def _write_report_outputs_held(
             protected = _check_comparison_handles(paths, inputs, streams, snapshots)
             for path, snapshot in zip(paths, comparison_snapshots, strict=True):
                 _check_destination_snapshot(path, snapshot)
+            report_stream = None
+            published_snapshot = None
             if write_json:
                 assert report_payload is not None
                 report_stream = stack.enter_context(
@@ -1341,6 +1364,8 @@ def _write_report_outputs_held(
                 os.ftruncate(report_stream.fileno(), 0)
                 report_stream.write(report_payload)
                 report_stream.flush()
+                published_snapshot = os.fstat(report_stream.fileno())
+                _check_published_report(json_path, report_stream, published_snapshot)
             _check_comparison_handles(
                 paths,
                 inputs,
@@ -1349,6 +1374,10 @@ def _write_report_outputs_held(
                 published_report=json_path if write_json else None,
             )
             for index, payload in enumerate(payloads):
+                if report_stream is not None:
+                    _check_published_report(
+                        json_path, report_stream, published_snapshot
+                    )
                 if index not in streams:
                     stream = stack.enter_context(
                         open_output_file(paths[index], truncate=False, require_new=True)
@@ -1364,6 +1393,10 @@ def _write_report_outputs_held(
                     snapshots,
                     published_report=json_path if write_json else None,
                 )
+                if report_stream is not None:
+                    _check_published_report(
+                        json_path, report_stream, published_snapshot
+                    )
                 stream, _ = streams[index]
                 os.ftruncate(stream.fileno(), 0)
                 stream.write(payload)
@@ -1790,6 +1823,16 @@ def _print_output_summary(
     print_info(_normal_audit_next_step_hint(report.username))
 
 
+def _load_audit_baseline(output_dir: Path, stack: ExitStack):
+    """Read the selected merge baseline and retain its checked handle."""
+    reports = list(output_dir.glob("audit-report-*.json"))
+    if not reports:
+        return None, None, None
+    path = max(reports, key=lambda candidate: candidate.stat().st_mtime)
+    data, snapshot = _read_comparison_input(stack, path)
+    return path, data, snapshot
+
+
 def _run_targeted_audit(
     args,
     client: GitHubClient,
@@ -1801,120 +1844,131 @@ def _run_targeted_audit(
     scoring_profile_name: str,
     existing_report_path: Path | None = None,
     existing_report_data: dict | None = None,
+    existing_report_snapshot=None,
     watch_plan=None,
     latest_trusted_baseline: dict | None = None,
 ) -> None:
     """Audit only specific repos and merge into the most recent full report."""
-    target_names = _resolve_repo_names(args.repos)
-    print_status(f"Targeted audit: {len(target_names)} repos")
+    with ExitStack() as baseline_stack:
+        target_names = _resolve_repo_names(args.repos)
+        print_status(f"Targeted audit: {len(target_names)} repos")
 
-    if existing_report_path is None and existing_report_data is None:
-        existing_report_path, existing_report_data = _load_latest_report(output_dir)
+        if existing_report_path is None and existing_report_data is None:
+            existing_report_path, existing_report_data, existing_report_snapshot = (
+                _load_audit_baseline(output_dir, baseline_stack)
+            )
+        elif existing_report_path is not None and existing_report_snapshot is None:
+            loaded, existing_report_snapshot = _read_comparison_input(
+                baseline_stack, existing_report_path
+            )
+            if loaded != existing_report_data:
+                raise ValueError("Supplied audit baseline does not match its source")
 
-    filtered_repos = _filter_repos(
-        all_repos,
-        skip_forks=args.skip_forks,
-        skip_archived=args.skip_archived,
-    )
-    targeted_repos, missing = _select_target_repos(target_names, filtered_repos)
-    run_errors = list(errors)
-    for name in missing:
-        run_errors.append(
-            {
-                "repo": f"{args.username}/{name}",
-                "error": "Repo not found in fetched metadata",
-            }
+        filtered_repos = _filter_repos(
+            all_repos,
+            skip_forks=args.skip_forks,
+            skip_archived=args.skip_archived,
         )
-        print_warning(f"Repo not found: {name}")
+        targeted_repos, missing = _select_target_repos(target_names, filtered_repos)
+        run_errors = list(errors)
+        for name in missing:
+            run_errors.append(
+                {
+                    "repo": f"{args.username}/{name}",
+                    "error": "Repo not found in fetched metadata",
+                }
+            )
+            print_warning(f"Repo not found: {name}")
 
-    if not targeted_repos:
-        print_warning("No repos to audit.")
-        return
+        if not targeted_repos:
+            print_warning("No repos to audit.")
+            return
 
-    baseline_context = build_baseline_context_from_args(
-        args,
-        scoring_profile=scoring_profile_name,
-        portfolio_baseline_size=len(filtered_repos),
-    )
-    if not _ensure_partial_run_baseline_compatible(
-        existing_report_data, baseline_context
-    ):
-        return
+        baseline_context = build_baseline_context_from_args(
+            args,
+            scoring_profile=scoring_profile_name,
+            portfolio_baseline_size=len(filtered_repos),
+        )
+        if not _ensure_partial_run_baseline_compatible(
+            existing_report_data, baseline_context
+        ):
+            return
 
-    portfolio_lang_freq = _portfolio_lang_freq_for_filtered_baseline(filtered_repos)
-    runtime_stats: dict[str, float] = {}
-    new_audits = _analyze_repos(
-        targeted_repos,
-        args=args,
-        client=client,
-        portfolio_lang_freq=portfolio_lang_freq,
-        custom_weights=custom_weights,
-        runtime_stats=runtime_stats,
-    )
-    if not new_audits:
-        return
+        portfolio_lang_freq = _portfolio_lang_freq_for_filtered_baseline(filtered_repos)
+        runtime_stats: dict[str, float] = {}
+        new_audits = _analyze_repos(
+            targeted_repos,
+            args=args,
+            client=client,
+            portfolio_lang_freq=portfolio_lang_freq,
+            custom_weights=custom_weights,
+            runtime_stats=runtime_stats,
+        )
+        if not new_audits:
+            return
 
-    # Load existing audits from the latest report so we can merge into them
-    existing_audits = (
-        existing_report_data.get("audits", []) if existing_report_data else []
-    )
-    if existing_report_path:
-        print_info(
-            f"Merging into {existing_report_path.name} ({len(existing_audits)} existing repos)"
+        # Load existing audits from the latest report so we can merge into them
+        existing_audits = (
+            existing_report_data.get("audits", []) if existing_report_data else []
+        )
+        if existing_report_path:
+            print_info(
+                f"Merging into {existing_report_path.name} ({len(existing_audits)} existing repos)"
+            )
+
+        # Replace any existing audit entries for the re-analyzed repos
+        new_names = {audit.metadata.name for audit in new_audits}
+        kept_audits = [
+            _audit_from_dict(audit_data)
+            for audit_data in existing_audits
+            if audit_data["metadata"]["name"] not in new_names
+        ]
+        # new_audits first so they appear at the top of the report
+        merged_audits = list(new_audits) + kept_audits
+        total_repos = (
+            existing_report_data.get("total_repos", len(filtered_repos))
+            if existing_report_data
+            else len(filtered_repos)
         )
 
-    # Replace any existing audit entries for the re-analyzed repos
-    new_names = {audit.metadata.name for audit in new_audits}
-    kept_audits = [
-        _audit_from_dict(audit_data)
-        for audit_data in existing_audits
-        if audit_data["metadata"]["name"] not in new_names
-    ]
-    # new_audits first so they appear at the top of the report
-    merged_audits = list(new_audits) + kept_audits
-    total_repos = (
-        existing_report_data.get("total_repos", len(filtered_repos))
-        if existing_report_data
-        else len(filtered_repos)
-    )
+        report = AuditReport.from_audits(
+            args.username,
+            merged_audits,
+            run_errors,
+            total_repos,
+            scoring_profile=scoring_profile_name,
+            run_mode="targeted",
+            portfolio_baseline_size=len(filtered_repos),
+            baseline_signature=baseline_context["baseline_signature"],
+            baseline_context=baseline_context,
+        )
+        report.watch_state = build_watch_state(
+            args,
+            scoring_profile=scoring_profile_name,
+            portfolio_baseline_size=len(filtered_repos),
+            run_mode="targeted",
+            watch_plan=watch_plan,
+            latest_trusted_baseline=latest_trusted_baseline,
+            full_refresh_interval_days=FULL_REFRESH_DAYS,
+        )
+        report.preflight_summary = getattr(args, "_preflight_summary", {})
+        report.runtime_breakdown = runtime_stats
+        _apply_requested_reconciliation(report, args, merged_audits)
 
-    report = AuditReport.from_audits(
-        args.username,
-        merged_audits,
-        run_errors,
-        total_repos,
-        scoring_profile=scoring_profile_name,
-        run_mode="targeted",
-        portfolio_baseline_size=len(filtered_repos),
-        baseline_signature=baseline_context["baseline_signature"],
-        baseline_context=baseline_context,
-    )
-    report.watch_state = build_watch_state(
-        args,
-        scoring_profile=scoring_profile_name,
-        portfolio_baseline_size=len(filtered_repos),
-        run_mode="targeted",
-        watch_plan=watch_plan,
-        latest_trusted_baseline=latest_trusted_baseline,
-        full_refresh_interval_days=FULL_REFRESH_DAYS,
-    )
-    report.preflight_summary = getattr(args, "_preflight_summary", {})
-    report.runtime_breakdown = runtime_stats
-    _apply_requested_reconciliation(report, args, merged_audits)
-
-    outputs = _write_report_outputs(
-        report,
-        args,
-        output_dir,
-        client=client,
-        cache=None,
-        diff_source=args.diff or existing_report_path,
-    )
-    _print_output_summary(
-        f"Targeted audit: {len(new_audits)} new/updated + {len(kept_audits)} existing = {len(merged_audits)} total",
-        report,
-        outputs,
-    )
+        outputs = _write_report_outputs(
+            report,
+            args,
+            output_dir,
+            client=client,
+            cache=None,
+            diff_source=args.diff or existing_report_path,
+            baseline_snapshot=existing_report_snapshot,
+        )
+        _print_output_summary(
+            f"Targeted audit: {len(new_audits)} new/updated + {len(kept_audits)} existing = {len(merged_audits)} total",
+            report,
+            outputs,
+        )
 
 
 def _regenerate_outputs_from_latest_report(
@@ -1925,6 +1979,7 @@ def _regenerate_outputs_from_latest_report(
     existing_report_path: Path,
     existing_report_data: dict,
     watch_state_override: dict | None = None,
+    baseline_snapshot=None,
 ) -> None:
     report = _report_from_dict(existing_report_data)
     if getattr(args, "_preflight_summary", {}):
@@ -1941,6 +1996,7 @@ def _regenerate_outputs_from_latest_report(
         write_json=needs_fresh_json,
         archive=needs_fresh_json,
         save_fingerprint_data=False,
+        baseline_snapshot=baseline_snapshot,
     )
     print(
         f"\n✓ Regenerated outputs from latest audit for {report.username}\n"
@@ -1973,90 +2029,95 @@ def _run_incremental_audit(
     latest_trusted_baseline: dict | None = None,
 ) -> None:
     """Only re-audit repos whose pushed_at changed since last run."""
-    from github_repo_auditor.history import load_fingerprints
+    with ExitStack() as baseline_stack:
+        from github_repo_auditor.history import load_fingerprints
 
-    existing_report_path, existing_report_data = _load_latest_report(output_dir)
-    if not existing_report_path or not existing_report_data:
-        print_warning("No previous audit report found. Run a full audit first.")
-        return
+        existing_report_path, existing_report_data, existing_report_snapshot = (
+            _load_audit_baseline(output_dir, baseline_stack)
+        )
+        if not existing_report_path or not existing_report_data:
+            print_warning("No previous audit report found. Run a full audit first.")
+            return
 
-    fingerprints = load_fingerprints(output_dir / ".audit-fingerprints.json")
-    if not fingerprints:
-        print_warning("No fingerprints found. Run a full audit first.")
-        print_info(f"Usage: python -m github_repo_auditor {args.username}")
-        return
+        fingerprints = load_fingerprints(output_dir / ".audit-fingerprints.json")
+        if not fingerprints:
+            print_warning("No fingerprints found. Run a full audit first.")
+            print_info(f"Usage: python -m github_repo_auditor {args.username}")
+            return
 
-    repos = _filter_repos(
-        all_repos, skip_forks=args.skip_forks, skip_archived=args.skip_archived
-    )
+        repos = _filter_repos(
+            all_repos, skip_forks=args.skip_forks, skip_archived=args.skip_archived
+        )
 
-    # Compare current pushed_at timestamps against stored fingerprints
-    changed: list[str] = []
-    new: list[str] = []
-    for repo in repos:
-        prev = fingerprints.get(repo.name)
-        curr_pushed = repo.pushed_at.isoformat() if repo.pushed_at else None
-        if prev is None:
-            # Repo not seen before — add to audit queue
-            new.append(repo.name)
-        elif prev.get("pushed_at") != curr_pushed:
-            # pushed_at changed — new commits since last run
-            changed.append(repo.name)
+        # Compare current pushed_at timestamps against stored fingerprints
+        changed: list[str] = []
+        new: list[str] = []
+        for repo in repos:
+            prev = fingerprints.get(repo.name)
+            curr_pushed = repo.pushed_at.isoformat() if repo.pushed_at else None
+            if prev is None:
+                # Repo not seen before — add to audit queue
+                new.append(repo.name)
+            elif prev.get("pushed_at") != curr_pushed:
+                # pushed_at changed — new commits since last run
+                changed.append(repo.name)
 
-    needs_audit = changed + new
-    unchanged = len(repos) - len(needs_audit)
-    print_info(
-        f"Incremental: {len(needs_audit)} need audit "
-        f"({len(changed)} changed, {len(new)} new), {unchanged} unchanged"
-    )
+        needs_audit = changed + new
+        unchanged = len(repos) - len(needs_audit)
+        print_info(
+            f"Incremental: {len(needs_audit)} need audit "
+            f"({len(changed)} changed, {len(new)} new), {unchanged} unchanged"
+        )
 
-    if not needs_audit:
+        if not needs_audit:
+            effective_watch_plan = watch_plan or argparse.Namespace(
+                mode="incremental",
+                reason="manual-incremental-run",
+                full_refresh_due=False,
+            )
+            print_info("No changes. Regenerating outputs from latest report.")
+            watch_state = build_watch_state(
+                args,
+                scoring_profile=scoring_profile_name,
+                portfolio_baseline_size=existing_report_data.get(
+                    "portfolio_baseline_size", len(repos)
+                ),
+                run_mode="incremental",
+                watch_plan=effective_watch_plan,
+                latest_trusted_baseline=latest_trusted_baseline,
+                full_refresh_interval_days=FULL_REFRESH_DAYS,
+            )
+            _regenerate_outputs_from_latest_report(
+                args,
+                output_dir,
+                client=client,
+                existing_report_path=existing_report_path,
+                existing_report_data=existing_report_data,
+                watch_state_override=watch_state,
+                baseline_snapshot=existing_report_snapshot,
+            )
+            return
+
+        args.repos = needs_audit
         effective_watch_plan = watch_plan or argparse.Namespace(
             mode="incremental",
             reason="manual-incremental-run",
             full_refresh_due=False,
         )
-        print_info("No changes. Regenerating outputs from latest report.")
-        watch_state = build_watch_state(
+        _run_targeted_audit(
             args,
-            scoring_profile=scoring_profile_name,
-            portfolio_baseline_size=existing_report_data.get(
-                "portfolio_baseline_size", len(repos)
-            ),
-            run_mode="incremental",
-            watch_plan=effective_watch_plan,
-            latest_trusted_baseline=latest_trusted_baseline,
-            full_refresh_interval_days=FULL_REFRESH_DAYS,
-        )
-        _regenerate_outputs_from_latest_report(
-            args,
+            client,
             output_dir,
-            client=client,
+            all_repos=all_repos,
+            errors=errors,
+            custom_weights=custom_weights,
+            scoring_profile_name=scoring_profile_name,
             existing_report_path=existing_report_path,
             existing_report_data=existing_report_data,
-            watch_state_override=watch_state,
+            existing_report_snapshot=existing_report_snapshot,
+            watch_plan=effective_watch_plan,
+            latest_trusted_baseline=latest_trusted_baseline,
         )
-        return
-
-    args.repos = needs_audit
-    effective_watch_plan = watch_plan or argparse.Namespace(
-        mode="incremental",
-        reason="manual-incremental-run",
-        full_refresh_due=False,
-    )
-    _run_targeted_audit(
-        args,
-        client,
-        output_dir,
-        all_repos=all_repos,
-        errors=errors,
-        custom_weights=custom_weights,
-        scoring_profile_name=scoring_profile_name,
-        existing_report_path=existing_report_path,
-        existing_report_data=existing_report_data,
-        watch_plan=effective_watch_plan,
-        latest_trusted_baseline=latest_trusted_baseline,
-    )
 
 
 def _load_scoring_profile(

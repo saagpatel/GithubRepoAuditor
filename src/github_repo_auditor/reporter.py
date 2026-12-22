@@ -118,7 +118,9 @@ def public_report_data(report: AuditReport) -> dict:
     return json.loads(encoded)
 
 
-def write_json_report(report: AuditReport, output_dir: Path, selection=None) -> Path:
+def write_json_report(
+    report: AuditReport, output_dir: Path, selection=None, input_snapshots=()
+) -> Path:
     """Write the full audit report as JSON."""
     if selection is not None:
         path, snapshot = selection
@@ -130,6 +132,7 @@ def write_json_report(report: AuditReport, output_dir: Path, selection=None) -> 
             expected_file=snapshot,
             require_new=snapshot is None,
             require_existing=snapshot is not None,
+            input_snapshots=input_snapshots,
         )
     return _write_report_payload(report, output_dir, serialize_public_report(report))
 
@@ -151,13 +154,21 @@ def _write_report_payload(
     require_new: bool = False,
     require_existing: bool = False,
     selected_path: Path | None = None,
+    input_snapshots=(),
 ) -> Path:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     path = selected_path or _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
-    held = bool(protected_files) or expected_file is not None
+
+    def check_inputs():
+        for source, snapshot in input_snapshots:
+            if not same_file_snapshot(source.stat(), snapshot):
+                raise ValueError("Comparison input changed before publication")
+
+    check_inputs()
+    held = bool(protected_files or input_snapshots) or expected_file is not None
     with open_output_file(
         path,
         truncate=not held,
@@ -168,6 +179,7 @@ def _write_report_payload(
             opened = validate_open_output_file(
                 path, stream, protected_files=protected_files
             )
+            check_inputs()
             if expected_file is not None and not same_file_snapshot(
                 opened, expected_file
             ):
