@@ -17,9 +17,8 @@ from github_repo_auditor.checkpoint_codec import (
     qualified_identity,
 )
 from github_repo_auditor.checkpoint_outputs import (
-    _json_bytes,
+    finalize_checkpoint_report,
     require_checkpoint_report_scope,
-    validate_finalized_checkpoint_report,
 )
 from github_repo_auditor.checkpoint_privacy import require_checkpoint_credential_free
 from github_repo_auditor.report_state import report_from_dict
@@ -35,8 +34,12 @@ def _validate_report(report_data: dict, report_path: Path) -> dict:
     require_checkpoint_credential_free(str(report_path))
     require_checkpoint_report_scope(report_data)
     # Use the publisher's exact indented, ASCII-escaped representation.
-    finalized = validate_finalized_checkpoint_report(_json_bytes(report_data))
-    if encode_json(finalized) != encoded:
+    finalized, _ = finalize_checkpoint_report(report_data)
+    original_scope = "checkpoint_scope" in report_data
+    normalized = dict(finalized)
+    if not original_scope:
+        normalized.pop("checkpoint_scope")
+    if encode_json(normalized) != encoded:
         raise ValueError("Checkpoint warehouse report requires sanitized JSON.")
     username = report_data.get("username")
     timestamp = report_data.get("generated_at")

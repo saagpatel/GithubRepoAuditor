@@ -482,3 +482,47 @@ def test_rejects_matching_live_rows_with_retained_free_pages(report_data, report
         conn.close()
     with pytest.raises(ValueError, match="bytes do not match"):
         verify_checkpoint_warehouse(changed, report_data, report_path)
+
+
+def test_scope_label_counts_toward_final_report_limit(
+    report_data, report_path, monkeypatch
+):
+    from github_repo_auditor import checkpoint_codec, checkpoint_outputs
+
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    unlabeled = checkpoint_outputs._json_bytes(report_data)
+    finalized, labeled = checkpoint_outputs.finalize_checkpoint_report(report_data)
+    assert len(unlabeled) < len(labeled)
+    assert finalized["checkpoint_scope"] == checkpoint_outputs._checkpoint_scope()
+    assert "checkpoint_scope" not in report_data
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", len(unlabeled))
+    with pytest.raises(ValueError, match="byte limit"):
+        prepare_checkpoint_warehouse(report_data, report_path)
+    with pytest.raises(ValueError, match="byte limit"):
+        verify_checkpoint_warehouse(data, report_data, report_path)
+
+
+def test_warehouse_stops_nested_finalization_at_limit(
+    report_data, report_path, monkeypatch
+):
+    from github_repo_auditor import checkpoint_codec, checkpoint_outputs
+
+    nested = ["leaf"] * 10000 + ["unvisited-sentinel"]
+    for _ in range(12):
+        nested = [nested]
+    report_data["baseline_context"] = {"nested": nested}
+    limit = len(checkpoint_codec.encode_json(report_data)) + 1000
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", limit)
+    normalize = checkpoint_outputs.normalize_checkpoint_json
+
+    def guarded(value):
+        if isinstance(value, str) and value == "unvisited-sentinel":
+            pytest.fail("serialization traversed beyond the byte limit")
+        return normalize(value)
+
+    monkeypatch.setattr(checkpoint_outputs, "normalize_checkpoint_json", guarded)
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: pytest.fail("opened SQLite")
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        prepare_checkpoint_warehouse(report_data, report_path)
