@@ -124,7 +124,7 @@ def _validate_history_report(data: object) -> dict:
 
     if not scored_mapping(data.get("lenses", {}), "average_score"):
         raise ValueError("Invalid history portfolio lenses")
-    if any(not number(v) for v in data.get("tier_distribution", {}).values()):
+    if any(type(v) is not int or v < 0 for v in data.get("tier_distribution", {}).values()):
         raise ValueError("Invalid history tier counts")
     profiles = data.get("profiles", {})
     if not isinstance(profiles, dict) or any(
@@ -157,7 +157,7 @@ def _validate_history_report(data: object) -> dict:
             not isinstance(metadata, dict)
             or not isinstance(metadata.get("name"), str)
             or not metadata["name"]
-            or not isinstance(metadata.get("language") or "", str)
+            or not (metadata.get("language") is None or isinstance(metadata["language"], str))
             or type(audit.get("overall_score")) not in (int, float)
         ):
             raise ValueError("Invalid history audit metadata or score")
@@ -201,11 +201,11 @@ def _read_history_report(path: Path) -> dict:
 
 
 def _read_language_snapshot(path: Path) -> dict:
-    """Allow legacy language-only observations here, never for comparison."""
+    """Read language observations independently of comparison report metadata."""
     with open_existing_output_file(path) as source:
         data = json.loads(source.read().decode("utf-8"))
-    if not isinstance(data, dict) or set(data) != {"audits"}:
-        return _validate_history_report(data)
+    if not isinstance(data, dict) or "audits" not in data:
+        raise ValueError("Missing language observations")
     rows = data["audits"]
     if not isinstance(rows, list) or not rows:
         raise ValueError("Missing language observations")
@@ -215,8 +215,7 @@ def _read_language_snapshot(path: Path) -> dict:
             not isinstance(meta, dict)
             or not isinstance(meta.get("name"), str)
             or not meta["name"].strip()
-            or "language" not in meta
-            or not (meta["language"] is None or isinstance(meta["language"], str))
+            or not (meta.get("language") is None or isinstance(meta["language"], str))
         ):
             raise ValueError("Invalid language observation")
     return data
@@ -299,9 +298,8 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
 
     Returns list of {date, average_score, tier_distribution, top_repos: {name: score}}.
     """
-    reports = list(_history_reports(history_dir, max_runs))
     trends: list[dict] = []
-    for _, data in reversed(reports):
+    for _, data in _history_reports(history_dir, max_runs):
         top_repos = {
             audit["metadata"]["name"]: audit["overall_score"]
             for audit in sorted(
@@ -320,6 +318,7 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
             }
         )
 
+    trends.reverse()
     return trends
 
 
@@ -331,12 +330,18 @@ def load_repo_score_history(
 
     Returns {repo_name: [score_run1, score_run2, ...]} in chronological order.
     """
-    history: dict[str, list[float]] = {}
-    for _, data in reversed(list(_history_reports(history_dir, max_runs))):
+    runs: list[list[tuple[str, float]]] = []
+    for _, data in _history_reports(history_dir, max_runs):
+        run = []
         for audit in data.get("audits", []):
             name = audit["metadata"]["name"]
             if name:
-                history.setdefault(name, []).append(audit["overall_score"])
+                run.append((name, audit["overall_score"]))
+        runs.append(run)
+    history: dict[str, list[float]] = {}
+    for run in reversed(runs):
+        for name, score in run:
+            history.setdefault(name, []).append(score)
 
     return history
 
@@ -353,9 +358,7 @@ def load_language_trends(
     """
     all_languages: set[str] = set()
     runs: list[dict[str, int]] = []
-    for _, data in reversed(
-        list(_history_reports(history_dir, max_runs, language_only=True))
-    ):
+    for _, data in _history_reports(history_dir, max_runs, language_only=True):
         lang_counts: dict[str, int] = {}
         for audit in data.get("audits", []):
             lang = audit["metadata"].get("language")
@@ -363,6 +366,8 @@ def load_language_trends(
                 lang_counts[lang] = lang_counts.get(lang, 0) + 1
                 all_languages.add(lang)
         runs.append(lang_counts)
+
+    runs.reverse()
 
     if not runs:
         return []

@@ -69,8 +69,8 @@ def diff_reports(
     collection_name: str | None = None,
 ) -> AuditDiff:
     """Compare two audit-report JSON files and produce a diff."""
-    prev = json.loads(previous_path.read_text())
-    curr = json.loads(current_path.read_text())
+    prev = json.loads(previous_path.read_text(encoding="utf-8"))
+    curr = json.loads(current_path.read_text(encoding="utf-8"))
 
     prev_map = {a["metadata"]["name"]: a for a in prev["audits"]}
     curr_map = {a["metadata"]["name"]: a for a in curr["audits"]}
