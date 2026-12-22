@@ -354,6 +354,15 @@ class CheckpointStore:
         record["checksum"] = hashlib.sha256(_encode(record)).hexdigest()
         return _encode(record)
 
+    def _require_sealable(self, size: int, next_seq: int, previous: str) -> None:
+        # One metadata record precedes the audit records. Use the exact same
+        # terminal representation for both fresh and recovered partial runs.
+        terminal = self._envelope(
+            "complete", {"audits": next_seq - 1}, next_seq, previous
+        )
+        if size + len(terminal) > MAX_CHECKPOINT_BYTES:
+            raise ValueError("Checkpoint exceeds the 64 MiB total limit.")
+
     def _append_record(self, kind: str, value: dict) -> None:
         if type(value) is not dict:
             raise ValueError("Checkpoint record value must be an object.")
@@ -364,12 +373,10 @@ class CheckpointStore:
         prev = self._records[-1][1].hex() if self._records else _ZERO
         payload = self._envelope(kind, value, seq, prev)
         digest = hashlib.sha256(payload).digest()
-        reserve = (
-            0
-            if kind == "complete"
-            else len(self._envelope("complete", {"audits": seq}, seq + 1, digest.hex()))
-        )
-        if self._size + len(payload) + reserve > MAX_CHECKPOINT_BYTES:
+        size = self._size + len(payload)
+        if kind != "complete":
+            self._require_sealable(size, seq + 1, digest.hex())
+        elif size > MAX_CHECKPOINT_BYTES:
             raise ValueError("Checkpoint exceeds the 64 MiB total limit.")
         name = f"{seq:08d}.json"
         fd = os.open(
@@ -465,6 +472,7 @@ class CheckpointStore:
             previous = digest.hex()
         if metadata is None:
             raise ValueError("Checkpoint metadata is missing.")
+        self._require_sealable(total, len(records), previous)
         self._records, self._size, self._identities = records, total, identities
         self._started, self._loaded = True, True
         self._verify()

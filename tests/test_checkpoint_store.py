@@ -173,6 +173,41 @@ def test_total_limit_reserves_completion_exactly(
     assert len(list((tmp_path / "checkpoint-one").iterdir())) == (3 if fits else 1)
 
 
+@pytest.mark.parametrize("count", [0, 1, 9, 10])
+@pytest.mark.parametrize("fits", [False, True])
+def test_resume_reserves_terminal_before_returning_rows(
+    tmp_path, local_mount, monkeypatch, count, fits
+):
+    rows = [audit(f"repo-{i}") for i in range(count)]
+    directory = tmp_path / "checkpoint-one"
+    with checkpoints.open_checkpoint(tmp_path, "one", resume=False) as store:
+        store.start({"saved": True})
+        for row in rows:
+            store.append(row)
+        original = {p.name: p.read_bytes() for p in directory.iterdir()}
+        last = original[f"{count:08d}.json"]
+        terminal = store._envelope(
+            "complete", {"audits": count}, count + 1, hashlib.sha256(last).hexdigest()
+        )
+    exact = sum(map(len, original.values())) + len(terminal)
+    monkeypatch.setattr(
+        checkpoints, "MAX_CHECKPOINT_BYTES", exact if fits else exact - 1
+    )
+    with checkpoints.open_checkpoint(tmp_path, "one", resume=True) as resumed:
+        if fits:
+            assert resumed.load() == (rows, {"saved": True})
+            resumed.complete()
+            assert (directory / f"{count + 1:08d}.json").read_bytes() == terminal
+            assert sum(p.stat().st_size for p in directory.iterdir()) == exact
+        else:
+            with pytest.raises(ValueError, match="64 MiB"):
+                resumed.load()
+            with pytest.raises(OSError):
+                resumed.complete()
+            assert {p.name for p in directory.iterdir()} == set(original)
+    assert all((directory / k).read_bytes() == v for k, v in original.items())
+
+
 @pytest.mark.parametrize("failure", [None, "file", "directory"])
 def test_resume_syncs_recovered_files_and_directory(
     tmp_path, local_mount, monkeypatch, failure
@@ -381,7 +416,7 @@ def test_readonly_mount_rejected_for_both_platforms(tmp_path, local_mount, monke
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-@pytest.mark.parametrize("mode", ["idle-child", "unwind-child"])
+@pytest.mark.parametrize("mode", ["idle-child", "unwind-child", "original-child"])
 def test_forked_checkpoint_context(tmp_path, local_mount, mode):
     # Run fork without pytest plugins, threads, or inherited test-runner locks.
     script = textwrap.dedent("""
@@ -420,7 +455,7 @@ def test_forked_checkpoint_context(tmp_path, local_mount, mode):
             with c.open_checkpoint(root, "one", resume=False) as store:
                 store.start({})
                 child = os.fork()
-                if child == 0:
+                if child == 0 and mode == "unwind-child":
                     reused = store._directory
                     os.close(reused)
                     replacement = os.open(root / "sentinel", os.O_CREAT | os.O_RDWR, 0o600)
@@ -428,12 +463,13 @@ def test_forked_checkpoint_context(tmp_path, local_mount, mode):
                         os.dup2(replacement, reused)
                         os.close(replacement)
                     # Leave the inherited context with a reused descriptor.
-                else:
+                elif child:
                     assert os.waitpid(child, 0)[1] == 0
                     store.append({"metadata": {"name": "repo"}})
             if child == 0:
                 try:
-                    assert os.path.samestat(os.fstat(reused), (root / "sentinel").stat())
+                    if mode == "unwind-child":
+                        assert os.path.samestat(os.fstat(reused), (root / "sentinel").stat())
                     try:
                         with c.open_checkpoint(root, "one", resume=True):
                             raise AssertionError("parent lock was released")
