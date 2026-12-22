@@ -423,7 +423,7 @@ class GitHubClient:
                     not isinstance(alert, dict)
                     or type(alert.get("number")) is not int
                     or alert["number"] <= 0
-                    or alert.get("state", "open") != "open"
+                    or alert.get("state") != "open"
                     for alert in data
                 )
                 or len({alert["number"] for alert in data}) != len(data)
@@ -464,7 +464,7 @@ class GitHubClient:
                     not isinstance(alert, dict)
                     or type(alert.get("number")) is not int
                     or alert["number"] <= 0
-                    or alert.get("state", "open") != "open"
+                    or alert.get("state") != "open"
                     or not isinstance(alert.get("rule"), dict)
                     or any(
                         value is not None and not isinstance(value, str)
@@ -479,7 +479,13 @@ class GitHubClient:
             ):
                 return {"available": False, "http_status": 200, "open_alerts": None}
             alerts = data
-            severity_counts = {"critical": 0, "high": 0, "warning": 0, "note": 0}
+            severity_counts = {
+                "critical": 0,
+                "high": 0,
+                "warning": 0,
+                "note": 0,
+                "unclassified": 0,
+            }
             high_rule_counts: dict[str, int] = {}
             contextual_high = 0
             for alert in alerts:
@@ -500,6 +506,8 @@ class GitHubClient:
                     severity_counts["warning"] += 1
                 elif raw == "note":
                     severity_counts["note"] += 1
+                else:
+                    severity_counts["unclassified"] += 1
             return {
                 "available": True,
                 "http_status": 200,

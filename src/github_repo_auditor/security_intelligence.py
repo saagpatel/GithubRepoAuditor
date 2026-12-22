@@ -303,6 +303,7 @@ def load_github_security(
         "code_scanning_contextual_high_alerts": code_scan.get("contextual_high", 0),
         "code_scanning_warning_alerts": code_scan.get("warning", 0),
         "code_scanning_note_alerts": code_scan.get("note", 0),
+        "code_scanning_unclassified_alerts": code_scan.get("unclassified"),
         "secret_scanning_status": secret_scanning_status,
         "secret_scanning_alerts": secret_scan.get("open_alerts"),
         "security_and_analysis": analysis,
@@ -333,7 +334,7 @@ def _github_provider_score(github: dict) -> float | None:
         score += 0.10
     elif code_status == "alerts-open":
         score -= min(0.18, code_alerts * 0.03)
-    elif code_status == "not-configured":
+    elif code_status in {"not-configured", "disabled"}:
         score -= 0.08
 
     secret_status = github.get("secret_scanning_status")
@@ -400,7 +401,7 @@ def _build_security_recommendations(
         )
 
     if github.get("provider_available"):
-        if github.get("code_scanning_status") == "not-configured":
+        if github.get("code_scanning_status") in {"not-configured", "disabled"}:
             recommendations.append(
                 {
                     "key": "enable-codeql-default-setup",
@@ -426,10 +427,23 @@ def _build_security_recommendations(
             warning_alerts = (github.get("code_scanning_warning_alerts") or 0) + (
                 github.get("code_scanning_contextual_high_alerts") or 0
             )
+            total = github.get("code_scanning_alerts")
+            notes = github.get("code_scanning_note_alerts")
+            only_notes = (
+                type(total) is int
+                and total > 0
+                and type(notes) is int
+                and notes == total
+                and not critical_high
+                and not warning_alerts
+            )
+            unknown_severity = (
+                not critical_high and not warning_alerts and not only_notes
+            )
             priority = (
                 "high"
                 if critical_high > 0
-                else ("medium" if warning_alerts > 0 else "low")
+                else ("medium" if warning_alerts > 0 or unknown_severity else "low")
             )
             expected_lift = (
                 0.14 if priority == "high" else (0.06 if priority == "medium" else 0.03)
@@ -437,6 +451,8 @@ def _build_security_recommendations(
             why = (
                 "GitHub reports critical or high code scanning alerts that should be triaged before promotion."
                 if priority == "high"
+                else "GitHub reports code scanning alerts with unclassified severity that should be reviewed."
+                if unknown_severity
                 else "GitHub reports warning-level or contextual code scanning alerts that should be triaged without blocking higher-risk security work."
                 if priority == "medium"
                 else "GitHub reports note-level code scanning alerts that can be reviewed after higher-risk security work."

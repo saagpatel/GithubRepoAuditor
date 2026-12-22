@@ -17,6 +17,7 @@ SECURITY_CONFIGURATION_KEYS = frozenset(
         "secret_scanning_non_provider_patterns",
         "secret_scanning_delegated_alert_dismissal",
         "secret_scanning_delegated_bypass",
+        "secret_scanning_validity_checks",
         "dependabot_security_updates",
         "dependabot_alerts",
         "private_vulnerability_reporting",
@@ -56,6 +57,24 @@ def supported_configuration(analysis: object) -> dict:
     }
 
 
+def _valid_package(package: object) -> bool:
+    if not (
+        isinstance(package, dict)
+        and isinstance(package.get("name"), str)
+        and bool(package["name"].strip())
+        and ("versionInfo" not in package or isinstance(package["versionInfo"], str))
+    ):
+        return False
+    refs = package.get("externalRefs", [])
+    return isinstance(refs, list) and all(
+        isinstance(ref, dict)
+        and ("referenceType" not in ref or isinstance(ref["referenceType"], str))
+        and ("referenceLocator" not in ref or isinstance(ref["referenceLocator"], str))
+        and (ref.get("referenceType") != "purl" or bool(ref.get("referenceLocator")))
+        for ref in refs
+    )
+
+
 def valid_sbom_document(document: object, target: str) -> bool:
     """Check the document identity and SPDX fields from GitHub's endpoint."""
     if not isinstance(document, dict):
@@ -66,12 +85,7 @@ def valid_sbom_document(document: object, target: str) -> bool:
         and document.get("SPDXID") == "SPDXRef-DOCUMENT"
         and document.get("spdxVersion") in ("SPDX-2.2", "SPDX-2.3")
         and isinstance(packages, list)
-        and all(
-            isinstance(package, dict)
-            and isinstance(package.get("name"), str)
-            and bool(package["name"].strip())
-            for package in packages
-        )
+        and all(_valid_package(package) for package in packages)
     )
 
 

@@ -133,17 +133,26 @@ class TestGitHubClientHardening:
 
         def _fake_fetch(url, params=None):
             if url.endswith("/secret-scanning/alerts"):
-                return [{"number": 1}, {"number": 2}]
+                return [{"state": "open", "number": 1}, {"state": "open", "number": 2}]
             if url.endswith("/code-scanning/alerts"):
                 return [
-                    {"number": 1, "rule": {"security_severity_level": "critical"}},
-                    {"number": 2, "rule": {"id": "CodeReviewID", "severity": "error"}},
                     {
+                        "state": "open",
+                        "number": 1,
+                        "rule": {"security_severity_level": "critical"},
+                    },
+                    {
+                        "state": "open",
+                        "number": 2,
+                        "rule": {"id": "CodeReviewID", "severity": "error"},
+                    },
+                    {
+                        "state": "open",
                         "number": 5,
                         "rule": {"id": "ConcreteRuleID", "severity": "error"},
                     },
-                    {"number": 3, "rule": {"severity": "medium"}},
-                    {"number": 4, "rule": {"severity": "note"}},
+                    {"state": "open", "number": 3, "rule": {"severity": "medium"}},
+                    {"state": "open", "number": 4, "rule": {"severity": "note"}},
                 ]
             if url.endswith("/dependency-graph/sbom"):
                 return {

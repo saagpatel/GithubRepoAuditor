@@ -187,6 +187,7 @@ def test_unavailable_configuration_is_not_used_as_evidence():
         "secret_scanning_non_provider_patterns",
         "secret_scanning_delegated_alert_dismissal",
         "secret_scanning_delegated_bypass",
+        "secret_scanning_validity_checks",
     ],
 )
 def test_documented_setting_is_independent_evidence(key):
@@ -222,6 +223,7 @@ def test_mixed_documented_configuration_retained(monkeypatch):
                 "secret_scanning_non_provider_patterns",
                 "secret_scanning_delegated_alert_dismissal",
                 "secret_scanning_delegated_bypass",
+                "secret_scanning_validity_checks",
                 "dependabot_security_updates",
                 "dependabot_alerts",
                 "private_vulnerability_reporting",
@@ -330,3 +332,106 @@ def test_sbom_transport_failure_preserves_configuration(monkeypatch, error):
     assert result["secret_scanning_status"] == "disabled"
     assert result["sbom_exportable"] is None
     assert result["sbom_status"] == "unavailable"
+
+
+@pytest.mark.parametrize("scanner", ["secret_scanning", "code_scanning"])
+def test_missing_alert_state_cannot_override_disabled_configuration(
+    monkeypatch, scanner
+):
+    client = GitHubClient()
+
+    def fetch(url, params=None):
+        if url.endswith("/repos/owner/repo"):
+            return {
+                "full_name": "owner/repo",
+                "security_and_analysis": {scanner: {"status": "disabled"}},
+            }
+        if url.endswith("/" + scanner.replace("_", "-") + "/alerts"):
+            return [{"number": 1, "rule": {"severity": "note"}}]
+        return {}
+
+    monkeypatch.setattr(client, "_fetch_json", fetch)
+    result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
+    assert result[scanner + "_status"] == "disabled"
+    assert result[scanner + "_alerts"] is None
+
+
+@pytest.mark.parametrize("severity", [None, "unexpected"])
+def test_unclassified_code_alert_is_never_described_as_note(severity, monkeypatch):
+    from github_repo_auditor.security_intelligence import (
+        _build_security_recommendations,
+    )
+
+    client = GitHubClient()
+
+    def fetch(url, params=None):
+        if url.endswith("/code-scanning/alerts"):
+            return [{"number": 1, "state": "open", "rule": {"severity": severity}}]
+        return {}
+
+    monkeypatch.setattr(client, "_fetch_json", fetch)
+    metadata = SimpleNamespace(full_name="owner/repo", private=True)
+    result = load_github_security(metadata, client)
+    assert result["code_scanning_alerts"] == 1
+    assert result["code_scanning_unclassified_alerts"] == 1
+    assert result["code_scanning_note_alerts"] == 0
+    recs = _build_security_recommendations({}, result, {}, metadata)
+    rec = next(r for r in recs if r["key"] == "review-code-scanning-alerts")
+    assert "unclassified" in rec["why"]
+    assert "note-level" not in rec["why"]
+
+
+def test_disabled_code_scanning_is_scored_and_recommended(monkeypatch):
+    from github_repo_auditor.security_intelligence import (
+        _build_security_recommendations,
+        _github_provider_score,
+    )
+
+    client = GitHubClient()
+
+    def fetch(url, params=None):
+        if url.endswith("/repos/owner/repo"):
+            return {
+                "full_name": "owner/repo",
+                "security_and_analysis": {"code_scanning": {"status": "disabled"}},
+            }
+        return [] if url.endswith("/code-scanning/alerts") else {}
+
+    monkeypatch.setattr(client, "_fetch_json", fetch)
+    metadata = SimpleNamespace(full_name="owner/repo", private=True)
+    disabled = load_github_security(metadata, client)
+    unavailable = {**disabled, "code_scanning_status": "unavailable"}
+    assert disabled["code_scanning_status"] == "disabled"
+    assert _github_provider_score(disabled) < _github_provider_score(unavailable)
+    keys = {
+        r["key"] for r in _build_security_recommendations({}, disabled, {}, metadata)
+    }
+    assert "enable-codeql-default-setup" in keys
+    keys = {
+        r["key"] for r in _build_security_recommendations({}, unavailable, {}, metadata)
+    }
+    assert "enable-codeql-default-setup" not in keys
+
+
+@pytest.mark.parametrize("status", ["enabled", "disabled"])
+def test_validity_checks_alone_are_measured(status):
+    client = SimpleNamespace(
+        get_repo_security_and_analysis=lambda *args: {
+            "available": True,
+            "data": {
+                "full_name": "owner/repo",
+                "security_and_analysis": {
+                    "secret_scanning_validity_checks": {"status": status}
+                },
+            },
+        },
+        get_secret_scanning_alert_count=lambda *args: {"available": False},
+        get_code_scanning_alert_count=lambda *args: {"available": False},
+        get_sbom_exportability=lambda *args: {"available": False},
+    )
+    result = load_github_security(SimpleNamespace(full_name="owner/repo"), client)
+    assert result["provider_available"] is True
+    assert (
+        result["security_and_analysis"]["secret_scanning_validity_checks"]["status"]
+        == status
+    )
