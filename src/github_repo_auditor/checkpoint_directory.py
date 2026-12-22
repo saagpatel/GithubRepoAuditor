@@ -127,12 +127,7 @@ def _same_mount(parent: int, child: int) -> None:
         raise OSError("Checkpoint crosses a mount boundary.")
 
 
-def _require_run_permissions(fd: int) -> None:
-    if sys.platform == "darwin":
-        require_ownership_mount(fd, writable=True)
-    else:
-        linux_publication_mount.require_linux_mount(fd, writable=True)
-    info = os.fstat(fd)
+def _require_owner_mode(info: os.stat_result) -> None:
     owner_access = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -142,6 +137,14 @@ def _require_run_permissions(fd: int) -> None:
         raise OSError(
             "Checkpoint directory is not readable, writable and searchable by its owner."
         )
+
+
+def _require_run_permissions(fd: int) -> None:
+    if sys.platform == "darwin":
+        require_ownership_mount(fd, writable=True)
+    else:
+        linux_publication_mount.require_linux_mount(fd, writable=True)
+    _require_owner_mode(os.fstat(fd))
     options = {"dir_fd": fd}
     if os.access in os.supports_effective_ids:
         options["effective_ids"] = True
@@ -246,20 +249,24 @@ class _CheckpointDirectory:
         self._verify_candidate()
 
     def _verify_candidate(self) -> None:
-        # Linux reopens named components to compare mount identity. A signal
-        # can interrupt open or close after the kernel has changed fd state.
-        # Keep the uncertainty sticky until the complete check succeeds.
+        # Once admitted, any failed verification remains fatal, even when
+        # the caller catches it. Entry can reject a permission check cleanly
+        # only after confirming the unwind of all acquired resources.
+        with self._checking_bindings():
+            self._check_candidate()
+
+    @contextmanager
+    def _checking_bindings(self) -> Iterator[None]:
+        # Named checks can acquire temporary Linux descriptors even before
+        # admission. Keep interruptions sticky, including nested checks.
         previous = self._verification_uncertain
         self._verification_uncertain = True
-        self._check_candidate()
+        yield
         self._verification_uncertain = previous
 
     def _verify_entry_ancestors(self, ancestors: list[tuple[str, int]]) -> None:
-        # Named verification can open a temporary Linux descriptor.
-        previous = self._verification_uncertain
-        self._verification_uncertain = True
-        _verify_ancestors(ancestors)
-        self._verification_uncertain = previous
+        with self._checking_bindings():
+            _verify_ancestors(ancestors)
 
     def _check_candidate(self) -> None:
         # Session revocation may run after the entering task has returned.
@@ -269,15 +276,16 @@ class _CheckpointDirectory:
                 "Checkpoint directory is closed or belongs to another writer."
             )
         parent = self._ancestors[-1][1]
-        _verify_ancestors(self._ancestors)
+        self._verify_entry_ancestors(self._ancestors)
         _trusted_directory(parent, self._path.parent, parent=True)
         _require_no_linux_acls(parent)
         _trusted_directory(self._descriptor, self._path, parent=False)
-        _verify_named_directory(self._path.name, parent, self._descriptor)
+        with self._checking_bindings():
+            _verify_named_directory(self._path.name, parent, self._descriptor)
         _require_run_permissions(self._descriptor)
         _require_no_linux_acls(self._descriptor)
         _same_mount(parent, self._descriptor)
-        _verify_ancestors(self._ancestors)
+        self._verify_entry_ancestors(self._ancestors)
 
     @contextmanager
     def _acquire(
@@ -314,7 +322,10 @@ class _CheckpointDirectory:
                 created = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 if not stat.S_ISDIR(created.st_mode):
                     raise NotADirectoryError("Checkpoint target is not a directory.")
-            _verify_ancestors(ancestors)
+                # Reject inaccessible resumes before attempting an open.
+                # This does not replace checking the pinned handle below.
+                _require_owner_mode(created)
+            self._verify_entry_ancestors(ancestors)
             certain = False
             directory = run.enter_context(_pin_run(name, parent))
             certain = True
@@ -324,12 +335,12 @@ class _CheckpointDirectory:
                 raise OSError("New checkpoint directory changed.")
             self._path = output / name
             self._ancestors, self._descriptor = ancestors, directory
-            self._verify_candidate()
+            self._check_candidate()
             certain = False
             admitted = run.enter_context(_lock_run(directory))
             certain = True
             if admitted:
-                self._verify_candidate()
+                self._check_candidate()
                 certain = False
                 acquisition.close()
                 certain = True

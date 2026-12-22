@@ -1079,7 +1079,18 @@ def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
 
 @pytest.mark.parametrize(
     "case",
-    ["release", "missing", "existing", "resume-missing", "denied", "revocations"],
+    [
+        "release",
+        "missing",
+        "existing",
+        "resume-missing",
+        "denied",
+        "revocations",
+        "read-only",
+        "unreadable",
+        "ancestor-open",
+        "ancestor-close",
+    ],
 )
 @requires_supported_worker
 def test_directory_entry_and_disposal_contract(tmp_path, case):
@@ -1119,6 +1130,62 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                 os.mkdir = checked_mkdir
                 with target:
                     assert seen == ["rejected", "mkdir"]
+            elif case in ("read-only", "unreadable"):
+                path = root / "checkpoint-one"
+                path.mkdir(mode=0o700)
+                record = path / "evidence"
+                record.write_bytes(b"preserve")
+                path.chmod(0o500 if case == "read-only" else 0o300)
+                try:
+                    with d._open_checkpoint_directory(root, "one", resume=True):
+                        raise AssertionError("unauthorized resume")
+                except OSError:
+                    print("rejected", len(d.session._directories), flush=True)
+                finally:
+                    path.chmod(0o700)
+                assert record.read_bytes() == b"preserve"
+                assert not d.session._directories
+                with d._open_checkpoint_directory(root, "one", resume=True) as active:
+                    active.verify()
+            elif case.startswith("ancestor-"):
+                # Real temporary descriptor, simulated Linux named mount on macOS.
+                if sys.platform != "linux":
+                    d.sys = SimpleNamespace(platform="linux")
+                    os.listxattr = lambda fd: []
+                original_open, original_close = os.open, os.close
+                original_stat = os.stat
+                pending = set()
+                armed = False
+                def watch_stat(name, *args, **kw):
+                    nonlocal armed
+                    result = original_stat(name, *args, **kw)
+                    if name == "checkpoint-one" and kw.get("dir_fd") is not None:
+                        armed = True
+                    return result
+                def watch_open(name, *args, **kw):
+                    nonlocal armed
+                    fd = original_open(name, *args, **kw)
+                    if armed:
+                        armed = False
+                        assert name != "checkpoint-one"
+                        pending.add(fd)
+                        if case == "ancestor-open":
+                            raise InterruptedError("after open")
+                    return fd
+                def watch_close(fd):
+                    if fd in pending:
+                        raise InterruptedError("before close")
+                    return original_close(fd)
+                os.open, os.close, os.stat = watch_open, watch_close, watch_stat
+                try:
+                    with d._open_checkpoint_directory(root, "one", resume=False):
+                        raise AssertionError("interrupted admission")
+                except InterruptedError:
+                    assert len(pending) == 1
+                    os.fstat(next(iter(pending)))
+                    print("caught", flush=True)
+                finally:
+                    os.open, os.close, os.stat = original_open, original_close, original_stat
             elif case in ("missing", "existing", "resume-missing", "denied"):
                 output = root / "missing" if case == "missing" else root
                 if case == "existing":
@@ -1162,7 +1229,13 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
         timeout=15,
         check=False,
     )
-    if case == "revocations":
+    if case.startswith("ancestor-"):
+        assert result.stdout.splitlines() == ["caught"]
+        assert result.returncode == 74, result.stderr
+    elif case in ("read-only", "unreadable"):
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == ["rejected 0", "returned"]
+    elif case == "revocations":
         assert result.returncode == 74, result.stderr
         assert result.stdout.splitlines() == [
             "attempt-three",
