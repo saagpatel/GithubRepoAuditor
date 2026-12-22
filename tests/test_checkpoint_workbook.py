@@ -253,3 +253,31 @@ def test_direct_workbook_rejects_sensitive_or_unfinished_report(value, monkeypat
     with pytest.raises(ValueError) as error:
         checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
     assert "synthetic-marker" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "ghp_" + "a" * 36,
+        "token=synthetic-marker",
+        "token\x01=synthetic-marker",
+        "to\x01ken",
+    ],
+)
+def test_direct_workbook_rejects_credential_shaped_map_keys(key, monkeypatch):
+    data = report()
+    data["baseline_context"] = {"nested": [{key: "synthetic value"}]}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("sensitive input reached workbook rendering")
+
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
+    with pytest.raises(ValueError, match="credential") as error:
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+    assert key not in str(error.value)
+
+
+def test_direct_workbook_accepts_safe_map_keys():
+    data = report()
+    data["baseline_context"] = {"nested": [{"token_count": 3, "safe_label": "example"}]}
+    assert checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())

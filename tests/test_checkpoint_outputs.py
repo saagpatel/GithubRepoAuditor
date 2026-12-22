@@ -326,3 +326,25 @@ def test_rejects_selector_changed_by_sanitization(report):
     report.audits[0].metadata.name = "exam\x01ple"
     with pytest.raises(ValueError, match="identity"):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "ghp_" + "a" * 36,
+        "token=synthetic-marker",
+        "token\x01=synthetic-marker",
+        "to\x01ken",
+    ],
+)
+def test_rejects_credential_shaped_map_keys(report, key):
+    report.baseline_context = {"nested": [{key: "synthetic value"}]}
+    with pytest.raises(ValueError, match="credential") as error:
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert key not in str(error.value)
+
+
+def test_accepts_safe_map_keys(report):
+    report.baseline_context = {"nested": [{"token_count": 3, "safe_label": "example"}]}
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert b'"token_count": 3' in outputs["audit-report-owner-2026-12-15.json"]

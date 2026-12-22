@@ -243,6 +243,30 @@ def _validate_json(value: Any) -> None:
         raise ValueError("Checkpoint output contains a non-JSON value")
 
 
+def require_checkpoint_credential_free(value: Any) -> None:
+    """Check checkpoint values and map keys before and after control removal."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("Checkpoint output requires string JSON keys")
+            clean_key = _sanitize_for_json(key)
+            if any(
+                contains_sensitive_data(candidate)
+                or contains_sensitive_data({candidate: None})
+                for candidate in (key, clean_key)
+            ):
+                raise ValueError("Checkpoint output contains credential-shaped data")
+            require_checkpoint_credential_free(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            require_checkpoint_credential_free(item)
+    elif isinstance(value, str):
+        if contains_sensitive_data(value) or contains_sensitive_data(
+            _sanitize_for_json(value)
+        ):
+            raise ValueError("Checkpoint output contains credential-shaped data")
+
+
 def _json_bytes(value: Any) -> bytes:
     _validate_json(value)
     # The standard encoder rejects NaN and infinity with allow_nan=False.
@@ -288,13 +312,11 @@ def prepare_checkpoint_outputs(
     pcc_data = pcc_export_data(report)
     for value in (report_data, raw_data, pcc_data, diff_data, risk_lookup):
         _validate_json(value)
-        if contains_sensitive_data(value):
-            raise ValueError("Checkpoint output contains credential-shaped data")
+        require_checkpoint_credential_free(value)
 
     # Sanitization can join fragments into a credential-shaped string.
     sanitized_report = _sanitize_for_json(report_data)
-    if contains_sensitive_data(sanitized_report):
-        raise ValueError("Checkpoint output contains credential-shaped data")
+    require_checkpoint_credential_free(sanitized_report)
     require_checkpoint_report_scope(sanitized_report)
     report_bytes = _json_bytes(sanitized_report)
     markdown = render_markdown_report(
