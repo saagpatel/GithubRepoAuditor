@@ -123,7 +123,14 @@ def build_by_collection_rows(
         rows.append(
             [
                 collection_name,
-                len(collection_data.get("repos", [])),
+                next(
+                    (
+                        item["count"]
+                        for item in context["collection_summary"]
+                        if item["name"] == collection_name
+                    ),
+                    0,
+                ),
                 collection_data.get("description", ""),
                 leaders[0]["name"] if leaders else "",
                 leaders[0]["profile_score"] if leaders else 0.0,

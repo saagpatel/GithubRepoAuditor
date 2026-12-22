@@ -6,7 +6,8 @@ from pathlib import Path
 
 from github_repo_auditor.analyst_views import (
     build_profile_leaderboard,
-    collection_membership_map,
+    audit_memberships,
+    collection_aliases,
     summarize_scenario_preview,
 )
 
@@ -74,8 +75,10 @@ def diff_reports(
 
     prev_map = {a["metadata"]["name"]: a for a in prev["audits"]}
     curr_map = {a["metadata"]["name"]: a for a in curr["audits"]}
-    prev_collections = collection_membership_map(prev)
-    curr_collections = collection_membership_map(curr)
+    prev_collections = audit_memberships(prev)
+    curr_collections = audit_memberships(curr)
+    prev_aliases = collection_aliases(prev)
+    curr_aliases = collection_aliases(curr)
 
     prev_names = set(prev_map.keys())
     curr_names = set(curr_map.keys())
@@ -165,15 +168,34 @@ def diff_reports(
         ):
             hotspot_changes.append(hotspot_change)
 
-        old_memberships = sorted(prev_collections.get(name, []))
-        new_memberships = sorted(curr_collections.get(name, []))
-        collection_change = {
-            "name": name,
-            "old": old_memberships,
-            "new": new_memberships,
-        }
-        if collection_change["old"] != collection_change["new"]:
-            collection_changes.append(collection_change)
+        # The rest of this legacy diff is keyed by short name. Only compare
+        # memberships when that key identifies the same audit on both sides.
+        old_full = (old.get("metadata") or {}).get("full_name")
+        new_full = (new.get("metadata") or {}).get("full_name")
+        same_identity = (
+            prev_aliases.get(name.casefold()) is old
+            and curr_aliases.get(name.casefold()) is new
+            and (
+                not old_full
+                or not new_full
+                or (
+                    isinstance(old_full, str)
+                    and isinstance(new_full, str)
+                    and old_full.casefold() == new_full.casefold()
+                )
+            )
+        )
+        collection_change = {}
+        if same_identity:
+            old_memberships = sorted(prev_collections.get(id(old), []))
+            new_memberships = sorted(curr_collections.get(id(new), []))
+            collection_change = {
+                "name": name,
+                "old": old_memberships,
+                "new": new_memberships,
+            }
+            if old_memberships != new_memberships:
+                collection_changes.append(collection_change)
 
         repo_changes.append(
             {

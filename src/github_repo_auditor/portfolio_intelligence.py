@@ -718,6 +718,7 @@ def build_default_collections(audits: list[RepoAudit]) -> dict[str, dict]:
                 finish_next.append(
                     {
                         "name": audit.metadata.name,
+                        "full_name": audit.metadata.full_name,
                         "reason": f"{gap:.3f} away from {next_tier}",
                     }
                 )
@@ -729,6 +730,7 @@ def build_default_collections(audits: list[RepoAudit]) -> dict[str, dict]:
             archive_soon.append(
                 {
                     "name": audit.metadata.name,
+                    "full_name": audit.metadata.full_name,
                     "reason": "Low showcase value and/or low maintenance momentum.",
                 }
             )
@@ -739,6 +741,7 @@ def build_default_collections(audits: list[RepoAudit]) -> dict[str, dict]:
             "repos": [
                 {
                     "name": audit.metadata.name,
+                    "full_name": audit.metadata.full_name,
                     "reason": audit.lenses.get("showcase_value", {}).get(
                         "summary", "Strong portfolio signal."
                     ),
@@ -755,6 +758,7 @@ def build_default_collections(audits: list[RepoAudit]) -> dict[str, dict]:
             "repos": [
                 {
                     "name": audit.metadata.name,
+                    "full_name": audit.metadata.full_name,
                     "reason": (
                         audit.security_posture.get("recommendations", [{}])[0].get(
                             "title"
