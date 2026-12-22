@@ -26,6 +26,14 @@ def workbook_count(value: object) -> int | str:
     return count if count < 10**15 else str(count)
 
 
+def has_diagnostic_text(check: dict) -> bool:
+    """Whether a normalized check has anything useful to display."""
+    return any(
+        isinstance(check.get(key), str) and bool(check[key].strip())
+        for key in ("summary", "details", "recommended_fix", "key", "category")
+    )
+
+
 _KEY_SCOPES = {
     "github": "github",
     "github-token": "github",
@@ -143,12 +151,14 @@ def interpret_preflight(summary: object) -> PreflightEvidence:
             if not isinstance(severity, str) or severity.lower() != expected:
                 readable = False
                 row_readable = False
-        if check_status in totals:
+        if not has_diagnostic_text(check):
+            readable = False
+            row_readable = False
+        if row_readable and check_status in totals:
             totals[check_status] += 1
-        if check_status == "error":
-            if provider_scope(check) is None:
-                readable = False
-                row_readable = False
+        # A structurally valid shared or unknown blocker still blocks both
+        # providers through provider_scope; routing uncertainty is separate
+        # from evidence readability.
         if not row_readable:
             unreadable_rows.append(index)
         check["status"] = check_status

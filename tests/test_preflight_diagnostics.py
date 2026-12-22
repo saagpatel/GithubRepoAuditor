@@ -110,3 +110,51 @@ def test_summary_notice_and_surviving_details_are_visible(
         assert "Warning detail 1" in output
         assert "Evidence detail 0" in output
         assert "Review settings" in output
+
+
+def test_empty_rows_do_not_hide_usable_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    summary = {
+        "status": "warning",
+        "blocking_errors": 0,
+        "warnings": 1,
+        "checks": [{}] * 6
+        + [{"status": "warning", "summary": 42, "details": "Useful warning evidence"}],
+    }
+    report = _make_report()
+    report.preflight_summary = summary
+    for output in (
+        _preflight_section({"preflight_summary": summary}),
+        write_markdown_report(report, tmp_path).read_text(),
+    ):
+        assert "Useful warning evidence" in output
+        assert "unreadable or inconsistent" in output
+        assert "Issue detected" not in output
+
+
+def test_markdown_diagnostic_fields_are_literal(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    hostile = "Text\n\n# Heading\n![image](https://example.invalid/a.png)\n[link](https://example.invalid)"
+    report = _make_report()
+    report.preflight_summary = {
+        "status": "warning",
+        "blocking_errors": 0,
+        "warnings": 1,
+        "checks": [
+            {
+                "status": "warning",
+                "summary": hostile,
+                "category": hostile,
+                "details": hostile,
+                "recommended_fix": hostile,
+            }
+        ],
+    }
+    markdown = write_markdown_report(report, tmp_path).read_text()
+    section = markdown.split("### Preflight Diagnostics", 1)[1].split("\n### ", 1)[0]
+    assert "\n# Heading" not in section
+    assert "![image](" not in section
+    assert "[link](" not in section
+    assert r"\# Heading" in section
+    assert r"\!\[image\]\(" in section
+    assert "example" in section and "Text" in section

@@ -2726,7 +2726,10 @@ def display_report_count(*values: object) -> str:
 
 def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] | None:
     """Render recorded counts and retain diagnostics about unreadable evidence."""
-    from github_repo_auditor.preflight_evidence import interpret_preflight
+    from github_repo_auditor.preflight_evidence import (
+        has_diagnostic_text,
+        interpret_preflight,
+    )
 
     evidence = interpret_preflight(summary)
     if evidence.absent:
@@ -2747,7 +2750,11 @@ def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] |
         }
         for index in evidence.unreadable_rows[:2]
     )
-    entries = notices + [dict(check) for check in evidence.checks]
+    # Empty or malformed rows must not consume the display budget. Retain
+    # usable text even when another field in the same row was malformed.
+    entries = notices + [
+        dict(check) for check in evidence.checks if has_diagnostic_text(check)
+    ]
     errors = display_report_count(evidence.errors)
     warnings = display_report_count(evidence.warnings)
     if evidence.readable and errors == warnings == "0" and not entries:

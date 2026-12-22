@@ -173,3 +173,36 @@ def test_unknown_conflicting_or_path_only_scopes_block_both(check):
     )
     assert security["recommended_target"] == "none"
     assert security["readiness_stage"] == "blocked"
+
+
+def test_shared_filesystem_diagnostic_is_readable_and_blocks_both(tmp_path):
+    from github_repo_auditor.report_enrichment import preflight_diagnostics
+
+    summary = {
+        "status": "error",
+        "blocking_errors": 1,
+        "warnings": 0,
+        "checks": [
+            {
+                "key": "output-dir",
+                "category": "filesystem",
+                "status": "error",
+                "severity": "error",
+                "summary": "Output location is not writable.",
+                "details": "Cannot write under output.",
+            }
+        ],
+    }
+    data = _report_data(
+        preflight_summary=summary, campaign_summary={"campaign_type": "security-review"}
+    )
+    security = _campaign(
+        build_action_sync_readiness_bundle(data, []), "security-review"
+    )
+    assert security["recommended_target"] == "none"
+    assert security["readiness_stage"] == "blocked"
+    snapshot = build_operator_snapshot(data, output_dir=tmp_path)
+    setup = [item for item in snapshot["operator_queue"] if item["kind"] == "setup"]
+    assert [item["title"] for item in setup] == ["Output location is not writable."]
+    diagnostics = preflight_diagnostics(summary)
+    assert not any(row.get("_notice") for row in diagnostics[3])

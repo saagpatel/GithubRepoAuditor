@@ -1940,6 +1940,7 @@ def export_excel(
     template_path: Path | None = None,
     truth_dir: Path | None = None,
     reckoning_overlay: Path | ReckoningOverlay | None = None,
+    report_data: dict | None = None,
 ) -> Path:
     """Generate the flagship Excel dashboard."""
     overlay = (
@@ -1959,6 +1960,7 @@ def export_excel(
         template_path=template_path,
         truth_dir=truth_dir,
         reckoning_overlay=overlay,
+        report_data=report_data,
         load_risk_truth=_load_risk_truth,
         default_template_path=DEFAULT_TEMPLATE_PATH,
         resolve_template_path=resolve_template_path,

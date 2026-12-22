@@ -100,8 +100,11 @@ def test_saved_preflight_regenerates_real_outputs(
     output.mkdir()
     data = _make_report_dict(sample_metadata)
     data["preflight_summary"] = summary
+    data["next_apply_candidate"] = {"apply_command": "STALE_SENTINEL --writeback-apply"}
+    data["apply_readiness_summary"] = {"summary": "STALE_SENTINEL"}
     path = output / "audit-report-testuser-2026-03-29.json"
     path.write_text(json.dumps(data))
+    original = path.read_bytes()
     args = _make_args(username="testuser", html=True)
     args._preflight_summary = {
         "status": "ok",
@@ -140,6 +143,10 @@ def test_saved_preflight_regenerates_real_outputs(
 
     workbook = load_workbook(next(output.glob("*.xlsx")), read_only=True)
     try:
+        for sheet in workbook:
+            assert not any(
+                "STALE_SENTINEL" in str(cell) for row in sheet.values for cell in row
+            )
         for sheet in ("Executive Summary", "Print Pack"):
             rows = list(workbook[sheet].values)
             position = next(
@@ -168,6 +175,7 @@ def test_saved_preflight_regenerates_real_outputs(
     if isinstance(summary, dict) and summary.get("status") == "error":
         assert any(item["title"] == expected for item in snapshot["operator_queue"])
     assert json.loads(path.read_text())["preflight_summary"] == summary
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize(

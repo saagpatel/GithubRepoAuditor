@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import string
 from datetime import datetime
 from pathlib import Path
-
 from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.report_enrichment import (
     preflight_diagnostics,
@@ -55,6 +55,12 @@ from github_repo_auditor.terminology import ACTION_SYNC_CANONICAL_LABELS
 from github_repo_auditor.weekly_scheduling_overlay import resolve_weekly_story_value
 
 TIER_ORDER = ["shipped", "functional", "wip", "skeleton", "abandoned"]
+
+
+def _markdown_literal(value: str) -> str:
+    """Keep saved diagnostic text inline and prevent Markdown interpretation."""
+    line = " ".join(value.splitlines())
+    return "".join(f"\\{char}" if char in string.punctuation else char for char in line)
 
 
 def _date_str(dt: datetime) -> str:
@@ -273,12 +279,13 @@ def write_markdown_report(
         details = [check for check in checks if not check.get("_notice")]
         for check in notices + details[:5]:
             _w(
-                f"- {check.get('summary', 'Issue detected')} ({check.get('category', 'setup')})"
+                f"- {_markdown_literal(check.get('summary') or check.get('details') or check.get('key') or 'Issue detected')} "
+                f"({_markdown_literal(check.get('category') or 'setup')})"
             )
-            if check.get("details"):
-                _w(f"  {check['details']}")
+            if check.get("details") and check.get("summary"):
+                _w(f"  {_markdown_literal(check['details'])}")
             if check.get("recommended_fix"):
-                _w(f"  Suggested fix: {check['recommended_fix']}")
+                _w(f"  Suggested fix: {_markdown_literal(check['recommended_fix'])}")
         _w("")
 
     report_dict = report.to_dict()

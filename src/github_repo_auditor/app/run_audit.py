@@ -1142,6 +1142,7 @@ def _write_report_outputs(
             excel_mode=args.excel_mode,
             truth_dir=output_dir,
             reckoning_overlay=getattr(args, "reckoning_overlay", None),
+            report_data=report_data,
         )
     except WorkbookSelectorError as error:
         print_warning(f"Workbook skipped: {error}")
