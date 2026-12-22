@@ -76,6 +76,33 @@ def diff_reports(
     )
 
 
+class AmbiguousRepositoryComparison(ValueError):
+    """Short names cannot safely identify repositories for comparison."""
+
+
+def require_unique_short_names(*reports: dict) -> None:
+    """Guard operations whose existing contracts index repositories by short name."""
+    identities: dict[str, str] = {}
+    for report in reports:
+        seen = set()
+        for audit in report.get("audits", []):
+            metadata = audit["metadata"]
+            name = metadata["name"].casefold()
+            if name in seen:
+                raise AmbiguousRepositoryComparison(
+                    "Repository comparison has an ambiguous short name"
+                )
+            seen.add(name)
+            full_name = metadata.get("full_name")
+            if full_name:
+                identity = full_name.casefold()
+                if name in identities and identities[name] != identity:
+                    raise AmbiguousRepositoryComparison(
+                        "Repository comparison has an ambiguous short name"
+                    )
+                identities[name] = identity
+
+
 def diff_report_data(
     prev: dict,
     curr: dict,
@@ -84,6 +111,7 @@ def diff_report_data(
     collection_name: str | None = None,
 ) -> AuditDiff:
     """Compare already loaded report data."""
+    require_unique_short_names(prev, curr)
 
     prev_map = {a["metadata"]["name"]: a for a in prev["audits"]}
     curr_map = {a["metadata"]["name"]: a for a in curr["audits"]}

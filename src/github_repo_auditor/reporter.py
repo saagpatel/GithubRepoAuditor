@@ -112,10 +112,11 @@ def public_report_data(report: AuditReport) -> dict:
         for key in ("name", "full_name"):
             if before["metadata"].get(key) != after["metadata"].get(key):
                 raise ValueError("Report sanitization changes a repository identity")
-        name = after["metadata"]["name"]
-        if name in seen:
+        metadata = after["metadata"]
+        identity = (metadata.get("full_name") or metadata["name"]).casefold()
+        if identity in seen:
             raise ValueError("Report contains duplicate repository identities")
-        seen.add(name)
+        seen.add(identity)
     return projected
 
 

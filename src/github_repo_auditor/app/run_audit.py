@@ -212,10 +212,10 @@ def _check_warehouse_baseline(baseline: Path | None, output_dir: Path) -> None:
 
 
 def _validated_report_input(
-    path: Path, data: dict | None = None, *, args, merge=False
+    path: Path, data: dict | None = None, *, args, merge=False, allow_ambiguous=False
 ) -> dict:
     """Load once and validate the same data the comparator will consume."""
-    from github_repo_auditor.diff import diff_report_data
+    from github_repo_auditor.diff import AmbiguousRepositoryComparison, diff_report_data
 
     try:
         if data is None:
@@ -228,9 +228,12 @@ def _validated_report_input(
         names = set()
         for audit in data["audits"]:
             name = audit["metadata"]["name"]
-            if not isinstance(name, str) or not name or name in names:
+            if not isinstance(name, str) or not name:
                 raise ValueError("invalid or duplicate repository name")
-            names.add(name)
+            identity = audit["metadata"].get("full_name") or name
+            if not isinstance(identity, str) or identity.casefold() in names:
+                raise ValueError("invalid or duplicate repository identity")
+            names.add(identity.casefold())
             if type(audit["overall_score"]) not in (int, float):
                 raise ValueError("invalid repository score")
             if not isinstance(audit["completeness_tier"], str):
@@ -244,13 +247,20 @@ def _validated_report_input(
             raise ValueError("invalid tier distribution")
         if merge:
             _report_from_dict(data)
-        diff_report_data(
-            data,
-            data,
-            portfolio_profile=args.portfolio_profile,
-            collection_name=args.collection,
-        )
+        else:
+            try:
+                diff_report_data(
+                    data,
+                    data,
+                    portfolio_profile=args.portfolio_profile,
+                    collection_name=args.collection,
+                )
+            except AmbiguousRepositoryComparison:
+                if not allow_ambiguous:
+                    raise
         return data
+    except AmbiguousRepositoryComparison:
+        raise
     except (
         OSError,
         UnicodeError,
@@ -295,7 +305,12 @@ def _check_report_destination(destination: Path) -> None:
 
 
 def _load_comparison_data(
-    baseline: Path | None, args, *, merge_source=None, merge_data=None
+    baseline: Path | None,
+    args,
+    *,
+    merge_source=None,
+    merge_data=None,
+    allow_ambiguous=False,
 ):
     from github_repo_auditor.history import paths_alias
 
@@ -307,7 +322,7 @@ def _load_comparison_data(
         and paths_alias(baseline, merge_source)
     ):
         return merge_data
-    return _validated_report_input(baseline, args=args)
+    return _validated_report_input(baseline, args=args, allow_ambiguous=allow_ambiguous)
 
 
 def _config_inputs(args, output_dir: Path) -> list[Path]:
@@ -469,7 +484,10 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
     expected_name = _expected_report_name(args.username)
     _check_report_destination(output_dir / expected_name)
     baseline = _comparison_baseline(args, expected_name)
-    comparison_data = _load_comparison_data(baseline, args)
+    automatic_comparison = getattr(args, "diff", None) is None
+    comparison_data = _load_comparison_data(
+        baseline, args, allow_ambiguous=automatic_comparison
+    )
     reconcile_path = _prepare_analysis_outputs(args, baseline, output_dir)
     runtime_stats: dict[str, float] = {}
     audits = _analyze_repos(
@@ -525,6 +543,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
             baseline_resolved=True,
             comparison_data=comparison_data,
             registry_audits=audits,
+            allow_ambiguous_comparison=automatic_comparison,
         )
         _print_output_summary(
             f"Audited {report.repos_audited} repos for {report.username}",
@@ -709,6 +728,13 @@ def _select_target_repos(
     missing: list[str] = []
 
     for name in target_names:
+        matches = {
+            repo.full_name.casefold()
+            for repo in repos
+            if repo.name.casefold() == name.casefold()
+        }
+        if len(matches) > 1:
+            raise ValueError(f"Target repository has an ambiguous short name: {name}")
         repo = exact.get(name) or lower.get(name.lower())
         if repo:
             selected.append(repo)
@@ -1264,8 +1290,13 @@ def _write_report_outputs(
     merge_source: Path | None = None,
     registry_audits: list[RepoAudit] | None = None,
     current_data: dict | None = None,
+    allow_ambiguous_comparison: bool = False,
 ) -> dict[str, object]:
-    from github_repo_auditor.diff import diff_report_data, format_diff_markdown
+    from github_repo_auditor.diff import (
+        AmbiguousRepositoryComparison,
+        diff_report_data,
+        format_diff_markdown,
+    )
     from github_repo_auditor.excel_export import export_excel
     from github_repo_auditor.excel_export_runner_helpers import WorkbookSelectorError
     from github_repo_auditor.history import (
@@ -1445,14 +1476,22 @@ def _write_report_outputs(
     planned_diff = None
     planned_markdown = None
     if comparison_data is not None:
-        planned_diff = diff_report_data(
-            comparison_data,
-            projected,
-            portfolio_profile=args.portfolio_profile,
-            collection_name=args.collection,
-        )
-        planned_markdown = format_diff_markdown(planned_diff)
-        json.dumps(planned_diff.to_dict(), allow_nan=False)
+        try:
+            planned_diff = diff_report_data(
+                comparison_data,
+                projected,
+                portfolio_profile=args.portfolio_profile,
+                collection_name=args.collection,
+            )
+        except AmbiguousRepositoryComparison:
+            if not allow_ambiguous_comparison:
+                raise
+            print_warning(
+                "Comparison skipped because repository short names are ambiguous"
+            )
+        if planned_diff is not None:
+            planned_markdown = format_diff_markdown(planned_diff)
+            json.dumps(planned_diff.to_dict(), allow_nan=False)
     output_start = perf_counter()
     _sync_requested_registry(report, args, registry_audits)
     _apply_ops_writeback(report, args, client, output_dir)
@@ -1464,7 +1503,7 @@ def _write_report_outputs(
         raise ValueError("json_path is required when write_json is False")
 
     diff_dict = None
-    if diff_source:
+    if planned_diff is not None:
         diff = planned_diff
         diff_dict = diff.to_dict()
         if getattr(args, "summary", False):
@@ -1961,6 +2000,9 @@ def _run_targeted_audit(
         existing_report_data = _validated_report_input(
             existing_report_path, existing_report_data, args=args, merge=True
         )
+        from github_repo_auditor.diff import require_unique_short_names
+
+        require_unique_short_names(existing_report_data)
 
     filtered_repos = _filter_repos(
         all_repos,

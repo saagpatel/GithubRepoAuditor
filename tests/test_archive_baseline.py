@@ -1033,6 +1033,78 @@ def test_planned_diff_matches_serialized_report_after_campaign_and_view_updates(
     assert published["governance_preview"]["actions"] == []
 
 
+def test_distinct_owners_can_publish_without_a_short_name_comparison(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    report = report_from_dict(report_data(sample_metadata))
+    other = deepcopy(report.audits[0])
+    other.metadata.full_name = f"other/{other.metadata.name}"
+    report.audits.append(other)
+    args = cli.build_parser().parse_args(["testuser"])
+    output = run_audit._write_report_outputs(
+        report, args, tmp_path, baseline_resolved=True
+    )
+    published = json.loads(output["json_path"].read_text())
+    assert [a["metadata"]["full_name"] for a in published["audits"]] == [
+        sample_metadata.full_name,
+        other.metadata.full_name,
+    ]
+    assert output["md_path"].is_file()
+
+
+def test_short_name_comparison_across_owners_stops_before_writeback(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    data = json.loads(baseline.read_text())
+    data["audits"][0]["metadata"]["full_name"] = f"other/{sample_metadata.name}"
+    baseline.write_text(json.dumps(data))
+    original = current.read_bytes()
+    args = cli.build_parser().parse_args(["testuser", "--diff", str(baseline)])
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    with pytest.raises(ValueError, match="ambiguous short name"):
+        run_audit._write_report_outputs(
+            report_from_dict(json.loads(original)), args, current.parent
+        )
+    assert current.read_bytes() == original
+
+
+def test_automatic_ambiguous_comparison_skips_only_comparison(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    original = baseline.read_bytes()
+    data = json.loads(original)
+    other = deepcopy(data["audits"][0])
+    other["metadata"]["full_name"] = f"other/{sample_metadata.name}"
+    data["audits"].append(other)
+    baseline.write_text(json.dumps(data))
+    baseline_bytes = baseline.read_bytes()
+    report = report_from_dict(json.loads(current.read_text()))
+    report.audits.append(deepcopy(report.audits[0]))
+    report.audits[1].metadata.full_name = other["metadata"]["full_name"]
+    args = cli.build_parser().parse_args(["testuser", "--html"])
+    warnings = []
+    monkeypatch.setattr(run_audit, "print_warning", warnings.append)
+    comparison = run_audit._load_comparison_data(baseline, args, allow_ambiguous=True)
+    outputs = run_audit._write_report_outputs(
+        report,
+        args,
+        current.parent,
+        diff_source=baseline,
+        baseline_resolved=True,
+        comparison_data=comparison,
+        allow_ambiguous_comparison=True,
+    )
+    assert outputs["md_path"].is_file()
+    assert list(current.parent.glob("dashboard-*.html"))
+    assert not list(current.parent.glob("audit-diff-*.json"))
+    assert any("Comparison skipped" in warning for warning in warnings)
+    assert baseline.read_bytes() == baseline_bytes
+
+
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
 def test_archive_collision_detected(tmp_path, alias):
     history = tmp_path / "history"
