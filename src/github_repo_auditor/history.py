@@ -211,11 +211,17 @@ def _validate_history_report(data: object) -> dict:
 
 
 def _validate_json_text(data: object) -> None:
-    json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+    json.dumps(data, ensure_ascii=False, allow_nan=False).encode(
+        "utf-8", errors="strict"
+    )
 
 
 def _audited_count(data: dict) -> int:
-    return data["repos_audited"] if "repos_audited" in data else len(data.get("audits", []))
+    return (
+        data["repos_audited"]
+        if "repos_audited" in data
+        else len(data.get("audits", []))
+    )
 
 
 def _decode_history_report(payload: bytes) -> dict:
