@@ -8,6 +8,7 @@ import requests
 
 from github_repo_auditor import github_sbom
 from github_repo_auditor.github_client import GitHubClient
+from tests.sbom_fixture import spdx_document
 
 UUID = "4bab1a7e-da63-4828-9488-44e0e01a7c1b"
 REPORT = (
@@ -17,17 +18,7 @@ DOWNLOAD = "https://objects.githubusercontent.com/example?signature=private"
 
 
 def document(name="owner/repo"):
-    return {
-        "SPDXID": "SPDXRef-DOCUMENT",
-        "spdxVersion": "SPDX-2.3",
-        "name": name,
-        "documentNamespace": "https://spdx.org/spdxdocs/example",
-        "creationInfo": {
-            "created": "2026-01-01T00:00:00Z",
-            "creators": ["Tool: example"],
-        },
-        "packages": [{"name": "example", "versionInfo": "1", "externalRefs": []}],
-    }
+    return spdx_document(name)
 
 
 def test_generation_poll_download_and_shared_readers():
@@ -73,7 +64,7 @@ def test_generation_poll_download_and_shared_readers():
         "github_repo_auditor.github_client.generate_sbom", return_value=result
     ) as generate:
         client = GitHubClient(allow_github_sbom_generation=True)
-        assert client.get_sbom_exportability("owner", "repo")["package_count"] == 1
+        assert client.get_sbom_exportability("owner", "repo")["package_count"] == 2
         packages = client.get_dependency_sbom("owner", "repo")["packages"]
         packages[0]["name"] = "changed"
         assert (
@@ -244,7 +235,11 @@ def test_body_limit_and_duplicate_json_keys():
 def test_invalid_purl_never_becomes_dependency_evidence(locator):
     payload = document()
     payload["packages"][0]["externalRefs"] = [
-        {"referenceType": "purl", "referenceLocator": locator}
+        {
+            "referenceCategory": "PACKAGE-MANAGER",
+            "referenceType": "purl",
+            "referenceLocator": locator,
+        }
     ]
     with pytest.raises(ValueError):
         github_sbom._parse_document(json.dumps(payload).encode(), "owner", "repo")
@@ -259,9 +254,13 @@ def test_invalid_purl_never_becomes_dependency_evidence(locator):
     ],
 )
 def test_supported_purl_and_qualified_document_name(locator):
-    payload = document("com.github.spdx:Owner/Repo")
+    payload = document("Owner/Repo")
     payload["packages"][0]["externalRefs"] = [
-        {"referenceType": "purl", "referenceLocator": locator}
+        {
+            "referenceCategory": "PACKAGE-MANAGER",
+            "referenceType": "purl",
+            "referenceLocator": locator,
+        }
     ]
     assert (
         github_sbom._parse_document(json.dumps(payload).encode(), "owner", "repo")[
@@ -524,3 +523,156 @@ def test_unicode_identity_cannot_hit_cached_result():
         assert client.get_dependency_sbom("k", "repo")["available"]
         assert not client.get_dependency_sbom("K", "repo")["available"]
         generate.assert_called_once_with("k", "repo", None)
+
+
+@pytest.mark.parametrize("dependency", [False, True])
+def test_repository_is_not_counted_as_dependency(tmp_path, dependency):
+    from github_repo_auditor.analyzers.dependencies import DependenciesAnalyzer
+    from tests.sbom_fixture import spdx_document
+
+    from types import SimpleNamespace
+
+    sbom_metadata = SimpleNamespace(name="myrepo", full_name="owner/myrepo")
+    payload = spdx_document("owner/myrepo", dependency=dependency)
+    result = github_sbom._parse_document(
+        json.dumps(payload).encode(), "owner", "myrepo"
+    )
+    assert result["package_count"] == 1 + int(dependency)
+    assert result["dependency_count"] == int(dependency)
+    assert len(result["packages"]) == int(dependency)
+    with patch("github_repo_auditor.github_client.generate_sbom", return_value=result):
+        client = GitHubClient(allow_github_sbom_generation=True)
+        analysis = DependenciesAnalyzer().analyze(
+            tmp_path, sbom_metadata, github_client=client, sbom_source="github"
+        )
+        assert analysis.details["sbom_source"] == "github"
+        assert analysis.details["dep_count"] == int(dependency)
+        assert len(analysis.details["sbom_packages"]) == int(dependency)
+        assert client.get_sbom_exportability("owner", "myrepo")[
+            "package_count"
+        ] == 1 + int(dependency)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "SPDXID",
+        "spdxVersion",
+        "dataLicense",
+        "name",
+        "documentNamespace",
+        "creationInfo",
+        "packages",
+        "relationships",
+    ],
+)
+def test_missing_required_document_fields(field):
+    payload = document()
+    del payload[field]
+    with pytest.raises(ValueError):
+        github_sbom._parse_document(json.dumps(payload).encode(), "owner", "repo")
+
+
+@pytest.mark.parametrize(
+    "field", ["SPDXID", "name", "downloadLocation", "filesAnalyzed"]
+)
+def test_missing_required_supported_package_fields(field):
+    payload = document()
+    del payload["packages"][0][field]
+    with pytest.raises(ValueError):
+        github_sbom._parse_document(json.dumps(payload).encode(), "owner", "repo")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "duplicate-id",
+        "invalid-id",
+        "duplicate-root",
+        "foreign-root",
+        "foreign-purl",
+        "orphan",
+        "dangling",
+        "duplicate-edge",
+        "unknown-relationship",
+        "root-as-dependency",
+        "duplicate-repo",
+        "missing-category",
+        "invalid-location",
+    ],
+)
+def test_invalid_spdx_graph_is_unavailable(mutation):
+    payload = document()
+    packages = payload["packages"]
+    relations = payload["relationships"]
+    if mutation == "duplicate-id":
+        packages[0]["SPDXID"] = packages[1]["SPDXID"]
+    elif mutation == "invalid-id":
+        packages[0]["SPDXID"] = "not-an-id"
+    elif mutation == "duplicate-root":
+        relations.append(dict(relations[0]))
+    elif mutation == "foreign-root":
+        packages[1]["name"] = "other/repo"
+    elif mutation == "foreign-purl":
+        packages[1]["externalRefs"][0]["referenceLocator"] = (
+            "pkg:github/other/repo@main"
+        )
+    elif mutation == "orphan":
+        relations.pop()
+    elif mutation == "dangling":
+        relations[1]["relatedSpdxElement"] = "SPDXRef-Missing"
+    elif mutation == "duplicate-edge":
+        relations.append(dict(relations[1]))
+    elif mutation == "unknown-relationship":
+        relations[1]["relationshipType"] = "CONTAINS"
+    elif mutation == "root-as-dependency":
+        relations[1]["relatedSpdxElement"] = "SPDXRef-Repository"
+    elif mutation == "duplicate-repo":
+        packages[0]["name"] = "owner/repo"
+    elif mutation == "missing-category":
+        del packages[0]["externalRefs"][0]["referenceCategory"]
+    elif mutation == "invalid-location":
+        packages[0]["downloadLocation"] = ""
+    with pytest.raises(ValueError):
+        github_sbom._parse_document(json.dumps(payload).encode(), "owner", "repo")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        b'{"ignored":NaN}',
+        b'{"ignored":Infinity}',
+        b'{"ignored":-Infinity}',
+        b'{"ignored":1e999}',
+        b'{"ignored":"\\ud800"}',
+        b'{"\\udfff":"ignored"}',
+        b'{"ignored":"\xff"}',
+        '{"ignored":"x"}'.encode("utf-16"),
+    ],
+)
+def test_json_rejects_non_interoperable_values_in_both_payloads(bad):
+    with pytest.raises(ValueError):
+        github_sbom._load_json(bad)
+    calls = []
+
+    def api(*args):
+        calls.append(args)
+        return 201, {}, bad
+
+    result = github_sbom.generate_sbom(
+        "owner", "repo", None, api_get=api, download=lambda _: pytest.fail("download")
+    )
+    assert not result["available"] and len(calls) == 1
+
+    valid = json.dumps(document()).encode()
+    # Add the malformed value to an otherwise valid document.
+    malformed = valid[:-1] + b',"extra":' + bad + b"}"
+    with pytest.raises(ValueError):
+        github_sbom._parse_document(malformed, "owner", "repo")
+
+
+def test_unsupported_spdx_version_is_unavailable():
+    payload = document()
+    payload["spdxVersion"] = "SPDX-2.2"
+    with pytest.raises(ValueError):
+        github_sbom._parse_document(json.dumps(payload).encode(), "owner", "repo")

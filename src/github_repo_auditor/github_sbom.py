@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -206,72 +207,212 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+def _load_json(raw: bytes) -> object:
+    """Accept UTF-8 JSON with unique keys and finite, interoperable values."""
+
+    def reject_constant(value: str):
+        raise ValueError("invalid JSON number")
+
+    data = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=reject_constant,
+    )
+    pending = [data]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            value.encode("utf-8", errors="strict")
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("invalid JSON number")
+        elif isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return data
+
+
+def _valid_download_location(value: object) -> bool:
+    if value in ("NONE", "NOASSERTION"):
+        return True
+    if not _plain_string(value) or not isinstance(value, str):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return bool(
+            parsed.scheme and parsed.netloc and not any(c.isspace() for c in value)
+        )
+    except ValueError:
+        return False
+
+
+def _package_data(package: object) -> tuple[str, dict]:
+    if not isinstance(package, dict) or not _plain_string(package.get("name")):
+        raise ValueError("invalid SPDX package")
+    identifier = package.get("SPDXID")
+    if (
+        not isinstance(identifier, str)
+        or not re.fullmatch(r"SPDXRef-[A-Za-z0-9.-]+", identifier)
+        or identifier == "SPDXRef-DOCUMENT"
+        or not _valid_download_location(package.get("downloadLocation"))
+        or package.get("filesAnalyzed") is not False
+        or package.get("hasFiles") not in (None, [])
+        or package.get("licenseInfoFromFiles") not in (None, [])
+    ):
+        raise ValueError("invalid SPDX package")
+    for field in (
+        "versionInfo",
+        "licenseConcluded",
+        "licenseDeclared",
+        "copyrightText",
+    ):
+        if field in package and not _plain_string(package[field], limit=4096):
+            raise ValueError("invalid SPDX package")
+    refs = package.get("externalRefs", [])
+    if not isinstance(refs, list):
+        raise ValueError("invalid SPDX reference")
+    purl = ""
+    for ref in refs:
+        if not isinstance(ref, dict):
+            raise ValueError("invalid SPDX reference")
+        ref_type = ref.get("referenceType")
+        locator = ref.get("referenceLocator")
+        category = ref.get("referenceCategory")
+        if (
+            ref_type != "purl"
+            or category != "PACKAGE-MANAGER"
+            or not isinstance(locator, str)
+            or not valid_purl(locator)
+            or purl
+        ):
+            raise ValueError("unsupported or invalid SPDX reference")
+        purl = locator
+    return identifier, {
+        "name": package["name"],
+        "version": package.get("versionInfo", ""),
+        "purl": purl,
+    }
+
+
+def _github_purl_target(purl: str, owner: str, repo: str) -> bool:
+    match = re.fullmatch(r"pkg:github/([^@?#]+)(?:@[^?#]+)?", purl, re.ASCII)
+    return bool(
+        match and match[1].casefold() in {repo.casefold(), f"{owner}/{repo}".casefold()}
+    )
+
+
 def _parse_document(raw: bytes, owner: str, repo: str) -> dict:
-    document = json.loads(raw, object_pairs_hook=_unique_object)
-    # GitHub's generated file is an SPDX document, while the old endpoint
-    # wrapped the document in an sbom object.
+    document = _load_json(raw)
     if isinstance(document, dict) and "sbom" in document:
         document = document["sbom"]
     if (
         not isinstance(document, dict)
         or not isinstance(document.get("name"), str)
         or not document["name"].isascii()
-        or document["name"].casefold()
-        not in {
-            f"{owner}/{repo}".casefold(),
-            f"com.github.spdx:{owner}/{repo}".casefold(),
-        }
+        or document["name"].casefold() != f"{owner}/{repo}".casefold()
         or document.get("SPDXID") != "SPDXRef-DOCUMENT"
-        or document.get("spdxVersion") not in ("SPDX-2.2", "SPDX-2.3")
+        or document.get("spdxVersion") != "SPDX-2.3"
+        or document.get("dataLicense") != "CC0-1.0"
         or not _valid_namespace(document.get("documentNamespace"))
         or not isinstance(document.get("creationInfo"), dict)
         or not _valid_created(document["creationInfo"].get("created"))
         or not isinstance(document["creationInfo"].get("creators"), list)
         or not document["creationInfo"]["creators"]
-        or not all(_plain_string(c) for c in document["creationInfo"]["creators"])
+        or not all(
+            _plain_string(c)
+            and isinstance(c, str)
+            and re.fullmatch(r"(?:Person|Organization|Tool): .+", c)
+            for c in document["creationInfo"]["creators"]
+        )
         or not isinstance(document.get("packages"), list)
+        or not isinstance(document.get("relationships"), list)
+        or any(
+            document.get(field) not in (None, [])
+            for field in (
+                "files",
+                "snippets",
+                "externalDocumentRefs",
+                "documentDescribes",
+            )
+        )
     ):
         raise ValueError("invalid SPDX document")
-    packages = []
+
+    packages: dict[str, dict] = {}
     for package in document["packages"]:
-        if not isinstance(package, dict) or not _plain_string(package.get("name")):
-            raise ValueError("invalid SPDX package")
-        version = package.get("versionInfo", "")
-        refs = package.get("externalRefs", [])
+        identifier, data = _package_data(package)
+        if identifier in packages:
+            raise ValueError("duplicate SPDX identifier")
+        packages[identifier] = data
+
+    roots = []
+    edges: set[tuple[str, str]] = set()
+    for relation in document["relationships"]:
+        if not isinstance(relation, dict):
+            raise ValueError("invalid SPDX relationship")
+        source = relation.get("spdxElementId")
+        target = relation.get("relatedSpdxElement")
+        kind = relation.get("relationshipType")
         if (
-            "versionInfo" in package and not _plain_string(version, limit=1024)
-        ) or not isinstance(refs, list):
-            raise ValueError("invalid SPDX package")
-        purl = ""
-        for ref in refs:
-            if not isinstance(ref, dict):
-                raise ValueError("invalid SPDX reference")
-            ref_type = ref.get("referenceType")
-            locator = ref.get("referenceLocator")
-            category = ref.get("referenceCategory")
-            if (
-                not _plain_string(ref_type)
-                or not _plain_string(locator)
-                or ("referenceCategory" in ref and not _plain_string(category))
-                or not isinstance(ref_type, str)
-                or not isinstance(locator, str)
-            ):
-                raise ValueError("invalid SPDX reference")
-            if ref_type.casefold() == "purl" or locator.lower().startswith("pkg:"):
-                if (
-                    ref_type != "purl"
-                    or ("referenceCategory" in ref and category != "PACKAGE-MANAGER")
-                    or not valid_purl(locator)
-                    or purl
-                ):
-                    raise ValueError("invalid SPDX reference")
-                purl = locator
-        packages.append({"name": package["name"], "version": version, "purl": purl})
+            not isinstance(source, str)
+            or not isinstance(target, str)
+            or target not in packages
+        ):
+            raise ValueError("invalid SPDX relationship")
+        if kind == "DESCRIBES" and source == "SPDXRef-DOCUMENT":
+            roots.append(target)
+        elif kind == "DEPENDS_ON" and source in packages and source != target:
+            if (source, target) in edges:
+                raise ValueError("duplicate SPDX relationship")
+            edges.add((source, target))
+        else:
+            raise ValueError("unsupported SPDX relationship")
+    if len(roots) != 1:
+        raise ValueError("ambiguous SPDX root")
+    root = roots[0]
+    root_data = packages[root]
+    target_name = f"{owner}/{repo}".casefold()
+    if (
+        not root_data["name"].isascii()
+        or root_data["name"].casefold() != target_name
+        or (
+            root_data["purl"]
+            and not _github_purl_target(root_data["purl"], owner, repo)
+        )
+        or any(target == root for _, target in edges)
+    ):
+        raise ValueError("foreign SPDX root")
+
+    reached = {root}
+    pending = [root]
+    adjacency: dict[str, list[str]] = {}
+    for source, target in edges:
+        adjacency.setdefault(source, []).append(target)
+    while pending:
+        source = pending.pop()
+        for target in adjacency.get(source, ()):
+            if target not in reached:
+                reached.add(target)
+                pending.append(target)
+    if reached != set(packages):
+        raise ValueError("unattributed SPDX package")
+
+    dependencies = []
+    for identifier, data in packages.items():
+        if identifier == root:
+            continue
+        if (data["name"].isascii() and data["name"].casefold() == target_name) or (
+            data["purl"] and _github_purl_target(data["purl"], owner, repo)
+        ):
+            raise ValueError("ambiguous SPDX root")
+        dependencies.append(data)
     return {
         "available": True,
         "http_status": 200,
-        "packages": packages,
+        "packages": dependencies,
         "package_count": len(packages),
+        "dependency_count": len(dependencies),
         "spdx_version": document["spdxVersion"],
     }
 
@@ -300,7 +441,7 @@ def generate_sbom(
         )
         if status != 201:
             return {**unavailable, "http_status": status}
-        payload = json.loads(body, object_pairs_hook=_unique_object)
+        payload = _load_json(body)
         url = _validated_report_url(
             payload.get("sbom_url") if isinstance(payload, dict) else None, owner, repo
         )

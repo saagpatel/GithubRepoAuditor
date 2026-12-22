@@ -124,7 +124,7 @@ class DependenciesAnalyzer(BaseAnalyzer):
                     sbom_result = github_client.get_dependency_sbom(owner, repo_name)  # type: ignore[union-attr]
                     if sbom_result.get("available"):
                         packages = sbom_result.get("packages", [])
-                        dep_count = sbom_result.get("package_count", len(packages))
+                        dep_count = len(packages)
                         details["sbom_packages"] = packages
                         details["sbom_source"] = "github"
                         sbom_used = True
