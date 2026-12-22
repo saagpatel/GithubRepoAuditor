@@ -23,6 +23,8 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def local_mount(monkeypatch):
+    # Exercise the directory mechanics independently of the worker boundary.
+    monkeypatch.setattr(directories, "_require_checkpoint_worker", lambda: None)
     # Synthetic temporary storage may be on a container overlay.
     monkeypatch.setattr(report_exports, "require_linux_mount", lambda *a, **kw: None)
     monkeypatch.setattr(
@@ -38,14 +40,14 @@ def local_mount(monkeypatch):
 )
 def test_invalid_id_rejected_before_path_access(tmp_path, run_id):
     with pytest.raises(ValueError, match="run ID"):
-        directories.open_checkpoint_directory(
+        directories._open_checkpoint_directory(
             tmp_path / "missing", run_id, resume=False
         )
     assert not list(tmp_path.iterdir())
 
 
 def test_directory_lifetime_and_exclusive_resume(tmp_path, local_mount):
-    context = directories.open_checkpoint_directory(tmp_path, "run-1", resume=False)
+    context = directories._open_checkpoint_directory(tmp_path, "run-1", resume=False)
     with context as directory:
         assert directory.path == tmp_path / "checkpoint-run-1"
         assert directory.run_id == "run-1"
@@ -53,7 +55,7 @@ def test_directory_lifetime_and_exclusive_resume(tmp_path, local_mount):
         assert os.path.samestat(os.fstat(fd), directory.path.stat())
         with (
             pytest.raises(BlockingIOError),
-            directories.open_checkpoint_directory(tmp_path, "run-1", resume=True),
+            directories._open_checkpoint_directory(tmp_path, "run-1", resume=True),
         ):
             pytest.fail("second writer admitted")
     with pytest.raises(OSError, match="closed"):
@@ -62,13 +64,13 @@ def test_directory_lifetime_and_exclusive_resume(tmp_path, local_mount):
         _ = directory.fd
     with pytest.raises(OSError):
         os.fstat(fd)
-    with directories.open_checkpoint_directory(
+    with directories._open_checkpoint_directory(
         tmp_path, "run-1", resume=True
     ) as resumed:
         resumed.verify()
     with (
         pytest.raises(FileExistsError),
-        directories.open_checkpoint_directory(tmp_path, "run-1", resume=False),
+        directories._open_checkpoint_directory(tmp_path, "run-1", resume=False),
     ):
         pytest.fail("existing directory overwritten")
 
@@ -76,7 +78,7 @@ def test_directory_lifetime_and_exclusive_resume(tmp_path, local_mount):
 @pytest.mark.parametrize("when", ["before-resume", "after-open"])
 @pytest.mark.parametrize("mode", [0o500, 0o300, 0o600])
 def test_run_permissions_checked_before_use(tmp_path, local_mount, when, mode):
-    with directories.open_checkpoint_directory(
+    with directories._open_checkpoint_directory(
         tmp_path, "one", resume=False
     ) as directory:
         path = directory.path
@@ -85,7 +87,7 @@ def test_run_permissions_checked_before_use(tmp_path, local_mount, when, mode):
         path.chmod(mode)
     try:
         with pytest.raises(OSError):
-            with directories.open_checkpoint_directory(
+            with directories._open_checkpoint_directory(
                 tmp_path, "one", resume=True
             ) as directory:
                 if when == "after-open":
@@ -97,7 +99,7 @@ def test_run_permissions_checked_before_use(tmp_path, local_mount, when, mode):
 
 
 def test_readonly_mount_is_rejected(tmp_path, local_mount, monkeypatch):
-    with directories.open_checkpoint_directory(
+    with directories._open_checkpoint_directory(
         tmp_path, "one", resume=False
     ) as directory:
         path = directory.path
@@ -111,7 +113,7 @@ def test_readonly_mount_is_rejected(tmp_path, local_mount, monkeypatch):
         monkeypatch.setattr(linux_publication_mount, "require_linux_mount", readonly)
         with (
             pytest.raises(OSError, match="read-only"),
-            directories.open_checkpoint_directory(tmp_path, "one", resume=True),
+            directories._open_checkpoint_directory(tmp_path, "one", resume=True),
         ):
             pytest.fail("read-only directory admitted")
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
@@ -149,7 +151,7 @@ def test_ancestor_rebinding_does_not_redirect_creation(
     monkeypatch.setattr(os, "open", replace)
     with (
         pytest.raises(OSError),
-        directories.open_checkpoint_directory(output, "one", resume=False),
+        directories._open_checkpoint_directory(output, "one", resume=False),
     ):
         pytest.fail("redirected ancestor admitted")
     assert changed
@@ -177,11 +179,11 @@ def test_pinned_handles_close(tmp_path, local_mount, monkeypatch, outcome):
     elif outcome == "body-failure":
         with (
             pytest.raises(RuntimeError),
-            directories.open_checkpoint_directory(tmp_path, "one", resume=False),
+            directories._open_checkpoint_directory(tmp_path, "one", resume=False),
         ):
             raise RuntimeError("simulated body failure")
     else:
-        with directories.open_checkpoint_directory(
+        with directories._open_checkpoint_directory(
             tmp_path, "one", resume=False
         ) as directory:
             directory.verify()
@@ -198,13 +200,13 @@ def test_linked_output_rejected(tmp_path, local_mount):
     linked.symlink_to(real, target_is_directory=True)
     with (
         pytest.raises(ValueError, match="canonical"),
-        directories.open_checkpoint_directory(linked, "one", resume=False),
+        directories._open_checkpoint_directory(linked, "one", resume=False),
     ):
         pytest.fail("linked output admitted")
     (tmp_path / "child").mkdir()
     with (
         pytest.raises(ValueError, match="canonical"),
-        directories.open_checkpoint_directory(
+        directories._open_checkpoint_directory(
             tmp_path / "child" / "..", "one", resume=False
         ),
     ):
@@ -213,7 +215,7 @@ def test_linked_output_rejected(tmp_path, local_mount):
 
 
 def test_wrong_thread_and_task_cannot_use_or_close_context(tmp_path, local_mount):
-    context = directories.open_checkpoint_directory(tmp_path, "one", resume=False)
+    context = directories._open_checkpoint_directory(tmp_path, "one", resume=False)
 
     def wrong_owner():
         with pytest.raises(OSError, match="another writer"):
@@ -238,7 +240,7 @@ def test_wrong_thread_and_task_cannot_use_or_close_context(tmp_path, local_mount
 def test_linux_acl_checks_include_default_on_pinned_fd(
     tmp_path, local_mount, monkeypatch
 ):
-    with directories.open_checkpoint_directory(
+    with directories._open_checkpoint_directory(
         tmp_path, "one", resume=False
     ) as directory:
         with monkeypatch.context() as patch:
@@ -281,7 +283,7 @@ def _set_named_default_acl(path):
 def test_real_default_acl_rejected_without_changing_existing_records(
     tmp_path, local_mount
 ):
-    with directories.open_checkpoint_directory(
+    with directories._open_checkpoint_directory(
         tmp_path, "one", resume=False
     ) as directory:
         path = directory.path
@@ -289,7 +291,7 @@ def test_real_default_acl_rejected_without_changing_existing_records(
     _set_named_default_acl(path)
     with (
         pytest.raises(OSError, match="default ACL"),
-        directories.open_checkpoint_directory(tmp_path, "one", resume=True),
+        directories._open_checkpoint_directory(tmp_path, "one", resume=True),
     ):
         pytest.fail("directory with default ACL admitted")
     assert {p.name: p.read_bytes() for p in path.iterdir()} == {
@@ -302,7 +304,7 @@ def test_parent_default_acl_rejected_before_creation(tmp_path, local_mount):
     _set_named_default_acl(tmp_path)
     with (
         pytest.raises(OSError, match="default ACL"),
-        directories.open_checkpoint_directory(tmp_path, "one", resume=False),
+        directories._open_checkpoint_directory(tmp_path, "one", resume=False),
     ):
         pytest.fail("inherited ACL admitted")
     assert not list(tmp_path.iterdir())
@@ -319,6 +321,7 @@ def test_fork_context_ownership(tmp_path, local_mount, mode):
         from github_repo_auditor import checkpoint_directory as d
         from github_repo_auditor import linux_publication_mount as lm, report_exports as re
 
+        d._require_checkpoint_worker = lambda: None  # Test directory fork cleanup only.
         re.require_linux_mount = lambda *a, **kw: None
         lm.require_linux_mount = lambda *a, **kw: None
         lm._query_mount = lambda fd: SimpleNamespace(unique_id=1)
@@ -327,13 +330,13 @@ def test_fork_context_ownership(tmp_path, local_mount, mode):
         child = None
         if mode == "idle-child":
             try:
-                with d.open_checkpoint_directory(root, "one", resume=False):
+                with d._open_checkpoint_directory(root, "one", resume=False):
                     child = os.fork()
                     if child == 0:
                         os.close(write_fd)
                         os.read(read_fd, 1)
                         os._exit(0)
-                with d.open_checkpoint_directory(root, "one", resume=True) as directory:
+                with d._open_checkpoint_directory(root, "one", resume=True) as directory:
                     directory.verify()
             finally:
                 os.close(write_fd)
@@ -341,7 +344,7 @@ def test_fork_context_ownership(tmp_path, local_mount, mode):
                 if child:
                     assert os.waitpid(child, 0)[1] == 0
         else:
-            with d.open_checkpoint_directory(root, "one", resume=False) as directory:
+            with d._open_checkpoint_directory(root, "one", resume=False) as directory:
                 fd = directory.fd
                 child = os.fork()
                 if child == 0:
@@ -372,7 +375,7 @@ def test_fork_context_ownership(tmp_path, local_mount, mode):
                     if mode == "reused-fd":
                         assert os.path.samestat(os.fstat(fd), (root / "sentinel").stat())
                     try:
-                        with d.open_checkpoint_directory(root, "one", resume=True):
+                        with d._open_checkpoint_directory(root, "one", resume=True):
                             raise AssertionError("parent lock released")
                     except BlockingIOError:
                         pass
@@ -395,7 +398,7 @@ def test_fork_context_ownership(tmp_path, local_mount, mode):
 
 
 def test_concurrent_entry_cannot_displace_owner(tmp_path, local_mount, monkeypatch):
-    context = directories.open_checkpoint_directory(tmp_path, "one", resume=False)
+    context = directories._open_checkpoint_directory(tmp_path, "one", resume=False)
     owner_started, continue_owner = threading.Event(), threading.Event()
     entered, finish, attempted = threading.Event(), threading.Event(), threading.Event()
     failures = []
@@ -442,7 +445,7 @@ def test_concurrent_entry_cannot_displace_owner(tmp_path, local_mount, monkeypat
         assert not second.is_alive()
         with (
             pytest.raises(BlockingIOError),
-            directories.open_checkpoint_directory(tmp_path, "one", resume=True),
+            directories._open_checkpoint_directory(tmp_path, "one", resume=True),
         ):
             pytest.fail("winning lock lost")
     finally:
@@ -461,7 +464,7 @@ def test_named_mount_change_rejected_even_for_same_inode(
 ):
     output = tmp_path / "output"
     output.mkdir(mode=0o700)
-    with directories.open_checkpoint_directory(
+    with directories._open_checkpoint_directory(
         output, "one", resume=False
     ) as directory:
         name = "output" if binding == "ancestor" else "checkpoint-one"
@@ -492,7 +495,7 @@ def test_named_mount_change_rejected_even_for_same_inode(
 def test_parent_acl_checked_on_resume_and_reverification(
     tmp_path, local_mount, monkeypatch, when
 ):
-    with directories.open_checkpoint_directory(tmp_path, "one", resume=False):
+    with directories._open_checkpoint_directory(tmp_path, "one", resume=False):
         pass
     parent_info = tmp_path.stat()
     original_check = directories._require_no_linux_acls
@@ -505,7 +508,7 @@ def test_parent_acl_checked_on_resume_and_reverification(
     if when == "before-resume":
         monkeypatch.setattr(directories, "_require_no_linux_acls", check)
     with pytest.raises(OSError, match="parent default ACL"):
-        with directories.open_checkpoint_directory(
+        with directories._open_checkpoint_directory(
             tmp_path, "one", resume=True
         ) as directory:
             if when == "after-open":
@@ -516,7 +519,7 @@ def test_parent_acl_checked_on_resume_and_reverification(
 def test_unsupported_candidate_never_reaches_flock(tmp_path, local_mount, monkeypatch):
     import fcntl
 
-    with directories.open_checkpoint_directory(
+    with directories._open_checkpoint_directory(
         tmp_path, "one", resume=False
     ) as directory:
         run_info = directory.path.stat()
@@ -532,7 +535,7 @@ def test_unsupported_candidate_never_reaches_flock(tmp_path, local_mount, monkey
     monkeypatch.setattr(fcntl, "flock", lambda *args: calls.append(args))
     with (
         pytest.raises(OSError, match="unsupported mount"),
-        directories.open_checkpoint_directory(tmp_path, "one", resume=True),
+        directories._open_checkpoint_directory(tmp_path, "one", resume=True),
     ):
         pytest.fail("unsupported candidate admitted")
     assert not calls
@@ -541,7 +544,7 @@ def test_unsupported_candidate_never_reaches_flock(tmp_path, local_mount, monkey
 def test_descriptor_not_available_before_lock(tmp_path, local_mount, monkeypatch):
     import fcntl
 
-    context = directories.open_checkpoint_directory(tmp_path, "one", resume=False)
+    context = directories._open_checkpoint_directory(tmp_path, "one", resume=False)
     original_flock = fcntl.flock
     calls = []
 
@@ -556,3 +559,110 @@ def test_descriptor_not_available_before_lock(tmp_path, local_mount, monkeypatch
     with context as directory:
         os.fstat(directory.fd)
     assert calls
+
+
+def test_directory_requires_worker(tmp_path):
+    with pytest.raises(OSError, match="isolated worker"):
+        with directories._open_checkpoint_directory(tmp_path, "one", resume=False):
+            pytest.fail("unisolated directory admitted")
+    assert not list(tmp_path.iterdir())
+
+
+def test_parent_fork_cannot_inherit_worker_directory_after_parent_loss(tmp_path):
+    # The controller deliberately forks after the worker locks its directory.
+    # Its child keeps the transport pipe open while the original parent exits.
+    worker = textwrap.dedent("""
+        import os
+        import subprocess
+        import threading
+        from pathlib import Path
+        from types import SimpleNamespace
+        from github_repo_auditor import checkpoint_directory as d
+        from github_repo_auditor import checkpoint_worker as w
+        from github_repo_auditor import linux_publication_mount as lm, report_exports as re
+        re.require_linux_mount = lambda *a, **kw: None
+        lm.require_linux_mount = lambda *a, **kw: None
+        lm._query_mount = lambda fd: SimpleNamespace(unique_id=1)
+        def serve():
+            for operation in (os.fork, lambda: threading.Thread(target=lambda: None).start(),
+                              lambda: subprocess.Popen(["false"])):
+                try:
+                    operation()
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("worker allowed a process or thread")
+            with d._open_checkpoint_directory(Path(os.environ["TEST_ROOT"]), "one", resume=False) as directory:
+                os.fstat(directory.fd)
+                print("ready", flush=True)
+                os.read(0, 1)
+        w._run_checkpoint_worker(serve, parent_pid=os.getppid())
+    """)
+    controller = textwrap.dedent("""
+        import fcntl
+        import os
+        import subprocess
+        import sys
+        import time
+        from pathlib import Path
+        root = Path(sys.argv[2])
+        env = dict(os.environ, TEST_ROOT=str(root))
+        worker = subprocess.Popen([sys.executable, "-I", "-B", "-c", sys.argv[1]],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, close_fds=True, env=env)
+        ready = worker.stdout.readline()
+        if ready != b"ready\\n":
+            raise RuntimeError(worker.stderr.read().decode())
+        target = root / "checkpoint-one"
+        probe = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("worker did not hold its lock")
+        finally:
+            os.close(probe)
+        child = os.fork()
+        if child:
+            # No explicit close of worker.stdin: the child inherits its writer.
+            os._exit(0)
+        try:
+            # Check before opening any descriptor to the target ourselves.
+            directory_infos = [path.stat() for path in (target, *target.parents)]
+            for name in os.listdir("/dev/fd"):
+                try:
+                    info = os.fstat(int(name))
+                except OSError:
+                    continue
+                assert not any(os.path.samestat(info, directory_info)
+                               for directory_info in directory_infos), "checkpoint fd inherited"
+            fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+            deadline = time.monotonic() + 8
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("worker retained lock after parent loss")
+                    time.sleep(0.05)
+            os.close(fd)
+            os.write(1, b"worker lock released without inherited checkpoint fds\\n")
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", controller, worker, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "worker lock released without inherited checkpoint fds" in result.stdout
+    assert not result.stderr, result.stderr

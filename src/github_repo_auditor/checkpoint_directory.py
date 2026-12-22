@@ -20,6 +20,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from github_repo_auditor import linux_publication_mount
+from github_repo_auditor.checkpoint_worker import _require_checkpoint_worker
 from github_repo_auditor.replacement_metadata import require_ownership_mount
 from github_repo_auditor.report_exports import _trusted_directory
 
@@ -176,7 +177,7 @@ def _lock_run(fd: int) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-class CheckpointDirectory:
+class _CheckpointDirectory:
     """An exclusively locked directory, usable only within its owning context.
 
     The fd is borrowed. Call verify() before operations and do not close or
@@ -216,6 +217,7 @@ class CheckpointDirectory:
         return self._descriptor
 
     def verify(self) -> None:
+        _require_checkpoint_worker()
         if not self._locked:
             raise OSError(
                 "Checkpoint directory is closed or belongs to another writer."
@@ -240,6 +242,7 @@ class CheckpointDirectory:
 
     @contextmanager
     def _open(self):
+        _require_checkpoint_worker()
         if sys.platform not in {"darwin", "linux"}:
             raise OSError("Checkpoints require macOS or verified local Linux storage.")
         output = self._output_dir.absolute()
@@ -277,6 +280,7 @@ class CheckpointDirectory:
                         self._locked = False
 
     def __enter__(self):
+        _require_checkpoint_worker()
         if os.getpid() != self._creation_pid:
             raise OSError("Checkpoint directory belongs to another writer.")
         with self._claim_lock:
@@ -306,8 +310,8 @@ class CheckpointDirectory:
             self._context = None
 
 
-def open_checkpoint_directory(
+def _open_checkpoint_directory(
     output_dir: Path, run_id: str, *, resume: bool
-) -> CheckpointDirectory:
-    """Open a fresh or existing private checkpoint directory under output_dir."""
-    return CheckpointDirectory(output_dir, run_id, resume=resume)
+) -> _CheckpointDirectory:
+    """Open a private directory within the isolated checkpoint worker only."""
+    return _CheckpointDirectory(output_dir, run_id, resume=resume)
