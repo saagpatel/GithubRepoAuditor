@@ -261,13 +261,13 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
             # returns. Any interruption in revocation or teardown is fatal.
             session._active = False
             session._parent_pid = None
-            if session._directories:
+            if session.has_bound_directories():
                 from github_repo_auditor.checkpoint_directory import (
                     _dispose_checkpoint_directories,
                 )
 
                 _dispose_checkpoint_directories()
-                if session._directories:
+                if session.has_bound_directories():
                     os._exit(74)
             if not _only_expected_threads(session._monitor_thread):
                 os._exit(74)

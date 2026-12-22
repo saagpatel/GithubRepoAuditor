@@ -15,6 +15,11 @@ _directories: list[object] = []
 _active = False
 
 
+def has_bound_directories() -> bool:
+    """The worker needs only the pending-disposal state of this registry."""
+    return bool(_directories)
+
+
 def _only_expected_threads(monitor: threading.Thread | None) -> bool:
     """Check CPython thread states as well as threading's Python registry.
 
