@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from github_repo_auditor.models import AuditReport, RepoAudit
+from github_repo_auditor.output_file_safety import open_output_file
 from github_repo_auditor.report_enrichment import (
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
@@ -103,14 +104,18 @@ def _has_preflight_issues(preflight_summary: dict) -> bool:
 
 def write_json_report(report: AuditReport, output_dir: Path) -> Path:
     """Write the full audit report as JSON."""
+    data = _sanitize_for_json(report.to_dict())
+    # Validate decoded text before ASCII escaping can hide lone surrogates.
+    # Serialize before opening the destination so invalid data cannot truncate it.
+    json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
+    payload = json.dumps(data, indent=2, allow_nan=False).encode("ascii")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
-
-    with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
-
+    with open_output_file(path) as stream:
+        stream.write(payload)
     return path
 
 
