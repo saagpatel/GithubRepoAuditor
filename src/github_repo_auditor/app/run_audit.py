@@ -190,6 +190,29 @@ def _normalize_profile_name(profile_name: str | None) -> str:
     return normalize_scoring_profile(profile_name)
 
 
+def _comparison_baseline(args, report_name: str, *, target: Path | None = None):
+    """Select once, before any cache or output writer can touch the input."""
+    from github_repo_auditor.history import find_previous
+
+    return getattr(args, "diff", None) or target or find_previous(report_name)
+
+
+def _check_warehouse_baseline(baseline: Path | None, output_dir: Path) -> None:
+    from github_repo_auditor.history import paths_alias
+
+    if baseline is None:
+        return
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        if paths_alias(baseline, output_dir / f"portfolio-warehouse.db{suffix}"):
+            raise ValueError(
+                "Comparison baseline aliases the warehouse; preserve it for manual review"
+            )
+
+
+def _expected_report_name(username: str) -> str:
+    return f"audit-report-{username}-{datetime.now(timezone.utc):%Y-%m-%d}.json"
+
+
 def _run_main_audit_cycle(args, config_inspection) -> None:
     from github_repo_auditor.diagnostics import (
         format_preflight_summary,
@@ -287,6 +310,8 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
                 )
                 repos = [r for r in repos if r.name not in resumed_names]
 
+    baseline = _comparison_baseline(args, _expected_report_name(args.username))
+    _check_warehouse_baseline(baseline, output_dir)
     runtime_stats: dict[str, float] = {}
     audits = _analyze_repos(
         repos,
@@ -331,7 +356,13 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         report.runtime_breakdown = runtime_stats
         _apply_requested_reconciliation(report, args, audits)
         outputs = _write_report_outputs(
-            report, args, output_dir, client=client, cache=cache
+            report,
+            args,
+            output_dir,
+            client=client,
+            cache=cache,
+            diff_source=baseline,
+            baseline_resolved=True,
         )
         _print_output_summary(
             f"Audited {report.repos_audited} repos for {report.username}",
@@ -355,22 +386,13 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
                 f"{len(issue_result['skipped'])} skipped (already exist)"
             )
 
-        if getattr(args, "summary", False) and outputs.get("json_path"):
-            from github_repo_auditor.diff import diff_reports, print_diff_summary
-            from github_repo_auditor.history import find_previous
-
-            prev_path = find_previous(outputs["json_path"].name)
-            if prev_path:
-                diff = diff_reports(
-                    prev_path,
-                    outputs["json_path"],
-                    portfolio_profile=args.portfolio_profile,
-                    collection_name=args.collection,
-                )
-                print_diff_summary(diff)
-
         return
 
+    if baseline is not None:
+        from github_repo_auditor.history import paths_alias
+
+        if paths_alias(baseline, output_dir / "raw_metadata.json"):
+            raise ValueError("Comparison baseline aliases the raw metadata output")
     raw_path = _write_json(
         args.username,
         repos,
@@ -1061,6 +1083,7 @@ def _write_report_outputs(
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
     implicit_target_baseline: bool = False,
+    baseline_resolved: bool = False,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1069,12 +1092,31 @@ def _write_report_outputs(
         archive_report,
         archive_conflicts_with_baseline,
         paths_alias,
-        find_previous,
         load_repo_score_history,
         load_trend_data,
         save_fingerprints,
     )
     from github_repo_auditor.warehouse import write_warehouse_snapshot
+
+    from github_repo_auditor.reporter import _file_path
+
+    destination = (
+        _file_path(
+            output_dir, "audit-report", report.username, report.generated_at, "json"
+        )
+        if write_json
+        else json_path
+    )
+    if destination is None:
+        raise ValueError("json_path is required when write_json is False")
+    if not baseline_resolved and diff_source is None:
+        diff_source = _comparison_baseline(args, destination.name)
+    _check_warehouse_baseline(diff_source, output_dir)
+    archive_path = (
+        output_dir / f"archive-candidates-{datetime.now(timezone.utc):%Y-%m-%d}.md"
+        if getattr(args, "auto_archive", False)
+        else None
+    )
 
     # Resolve protected inputs before any output or writeback. Targeted runs
     # intentionally replace the current report, so snapshot that implicit
@@ -1085,17 +1127,6 @@ def _write_report_outputs(
         import shutil
         import tempfile
 
-        from github_repo_auditor.reporter import _file_path
-
-        destination = (
-            _file_path(
-                output_dir, "audit-report", report.username, report.generated_at, "json"
-            )
-            if write_json
-            else json_path
-        )
-        if destination is None:
-            raise ValueError("json_path is required when write_json is False")
         date = _date_str(report.generated_at)
         username = report.username
         diff_name = f"audit-diff-{username}-{date}"
@@ -1135,9 +1166,8 @@ def _write_report_outputs(
         )
         if getattr(args, "briefing", False) and getattr(args, "briefing_voice", False):
             candidates.append(output_dir / f"briefing-{username}-{date}.voice.txt")
-        if getattr(args, "auto_archive", False):
-            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            candidates.append(output_dir / f"archive-candidates-{today}.md")
+        if archive_path is not None:
+            candidates.append(archive_path)
         if getattr(args, "narrative", False) or getattr(args, "briefing", False):
             candidates.append(output_dir / "run-telemetry.jsonl")
         if getattr(args, "badges", False):
@@ -1160,10 +1190,15 @@ def _write_report_outputs(
             raise ValueError(
                 "Comparison baseline aliases the report output; choose a separate baseline"
             )
-        if implicit_target_baseline and diff_source.resolve() == destination.resolve():
+        if implicit_target_baseline and os.path.abspath(diff_source) == os.path.abspath(
+            destination
+        ):
             if (
-                destination.is_symlink()
+                diff_source.is_symlink()
+                or not diff_source.is_file()
+                or destination.is_symlink()
                 or destination.stat().st_nlink != 1
+                or diff_source.stat().st_nlink != 1
                 or archive_conflicts_with_baseline(destination, diff_source)
             ):
                 raise ValueError(
@@ -1173,7 +1208,7 @@ def _write_report_outputs(
             snapshot = Path(baseline_snapshot.name) / "baseline.json"
             shutil.copyfile(diff_source, snapshot)
             diff_source = snapshot
-        elif paths_alias(diff_source, destination):
+        elif write_json and paths_alias(diff_source, destination):
             raise ValueError(
                 "Comparison baseline aliases the report output; choose a separate baseline"
             )
@@ -1186,9 +1221,6 @@ def _write_report_outputs(
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
 
-    if diff_source is None and write_json:
-        diff_source = find_previous(json_path.name)
-
     diff_dict = None
     if diff_source:
         diff = diff_reports(
@@ -1198,6 +1230,10 @@ def _write_report_outputs(
             collection_name=args.collection,
         )
         diff_dict = diff.to_dict()
+        if getattr(args, "summary", False):
+            from github_repo_auditor.diff import print_diff_summary
+
+            print_diff_summary(diff)
         if baseline_snapshot is not None:
             baseline_snapshot.cleanup()
         diff_md_path = (
@@ -1412,7 +1448,7 @@ def _write_report_outputs(
         candidates = find_archive_candidates(score_history)
         if candidates:
             archive_result = export_archive_report(
-                candidates, report.username, output_dir
+                candidates, report.username, output_dir, report_path=archive_path
             )
             print_info(
                 f"Archive candidates: {archive_result['count']} repos → {archive_result['report_path']}"
@@ -1709,6 +1745,25 @@ def _run_targeted_audit(
     ):
         return
 
+    baseline = _comparison_baseline(
+        args, _expected_report_name(args.username), target=existing_report_path
+    )
+    _check_warehouse_baseline(baseline, output_dir)
+    if baseline is not None:
+        from github_repo_auditor.history import paths_alias
+
+        destination = output_dir / _expected_report_name(args.username)
+        if paths_alias(baseline, destination) and (
+            getattr(args, "diff", None) is not None
+            or os.path.abspath(baseline) != os.path.abspath(destination)
+            or baseline.is_symlink()
+            or destination.is_symlink()
+            or not baseline.is_file()
+            or baseline.stat().st_nlink != 1
+        ):
+            raise ValueError(
+                "Comparison baseline aliases the report output; preserve it for manual review"
+            )
     portfolio_lang_freq = _portfolio_lang_freq_for_filtered_baseline(filtered_repos)
     runtime_stats: dict[str, float] = {}
     new_audits = _analyze_repos(
@@ -1776,8 +1831,10 @@ def _run_targeted_audit(
         output_dir,
         client=client,
         cache=None,
-        diff_source=args.diff or existing_report_path,
-        implicit_target_baseline=args.diff is None,
+        diff_source=baseline,
+        implicit_target_baseline=getattr(args, "diff", None) is None
+        and existing_report_path is not None,
+        baseline_resolved=True,
     )
     _print_output_summary(
         f"Targeted audit: {len(new_audits)} new/updated + {len(kept_audits)} existing = {len(merged_audits)} total",
@@ -1801,6 +1858,8 @@ def _regenerate_outputs_from_latest_report(
     if watch_state_override:
         report.watch_state = watch_state_override
     needs_fresh_json = bool(args.campaign)
+    baseline = _comparison_baseline(args, existing_report_path.name)
+    _check_warehouse_baseline(baseline, output_dir)
     outputs = _write_report_outputs(
         report,
         args,
@@ -1810,6 +1869,8 @@ def _regenerate_outputs_from_latest_report(
         write_json=needs_fresh_json,
         archive=needs_fresh_json,
         save_fingerprint_data=False,
+        diff_source=baseline,
+        baseline_resolved=True,
     )
     print(
         f"\n✓ Regenerated outputs from latest audit for {report.username}\n"

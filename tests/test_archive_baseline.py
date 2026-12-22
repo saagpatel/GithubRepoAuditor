@@ -1,6 +1,7 @@
 """Preserve explicitly selected comparison evidence during regeneration."""
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -25,6 +26,284 @@ def report_data(metadata):
         completeness_tier="functional",
     )
     return AuditReport.from_audits("testuser", [audit], [], 1).to_dict()
+
+
+@pytest.fixture
+def offline_outputs(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", lambda *a, **k: None)
+    monkeypatch.setattr(run_audit, "_apply_requested_reconciliation", lambda *a: None)
+    monkeypatch.setattr(run_audit, "_print_output_summary", lambda *a: None)
+    monkeypatch.setattr(
+        "github_repo_auditor.excel_export.export_excel",
+        lambda *a, **k: tmp_path / "a.xlsx",
+    )
+    monkeypatch.setattr("github_repo_auditor.history.load_trend_data", lambda: [])
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_repo_score_history", lambda: {}
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.warehouse.write_warehouse_snapshot",
+        lambda *a, **k: tmp_path / "w.db",
+    )
+
+
+def comparison_files(tmp_path, metadata):
+    data = report_data(metadata)
+    data["average_score"] = 0.8
+    data["audits"][0]["overall_score"] = 0.8
+    current = write_json_report(report_from_dict(data), tmp_path / "output")
+    baseline = tmp_path / "output/history" / current.name
+    baseline.parent.mkdir(parents=True)
+    data["average_score"] = 0.2
+    data["audits"][0]["overall_score"] = 0.2
+    baseline.write_text(json.dumps(data))
+    return current, baseline
+
+
+@pytest.mark.parametrize("mode", ["full", "incremental"])
+def test_entrypoints_use_explicit_baseline_for_diff_and_archive(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs, mode
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    original = baseline.read_bytes()
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--output-dir",
+            str(current.parent),
+            "--diff",
+            str(baseline),
+            "--no-cache",
+            "--preflight-mode",
+            "off",
+            "--summary",
+        ]
+    )
+    summaries = []
+    monkeypatch.setattr("github_repo_auditor.diff.print_diff_summary", summaries.append)
+    if mode == "full":
+        monkeypatch.setattr(
+            run_audit, "_fetch_repo_metadata", lambda *a: ([sample_metadata], [])
+        )
+        monkeypatch.setattr(
+            run_audit,
+            "_analyze_repos",
+            lambda *a, **k: [
+                RepoAudit(
+                    metadata=sample_metadata,
+                    analyzer_results=[],
+                    overall_score=0.8,
+                    completeness_tier="functional",
+                )
+            ],
+        )
+        monkeypatch.setattr(run_audit, "_print_filter_summary", lambda *a: None)
+        monkeypatch.setattr(run_audit, "GitHubClient", lambda **k: None)
+        run_audit._run_main_audit_cycle(args, None)
+    else:
+        args.campaign = "test-campaign"
+        monkeypatch.setattr(
+            "github_repo_auditor.history.load_fingerprints",
+            lambda *a: {
+                sample_metadata.name: {
+                    "pushed_at": sample_metadata.pushed_at.isoformat()
+                }
+            },
+        )
+        run_audit._run_incremental_audit(
+            args,
+            None,
+            current.parent,
+            all_repos=[sample_metadata],
+            errors=[],
+            custom_weights=None,
+            scoring_profile_name="baseline",
+        )
+    diff = json.loads(next(current.parent.glob("audit-diff-*.json")).read_text())
+    assert diff["average_score_delta"] == 0.6
+    assert len(summaries) == 1
+    assert baseline.read_bytes() == original
+    assert len(list(baseline.parent.glob("comparison-archive-*/" + current.name))) == 1
+
+
+@pytest.mark.parametrize("linked_output", ["current", "raw_metadata.json"])
+def test_default_full_run_checks_fallback_before_output(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs, linked_output
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    previous = baseline.with_name("audit-report-testuser-2000-01-01.json")
+    baseline.rename(previous)
+    target = current if linked_output == "current" else current.parent / linked_output
+    if target.exists():
+        target.unlink()
+    target.hardlink_to(previous)
+    original = previous.read_bytes()
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--output-dir",
+            str(current.parent),
+            "--no-cache",
+            "--preflight-mode",
+            "off",
+        ]
+    )
+    monkeypatch.setattr(
+        run_audit, "_fetch_repo_metadata", lambda *a: ([sample_metadata], [])
+    )
+    monkeypatch.setattr(
+        run_audit,
+        "_analyze_repos",
+        lambda *a, **k: [
+            RepoAudit(
+                metadata=sample_metadata,
+                analyzer_results=[],
+                overall_score=0.8,
+                completeness_tier="functional",
+            )
+        ],
+    )
+    monkeypatch.setattr(run_audit, "_print_filter_summary", lambda *a: None)
+    monkeypatch.setattr(run_audit, "GitHubClient", lambda **k: None)
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    with pytest.raises(ValueError, match="baseline aliases"):
+        run_audit._run_main_audit_cycle(args, None)
+    assert previous.read_bytes() == original
+
+
+def test_targeted_distinct_symlink_is_not_same_entry(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    report = report_from_dict(report_data(sample_metadata))
+    destination = write_json_report(report, tmp_path / "output")
+    alias = destination.with_name("audit-report-testuser-2000-01-01.json")
+    alias.symlink_to(destination)
+    original = destination.read_bytes()
+    args = cli.build_parser().parse_args(["testuser"])
+    monkeypatch.setattr(
+        run_audit, "_apply_ops_writeback", lambda *a: pytest.fail("writeback")
+    )
+    with pytest.raises(ValueError, match="baseline aliases"):
+        run_audit._write_report_outputs(
+            report,
+            args,
+            destination.parent,
+            diff_source=alias,
+            implicit_target_baseline=True,
+        )
+    assert destination.read_bytes() == original
+
+
+def test_targeted_entrypoint_rejects_link_before_analyzer(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, _ = comparison_files(tmp_path, sample_metadata)
+    alias = current.with_name("audit-report-testuser-2000-01-01.json")
+    alias.symlink_to(current)
+    original = current.read_bytes()
+    args = cli.build_parser().parse_args(["testuser", "--repos", sample_metadata.name])
+    monkeypatch.setattr(
+        run_audit, "_ensure_partial_run_baseline_compatible", lambda *a: True
+    )
+    monkeypatch.setattr(
+        run_audit, "_analyze_repos", lambda *a, **k: pytest.fail("cache opened")
+    )
+    with pytest.raises(ValueError, match="baseline aliases"):
+        run_audit._run_targeted_audit(
+            args,
+            None,
+            current.parent,
+            all_repos=[sample_metadata],
+            errors=[],
+            custom_weights=None,
+            scoring_profile_name="baseline",
+            existing_report_path=alias,
+            existing_report_data=json.loads(alias.read_text()),
+        )
+    assert current.read_bytes() == original
+
+
+def test_targeted_checks_warehouse_before_analyzers(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    journal = current.parent / "portfolio-warehouse.db-journal"
+    journal.hardlink_to(baseline)
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--repos",
+            sample_metadata.name,
+            "--diff",
+            str(baseline),
+        ]
+    )
+    monkeypatch.setattr(
+        run_audit, "_ensure_partial_run_baseline_compatible", lambda *a: True
+    )
+    monkeypatch.setattr(
+        run_audit, "_analyze_repos", lambda *a, **k: pytest.fail("cache opened")
+    )
+    original = baseline.read_bytes()
+    with pytest.raises(ValueError, match="warehouse"):
+        run_audit._run_targeted_audit(
+            args,
+            None,
+            current.parent,
+            all_repos=[sample_metadata],
+            errors=[],
+            custom_weights=None,
+            scoring_profile_name="baseline",
+            existing_report_path=current,
+            existing_report_data=json.loads(current.read_text()),
+        )
+    assert baseline.read_bytes() == original
+
+
+def test_archive_export_uses_preflighted_date_after_midnight(
+    tmp_path, sample_metadata, monkeypatch, offline_outputs
+):
+    current, baseline = comparison_files(tmp_path, sample_metadata)
+    original = baseline.read_bytes()
+    (current.parent / "archive-candidates-2030-01-02.md").hardlink_to(baseline)
+
+    class BeforeMidnight(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2030, 1, 1, 23, 59, tzinfo=timezone.utc)
+
+    class AfterMidnight(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2030, 1, 2, 0, 1, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(run_audit, "datetime", BeforeMidnight)
+    monkeypatch.setattr(
+        "github_repo_auditor.archive_candidates.datetime", AfterMidnight
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.archive_candidates.find_archive_candidates",
+        lambda *a: [{"name": "test-repo", "last_scores": [0.1]}],
+    )
+    args = cli.build_parser().parse_args(
+        [
+            "testuser",
+            "--diff",
+            str(baseline),
+            "--auto-archive",
+        ]
+    )
+    run_audit._write_report_outputs(
+        report_from_dict(json.loads(current.read_text())), args, current.parent
+    )
+    assert (
+        "Generated: 2030-01-01"
+        in (current.parent / "archive-candidates-2030-01-01.md").read_text()
+    )
+    assert baseline.read_bytes() == original
 
 
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
