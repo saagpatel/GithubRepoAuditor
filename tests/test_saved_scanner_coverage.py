@@ -353,3 +353,50 @@ def test_confirmed_configuration_with_legacy_zero_is_not_an_alert_total(tmp_path
     assert "GitHub controls: code scanning enabled, secret scanning enabled" in md
     assert "Open alerts: code scanning 0, secret scanning Unknown" in md
     assert "Secret Scanning historical observations" not in md
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"secret_scanning_status": "enabled", "secret_scanning_alerts": None},
+        {"secret_scanning_status": "alerts-open", "secret_scanning_alerts": 0},
+        {"code_scanning_status": "alerts-open", "code_scanning_alerts": None},
+        {"sbom_status": "enabled", "sbom_exportable": False},
+        {"sbom_status": "enabled", "sbom_exportable": None},
+    ],
+)
+def test_unsupported_status_cannot_establish_provider_success(changes):
+    item = audit(0, 0)
+    item.security_posture["github"] = {
+        "available": True,
+        "provider_available": True,
+        "security_and_analysis_available": False,
+        "code_scanning_status": "unavailable",
+        "secret_scanning_status": "unavailable",
+        "sbom_status": "unavailable",
+        "sbom_exportable": None,
+        **changes,
+    }
+    report = saved(item)
+    entry = report["security_posture"]["provider_coverage"]["github"]
+    assert entry["available_repos"] is None
+    entry["available_repos"] = 1
+    assert saved_provider_coverage(report, "github") is None
+
+
+def test_partial_observation_can_prove_coverage_without_an_exact_total():
+    item = audit(0, 0)
+    item.security_posture["github"] = {
+        "available": True,
+        "provider_available": True,
+        "security_and_analysis_available": False,
+        "code_scanning_status": "alerts-open",
+        "code_scanning_alerts": None,
+        "code_scanning_observed_alerts": 100,
+        "code_scanning_alerts_complete": False,
+        "secret_scanning_status": "unavailable",
+        "sbom_status": "unavailable",
+    }
+    report = saved(item)
+    assert saved_provider_coverage(report, "github") == 1
+    assert saved_scanner_total(report, "code_scanning") is None

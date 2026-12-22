@@ -639,18 +639,43 @@ def build_portfolio_hotspots(audits: list[RepoAudit]) -> list[dict]:
     return hotspots[:12]
 
 
-def _all_github_endpoints_failed(provider: dict) -> bool:
-    """Only explicit failures disprove availability in a partial legacy row."""
-    failed = ("not-configured", "unavailable")
-    sbom_failed = provider.get("sbom_status") in failed or (
-        "sbom_exportable" in provider and provider["sbom_exportable"] is not True
-    )
-    return (
-        provider.get("security_and_analysis_available") is False
-        and provider.get("secret_scanning_status") in failed
-        and provider.get("code_scanning_status") in failed
-        and sbom_failed
-    )
+def _github_endpoints_support_availability(provider: dict) -> bool:
+    """The collector needs one successful endpoint, not four working services.
+
+    Older rows can omit endpoint outcomes. When all four are represented,
+    require one positive measurement instead of trusting a status by itself.
+    """
+    if "security_and_analysis_available" not in provider:
+        return True
+    if provider["security_and_analysis_available"] is True:
+        return True
+    if not any(k in provider for k in ("sbom_status", "sbom_exportable")):
+        return True
+    if (
+        provider.get("sbom_exportable", True) is True
+        and provider.get("sbom_status", "enabled") == "enabled"
+        and provider.get("dependency_graph_enabled", True) is True
+        and provider.get("dependency_graph_status", "enabled") == "enabled"
+    ):
+        return True
+    for scanner in ("code_scanning", "secret_scanning"):
+        status_key = scanner + "_status"
+        count_key = scanner + "_alerts"
+        observed_key = scanner + "_observed_alerts"
+        if not any(key in provider for key in (status_key, count_key, observed_key)):
+            return True
+        status = provider.get(status_key)
+        count = provider.get(count_key)
+        observed = provider.get(observed_key, count)
+        if type(observed) is not int or not 0 <= observed <= 100:
+            continue
+        if count is not None and (type(count) is not int or count != observed):
+            continue
+        if (status == "enabled" and observed == 0 and count is not None) or (
+            status == "alerts-open" and observed > 0
+        ):
+            return True
+    return False
 
 
 def github_provider_available(provider: object) -> bool:
@@ -658,7 +683,7 @@ def github_provider_available(provider: object) -> bool:
         isinstance(provider, dict)
         and provider.get("provider_available") is True
         and ("available" not in provider or provider["available"] is True)
-        and not _all_github_endpoints_failed(provider)
+        and _github_endpoints_support_availability(provider)
     )
 
 
