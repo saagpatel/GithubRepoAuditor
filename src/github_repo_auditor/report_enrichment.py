@@ -2715,25 +2715,30 @@ def build_action_handoff_summary(value: Any) -> str:
 def build_queue_pressure_summary(
     report_data: Any, diff_data: dict | None = None
 ) -> str:
+    def count_label(value: object) -> str:
+        return (
+            str(value) if type(value) is int and 0 <= value <= 2**63 - 1 else "Unknown"
+        )
+
     data = _mapping(report_data)
     operator_summary = _mapping(data.get("operator_summary"))
     counts = _mapping(operator_summary.get("counts"))
     if counts:
         return (
-            f"{counts.get('blocked', 0)} blocked, "
-            f"{counts.get('urgent', 0)} urgent, "
-            f"{counts.get('ready', 0)} ready, and "
-            f"{counts.get('deferred', 0)} deferred item(s) are currently in the queue."
+            f"{count_label(counts.get('blocked', 0))} blocked, "
+            f"{count_label(counts.get('urgent', 0))} urgent, "
+            f"{count_label(counts.get('ready', 0))} ready, and "
+            f"{count_label(counts.get('deferred', 0))} deferred item(s) are currently in the queue."
         )
 
     run_change_counts = data.get("run_change_counts") or build_run_change_counts(
         diff_data
     )
     return (
-        f"{run_change_counts.get('score_improvements', 0)} improving, "
-        f"{run_change_counts.get('score_regressions', 0)} regressing, "
-        f"{run_change_counts.get('tier_promotions', 0)} promoted, and "
-        f"{run_change_counts.get('tier_demotions', 0)} demoted."
+        f"{count_label(run_change_counts.get('score_improvements', 0))} improving, "
+        f"{count_label(run_change_counts.get('score_regressions', 0))} regressing, "
+        f"{count_label(run_change_counts.get('tier_promotions', 0))} promoted, and "
+        f"{count_label(run_change_counts.get('tier_demotions', 0))} demoted."
     )
 
 

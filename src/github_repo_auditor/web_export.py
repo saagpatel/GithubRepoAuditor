@@ -337,7 +337,9 @@ def _preflight_section(data: dict) -> str:
     summary = data.get("preflight_summary") or {}
     warnings = summary.get("warnings", 0)
     errors = summary.get("blocking_errors", 0)
-    if not summary or (warnings == 0 and errors == 0):
+    if not summary or (
+        _is_count(warnings) and _is_count(errors) and warnings == 0 and errors == 0
+    ):
         return ""
     rows = []
     for check in (summary.get("checks") or [])[:6]:
@@ -980,6 +982,32 @@ def _security_overview_section(report_data: dict) -> str:
     def available_count(provider: str) -> str:
         entry = coverage.get(provider)
         count = entry.get("available_repos") if isinstance(entry, dict) else None
+        if provider == "github":
+            from github_repo_auditor.portfolio_intelligence import (
+                github_provider_available,
+            )
+
+            audits = report_data.get("audits")
+            if not isinstance(audits, list) or not isinstance(entry, dict):
+                return "Unknown"
+            total = entry.get("total_repos")
+            if not _is_count(total) or total != len(audits):
+                return "Unknown"
+            if "repos_audited" in report_data and (
+                not _is_count(report_data["repos_audited"])
+                or report_data["repos_audited"] != total
+            ):
+                return "Unknown"
+            observed = sum(
+                github_provider_available(
+                    audit.get("security_posture", {}).get("github")
+                )
+                for audit in audits
+                if isinstance(audit, dict)
+                and isinstance(audit.get("security_posture"), dict)
+            )
+            if not _is_count(count) or count != observed:
+                return "Unknown"
         return _display_count(count)
 
     score = posture.get("average_score")

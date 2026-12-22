@@ -633,10 +633,19 @@ def build_portfolio_hotspots(audits: list[RepoAudit]) -> list[dict]:
     return hotspots[:12]
 
 
+def github_provider_available(provider: object) -> bool:
+    return (
+        isinstance(provider, dict)
+        and provider.get("provider_available") is True
+        and ("available" not in provider or provider["available"] is True)
+    )
+
+
 def observed_scanner_count(provider: object, scanner: str) -> int | None:
     """Accept only explicitly available, complete observations."""
-    if not isinstance(provider, dict) or provider.get("provider_available") is not True:
+    if not github_provider_available(provider):
         return None
+    assert isinstance(provider, dict)
     analysis = provider.get("security_and_analysis", {})
     if not isinstance(analysis, dict):
         return None
@@ -644,19 +653,46 @@ def observed_scanner_count(provider: object, scanner: str) -> int | None:
         configured = analysis[scanner]
         if not isinstance(configured, dict) or configured.get("status") != "enabled":
             return None
-    # Historical observations lack a completeness field. An explicit
-    # incomplete observation always overrides a numeric placeholder.
-    if provider.get(scanner + "_alerts_complete", True) is not True:
+    complete_key = scanner + "_alerts_complete"
+    if provider.get(complete_key, True) is not True:
         return None
     status = provider.get(scanner + "_status")
     count = provider.get(scanner + "_alerts")
-    # Counts at the former page limit have no evidence of completeness.
     if type(count) is not int or not 0 <= count < 100:
         return None
-    # Secret scanning may report the configured state as enabled even
-    # when the alert endpoint observed open alerts.
-    if status != "enabled" and not (status == "alerts-open" and count > 0):
+    historical_secret = (
+        scanner == "secret_scanning"
+        and complete_key not in provider
+        and status == "enabled"
+        and count > 0
+    )
+    if not (
+        status == "enabled"
+        and count == 0
+        or status == "alerts-open"
+        and count > 0
+        or historical_secret
+    ):
         return None
+    if scanner == "code_scanning":
+        subtotal = 0
+        for severity in ("critical", "high", "warning", "note"):
+            key = f"code_scanning_{severity}_alerts"
+            value = provider.get(key, 0)
+            if type(value) is not int or value < 0:
+                return None
+            subtotal += value
+        if subtotal > count:
+            return None
+        high = provider.get("code_scanning_high_alerts", 0)
+        subsets = [
+            provider.get(f"code_scanning_{name}_alerts", 0)
+            for name in ("actionable_high", "contextual_high")
+        ]
+        if any(type(value) is not int or value < 0 for value in subsets):
+            return None
+        if sum(subsets) > high:
+            return None
     return count
 
 
@@ -673,7 +709,7 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
         1
         for audit in audits
         if isinstance(audit.security_posture.get("github"), dict)
-        and audit.security_posture["github"].get("provider_available") is True
+        and github_provider_available(audit.security_posture["github"])
     )
     scorecard_available = sum(
         1

@@ -215,3 +215,112 @@ def test_incomplete_saved_observation_overrides_placeholder(flag):
         'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
         in render([item], posture)
     )
+
+
+@pytest.mark.parametrize(
+    "changes,expected",
+    [
+        ({"code_scanning_critical_alerts": 1}, None),
+        ({"code_scanning_high_alerts": True}, None),
+        ({"code_scanning_warning_alerts": -1}, None),
+        ({"code_scanning_note_alerts": "1"}, None),
+        (
+            {"code_scanning_high_alerts": 1, "code_scanning_actionable_high_alerts": 1},
+            1,
+        ),
+    ],
+)
+def test_disjoint_severity_subtotal(changes, expected):
+    audits = [audit(0 if expected is None else 1, 0)]
+    audits[0].security_posture["github"].update(changes)
+    posture = build_portfolio_security_posture(audits)
+    assert posture["open_alerts"]["code_scanning"] == expected
+    html = render(audits, posture)
+    assert (
+        f'Open Alerts</div>\n          <div class="lens-score">{"Unknown" if expected is None else "1"}</div>'
+        in html
+    )
+
+
+def test_status_exceptions_are_scanner_specific():
+    audits = [audit(2, 2)]
+    provider = audits[0].security_posture["github"]
+    provider.update(code_scanning_status="enabled", secret_scanning_status="enabled")
+    posture = build_portfolio_security_posture(audits)
+    assert posture["open_alerts"] == {"code_scanning": None, "secret_scanning": 2}
+    provider["secret_scanning_alerts_complete"] = True
+    assert (
+        build_portfolio_security_posture(audits)["open_alerts"]["secret_scanning"]
+        is None
+    )
+    assert 'class="lens-score">Unknown</div>' in render(audits, posture)
+
+
+def test_provider_alias_disagreement_blocks_coverage_and_counts():
+    audits = [audit(0, 0)]
+    audits[0].security_posture["github"]["available"] = False
+    posture = build_portfolio_security_posture(audits)
+    assert posture["provider_coverage"]["github"]["available_repos"] == 0
+    assert posture["open_alerts"] == {"code_scanning": None, "secret_scanning": None}
+    posture["provider_coverage"]["github"]["available_repos"] = 1
+    posture["open_alerts"] = {"code_scanning": 0, "secret_scanning": 0}
+    assert (
+        'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
+        in render(audits, posture)
+    )
+
+
+@pytest.mark.parametrize("invalid", [-1, False, 0.0, "<script>bad</script>"])
+def test_invalid_counts_remain_unknown_in_rendered_summaries(invalid):
+    from github_repo_auditor.web_export import _render_html
+
+    data = {
+        "audits": [],
+        "operator_summary": {"counts": {"blocked": invalid}},
+        "preflight_summary": {
+            "warnings": invalid,
+            "blocking_errors": 0,
+            "checks": [{"category": "setup", "summary": "Check retained"}],
+        },
+        "language_trends": [],
+    }
+    html = _render_html(data, trend_data=[])
+    assert "Unknown blocked" in html
+    assert "Preflight Diagnostics" in html
+    assert "Check retained" in html
+    assert "<strong>Warnings:</strong> Unknown" in html
+    assert "<script>bad</script>" not in html
+
+
+@pytest.mark.parametrize(
+    "subsets",
+    [
+        {"code_scanning_actionable_high_alerts": 2},
+        {"code_scanning_contextual_high_alerts": True},
+        {
+            "code_scanning_actionable_high_alerts": 1,
+            "code_scanning_contextual_high_alerts": 1,
+        },
+    ],
+)
+def test_high_subcategories_must_fit_high_total(subsets):
+    audits = [audit(1, 0)]
+    audits[0].security_posture["github"].update(code_scanning_high_alerts=1, **subsets)
+    posture = build_portfolio_security_posture(audits)
+    assert posture["open_alerts"]["code_scanning"] is None
+    posture["open_alerts"]["code_scanning"] = 1
+    assert (
+        'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
+        in render(audits, posture)
+    )
+
+
+def test_false_coverage_label_cannot_be_rendered():
+    audits = [audit(0, 0)]
+    audits[0].security_posture["github"]["available"] = False
+    posture = build_portfolio_security_posture(audits)
+    posture["provider_coverage"]["github"]["available_repos"] = 1
+    assert (
+        'GitHub Coverage</div>\n          <div class="lens-score">Unknown</div>'
+        in render(audits, posture)
+    )
