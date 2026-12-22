@@ -92,3 +92,39 @@ def test_cli_report_generation_can_replace_valid_report(tmp_path, monkeypatch):
         payload = path.read_bytes()
         assert payload.isascii()
         assert json.loads(payload)["lenses"]["café"]["average_score"] == value
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_new_report_is_private_and_rewrite_preserves_mode(tmp_path):
+    report = make_report()
+    path = write_json_report(report, tmp_path)
+    assert path.stat().st_mode & 0o077 == 0
+    path.chmod(0o640)
+    before = path.stat()
+    assert write_json_report(report, tmp_path) == path
+    after = path.stat()
+    assert os.path.samestat(before, after)
+    assert after.st_mode == before.st_mode
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory-relative opens")
+def test_replaced_destination_is_not_truncated(tmp_path, monkeypatch):
+    report = make_report()
+    path = write_json_report(report, tmp_path)
+    original = path.read_bytes()
+    saved = tmp_path / "original"
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"separate work")
+    real_open = os.open
+
+    def substitute(name, flags, *args, **kwargs):
+        if name == path.name and kwargs.get("dir_fd") is not None:
+            path.rename(saved)
+            replacement.rename(path)
+        return real_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", substitute)
+    with pytest.raises(ValueError, match="changed"):
+        write_json_report(report, tmp_path)
+    assert saved.read_bytes() == original
+    assert path.read_bytes() == b"separate work"
