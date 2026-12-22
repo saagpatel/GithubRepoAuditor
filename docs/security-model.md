@@ -118,6 +118,21 @@ credentials or redirects. Only supported HTTPS download hosts and bounded
 responses are accepted. Unavailable, pending, malformed, or mismatched
 reports remain unavailable. The dependency analyzer falls back to lockfiles.
 The two readers share an in-memory result during the repository audit.
+GitHub may retain a generated report for up to one week. The client makes
+at most four polling requests per generation attempt. API metadata is
+limited to 64 KiB and downloads to 16 MiB. Timeouts limit network inactivity.
+Unsupported download hosts and content encodings return unavailable.
+
+The reader supports a GitHub-shaped SPDX 2.3 document with one described
+repository and uniquely identified packages connected by dependency
+relationships. The export package count includes the repository. Dependency
+scoring excludes it. A repository-only document has zero dependencies.
+
+Partial runs require a baseline with matching effective generation and
+dependency-source settings. When those settings are unknown or incompatible,
+run a full audit before reusing scores. Prior results never grant permission
+to generate another report.
+
 See [GitHub's SBOM API documentation](https://docs.github.com/en/rest/dependency-graph/sboms).
 
 ## Governed Controls
