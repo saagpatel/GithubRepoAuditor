@@ -1,0 +1,211 @@
+"""Checkpoint warehouse preparation is in memory and bound to one report."""
+
+import copy
+import sqlite3
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from github_repo_auditor.checkpoint_warehouse import (
+    prepare_checkpoint_warehouse,
+    verify_checkpoint_warehouse,
+)
+from github_repo_auditor.models import AnalyzerResult, AuditReport, RepoAudit
+
+
+@pytest.fixture
+def report_data(sample_metadata):
+    audits = [
+        RepoAudit(
+            replace(sample_metadata, name=name, full_name=f"example-owner/{name}"),
+            [AnalyzerResult("security", 0.5, 1.0, ["synthetic"])],
+            0.5 + i / 10,
+            "shipped",
+        )
+        for i, name in enumerate(("one", "two"))
+    ]
+    return AuditReport(
+        username="example-owner",
+        generated_at=datetime(2026, 12, 21, 12, tzinfo=timezone.utc),
+        total_repos=3,
+        repos_audited=2,
+        portfolio_baseline_size=2,
+        tier_distribution={"shipped": 2},
+        average_score=0.55,
+        language_distribution={},
+        audits=audits,
+        errors=[],
+    ).to_dict()
+
+
+@pytest.fixture
+def report_path():
+    return Path("/synthetic/output/audit-report-example-owner-2026-12-21.json")
+
+
+def test_prepares_only_memory_and_verifies_exact_run(
+    report_data, report_path, monkeypatch
+):
+    connect = sqlite3.connect
+    calls = []
+
+    def memory_only(database, *args, **kwargs):
+        calls.append(database)
+        assert database == ":memory:"
+        return connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", memory_only)
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    assert data.startswith(b"SQLite format 3\x00")
+    verify_checkpoint_warehouse(data, report_data, report_path)
+    assert calls == [":memory:"] * 3
+
+
+@pytest.mark.parametrize("change", ["path", "identity", "count", "score"])
+def test_rejects_mismatched_report(report_data, report_path, change):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    changed = copy.deepcopy(report_data)
+    if change == "path":
+        report_path = Path("/another") / report_path.name
+    elif change == "identity":
+        changed["audits"][0]["metadata"]["full_name"] = "other-owner/one"
+    elif change == "count":
+        changed["repos_audited"] = 1
+    else:
+        changed["audits"][0]["overall_score"] = 0.9
+    with pytest.raises(ValueError):
+        verify_checkpoint_warehouse(data, changed, report_path)
+
+
+@pytest.mark.parametrize("change", ["run", "repo", "snapshot"])
+def test_rejects_modified_database(report_data, report_path, change):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.deserialize(data)
+        if change == "run":
+            conn.execute("UPDATE audit_runs SET report_path = 'other'")
+        elif change == "repo":
+            conn.execute("UPDATE repos SET full_name = 'other/one' WHERE name = 'one'")
+        else:
+            conn.execute(
+                "DELETE FROM repo_snapshots WHERE repo_id = 'example-owner/one'"
+            )
+        conn.commit()
+        changed = conn.serialize()
+    finally:
+        conn.close()
+    with pytest.raises(ValueError):
+        verify_checkpoint_warehouse(changed, report_data, report_path)
+
+
+def test_rejects_invalid_database_and_duplicate_identity(report_data, report_path):
+    with pytest.raises(ValueError):
+        verify_checkpoint_warehouse(b"not a database", report_data, report_path)
+    report_data["audits"][1]["metadata"] = report_data["audits"][0]["metadata"].copy()
+    with pytest.raises(ValueError):
+        prepare_checkpoint_warehouse(report_data, report_path)
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "foreign"),
+    [
+        ("security_posture", "repo_id", "foreign/repo"),
+        ("security_controls", "run_id", "foreign-run"),
+        ("security_alerts", "repo_id", "foreign/repo"),
+        ("dependency_inventory", "run_id", "foreign-run"),
+        ("repo_snapshots", "repo_id", "foreign/repo"),
+    ],
+)
+def test_rejects_orphan_or_foreign_scoped_rows(
+    report_data, report_path, table, column, foreign
+):
+    original = copy.deepcopy(report_data)
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.deserialize(data)
+        columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+        projection = ", ".join("?" if name == column else name for name in columns)
+        conn.execute(
+            f"INSERT INTO {table} SELECT {projection} FROM {table} LIMIT 1",
+            (foreign,),
+        )
+        conn.commit()
+        changed = conn.serialize()
+    finally:
+        conn.close()
+    with pytest.raises(ValueError):
+        verify_checkpoint_warehouse(changed, report_data, report_path)
+    assert report_data == original
+    verify_checkpoint_warehouse(data, report_data, report_path)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO profiles VALUES ('foreign-run', 'other', '', '{}')",
+        "INSERT INTO collections VALUES ('owner-run', 'test', 'foreign', 1, '', '')",
+        "INSERT INTO repo_implementation_hotspots VALUES "
+        "('owner-run', 'foreign', 'file', 'test', 0.1, '', '{}')",
+        "INSERT INTO rollback_runs (run_id) VALUES ('foreign-run')",
+    ],
+)
+def test_rejects_foreign_run_or_short_name_rows(report_data, report_path, statement):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    run_id = f"{report_data['username']}:{report_data['generated_at']}"
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.deserialize(data)
+        conn.execute(
+            statement.replace("'owner-run'", "?"),
+            (run_id,) if "owner-run" in statement else (),
+        )
+        conn.commit()
+        changed = conn.serialize()
+    finally:
+        conn.close()
+    with pytest.raises(ValueError):
+        verify_checkpoint_warehouse(changed, report_data, report_path)
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "security_posture",
+        "security_controls",
+        "security_alerts",
+        "dependency_inventory",
+        "dimension_scores",
+    ],
+)
+def test_rejects_missing_required_repository_coverage(report_data, report_path, table):
+    data = prepare_checkpoint_warehouse(report_data, report_path)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.deserialize(data)
+        conn.execute(f"DELETE FROM {table} WHERE repo_id = ?", ("example-owner/one",))
+        conn.commit()
+        changed = conn.serialize()
+    finally:
+        conn.close()
+    with pytest.raises(ValueError):
+        verify_checkpoint_warehouse(changed, report_data, report_path)
+
+
+def test_real_derived_collections_remain_in_scope(sample_metadata, report_path):
+    audits = [
+        RepoAudit(
+            replace(sample_metadata, name=name, full_name=f"example-owner/{name}"),
+            [AnalyzerResult("security", 0.5, 1.0, ["synthetic"])],
+            0.5,
+            "functional",
+        )
+        for name in ("one", "two")
+    ]
+    report = AuditReport.from_audits("example-owner", audits, [], 2).to_dict()
+    report["generated_at"] = "2026-12-21T12:00:00+00:00"
+    data = prepare_checkpoint_warehouse(report, report_path)
+    verify_checkpoint_warehouse(data, report, report_path)
