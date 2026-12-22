@@ -1810,17 +1810,38 @@ def write_markdown_report(
         _w(
             f"- Repos with secrets: {', '.join(report.security_posture.get('repos_with_secrets', [])[:5]) or '—'}"
         )
+        from github_repo_auditor.portfolio_intelligence import (
+            saved_provider_coverage,
+            saved_scanner_total,
+        )
+
+        def count_label(value: int | None) -> str:
+            return "Unknown" if value is None else str(value)
+
         if provider_coverage:
+
+            def coverage_label(provider: str) -> str:
+                entry = provider_coverage.get(provider)
+                total = entry.get("total_repos") if isinstance(entry, dict) else None
+                valid_total = (
+                    total
+                    if (
+                        saved_provider_coverage(report_dict, provider) is not None
+                        and type(total) is int
+                        and total >= 0
+                    )
+                    else None
+                )
+                return f"{count_label(saved_provider_coverage(report_dict, provider))}/{count_label(valid_total)}"
+
             _w(
-                f"- GitHub coverage: {provider_coverage.get('github', {}).get('available_repos', 0)}/"
-                f"{provider_coverage.get('github', {}).get('total_repos', 0)} repos | "
-                f"Scorecard coverage: {provider_coverage.get('scorecard', {}).get('available_repos', 0)}/"
-                f"{provider_coverage.get('scorecard', {}).get('total_repos', 0)} repos"
+                f"- GitHub coverage: {coverage_label('github')} repos | "
+                f"Scorecard coverage: {coverage_label('scorecard')} repos"
             )
         if open_alerts:
             _w(
-                f"- Open alerts: code scanning {open_alerts.get('code_scanning', 0)}, "
-                f"secret scanning {open_alerts.get('secret_scanning', 0)}"
+                f"- Open alerts: code scanning {count_label(saved_scanner_total(report_dict, 'code_scanning'))}, "
+                f"secret scanning {count_label(saved_scanner_total(report_dict, 'secret_scanning'))}"
             )
         _w("")
 

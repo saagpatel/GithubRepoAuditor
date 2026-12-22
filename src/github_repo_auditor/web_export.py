@@ -923,51 +923,13 @@ def _lens_summary_section(report_data: dict) -> str:
 def _combined_open_alerts(
     alerts: object, coverage: dict, audits: object, report: dict
 ) -> str:
-    """Display a total only for two observed counts with no coverage gap."""
-    if not isinstance(alerts, dict):
-        return "Unknown"
-    # Historic snapshots may explicitly document incomplete GitHub coverage
-    # even when their aggregate fields contain numeric placeholders.
-    github = coverage.get("github")
-    if not isinstance(github, dict):
-        return "Unknown"
-    available = github.get("available_repos")
-    total = github.get("total_repos")
-    if (
-        not _is_count(available)
-        or not _is_count(total)
-        or not total
-        or available != total
-    ):
-        return "Unknown"
-    if not isinstance(audits, list) or len(audits) != total:
-        return "Unknown"
-    if "repos_audited" in report and (
-        not _is_count(report["repos_audited"]) or report["repos_audited"] != total
-    ):
-        return "Unknown"
-    from github_repo_auditor.portfolio_intelligence import observed_scanner_count
+    """Display totals only when both saved scanner aggregates are verified."""
+    from github_repo_auditor.portfolio_intelligence import saved_scanner_total
 
-    sums = {"code_scanning": 0, "secret_scanning": 0}
-    for audit in audits:
-        posture = audit.get("security_posture") if isinstance(audit, dict) else None
-        provider = posture.get("github") if isinstance(posture, dict) else None
-        if (
-            not isinstance(provider, dict)
-            or provider.get("provider_available") is not True
-        ):
-            return "Unknown"
-        for scanner in sums:
-            count = observed_scanner_count(provider, scanner)
-            if count is None:
-                return "Unknown"
-            sums[scanner] += count
-    if any(
-        not _is_count(alerts.get(key)) or alerts[key] != value
-        for key, value in sums.items()
-    ):
-        return "Unknown"
-    return _display_count(sums["code_scanning"], sums["secret_scanning"])
+    return _display_count(
+        saved_scanner_total(report, "code_scanning"),
+        saved_scanner_total(report, "secret_scanning"),
+    )
 
 
 def _security_overview_section(report_data: dict) -> str:
@@ -980,35 +942,9 @@ def _security_overview_section(report_data: dict) -> str:
     alerts = posture.get("open_alerts")
 
     def available_count(provider: str) -> str:
-        entry = coverage.get(provider)
-        count = entry.get("available_repos") if isinstance(entry, dict) else None
-        if provider == "github":
-            from github_repo_auditor.portfolio_intelligence import (
-                github_provider_available,
-            )
+        from github_repo_auditor.portfolio_intelligence import saved_provider_coverage
 
-            audits = report_data.get("audits")
-            if not isinstance(audits, list) or not isinstance(entry, dict):
-                return "Unknown"
-            total = entry.get("total_repos")
-            if not _is_count(total) or total != len(audits):
-                return "Unknown"
-            if "repos_audited" in report_data and (
-                not _is_count(report_data["repos_audited"])
-                or report_data["repos_audited"] != total
-            ):
-                return "Unknown"
-            observed = sum(
-                github_provider_available(
-                    audit.get("security_posture", {}).get("github")
-                )
-                for audit in audits
-                if isinstance(audit, dict)
-                and isinstance(audit.get("security_posture"), dict)
-            )
-            if not _is_count(count) or count != observed:
-                return "Unknown"
-        return _display_count(count)
+        return _display_count(saved_provider_coverage(report_data, provider))
 
     score = posture.get("average_score")
     score_label = (

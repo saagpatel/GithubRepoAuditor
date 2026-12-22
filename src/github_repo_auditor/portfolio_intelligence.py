@@ -641,6 +641,17 @@ def github_provider_available(provider: object) -> bool:
     )
 
 
+def scorecard_provider_available(provider: object) -> bool:
+    return (
+        isinstance(provider, dict)
+        and provider.get("available") is True
+        and (
+            "provider_available" not in provider
+            or provider["provider_available"] is True
+        )
+    )
+
+
 def observed_scanner_count(provider: object, scanner: str) -> int | None:
     """Accept only explicitly available, complete observations."""
     if not github_provider_available(provider):
@@ -659,6 +670,8 @@ def observed_scanner_count(provider: object, scanner: str) -> int | None:
     status = provider.get(scanner + "_status")
     count = provider.get(scanner + "_alerts")
     if type(count) is not int or not 0 <= count < 100:
+        return None
+    if count == 0 and provider.get(complete_key) is not True:
         return None
     historical_secret = (
         scanner == "secret_scanning"
@@ -691,9 +704,70 @@ def observed_scanner_count(provider: object, scanner: str) -> int | None:
         ]
         if any(type(value) is not int or value < 0 for value in subsets):
             return None
-        if sum(subsets) > high:
+        if sum(subsets) > high or (
+            all(
+                f"code_scanning_{name}_alerts" in provider
+                for name in ("actionable_high", "contextual_high")
+            )
+            and sum(subsets) != high
+        ):
             return None
     return count
+
+
+def saved_provider_coverage(report: dict, provider: str) -> int | None:
+    """Check a saved coverage numerator against the full audit set."""
+    posture = report.get("security_posture")
+    coverage = posture.get("provider_coverage") if isinstance(posture, dict) else None
+    entry = coverage.get(provider) if isinstance(coverage, dict) else None
+    audits = report.get("audits")
+    if not isinstance(entry, dict) or not isinstance(audits, list):
+        return None
+    total, count = entry.get("total_repos"), entry.get("available_repos")
+    if type(total) is not int or total != len(audits) or type(count) is not int:
+        return None
+    if "repos_audited" in report and (
+        type(report["repos_audited"]) is not int or report["repos_audited"] != total
+    ):
+        return None
+    observed = 0
+    for audit in audits:
+        security = audit.get("security_posture") if isinstance(audit, dict) else None
+        evidence = security.get(provider) if isinstance(security, dict) else None
+        if provider == "github":
+            observed += github_provider_available(evidence)
+        elif provider == "scorecard":
+            observed += scorecard_provider_available(evidence)
+        else:
+            return None
+    return count if 0 <= count <= total and count == observed else None
+
+
+def saved_scanner_total(report: dict, scanner: str) -> int | None:
+    """Verify saved aggregate against complete per-audit observations."""
+    if scanner not in ("code_scanning", "secret_scanning"):
+        return None
+    posture = report.get("security_posture")
+    alerts = posture.get("open_alerts") if isinstance(posture, dict) else None
+    audits = report.get("audits")
+    covered = saved_provider_coverage(report, "github")
+    if (
+        not isinstance(alerts, dict)
+        or not isinstance(audits, list)
+        or not audits
+        or covered != len(audits)
+    ):
+        return None
+    total = 0
+    for audit in audits:
+        security = audit.get("security_posture") if isinstance(audit, dict) else None
+        provider = security.get("github") if isinstance(security, dict) else None
+        count = observed_scanner_count(provider, scanner)
+        if count is None:
+            return None
+        total += count
+    declared = alerts.get(scanner)
+    return total if type(declared) is int and declared == total else None
 
 
 def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
@@ -714,8 +788,7 @@ def build_portfolio_security_posture(audits: list[RepoAudit]) -> dict:
     scorecard_available = sum(
         1
         for audit in audits
-        if isinstance(audit.security_posture.get("scorecard"), dict)
-        and audit.security_posture["scorecard"].get("available") is True
+        if scorecard_provider_available(audit.security_posture.get("scorecard"))
     )
 
     def complete_alert_count(field: str) -> int | None:

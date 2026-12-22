@@ -15,6 +15,8 @@ def audit(code, secret):
                 "provider_available": True,
                 "code_scanning_status": "enabled" if code == 0 else "alerts-open",
                 "secret_scanning_status": "enabled" if secret == 0 else "alerts-open",
+                **({"code_scanning_alerts_complete": True} if code == 0 else {}),
+                **({"secret_scanning_alerts_complete": True} if secret == 0 else {}),
                 "code_scanning_alerts": code,
                 "secret_scanning_alerts": secret,
             },
@@ -323,4 +325,115 @@ def test_false_coverage_label_cannot_be_rendered():
     assert (
         'GitHub Coverage</div>\n          <div class="lens-score">Unknown</div>'
         in render(audits, posture)
+    )
+
+
+def test_unverified_legacy_zero_is_unknown_in_json_and_html():
+    item = audit(0, 0)
+    provider = item.security_posture["github"]
+    del provider["code_scanning_alerts_complete"]
+    posture = build_portfolio_security_posture([item])
+    assert posture["open_alerts"] == {"code_scanning": None, "secret_scanning": 0}
+    posture["open_alerts"]["code_scanning"] = 0
+    assert (
+        'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
+        in render([item], posture)
+    )
+
+
+def test_high_subcategories_must_exhaust_high_when_both_recorded():
+    item = audit(1, 0)
+    item.security_posture["github"].update(
+        code_scanning_high_alerts=1,
+        code_scanning_actionable_high_alerts=0,
+        code_scanning_contextual_high_alerts=0,
+    )
+    posture = build_portfolio_security_posture([item])
+    assert posture["open_alerts"]["code_scanning"] is None
+    posture["open_alerts"]["code_scanning"] = 1
+    assert (
+        'Open Alerts</div>\n          <div class="lens-score">Unknown</div>'
+        in render([item], posture)
+    )
+
+
+@pytest.mark.parametrize("numerator", [1, 2])
+def test_scorecard_coverage_must_match_audits(numerator):
+    item = audit(0, 0)
+    posture = build_portfolio_security_posture([item])
+    posture["provider_coverage"]["scorecard"]["available_repos"] = numerator
+    assert (
+        'Scorecard Coverage</div>\n          <div class="lens-score">Unknown</div>'
+        in render([item], posture)
+    )
+
+
+def test_markdown_scanner_totals_preserve_unknown_and_zero(tmp_path):
+    from github_repo_auditor.models import AuditReport
+    from github_repo_auditor.reporter import write_markdown_report
+    from datetime import datetime, timezone
+
+    item = audit(None, 0)
+    posture = build_portfolio_security_posture([item])
+    report = AuditReport(
+        username="example",
+        generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        total_repos=1,
+        repos_audited=1,
+        audits=[],
+        security_posture=posture,
+        tier_distribution={},
+        average_score=0.5,
+        language_distribution={},
+        errors=[],
+    )
+    # Use a real audit model in the serialized report for the scanner proof.
+    from github_repo_auditor.models import RepoAudit, RepoMetadata
+    from datetime import datetime
+
+    metadata = RepoMetadata(
+        name="example",
+        full_name="owner/example",
+        description=None,
+        language=None,
+        languages={},
+        private=False,
+        fork=False,
+        archived=False,
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        pushed_at=None,
+        default_branch="main",
+        stars=0,
+        forks=0,
+        open_issues=0,
+        size_kb=0,
+        html_url="",
+        clone_url="",
+    )
+    report.audits = [
+        RepoAudit(
+            metadata=metadata,
+            analyzer_results=[],
+            overall_score=0.5,
+            completeness_tier="functional",
+            security_posture=item.security_posture,
+        )
+    ]
+    content = write_markdown_report(report, tmp_path).read_text(encoding="utf-8")
+    assert "code scanning Unknown, secret scanning 0" in content
+
+
+def test_scorecard_alias_disagreement_is_not_covered():
+    item = audit(0, 0)
+    item.security_posture["scorecard"] = {
+        "available": True,
+        "provider_available": False,
+    }
+    posture = build_portfolio_security_posture([item])
+    assert posture["provider_coverage"]["scorecard"]["available_repos"] == 0
+    posture["provider_coverage"]["scorecard"]["available_repos"] = 1
+    assert (
+        'Scorecard Coverage</div>\n          <div class="lens-score">Unknown</div>'
+        in render([item], posture)
     )
