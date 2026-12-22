@@ -128,8 +128,10 @@ class DemoRun:
         if os.pread(fd, 1, offset) or h.digest() != digest:
             raise OSError("Demo file content changed.")
         after = self._file_info(name, fd)
-        if _version(after) != _version(before):
-            raise OSError("Demo file content or metadata changed while reading.")
+        if _version(after) != _version(before) or _version(before) != _version(
+            original
+        ):
+            raise OSError("Demo file content or metadata changed since creation.")
 
     def _verify_directories(self) -> int:
         if not self._chain:

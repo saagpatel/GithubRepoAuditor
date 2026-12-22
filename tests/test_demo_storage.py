@@ -141,12 +141,16 @@ def test_changed_bytes_and_link_are_detected(tmp_path, synthetic_mount):
             path.write_bytes(b"other")
             with pytest.raises(OSError, match="content"):
                 run.verify()
-    with demo_storage.open_demo_run(tmp_path) as run:
+    with (
+        pytest.raises(OSError, match="metadata"),
+        demo_storage.open_demo_run(tmp_path) as run,
+    ):
         path = run.write("data.json", b"first")
         os.link(path, tmp_path / "alias")
         with pytest.raises(OSError):
             run.verify()
         (tmp_path / "alias").unlink()
+        os.utime(path, (1, 1))
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
@@ -373,13 +377,17 @@ def test_failed_final_verification_has_no_marker(tmp_path, synthetic_mount):
 
 
 def test_suppressed_validation_failure_cannot_complete(tmp_path, synthetic_mount):
-    with demo_storage.open_demo_run(tmp_path) as run:
+    with (
+        pytest.raises(OSError, match="metadata"),
+        demo_storage.open_demo_run(tmp_path) as run,
+    ):
         data = run.write("data.json", b"before")
         data.write_bytes(b"edited")
         with pytest.raises(OSError, match="content"):
             run.verify()
         data.write_bytes(b"before")
-        with pytest.raises(OSError, match="earlier"):
+        os.utime(data, (1, 1))
+        with pytest.raises(OSError, match="metadata"):
             run.complete()
     assert not list(run.path.glob(".demo-complete*"))
 
@@ -405,6 +413,11 @@ def test_same_timestamp_rewrite_requires_readback_on_use(
     tmp_path, synthetic_mount, monkeypatch
 ):
     with pytest.raises(OSError, match="earlier"):
+        monkeypatch.setattr(
+            demo_storage,
+            "_version",
+            lambda info: (info.st_dev, info.st_ino, info.st_size),
+        )
         with demo_storage.open_demo_run(tmp_path) as run:
             data = run.write("payload", b"before")
             read = os.pread
@@ -417,11 +430,6 @@ def test_same_timestamp_rewrite_requires_readback_on_use(
 
             with monkeypatch.context() as patch:
                 # Simulate a clock whose samples cannot distinguish the rewrite.
-                patch.setattr(
-                    demo_storage,
-                    "_version",
-                    lambda info: (info.st_dev, info.st_ino, info.st_size),
-                )
                 patch.setattr(os, "pread", mutate)
                 marker = run.complete()
             with pytest.raises(OSError, match="content"):
@@ -429,3 +437,55 @@ def test_same_timestamp_rewrite_requires_readback_on_use(
             assert not marker.exists()
             data.write_bytes(b"before")
     assert not marker.exists()
+
+
+def test_interruption_after_seal_leaves_artifacts_without_marker(
+    tmp_path, synthetic_mount
+):
+    with pytest.raises(RuntimeError, match="stop"):
+        with demo_storage.open_demo_run(tmp_path) as run:
+            data = run.write("payload", b"original")
+            marker = run.complete()
+            raise RuntimeError("stop")
+    assert not marker.exists()
+    assert data.read_bytes() == b"original"
+
+
+def test_exclusive_commit_preserves_unexpected_marker(
+    tmp_path, synthetic_mount, monkeypatch
+):
+    original_open = os.open
+    with pytest.raises(FileExistsError):
+        with demo_storage.open_demo_run(tmp_path) as run:
+            data = run.write("payload", b"original")
+            marker = run.complete()
+
+            def collision(name, flags, *args, **kwargs):
+                if name == marker.name and flags & os.O_CREAT:
+                    marker.write_bytes(b"existing")
+                return original_open(name, flags, *args, **kwargs)
+
+            monkeypatch.setattr(os, "open", collision)
+    assert marker.read_bytes() == b"existing"
+    assert data.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("target", ["directory", "marker"])
+def test_failure_after_commit_is_uncertain_and_preserves_evidence(
+    tmp_path, synthetic_mount, monkeypatch, target
+):
+    sync = os.fsync
+    with pytest.raises(demo_storage.CompletionUncertain, match="uncertain"):
+        with demo_storage.open_demo_run(tmp_path) as run:
+            data = run.write("payload", b"original")
+            marker = run.complete()
+            path = marker if target == "marker" else run.path
+
+            def fail_sync(fd):
+                if os.path.samestat(os.fstat(fd), path.stat()):
+                    raise OSError("sync failed")
+                sync(fd)
+
+            monkeypatch.setattr(os, "fsync", fail_sync)
+    assert marker.is_file()
+    assert data.read_bytes() == b"original"
