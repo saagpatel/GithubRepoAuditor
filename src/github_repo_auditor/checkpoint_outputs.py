@@ -209,8 +209,21 @@ def require_checkpoint_report_scope(data: dict) -> None:
             elif value != field.default or type(value) is not type(field.default):
                 raise ValueError("Checkpoint report contains supplemental inputs")
 
-    if type(data) is not dict or type(data.get("audits")) is not list:
+    if (
+        type(data) is not dict
+        or type(data.get("audits")) is not list
+        or not data["audits"]
+    ):
         raise ValueError("Invalid checkpoint report")
+    if (
+        not isinstance(data.get("username"), str)
+        or not isinstance(data.get("generated_at"), str)
+        or not data["generated_at"]
+        or type(data.get("repos_audited")) is not int
+        or data["repos_audited"] < 0
+        or type(data.get("average_score")) not in (int, float)
+    ):
+        raise ValueError("Checkpoint report is missing required workbook fields")
     if "username" in data and (
         not isinstance(data["username"], str)
         or not _SAFE_USERNAME.fullmatch(data["username"])
@@ -309,6 +322,26 @@ def normalize_checkpoint_json(value: Any) -> Any:
     normalized = normalize(value)
     require_checkpoint_credential_free(normalized)
     return normalized
+
+
+def _normalize_checkpoint_model(value: Any) -> Any:
+    """Copy the trusted report model with the same text normalization as JSON."""
+    if isinstance(value, str):
+        return clean_checkpoint_text(value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.replace(
+            value,
+            **{
+                field.name: _normalize_checkpoint_model(getattr(value, field.name))
+                for field in dataclasses.fields(value)
+                if field.init
+            },
+        )
+    if isinstance(value, dict):
+        return {key: _normalize_checkpoint_model(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_checkpoint_model(item) for item in value]
+    return value
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -422,7 +455,9 @@ def prepare_checkpoint_outputs(
     validate_finalized_checkpoint_report(report_bytes)
 
     markdown = render_markdown_report(
-        report, diff_data=diff_data, risk_lookup=risk_lookup
+        _normalize_checkpoint_model(report),
+        diff_data=diff_data,
+        risk_lookup=risk_lookup,
     )
     heading, separator, body = markdown.partition("\n")
     markdown = f"{heading}{separator}\n> {CHECKPOINT_SCOPE_NOTICE}\n{body}"

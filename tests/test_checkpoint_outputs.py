@@ -10,6 +10,7 @@ from github_repo_auditor import (
     history,
     initiatives,
     operator_prefs,
+    portfolio_catalog,
     report_enrichment,
     reporter,
     scorecards,
@@ -246,12 +247,36 @@ def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypa
             ),
             encoding="utf-8",
         )
+        catalog_path = config_dir / "portfolio-catalog.yaml"
+        catalog_path.write_text(
+            json.dumps(
+                {
+                    "defaults": {
+                        "lifecycle_state": "maintenance",
+                        "criticality": "medium",
+                    },
+                    "repos": {
+                        "owner/example": {
+                            "purpose": f"Purpose {tier}",
+                            "lifecycle_state": "active",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        catalog = portfolio_catalog.load_portfolio_catalog(catalog_path)
+        assert not catalog["errors"]
+        entry = portfolio_catalog.catalog_entry_for_repo(
+            {"name": "example", "full_name": "owner/example"}, catalog
+        )
         return (
             initiatives.load_initiatives(output / "initiatives.json"),
             report_enrichment.build_risk_lookup(output),
             history.load_trend_data(history_dir),
             scorecards.load_scorecards(scorecard_path),
             operator_prefs.load_prefs(prefs_path),
+            entry,
         )
 
     first_inputs = write_supplemental(3, "high", 0.25)
@@ -274,6 +299,8 @@ def test_local_files_do_not_change_checkpoint_outputs(report, tmp_path, monkeypa
     assert second_inputs[3]["programs"]["default"]["label"] == "Program 4"
     assert first_inputs[4]["suppressions"][0]["rejection_count"] == 3
     assert second_inputs[4]["suppressions"][0]["rejection_count"] == 4
+    assert first_inputs[5]["purpose"] == "Purpose 3"
+    assert second_inputs[5]["purpose"] == "Purpose 4"
     second = checkpoint_outputs.prepare_checkpoint_outputs(report)
     assert first == second
     second_workbook = render_checkpoint_workbook(second[name])
@@ -558,3 +585,17 @@ def test_unsafe_username_rejected_by_both_paths(report, username):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
     with pytest.raises(ValueError, match="username"):
         render_checkpoint_workbook(json.dumps(report.to_dict()).encode())
+
+
+def test_markdown_truncates_normalized_descriptions_without_mutating_report(report):
+    report.audits[0].metadata.description = "\x01" * 60 + "visible"
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    markdown = outputs["audit-report-owner-2026-12-15.md"].decode()
+    assert "| visible |" in markdown
+    assert (
+        json.loads(outputs["audit-report-owner-2026-12-15.json"])["audits"][0][
+            "metadata"
+        ]["description"]
+        == "visible"
+    )
+    assert report.audits[0].metadata.description == "\x01" * 60 + "visible"

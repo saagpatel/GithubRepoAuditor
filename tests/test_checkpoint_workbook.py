@@ -343,3 +343,42 @@ def test_direct_workbook_rejects_unsafe_fingerprint_keys(monkeypatch):
     monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
     with pytest.raises(ValueError, match="credential"):
         checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+
+
+@pytest.mark.parametrize(
+    "field", ["username", "generated_at", "repos_audited", "average_score"]
+)
+def test_required_workbook_fields_rejected_before_construction(field, monkeypatch):
+    data = report()
+    del data[field]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("incomplete report reached workbook construction")
+
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
+    with pytest.raises(ValueError, match="required workbook fields"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+
+
+def test_minimal_workbook_does_not_require_optional_fields():
+    data = {
+        "username": "example",
+        "generated_at": "2026-03-29T00:00:00Z",
+        "repos_audited": 1,
+        "average_score": 0,
+        "audits": [{"metadata": {"name": "service"}}],
+    }
+    assert checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
+
+
+def test_empty_audits_rejected_before_construction(monkeypatch):
+    data = report()
+    data["audits"] = []
+    data["repos_audited"] = 0
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("empty report reached workbook construction")
+
+    monkeypatch.setattr(checkpoint_workbook, "render_private_workbook", forbidden)
+    with pytest.raises(ValueError, match="Invalid checkpoint report"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode())
