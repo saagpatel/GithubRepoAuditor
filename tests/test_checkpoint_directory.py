@@ -1442,7 +1442,18 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
         assert result.stdout.strip() == "returned"
 
 
-@pytest.mark.parametrize("case", ["exception", "contention", "task", "signal"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "exception",
+        "contention",
+        "task",
+        "signal",
+        "equal-task",
+        "registry-reentry",
+        "borrow-reentry",
+    ],
+)
 @requires_supported_worker
 def test_directory_unwind_and_claim_regressions(tmp_path, case):
     script = textwrap.dedent("""
@@ -1490,6 +1501,75 @@ def test_directory_unwind_and_claim_regressions(tmp_path, case):
                     d._task = lambda: current
                     d._open_checkpoint_directory(root, "one", resume=False).__enter__()
                     d._task = lambda: None
+            elif case == "equal-task":
+                class EqualTask:
+                    def __eq__(self, other):
+                        return isinstance(other, EqualTask)
+                first, second = EqualTask(), EqualTask()
+                assert first == second and first is not second
+                d._task = lambda: first
+                with d._open_checkpoint_directory(root, "one", resume=False) as directory:
+                    d._task = lambda: second
+                    try:
+                        for operation in (directory.verify, lambda: directory.__exit__(None, None, None)):
+                            try:
+                                operation()
+                            except OSError:
+                                pass
+                            else:
+                                raise AssertionError("equal task acquired ownership")
+                        try:
+                            with directory.borrow_fd():
+                                raise AssertionError("equal task borrowed descriptor")
+                        except OSError:
+                            pass
+                    finally:
+                        d._task = lambda: first
+                    directory.verify()
+                d._task = lambda: None
+            elif case == "registry-reentry":
+                first, second, third = [
+                    d._open_checkpoint_directory(root, name, resume=False).__enter__()
+                    for name in ("one", "two", "three")
+                ]
+                same_owner = d._same_owner
+                reentered = False
+                def interleave(left, right):
+                    nonlocal reentered
+                    if second._state == "closed" and not reentered:
+                        reentered = True
+                        first.__exit__(None, None, None)
+                    return same_owner(left, right)
+                d._same_owner = interleave
+                try:
+                    second.__exit__(None, None, None)
+                finally:
+                    d._same_owner = same_owner
+                assert reentered
+                assert list(d.session._directories.values()) == [third]
+                third.verify()
+            elif case == "borrow-reentry":
+                with d._open_checkpoint_directory(root, "one", resume=False) as directory:
+                    verify_ancestors = d._verify_ancestors
+                    calls = 0
+                    def interleave(chain, resources):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 2:
+                            try:
+                                directory.__exit__(None, None, None)
+                            except OSError:
+                                pass
+                            else:
+                                raise AssertionError("exit during verification accepted")
+                        return verify_ancestors(chain, resources)
+                    d._verify_ancestors = interleave
+                    try:
+                        with directory.borrow_fd() as fd:
+                            assert os.path.samestat(os.fstat(fd), directory.path.stat())
+                    finally:
+                        d._verify_ancestors = verify_ancestors
+                    assert calls == 2
             else:
                 target = d._open_checkpoint_directory(root, "one", resume=False)
                 original = d._owner
@@ -1513,12 +1593,14 @@ def test_directory_unwind_and_claim_regressions(tmp_path, case):
         if case == "exception":
             raise AssertionError("binding failure returned")
         assert not d.session._directories
-        if case == "task":
-            fd = os.open(root / "checkpoint-one", os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            finally:
-                os.close(fd)
+        if case in ("task", "registry-reentry"):
+            names = ("one", "two", "three") if case == "registry-reentry" else ("one",)
+            for name in names:
+                fd = os.open(root / ("checkpoint-" + name), os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
     """)
     result = subprocess.run(
         [sys.executable, *_GIL_ARGS, "-I", "-B", "-c", script, str(tmp_path), case],
