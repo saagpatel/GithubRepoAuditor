@@ -15,7 +15,7 @@ import stat
 import sys
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from sys import exc_info, modules
@@ -68,6 +68,21 @@ def _same_owner(left, right) -> bool:
 class _Resource:
     state: str
     fd: int = -1
+    context: AbstractContextManager[int] | None = None
+
+
+@contextmanager
+def _owned_descriptor(*args, **kwargs) -> Iterator[int]:
+    """Own the OS descriptor through the entire borrowed lifetime."""
+    owner_pid = os.getpid()
+    fd = -1
+    try:
+        fd = os.open(*args, **kwargs)
+        yield fd
+    finally:
+        # A forked process must leave the parent's descriptor and lock alone.
+        if fd >= 0 and os.getpid() == owner_pid:
+            os.close(fd)
 
 
 class _DeferredCleanupErrors:
@@ -118,7 +133,8 @@ class _DirectoryResources:
         self._require_certain()
         entry = _Resource("opening")
         self.handles.append(entry)
-        fd = os.open(*args, **kwargs)
+        entry.context = _owned_descriptor(*args, **kwargs)
+        fd = entry.context.__enter__()
         entry.fd = fd
         entry.state = "open"
         return fd
@@ -141,7 +157,9 @@ class _DirectoryResources:
             if item.state == "open" and item.fd == fd
         )
         entry.state = "closing"
-        os.close(fd)
+        if entry.context is None:
+            raise OSError("Checkpoint descriptor ownership is unconfirmed.")
+        entry.context.__exit__(None, None, None)
         entry.state = "closed"
         self.handles.remove(entry)
 

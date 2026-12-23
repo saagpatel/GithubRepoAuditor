@@ -98,9 +98,6 @@ def test_resource_disposal_attempts_all_closes_after_multiple_failures(
     tmp_path, monkeypatch
 ):
     resources = directories._DirectoryResources()
-    descriptors = [
-        resources.pin(tmp_path, os.O_RDONLY | os.O_DIRECTORY) for _ in range(3)
-    ]
     close = os.close
     attempts = []
     first = InterruptedError("first close")
@@ -114,9 +111,13 @@ def test_resource_disposal_attempts_all_closes_after_multiple_failures(
             raise OSError("second close")
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "close", failing_close)
         with pytest.raises(InterruptedError) as raised:
-            resources.dispose()
+            with resources:
+                descriptors = [
+                    resources.pin(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+                    for _ in range(3)
+                ]
+                patch.setattr(os, "close", failing_close)
     assert raised.value is first
     assert attempts == list(reversed(descriptors))
     assert not resources.finished
