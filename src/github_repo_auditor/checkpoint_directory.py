@@ -51,7 +51,14 @@ def _task():
 
 
 def _owner():
-    return os.getpid(), threading.current_thread(), _task()
+    observed = False
+    try:
+        owner = os.getpid(), threading.current_thread(), _task()
+        observed = True
+        return owner
+    finally:
+        if not observed:
+            session._fail_if_checkpoint_grants_uncertain()
 
 
 def _same_owner(left, right) -> bool:
@@ -350,6 +357,23 @@ class _CheckpointDirectory:
     @contextmanager
     def borrow_fd(self) -> Iterator[int]:
         """Borrow the descriptor for the duration of a synchronous operation."""
+        # Closed and foreign contexts cannot create a pending grant.
+        if self._state != "active" or not self._locked or self._owner is None:
+            raise OSError(
+                "Checkpoint directory is closed or belongs to another writer."
+            )
+        _require_checkpoint_worker()
+        if session._active and session._directories.get(id(self)) is not self:
+            raise OSError("Checkpoint directory is not registered.")
+        owner_observed = False
+        try:
+            owner = os.getpid(), threading.current_thread(), _task()
+            owner_observed = True
+        finally:
+            if not owner_observed:
+                session._fail_if_checkpoint_grants_uncertain()
+        if not _same_owner(self._owner, owner):
+            raise OSError("Checkpoint directory belongs to another writer.")
         claim = object()
         try:
             # Identity-only tickets are registered before validation and
@@ -375,12 +399,7 @@ class _CheckpointDirectory:
         # A raw descriptor cannot be revoked from a caller. The isolated
         # worker must stop if verification becomes uncertain while a grant
         # is pending or live, even if service code would catch the error.
-        if (
-            session._borrow_claims
-            and not session._fatal_shutdown_started
-            and session._worker_pid == os.getpid()
-        ):
-            _fatal_checkpoint_shutdown()
+        session._fail_if_checkpoint_grants_uncertain()
 
     def verify(self) -> None:
         with self._operation():
@@ -396,6 +415,10 @@ class _CheckpointDirectory:
                     or self._disposal_uncertain
                     or self._verification_uncertain
                     or not self._locked
+                    or (
+                        session._active
+                        and session._directories.get(id(self)) is not self
+                    )
                 ):
                     raise OSError(
                         "Checkpoint directory is closed or belongs to another writer."

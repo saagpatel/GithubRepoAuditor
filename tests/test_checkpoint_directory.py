@@ -1334,6 +1334,11 @@ def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
         "mask-restore-interrupted",
         "output-file",
         "authority-loss-sibling",
+        "authority-evidence-interrupted",
+        "authority-pid-unavailable",
+        "authority-latched",
+        "authority-unknown-latched",
+        "foreign-borrow",
         "ancestor-open",
         "ancestor-close",
     ],
@@ -1399,7 +1404,7 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                     finally:
                         d._owner = owner
                     raise AssertionError("uncertain borrow returned to service")
-            elif case == "authority-loss-sibling":
+            elif case in ("authority-loss-sibling", "authority-evidence-interrupted", "authority-pid-unavailable"):
                 first = d._open_checkpoint_directory(root, "one", resume=False).__enter__()
                 second = d._open_checkpoint_directory(root, "two", resume=False).__enter__()
                 close = d._CheckpointDirectory._close
@@ -1410,11 +1415,66 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                 d._CheckpointDirectory._close = observed_close
                 with first.borrow_fd():
                     print("live", flush=True)
-                    d.session._parent_pid = -1
+                    if case == "authority-loss-sibling":
+                        d.session._parent_pid = -1
+                    elif case == "authority-pid-unavailable":
+                        def unavailable():
+                            raise OSError("PID unavailable")
+                        os.getpid = unavailable
+                    else:
+                        def interrupted(monitor):
+                            raise KeyboardInterrupt
+                        d.session._only_expected_threads = interrupted
                     try:
                         second.verify()
                     except OSError:
                         raise AssertionError("authority failure returned to service")
+            elif case in ("authority-latched", "authority-unknown-latched"):
+                parent = d.session._parent_pid
+                threads = d.session._only_expected_threads
+                if case == "authority-latched":
+                    d.session._parent_pid = -1
+                else:
+                    def unavailable(monitor):
+                        raise OSError("thread evidence unavailable")
+                    d.session._only_expected_threads = unavailable
+                try:
+                    try:
+                        d.session._require_checkpoint_worker()
+                    except OSError:
+                        pass
+                    else:
+                        raise AssertionError("lost authority accepted")
+                finally:
+                    d.session._parent_pid = parent
+                    d.session._only_expected_threads = threads
+                try:
+                    d.session._require_checkpoint_worker()
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("lost authority was restored")
+            elif case == "foreign-borrow":
+                with d._open_checkpoint_directory(root, "one", resume=False) as directory:
+                    with directory.borrow_fd() as fd:
+                        unbound = d._open_checkpoint_directory(root, "two", resume=False)
+                        try:
+                            with unbound.borrow_fd():
+                                raise AssertionError("unbound borrow accepted")
+                        except OSError:
+                            pass
+                        task = d._task
+                        d._task = lambda: object()
+                        try:
+                            try:
+                                with directory.borrow_fd():
+                                    raise AssertionError("foreign borrow accepted")
+                            except OSError:
+                                pass
+                        finally:
+                            d._task = task
+                        directory.verify()
+                        os.fstat(fd)
             elif case == "output-file":
                 target = root / "executable"
                 target.write_bytes(b"fixture")
@@ -1641,7 +1701,11 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(fd)
-    elif case == "authority-loss-sibling":
+    elif case in (
+        "authority-loss-sibling",
+        "authority-evidence-interrupted",
+        "authority-pid-unavailable",
+    ):
         import fcntl
 
         assert result.returncode == 74, result.stderr

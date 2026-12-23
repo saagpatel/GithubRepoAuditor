@@ -12,6 +12,7 @@ _monitor_thread: threading.Thread | None = None
 _directories: dict[int, object] = {}
 _borrow_claims: set[object] = set()
 _fatal_shutdown_started = False
+_authority_lost = False
 
 # The session grants access only while the trusted synchronous service runs.
 _active = False
@@ -48,26 +49,50 @@ def _only_expected_threads(monitor: threading.Thread | None) -> bool:
     )
 
 
-def _require_checkpoint_worker() -> None:
-    if (
-        not _active
-        or _worker_pid != os.getpid()
-        or _parent_pid != os.getppid()
-        or threading.current_thread() is not threading.main_thread()
-        or _monitor_thread is None
-        or not _monitor_thread.is_alive()
-        or not _only_expected_threads(_monitor_thread)
-    ):
-        # Authority is shared by every directory in this worker. A grant
-        # from any sibling remains usable until the process has stopped.
-        if (
-            _borrow_claims
-            and _worker_pid == os.getpid()
-            and not _fatal_shutdown_started
-        ):
+def _fail_if_checkpoint_grants_uncertain() -> None:
+    """Stop the owning worker if any raw grant may still be usable."""
+    if not _borrow_claims or _worker_pid is None or _fatal_shutdown_started:
+        return
+    # Failure to read the PID cannot establish a foreign process. Treat it
+    # as the owning worker, whose raw grants cannot be revoked in Python.
+    owning = True
+    try:
+        owning = os.getpid() == _worker_pid
+    finally:
+        if owning:
             from github_repo_auditor.checkpoint_directory import (
                 _fatal_checkpoint_shutdown,
             )
 
             _fatal_checkpoint_shutdown()
+
+
+def _require_checkpoint_worker() -> None:
+    global _authority_lost
+    if _worker_pid is None:
         raise OSError("Checkpoint directories require the isolated worker.")
+    disposition = "unknown"
+    try:
+        if os.getpid() != _worker_pid:
+            disposition = "foreign"
+            raise OSError("Checkpoint directories require the isolated worker.")
+        if (
+            _authority_lost
+            or not _active
+            or _parent_pid != os.getppid()
+            or _monitor_thread is None
+            or not _monitor_thread.is_alive()
+        ):
+            disposition = "lost"
+            raise OSError("Checkpoint directories require the isolated worker.")
+        if threading.current_thread() is not threading.main_thread():
+            disposition = "foreign"
+            raise OSError("Checkpoint directories require the isolated worker.")
+        if not _only_expected_threads(_monitor_thread):
+            disposition = "lost"
+            raise OSError("Checkpoint directories require the isolated worker.")
+        disposition = "valid"
+    finally:
+        if disposition in ("lost", "unknown"):
+            _authority_lost = True
+            _fail_if_checkpoint_grants_uncertain()
