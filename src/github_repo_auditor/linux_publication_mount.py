@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+from collections.abc import Callable
 from pathlib import Path
 import platform
 import struct
@@ -192,12 +193,18 @@ def _mount_is_local(
     return True
 
 
-def require_linux_mount(fd: int, *, writable: bool = False) -> None:
+def require_linux_mount(
+    fd: int,
+    *,
+    writable: bool = False,
+    _read_proc: Callable[[Path], bytes] | None = None,
+) -> None:
     if not sys.platform.startswith("linux"):
         return
     try:
-        info = Path(f"/proc/self/fdinfo/{fd}").read_bytes()
-        mounts = Path("/proc/self/mountinfo").read_bytes()
+        read_proc = _read_proc or Path.read_bytes
+        info = read_proc(Path(f"/proc/self/fdinfo/{fd}"))
+        mounts = read_proc(Path("/proc/self/mountinfo"))
     except OSError as error:
         raise OSError("Cannot verify local publication filesystem.") from error
     status = _query_mount(fd)

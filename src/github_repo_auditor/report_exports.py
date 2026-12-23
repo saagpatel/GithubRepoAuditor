@@ -7,7 +7,7 @@ import re
 import secrets
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -16,7 +16,13 @@ from github_repo_auditor.replacement_metadata import require_private_access
 from github_repo_auditor.timestamps import source_datetime as source_datetime
 
 
-def _trusted_directory(fd: int, path: Path, *, parent: bool) -> None:
+def _trusted_directory(
+    fd: int,
+    path: Path,
+    *,
+    parent: bool,
+    mount_check: Callable[..., None] | None = None,
+) -> None:
     info = os.fstat(fd)
     if (
         info.st_uid != os.getuid()
@@ -25,7 +31,7 @@ def _trusted_directory(fd: int, path: Path, *, parent: bool) -> None:
         or not os.path.samestat(info, path.lstat())
     ):
         raise OSError("Untrusted report export directory.")
-    require_linux_mount(fd, writable=True)
+    (mount_check or require_linux_mount)(fd, writable=True)
     if sys.platform == "darwin":
         require_private_access(fd, directory=True, parent=parent)
 

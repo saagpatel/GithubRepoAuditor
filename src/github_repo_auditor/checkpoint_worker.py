@@ -18,18 +18,16 @@ from collections.abc import Callable
 from types import MethodType
 from typing import TypeVar
 
+from github_repo_auditor import checkpoint_session as session
+from github_repo_auditor.checkpoint_session import (
+    _only_expected_threads,
+    _require_checkpoint_worker,
+)
+
 _Result = TypeVar("_Result")
 # The first supported attempt consumes this interpreter, even if a signal
 # interrupts admission before the PID is recorded. It is never released.
 _admission = _thread.allocate_lock()
-_worker_pid: int | None = None
-_parent_pid: int | None = None
-_monitor_thread: threading.Thread | None = None
-
-# The session grants access only while the trusted synchronous service runs.
-_active = False
-
-
 _PROCESS_EVENTS = frozenset(
     {
         "os.fork",
@@ -142,45 +140,6 @@ def _launch_monitor(thread: threading.Thread) -> None:
         threading._start_new_thread(thread._bootstrap, ())
 
 
-def _only_expected_threads(monitor: threading.Thread | None) -> bool:
-    """Check CPython thread states as well as threading's Python registry.
-
-    The low-level count excludes the main thread. Frame identities also cover
-    Python thread states not created through the threading registry.
-    """
-    # A stalled bootstrap or exit can hold this lock. Do not wait for it
-    # through active_count() or enumerate(), including during shutdown.
-    if not threading._active_limbo_lock.acquire(False):
-        return False
-    try:
-        if threading._limbo:
-            return False
-        active = threading._active.copy()
-    finally:
-        threading._active_limbo_lock.release()
-    main = threading.main_thread()
-    expected = {main} if monitor is None else {main, monitor}
-    return (
-        _thread._count() == len(expected) - 1
-        and active == {thread.ident: thread for thread in expected}
-        and all(thread.ident is not None for thread in expected)
-        and set(sys._current_frames()) == {thread.ident for thread in expected}
-    )
-
-
-def _require_checkpoint_worker() -> None:
-    if (
-        not _active
-        or _worker_pid != os.getpid()
-        or _parent_pid != os.getppid()
-        or threading.current_thread() is not threading.main_thread()
-        or _monitor_thread is None
-        or not _monitor_thread.is_alive()
-        or not _only_expected_threads(_monitor_thread)
-    ):
-        raise OSError("Checkpoint directories require the isolated worker.")
-
-
 def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> _Result:
     """Run trusted service code once in an isolated CPython child process.
 
@@ -189,7 +148,6 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     processes. Trusted site initialization must leave no native launches in
     flight. Native code that holds the GIL can delay the monitor.
     """
-    global _worker_pid, _parent_pid, _active, _monitor_thread
     if (
         not sys.flags.isolated
         or sys.flags.no_site
@@ -202,7 +160,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
     ):
         raise OSError("Checkpoint worker requires a fresh isolated child process.")
 
-    _worker_pid = os.getpid()
+    session._worker_pid = os.getpid()
     if (
         type(parent_pid) is not int
         or parent_pid <= 1
@@ -228,7 +186,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
             and threading.current_thread() is threading.main_thread()
             and args
             and isinstance(args[0], MethodType)
-            and args[0].__self__ is _monitor_thread
+            and args[0].__self__ is session._monitor_thread
             and args[0].__func__ is threading.Thread._bootstrap
         ):
             monitor_launch_pending = False
@@ -269,13 +227,13 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
         try:
             started = False
             try:
-                _monitor_thread = threading.Thread(
+                session._monitor_thread = threading.Thread(
                     target=monitor_parent, name="checkpoint-parent-monitor", daemon=True
                 )
                 deadline = time.monotonic() + 1
                 monitor_launch_pending = True
                 try:
-                    _launch_monitor(_monitor_thread)
+                    _launch_monitor(session._monitor_thread)
                     if monitor_launch_pending:
                         os._exit(74)
                 finally:
@@ -283,7 +241,7 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
                 remaining = max(0.0, deadline - time.monotonic())
                 if (
                     not ready.wait(timeout=remaining)
-                    or not _monitor_thread.is_alive()
+                    or not session._monitor_thread.is_alive()
                     or time.monotonic() >= deadline
                 ):
                     os._exit(74)
@@ -293,35 +251,46 @@ def _run_checkpoint_worker(serve: Callable[[], _Result], *, parent_pid: int) -> 
                 if not started:
                     os._exit(74)
 
-            _parent_pid = parent_pid
-            _active = True
+            session._parent_pid = parent_pid
+            session._active = True
             _require_checkpoint_worker()
             return serve()
         finally:
             # Revoke service access before stopping the monitor. A concrete
             # service owns its resources and must dispose of them before it
             # returns. Any interruption in revocation or teardown is fatal.
-            _active = False
-            _parent_pid = None
-            if not _only_expected_threads(_monitor_thread):
+            session._active = False
+            session._parent_pid = None
+            if session.has_bound_directories():
+                from github_repo_auditor.checkpoint_directory import (
+                    _dispose_checkpoint_directories,
+                )
+
+                _dispose_checkpoint_directories()
+                if session.has_bound_directories():
+                    os._exit(74)
+            if not _only_expected_threads(session._monitor_thread):
                 os._exit(74)
             if os.getppid() != parent_pid:
                 os._exit(74)
-            if _monitor_thread is None or not _monitor_thread.is_alive():
+            if (
+                session._monitor_thread is None
+                or not session._monitor_thread.is_alive()
+            ):
                 os._exit(74)
             # A delayed return from join can observe an already dead monitor
             # even when it missed the deadline. Bound the whole handshake.
             deadline = time.monotonic() + 1
             stop_monitor.signal()
-            _monitor_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            session._monitor_thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if (
-                _monitor_thread.is_alive()
+                session._monitor_thread.is_alive()
                 or not _only_expected_threads(None)
                 or os.getppid() != parent_pid
                 or time.monotonic() >= deadline
             ):
                 os._exit(74)
-            _monitor_thread = None
+            session._monitor_thread = None
             disposed = True
     finally:
         if not disposed:
