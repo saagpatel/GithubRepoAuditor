@@ -1267,6 +1267,8 @@ def test_worker_session_exclusive_claim_and_teardown(tmp_path, mode):
                             "caught",
                         ],
                     )
+                    if mode.startswith("fd_"):
+                        expected = expected[:1]
                     assert output.splitlines() == expected
                 assert process.wait(timeout=10) == 74
             else:
@@ -1326,6 +1328,10 @@ def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
         "creation-mask",
         "resume-access",
         "verify-owner-reentry",
+        "borrow-live-uncertain",
+        "borrow-handoff-uncertain",
+        "mask-read-interrupted",
+        "mask-restore-interrupted",
         "ancestor-open",
         "ancestor-close",
     ],
@@ -1373,6 +1379,7 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                     owner = d._owner
                     observed = []
                     def reenter():
+                        print("nested-attempt", flush=True)
                         try:
                             directory.verify()
                         except OSError:
@@ -1389,8 +1396,63 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                             observed.append("outer rejected")
                     finally:
                         d._owner = owner
-                    assert observed == ["nested rejected", "outer rejected"]
-                    print("rejected", flush=True)
+                    raise AssertionError("uncertain borrow returned to service")
+            elif case in ("borrow-live-uncertain", "borrow-handoff-uncertain"):
+                with d._open_checkpoint_directory(root, "one", resume=False) as directory:
+                    check = d._CheckpointDirectory._check_candidate
+                    close = d._CheckpointDirectory._close
+                    verify = d._CheckpointDirectory.verify
+                    def failing_check(target):
+                        if d.session._active:
+                            raise OSError("verification failed")
+                        print("final-check", flush=True)
+                        return check(target)
+                    def observed_close(target, *args):
+                        assert not d.session._active
+                        print("closing", flush=True)
+                        return close(target, *args)
+                    def handoff_check(target):
+                        verify(target)
+                        d._CheckpointDirectory._check_candidate = failing_check
+                        print("pending", flush=True)
+                        verify(target)
+                    d._CheckpointDirectory._close = observed_close
+                    if case == "borrow-handoff-uncertain":
+                        d._CheckpointDirectory.verify = handoff_check
+                        with directory.borrow_fd():
+                            raise AssertionError("uncertain handoff returned")
+                    else:
+                        with directory.borrow_fd() as outer:
+                            with directory.borrow_fd() as inner:
+                                assert os.path.samestat(os.fstat(outer), os.fstat(inner))
+                            d._CheckpointDirectory._check_candidate = failing_check
+                            print("live", flush=True)
+                            directory.verify()
+                            raise AssertionError("uncertain live borrow returned")
+            elif case.startswith("mask-"):
+                umask = os.umask
+                calls = 0
+                def interrupted(mask):
+                    nonlocal calls
+                    calls += 1
+                    result = umask(mask)
+                    if calls == (1 if case == "mask-read-interrupted" else 2):
+                        raise KeyboardInterrupt
+                    return result
+                def legacy(target):
+                    target._legacy_creation_mask()
+                d._CheckpointDirectory._require_creation_permissions = legacy
+                os.umask = interrupted
+                try:
+                    try:
+                        with d._open_checkpoint_directory(root, "one", resume=False):
+                            raise AssertionError("unconfirmed mask admitted")
+                    except KeyboardInterrupt:
+                        assert d.session._directories
+                        assert not (root / "checkpoint-one").exists()
+                        print("caught-mask-interruption", flush=True)
+                finally:
+                    os.umask = umask
             elif case == "creation-mask":
                 original_mask = os.umask(0o200)
                 try:
@@ -1537,7 +1599,21 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
         assert result.stdout.splitlines() == ["rejected 0", "returned"]
     elif case == "verify-owner-reentry":
         assert result.returncode == 74, result.stderr
-        assert result.stdout.splitlines() == ["rejected"]
+        assert result.stdout.splitlines() == ["nested-attempt"]
+    elif case in ("borrow-live-uncertain", "borrow-handoff-uncertain"):
+        import fcntl
+
+        assert result.returncode == 74, result.stderr
+        first = "live" if case == "borrow-live-uncertain" else "pending"
+        assert result.stdout.splitlines() == [first, "closing", "final-check"]
+        fd = os.open(tmp_path / "checkpoint-one", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    elif case.startswith("mask-"):
+        assert result.returncode == 74, result.stderr
+        assert result.stdout.splitlines() == ["caught-mask-interruption"]
     elif case == "revocations":
         assert result.returncode == 74, result.stderr
         assert result.stdout.splitlines() == [

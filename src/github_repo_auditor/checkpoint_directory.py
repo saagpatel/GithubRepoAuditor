@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from sys import exc_info, modules
+from sys import exc_info, modules, platform as _host_platform
 
 from github_repo_auditor import checkpoint_session as session
 from github_repo_auditor import linux_publication_mount
@@ -273,17 +273,6 @@ def _effective_access(path: str, mode: int, *, dir_fd: int) -> bool:
     return os.access(path, mode, **options)
 
 
-def _require_creation_permissions() -> None:
-    # Read the process mask while making concurrent creation more restrictive.
-    # The isolated worker does not create files from its monitor thread.
-    mask = os.umask(0o777)
-    try:
-        if mask & 0o700:
-            raise PermissionError("Checkpoint creation mask removes owner access.")
-    finally:
-        os.umask(mask)
-
-
 def _require_run_permissions(
     fd: int, *, mount_check: Callable[..., None] | None = None
 ) -> None:
@@ -322,9 +311,11 @@ class _CheckpointDirectory:
         self._state = "new"
         self._resources = _DirectoryResources()
         self._disposal_uncertain = False
+        self._creation_mask_uncertain = False
         self._verification_uncertain = False
         self._verification_reentered = False
         self._verifying = False
+        self._borrow_claims: set[object] = set()
         self._operation_depth = 0
         self._creation_pid = os.getpid()
         self._claim_lock = threading.Lock()
@@ -359,22 +350,41 @@ class _CheckpointDirectory:
     @contextmanager
     def borrow_fd(self) -> Iterator[int]:
         """Borrow the descriptor for the duration of a synchronous operation."""
-        with self._operation():
-            self.verify()
-            if (
-                self._descriptor is None
-                or self._verification_uncertain
-                or self._disposal_uncertain
-            ):
-                raise OSError(
-                    "Checkpoint directory is closed or belongs to another writer."
-                )
-            yield self._descriptor
+        claim = object()
+        try:
+            # Identity-only tickets are registered before validation and
+            # retained through handoff and the entire borrowed lifetime.
+            self._borrow_claims.add(claim)
+            with self._operation():
+                self.verify()
+                if (
+                    self._descriptor is None
+                    or self._verification_uncertain
+                    or self._disposal_uncertain
+                ):
+                    raise OSError(
+                        "Checkpoint directory is closed or belongs to another writer."
+                    )
+                yield self._descriptor
+        finally:
+            self._borrow_claims.discard(claim)
+
+    def _fail_if_borrow_uncertain(self) -> None:
+        # A raw descriptor cannot be revoked from a caller. The isolated
+        # worker must stop if verification becomes uncertain while a grant
+        # is pending or live, even if service code would catch the error.
+        if (
+            self._borrow_claims
+            and session._active
+            and session._worker_pid == os.getpid()
+        ):
+            _fatal_checkpoint_shutdown()
 
     def verify(self) -> None:
         with self._operation():
             if self._verifying:
                 self._verification_reentered = self._verification_uncertain = True
+                self._fail_if_borrow_uncertain()
                 raise OSError("Checkpoint verification is already active.")
             self._verifying = True
             try:
@@ -411,8 +421,15 @@ class _CheckpointDirectory:
         # admission. Keep interruptions sticky, including nested checks.
         previous = self._verification_uncertain
         self._verification_uncertain = True
-        yield
-        self._verification_uncertain = previous or self._verification_reentered
+        confirmed = False
+        try:
+            yield
+            confirmed = True
+        finally:
+            if confirmed:
+                self._verification_uncertain = previous or self._verification_reentered
+            else:
+                self._fail_if_borrow_uncertain()
 
     def _verify_entry_ancestors(self, ancestors: list[tuple[str, int]]) -> None:
         with self._checking_bindings():
@@ -449,6 +466,41 @@ class _CheckpointDirectory:
             fd, path, parent=parent, mount_check=self._require_linux_mount
         )
 
+    def _legacy_creation_mask(self) -> int:
+        # A restrictive temporary mask cannot broaden access. Record the
+        # obligation before the syscall, including interruption before its
+        # return value is assigned. Only confirmed restoration clears it.
+        if self._creation_mask_uncertain:
+            raise OSError("Checkpoint creation mask is unconfirmed.")
+        self._creation_mask_uncertain = True
+        mask = os.umask(0o777)
+        try:
+            return mask
+        finally:
+            os.umask(mask)
+            self._creation_mask_uncertain = False
+
+    def _require_creation_permissions(self) -> None:
+        if _host_platform == "linux":
+            status = self._read_mount_proc(Path("/proc/self/status"))
+            values = re.findall(rb"^Umask:[ \t]*([0-7]{4})$", status, re.MULTILINE)
+            if len(values) != 1:
+                raise OSError("Cannot verify checkpoint creation mask.")
+            mask = int(values[0], 8)
+        else:
+            import ctypes
+
+            query = getattr(ctypes.CDLL(None), "getumask", None)
+            if query is None:
+                # Older macOS releases have no read-only mask query.
+                mask = self._legacy_creation_mask()
+            else:
+                query.argtypes = ()
+                query.restype = ctypes.c_ushort
+                mask = query()
+        if mask & 0o700:
+            raise PermissionError("Checkpoint creation mask removes owner access.")
+
     def _check_candidate(self) -> None:
         # Session revocation may run after the entering task has returned.
         # Caller operations check ownership in verify() before reaching here.
@@ -484,7 +536,7 @@ class _CheckpointDirectory:
         _require_no_linux_acls(parent)
         name = "checkpoint-" + self._run_id
         if not self._resume:
-            _require_creation_permissions()
+            self._require_creation_permissions()
             os.mkdir(name, 0o700, dir_fd=parent)
             created = os.stat(name, dir_fd=parent, follow_symlinks=False)
             os.fsync(parent)
@@ -585,7 +637,11 @@ class _CheckpointDirectory:
         try:
             result = context.__enter__()
         finally:
-            if self._resources.finished and not self._verification_uncertain:
+            if (
+                self._resources.finished
+                and not self._verification_uncertain
+                and not self._creation_mask_uncertain
+            ):
                 self._context = None
                 self._descriptor = None
                 self._disposal_uncertain = False
@@ -595,7 +651,7 @@ class _CheckpointDirectory:
         self._state = "active"
         return result
 
-    def _revoke(self):
+    def _revoke(self, *, fatal: bool = False):
         # Session cleanup may run outside the task that entered the context.
         # Close the actual context, never a saved descriptor number.
         if self._state == "entering" and self._resources.finished:
@@ -603,11 +659,15 @@ class _CheckpointDirectory:
             self._descriptor = None
             self._disposal_uncertain = False
             self._state = "closed"
-        if self._disposal_uncertain or self._state in ("entering", "closing"):
+        if (
+            self._disposal_uncertain
+            or self._creation_mask_uncertain
+            or self._state in ("entering", "closing")
+        ):
             raise OSError("Checkpoint context disposal was interrupted.")
         if self._state == "active":
             self._state = "closing"
-            if self._operation_depth:
+            if not fatal and (self._operation_depth or self._borrow_claims):
                 self._state = "active"
                 raise OSError("Checkpoint directory operation is still active.")
             self._close(None, None, None)
@@ -631,7 +691,7 @@ class _CheckpointDirectory:
         ):
             raise OSError("Checkpoint directory belongs to another writer.")
         self._state = "closing"
-        if self._operation_depth:
+        if self._operation_depth or self._borrow_claims:
             self._state = "active"
             raise OSError("Checkpoint directory operation is still active.")
         result = self._close(exc_type, exc_value, traceback)
@@ -679,6 +739,8 @@ def _forget_checkpoint_directory(directory: object) -> None:
         or directory._descriptor is not None
         or directory._locked
         or directory._disposal_uncertain
+        or directory._creation_mask_uncertain
+        or directory._borrow_claims
         or directory._verification_uncertain
         or not directory._resources.finished
     ):
@@ -696,6 +758,23 @@ def _dispose_checkpoint_directories() -> None:
             _CheckpointDirectory._revoke(directory)
     errors.raise_first()
     session._directories.clear()
+
+
+def _fatal_checkpoint_shutdown() -> None:
+    # Revoke service authority before touching live grants. Attempt normal
+    # context closure and final binding checks where possible, then drain
+    # independently confirmed resources. An in-flight or interrupted close
+    # is never retried. Process exit releases anything still unconfirmed.
+    try:
+        session._active = False
+        errors = _DeferredCleanupErrors()
+        for directory in reversed(tuple(session._directories.values())):
+            with errors:
+                _CheckpointDirectory._revoke(directory, fatal=True)
+            with errors:
+                directory._resources.dispose()
+    finally:
+        os._exit(74)
 
 
 def _open_checkpoint_directory(
