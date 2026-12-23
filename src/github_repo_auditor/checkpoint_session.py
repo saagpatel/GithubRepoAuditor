@@ -67,20 +67,27 @@ def _fail_if_checkpoint_grants_uncertain() -> None:
             _fatal_checkpoint_shutdown()
 
 
-def _require_safe_checkpoint_cleanup() -> None:
+def _require_safe_checkpoint_cleanup() -> bool:
     # Cleanup can run after authority was revoked. It still requires the
     # original main-thread topology, otherwise only kernel cleanup is safe.
     if _worker_pid is None:
-        return
+        return True
+    pid_known = False
+    owning = True
     safe = False
     try:
+        owning = os.getpid() == _worker_pid
+        pid_known = True
+        if not owning:
+            return False
         safe = (
             threading.current_thread() is threading.main_thread()
             and _only_expected_threads(_monitor_thread)
         )
     finally:
-        if not safe:
+        if not pid_known or (owning and not safe):
             os._exit(74)
+    return True
 
 
 def _require_checkpoint_worker() -> None:

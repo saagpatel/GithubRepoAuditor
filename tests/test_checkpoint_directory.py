@@ -94,6 +94,36 @@ def test_deferred_cleanup_preserves_first_failure_without_recursion():
     assert raised.value is first
 
 
+def test_foreign_cleanup_leaves_parent_resources_without_census(tmp_path, monkeypatch):
+    resources = directories._DirectoryResources()
+    fd = resources.pin(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    assert resources.lock(fd)
+    context = directories._owned_descriptor(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    temporary = context.__enter__()
+    pid = os.getpid()
+
+    def unexpected_census(monitor):
+        raise AssertionError("foreign cleanup must not inspect parent topology")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(directories.session, "_worker_pid", pid)
+            patch.setattr(
+                directories.session, "_only_expected_threads", unexpected_census
+            )
+            patch.setattr(os, "getpid", lambda: pid + 1)
+            resources.unlock(fd)
+            resources.close(fd)
+            resources.dispose()
+            context.__exit__(None, None, None)
+        os.fstat(fd)
+        os.fstat(temporary)
+        assert [entry.state for entry in resources.handles] == ["open", "locked"]
+    finally:
+        resources.dispose()
+        os.close(temporary)
+
+
 def test_resource_disposal_attempts_all_closes_after_multiple_failures(
     tmp_path, monkeypatch
 ):
@@ -1744,7 +1774,7 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
 
         assert result.returncode == 74, result.stderr
         expected = ["live"]
-        if case in ("authority-loss-sibling", "authority-pid-unavailable"):
+        if case == "authority-loss-sibling":
             expected.extend(["closing-two", "closing-one"])
         assert result.stdout.splitlines() == expected
         for name in ("one", "two"):

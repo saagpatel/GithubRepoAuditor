@@ -89,8 +89,8 @@ def _owned_descriptor(*args, **kwargs) -> Iterator[int]:
     finally:
         # A forked process must leave the parent's descriptor and lock alone.
         if fd >= 0 and os.getpid() == owner_pid:
-            session._require_safe_checkpoint_cleanup()
-            os.close(fd)
+            if session._require_safe_checkpoint_cleanup():
+                os.close(fd)
 
 
 class _DeferredCleanupErrors:
@@ -157,7 +157,8 @@ class _DirectoryResources:
             self.close(fd)
 
     def close(self, fd: int) -> None:
-        session._require_safe_checkpoint_cleanup()
+        if not session._require_safe_checkpoint_cleanup():
+            return
         if os.getpid() != self.pid:
             return
         entry = next(
@@ -190,7 +191,8 @@ class _DirectoryResources:
     def unlock(self, fd: int) -> None:
         import fcntl
 
-        session._require_safe_checkpoint_cleanup()
+        if not session._require_safe_checkpoint_cleanup():
+            return
         if os.getpid() != self.pid:
             return
         entry = next(
@@ -204,7 +206,8 @@ class _DirectoryResources:
         self.handles.remove(entry)
 
     def dispose(self) -> None:
-        session._require_safe_checkpoint_cleanup()
+        if not session._require_safe_checkpoint_cleanup():
+            return
         if os.getpid() != self.pid:
             return
         errors = _DeferredCleanupErrors()
@@ -685,6 +688,10 @@ class _CheckpointDirectory:
     def _revoke(self, *, fatal: bool = False):
         # Session cleanup may run outside the task that entered the context.
         # Close the actual context, never a saved descriptor number.
+        if not session._require_safe_checkpoint_cleanup():
+            return
+        if os.getpid() != self._creation_pid:
+            return
         if self._state == "entering" and self._resources.finished:
             self._context = None
             self._descriptor = None
@@ -736,7 +743,10 @@ class _CheckpointDirectory:
         return result
 
     def _close(self, exc_type, exc_value, traceback):
-        session._require_safe_checkpoint_cleanup()
+        if not session._require_safe_checkpoint_cleanup():
+            return False
+        if os.getpid() != self._creation_pid:
+            return False
         self._disposal_uncertain = True
         try:
             result = self._context.__exit__(exc_type, exc_value, traceback)
@@ -784,7 +794,8 @@ def _forget_checkpoint_directory(directory: object) -> None:
 def _dispose_checkpoint_directories() -> None:
     # Revocations must all be attempted even if one raises a control-flow
     # exception. Re-raise the first failure after draining the live registry.
-    session._require_safe_checkpoint_cleanup()
+    if not session._require_safe_checkpoint_cleanup():
+        return
     errors = _DeferredCleanupErrors()
     for directory in reversed(session._directories.values()):
         with errors:
@@ -805,7 +816,8 @@ def _fatal_checkpoint_shutdown() -> None:
         session._active = False
         # No Python-level cleanup is safe if another thread may be active.
         # The unconditional process exit below releases the remaining handles.
-        session._require_safe_checkpoint_cleanup()
+        if not session._require_safe_checkpoint_cleanup():
+            return
         errors = _DeferredCleanupErrors()
         for directory in reversed(tuple(session._directories.values())):
             with errors:
