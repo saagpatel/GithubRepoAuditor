@@ -68,7 +68,7 @@ def _fail_if_checkpoint_grants_uncertain() -> None:
 
 
 def _require_checkpoint_worker() -> None:
-    global _authority_lost
+    global _authority_lost, _fatal_shutdown_started
     if _worker_pid is None:
         raise OSError("Checkpoint directories require the isolated worker.")
     disposition = "unknown"
@@ -85,11 +85,14 @@ def _require_checkpoint_worker() -> None:
         ):
             disposition = "lost"
             raise OSError("Checkpoint directories require the isolated worker.")
-        if threading.current_thread() is not threading.main_thread():
-            disposition = "foreign"
-            raise OSError("Checkpoint directories require the isolated worker.")
         if not _only_expected_threads(_monitor_thread):
             disposition = "lost"
+            # An unexpected thread may be using worker resources. Do not
+            # attempt Python cleanup concurrently with an unverified census.
+            _fatal_shutdown_started = True
+            os._exit(74)
+        if threading.current_thread() is not threading.main_thread():
+            disposition = "foreign"
             raise OSError("Checkpoint directories require the isolated worker.")
         disposition = "valid"
     finally:

@@ -1336,9 +1336,11 @@ def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
         "authority-loss-sibling",
         "authority-evidence-interrupted",
         "authority-pid-unavailable",
+        "authority-unexpected-caller",
         "authority-latched",
         "authority-unknown-latched",
         "foreign-borrow",
+        "foreign-caller",
         "ancestor-open",
         "ancestor-close",
     ],
@@ -1404,7 +1406,7 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                     finally:
                         d._owner = owner
                     raise AssertionError("uncertain borrow returned to service")
-            elif case in ("authority-loss-sibling", "authority-evidence-interrupted", "authority-pid-unavailable"):
+            elif case in ("authority-loss-sibling", "authority-evidence-interrupted", "authority-pid-unavailable", "authority-unexpected-caller"):
                 first = d._open_checkpoint_directory(root, "one", resume=False).__enter__()
                 second = d._open_checkpoint_directory(root, "two", resume=False).__enter__()
                 close = d._CheckpointDirectory._close
@@ -1421,6 +1423,9 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                         def unavailable():
                             raise OSError("PID unavailable")
                         os.getpid = unavailable
+                    elif case == "authority-unexpected-caller":
+                        d.session.threading.current_thread = lambda: object()
+                        d.session._only_expected_threads = lambda monitor: False
                     else:
                         def interrupted(monitor):
                             raise KeyboardInterrupt
@@ -1454,6 +1459,19 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                     pass
                 else:
                     raise AssertionError("lost authority was restored")
+            elif case == "foreign-caller":
+                thread = d.session.threading.current_thread
+                d.session.threading.current_thread = lambda: d.session._monitor_thread
+                try:
+                    try:
+                        d.session._require_checkpoint_worker()
+                    except OSError:
+                        pass
+                    else:
+                        raise AssertionError("foreign caller accepted")
+                finally:
+                    d.session.threading.current_thread = thread
+                d.session._require_checkpoint_worker()
             elif case == "foreign-borrow":
                 with d._open_checkpoint_directory(root, "one", resume=False) as directory:
                     with directory.borrow_fd() as fd:
@@ -1705,11 +1723,15 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
         "authority-loss-sibling",
         "authority-evidence-interrupted",
         "authority-pid-unavailable",
+        "authority-unexpected-caller",
     ):
         import fcntl
 
         assert result.returncode == 74, result.stderr
-        assert result.stdout.splitlines() == ["live", "closing-two", "closing-one"]
+        expected = ["live"]
+        if case in ("authority-loss-sibling", "authority-pid-unavailable"):
+            expected.extend(["closing-two", "closing-one"])
+        assert result.stdout.splitlines() == expected
         for name in ("one", "two"):
             fd = os.open(
                 tmp_path / ("checkpoint-" + name), os.O_RDONLY | os.O_DIRECTORY

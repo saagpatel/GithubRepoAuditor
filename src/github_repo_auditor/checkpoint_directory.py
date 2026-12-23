@@ -797,6 +797,13 @@ def _fatal_checkpoint_shutdown() -> None:
             os._exit(74)
         session._fatal_shutdown_started = True
         session._active = False
+        # No Python-level cleanup is safe if another thread may be active.
+        # The unconditional process exit below releases the remaining handles.
+        if (
+            threading.current_thread() is not threading.main_thread()
+            or not session._only_expected_threads(session._monitor_thread)
+        ):
+            os._exit(74)
         errors = _DeferredCleanupErrors()
         for directory in reversed(tuple(session._directories.values())):
             with errors:
