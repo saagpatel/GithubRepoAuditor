@@ -1323,6 +1323,9 @@ def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
         "revocations",
         "read-only",
         "unreadable",
+        "creation-mask",
+        "resume-access",
+        "verify-owner-reentry",
         "ancestor-open",
         "ancestor-close",
     ],
@@ -1365,6 +1368,65 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                 os.mkdir = checked_mkdir
                 with target:
                     assert seen == ["rejected", "mkdir"]
+            elif case == "verify-owner-reentry":
+                with d._open_checkpoint_directory(root, "one", resume=False) as directory:
+                    owner = d._owner
+                    observed = []
+                    def reenter():
+                        try:
+                            directory.verify()
+                        except OSError:
+                            observed.append("nested rejected")
+                        else:
+                            raise AssertionError("nested verification accepted")
+                        return owner()
+                    d._owner = reenter
+                    try:
+                        try:
+                            with directory.borrow_fd():
+                                raise AssertionError("uncertain descriptor borrowed")
+                        except OSError:
+                            observed.append("outer rejected")
+                    finally:
+                        d._owner = owner
+                    assert observed == ["nested rejected", "outer rejected"]
+                    print("rejected", flush=True)
+            elif case == "creation-mask":
+                original_mask = os.umask(0o200)
+                try:
+                    try:
+                        with d._open_checkpoint_directory(root, "one", resume=False):
+                            raise AssertionError("incompatible mask admitted")
+                    except PermissionError:
+                        pass
+                    assert not (root / "checkpoint-one").exists()
+                    assert not d.session._directories
+                    observed = os.umask(original_mask)
+                    assert observed == 0o200
+                    with d._open_checkpoint_directory(root, "one", resume=False) as directory:
+                        directory.verify()
+                finally:
+                    os.umask(original_mask)
+            elif case == "resume-access":
+                with d._open_checkpoint_directory(root, "one", resume=False):
+                    pass
+                access = os.access
+                def denied(path, mode, **kw):
+                    if path == "checkpoint-one" and kw.get("dir_fd") is not None:
+                        return False
+                    return access(path, mode, **kw)
+                os.access = denied
+                try:
+                    try:
+                        with d._open_checkpoint_directory(root, "one", resume=True):
+                            raise AssertionError("inaccessible resume admitted")
+                    except PermissionError:
+                        pass
+                finally:
+                    os.access = access
+                assert not d.session._directories
+                with d._open_checkpoint_directory(root, "one", resume=True) as directory:
+                    directory.verify()
             elif case in ("read-only", "unreadable"):
                 path = root / "checkpoint-one"
                 path.mkdir(mode=0o700)
@@ -1473,6 +1535,9 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
     elif case in ("read-only", "unreadable"):
         assert result.returncode == 0, result.stderr
         assert result.stdout.splitlines() == ["rejected 0", "returned"]
+    elif case == "verify-owner-reentry":
+        assert result.returncode == 74, result.stderr
+        assert result.stdout.splitlines() == ["rejected"]
     elif case == "revocations":
         assert result.returncode == 74, result.stderr
         assert result.stdout.splitlines() == [
@@ -1485,6 +1550,47 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
     else:
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "returned"
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or os.getuid() == 0,
+    reason="requires effective macOS directory ACL enforcement",
+)
+@requires_supported_worker
+def test_resume_acl_denial_leaves_worker_usable(tmp_path):
+    root = tmp_path.resolve()
+    target = root / "checkpoint-one"
+    target.mkdir(mode=0o700)
+    subprocess.run(["/bin/chmod", "+a", "everyone deny list", str(target)], check=True)
+    try:
+        assert not os.access(target, os.R_OK)
+        script = textwrap.dedent("""
+            import os, sys
+            from pathlib import Path
+            from github_repo_auditor import checkpoint_directory as d, checkpoint_worker as w
+            root = Path(sys.argv[1])
+            def serve():
+                try:
+                    with d._open_checkpoint_directory(root, "one", resume=True):
+                        raise AssertionError("inaccessible resume admitted")
+                except PermissionError:
+                    pass
+                assert not d.session._directories
+                with d._open_checkpoint_directory(root, "two", resume=False) as directory:
+                    directory.verify()
+                assert not d.session._directories
+            w._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        """)
+        result = subprocess.run(
+            [sys.executable, *_GIL_ARGS, "-I", "-B", "-c", script, str(root)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+    finally:
+        subprocess.run(["/bin/chmod", "-N", str(target)], check=True)
 
 
 @pytest.mark.parametrize(

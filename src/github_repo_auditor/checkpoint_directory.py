@@ -264,6 +264,26 @@ def _require_owner_mode(info: os.stat_result) -> None:
         )
 
 
+def _effective_access(path: str, mode: int, *, dir_fd: int) -> bool:
+    options = {"dir_fd": dir_fd}
+    if os.access in os.supports_effective_ids:
+        options["effective_ids"] = True
+    elif os.getuid() != os.geteuid() or os.getgid() != os.getegid():
+        raise OSError("Cannot verify effective checkpoint directory access.")
+    return os.access(path, mode, **options)
+
+
+def _require_creation_permissions() -> None:
+    # Read the process mask while making concurrent creation more restrictive.
+    # The isolated worker does not create files from its monitor thread.
+    mask = os.umask(0o777)
+    try:
+        if mask & 0o700:
+            raise PermissionError("Checkpoint creation mask removes owner access.")
+    finally:
+        os.umask(mask)
+
+
 def _require_run_permissions(
     fd: int, *, mount_check: Callable[..., None] | None = None
 ) -> None:
@@ -272,12 +292,7 @@ def _require_run_permissions(
     else:
         (mount_check or linux_publication_mount.require_linux_mount)(fd, writable=True)
     _require_owner_mode(os.fstat(fd))
-    options = {"dir_fd": fd}
-    if os.access in os.supports_effective_ids:
-        options["effective_ids"] = True
-    elif os.getuid() != os.geteuid() or os.getgid() != os.getegid():
-        raise OSError("Cannot verify effective checkpoint directory access.")
-    if not os.access(".", os.R_OK | os.W_OK | os.X_OK, **options):
+    if not _effective_access(".", os.R_OK | os.W_OK | os.X_OK, dir_fd=fd):
         raise OSError("Checkpoint directory is not readable, writable and searchable.")
 
 
@@ -308,6 +323,8 @@ class _CheckpointDirectory:
         self._resources = _DirectoryResources()
         self._disposal_uncertain = False
         self._verification_uncertain = False
+        self._verification_reentered = False
+        self._verifying = False
         self._operation_depth = 0
         self._creation_pid = os.getpid()
         self._claim_lock = threading.Lock()
@@ -344,7 +361,11 @@ class _CheckpointDirectory:
         """Borrow the descriptor for the duration of a synchronous operation."""
         with self._operation():
             self.verify()
-            if self._descriptor is None:
+            if (
+                self._descriptor is None
+                or self._verification_uncertain
+                or self._disposal_uncertain
+            ):
                 raise OSError(
                     "Checkpoint directory is closed or belongs to another writer."
                 )
@@ -352,19 +373,30 @@ class _CheckpointDirectory:
 
     def verify(self) -> None:
         with self._operation():
-            _require_checkpoint_worker()
-            if (
-                self._state != "active"
-                or self._disposal_uncertain
-                or self._verification_uncertain
-                or not self._locked
-            ):
-                raise OSError(
-                    "Checkpoint directory is closed or belongs to another writer."
-                )
-            if not _same_owner(self._owner, _owner()):
-                raise OSError("Checkpoint directory belongs to another writer.")
-            self._verify_candidate()
+            if self._verifying:
+                self._verification_reentered = self._verification_uncertain = True
+                raise OSError("Checkpoint verification is already active.")
+            self._verifying = True
+            try:
+                _require_checkpoint_worker()
+                if (
+                    self._state != "active"
+                    or self._disposal_uncertain
+                    or self._verification_uncertain
+                    or not self._locked
+                ):
+                    raise OSError(
+                        "Checkpoint directory is closed or belongs to another writer."
+                    )
+                if not _same_owner(self._owner, _owner()):
+                    raise OSError("Checkpoint directory belongs to another writer.")
+                if self._verification_uncertain:
+                    raise OSError("Checkpoint verification was interrupted.")
+                self._verify_candidate()
+                if self._verification_uncertain:
+                    raise OSError("Checkpoint verification was interrupted.")
+            finally:
+                self._verifying = False
 
     def _verify_candidate(self) -> None:
         # Once admitted, any failed verification remains fatal, even when
@@ -380,7 +412,7 @@ class _CheckpointDirectory:
         previous = self._verification_uncertain
         self._verification_uncertain = True
         yield
-        self._verification_uncertain = previous
+        self._verification_uncertain = previous or self._verification_reentered
 
     def _verify_entry_ancestors(self, ancestors: list[tuple[str, int]]) -> None:
         with self._checking_bindings():
@@ -452,6 +484,7 @@ class _CheckpointDirectory:
         _require_no_linux_acls(parent)
         name = "checkpoint-" + self._run_id
         if not self._resume:
+            _require_creation_permissions()
             os.mkdir(name, 0o700, dir_fd=parent)
             created = os.stat(name, dir_fd=parent, follow_symlinks=False)
             os.fsync(parent)
@@ -460,6 +493,8 @@ class _CheckpointDirectory:
             if not stat.S_ISDIR(created.st_mode):
                 raise NotADirectoryError("Checkpoint target is not a directory.")
             _require_owner_mode(created)
+            if not _effective_access(name, os.R_OK | os.W_OK | os.X_OK, dir_fd=parent):
+                raise PermissionError("Checkpoint directory is inaccessible.")
         self._verify_entry_ancestors(ancestors)
         directory = self._resources.pin(
             name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
