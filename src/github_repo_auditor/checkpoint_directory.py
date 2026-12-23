@@ -84,7 +84,15 @@ class _DirectoryResources:
         ):
             raise OSError("Checkpoint resource disposal is unconfirmed.")
 
-    def open(self, *args, **kwargs) -> int:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.dispose()
+        return False
+
+    def pin(self, *args, **kwargs) -> int:
+        """Transfer a descriptor to the owner until close or disposal."""
         # Register before entering the syscall. An interrupted acquisition
         # remains in the ledger even if the descriptor never reached Python.
         self._require_certain()
@@ -94,6 +102,15 @@ class _DirectoryResources:
         entry.fd = fd
         entry.state = "open"
         return fd
+
+    @contextmanager
+    def temporary(self, *args, **kwargs) -> Iterator[int]:
+        """Close a short-lived descriptor as soon as its scope ends."""
+        fd = self.pin(*args, **kwargs)
+        try:
+            yield fd
+        finally:
+            self.close(fd)
 
     def close(self, fd: int) -> None:
         if os.getpid() != self.pid:
@@ -135,21 +152,25 @@ class _DirectoryResources:
         fcntl.flock(fd, fcntl.LOCK_UN)
         self.handles.remove(entry)
 
-    def dispose(self) -> None:
-        if os.getpid() != self.pid:
-            return
-        failure = None
-        for entry in reversed(self.handles.copy()):
+    def _dispose_handles(self, entries: Iterator[_Resource]) -> None:
+        for entry in entries:
+            completed = False
             try:
                 if entry.state == "locked":
                     self.unlock(entry.fd)
                 elif entry.state == "open":
                     self.close(entry.fd)
-            except BaseException as error:
-                if failure is None:
-                    failure = error
-        if failure is not None:
-            raise failure
+                completed = True
+            finally:
+                # Even an interrupted release must leave the remaining
+                # resources a chance to dispose before the error propagates.
+                if not completed:
+                    self._dispose_handles(entries)
+
+    def dispose(self) -> None:
+        if os.getpid() != self.pid:
+            return
+        self._dispose_handles(reversed(self.handles.copy()))
         if self.handles:
             # Preserve an acquisition or verification exception. The
             # unfinished ledger still prevents the worker from returning.
@@ -168,17 +189,14 @@ def _verify_named_directory(
     if sys.platform == "linux":
         # A bind mount can expose the same inode through a different mount.
         # Inspect the currently named object as well as the pinned descriptor.
-        named_fd = resources.open(
+        with resources.temporary(
             name,
             getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW,
             dir_fd=parent,
-        )
-        try:
+        ) as named_fd:
             if not os.path.samestat(os.fstat(named_fd), os.fstat(fd)):
                 raise OSError("Checkpoint directory binding changed.")
             _same_mount(named_fd, fd)
-        finally:
-            resources.close(named_fd)
 
 
 def _verify_ancestors(
@@ -348,14 +366,13 @@ class _CheckpointDirectory:
             raise OSError("Cannot verify effective proc file access.")
         if not os.access(path, os.R_OK, **options):
             raise PermissionError("Cannot read checkpoint mount information.")
-        fd = self._resources.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-        try:
+        with self._resources.temporary(
+            path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        ) as fd:
             chunks = []
             while chunk := os.read(fd, 65536):
                 chunks.append(chunk)
             return b"".join(chunks)
-        finally:
-            self._resources.close(fd)
 
     def _require_linux_mount(self, fd: int, *, writable: bool = False) -> None:
         linux_publication_mount.require_linux_mount(
@@ -411,7 +428,7 @@ class _CheckpointDirectory:
                 raise NotADirectoryError("Checkpoint target is not a directory.")
             _require_owner_mode(created)
         self._verify_entry_ancestors(ancestors)
-        directory = self._resources.open(
+        directory = self._resources.pin(
             name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
         )
         if not os.path.samestat(created, os.fstat(directory)):
@@ -427,7 +444,7 @@ class _CheckpointDirectory:
 
     @contextmanager
     def _open(self):
-        try:
+        with self._resources:
             _require_checkpoint_worker()
             if sys.platform not in {"darwin", "linux"}:
                 raise OSError(
@@ -457,7 +474,7 @@ class _CheckpointDirectory:
                 access = os.O_RDONLY
                 if index < len(output.parts) - 1:
                     access = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
-                fd = self._resources.open(
+                fd = self._resources.pin(
                     name, access | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
                 )
                 ancestors.append((name, fd))
@@ -477,8 +494,6 @@ class _CheckpointDirectory:
                 self._locked = False
                 if os.getpid() == self._resources.pid:
                     _verify_ancestors(ancestors, self._resources)
-        finally:
-            self._resources.dispose()
 
     def __enter__(self):
         _require_checkpoint_worker()
@@ -604,18 +619,20 @@ def _forget_checkpoint_directory(directory: object) -> None:
         raise OSError("Checkpoint directory is not bound.")
 
 
-def _dispose_checkpoint_directories() -> None:
-    # Do not allocate a second registry of callbacks before closing resources.
-    # Retain the first failure until every held directory has been attempted.
-    failure = None
-    for directory in reversed(session._directories.values()):
+def _revoke_directories(directories: Iterator[_CheckpointDirectory]) -> None:
+    for directory in directories:
+        completed = False
         try:
             _CheckpointDirectory._revoke(directory)
-        except BaseException as exc:
-            if failure is None:
-                failure = exc
-    if failure is not None:
-        raise failure
+            completed = True
+        finally:
+            # Attempt the remaining directories before propagating a failure.
+            if not completed:
+                _revoke_directories(directories)
+
+
+def _dispose_checkpoint_directories() -> None:
+    _revoke_directories(reversed(session._directories.values()))
     session._directories.clear()
 
 
