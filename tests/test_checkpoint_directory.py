@@ -1341,6 +1341,8 @@ def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
         "authority-unknown-latched",
         "foreign-borrow",
         "foreign-caller",
+        "teardown-unsafe-census",
+        "teardown-census-unavailable",
         "ancestor-open",
         "ancestor-close",
     ],
@@ -1459,6 +1461,19 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                     pass
                 else:
                     raise AssertionError("lost authority was restored")
+            elif case.startswith("teardown-"):
+                d._open_checkpoint_directory(root, "one", resume=False).__enter__()
+                revoke = d._CheckpointDirectory._revoke
+                def observed_revoke(target, **kw):
+                    print("unsafe-cleanup", flush=True)
+                    return revoke(target, **kw)
+                d._CheckpointDirectory._revoke = observed_revoke
+                def census(monitor):
+                    if case == "teardown-census-unavailable":
+                        raise OSError("census unavailable")
+                    return False
+                d.session._only_expected_threads = census
+                print("teardown-armed", flush=True)
             elif case == "foreign-caller":
                 thread = d.session.threading.current_thread
                 d.session.threading.current_thread = lambda: d.session._monitor_thread
@@ -1740,6 +1755,16 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             finally:
                 os.close(fd)
+    elif case.startswith("teardown-"):
+        import fcntl
+
+        assert result.returncode == 74, result.stderr
+        assert result.stdout.splitlines() == ["teardown-armed"]
+        fd = os.open(tmp_path / "checkpoint-one", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
     elif case.startswith("mask-"):
         assert result.returncode == 74, result.stderr
         assert result.stdout.splitlines() == ["caught-mask-interruption"]
