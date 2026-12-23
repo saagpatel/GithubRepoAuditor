@@ -78,6 +78,50 @@ def test_mount_reader_rejects_missing_path_before_acquisition(tmp_path):
     assert not directory._resources.handles
 
 
+def test_deferred_cleanup_preserves_first_failure_without_recursion():
+    errors = directories._DeferredCleanupErrors()
+    first = KeyboardInterrupt("first")
+    attempts = []
+    for index in range(2000):
+        with errors:
+            attempts.append(index)
+            if index == 0:
+                raise first
+            raise OSError("later failure")
+    assert len(attempts) == 2000
+    with pytest.raises(KeyboardInterrupt) as raised:
+        errors.raise_first()
+    assert raised.value is first
+
+
+def test_resource_disposal_attempts_all_closes_after_multiple_failures(
+    tmp_path, monkeypatch
+):
+    resources = directories._DirectoryResources()
+    descriptors = [
+        resources.pin(tmp_path, os.O_RDONLY | os.O_DIRECTORY) for _ in range(3)
+    ]
+    close = os.close
+    attempts = []
+    first = InterruptedError("first close")
+
+    def failing_close(fd):
+        attempts.append(fd)
+        close(fd)
+        if fd == descriptors[-1]:
+            raise first
+        if fd == descriptors[-2]:
+            raise OSError("second close")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "close", failing_close)
+        with pytest.raises(InterruptedError) as raised:
+            resources.dispose()
+    assert raised.value is first
+    assert attempts == list(reversed(descriptors))
+    assert not resources.finished
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux mounts")
 @requires_supported_worker
 @pytest.mark.parametrize("mode", ["positive", "unsupported", "interrupted-close"])

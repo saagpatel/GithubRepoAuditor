@@ -70,6 +70,26 @@ class _Resource:
     fd: int = -1
 
 
+class _DeferredCleanupErrors:
+    """Attempt every release, then propagate the first failure."""
+
+    def __init__(self):
+        self.error = None
+        self.traceback = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_value is not None and self.error is None:
+            self.error, self.traceback = exc_value, traceback
+        return exc_value is not None
+
+    def raise_first(self) -> None:
+        if self.error is not None:
+            raise self.error.with_traceback(self.traceback)
+
+
 class _DirectoryResources:
     """Own every acquired handle and lock until its release is confirmed."""
 
@@ -122,6 +142,7 @@ class _DirectoryResources:
         )
         entry.state = "closing"
         os.close(fd)
+        entry.state = "closed"
         self.handles.remove(entry)
 
     def lock(self, fd: int) -> bool:
@@ -133,6 +154,7 @@ class _DirectoryResources:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            entry.state = "closed"
             self.handles.remove(entry)
             return False
         entry.state = "locked"
@@ -150,27 +172,20 @@ class _DirectoryResources:
         )
         entry.state = "unlocking"
         fcntl.flock(fd, fcntl.LOCK_UN)
+        entry.state = "closed"
         self.handles.remove(entry)
-
-    def _dispose_handles(self, entries: Iterator[_Resource]) -> None:
-        for entry in entries:
-            completed = False
-            try:
-                if entry.state == "locked":
-                    self.unlock(entry.fd)
-                elif entry.state == "open":
-                    self.close(entry.fd)
-                completed = True
-            finally:
-                # Even an interrupted release must leave the remaining
-                # resources a chance to dispose before the error propagates.
-                if not completed:
-                    self._dispose_handles(entries)
 
     def dispose(self) -> None:
         if os.getpid() != self.pid:
             return
-        self._dispose_handles(reversed(self.handles.copy()))
+        errors = _DeferredCleanupErrors()
+        for entry in reversed(self.handles.copy()):
+            with errors:
+                if entry.state == "locked":
+                    self.unlock(entry.fd)
+                elif entry.state == "open":
+                    self.close(entry.fd)
+        errors.raise_first()
         if self.handles:
             # Preserve an acquisition or verification exception. The
             # unfinished ledger still prevents the worker from returning.
@@ -619,20 +634,14 @@ def _forget_checkpoint_directory(directory: object) -> None:
         raise OSError("Checkpoint directory is not bound.")
 
 
-def _revoke_directories(directories: Iterator[_CheckpointDirectory]) -> None:
-    for directory in directories:
-        completed = False
-        try:
-            _CheckpointDirectory._revoke(directory)
-            completed = True
-        finally:
-            # Attempt the remaining directories before propagating a failure.
-            if not completed:
-                _revoke_directories(directories)
-
-
 def _dispose_checkpoint_directories() -> None:
-    _revoke_directories(reversed(session._directories.values()))
+    # Revocations must all be attempted even if one raises a control-flow
+    # exception. Re-raise the first failure after draining the live registry.
+    errors = _DeferredCleanupErrors()
+    for directory in reversed(session._directories.values()):
+        with errors:
+            _CheckpointDirectory._revoke(directory)
+    errors.raise_first()
     session._directories.clear()
 
 
