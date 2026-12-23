@@ -10,6 +10,8 @@ _parent_pid: int | None = None
 _monitor_thread: threading.Thread | None = None
 
 _directories: dict[int, object] = {}
+_borrow_claims: set[object] = set()
+_fatal_shutdown_started = False
 
 # The session grants access only while the trusted synchronous service runs.
 _active = False
@@ -17,7 +19,7 @@ _active = False
 
 def has_bound_directories() -> bool:
     """The worker needs only the pending-disposal state of this registry."""
-    return bool(_directories)
+    return bool(_directories or _borrow_claims)
 
 
 def _only_expected_threads(monitor: threading.Thread | None) -> bool:
@@ -56,4 +58,16 @@ def _require_checkpoint_worker() -> None:
         or not _monitor_thread.is_alive()
         or not _only_expected_threads(_monitor_thread)
     ):
+        # Authority is shared by every directory in this worker. A grant
+        # from any sibling remains usable until the process has stopped.
+        if (
+            _borrow_claims
+            and _worker_pid == os.getpid()
+            and not _fatal_shutdown_started
+        ):
+            from github_repo_auditor.checkpoint_directory import (
+                _fatal_checkpoint_shutdown,
+            )
+
+            _fatal_checkpoint_shutdown()
         raise OSError("Checkpoint directories require the isolated worker.")

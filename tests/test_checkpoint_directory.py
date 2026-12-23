@@ -1332,6 +1332,8 @@ def test_run_rename_detected_on_clean_exit(tmp_path, local_mount):
         "borrow-handoff-uncertain",
         "mask-read-interrupted",
         "mask-restore-interrupted",
+        "output-file",
+        "authority-loss-sibling",
         "ancestor-open",
         "ancestor-close",
     ],
@@ -1397,6 +1399,34 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
                     finally:
                         d._owner = owner
                     raise AssertionError("uncertain borrow returned to service")
+            elif case == "authority-loss-sibling":
+                first = d._open_checkpoint_directory(root, "one", resume=False).__enter__()
+                second = d._open_checkpoint_directory(root, "two", resume=False).__enter__()
+                close = d._CheckpointDirectory._close
+                def observed_close(target, *args):
+                    assert not d.session._active
+                    print("closing-" + target.run_id, flush=True)
+                    return close(target, *args)
+                d._CheckpointDirectory._close = observed_close
+                with first.borrow_fd():
+                    print("live", flush=True)
+                    d.session._parent_pid = -1
+                    try:
+                        second.verify()
+                    except OSError:
+                        raise AssertionError("authority failure returned to service")
+            elif case == "output-file":
+                target = root / "executable"
+                target.write_bytes(b"fixture")
+                target.chmod(0o700)
+                try:
+                    with d._open_checkpoint_directory(target, "one", resume=False):
+                        raise AssertionError("file output admitted")
+                except NotADirectoryError:
+                    pass
+                assert not d.session._directories
+                with d._open_checkpoint_directory(root, "one", resume=False) as directory:
+                    directory.verify()
             elif case in ("borrow-live-uncertain", "borrow-handoff-uncertain"):
                 with d._open_checkpoint_directory(root, "one", resume=False) as directory:
                     check = d._CheckpointDirectory._check_candidate
@@ -1611,6 +1641,19 @@ def test_directory_entry_and_disposal_contract(tmp_path, case):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(fd)
+    elif case == "authority-loss-sibling":
+        import fcntl
+
+        assert result.returncode == 74, result.stderr
+        assert result.stdout.splitlines() == ["live", "closing-two", "closing-one"]
+        for name in ("one", "two"):
+            fd = os.open(
+                tmp_path / ("checkpoint-" + name), os.O_RDONLY | os.O_DIRECTORY
+            )
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
     elif case.startswith("mask-"):
         assert result.returncode == 74, result.stderr
         assert result.stdout.splitlines() == ["caught-mask-interruption"]

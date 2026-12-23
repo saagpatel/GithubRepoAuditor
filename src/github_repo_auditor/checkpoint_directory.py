@@ -354,6 +354,7 @@ class _CheckpointDirectory:
         try:
             # Identity-only tickets are registered before validation and
             # retained through handoff and the entire borrowed lifetime.
+            session._borrow_claims.add(claim)
             self._borrow_claims.add(claim)
             with self._operation():
                 self.verify()
@@ -368,14 +369,15 @@ class _CheckpointDirectory:
                 yield self._descriptor
         finally:
             self._borrow_claims.discard(claim)
+            session._borrow_claims.discard(claim)
 
     def _fail_if_borrow_uncertain(self) -> None:
         # A raw descriptor cannot be revoked from a caller. The isolated
         # worker must stop if verification becomes uncertain while a grant
         # is pending or live, even if service code would catch the error.
         if (
-            self._borrow_claims
-            and session._active
+            session._borrow_claims
+            and not session._fatal_shutdown_started
             and session._worker_pid == os.getpid()
         ):
             _fatal_checkpoint_shutdown()
@@ -575,6 +577,8 @@ class _CheckpointDirectory:
                 raise ValueError(
                     "Checkpoint output directory must be canonical and unlinked."
                 )
+            if not stat.S_ISDIR(output.stat().st_mode):
+                raise NotADirectoryError("Checkpoint output is not a directory.")
             # Preflight avoids opening inaccessible paths. The pinned handles
             # establish authority and remain owned until disposal is confirmed.
             options = {}
@@ -766,6 +770,9 @@ def _fatal_checkpoint_shutdown() -> None:
     # independently confirmed resources. An in-flight or interrupted close
     # is never retried. Process exit releases anything still unconfirmed.
     try:
+        if session._fatal_shutdown_started:
+            os._exit(74)
+        session._fatal_shutdown_started = True
         session._active = False
         errors = _DeferredCleanupErrors()
         for directory in reversed(tuple(session._directories.values())):
