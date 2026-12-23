@@ -10,6 +10,7 @@ import sysconfig
 import textwrap
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -68,6 +69,114 @@ def test_mount_reader_retains_unconfirmed_disposal(tmp_path, monkeypatch):
     assert directory._resources.handles[0].state == "closing"
     with pytest.raises(OSError, match="unconfirmed"):
         directory._read_mount_proc(source)
+
+
+def test_mount_reader_rejects_missing_path_before_acquisition(tmp_path):
+    directory = directories._open_checkpoint_directory(tmp_path, "one", resume=False)
+    with pytest.raises(FileNotFoundError):
+        directory._read_mount_proc(tmp_path / "missing")
+    assert not directory._resources.handles
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux mounts")
+@requires_supported_worker
+@pytest.mark.parametrize("mode", ["positive", "unsupported", "interrupted-close"])
+def test_native_mount_reader_in_guarded_worker(tmp_path, mode):
+    import fcntl
+
+    # Some Linux CI filesystems are intentionally outside the supported
+    # policy. Preserve the skip and run this test on supported native storage.
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            linux_publication_mount.require_linux_mount(fd, writable=True)
+        except OSError as error:
+            pytest.skip(f"temporary filesystem lacks required mount evidence: {error}")
+    finally:
+        os.close(fd)
+
+    script = textwrap.dedent("""
+        import os, sys
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[1])
+        from github_repo_auditor import checkpoint_directory as d
+        from github_repo_auditor import checkpoint_worker as w
+        from github_repo_auditor import linux_publication_mount as mount
+        root, mode = Path(sys.argv[2]), sys.argv[3]
+        assert not hasattr(sys, "_is_gil_enabled") or sys._is_gil_enabled()
+        opened = set()
+        original_open, original_close = os.open, os.close
+        def observe_open(path, *args, **kwargs):
+            fd = original_open(path, *args, **kwargs)
+            if str(path).startswith("/proc/self/"):
+                opened.add(fd)
+            return fd
+        def interrupt_close(fd):
+            if fd in opened:
+                raise InterruptedError("simulated mount reader close interruption")
+            return original_close(fd)
+        def serve():
+            if mode == "interrupted-close":
+                os.open, os.close = observe_open, interrupt_close
+                try:
+                    with d._open_checkpoint_directory(root, "one", resume=False):
+                        raise AssertionError("interrupted reader admitted")
+                except OSError:
+                    assert opened
+                    print("caught", flush=True)
+                return
+            if mode == "unsupported":
+                check = mount._mount_is_local
+                mount._mount_is_local = lambda *args, **kwargs: False
+                try:
+                    with d._open_checkpoint_directory(root, "one", resume=False):
+                        raise AssertionError("unsupported mount admitted")
+                except OSError:
+                    assert not d.session._directories
+                finally:
+                    mount._mount_is_local = check
+            with d._open_checkpoint_directory(root, "one", resume=False) as directory:
+                directory.verify()
+            with d._open_checkpoint_directory(root, "one", resume=True) as directory:
+                directory.verify()
+            assert not d.session._directories
+        w._run_checkpoint_worker(serve, parent_pid=os.getppid())
+        print("returned", flush=True)
+    """)
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    result = subprocess.run(
+        [
+            sys.executable,
+            *_GIL_ARGS,
+            "-I",
+            "-B",
+            "-c",
+            script,
+            source,
+            str(tmp_path),
+            mode,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if mode == "interrupted-close":
+        assert result.returncode == 74, result.stderr
+        assert result.stdout.splitlines() == ["caught"]
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == ["returned"]
+    # The process has exited. Neither the parent nor run lock may remain.
+    for path in (tmp_path, tmp_path / "checkpoint-one"):
+        if not path.exists():
+            continue
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 @pytest.mark.parametrize(

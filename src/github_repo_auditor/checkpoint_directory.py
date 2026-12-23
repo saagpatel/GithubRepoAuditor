@@ -338,6 +338,16 @@ class _CheckpointDirectory:
     def _read_mount_proc(self, path: Path) -> bytes:
         # Acquisition and disposal belong to this directory even when the
         # mount validator raises or the service catches its exception.
+        # Reject ordinary unavailable proc files before entering the uncertain
+        # acquisition window. A subsequent open failure remains unconfirmed.
+        path.stat()
+        options = {}
+        if os.access in os.supports_effective_ids:
+            options["effective_ids"] = True
+        elif os.getuid() != os.geteuid() or os.getgid() != os.getegid():
+            raise OSError("Cannot verify effective proc file access.")
+        if not os.access(path, os.R_OK, **options):
+            raise PermissionError("Cannot read checkpoint mount information.")
         fd = self._resources.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
         try:
             chunks = []
