@@ -98,30 +98,34 @@ def test_foreign_cleanup_leaves_parent_resources_without_census(tmp_path, monkey
     resources = directories._DirectoryResources()
     fd = resources.pin(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     assert resources.lock(fd)
-    context = directories._owned_descriptor(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
-    temporary = context.__enter__()
     pid = os.getpid()
+    foreign_exit = False
 
     def unexpected_census(monitor):
         raise AssertionError("foreign cleanup must not inspect parent topology")
 
     try:
-        with monkeypatch.context() as patch:
-            patch.setattr(directories.session, "_worker_pid", pid)
-            patch.setattr(
+        with directories._owned_descriptor(
+            tmp_path, os.O_RDONLY | os.O_DIRECTORY
+        ) as temporary:
+            monkeypatch.setattr(directories.session, "_worker_pid", pid)
+            monkeypatch.setattr(
                 directories.session, "_only_expected_threads", unexpected_census
             )
-            patch.setattr(os, "getpid", lambda: pid + 1)
+            monkeypatch.setattr(os, "getpid", lambda: pid + 1)
+            foreign_exit = True
             resources.unlock(fd)
             resources.close(fd)
             resources.dispose()
-            context.__exit__(None, None, None)
+        monkeypatch.undo()
         os.fstat(fd)
         os.fstat(temporary)
         assert [entry.state for entry in resources.handles] == ["open", "locked"]
     finally:
+        monkeypatch.undo()
         resources.dispose()
-        os.close(temporary)
+        if foreign_exit:
+            os.close(temporary)
 
 
 def test_resource_disposal_attempts_all_closes_after_multiple_failures(

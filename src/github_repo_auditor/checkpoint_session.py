@@ -12,7 +12,16 @@ _monitor_thread: threading.Thread | None = None
 _directories: dict[int, object] = {}
 _borrow_claims: set[object] = set()
 _fatal_shutdown_started = False
-_authority_lost = False
+
+
+class _AuthorityState:
+    """A failed worker authority observation remains latched."""
+
+    def __init__(self):
+        self.lost = False
+
+
+_authority = _AuthorityState()
 
 # The session grants access only while the trusted synchronous service runs.
 _active = False
@@ -91,7 +100,6 @@ def _require_safe_checkpoint_cleanup() -> bool:
 
 
 def _require_checkpoint_worker() -> None:
-    global _authority_lost, _fatal_shutdown_started
     if _worker_pid is None:
         raise OSError("Checkpoint directories require the isolated worker.")
     disposition = "unknown"
@@ -100,7 +108,7 @@ def _require_checkpoint_worker() -> None:
             disposition = "foreign"
             raise OSError("Checkpoint directories require the isolated worker.")
         if (
-            _authority_lost
+            _authority.lost
             or not _active
             or _parent_pid != os.getppid()
             or _monitor_thread is None
@@ -112,7 +120,6 @@ def _require_checkpoint_worker() -> None:
             disposition = "lost"
             # An unexpected thread may be using worker resources. Do not
             # attempt Python cleanup concurrently with an unverified census.
-            _fatal_shutdown_started = True
             os._exit(74)
         if threading.current_thread() is not threading.main_thread():
             disposition = "foreign"
@@ -120,5 +127,5 @@ def _require_checkpoint_worker() -> None:
         disposition = "valid"
     finally:
         if disposition in ("lost", "unknown"):
-            _authority_lost = True
+            _authority.lost = True
             _fail_if_checkpoint_grants_uncertain()
