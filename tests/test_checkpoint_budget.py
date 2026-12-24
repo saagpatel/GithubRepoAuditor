@@ -243,3 +243,37 @@ def test_inconsistent_mapping_cardinality_rejected():
 
     with pytest.raises(ValueError, match="Inconsistent"):
         require_json_budget(Inconsistent(a=1, b=2))
+
+
+@pytest.mark.parametrize("as_key", [True, False])
+def test_scalar_subclass_uses_native_payload(monkeypatch, as_key):
+    from github_repo_auditor.checkpoint_budget import require_export_budget
+
+    class Label(str):
+        def __len__(self):
+            return 0
+
+        def __getitem__(self, key):
+            return ""
+
+    label = Label("é" * 5000)
+    value = {label: 1} if as_key else [label]
+    encoded = json.dumps(value, indent=2)
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", len(encoded))
+    require_export_budget(value)
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", 8192)
+    with pytest.raises(ValueError, match="byte limit"):
+        require_export_budget(value)
+
+
+def test_number_subclass_charged_before_conversion(monkeypatch):
+    class Negative(int):
+        def __lt__(self, other):
+            return False
+
+        def __abs__(self):
+            return 0
+
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", 4)
+    with pytest.raises(ValueError, match="integer"):
+        require_json_budget(Negative(-1000))

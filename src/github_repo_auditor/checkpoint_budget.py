@@ -38,10 +38,13 @@ def _measure(
         if not isinstance(text, str):
             raise ValueError("Checkpoint output requires string JSON keys")
         charge(2)
-        if (key or not cleaned) and len(text) > remaining:
+        # The JSON encoder sees the native scalar, independent of subclass
+        # overrides. Avoid copying a whole unadmitted string to coerce it.
+        length = str.__len__(text)
+        if (key or not cleaned) and length > remaining:
             raise ValueError("Checkpoint string exceeds the byte limit.")
-        for start in range(0, len(text), 4096):
-            chunk = text[start : start + 4096]
+        for start in range(0, length, 4096):
+            chunk = str.__getitem__(text, slice(start, start + 4096))
             if cleaned and not key:
                 chunk = clean_checkpoint_text(chunk)
             charge(len(json.dumps(chunk, ensure_ascii=True)) - 2)
@@ -58,12 +61,17 @@ def _measure(
         if isinstance(item, int) and not isinstance(item, bool):
             # Bound conversion even when Python's process-wide limit is off.
             digits = min(
-                4300, sys.get_int_max_str_digits() or 4300, remaining - int(item < 0)
+                4300,
+                sys.get_int_max_str_digits() or 4300,
+                remaining - int(int.__lt__(item, 0)),
             )
             if (
                 digits < 1
                 or int.bit_length(item) > 4 * digits
-                or (int.bit_length(item) > 3 * digits and abs(item) >= 10**digits)
+                or (
+                    int.bit_length(item) > 3 * digits
+                    and int.__abs__(item) >= 10**digits
+                )
             ):
                 raise ValueError("Checkpoint integer exceeds the byte limit.")
             charge(len(int.__repr__(item)))
