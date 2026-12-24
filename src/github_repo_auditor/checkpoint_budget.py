@@ -7,13 +7,14 @@ ordinary owned model values and must not change during preparation.
 
 from __future__ import annotations
 
+import copyreg
 import dataclasses
 import json
 import math
 import sys
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime
-from enum import Enum, IntEnum, StrEnum
+from enum import Enum
 from typing import Any
 
 from github_repo_auditor import checkpoint_codec
@@ -64,12 +65,21 @@ def _require_plain_value(value: Any) -> None:
         raise ValueError("Checkpoint output contains a non-JSON timestamp")
     if cls in _PLAIN_TYPES or (cls is Counter and not value):
         return
-    if (
-        isinstance(value, (IntEnum, StrEnum))
-        and cls.__deepcopy__ is Enum.__deepcopy__
-        and "__deepcopy__" not in vars(value)
-    ):
-        return
+    if isinstance(value, (str, int, float)):
+        # asdict delegates non-atomic scalar subclasses to deepcopy. Both
+        # per-instance methods and registered reducers can replace the value.
+        if cls in copyreg.dispatch_table or {
+            "__deepcopy__",
+            "__reduce__",
+            "__reduce_ex__",
+            "__getstate__",
+            "__setstate__",
+            "__getnewargs__",
+            "__getnewargs_ex__",
+        }.intersection(getattr(value, "__dict__", {})):
+            raise ValueError("Unsupported checkpoint value reconstruction.")
+        if isinstance(value, Enum) and cls.__deepcopy__ is Enum.__deepcopy__:
+            return
     if isinstance(value, tuple) and isinstance(getattr(cls, "_fields", None), tuple):
         # CPython 3.12–3.14 generate a direct tuple subclass with a factory
         # that calls tuple.__new__. A subclass can transform values even
@@ -97,6 +107,7 @@ def _measure(
     value: Any,
     *,
     model: bool = False,
+    native: bool = False,
     pretty: bool = False,
     cleaned: bool = False,
     capture: bool = False,
@@ -144,6 +155,10 @@ def _measure(
         )
         record = dataclasses.is_dataclass(item) and not isinstance(item, type)
         fields = None
+        # The native presentation sees strings, sequences and mappings
+        # as such even when the wire encoder sees dataclass fields.
+        if native and isinstance(item, (str, int, float, dict, list, tuple)):
+            record = False
         if as_dict and not record:
             _require_plain_value(item)
         # The raw graph is a model, not JSON. A numeric dataclass still
@@ -220,18 +235,30 @@ def _measure(
                     and isinstance(child, datetime)
                     and not dataclasses.is_dataclass(child)
                 ):
+                    if (
+                        type(child) is not datetime
+                        or datetime in copyreg.dispatch_table
+                    ):
+                        raise ValueError(
+                            "Unsupported checkpoint timestamp reconstruction."
+                        )
                     child = child.isoformat()
                 projected = visit(
                     child,
                     depth + 1,
-                    as_dict or (audit_row and key in ("metadata", "analyzer_results")),
+                    as_dict
+                    or (
+                        not native
+                        and audit_row
+                        and key in ("metadata", "analyzer_results")
+                    ),
                     audit_row and key == "metadata",
                 )
                 if capture:
-                    native = str.__str__(key)
-                    if native in result:
+                    native_key = str.__str__(key)
+                    if native_key in result:
                         raise ValueError("Duplicate checkpoint key.")
-                    result[native] = projected
+                    result[native_key] = projected
         else:
             if capture:
                 result = []
@@ -253,6 +280,10 @@ def _measure(
 
 def require_model_budget(value: Any) -> None:
     """Count all model fields, including repeated values, before to_dict."""
+    # Charge native sequences, including the audit and analyzer result
+    # collections, before retaining any entries. Charge dataclass fields
+    # independently, even for scalar and container subclasses.
+    _measure(value, model=True, native=True)
     _measure(value, model=True)
 
 

@@ -1054,3 +1054,132 @@ def test_replaced_analyzer_serializer_cannot_be_bypassed(report, monkeypatch):
     monkeypatch.setattr(AnalyzerResult, "to_dict", lambda _: {"count": 1})
     with pytest.raises(ValueError, match="serializer"):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_native_finding_text_and_recursive_json_remain_distinct(report):
+    from dataclasses import dataclass
+    from github_repo_auditor.models import AnalyzerResult
+
+    @dataclass(init=False)
+    class Finding(str):
+        evidence: str
+
+    finding = Finding("visible finding")
+    finding.evidence = "json evidence"
+    report.audits[0].analyzer_results = [AnalyzerResult("quality", 1, 1, [finding])]
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert b"visible finding" in outputs["audit-report-owner-2026-12-15.md"]
+    for name in ["raw_metadata.json", "audit-report-owner-2026-12-15.json"]:
+        assert json.loads(outputs[name])["audits"][0]["analyzer_results"][0][
+            "findings"
+        ] == [{"evidence": "json evidence"}]
+
+
+@pytest.mark.parametrize("field", ["audits", "analyzer_results"])
+def test_record_sequence_is_charged_before_retention(report, monkeypatch, field):
+    from dataclasses import dataclass
+    from github_repo_auditor.models import AnalyzerResult
+
+    @dataclass(init=False)
+    class Records(list):
+        def __iter__(self):
+            pytest.fail("copied sequence before admission")
+
+    audit = report.audits[0]
+    if field == "audits":
+        report.audits = Records([audit] * 20000)
+    else:
+        audit.analyzer_results = Records([AnalyzerResult("test", 1, 1, [])] * 20000)
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 10000
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize("hook", ["__deepcopy__", "__reduce_ex__", "copyreg"])
+def test_scalar_copy_policy_cannot_be_bypassed(report, hook, monkeypatch):
+    import copyreg
+    from github_repo_auditor.models import AnalyzerResult
+
+    class Detail(str):
+        pass
+
+    value = Detail("omitted detail")
+    if hook == "__deepcopy__":
+        value.__deepcopy__ = lambda memo: "summary"
+    elif hook == "__reduce_ex__":
+        value.__reduce_ex__ = lambda protocol: (str, ("summary",))
+    else:
+        monkeypatch.setitem(
+            copyreg.dispatch_table, Detail, lambda _: (str, ("summary",))
+        )
+    report.audits[0].analyzer_results = [
+        AnalyzerResult("test", 1, 1, [], {"text": value})
+    ]
+    assert "omitted detail" not in json.dumps(report.to_dict())
+    with pytest.raises(ValueError, match="reconstruction"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_serializer_identity_precedes_checkpoint_import(report, monkeypatch):
+    import runpy
+    from github_repo_auditor.models import AnalyzerResult
+
+    report.audits[0].analyzer_results = [
+        AnalyzerResult("test", 1, 1, [], {"omitted": "detail"})
+    ]
+    monkeypatch.setattr(AnalyzerResult, "to_dict", lambda _: {"count": 1})
+    fresh = runpy.run_path(checkpoint_outputs.__file__)
+    with pytest.raises(ValueError, match="serializer"):
+        fresh["prepare_checkpoint_outputs"](report)
+
+
+def test_repository_failure_mode_in_analyzer_details(report):
+    from github_repo_auditor.models import AnalyzerResult
+    from github_repo_auditor.portfolio_context_triage import FailureMode
+
+    report.audits[0].analyzer_results = [
+        AnalyzerResult("test", 1, 1, [], {"mode": FailureMode.README})
+    ]
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    expected = report.to_dict()
+    expected["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+    assert (
+        outputs["audit-report-owner-2026-12-15.json"]
+        == json.dumps(expected, indent=2).encode()
+    )
+
+
+def test_metadata_datetime_copy_override_is_not_bypassed(report):
+    class Redacted(datetime):
+        def __deepcopy__(self, memo):
+            return None
+
+    report.audits[0].metadata.created_at = Redacted(2021, 1, 1)
+    assert report.to_dict()["audits"][0]["metadata"]["created_at"] is None
+    with pytest.raises(ValueError, match="reconstruction"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_oversized_native_finding_is_charged_even_if_wire_is_small(report, monkeypatch):
+    from dataclasses import dataclass
+    from github_repo_auditor.models import AnalyzerResult
+
+    @dataclass(init=False)
+    class Finding(str):
+        pass
+
+    report.audits[0].analyzer_results = [
+        AnalyzerResult("test", 1, 1, [Finding("x" * 20000)])
+    ]
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 10000
+    )
+    monkeypatch.setattr(
+        checkpoint_outputs,
+        "_normalize_checkpoint_model",
+        lambda *_: pytest.fail("reached reconstruction"),
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)

@@ -10,7 +10,6 @@ import dataclasses
 import json
 import math
 import re
-from datetime import datetime
 from typing import Any
 
 from github_repo_auditor import checkpoint_codec
@@ -31,6 +30,8 @@ from github_repo_auditor.excel_export_runner_helpers import (
     _require_unique_workbook_repo_names,
 )
 from github_repo_auditor.models import (
+    _CHECKPOINT_LAYOUTS,
+    _CHECKPOINT_SERIALIZERS,
     AnalyzerResult,
     AuditReport,
     RepoAudit,
@@ -357,8 +358,9 @@ def _normalize_checked_value(value: Any) -> Any:
 def _normalize_checkpoint_model(report: AuditReport, wire: dict) -> AuditReport:
     """Render from admitted data, never reconstruct user-provided record types.
 
-    Preserve unrounded model scores and native dates for Markdown. The two
-    recursive asdict subtrees come from the already normalized wire view.
+    Keep presentation scalars, including finding strings, separate from
+    recursive JSON records. The renderer receives the admitted report
+    dictionary independently for all summaries and briefings.
     """
 
     def direct(item: Any) -> Any:
@@ -387,17 +389,15 @@ def _normalize_checkpoint_model(report: AuditReport, wire: dict) -> AuditReport:
 
     audits = []
     for audit, row in zip(report.audits, wire["audits"], strict=True):
-        metadata = dict(row["metadata"])
-        for key in ("created_at", "updated_at", "pushed_at"):
-            timestamp = getattr(audit.metadata, key)
-            if isinstance(timestamp, datetime):
-                metadata[key] = timestamp
         audits.append(
             rebuild(
                 audit,
-                metadata=RepoMetadata(**metadata),
+                metadata=rebuild(audit.metadata),
                 analyzer_results=[
-                    AnalyzerResult(**result) for result in row["analyzer_results"]
+                    rebuild(result, details=serialized["details"])
+                    for result, serialized in zip(
+                        audit.analyzer_results, row["analyzer_results"], strict=True
+                    )
                 ],
             )
         )
@@ -467,14 +467,6 @@ def _fingerprints(audits: list[dict]) -> dict[str, dict]:
     return fingerprints
 
 
-_MODEL_SERIALIZERS = (
-    AuditReport.to_dict,
-    RepoAudit.to_dict,
-    RepoMetadata.to_dict,
-    AnalyzerResult.to_dict,
-)
-
-
 def _require_serializer(item: Any, expected: type) -> None:
     if (
         type(item) is not expected
@@ -485,15 +477,28 @@ def _require_serializer(item: Any, expected: type) -> None:
 
 def _admit_report(report: AuditReport) -> AuditReport:
     """Keep one ordered set of trusted models for every subsequent pass."""
+    if any(
+        current is not original
+        for current, original in zip(
+            (AuditReport._serialized_fields, RepoAudit._serialized_fields),
+            _CHECKPOINT_LAYOUTS,
+            strict=True,
+        )
+    ):
+        raise ValueError("Unsupported checkpoint model serializer.")
     _require_serializer(report, AuditReport)
     require_model_budget(report)
     if report.reconciliation is not None:
         raise ValueError("Checkpoint report contains supplemental inputs")
+    if not isinstance(report.audits, (list, tuple)):
+        raise ValueError("Invalid checkpoint audit sequence.")
     audits = []
     for audit in report.audits:
         _require_serializer(audit, RepoAudit)
         _require_serializer(audit.metadata, RepoMetadata)
         results = audit.analyzer_results
+        if not isinstance(results, (list, tuple)):
+            raise ValueError("Invalid checkpoint analyzer sequence.")
         if type(results) is not list:
             results = [result for result in results]
             audit = dataclasses.replace(audit, analyzer_results=results)
@@ -539,12 +544,19 @@ def _checkpoint_views(report: AuditReport) -> tuple[dict, dict, list[dict]]:
         )
     for data in (full, raw):
         require_projection_budget(data)
-    if (
-        AuditReport.to_dict,
-        RepoAudit.to_dict,
-        RepoMetadata.to_dict,
-        AnalyzerResult.to_dict,
-    ) != _MODEL_SERIALIZERS:
+    if any(
+        current is not original
+        for current, original in zip(
+            (
+                AuditReport.to_dict,
+                RepoAudit.to_dict,
+                RepoMetadata.to_dict,
+                AnalyzerResult.to_dict,
+            ),
+            _CHECKPOINT_SERIALIZERS,
+            strict=True,
+        )
+    ):
         raise ValueError("Unsupported checkpoint model serializer.")
     # Detachment turns tuples into lists and subclasses into native scalars.
     # Validate the original types as well as the final serialized views.
@@ -609,6 +621,11 @@ def prepare_checkpoint_outputs(
 
     markdown = render_markdown_report(
         _normalize_checkpoint_model(report, report_data),
+        _serialized_report={
+            key: value
+            for key, value in report_data.items()
+            if key != "checkpoint_scope"
+        },
         diff_data=diff_data,
         risk_lookup=risk_lookup,
     )

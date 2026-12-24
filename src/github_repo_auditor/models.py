@@ -559,3 +559,13 @@ class AuditReport:
             if self.reconciliation
             else None,
         }
+
+
+# Bind at definition time, before an optional checkpoint consumer is imported.
+_CHECKPOINT_SERIALIZERS = (
+    AuditReport.to_dict,
+    RepoAudit.to_dict,
+    RepoMetadata.to_dict,
+    AnalyzerResult.to_dict,
+)
+_CHECKPOINT_LAYOUTS = (AuditReport._serialized_fields, RepoAudit._serialized_fields)
