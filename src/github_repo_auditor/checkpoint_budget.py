@@ -97,7 +97,7 @@ def _measure(
         if fields is not None:
             for field in fields:
                 string(field.name, key=True)
-                charge(1)
+                charge(2 if pretty else 1)
                 visit(getattr(item, field.name), depth + 1)
         elif kind is dict:
             for key, child in item.items():
@@ -133,3 +133,9 @@ def require_export_budget(value: Any) -> None:
     """Admit both forms before copying or scanning the unnormalized tree."""
     require_json_budget(value)
     _measure(value, pretty=True, cleaned=True)
+
+
+def require_projection_budget(value: Any) -> None:
+    """Price borrowed dataclass fields as the objects asdict will produce."""
+    _measure(value, model=True)
+    _measure(value, model=True, pretty=True, cleaned=True)

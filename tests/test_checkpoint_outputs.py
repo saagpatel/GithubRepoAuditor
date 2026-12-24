@@ -702,3 +702,50 @@ def test_oversized_derived_map_stops_before_scan(report, monkeypatch, producer):
     )
     with pytest.raises(ValueError, match="byte limit"):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_nested_analyzer_dataclass_preserves_ordinary_wire_format(report):
+    from dataclasses import dataclass
+    from github_repo_auditor.models import AnalyzerResult
+
+    @dataclass
+    class Detail:
+        text: str
+
+    detail = Detail("café")
+    report.audits[0].analyzer_results = [
+        AnalyzerResult("example", 0.5, 1.0, [], {"items": [detail, detail]})
+    ]
+    expected = report.to_dict()
+    expected["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+    actual = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert (
+        actual["audit-report-owner-2026-12-15.json"]
+        == json.dumps(expected, indent=2).encode()
+    )
+
+
+def test_aliases_stay_borrowed_until_indented_check(report, monkeypatch):
+    from github_repo_auditor.models import AnalyzerResult
+
+    item = AnalyzerResult("example", 0.5, 1.0, [], {})
+    repeated = [item] * 2000
+    report.audits[0].analyzer_results = repeated
+    original = checkpoint_outputs.require_projection_budget
+    seen = []
+
+    def guard(data):
+        assert data["audits"][0]["analyzer_results"] is repeated
+        seen.append(True)
+        original(data)
+
+    monkeypatch.setattr(checkpoint_outputs, "require_projection_budget", guard)
+    monkeypatch.setattr(
+        AnalyzerResult, "to_dict", lambda *_: pytest.fail("premature expansion")
+    )
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 240000
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert seen

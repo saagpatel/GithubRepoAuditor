@@ -126,7 +126,10 @@ class RepoAudit:
         )
 
     def _serialized_fields(
-        self, metadata: dict, results: list[dict], context_score: float
+        self,
+        metadata: dict | RepoMetadata,
+        results: list[dict] | list[AnalyzerResult],
+        context_score: float,
     ) -> dict:
         """Share the wire shape with the checkpoint sizing pass."""
         return {

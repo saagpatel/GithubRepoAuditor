@@ -10,7 +10,6 @@ import dataclasses
 import json
 import math
 import re
-from datetime import datetime
 from typing import Any
 
 from github_repo_auditor import checkpoint_codec
@@ -18,6 +17,7 @@ from github_repo_auditor.checkpoint_budget import (
     require_export_budget,
     require_json_budget,
     require_model_budget,
+    require_projection_budget,
     require_indented_json_budget,
 )
 from github_repo_auditor.checkpoint_privacy import (
@@ -431,24 +431,14 @@ def _checkpoint_views(report: AuditReport) -> tuple[dict, dict]:
     if report.reconciliation is not None:
         raise ValueError("Checkpoint report contains supplemental inputs")
 
-    def shallow(item: Any) -> dict:
-        return {
-            field.name: getattr(item, field.name) for field in dataclasses.fields(item)
-        }
-
-    rows = []
-    for audit in report.audits:
-        metadata = shallow(audit.metadata)
-        for name in ("created_at", "updated_at", "pushed_at"):
-            if isinstance(metadata[name], datetime):
-                metadata[name] = metadata[name].isoformat()
-        # Every finite score is a float. Start with a shortest possible
-        # encoding to reject structural overflows before computing scores.
-        rows.append(
-            audit._serialized_fields(
-                metadata, [shallow(result) for result in audit.analyzer_results], 0.0
-            )
-        )
+    # Preserve aliases while projecting. Each occurrence still contributes
+    # its full wire cost, including the new score and the report's summary.
+    unique = {id(audit): audit for audit in report.audits}
+    by_id = {
+        key: audit._serialized_fields(audit.metadata, audit.analyzer_results, 0.0)
+        for key, audit in unique.items()
+    }
+    rows = [by_id[id(audit)] for audit in report.audits]
     full = report._serialized_fields(rows)
     raw = raw_metadata_data(dataclasses.replace(report, audits=[]))
     raw["audits"] = rows
@@ -456,9 +446,18 @@ def _checkpoint_views(report: AuditReport) -> tuple[dict, dict]:
         if "checkpoint_scope" in data:
             raise ValueError("Checkpoint report already has a scope label")
         data["checkpoint_scope"] = _checkpoint_scope()
-        require_export_budget(data)
-    for row, audit in zip(rows, report.audits, strict=True):
-        row["context_quality_score"] = round(context_quality_score_for_audit(audit), 3)
+        require_projection_budget(data)
+    # A finite float needs at least as many bytes as 0.0. Recheck the
+    # exact score after this lower-bound pass, before copying nested values.
+    for key, audit in unique.items():
+        by_id[key]["context_quality_score"] = round(
+            context_quality_score_for_audit(audit), 3
+        )
+    for data in (full, raw):
+        require_projection_budget(data)
+    for key, audit in unique.items():
+        by_id[key]["metadata"] = audit.metadata.to_dict()
+        by_id[key]["analyzer_results"] = [r.to_dict() for r in audit.analyzer_results]
     for data in (full, raw):
         require_export_budget(data)
     return full, raw
