@@ -12,7 +12,11 @@ from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
 
-from github_repo_auditor.analyst_views import build_analyst_context
+from github_repo_auditor.html_collection_view import (
+    ambiguous_html_name,
+    html_collection_view,
+    html_identity_label,
+)
 from github_repo_auditor.report_enrichment import (
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
@@ -160,12 +164,18 @@ def _render_html(
     date = report_data.get("generated_at", "")[:10]
     repos_audited = report_data.get("repos_audited", 0)
     grade = report_data.get("portfolio_grade", "F")
-    analyst_context = build_analyst_context(
-        report_data,
-        profile_name=portfolio_profile,
-        collection_name=collection,
+    analyst_context, unavailable, unsafe_anchors = html_collection_view(
+        report_data, portfolio_profile, collection
     )
     collection_names = sorted(report_data.get("collections", {}).keys())
+    history_names = _html_history_names(report_data, unsafe_anchors)
+    html_diff = _html_diff(diff_data, history_names)
+    html_history = _html_history(score_history, history_names)
+    html_report = {
+        **report_data,
+        "score_history": _html_history(report_data.get("score_history"), history_names)
+        or {},
+    }
 
     # Prepare minimal data payload for JS
     js_data = {
@@ -179,9 +189,11 @@ def _render_html(
         "selected_collection": analyst_context["collection_name"],
         "profile_leaders": analyst_context["profile_leaderboard"].get("leaders", []),
         "collection_names": collection_names,
+        "unavailable_collections": sorted(unavailable),
+        "collection_membership_available": not analyst_context["selection_unavailable"],
         "audits": [
             {
-                "name": entry["name"],
+                "name": _html_display_name(entry, unsafe_anchors),
                 "grade": a.get("grade", "F"),
                 "scored_dimensions": a.get("scored_dimensions", []),
                 "scored_weight_sum": a.get("scored_weight_sum", 0),
@@ -213,11 +225,12 @@ def _render_html(
         "</head>",
         "<body>",
         _header_section(username, date, repos_audited, grade),
+        "<p>Portfolio sections describe the full report. The collection selector filters the repository table only. Leaders, scenarios and chart reflect the generated view. Repository history requires a verified owner identity.</p>",
         _kpi_section(report_data),
-        _risk_posture_section(risk_posture or {}),
+        _risk_posture_section(_html_risk_posture(risk_posture or {}, unsafe_anchors)),
         _preflight_section(report_data),
         _operator_section(report_data),
-        _weekly_review_pack_section(report_data, diff_data),
+        _weekly_review_pack_section(html_report, html_diff, unsafe_anchors),
         _top_attention_section(report_data),
         _analyst_summary_section(analyst_context),
         _lens_summary_section(report_data),
@@ -226,12 +239,18 @@ def _render_html(
         '<canvas id="scatter" width="800" height="500"></canvas>',
         '<div id="tooltip" class="tooltip"></div>',
         "</div>",
-        _repo_table(analyst_context, score_history, risk_lookup),
-        _repo_drilldown_section(report_data, diff_data),
+        "<p>Some repository details and history are unavailable because repository names are ambiguous.</p>"
+        if unsafe_anchors
+        else "",
+        _repo_table(analyst_context, html_history, risk_lookup, unsafe_anchors),
+        _unattributed_score_history(report_data, score_history),
+        _repo_drilldown_section(html_report, html_diff, unsafe_anchors),
         _portfolio_trends_section(trend_data or []),
-        _run_changes_section(report_data, diff_data),
-        _compare_section(diff_data),
-        _scenario_section(analyst_context),
+        _run_changes_section(report_data, html_diff),
+        _compare_section(html_diff),
+        _scenario_section(analyst_context)
+        if not analyst_context["selection_unavailable"]
+        else "<p>Scenario preview unavailable for this collection.</p>",
         _governance_section(report_data),
         _campaign_section(report_data),
         _writeback_results_section(report_data),
@@ -286,6 +305,122 @@ def _kpi_section(data: dict) -> str:
       <div class="kpi-card"><div class="kpi-label">Functional</div><div class="kpi-value" style="color:#1565C0">{functional}</div></div>
       <div class="kpi-card"><div class="kpi-label">Needs Work</div><div class="kpi-value" style="color:#C2410C">{needs_work}</div></div>
     </div>"""
+
+
+def _html_display_name(entry: dict, unsafe_anchors: set[str]) -> str:
+    name = entry["name"]
+    if not ambiguous_html_name(name, unsafe_anchors):
+        return name
+    return html_identity_label(entry["audit"].get("metadata") or {})
+
+
+def _html_risk_posture(posture: dict, unsafe_anchors: set[str]) -> dict:
+    return (
+        {
+            **posture,
+            "top_elevated": [
+                item
+                for item in posture.get("top_elevated", [])
+                if not ambiguous_html_name(item.get("repo", ""), unsafe_anchors)
+            ],
+        }
+        if posture
+        else {}
+    )
+
+
+def _html_history_names(report: dict, unsafe_anchors: set[str]) -> dict[str, str]:
+    """Map verified full identities to unique current names for HTML history."""
+    names = {}
+    for audit in report.get("audits", []):
+        metadata = audit.get("metadata") or {}
+        name = metadata.get("name") or ""
+        full_name = html_identity_label(metadata)
+        if (
+            name
+            and not ambiguous_html_name(name, unsafe_anchors)
+            and full_name != "Identity unavailable"
+        ):
+            names[full_name.casefold()] = name
+    return names
+
+
+def _html_history(history: dict | None, names: dict[str, str]) -> dict:
+    # The ordinary history loader supplies short names only. Those keys cannot
+    # establish that a previous run belongs to the current owner.
+    return {
+        names[key.casefold()]: values
+        for key, values in (history or {}).items()
+        if isinstance(key, str) and key.casefold() in names
+    }
+
+
+def _unattributed_score_history(report: dict, history: dict | None) -> str:
+    """Show legacy score buckets without assigning their values to an owner or run."""
+    current_names = {
+        (audit.get("metadata") or {}).get("name")
+        for audit in report.get("audits", [])
+        if isinstance((audit.get("metadata") or {}).get("name"), str)
+    }
+    rows = []
+    for key, values in (history or {}).items():
+        if key not in current_names or not isinstance(values, list):
+            continue
+        scores = [f"{value:.3f}" for value in values if isinstance(value, (int, float))]
+        if scores:
+            rows.append(
+                f"<tr><td>{escape(key)}</td><td>{escape(', '.join(scores))}</td></tr>"
+            )
+    if not rows:
+        return ""
+    return f"""
+    <div class="section">
+      <h2>Unattributed score history</h2>
+      <p>Values are in recorded order under the report's short-name key. A bucket may
+      combine owners or multiple entries from one run. Owner continuity is unavailable.</p>
+      <table class="compact-table"><thead><tr><th>Report key</th><th>Recorded values</th></tr></thead>
+      <tbody>{"".join(rows)}</tbody></table>
+    </div>"""
+
+
+def _html_diff(diff: dict | None, names: dict[str, str]) -> dict | None:
+    if not diff:
+        return diff
+    result = {**diff}
+    for section in ("repo_changes", "tier_changes", "score_changes"):
+        if section not in diff:
+            continue
+        rows = []
+        unattributed = []
+        for item in diff[section]:
+            full_name = (
+                item.get("full_name")
+                or item.get("repo_full_name")
+                or item.get("name")
+                or item.get("repo")
+                or ""
+            )
+            name = (
+                names.get(full_name.casefold()) if isinstance(full_name, str) else None
+            )
+            supplied_name = item.get("name") or item.get("repo")
+            if name and (
+                not supplied_name
+                or (
+                    isinstance(supplied_name, str)
+                    and supplied_name.casefold()
+                    in {name.casefold(), full_name.casefold()}
+                )
+            ):
+                rows.append({**item, "name": name})
+            elif section == "repo_changes" and isinstance(supplied_name, str):
+                unattributed.append({"name": supplied_name, "delta": item.get("delta")})
+        if unattributed:
+            result["html_unattributed_changes"] = unattributed
+        result[section] = rows
+        if len(rows) != len(diff[section]):
+            result["html_history_unavailable"] = True
+    return result
 
 
 def _risk_posture_section(risk_posture: dict) -> str:
@@ -723,7 +858,9 @@ def _operator_focus_blocks(weekly_pack: dict) -> str:
     return "".join(blocks)
 
 
-def _weekly_review_pack_section(report_data: dict, diff_data: dict | None) -> str:
+def _weekly_review_pack_section(
+    report_data: dict, diff_data: dict | None, unsafe_anchors: set[str] | None = None
+) -> str:
     weekly_pack = build_weekly_review_pack(report_data, diff_data)
     story_blocks = _weekly_story_blocks(weekly_pack)
     operator_focus_blocks = _operator_focus_blocks(weekly_pack)
@@ -759,7 +896,17 @@ def _weekly_review_pack_section(report_data: dict, diff_data: dict | None) -> st
         )
 
     repo_cards = []
+    verified_changes = {
+        item.get("name") for item in (diff_data or {}).get("repo_changes", [])
+    }
     for briefing in weekly_pack.get("repo_briefings", [])[:3]:
+        if briefing.get("repo") not in verified_changes:
+            briefing = {
+                **briefing,
+                "what_changed_line": "Owner-bound history unavailable.",
+            }
+        if ambiguous_html_name(briefing.get("repo", ""), unsafe_anchors or set()):
+            continue
         repo_cards.append(
             f"""
             <div class="panel">
@@ -863,7 +1010,7 @@ def _analyst_summary_section(context: dict) -> str:
             f"<td>{escape(entry['tier'])}</td></tr>"
         )
     collection_bits = [
-        f"<span class='pill'>{escape(item['name'])}: {item['count']}</span>"
+        f"<span class='pill'>{escape(item['name'])}: {item['count'] if item['count'] is not None else 'Unavailable'}</span>"
         for item in context["collection_summary"]
     ]
     return f"""
@@ -877,10 +1024,8 @@ def _analyst_summary_section(context: dict) -> str:
         </div>
         <div class="panel">
           <h3>Profile Leaders</h3>
-          <table class="compact-table">
-            <thead><tr><th>Repo</th><th>Profile Score</th><th>Tier</th></tr></thead>
-            <tbody>{"".join(rows)}</tbody>
-          </table>
+          <p>Collection scope reflects the generated view.</p>
+          {"<p>Collection membership unavailable.</p>" if context["selection_unavailable"] else f'<table class="compact-table"><thead><tr><th>Repo</th><th>Profile Score</th><th>Tier</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'}
         </div>
       </div>
     </div>"""
@@ -945,7 +1090,9 @@ def _repo_table(
     analyst_context: dict,
     score_history: dict[str, list[float]] | None = None,
     risk_lookup: dict[str, dict[str, str]] | None = None,
+    unsafe_anchors: set[str] | None = None,
 ) -> str:
+    unsafe_anchors = unsafe_anchors or set()
     rows = []
     for entry in analyst_context["ranked_audits"]:
         a = entry["audit"]
@@ -965,12 +1112,13 @@ def _repo_table(
         gc = GRADE_COLORS_CSS.get(grade_letter, "#6B7280")
         tc = TIER_COLORS_CSS.get(tier, "#6B7280")
 
+        unsafe = ambiguous_html_name(name, unsafe_anchors)
         spark = ""
-        if score_history:
+        if score_history and not unsafe:
             scores = score_history.get(name, [])
             spark = render_sparkline(scores)
 
-        safe_name = escape(name)
+        safe_name = escape(_html_display_name(entry, unsafe_anchors))
         safe_lang = escape(lang)
         safe_desc = escape(desc)
         safe_tier = escape(tier)
@@ -990,8 +1138,14 @@ def _repo_table(
         repo_anchor = build_repo_briefing(a, {"audits": [a]}, None).get(
             "anchor", f"repo-{escape(name.lower(), quote=True)}"
         )
-        link = f'<a href="#{escape(repo_anchor, quote=True)}">{safe_name}</a>'
-        risk_tier = (risk_lookup or {}).get(name, {}).get("risk_tier", "")
+        link = (
+            safe_name
+            if unsafe
+            else f'<a href="#{escape(repo_anchor, quote=True)}">{safe_name}</a>'
+        )
+        risk_tier = (
+            "" if unsafe else (risk_lookup or {}).get(name, {}).get("risk_tier", "")
+        )
         risk_color = {
             "elevated": "#dc2626",
             "moderate": "#d97706",
@@ -1007,8 +1161,8 @@ def _repo_table(
             f'<tr data-tier="{escape(tier, quote=True)}" '
             f'data-risk="{escape(risk_tier, quote=True)}" '
             f'data-grade="{escape(grade_letter, quote=True)}" '
-            f'data-name="{escape(name, quote=True)}" '
-            f'data-collections="{escape(collections.lower(), quote=True)}" '
+            f'data-name="{escape(_html_display_name(entry, unsafe_anchors), quote=True)}" '
+            f'data-collections="{escape(json.dumps(entry["collections"]), quote=True)}" '
             f'data-overall="{score:.3f}" '
             f'data-profile="{profile_score:.3f}">'
             f"<td>{link}</td>"
@@ -1028,13 +1182,33 @@ def _repo_table(
             f"</tr>"
         )
 
-    collection_options = ['<option value="all">All Collections</option>']
+    all_label = (
+        "All rows in this view"
+        if analyst_context["collection_name"]
+        else "All Collections"
+    )
+    initial_unavailable = str(analyst_context["selection_unavailable"]).lower()
+    collection_options = [
+        f'<option value="all" data-unavailable="{initial_unavailable}">{all_label}</option>'
+    ]
     for item in analyst_context["collection_summary"]:
         selected = (
             " selected" if analyst_context["collection_name"] == item["name"] else ""
         )
+        unavailable = item["name"] in analyst_context["unavailable_collections"]
+        disabled = (
+            " disabled" if analyst_context["collection_name"] and not selected else ""
+        )
         collection_options.append(
-            f'<option value="{escape(item["name"], quote=True)}"{selected}>{escape(item["name"])}</option>'
+            f'<option value="{escape(item["name"], quote=True)}" data-unavailable="{str(unavailable).lower()}"{selected}{disabled}>{escape(item["name"])}</option>'
+        )
+    if analyst_context["selection_unavailable"] and not any(
+        item["name"] == analyst_context["collection_name"]
+        for item in analyst_context["collection_summary"]
+    ):
+        selected_name = escape(analyst_context["collection_name"], quote=True)
+        collection_options.append(
+            f'<option value="{selected_name}" data-unavailable="true" selected>{selected_name}</option>'
         )
 
     return f"""
@@ -1064,6 +1238,7 @@ def _repo_table(
         </select>
         <input id="search" type="text" placeholder="Search repos..." oninput="filterTable()">
       </div>
+      <p id="collection-availability" role="status"{"" if analyst_context["selection_unavailable"] else " hidden"}>Collection membership unavailable. One or more declarations could not be assigned to a unique audited owner.</p>
       <table id="repo-table">
         <thead><tr>
           <th>Repo</th><th>Profile</th><th>Grade</th><th>Score</th><th>Interest</th>
@@ -1074,7 +1249,9 @@ def _repo_table(
     </div>"""
 
 
-def _repo_drilldown_section(report_data: dict, diff_data: dict | None) -> str:
+def _repo_drilldown_section(
+    report_data: dict, diff_data: dict | None, unsafe_anchors: set[str] | None = None
+) -> str:
     audits = sorted(
         report_data.get("audits", []) or [],
         key=lambda audit: audit.get("overall_score", 0.0),
@@ -1082,10 +1259,21 @@ def _repo_drilldown_section(report_data: dict, diff_data: dict | None) -> str:
     )
     cards = []
     for audit in audits:
+        name = (audit.get("metadata") or {}).get("name", "")
+        if ambiguous_html_name(name, unsafe_anchors or set()):
+            continue
         briefing = build_repo_briefing(audit, report_data, diff_data)
         current_state = briefing.get("current_state", {})
         why = briefing.get("why_this_repo_looks_this_way", {})
         changed = briefing.get("what_changed", {})
+        if name not in {
+            item.get("name") for item in (diff_data or {}).get("repo_changes", [])
+        }:
+            changed = {
+                **changed,
+                "last_movement": "Owner-bound history unavailable.",
+                "recent_change_summary": "",
+            }
         next_steps = briefing.get("what_to_do_next", {})
         cards.append(
             f"""
@@ -1160,7 +1348,7 @@ def _run_changes_section(report_data: dict, diff_data: dict | None) -> str:
         <div class="panel">
           <table class="compact-table">
             <thead><tr><th>Repo</th><th>Delta</th><th>Tier Change</th></tr></thead>
-            <tbody>{"".join(detail_rows) or f"<tr><td colspan='3'>{escape(no_baseline_summary())}</td></tr>"}</tbody>
+            <tbody>{"".join(detail_rows) or f"<tr><td colspan='3'>{escape('Owner-bound history unavailable.' if (diff_data or {}).get('html_history_unavailable') else no_baseline_summary())}</td></tr>"}</tbody>
           </table>
         </div>
       </div>
@@ -1183,6 +1371,21 @@ def _compare_section(diff_data: dict | None) -> str:
             f"<td class='num'>{change.get('delta', 0):+.3f}</td>"
             f"<td>{escape(change.get('old_tier', '—'))} → {escape(change.get('new_tier', '—'))}</td></tr>"
         )
+    unattributed_rows = []
+    for change in diff_data.get("html_unattributed_changes", [])[:8]:
+        delta = change.get("delta")
+        if isinstance(delta, (int, float)):
+            unattributed_rows.append(
+                f"<tr><td>{escape(change['name'])}</td><td class='num'>{delta:+.3f}</td></tr>"
+            )
+    unattributed = (
+        "<div class='panel'><h3>Unattributed report comparisons</h3>"
+        "<p>These reported short-name differences do not establish owner continuity.</p>"
+        "<table class='compact-table'><thead><tr><th>Report name</th><th>Reported difference</th></tr></thead>"
+        f"<tbody>{''.join(unattributed_rows)}</tbody></table></div>"
+        if unattributed_rows
+        else ""
+    )
     return f"""
     <div class="section">
       <h2>Compare</h2>
@@ -1198,10 +1401,11 @@ def _compare_section(diff_data: dict | None) -> str:
           <h3>Top Movers</h3>
           <table class="compact-table">
             <thead><tr><th>Repo</th><th>Score Delta</th><th>Tier</th></tr></thead>
-            <tbody>{"".join(mover_rows) or "<tr><td colspan='3'>No significant changes</td></tr>"}</tbody>
+            <tbody>{"".join(mover_rows) or ("<tr><td colspan='3'>Owner-bound history unavailable.</td></tr>" if diff_data.get("html_history_unavailable") else "<tr><td colspan='3'>No significant changes</td></tr>")}</tbody>
           </table>
         </div>
       </div>
+      {unattributed}
     </div>"""
 
 
@@ -1747,12 +1951,16 @@ def _js() -> str:
     function filterTable() {
       const tier = document.getElementById('filter-tier').value;
       const grade = document.getElementById('filter-grade').value;
-      const collection = document.getElementById('filter-collection').value;
+      const selector = document.getElementById('filter-collection');
+      const collection = selector.value;
+      const allCollections = selector.selectedIndex === 0;
+      const unavailable = selector.selectedOptions[0].dataset.unavailable === 'true';
+      document.getElementById('collection-availability').hidden = !unavailable;
       const search = document.getElementById('search').value.toLowerCase();
       document.querySelectorAll('#repo-table tbody tr').forEach(row => {
-        const show = (tier === 'all' || row.dataset.tier === tier)
+        const show = !unavailable && (tier === 'all' || row.dataset.tier === tier)
           && (grade === 'all' || row.dataset.grade === grade)
-          && (collection === 'all' || row.dataset.collections.includes(collection.toLowerCase()))
+          && (allCollections || JSON.parse(row.dataset.collections).includes(collection))
           && row.dataset.name.toLowerCase().includes(search);
         row.style.display = show ? '' : 'none';
       });
