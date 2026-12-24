@@ -857,3 +857,31 @@ def test_nested_timestamp_is_not_a_metadata_timestamp(report):
     ]
     with pytest.raises(ValueError, match="non-JSON"):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_asdict_mapping_reconstruction_cannot_change_values_silently(report):
+    from collections import Counter, OrderedDict, defaultdict
+    from github_repo_auditor.models import AnalyzerResult
+
+    class Plain(dict):
+        pass
+
+    class IncrementingMap(dict):
+        def __init__(self, items):
+            super().__init__((key, value + 1) for key, value in items)
+
+    result = AnalyzerResult("example", 0.5, 1.0, [], {})
+    report.audits[0].analyzer_results = [result]
+    for mapping in (Plain(z=2), OrderedDict(z=2), defaultdict(int, z=2)):
+        result.details = {"counts": mapping}
+        expected = report.to_dict()
+        expected["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+        actual = checkpoint_outputs.prepare_checkpoint_outputs(report)
+        assert (
+            actual["audit-report-owner-2026-12-15.json"]
+            == json.dumps(expected, indent=2).encode()
+        )
+    for mapping in (Counter(z=2), IncrementingMap([("z", 1)])):
+        result.details = {"counts": mapping}
+        with pytest.raises(ValueError, match="reconstruction"):
+            checkpoint_outputs.prepare_checkpoint_outputs(report)

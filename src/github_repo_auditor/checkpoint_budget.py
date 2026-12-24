@@ -11,6 +11,7 @@ import dataclasses
 import json
 import math
 import sys
+from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime
 from typing import Any
 
@@ -21,6 +22,27 @@ from github_repo_auditor.models import RepoAudit
 
 class AuditProjection(dict):
     """A borrowed audit row. Only its metadata and analyzer results use asdict."""
+
+
+def _require_transparent_container(value: Any) -> None:
+    """asdict reconstructs containers. Never silently skip a transformation.
+
+    Ordinary JSON fields do not reconstruct their inputs. In the two asdict
+    subtrees accept built-in reconstruction and plain subclasses. A nonempty
+    Counter would turn (key, value) pairs into non-string keys. Custom
+    constructors can change data or expand it before it can be measured.
+    """
+    cls = type(value)
+    if cls in (dict, list, tuple, OrderedDict, defaultdict):
+        return
+    if cls is Counter and not value:
+        return
+    for base in (OrderedDict, defaultdict, dict, list, tuple):
+        if isinstance(value, base):
+            if cls.__init__ is base.__init__ and cls.__new__ is base.__new__:
+                return
+            break
+    raise ValueError("Unsupported checkpoint container reconstruction.")
 
 
 def _measure(
@@ -111,6 +133,8 @@ def _measure(
         elif not isinstance(item, (dict, list, tuple)):
             raise ValueError("Checkpoint output contains a non-JSON value")
 
+        if as_dict and fields is None:
+            _require_transparent_container(item)
         marker = id(item)
         if marker in active:
             raise ValueError("Cyclic checkpoint input.")
