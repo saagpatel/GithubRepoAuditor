@@ -749,3 +749,47 @@ def test_aliases_stay_borrowed_until_indented_check(report, monkeypatch):
     with pytest.raises(ValueError, match="byte limit"):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
     assert seen
+
+
+def test_pcc_only_overflow_stops_before_model_conversion(report, monkeypatch):
+    from github_repo_auditor.models import AnalyzerResult
+
+    audit = report.audits[0]
+    audit.completeness_tier = "x" * 12000
+    audit.analyzer_results = [AnalyzerResult("example", 0.5, 1.0, [], {})]
+    limit = 20000
+    for view in (report.to_dict(), reporter.raw_metadata_data(report)):
+        view["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+        assert len(json.dumps(view, indent=2)) <= limit
+    assert len(json.dumps(reporter.pcc_export_data(report), indent=2)) > limit
+
+    def forbidden(*args):
+        pytest.fail("copied data before checking the PCC export")
+
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", limit
+    )
+    monkeypatch.setattr(RepoMetadata, "to_dict", forbidden)
+    monkeypatch.setattr(AnalyzerResult, "to_dict", forbidden)
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_preserve_standard_mapping_order_on_publication(report):
+    from collections import Counter, OrderedDict, defaultdict
+
+    report.baseline_context = OrderedDict(
+        [
+            ("z", OrderedDict([("last", "🌿"), ("first", "é")])),
+            ("a", defaultdict(int, {"n": 2})),
+            ("counts", Counter({"test": 1})),
+        ]
+    )
+    expected = report.to_dict()
+    expected["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert len(outputs) == 7
+    assert (
+        outputs["audit-report-owner-2026-12-15.json"]
+        == json.dumps(expected, indent=2).encode()
+    )

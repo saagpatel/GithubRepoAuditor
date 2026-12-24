@@ -11,11 +11,15 @@ import dataclasses
 import json
 import math
 import sys
+from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime
 from typing import Any
 
 from github_repo_auditor import checkpoint_codec
 from github_repo_auditor.checkpoint_privacy import clean_checkpoint_text
+
+
+_MAPPINGS = (dict, OrderedDict, defaultdict, Counter)
 
 
 def _measure(
@@ -78,7 +82,7 @@ def _measure(
         fields = None
         if model and dataclasses.is_dataclass(item) and not isinstance(item, type):
             fields = dataclasses.fields(item)
-        elif kind not in (list, tuple, dict):
+        elif kind not in _MAPPINGS and kind not in (list, tuple):
             raise ValueError("Checkpoint output contains a non-JSON value")
 
         marker = id(item)
@@ -99,7 +103,7 @@ def _measure(
                 string(field.name, key=True)
                 charge(2 if pretty else 1)
                 visit(getattr(item, field.name), depth + 1)
-        elif kind is dict:
+        elif kind in _MAPPINGS:
             for key, child in item.items():
                 string(key, key=True)
                 charge(2 if pretty else 1)

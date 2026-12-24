@@ -423,7 +423,7 @@ def _fingerprints(audits: list[dict]) -> dict[str, dict]:
     return fingerprints
 
 
-def _checkpoint_views(report: AuditReport) -> tuple[dict, dict]:
+def _checkpoint_views(report: AuditReport) -> tuple[dict, dict, list[dict]]:
     """Borrow fields while sizing. Never call asdict on an unadmitted graph."""
     from github_repo_auditor.context_quality import context_quality_score_for_audit
 
@@ -447,6 +447,10 @@ def _checkpoint_views(report: AuditReport) -> tuple[dict, dict]:
             raise ValueError("Checkpoint report already has a scope label")
         data["checkpoint_scope"] = _checkpoint_scope()
         require_projection_budget(data)
+    # The flat export duplicates the tier as both status and tier. Its
+    # representation can exceed either report, even for a single audit.
+    pcc = pcc_export_data(report)
+    require_export_budget(pcc)
     # A finite float needs at least as many bytes as 0.0. Recheck the
     # exact score after this lower-bound pass, before copying nested values.
     for key, audit in unique.items():
@@ -460,7 +464,7 @@ def _checkpoint_views(report: AuditReport) -> tuple[dict, dict]:
         by_id[key]["analyzer_results"] = [r.to_dict() for r in audit.analyzer_results]
     for data in (full, raw):
         require_export_budget(data)
-    return full, raw
+    return full, raw, pcc
 
 
 def prepare_checkpoint_outputs(
@@ -483,9 +487,7 @@ def prepare_checkpoint_outputs(
         raise ValueError("Unsafe checkpoint output username")
     if diff_data is not None or risk_lookup is not None:
         raise ValueError("Checkpoint outputs do not accept supplemental inputs")
-    original_report, original_raw = _checkpoint_views(report)
-    pcc_data = pcc_export_data(report)
-    require_export_budget(pcc_data)
+    original_report, original_raw, pcc_data = _checkpoint_views(report)
     require_checkpoint_report_scope(original_report)
     require_checkpoint_report_scope(original_raw)
     report_data = normalize_checkpoint_json(original_report)
