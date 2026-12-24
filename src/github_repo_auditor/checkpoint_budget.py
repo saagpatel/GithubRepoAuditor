@@ -16,17 +16,30 @@ from typing import Any
 
 from github_repo_auditor import checkpoint_codec
 from github_repo_auditor.checkpoint_privacy import clean_checkpoint_text
+from github_repo_auditor.models import RepoAudit
+
+
+class AuditProjection(dict):
+    """A borrowed audit row. Only its metadata and analyzer results use asdict."""
 
 
 def _measure(
-    value: Any, *, model: bool = False, pretty: bool = False, cleaned: bool = False
-) -> None:
+    value: Any,
+    *,
+    model: bool = False,
+    pretty: bool = False,
+    cleaned: bool = False,
+    capture: bool = False,
+    projection: bool = False,
+) -> Any:
     remaining = checkpoint_codec.MAX_CHECKPOINT_BYTES
     active: set[int] = set()
     # Shared graphs can represent millions of occurrences with just a few
     # containers. Reuse costs, never credit a repeated occurrence as free.
     # Depth changes indentation and the remaining safe recursion depth.
-    costs: dict[tuple[int, int], int] = {}
+    # Keep the actual object alive. An iterator may yield temporary children
+    # whose IDs would otherwise be recycled during the same traversal.
+    costs: dict[tuple[int, int, bool, bool], tuple[Any, int, Any]] = {}
 
     def charge(size: int) -> None:
         nonlocal remaining
@@ -49,17 +62,27 @@ def _measure(
                 chunk = clean_checkpoint_text(chunk)
             charge(len(json.dumps(chunk, ensure_ascii=True)) - 2)
 
-    def visit(item: Any, depth: int) -> None:
+    def visit(
+        item: Any, depth: int, as_dict: bool = False, metadata: bool = False
+    ) -> Any:
         if depth > 128:
             raise ValueError("Checkpoint nesting is too deep.")
-        if isinstance(item, str):
+        # Metadata and analyzer results recursively serialize dataclasses
+        # before checking scalar types. Direct report values use JSON rules.
+        audit_row = (model and isinstance(item, RepoAudit)) or (
+            projection and isinstance(item, AuditProjection)
+        )
+        record = dataclasses.is_dataclass(item) and not isinstance(item, type)
+        fields = None
+        if as_dict and record:
+            fields = dataclasses.fields(item)
+        elif isinstance(item, str):
             string(item)
-            return
-        if model and isinstance(item, datetime):
+            return str.__str__(item) if capture else None
+        elif model and isinstance(item, datetime):
             string(item.isoformat())
-            return
-        if isinstance(item, int) and not isinstance(item, bool):
-            # Bound conversion even when Python's process-wide limit is off.
+            return None
+        elif isinstance(item, int) and not isinstance(item, bool):
             digits = min(
                 4300,
                 sys.get_int_max_str_digits() or 4300,
@@ -75,15 +98,15 @@ def _measure(
             ):
                 raise ValueError("Checkpoint integer exceeds the byte limit.")
             charge(len(int.__repr__(item)))
-            return
-        if item is None or isinstance(item, (bool, float)):
-            if isinstance(item, float) and not math.isfinite(item):
-                raise ValueError("Checkpoint output contains a non-finite number")
+            return int.__int__(item) if capture else None
+        elif item is None or isinstance(item, (bool, float)):
+            if isinstance(item, float):
+                item = float.__float__(item)
+                if not math.isfinite(item):
+                    raise ValueError("Checkpoint output contains a non-finite number")
             charge(len(json.dumps(item, allow_nan=False)))
-            return
-
-        fields = None
-        if model and dataclasses.is_dataclass(item) and not isinstance(item, type):
+            return item
+        elif model and record:
             fields = dataclasses.fields(item)
         elif not isinstance(item, (dict, list, tuple)):
             raise ValueError("Checkpoint output contains a non-JSON value")
@@ -91,38 +114,67 @@ def _measure(
         marker = id(item)
         if marker in active:
             raise ValueError("Cyclic checkpoint input.")
-        cache_key = (marker, depth)
-        if cache_key in costs:
-            charge(costs[cache_key])
-            return
+        cache_key = (marker, depth, as_dict, metadata)
+        previous = costs.get(cache_key)
+        if previous is not None and previous[0] is item:
+            charge(previous[1])
+            return previous[2]
         before = remaining
         size = len(fields) if fields is not None else len(item)
         charge(2 + max(0, size - 1))
         if pretty and size:
             charge(size * (1 + 2 * (depth + 1)) + 1 + 2 * depth)
         active.add(marker)
-        if fields is not None:
-            for field in fields:
-                string(field.name, key=True)
-                charge(2 if pretty else 1)
-                visit(getattr(item, field.name), depth + 1)
-        elif isinstance(item, dict):
-            count = 0
-            for count, (key, child) in enumerate(item.items(), 1):
+        count = 0
+        result: Any = None
+        if fields is not None or isinstance(item, dict):
+            if capture:
+                result = {}
+            pairs = (
+                ((f.name, getattr(item, f.name)) for f in fields)
+                if fields is not None
+                else item.items()
+            )
+            for count, (key, child) in enumerate(pairs, 1):
+                if count > size or (as_dict and dataclasses.is_dataclass(key)):
+                    raise ValueError("Inconsistent checkpoint container size or key.")
                 string(key, key=True)
                 charge(2 if pretty else 1)
-                visit(child, depth + 1)
+                if (
+                    metadata
+                    and key in ("created_at", "updated_at", "pushed_at")
+                    and isinstance(child, datetime)
+                    and not dataclasses.is_dataclass(child)
+                ):
+                    child = child.isoformat()
+                projected = visit(
+                    child,
+                    depth + 1,
+                    as_dict or (audit_row and key in ("metadata", "analyzer_results")),
+                    audit_row and key == "metadata",
+                )
+                if capture:
+                    native = str.__str__(key)
+                    if native in result:
+                        raise ValueError("Duplicate checkpoint key.")
+                    result[native] = projected
         else:
-            count = 0
+            if capture:
+                result = []
             for count, child in enumerate(item, 1):
-                visit(child, depth + 1)
-        if fields is None and count != size:
+                if count > size:
+                    raise ValueError("Inconsistent checkpoint container size.")
+                projected = visit(child, depth + 1, as_dict)
+                if capture:
+                    result.append(projected)
+        if count != size:
             raise ValueError("Inconsistent checkpoint container size.")
         active.remove(marker)
         if len(costs) < 4096:
-            costs[cache_key] = before - remaining
+            costs[cache_key] = (item, before - remaining, result)
+        return result
 
-    visit(value, 0)
+    return visit(value, 0)
 
 
 def require_model_budget(value: Any) -> None:
@@ -148,5 +200,16 @@ def require_export_budget(value: Any) -> None:
 
 def require_projection_budget(value: Any) -> None:
     """Price borrowed dataclass fields as the objects asdict will produce."""
-    _measure(value, model=True)
-    _measure(value, model=True, pretty=True, cleaned=True)
+    _measure(value, projection=True)
+    _measure(value, projection=True, pretty=True, cleaned=True)
+
+
+def detach_projection(value: Any) -> Any:
+    """Own the exact projected JSON without invoking arbitrary deepcopy hooks.
+
+    Recheck the compact budget while emitting only plain containers and
+    native scalars, then price the exact detached indented representation.
+    """
+    detached = _measure(value, projection=True, capture=True)
+    require_export_budget(detached)
+    return detached

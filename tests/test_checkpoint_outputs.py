@@ -797,3 +797,63 @@ def test_preserve_standard_mapping_order_on_publication(report):
         outputs["audit-report-owner-2026-12-15.json"]
         == json.dumps(expected, indent=2).encode()
     )
+
+
+@pytest.mark.parametrize("base", [str, int])
+def test_dataclass_scalar_in_analyzer_is_an_object(report, monkeypatch, base):
+    from dataclasses import dataclass
+    from github_repo_auditor.models import AnalyzerResult
+
+    @dataclass(init=False)
+    class Label(base):
+        payload: str
+
+    label = Label("1")
+    label.payload = "x" * 20000
+    report.audits[0].analyzer_results = [
+        AnalyzerResult("example", 0.5, 1.0, [], {"label": label})
+    ]
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 10000
+    )
+    monkeypatch.setattr(
+        AnalyzerResult,
+        "to_dict",
+        lambda *_: pytest.fail("copied before sizing dataclass fields"),
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_same_value_has_field_specific_conversion(report):
+    from dataclasses import dataclass
+    from github_repo_auditor.models import AnalyzerResult
+
+    @dataclass(init=False)
+    class Label(str):
+        payload: str
+
+    label = Label("literal")
+    label.payload = "asdict"
+    shared = {"item": label}
+    report.baseline_context = {"deep": [[shared]]}
+    report.audits[0].analyzer_results = [AnalyzerResult("test", 0.5, 1.0, [], shared)]
+    expected = report.to_dict()
+    expected["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+    output = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    payload = output["audit-report-owner-2026-12-15.json"]
+    assert payload == json.dumps(expected, indent=2).encode()
+    assert json.loads(payload)["baseline_context"]["deep"][0][0]["item"] == "literal"
+    assert json.loads(payload)["audits"][0]["analyzer_results"][0]["details"][
+        "item"
+    ] == {"payload": "asdict"}
+
+
+def test_nested_timestamp_is_not_a_metadata_timestamp(report):
+    from github_repo_auditor.models import AnalyzerResult
+
+    report.audits[0].analyzer_results = [
+        AnalyzerResult("test", 0.5, 1.0, [], {"created_at": report.generated_at})
+    ]
+    with pytest.raises(ValueError, match="non-JSON"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)

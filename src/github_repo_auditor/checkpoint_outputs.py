@@ -14,6 +14,8 @@ from typing import Any
 
 from github_repo_auditor import checkpoint_codec
 from github_repo_auditor.checkpoint_budget import (
+    AuditProjection,
+    detach_projection,
     require_export_budget,
     require_json_budget,
     require_model_budget,
@@ -435,7 +437,9 @@ def _checkpoint_views(report: AuditReport) -> tuple[dict, dict, list[dict]]:
     # its full wire cost, including the new score and the report's summary.
     unique = {id(audit): audit for audit in report.audits}
     by_id = {
-        key: audit._serialized_fields(audit.metadata, audit.analyzer_results, 0.0)
+        key: AuditProjection(
+            audit._serialized_fields(audit.metadata, audit.analyzer_results, 0.0)
+        )
         for key, audit in unique.items()
     }
     rows = [by_id[id(audit)] for audit in report.audits]
@@ -459,12 +463,7 @@ def _checkpoint_views(report: AuditReport) -> tuple[dict, dict, list[dict]]:
         )
     for data in (full, raw):
         require_projection_budget(data)
-    for key, audit in unique.items():
-        by_id[key]["metadata"] = audit.metadata.to_dict()
-        by_id[key]["analyzer_results"] = [r.to_dict() for r in audit.analyzer_results]
-    for data in (full, raw):
-        require_export_budget(data)
-    return full, raw, pcc
+    return detach_projection(full), detach_projection(raw), detach_projection(pcc)
 
 
 def prepare_checkpoint_outputs(

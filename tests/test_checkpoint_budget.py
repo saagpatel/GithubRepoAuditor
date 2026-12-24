@@ -283,3 +283,18 @@ def test_number_subclass_charged_before_conversion(monkeypatch):
         require_json_budget(Negative(-1000))
     with pytest.raises(ValueError, match="integer"):
         require_json_budget(Negative(10000))
+
+
+def test_generated_children_charged_by_value(monkeypatch):
+    class Generated(list):
+        def __iter__(self):
+            for n in range(70):
+                yield ["a" * (n + 1)]
+
+    value = Generated([None] * 70)
+    limit = len(json.dumps(value, separators=(",", ":")))
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", limit)
+    require_json_budget(value)
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", limit - 1)
+    with pytest.raises(ValueError, match="byte limit"):
+        require_json_budget(value)
