@@ -778,11 +778,15 @@ def test_pcc_only_overflow_stops_before_model_conversion(report, monkeypatch):
 def test_preserve_standard_mapping_order_on_publication(report):
     from collections import Counter, OrderedDict, defaultdict
 
+    class Plain(dict):
+        pass
+
     report.baseline_context = OrderedDict(
         [
             ("z", OrderedDict([("last", "🌿"), ("first", "é")])),
             ("a", defaultdict(int, {"n": 2})),
             ("counts", Counter({"test": 1})),
+            ("custom", Plain({"z": 2})),
         ]
     )
     expected = report.to_dict()

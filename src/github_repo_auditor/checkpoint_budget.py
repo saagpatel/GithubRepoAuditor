@@ -11,15 +11,11 @@ import dataclasses
 import json
 import math
 import sys
-from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime
 from typing import Any
 
 from github_repo_auditor import checkpoint_codec
 from github_repo_auditor.checkpoint_privacy import clean_checkpoint_text
-
-
-_MAPPINGS = (dict, OrderedDict, defaultdict, Counter)
 
 
 def _measure(
@@ -39,7 +35,7 @@ def _measure(
         remaining -= size
 
     def string(text: str, *, key: bool = False) -> None:
-        if type(text) is not str:
+        if not isinstance(text, str):
             raise ValueError("Checkpoint output requires string JSON keys")
         charge(2)
         if (key or not cleaned) and len(text) > remaining:
@@ -53,28 +49,27 @@ def _measure(
     def visit(item: Any, depth: int) -> None:
         if depth > 128:
             raise ValueError("Checkpoint nesting is too deep.")
-        kind = type(item)
-        if kind is str:
+        if isinstance(item, str):
             string(item)
             return
-        if model and kind is datetime:
+        if model and isinstance(item, datetime):
             string(item.isoformat())
             return
-        if kind is int:
+        if isinstance(item, int) and not isinstance(item, bool):
             # Bound conversion even when Python's process-wide limit is off.
             digits = min(
                 4300, sys.get_int_max_str_digits() or 4300, remaining - int(item < 0)
             )
             if (
                 digits < 1
-                or item.bit_length() > 4 * digits
-                or (item.bit_length() > 3 * digits and abs(item) >= 10**digits)
+                or int.bit_length(item) > 4 * digits
+                or (int.bit_length(item) > 3 * digits and abs(item) >= 10**digits)
             ):
                 raise ValueError("Checkpoint integer exceeds the byte limit.")
-            charge(len(str(item)))
+            charge(len(int.__repr__(item)))
             return
-        if item is None or kind is bool or kind is float:
-            if kind is float and not math.isfinite(item):
+        if item is None or isinstance(item, (bool, float)):
+            if isinstance(item, float) and not math.isfinite(item):
                 raise ValueError("Checkpoint output contains a non-finite number")
             charge(len(json.dumps(item, allow_nan=False)))
             return
@@ -82,7 +77,7 @@ def _measure(
         fields = None
         if model and dataclasses.is_dataclass(item) and not isinstance(item, type):
             fields = dataclasses.fields(item)
-        elif kind not in _MAPPINGS and kind not in (list, tuple):
+        elif not isinstance(item, (dict, list, tuple)):
             raise ValueError("Checkpoint output contains a non-JSON value")
 
         marker = id(item)
@@ -103,14 +98,18 @@ def _measure(
                 string(field.name, key=True)
                 charge(2 if pretty else 1)
                 visit(getattr(item, field.name), depth + 1)
-        elif kind in _MAPPINGS:
-            for key, child in item.items():
+        elif isinstance(item, dict):
+            count = 0
+            for count, (key, child) in enumerate(item.items(), 1):
                 string(key, key=True)
                 charge(2 if pretty else 1)
                 visit(child, depth + 1)
         else:
-            for child in item:
+            count = 0
+            for count, child in enumerate(item, 1):
                 visit(child, depth + 1)
+        if fields is None and count != size:
+            raise ValueError("Inconsistent checkpoint container size.")
         active.remove(marker)
         if len(costs) < 4096:
             costs[cache_key] = before - remaining

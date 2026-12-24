@@ -213,3 +213,33 @@ def test_depth_limit():
     require_json_budget(value)
     with pytest.raises(ValueError, match="deep"):
         require_json_budget([value])
+
+
+def test_container_subclasses_follow_json_semantics(monkeypatch):
+    from enum import IntEnum
+
+    class Status(IntEnum):
+        OK = 3
+
+    class Rows(list):
+        pass
+
+    class Label(str):
+        pass
+
+    value = Rows([{Label("state"): Status.OK}])
+    limit = len(json.dumps(value, separators=(",", ":")))
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", limit)
+    require_json_budget(value)
+    monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", limit - 1)
+    with pytest.raises(ValueError, match="limit"):
+        require_json_budget(value)
+
+
+def test_inconsistent_mapping_cardinality_rejected():
+    class Inconsistent(dict):
+        def __len__(self):
+            return 0
+
+    with pytest.raises(ValueError, match="Inconsistent"):
+        require_json_budget(Inconsistent(a=1, b=2))
