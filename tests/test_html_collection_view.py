@@ -301,3 +301,42 @@ def test_legacy_score_history_is_visible_only_as_unattributed_bucket(tmp_path):
     assert "Unattributed score history" in html
     assert "0.200, 0.900" in html
     assert "multiple entries from one run" in html
+
+
+@pytest.mark.parametrize(
+    "old_score,new_score,promotions,demotions",
+    [
+        (0.2, 0.9, 1, 0),
+        (0.9, 0.2, 0, 1),
+    ],
+)
+def test_legacy_tier_changes_keep_portfolio_counts_without_owner_attribution(
+    tmp_path, old_score, new_score, promotions, demotions
+):
+    from github_repo_auditor.diff import diff_reports
+
+    prior = fixture_report().to_dict()
+    current = fixture_report().to_dict()
+    prior["audits"] = [prior["audits"][1]]
+    current["audits"] = [current["audits"][0]]
+    prior["audits"][0].update(
+        overall_score=old_score, completeness_tier="wip" if promotions else "shipped"
+    )
+    current["audits"][0].update(
+        overall_score=new_score, completeness_tier="shipped" if promotions else "wip"
+    )
+    before, after = tmp_path / "prior.json", tmp_path / "current.json"
+    before.write_text(json.dumps(prior))
+    after.write_text(json.dumps(current))
+    diff = diff_reports(before, after).to_dict()
+    assert len(diff["tier_changes"]) == 1
+    html = _render_html(current, diff_data=diff)
+    weekly = html.split("<h2>Weekly Review Pack</h2>", 1)[1].split("<h2>", 1)[0]
+    run = html.split("<h2>Run Changes</h2>", 1)[1].split("<h2>", 1)[0]
+    assert f"{promotions} promotions, and {demotions} demotions" in weekly
+    assert f"{promotions} promotions, and {demotions} demotions" in run
+    assert (
+        f"<strong>Promotions:</strong> {promotions} | <strong>Demotions:</strong> {demotions}"
+        in run
+    )
+    assert "Owner-bound history unavailable" in run

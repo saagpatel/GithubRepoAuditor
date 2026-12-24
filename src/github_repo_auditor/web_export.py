@@ -176,6 +176,11 @@ def _render_html(
         "score_history": _html_history(report_data.get("score_history"), history_names)
         or {},
     }
+    if diff_data is not None:
+        # Aggregate counts describe the supplied report comparison. Filtering
+        # owner-specific rows must not turn recorded events into zero counts.
+        html_report["run_change_counts"] = build_run_change_counts(diff_data)
+        html_report["run_change_summary"] = build_run_change_summary(diff_data)
 
     # Prepare minimal data payload for JS
     js_data = {
@@ -230,7 +235,7 @@ def _render_html(
         _risk_posture_section(_html_risk_posture(risk_posture or {}, unsafe_anchors)),
         _preflight_section(report_data),
         _operator_section(report_data),
-        _weekly_review_pack_section(html_report, html_diff, unsafe_anchors),
+        _weekly_review_pack_section(html_report, html_diff, unsafe_anchors, diff_data),
         _top_attention_section(report_data),
         _analyst_summary_section(analyst_context),
         _lens_summary_section(report_data),
@@ -246,7 +251,7 @@ def _render_html(
         _unattributed_score_history(report_data, score_history),
         _repo_drilldown_section(html_report, html_diff, unsafe_anchors),
         _portfolio_trends_section(trend_data or []),
-        _run_changes_section(report_data, html_diff),
+        _run_changes_section(html_report, html_diff),
         _compare_section(html_diff),
         _scenario_section(analyst_context)
         if not analyst_context["selection_unavailable"]
@@ -859,9 +864,14 @@ def _operator_focus_blocks(weekly_pack: dict) -> str:
 
 
 def _weekly_review_pack_section(
-    report_data: dict, diff_data: dict | None, unsafe_anchors: set[str] | None = None
+    report_data: dict,
+    diff_data: dict | None,
+    unsafe_anchors: set[str] | None = None,
+    aggregate_diff: dict | None = None,
 ) -> str:
     weekly_pack = build_weekly_review_pack(report_data, diff_data)
+    if aggregate_diff is not None:
+        weekly_pack["run_change_summary"] = build_run_change_summary(aggregate_diff)
     story_blocks = _weekly_story_blocks(weekly_pack)
     operator_focus_blocks = _operator_focus_blocks(weekly_pack)
     attention_rows = []
