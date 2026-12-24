@@ -885,3 +885,31 @@ def test_asdict_mapping_reconstruction_cannot_change_values_silently(report):
         result.details = {"counts": mapping}
         with pytest.raises(ValueError, match="reconstruction"):
             checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_asdict_rejects_user_copy_hooks_and_preserves_namedtuples(report):
+    from collections import OrderedDict, namedtuple
+    from github_repo_auditor.models import AnalyzerResult
+
+    class Increment(OrderedDict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value + 1)
+
+    class Display(str):
+        def __deepcopy__(self, memo):
+            return "canonical"
+
+    Pair = namedtuple("Pair", "first second")
+    result = AnalyzerResult("test", 0.5, 1.0, [], {"pair": Pair("a", "b")})
+    report.audits[0].analyzer_results = [result]
+    expected = report.to_dict()
+    expected["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+    actual = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert (
+        actual["audit-report-owner-2026-12-15.json"]
+        == json.dumps(expected, indent=2).encode()
+    )
+    for changed in [Increment(x=1), Display("display"), {Display("key"): 1}]:
+        result.details = {"changed": changed}
+        with pytest.raises(ValueError, match="reconstruction"):
+            checkpoint_outputs.prepare_checkpoint_outputs(report)

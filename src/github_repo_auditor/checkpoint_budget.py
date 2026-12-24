@@ -24,25 +24,55 @@ class AuditProjection(dict):
     """A borrowed audit row. Only its metadata and analyzer results use asdict."""
 
 
-def _require_transparent_container(value: Any) -> None:
-    """asdict reconstructs containers. Never silently skip a transformation.
+_PLAIN_TYPES = (
+    dict,
+    list,
+    tuple,
+    OrderedDict,
+    defaultdict,
+    str,
+    int,
+    float,
+    bool,
+    type(None),
+)
+_CLASS_METADATA = frozenset(
+    {
+        "__module__",
+        "__doc__",
+        "__dict__",
+        "__weakref__",
+        "__qualname__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__annotations__",
+    }
+)
 
-    Ordinary JSON fields do not reconstruct their inputs. In the two asdict
-    subtrees accept built-in reconstruction and plain subclasses. A nonempty
-    Counter would turn (key, value) pairs into non-string keys. Custom
-    constructors can change data or expand it before it can be measured.
+
+def _require_plain_value(value: Any) -> None:
+    """Restrict recursive model copying to data, not conversion hooks.
+
+    asdict reconstructs containers and deep-copies scalars. Neither operation
+    should invoke user conversion code inside the checkpoint boundary. Plain
+    subclasses, standard named tuples and the built-in JSON containers retain
+    their wire semantics. This restriction does not apply to direct JSON.
     """
     cls = type(value)
-    if cls in (dict, list, tuple, OrderedDict, defaultdict):
+    if isinstance(value, datetime):
+        raise ValueError("Checkpoint output contains a non-JSON timestamp")
+    if cls in _PLAIN_TYPES or (cls is Counter and not value):
         return
-    if cls is Counter and not value:
-        return
-    for base in (OrderedDict, defaultdict, dict, list, tuple):
-        if isinstance(value, base):
-            if cls.__init__ is base.__init__ and cls.__new__ is base.__new__:
-                return
+    if isinstance(value, tuple) and isinstance(getattr(cls, "_fields", None), tuple):
+        # The documented named-tuple representation is its sequence of values.
+        if cls.__iter__ is tuple.__iter__ and len(cls._fields) == len(value):
+            return
+    for parent in cls.__mro__:
+        if parent in _PLAIN_TYPES:
+            return
+        if parent.__dict__.keys() - _CLASS_METADATA:
             break
-    raise ValueError("Unsupported checkpoint container reconstruction.")
+    raise ValueError("Unsupported checkpoint value reconstruction.")
 
 
 def _measure(
@@ -96,6 +126,8 @@ def _measure(
         )
         record = dataclasses.is_dataclass(item) and not isinstance(item, type)
         fields = None
+        if as_dict and not record:
+            _require_plain_value(item)
         if as_dict and record:
             fields = dataclasses.fields(item)
         elif isinstance(item, str):
@@ -133,8 +165,6 @@ def _measure(
         elif not isinstance(item, (dict, list, tuple)):
             raise ValueError("Checkpoint output contains a non-JSON value")
 
-        if as_dict and fields is None:
-            _require_transparent_container(item)
         marker = id(item)
         if marker in active:
             raise ValueError("Cyclic checkpoint input.")
@@ -162,6 +192,8 @@ def _measure(
             for count, (key, child) in enumerate(pairs, 1):
                 if count > size or (as_dict and dataclasses.is_dataclass(key)):
                     raise ValueError("Inconsistent checkpoint container size or key.")
+                if as_dict:
+                    _require_plain_value(key)
                 string(key, key=True)
                 charge(2 if pretty else 1)
                 if (
