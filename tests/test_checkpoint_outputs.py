@@ -1183,3 +1183,66 @@ def test_oversized_native_finding_is_charged_even_if_wire_is_small(report, monke
     )
     with pytest.raises(ValueError, match="byte limit"):
         checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_analyzer_result_sequence_is_iterated_without_reconstruction(report):
+    import dataclasses
+    from github_repo_auditor.models import AnalyzerResult
+
+    class FreshResults(list):
+        def __iter__(self):
+            return (dataclasses.replace(item) for item in super().__iter__())
+
+    report.audits[0].analyzer_results = FreshResults(
+        [AnalyzerResult("quality", 1, 1, ["plain"])]
+    )
+    expected = report.to_dict()
+    expected["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert (
+        outputs["audit-report-owner-2026-12-15.json"]
+        == json.dumps(expected, indent=2).encode()
+    )
+
+
+@pytest.mark.parametrize("key", ["description", "language"])
+def test_metadata_uses_presentation_text_not_recursive_json(report, key):
+    from dataclasses import dataclass
+
+    @dataclass(init=False)
+    class Text(str):
+        evidence: str
+
+    item = Text("visible")
+    item.evidence = "wire-only"
+    setattr(report.audits[0].metadata, key, item)
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    markdown = outputs["audit-report-owner-2026-12-15.md"]
+    assert b"visible" in markdown
+    assert b"wire-only" not in markdown
+    assert json.loads(outputs["raw_metadata.json"])["audits"][0]["metadata"][key] == {
+        "evidence": "wire-only"
+    }
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_metadata_timezone_copy_policy_is_not_bypassed(report, nested):
+    from datetime import timedelta, tzinfo
+
+    class Offset(timedelta):
+        def __deepcopy__(self, memo):
+            return timedelta(0)
+
+    class Zone(tzinfo):
+        def utcoffset(self, dt):
+            return timedelta(hours=3)
+
+        def __deepcopy__(self, memo):
+            return timezone.utc
+
+    zone = timezone(Offset(hours=3)) if nested else Zone()
+    stamp = datetime(2026, 1, 1, tzinfo=zone)
+    report.audits[0].metadata.pushed_at = stamp
+    assert report.to_dict()["audits"][0]["metadata"]["pushed_at"] != stamp.isoformat()
+    with pytest.raises(ValueError, match="reconstruction"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)

@@ -273,7 +273,6 @@ def render_markdown_report(
     *,
     diff_data: dict | None = None,
     risk_lookup: dict | None = None,
-    _serialized_report: dict | None = None,
 ) -> str:
     """Render without accessing the output directory or truth snapshot."""
     lines: list[str] = []
@@ -315,9 +314,7 @@ def render_markdown_report(
             )
         _w("")
 
-    # Checkpoint preparation already admitted a normalized wire view.
-    # Keep presentation fields native and avoid a second asdict conversion.
-    report_dict = report.to_dict() if _serialized_report is None else _serialized_report
+    report_dict = report.to_dict()
     run_change_counts = report.run_change_counts or build_run_change_counts(diff_data)
     queue_pressure_summary = build_queue_pressure_summary(report_dict, diff_data)
     top_recommendation_summary = build_top_recommendation_summary(report_dict)
@@ -2160,17 +2157,10 @@ def render_markdown_report(
     _w("## Per-Repo Details")
     _w("")
 
-    sorted_audits = sorted(
-        enumerate(report.audits), key=lambda pair: pair[1].overall_score, reverse=True
-    )
-    for index, audit in sorted_audits:
+    sorted_audits = sorted(report.audits, key=lambda a: a.overall_score, reverse=True)
+    for audit in sorted_audits:
         m = audit.metadata
-        serialized = (
-            audit.to_dict()
-            if _serialized_report is None
-            else report_dict["audits"][index]
-        )
-        briefing = build_repo_briefing(serialized, report_dict, diff_data)
+        briefing = build_repo_briefing(audit.to_dict(), report_dict, diff_data)
         _w("<details>")
         _w(
             f"<summary>{briefing.get('headline', f'{m.name} — {audit.overall_score:.2f} ({audit.completeness_tier})')}</summary>"

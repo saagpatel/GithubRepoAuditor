@@ -13,7 +13,8 @@ import json
 import math
 import sys
 from collections import Counter, OrderedDict, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from enum import Enum
 from typing import Any
 
@@ -103,6 +104,25 @@ def _require_plain_value(value: Any) -> None:
     raise ValueError("Unsupported checkpoint value reconstruction.")
 
 
+def _require_timestamp(value: datetime) -> None:
+    # Metadata is deep-copied by the ordinary serializer before isoformat.
+    # Custom timezone and offset policies may change that copy.
+    if type(value) is datetime and datetime not in copyreg.dispatch_table:
+        zone = value.tzinfo
+        if zone is None or (
+            type(zone) is ZoneInfo and ZoneInfo not in copyreg.dispatch_table
+        ):
+            return
+        if (
+            type(zone) is timezone
+            and type(zone.utcoffset(None)) is timedelta
+            and timezone not in copyreg.dispatch_table
+            and timedelta not in copyreg.dispatch_table
+        ):
+            return
+    raise ValueError("Unsupported checkpoint timestamp reconstruction.")
+
+
 def _measure(
     value: Any,
     *,
@@ -169,6 +189,7 @@ def _measure(
             string(item)
             return str.__str__(item) if capture else None
         elif model and isinstance(item, datetime):
+            _require_timestamp(item)
             string(item.isoformat())
             return None
         elif isinstance(item, int) and not isinstance(item, bool):
@@ -235,20 +256,14 @@ def _measure(
                     and isinstance(child, datetime)
                     and not dataclasses.is_dataclass(child)
                 ):
-                    if (
-                        type(child) is not datetime
-                        or datetime in copyreg.dispatch_table
-                    ):
-                        raise ValueError(
-                            "Unsupported checkpoint timestamp reconstruction."
-                        )
+                    _require_timestamp(child)
                     child = child.isoformat()
                 projected = visit(
                     child,
                     depth + 1,
                     as_dict
                     or (
-                        not native
+                        projection
                         and audit_row
                         and key in ("metadata", "analyzer_results")
                     ),

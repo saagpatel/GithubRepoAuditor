@@ -355,12 +355,12 @@ def _normalize_checked_value(value: Any) -> Any:
     return normalized
 
 
-def _normalize_checkpoint_model(report: AuditReport, wire: dict) -> AuditReport:
+def _normalize_checkpoint_model(report: AuditReport) -> AuditReport:
     """Render from admitted data, never reconstruct user-provided record types.
 
     Keep presentation scalars, including finding strings, separate from
-    recursive JSON records. The renderer receives the admitted report
-    dictionary independently for all summaries and briefings.
+    recursive JSON records. Recheck this normalized presentation before
+    passing it to the ordinary renderer and its summary builders.
     """
 
     def direct(item: Any) -> Any:
@@ -374,6 +374,10 @@ def _normalize_checkpoint_model(report: AuditReport, wire: dict) -> AuditReport:
             return {str.__str__(key): direct(child) for key, child in item.items()}
         if isinstance(item, (list, tuple)):
             return [direct(child) for child in item]
+        if dataclasses.is_dataclass(item) and not isinstance(item, type):
+            return {
+                f.name: direct(getattr(item, f.name)) for f in dataclasses.fields(item)
+            }
         return item
 
     def rebuild(model: Any, **owned: Any) -> Any:
@@ -387,20 +391,14 @@ def _normalize_checkpoint_model(report: AuditReport, wire: dict) -> AuditReport:
             },
         )
 
-    audits = []
-    for audit, row in zip(report.audits, wire["audits"], strict=True):
-        audits.append(
-            rebuild(
-                audit,
-                metadata=rebuild(audit.metadata),
-                analyzer_results=[
-                    rebuild(result, details=serialized["details"])
-                    for result, serialized in zip(
-                        audit.analyzer_results, row["analyzer_results"], strict=True
-                    )
-                ],
-            )
+    audits = [
+        rebuild(
+            audit,
+            metadata=rebuild(audit.metadata),
+            analyzer_results=[rebuild(result) for result in audit.analyzer_results],
         )
+        for audit in report.audits
+    ]
     return rebuild(report, audits=audits)
 
 
@@ -619,13 +617,15 @@ def prepare_checkpoint_outputs(
     index_bytes = _json_bytes(index)
     validate_finalized_checkpoint_report(report_bytes)
 
+    # Markdown consumes model scalars, then builds summaries with to_dict.
+    # Its normalized view can differ from the archived JSON. Admit both.
+    presentation = _normalize_checkpoint_model(report)
+    require_model_budget(presentation)
+    presentation_data = _checkpoint_views(presentation)[0]
+    require_checkpoint_report_scope(presentation_data)
+    require_checkpoint_credential_free(presentation_data)
     markdown = render_markdown_report(
-        _normalize_checkpoint_model(report, report_data),
-        _serialized_report={
-            key: value
-            for key, value in report_data.items()
-            if key != "checkpoint_scope"
-        },
+        presentation,
         diff_data=diff_data,
         risk_lookup=risk_lookup,
     )
