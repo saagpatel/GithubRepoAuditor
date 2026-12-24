@@ -268,8 +268,12 @@ def test_scalar_subclass_uses_native_payload(monkeypatch, as_key):
 
 def test_number_subclass_charged_before_conversion(monkeypatch):
     class Negative(int):
-        def __lt__(self, other):
-            return False
+        # This fixture reverses the entire ordering, so comparing against
+        # zero via the subclass would misrepresent the wire sign.
+        __lt__ = int.__gt__
+        __le__ = int.__ge__
+        __gt__ = int.__lt__
+        __ge__ = int.__le__
 
         def __abs__(self):
             return 0
@@ -277,3 +281,5 @@ def test_number_subclass_charged_before_conversion(monkeypatch):
     monkeypatch.setattr(checkpoint_codec, "MAX_CHECKPOINT_BYTES", 4)
     with pytest.raises(ValueError, match="integer"):
         require_json_budget(Negative(-1000))
+    with pytest.raises(ValueError, match="integer"):
+        require_json_budget(Negative(10000))
