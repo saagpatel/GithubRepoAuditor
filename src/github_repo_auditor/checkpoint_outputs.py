@@ -10,6 +10,7 @@ import dataclasses
 import json
 import math
 import re
+from datetime import datetime
 from typing import Any
 
 from github_repo_auditor import checkpoint_codec
@@ -29,7 +30,12 @@ from github_repo_auditor.checkpoint_privacy import (
 from github_repo_auditor.excel_export_runner_helpers import (
     _require_unique_workbook_repo_names,
 )
-from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
+from github_repo_auditor.models import (
+    AnalyzerResult,
+    AuditReport,
+    RepoAudit,
+    RepoMetadata,
+)
 from github_repo_auditor.reporter import (
     pcc_export_data,
     raw_metadata_data,
@@ -201,25 +207,28 @@ def require_checkpoint_report_scope(data: dict) -> None:
 
     require_json_budget(data)
 
-    def require_fields(mapping: dict, allowed: frozenset[str], model: type) -> None:
-        if any(key not in allowed for key in mapping):
-            raise ValueError(
-                "Checkpoint report contains supplemental inputs or unsupported fields"
-            )
-        for field in dataclasses.fields(model):
-            if (
-                field.name not in mapping
-                or field.name not in _SUPPLEMENTAL_REPORT_FIELDS
-            ):
-                continue
-            value = mapping[field.name]
-            # Supplemental fields must have their exact empty model defaults.
-            if field.default_factory in (dict, list):
-                if type(value) is not field.default_factory or value:
-                    raise ValueError("Checkpoint report contains supplemental inputs")
-            elif value != field.default or type(value) is not type(field.default):
-                raise ValueError("Checkpoint report contains supplemental inputs")
+    _require_report_fields(data)
+    _require_rows(data)
 
+
+def _require_fields(mapping: dict, allowed: frozenset[str], model: type) -> None:
+    if any(key not in allowed for key in mapping):
+        raise ValueError(
+            "Checkpoint report contains supplemental inputs or unsupported fields"
+        )
+    for field in dataclasses.fields(model):
+        if field.name not in mapping or field.name not in _SUPPLEMENTAL_REPORT_FIELDS:
+            continue
+        value = mapping[field.name]
+        # Supplemental fields must have their exact empty model defaults.
+        if field.default_factory in (dict, list):
+            if type(value) is not field.default_factory or value:
+                raise ValueError("Checkpoint report contains supplemental inputs")
+        elif value != field.default or type(value) is not type(field.default):
+            raise ValueError("Checkpoint report contains supplemental inputs")
+
+
+def _require_report_fields(data: dict) -> None:
     if (
         type(data) is not dict
         or type(data.get("audits")) is not list
@@ -242,7 +251,7 @@ def require_checkpoint_report_scope(data: dict) -> None:
         raise ValueError("Unsafe checkpoint output username")
     if "checkpoint_scope" in data and data["checkpoint_scope"] != _checkpoint_scope():
         raise ValueError("Checkpoint report has an incompatible supplemental scope")
-    require_fields(data, _REPORT_FIELDS, AuditReport)
+    _require_fields(data, _REPORT_FIELDS, AuditReport)
     if "run_mode" in data and data["run_mode"] != "full":
         raise ValueError("Checkpoint report requires a full run")
     watch = data.get("watch_state", {})
@@ -276,11 +285,14 @@ def require_checkpoint_report_scope(data: dict) -> None:
         raise ValueError("Checkpoint report does not accept watch refresh state")
     if "latest_trusted_baseline" in watch and watch["latest_trusted_baseline"] != {}:
         raise ValueError("Checkpoint report contains supplemental inputs")
+
+
+def _require_rows(data: dict) -> None:
     for audit in data["audits"]:
         if type(audit) is not dict or type(audit.get("metadata")) is not dict:
             raise ValueError("Invalid checkpoint audit")
-        require_fields(audit, _AUDIT_FIELDS, RepoAudit)
-        require_fields(audit["metadata"], _METADATA_FIELDS, RepoMetadata)
+        _require_fields(audit, _AUDIT_FIELDS, RepoAudit)
+        _require_fields(audit["metadata"], _METADATA_FIELDS, RepoMetadata)
         # JSON sanitization must not change identities used as fingerprint keys.
         for key in ("name", "full_name"):
             identity = audit["metadata"].get(key)
@@ -342,24 +354,54 @@ def _normalize_checked_value(value: Any) -> Any:
     return normalized
 
 
-def _normalize_checkpoint_model(value: Any) -> Any:
-    """Copy the trusted report model with the same text normalization as JSON."""
-    if isinstance(value, str):
-        return clean_checkpoint_text(value)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+def _normalize_checkpoint_model(report: AuditReport, wire: dict) -> AuditReport:
+    """Render from admitted data, never reconstruct user-provided record types.
+
+    Preserve unrounded model scores and native dates for Markdown. The two
+    recursive asdict subtrees come from the already normalized wire view.
+    """
+
+    def direct(item: Any) -> Any:
+        if isinstance(item, str):
+            return clean_checkpoint_text(str.__str__(item))
+        if isinstance(item, int) and not isinstance(item, bool):
+            return int.__int__(item)
+        if isinstance(item, float):
+            return float.__float__(item)
+        if isinstance(item, dict):
+            return {str.__str__(key): direct(child) for key, child in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [direct(child) for child in item]
+        return item
+
+    def rebuild(model: Any, **owned: Any) -> Any:
         return dataclasses.replace(
-            value,
+            model,
+            **owned,
             **{
-                field.name: _normalize_checkpoint_model(getattr(value, field.name))
-                for field in dataclasses.fields(value)
-                if field.init
+                field.name: direct(getattr(model, field.name))
+                for field in dataclasses.fields(model)
+                if field.init and field.name not in owned
             },
         )
-    if isinstance(value, dict):
-        return {key: _normalize_checkpoint_model(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_normalize_checkpoint_model(item) for item in value]
-    return value
+
+    audits = []
+    for audit, row in zip(report.audits, wire["audits"], strict=True):
+        metadata = dict(row["metadata"])
+        for key in ("created_at", "updated_at", "pushed_at"):
+            timestamp = getattr(audit.metadata, key)
+            if isinstance(timestamp, datetime):
+                metadata[key] = timestamp
+        audits.append(
+            rebuild(
+                audit,
+                metadata=RepoMetadata(**metadata),
+                analyzer_results=[
+                    AnalyzerResult(**result) for result in row["analyzer_results"]
+                ],
+            )
+        )
+    return rebuild(report, audits=audits)
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -425,13 +467,47 @@ def _fingerprints(audits: list[dict]) -> dict[str, dict]:
     return fingerprints
 
 
-def _checkpoint_views(report: AuditReport) -> tuple[dict, dict, list[dict]]:
-    """Borrow fields while sizing. Never call asdict on an unadmitted graph."""
-    from github_repo_auditor.context_quality import context_quality_score_for_audit
+_MODEL_SERIALIZERS = (
+    AuditReport.to_dict,
+    RepoAudit.to_dict,
+    RepoMetadata.to_dict,
+    AnalyzerResult.to_dict,
+)
 
+
+def _require_serializer(item: Any, expected: type) -> None:
+    if (
+        type(item) is not expected
+        or {"to_dict", "_serialized_fields"} & vars(item).keys()
+    ):
+        raise ValueError("Unsupported checkpoint model serializer.")
+
+
+def _admit_report(report: AuditReport) -> AuditReport:
+    """Keep one ordered set of trusted models for every subsequent pass."""
+    _require_serializer(report, AuditReport)
     require_model_budget(report)
     if report.reconciliation is not None:
         raise ValueError("Checkpoint report contains supplemental inputs")
+    audits = []
+    for audit in report.audits:
+        _require_serializer(audit, RepoAudit)
+        _require_serializer(audit.metadata, RepoMetadata)
+        results = audit.analyzer_results
+        if type(results) is not list:
+            results = [result for result in results]
+            audit = dataclasses.replace(audit, analyzer_results=results)
+        for result in results:
+            _require_serializer(result, AnalyzerResult)
+        audits.append(audit)
+    admitted = dataclasses.replace(report, audits=audits)
+    require_model_budget(admitted)
+    return admitted
+
+
+def _checkpoint_views(report: AuditReport) -> tuple[dict, dict, list[dict]]:
+    """Borrow fields while sizing. Never call asdict on an unadmitted graph."""
+    from github_repo_auditor.context_quality import context_quality_score_for_audit
 
     # Preserve aliases while projecting. Each occurrence still contributes
     # its full wire cost, including the new score and the report's summary.
@@ -463,6 +539,19 @@ def _checkpoint_views(report: AuditReport) -> tuple[dict, dict, list[dict]]:
         )
     for data in (full, raw):
         require_projection_budget(data)
+    if (
+        AuditReport.to_dict,
+        RepoAudit.to_dict,
+        RepoMetadata.to_dict,
+        AnalyzerResult.to_dict,
+    ) != _MODEL_SERIALIZERS:
+        raise ValueError("Unsupported checkpoint model serializer.")
+    # Detachment turns tuples into lists and subclasses into native scalars.
+    # Validate the original types as well as the final serialized views.
+    for data in (full, raw):
+        _require_report_fields(data)
+    for row in by_id.values():
+        _require_fields(row, _AUDIT_FIELDS, RepoAudit)
     return detach_projection(full), detach_projection(raw), detach_projection(pcc)
 
 
@@ -477,9 +566,13 @@ def prepare_checkpoint_outputs(
     Supplemental local inputs and comparisons are excluded. The archive uses
     the exact report bytes.
     Credential-shaped data is rejected without including it in an error.
+    Only standard report, audit, metadata and analyzer models are supported.
+    Their data must remain stable throughout preparation. Custom serializers
+    are rejected because they may redact fields or change the wire shape.
     The model and JSON views support up to 128 nested levels. Each has
     its own size budget. Markdown and workbook memory are separate.
     """
+    report = _admit_report(report)
     if not isinstance(report.username, str) or not _SAFE_USERNAME.fullmatch(
         report.username
     ):
@@ -515,7 +608,7 @@ def prepare_checkpoint_outputs(
     validate_finalized_checkpoint_report(report_bytes)
 
     markdown = render_markdown_report(
-        _normalize_checkpoint_model(report),
+        _normalize_checkpoint_model(report, report_data),
         diff_data=diff_data,
         risk_lookup=risk_lookup,
     )

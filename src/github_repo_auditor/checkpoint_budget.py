@@ -13,6 +13,7 @@ import math
 import sys
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime
+from enum import Enum, IntEnum, StrEnum
 from typing import Any
 
 from github_repo_auditor import checkpoint_codec
@@ -62,6 +63,12 @@ def _require_plain_value(value: Any) -> None:
     if isinstance(value, datetime):
         raise ValueError("Checkpoint output contains a non-JSON timestamp")
     if cls in _PLAIN_TYPES or (cls is Counter and not value):
+        return
+    if (
+        isinstance(value, (IntEnum, StrEnum))
+        and cls.__deepcopy__ is Enum.__deepcopy__
+        and "__deepcopy__" not in vars(value)
+    ):
         return
     if isinstance(value, tuple) and isinstance(getattr(cls, "_fields", None), tuple):
         # CPython 3.12–3.14 generate a direct tuple subclass with a factory
@@ -139,7 +146,9 @@ def _measure(
         fields = None
         if as_dict and not record:
             _require_plain_value(item)
-        if as_dict and record:
+        # The raw graph is a model, not JSON. A numeric dataclass still
+        # owns fields, even where its direct wire value is a scalar.
+        if (model or as_dict) and record:
             fields = dataclasses.fields(item)
         elif isinstance(item, str):
             string(item)
@@ -171,8 +180,6 @@ def _measure(
                     raise ValueError("Checkpoint output contains a non-finite number")
             charge(len(json.dumps(item, allow_nan=False)))
             return item
-        elif model and record:
-            fields = dataclasses.fields(item)
         elif not isinstance(item, (dict, list, tuple)):
             raise ValueError("Checkpoint output contains a non-JSON value")
 

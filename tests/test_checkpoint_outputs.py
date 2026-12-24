@@ -1,4 +1,5 @@
 import json
+from collections import OrderedDict
 from datetime import datetime, timezone
 from io import BytesIO
 
@@ -930,3 +931,126 @@ def test_asdict_rejects_user_copy_hooks_and_preserves_namedtuples(report):
         result.details = {"changed": changed}
         with pytest.raises(ValueError, match="reconstruction"):
             checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize(
+    "owner", ["report", "audit", "metadata", "analyzer", "instance"]
+)
+def test_custom_serializers_never_publish_hidden_details(report, owner):
+    from github_repo_auditor.models import AnalyzerResult
+
+    audit = report.audits[0]
+    result = AnalyzerResult(
+        "example", 0.5, 1.0, [], {"private_detail": "not-for-export"}
+    )
+    audit.analyzer_results = [result]
+    if owner == "metadata":
+        audit.metadata.description = "not-for-export"
+        result.details = {}
+    if owner == "instance":
+        result.to_dict = lambda: {"count": 1}
+    else:
+        obj = {
+            "report": report,
+            "audit": audit,
+            "metadata": audit.metadata,
+            "analyzer": result,
+        }[owner]
+
+        class Summary(type(obj)):
+            def to_dict(self):
+                return {"count": 1}
+
+        obj.__class__ = Summary
+    assert "not-for-export" not in json.dumps(report.to_dict())
+    assert (
+        "not-for-export" not in json.dumps(reporter.raw_metadata_data(report))
+        or owner == "report"
+    )
+    with pytest.raises(ValueError, match="serializer"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize(
+    "field,value", [("operator_queue", ()), ("watch_state", OrderedDict())]
+)
+def test_scope_checked_before_wire_coercion(report, field, value):
+    setattr(report, field, value)
+    with pytest.raises(ValueError):
+        checkpoint_outputs.require_checkpoint_report_scope(report.to_dict())
+    with pytest.raises(ValueError):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize("number", [int, float])
+def test_numeric_record_fields_admitted_before_markdown(report, monkeypatch, number):
+    from dataclasses import dataclass
+
+    @dataclass(init=False)
+    class Sample(number):
+        data: list
+
+    sample = Sample(1)
+    sample.data = [1] * 10000
+    report.baseline_context = {"value": sample}
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 10000
+    )
+    monkeypatch.setattr(
+        checkpoint_outputs,
+        "_normalize_checkpoint_model",
+        lambda *_: pytest.fail("reached reconstruction"),
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_stable_audit_sequence_with_fresh_snapshots(report):
+    import dataclasses
+
+    class Snapshots(list):
+        def __iter__(self):
+            return (dataclasses.replace(audit) for audit in super().__iter__())
+
+    report.audits = Snapshots(report.audits)
+    expected = report.to_dict()
+    expected["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+    assert (
+        checkpoint_outputs.prepare_checkpoint_outputs(report)[
+            "audit-report-owner-2026-12-15.json"
+        ]
+        == json.dumps(expected, indent=2).encode()
+    )
+
+
+def test_standard_enums_in_analyzer_match_ordinary_output(report):
+    from enum import IntEnum, StrEnum
+    from github_repo_auditor.models import AnalyzerResult
+
+    class Number(IntEnum):
+        VALUE = 7
+
+    class Text(StrEnum):
+        VALUE = "ok"
+
+    report.audits[0].analyzer_results = [
+        AnalyzerResult("sample", 1, 1, [], {"number": Number.VALUE, "text": Text.VALUE})
+    ]
+    outputs = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    for name, view in (
+        ("audit-report-owner-2026-12-15.json", report.to_dict()),
+        ("raw_metadata.json", reporter.raw_metadata_data(report)),
+    ):
+        view["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+        assert outputs[name] == json.dumps(view, indent=2).encode()
+
+
+def test_replaced_analyzer_serializer_cannot_be_bypassed(report, monkeypatch):
+    from github_repo_auditor.models import AnalyzerResult
+
+    report.audits[0].analyzer_results = [
+        AnalyzerResult("summary", 0.5, 1.0, [], {"omitted": "detail"})
+    ]
+    monkeypatch.setattr(AnalyzerResult, "to_dict", lambda _: {"count": 1})
+    with pytest.raises(ValueError, match="serializer"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
