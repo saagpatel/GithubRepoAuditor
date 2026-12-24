@@ -599,3 +599,106 @@ def test_markdown_truncates_normalized_descriptions_without_mutating_report(repo
         == "visible"
     )
     assert report.audits[0].metadata.description == "\x01" * 60 + "visible"
+
+
+@pytest.mark.parametrize("location", ["model", "analyzer", "key", "value"])
+def test_oversized_source_never_reaches_copy_score_or_scan(
+    report, monkeypatch, location
+):
+    from github_repo_auditor import context_quality
+    from github_repo_auditor.models import AnalyzerResult
+
+    nested = ["x"] * 100
+    for _ in range(50):
+        nested = [nested]
+    if location == "model":
+        report.baseline_context = {"nested": nested}
+    elif location == "analyzer":
+        report.audits[0].analyzer_results = [
+            AnalyzerResult("example", 0.5, 1.0, [], {"nested": nested})
+        ]
+    else:
+        text = "é" * 256000
+        report.baseline_context = (
+            {text: "value"} if location == "key" else {"key": text}
+        )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("expanded, scored or scanned an oversized checkpoint")
+
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 10000
+    )
+    monkeypatch.setattr(context_quality, "context_quality_score_for_audit", forbidden)
+    monkeypatch.setattr(AnalyzerResult, "to_dict", forbidden)
+    monkeypatch.setattr(AuditReport, "to_dict", forbidden)
+    monkeypatch.setattr(
+        checkpoint_outputs, "require_checkpoint_credential_free", forbidden
+    )
+    monkeypatch.setattr(checkpoint_outputs, "normalize_checkpoint_json", forbidden)
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_exact_scored_view_precedes_normalization(report, monkeypatch):
+    from github_repo_auditor import context_quality
+
+    monkeypatch.setattr(
+        context_quality, "context_quality_score_for_audit", lambda _: 0.123
+    )
+    expected = report.to_dict()
+    expected["checkpoint_scope"] = checkpoint_outputs._checkpoint_scope()
+    payload = json.dumps(expected, indent=2).encode()
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", len(payload)
+    )
+    actual = checkpoint_outputs.prepare_checkpoint_outputs(report)
+    assert actual["audit-report-owner-2026-12-15.json"] == payload
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", len(payload) - 1
+    )
+    monkeypatch.setattr(
+        checkpoint_outputs,
+        "normalize_checkpoint_json",
+        lambda *_: pytest.fail("copied over limit"),
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+def test_raw_inputs_include_scope_and_summary_before_expansion(report, monkeypatch):
+    from github_repo_auditor.checkpoint_budget import require_model_budget
+
+    size = len(json.dumps(report.to_dict(), separators=(",", ":")))
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", size - 1
+    )
+    require_model_budget(report)
+    monkeypatch.setattr(
+        checkpoint_outputs,
+        "normalize_checkpoint_json",
+        lambda *_: pytest.fail("copied over limit"),
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize(
+    "producer", ["pcc_export_data", "_fingerprints", "_checkpoint_scope"]
+)
+def test_oversized_derived_map_stops_before_scan(report, monkeypatch, producer):
+    huge = "x" * 12000
+    original = checkpoint_outputs.require_checkpoint_credential_free
+
+    def guard(value):
+        if isinstance(value, dict) and huge in value:
+            pytest.fail("oversized derived map reached credential scan")
+        original(value)
+
+    monkeypatch.setattr(checkpoint_outputs, "require_checkpoint_credential_free", guard)
+    monkeypatch.setattr(checkpoint_outputs, producer, lambda *_: {huge: 0})
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 10000
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)

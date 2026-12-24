@@ -10,9 +10,16 @@ import dataclasses
 import json
 import math
 import re
+from datetime import datetime
 from typing import Any
 
 from github_repo_auditor import checkpoint_codec
+from github_repo_auditor.checkpoint_budget import (
+    require_export_budget,
+    require_json_budget,
+    require_model_budget,
+    require_indented_json_budget,
+)
 from github_repo_auditor.checkpoint_privacy import (
     clean_checkpoint_text,
     require_checkpoint_credential_free as require_checkpoint_credential_free,
@@ -190,6 +197,8 @@ def require_checkpoint_report_scope(data: dict) -> None:
     new renderer inputs. Model-derived current-audit evidence remains valid.
     """
 
+    require_json_budget(data)
+
     def require_fields(mapping: dict, allowed: frozenset[str], model: type) -> None:
         if any(key not in allowed for key in mapping):
             raise ValueError(
@@ -281,7 +290,9 @@ def require_checkpoint_report_scope(data: dict) -> None:
                 raise ValueError("Invalid checkpoint repository identity")
     _require_unique_workbook_repo_names(data)
     # The same names become keys in the checkpoint fingerprint artifact.
-    normalize_checkpoint_json(_fingerprints(data["audits"]))
+    fingerprints = _fingerprints(data["audits"])
+    require_export_budget(fingerprints)
+    normalize_checkpoint_json(fingerprints)
 
 
 def normalize_checkpoint_json(value: Any) -> Any:
@@ -290,6 +301,11 @@ def normalize_checkpoint_json(value: Any) -> Any:
     Tuples become arrays and report control characters are removed from values.
     Keys must remain unchanged so normalization cannot merge distinct entries.
     """
+    require_json_budget(value)
+    return _normalize_checked_value(value)
+
+
+def _normalize_checked_value(value: Any) -> Any:
     require_checkpoint_credential_free(value)
 
     def normalize(item: Any) -> Any:
@@ -345,9 +361,10 @@ def _normalize_checkpoint_model(value: Any) -> Any:
 
 
 def _json_bytes(value: Any) -> bytes:
-    return json.dumps(
-        normalize_checkpoint_json(value), indent=2, allow_nan=False
-    ).encode("utf-8")
+    require_export_budget(value)
+    normalized = normalize_checkpoint_json(value)
+    require_indented_json_budget(normalized)
+    return json.dumps(normalized, indent=2, allow_nan=False).encode("utf-8")
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -406,6 +423,47 @@ def _fingerprints(audits: list[dict]) -> dict[str, dict]:
     return fingerprints
 
 
+def _checkpoint_views(report: AuditReport) -> tuple[dict, dict]:
+    """Borrow fields while sizing. Never call asdict on an unadmitted graph."""
+    from github_repo_auditor.context_quality import context_quality_score_for_audit
+
+    require_model_budget(report)
+    if report.reconciliation is not None:
+        raise ValueError("Checkpoint report contains supplemental inputs")
+
+    def shallow(item: Any) -> dict:
+        return {
+            field.name: getattr(item, field.name) for field in dataclasses.fields(item)
+        }
+
+    rows = []
+    for audit in report.audits:
+        metadata = shallow(audit.metadata)
+        for name in ("created_at", "updated_at", "pushed_at"):
+            if isinstance(metadata[name], datetime):
+                metadata[name] = metadata[name].isoformat()
+        # Every finite score is a float. Start with a shortest possible
+        # encoding to reject structural overflows before computing scores.
+        rows.append(
+            audit._serialized_fields(
+                metadata, [shallow(result) for result in audit.analyzer_results], 0.0
+            )
+        )
+    full = report._serialized_fields(rows)
+    raw = raw_metadata_data(dataclasses.replace(report, audits=[]))
+    raw["audits"] = rows
+    for data in (full, raw):
+        if "checkpoint_scope" in data:
+            raise ValueError("Checkpoint report already has a scope label")
+        data["checkpoint_scope"] = _checkpoint_scope()
+        require_export_budget(data)
+    for row, audit in zip(rows, report.audits, strict=True):
+        row["context_quality_score"] = round(context_quality_score_for_audit(audit), 3)
+    for data in (full, raw):
+        require_export_budget(data)
+    return full, raw
+
+
 def prepare_checkpoint_outputs(
     report: AuditReport,
     *,
@@ -417,6 +475,8 @@ def prepare_checkpoint_outputs(
     Supplemental local inputs and comparisons are excluded. The archive uses
     the exact report bytes.
     Credential-shaped data is rejected without including it in an error.
+    The model and JSON views support up to 128 nested levels. Each has
+    its own size budget. Markdown and workbook memory are separate.
     """
     if not isinstance(report.username, str) or not _SAFE_USERNAME.fullmatch(
         report.username
@@ -424,15 +484,13 @@ def prepare_checkpoint_outputs(
         raise ValueError("Unsafe checkpoint output username")
     if diff_data is not None or risk_lookup is not None:
         raise ValueError("Checkpoint outputs do not accept supplemental inputs")
-    original_report = report.to_dict()
+    original_report, original_raw = _checkpoint_views(report)
+    pcc_data = pcc_export_data(report)
+    require_export_budget(pcc_data)
     require_checkpoint_report_scope(original_report)
-    original_raw = raw_metadata_data(report)
     require_checkpoint_report_scope(original_raw)
     report_data = normalize_checkpoint_json(original_report)
     raw_data = normalize_checkpoint_json(original_raw)
-    pcc_data = normalize_checkpoint_json(pcc_export_data(report))
-    report_data["checkpoint_scope"] = _checkpoint_scope()
-    raw_data["checkpoint_scope"] = _checkpoint_scope()
     require_checkpoint_report_scope(report_data)
     require_checkpoint_report_scope(raw_data)
     fingerprints = _fingerprints(report_data["audits"])
@@ -449,9 +507,11 @@ def prepare_checkpoint_outputs(
     ]
     # Derived maps can introduce credential-shaped keys, such as a repository
     # named "token". Validate them before rendering any artifact.
-    for value in (report_data, raw_data, pcc_data, fingerprints, index):
-        normalize_checkpoint_json(value)
     report_bytes = _json_bytes(report_data)
+    raw_bytes = _json_bytes(raw_data)
+    pcc_bytes = _json_bytes(pcc_data)
+    fingerprint_bytes = _json_bytes(fingerprints)
+    index_bytes = _json_bytes(index)
     validate_finalized_checkpoint_report(report_bytes)
 
     markdown = render_markdown_report(
@@ -461,14 +521,15 @@ def prepare_checkpoint_outputs(
     )
     heading, separator, body = markdown.partition("\n")
     markdown = f"{heading}{separator}\n> {CHECKPOINT_SCOPE_NOTICE}\n{body}"
-    markdown = normalize_checkpoint_json(markdown)
+    # Markdown is text, not an ASCII-escaped JSON representation.
+    markdown = _normalize_checked_value(markdown)
     markdown_bytes = markdown.encode("utf-8", errors="strict")
     return {
         report_name: report_bytes,
         f"audit-report-{report.username}-{date}.md": markdown_bytes,
-        f"pcc-import-{report.username}-{date}.json": _json_bytes(pcc_data),
-        "raw_metadata.json": _json_bytes(raw_data),
-        ".audit-fingerprints.json": _json_bytes(fingerprints),
+        f"pcc-import-{report.username}-{date}.json": pcc_bytes,
+        "raw_metadata.json": raw_bytes,
+        ".audit-fingerprints.json": fingerprint_bytes,
         f"history/{report_name}": report_bytes,
-        "history/index.json": _json_bytes(index),
+        "history/index.json": index_bytes,
     }

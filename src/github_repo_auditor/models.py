@@ -119,9 +119,19 @@ class RepoAudit:
     def to_dict(self) -> dict:
         from github_repo_auditor.context_quality import context_quality_score_for_audit
 
+        return self._serialized_fields(
+            self.metadata.to_dict(),
+            [r.to_dict() for r in self.analyzer_results],
+            round(context_quality_score_for_audit(self), 3),
+        )
+
+    def _serialized_fields(
+        self, metadata: dict, results: list[dict], context_score: float
+    ) -> dict:
+        """Share the wire shape with the checkpoint sizing pass."""
         return {
-            "metadata": self.metadata.to_dict(),
-            "analyzer_results": [r.to_dict() for r in self.analyzer_results],
+            "metadata": metadata,
+            "analyzer_results": results,
             "overall_score": round(self.overall_score, 3),
             "interest_score": round(self.interest_score, 3),
             "completeness_tier": self.completeness_tier,
@@ -143,7 +153,7 @@ class RepoAudit:
             "portfolio_catalog": self.portfolio_catalog,
             "scorecard": self.scorecard,
             "ossf_scorecard": self.ossf_scorecard,
-            "context_quality_score": round(context_quality_score_for_audit(self), 3),
+            "context_quality_score": context_score,
         }
 
 
@@ -447,6 +457,10 @@ class AuditReport:
         )
 
     def to_dict(self) -> dict:
+        return self._serialized_fields([a.to_dict() for a in self.audits])
+
+    def _serialized_fields(self, audits: list[dict]) -> dict:
+        """Share the wire shape with the checkpoint sizing pass."""
         return {
             "schema_version": self.schema_version,
             "username": self.username,
@@ -536,7 +550,7 @@ class AuditReport:
                 "highest_scored": self.highest_scored,
                 "lowest_scored": self.lowest_scored,
             },
-            "audits": [a.to_dict() for a in self.audits],
+            "audits": audits,
             "errors": self.errors,
             "reconciliation": self.reconciliation.to_dict()
             if self.reconciliation
