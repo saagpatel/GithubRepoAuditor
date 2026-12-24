@@ -64,8 +64,19 @@ def _require_plain_value(value: Any) -> None:
     if cls in _PLAIN_TYPES or (cls is Counter and not value):
         return
     if isinstance(value, tuple) and isinstance(getattr(cls, "_fields", None), tuple):
-        # The documented named-tuple representation is its sequence of values.
-        if cls.__iter__ is tuple.__iter__ and len(cls._fields) == len(value):
+        # CPython 3.12–3.14 generate a direct tuple subclass with a factory
+        # that calls tuple.__new__. A subclass can transform values even
+        # when it inherits the normal iterator and field names.
+        factory = cls.__new__
+        if (
+            cls.__bases__ == (tuple,)
+            and cls.__iter__ is tuple.__iter__
+            and cls.__len__ is tuple.__len__
+            and cls.__init__ is tuple.__init__
+            and len(cls._fields) == len(value)
+            and getattr(factory, "__module__", None) == f"namedtuple_{cls.__name__}"
+            and getattr(factory, "__globals__", {}).get("_tuple_new") is tuple.__new__
+        ):
             return
     for parent in cls.__mro__:
         if parent in _PLAIN_TYPES:

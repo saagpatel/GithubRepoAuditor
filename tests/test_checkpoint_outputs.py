@@ -909,7 +909,24 @@ def test_asdict_rejects_user_copy_hooks_and_preserves_namedtuples(report):
         actual["audit-report-owner-2026-12-15.json"]
         == json.dumps(expected, indent=2).encode()
     )
-    for changed in [Increment(x=1), Display("display"), {Display("key"): 1}]:
+
+    class IncrementPair(Pair):
+        def __new__(cls, first, second):
+            return super().__new__(cls, first + 1, second)
+
+    class TransformTuple(tuple):
+        _fields = ("value",)
+
+        def __new__(cls, value):
+            return tuple.__new__(cls, (value + 1,))
+
+    for changed in [
+        Increment(x=1),
+        Display("display"),
+        {Display("key"): 1},
+        IncrementPair(1, 2),
+        TransformTuple(1),
+    ]:
         result.details = {"changed": changed}
         with pytest.raises(ValueError, match="reconstruction"):
             checkpoint_outputs.prepare_checkpoint_outputs(report)
