@@ -30,8 +30,8 @@ from github_repo_auditor.excel_export_runner_helpers import (
     _require_unique_workbook_repo_names,
 )
 from github_repo_auditor.models import (
-    _CHECKPOINT_LAYOUTS,
-    _CHECKPOINT_SERIALIZERS,
+    require_checkpoint_layouts,
+    require_checkpoint_serializers,
     AnalyzerResult,
     AuditReport,
     RepoAudit,
@@ -475,15 +475,7 @@ def _require_serializer(item: Any, expected: type) -> None:
 
 def _admit_report(report: AuditReport) -> AuditReport:
     """Keep one ordered set of trusted models for every subsequent pass."""
-    if any(
-        current is not original
-        for current, original in zip(
-            (AuditReport._serialized_fields, RepoAudit._serialized_fields),
-            _CHECKPOINT_LAYOUTS,
-            strict=True,
-        )
-    ):
-        raise ValueError("Unsupported checkpoint model serializer.")
+    require_checkpoint_layouts()
     _require_serializer(report, AuditReport)
     require_model_budget(report)
     if report.reconciliation is not None:
@@ -542,20 +534,7 @@ def _checkpoint_views(report: AuditReport) -> tuple[dict, dict, list[dict]]:
         )
     for data in (full, raw):
         require_projection_budget(data)
-    if any(
-        current is not original
-        for current, original in zip(
-            (
-                AuditReport.to_dict,
-                RepoAudit.to_dict,
-                RepoMetadata.to_dict,
-                AnalyzerResult.to_dict,
-            ),
-            _CHECKPOINT_SERIALIZERS,
-            strict=True,
-        )
-    ):
-        raise ValueError("Unsupported checkpoint model serializer.")
+    require_checkpoint_serializers()
     # Detachment turns tuples into lists and subclasses into native scalars.
     # Validate the original types as well as the final serialized views.
     for data in (full, raw):

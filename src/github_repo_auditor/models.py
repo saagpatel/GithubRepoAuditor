@@ -569,3 +569,32 @@ _CHECKPOINT_SERIALIZERS = (
     AnalyzerResult.to_dict,
 )
 _CHECKPOINT_LAYOUTS = (AuditReport._serialized_fields, RepoAudit._serialized_fields)
+
+
+def require_checkpoint_layouts() -> None:
+    if any(
+        current is not original
+        for current, original in zip(
+            (AuditReport._serialized_fields, RepoAudit._serialized_fields),
+            _CHECKPOINT_LAYOUTS,
+            strict=True,
+        )
+    ):
+        raise ValueError("Unsupported checkpoint model serializer.")
+
+
+def require_checkpoint_serializers() -> None:
+    if any(
+        current is not original
+        for current, original in zip(
+            (
+                AuditReport.to_dict,
+                RepoAudit.to_dict,
+                RepoMetadata.to_dict,
+                AnalyzerResult.to_dict,
+            ),
+            _CHECKPOINT_SERIALIZERS,
+            strict=True,
+        )
+    ):
+        raise ValueError("Unsupported checkpoint model serializer.")
