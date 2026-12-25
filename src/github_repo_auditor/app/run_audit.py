@@ -1063,6 +1063,7 @@ def _write_report_outputs(
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
+    from github_repo_auditor.excel_export_runner_helpers import WorkbookSelectorError
     from github_repo_auditor.history import (
         archive_report,
         find_previous,
@@ -1128,19 +1129,23 @@ def _write_report_outputs(
     trend_data = load_trend_data()
     score_history = load_repo_score_history()
     workbook_start = perf_counter()
-    excel_path = export_excel(
-        json_path,
-        output_dir
-        / f"audit-dashboard-{report.username}-{_date_str(report.generated_at)}.xlsx",
-        trend_data=trend_data,
-        diff_data=diff_dict,
-        score_history=score_history,
-        portfolio_profile=args.portfolio_profile,
-        collection=args.collection,
-        excel_mode=args.excel_mode,
-        truth_dir=output_dir,
-        reckoning_overlay=getattr(args, "reckoning_overlay", None),
-    )
+    try:
+        excel_path = export_excel(
+            json_path,
+            output_dir
+            / f"audit-dashboard-{report.username}-{_date_str(report.generated_at)}.xlsx",
+            trend_data=trend_data,
+            diff_data=diff_dict,
+            score_history=score_history,
+            portfolio_profile=args.portfolio_profile,
+            collection=args.collection,
+            excel_mode=args.excel_mode,
+            truth_dir=output_dir,
+            reckoning_overlay=getattr(args, "reckoning_overlay", None),
+        )
+    except WorkbookSelectorError as error:
+        print_warning(f"Workbook skipped: {error}")
+        excel_path = None
     report.runtime_breakdown["workbook_build_seconds"] = round(
         perf_counter() - workbook_start, 3
     )
@@ -1495,7 +1500,7 @@ def _print_output_summary(
         f"  Reports:\n"
         f"    {outputs['json_path']}\n"
         f"    {outputs['md_path']}\n"
-        f"    {outputs['excel_path']}\n"
+        f"    {outputs['excel_path'] or 'Workbook skipped'}\n"
         f"    {outputs['pcc_path']}\n"
         f"    {outputs['raw_path']}\n"
         f"    {outputs['warehouse_path']}"
@@ -1697,7 +1702,7 @@ def _regenerate_outputs_from_latest_report(
         f"  Source report: {existing_report_path}\n"
         f"  Reports:\n"
         f"    {outputs['md_path']}\n"
-        f"    {outputs['excel_path']}\n"
+        f"    {outputs['excel_path'] or 'Workbook skipped'}\n"
         f"    {outputs['pcc_path']}\n"
         f"    {outputs['raw_path']}\n"
         f"    {outputs['warehouse_path']}"

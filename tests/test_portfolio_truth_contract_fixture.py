@@ -1211,14 +1211,27 @@ def test_receipt_security_requires_exact_production_cohort_policy(
         validate_truth_snapshot_payload(fixture)
 
 
-def test_legacy_security_accepts_boolean_member_and_string_policy() -> None:
+@pytest.mark.parametrize(
+    ("member", "policy"),
+    [(True, "portfolio-default-attention-v1"), (False, "")],
+)
+def test_legacy_security_accepts_supported_membership_policy(member, policy):
     fields = replace(
-        _legacy_security_fields(),
-        cohort_member=True,
-        cohort_policy="legacy-import-v1",
+        _legacy_security_fields(), cohort_member=member, cohort_policy=policy
     )
-
     _validate_security_fields(fields, "fixture/legacy", GENERATED_AT)
+
+
+@pytest.mark.parametrize(
+    ("member", "policy"),
+    [(True, "legacy-import-v1"), (True, ""), (False, "portfolio-default-attention-v1")],
+)
+def test_legacy_security_requires_manual_review_for_unsupported_policy(member, policy):
+    fields = replace(
+        _legacy_security_fields(), cohort_member=member, cohort_policy=policy
+    )
+    with pytest.raises(ValueError, match="Manual review required"):
+        _validate_security_fields(fields, "fixture/legacy", GENERATED_AT)
 
 
 @pytest.mark.parametrize(
