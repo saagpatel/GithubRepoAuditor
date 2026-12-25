@@ -2,14 +2,14 @@
 
 Fetches the same open-alert stream that fetch_ghas_alerts uses for counts, but
 extracts per-alert detail fields needed by the security burndown.  Lives in a
-separate module so ghas_alerts.py (a token-session file) stays byte-for-byte
-unchanged and doesn't trigger CodeQL clear-text-logging checks.
+separate module so detail fields never pass through ghas_alerts.py (a
+token-session file) and its log calls.
 
 CodeQL-avoidance contract (enforced in every except handler):
   - No interpolated values in log calls — no owner, repo, exc, status, or
     any response-derived data.
   - Only static-string log messages (zero format args).
-  - On any error: set that repo's details to [] and continue (best-effort).
+  - On any error: keep the rows read so far, name the repo as incomplete, continue.
 """
 
 from __future__ import annotations
@@ -18,11 +18,13 @@ import logging
 
 import requests
 
+from github_repo_auditor.cache import ResponseCache
 from github_repo_auditor.ghas_alerts import (
     _EXPECTED_UNAVAILABLE_STATUSES,
     GITHUB_API_BASE_URL,
     _make_session,
     _paginate,
+    fetch_ghas_alerts,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,25 +61,26 @@ def fetch_dependabot_details(
     audits: list[dict],
     *,
     token: str | None = None,
-    cache: object = None,
     session: requests.Session | None = None,
-) -> dict[str, list[dict]]:
-    """Fetch per-alert Dependabot detail for each repo, keyed by repo name.
+) -> tuple[dict[str, list[dict]], set[str]]:
+    """Fetch per-alert Dependabot detail for each repo.
 
-    Returns {repo_name: [detail_dict, ...]} where each detail_dict has keys:
+    Returns ``(details, incomplete)``.  ``details`` maps repo name to a list of
+    dicts with keys:
         package, ecosystem, scope, severity, ghsa_id,
         first_patched_version, manifest_path.
-
-    Errors are best-effort: any repo that fails gets an empty list; no
-    exception is propagated.  Returns {} immediately when no token is provided.
+    ``incomplete`` names the repos whose alerts were not all read; their list
+    holds what was read before the failure, possibly nothing.  No exception is
+    propagated.  Both are empty when no token is provided.
 
     CodeQL contract: exception handlers log only static strings (zero args).
     """
     if not token:
-        return {}
+        return {}, set()
 
     s = _make_session(token, session)
     results: dict[str, list[dict]] = {}
+    incomplete: set[str] = set()
 
     for audit in audits:
         metadata = audit.get("metadata") or {}
@@ -89,21 +92,53 @@ def fetch_dependabot_details(
 
         owner, repo = full_name.split("/", 1)
         url = f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts"
+        alerts: list[dict] = []
 
         try:
-            alerts = _paginate(s, url, {"state": "open", "per_page": "100"})
-            results[repo_name] = [_extract_detail(a) for a in alerts]
+            _paginate(s, url, {"state": "open", "per_page": "100"}, alerts)
         except requests.HTTPError as exc:
+            incomplete.add(repo_name)
             status = exc.response.status_code if exc.response is not None else None
             if status not in _EXPECTED_UNAVAILABLE_STATUSES:
                 # Static message only — no interpolated values (CodeQL contract)
                 logger.debug(
                     "Dependabot detail fetch unavailable for a repo (best-effort)"
                 )
-            results[repo_name] = []
         except Exception:
+            incomplete.add(repo_name)
             # Static message only — no interpolated values (CodeQL contract)
             logger.debug("Dependabot detail fetch failed for a repo (best-effort)")
-            results[repo_name] = []
 
-    return results
+        details = results[repo_name] = []
+        for alert in alerts:
+            try:
+                details.append(_extract_detail(alert))
+            except (AttributeError, TypeError):
+                incomplete.add(repo_name)
+
+    return results, incomplete
+
+
+def attach_dependabot_details(
+    ghas_data: dict[str, dict], details: dict[str, list[dict]], incomplete: set[str]
+) -> None:
+    """Add the detail rows, and whether they are all of them, to each repo entry."""
+    for repo_name, entry in ghas_data.items():
+        entry["dependabot_details"] = details.get(repo_name, [])
+        entry["dependabot_details_complete"] = (
+            repo_name in details and repo_name not in incomplete
+        )
+
+
+def fetch_alerts_with_details(
+    audits: list[dict],
+    *,
+    token: str | None = None,
+    cache: ResponseCache | None = None,
+    session: requests.Session | None = None,
+) -> dict[str, dict]:
+    """Alert counts per repo plus the detail rows that the burndown needs."""
+    ghas_data = fetch_ghas_alerts(audits, token=token, cache=cache, session=session)
+    details, incomplete = fetch_dependabot_details(audits, token=token, session=session)
+    attach_dependabot_details(ghas_data, details, incomplete)
+    return ghas_data

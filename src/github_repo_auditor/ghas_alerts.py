@@ -61,13 +61,16 @@ def _paginate(
     session: requests.Session,
     url: str,
     params: dict | None = None,
+    results: list[dict] | None = None,
 ) -> list[dict]:
     """Follow Link-header pagination, collecting all results.
+
+    Pass ``results`` to keep the rows that were read before a failure.
 
     Respects Retry-After on 429 via the session's HTTPAdapter Retry config.
     Fails soft: on non-2xx (after retries) raises HTTPError to the caller.
     """
-    results: list[dict] = []
+    results = [] if results is None else results
     next_url: str | None = url
     current_params = dict(params or {})
 
@@ -79,9 +82,12 @@ def _paginate(
                 f"Expected a complete HTTP 200 response, got {resp.status_code}"
             )
         page = resp.json()
-        if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+        if not isinstance(page, list):
             raise ValueError("Expected a list of alert objects")
-        results.extend(page)
+        rows = [row for row in page if isinstance(row, dict)]
+        results.extend(rows)
+        if len(rows) != len(page):
+            raise ValueError("Expected a list of alert objects")
 
         # After first page, params are baked into the next URL from Link header
         current_params = {}
@@ -327,13 +333,14 @@ def fetch_ghas_alerts(
 
 
 def format_ghas_summary(alerts: dict[str, dict]) -> str:
-    """Format GHAS alert results for terminal output (4-6 lines max).
+    """Format GHAS alert results for terminal output (4-7 lines max).
 
     Example:
         GHAS Alerts (open):
           Dependabot: 12 critical, 47 high across 23 repos
           Code Scanning: 3 critical, 8 high across 7 repos
           Secret Scanning: 2 open across 2 repos
+          Not read: Dependabot in 2 repos, Code Scanning in 4 repos
           Top exposed repos: foo (8 critical), bar (5 critical), baz (3 critical)
     """
     if not alerts:
@@ -346,6 +353,7 @@ def format_ghas_summary(alerts: dict[str, dict]) -> str:
     dep_repos = 0
     cs_repos = 0
     ss_repos = 0
+    unread: dict[str, int] = defaultdict(int)
 
     # Accumulate per-repo critical counts for top-N ranking
     repo_critical: dict[str, int] = {}
@@ -354,6 +362,14 @@ def format_ghas_summary(alerts: dict[str, dict]) -> str:
         dep = data.get("dependabot", {})
         cs = data.get("code_scanning", {})
         ss = data.get("secret_scanning", {})
+
+        for label, counts in (
+            ("Dependabot", dep),
+            ("Code Scanning", cs),
+            ("Secret Scanning", ss),
+        ):
+            if not counts.get("available"):
+                unread[label] += 1
 
         if dep.get("available"):
             for k in ("critical", "high", "medium", "low"):
@@ -398,7 +414,15 @@ def format_ghas_summary(alerts: dict[str, dict]) -> str:
     else:
         lines.append("  Code Scanning: unavailable or no data")
 
-    lines.append(f"  Secret Scanning: {ss_open} open across {ss_repos} repos")
+    if unread["Secret Scanning"] < len(alerts):
+        lines.append(f"  Secret Scanning: {ss_open} open across {ss_repos} repos")
+    else:
+        lines.append("  Secret Scanning: unavailable or no data")
+
+    # A repo that could not be read is missing from the totals above.
+    if any(unread.values()):
+        parts = [f"{label} in {n} repos" for label, n in unread.items() if n]
+        lines.append(f"  Not read: {', '.join(parts)}")
 
     if repo_critical:
         top = sorted(repo_critical.items(), key=lambda x: -x[1])[:3]
