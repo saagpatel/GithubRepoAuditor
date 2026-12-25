@@ -221,6 +221,62 @@ class TestPagination:
         assert dep["high"] == 2
 
 
+def _paged_session(next_url: str, calls: list[str]) -> MagicMock:
+    """Dependabot always answers one alert and points at ``next_url``."""
+
+    def _get(url: str, params=None, timeout=None):
+        calls.append(url)
+        resp = MagicMock(spec=requests.Response)
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        resp.headers = {}
+        if "dependabot" in url and len(calls) < 20:
+            resp.json.return_value = [{"security_advisory": {"severity": "high"}}]
+            resp.links = {"next": {"url": next_url}}
+        else:
+            resp.json.return_value = []
+            resp.links = {}
+        return resp
+
+    session = MagicMock(spec=requests.Session)
+    session.get.side_effect = _get
+    return session
+
+
+class TestPaginationGuards:
+    BASE = "https://api.github.com/repos/octocat/loop-repo/dependabot/alerts"
+
+    def _dependabot(self, next_url: str) -> tuple[dict, list[str]]:
+        calls: list[str] = []
+        result = fetch_ghas_alerts(
+            [_make_audit("loop-repo")],
+            token="tok",
+            session=_paged_session(next_url, calls),
+        )
+        return result["loop-repo"]["dependabot"], [
+            c for c in calls if "dependabot" in c
+        ]
+
+    def test_repeated_page_stops_and_is_not_complete(self) -> None:
+        dep, calls = self._dependabot(f"{self.BASE}?page=2")
+        assert dep["available"] is False
+        assert len(calls) <= 3
+
+    def test_next_link_to_another_host_is_not_followed(self) -> None:
+        dep, calls = self._dependabot(
+            "https://example.com/repos/octocat/loop-repo/dependabot/alerts?page=2"
+        )
+        assert dep["available"] is False
+        assert len(calls) == 1
+
+    def test_next_link_to_another_path_is_not_followed(self) -> None:
+        dep, calls = self._dependabot(
+            "https://api.github.com/repos/octocat/other/dependabot/alerts?page=2"
+        )
+        assert dep["available"] is False
+        assert len(calls) == 1
+
+
 # ---------------------------------------------------------------------------
 # Cache hit path
 # ---------------------------------------------------------------------------

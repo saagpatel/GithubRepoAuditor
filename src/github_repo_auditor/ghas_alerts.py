@@ -25,6 +25,7 @@ import logging
 import os
 import sys
 from collections import defaultdict
+from urllib.parse import urlsplit
 
 import requests
 
@@ -66,9 +67,14 @@ def _paginate(
 
     Respects Retry-After on 429 via the session's HTTPAdapter Retry config.
     Fails soft: on non-2xx (after retries) raises HTTPError to the caller.
+    A next link that repeats a page already read, or that leaves the original
+    host or path, raises ValueError so the caller reports the count as
+    unavailable instead of complete.
     """
     results: list[dict] = []
     next_url: str | None = url
+    origin = urlsplit(url)
+    seen = {url}
     current_params = dict(params or {})
 
     while next_url:
@@ -94,6 +100,18 @@ def _paginate(
         else:
             link_header = resp.headers.get("Link", "")
             next_url = next_link_from_header(link_header)
+
+        if next_url:
+            target = urlsplit(next_url)
+            if (target.scheme, target.netloc, target.path) != (
+                origin.scheme,
+                origin.netloc,
+                origin.path,
+            ):
+                raise ValueError("Next page leaves the original alert endpoint")
+            if next_url in seen:
+                raise ValueError("Next page repeats an earlier page")
+            seen.add(next_url)
 
     return results
 
