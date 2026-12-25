@@ -211,7 +211,7 @@ def main() -> None:
     )
     parser.add_argument("--catalog", type=Path, default=None)
     parser.add_argument(
-        "--workspace-root", type=Path, default=Path("/Users/d/Projects")
+        "--workspace-root", type=Path, default=Path.home() / "Projects"
     )
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument(

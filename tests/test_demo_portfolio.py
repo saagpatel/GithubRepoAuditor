@@ -500,3 +500,13 @@ def test_history_timestamps_stay_behind_the_published_snapshot() -> None:
     assert newest == generated_at
     assert newest < NOW
     assert newest > NOW - timedelta(hours=CONSUMER_FRESH_WINDOW_HOURS)
+
+
+def test_committed_demo_files_hold_no_home_folder_path() -> None:
+    offenders = [
+        path.name
+        for path in sorted(DEMO_OUTPUT_DIR.iterdir())
+        if path.is_file()
+        and any(marker in path.read_bytes() for marker in (b"/Users/", b"/home/"))
+    ]
+    assert offenders == []
