@@ -7,6 +7,8 @@ SOURCE_ENV := PYTHONPATH=src
 CLI := $(SOURCE_ENV) uv run python -m github_repo_auditor.cli
 USERNAME ?= saagpatel
 ARGS ?=
+CATALOG ?= config/portfolio-catalog.yaml
+OWNER ?= saagpatel
 
 # Setup hints are checked before any tools run. Checks do not regenerate outputs.
 require-tools:
@@ -62,9 +64,14 @@ workbook-signoff:
 	$(SOURCE_ENV) $(PYTHON) -m github_repo_auditor.workbook_gate --record-signoff $(ARGS)
 
 # Read the last line that starts with catalog-check:. Make reports any failure as exit 2.
-# The recipe is silent, and uv is quiet, because ARGS and folder names can be private.
+# CATALOG=PATH and OWNER=NAME reach the shell only as quoted variables, the recipe is
+# silent and uv is quiet, because a path can hold a private name.
+catalog-check: export CATALOG := $(value CATALOG)
+catalog-check: export OWNER := $(value OWNER)
+catalog-check: export ARGS := $(value ARGS)
 catalog-check:
-	@$(SOURCE_ENV) uv run --quiet --locked python -m github_repo_auditor.catalog_check $(ARGS)
+	@if [ -n "$$ARGS" ]; then echo "catalog-check: cannot check: use CATALOG= or OWNER=, not ARGS"; exit 2; fi
+	@$(SOURCE_ENV) uv run --quiet --locked python -m github_repo_auditor.catalog_check --owner="$$OWNER" --catalog="$$CATALOG"
 
 test:
 	$(SOURCE_ENV) $(PYTHON) -m pytest tests/ -v

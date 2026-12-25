@@ -49,6 +49,14 @@ REPOS = [
     row("old", archived=True),
 ]
 USER = {"login": "O", "type": "User", "public_repos": 3, "owned_private_repos": 2}
+OTHERS = "other entries hold a key, field, value or name the auditor does not keep"
+DEFAULTED = (
+    "lifecycle_state",
+    "criticality",
+    "review_cadence",
+    "category",
+    "tool_provenance",
+)
 LEAK = "1 entries name a repository that is not public"
 
 
@@ -61,7 +69,10 @@ def check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
     """
 
     def _check(
-        text: str | bytes = MAIN, rows: object = REPOS, user: object = None
+        text: str | bytes = MAIN,
+        rows: object = REPOS,
+        user: object = None,
+        host: str | None = None,
     ) -> tuple[int, str]:
         path = tmp_path / "catalog.yaml"
         path.write_bytes(text if isinstance(text, bytes) else text.encode())
@@ -81,6 +92,7 @@ def check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
             assert command[0] == "gh"
             assert options["check"] and options["timeout"]
             assert options["stdin"] == subprocess.DEVNULL
+            assert options["env"]["GH_HOST"] == "github.com"
             queue = answers[command[1]]
             answer = queue.pop(0) if len(queue) > 1 else queue[0]
             if isinstance(answer, BaseException):
@@ -90,6 +102,10 @@ def check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
             return subprocess.CompletedProcess(command, 0, stdout=answer)
 
         monkeypatch.setattr(catalog_check.subprocess, "run", fake_gh)
+        if host is None:
+            monkeypatch.delenv("GH_HOST", raising=False)
+        else:
+            monkeypatch.setenv("GH_HOST", host)
         return finish(main(["--owner", "o", "--catalog", str(path)]))
 
     def finish(code: int) -> tuple[int, str]:
@@ -160,10 +176,21 @@ def test_complete_catalog_passes_and_counts_what_it_left_out(check):
             MAIN.replace("  alpha:", "  Tools/alpha:\n    aliases: [Other/alpha]"),
             "unclear: the auditor finds no single entry for alpha",
         ),
-        (MAIN + "zzz: {secret-thing: 1}\n", "1 section(s) the auditor does not know"),
+        (MAIN + "zzz: {secret-thing: 1}\n", "1 section(s) the auditor does not read"),
         (
             MAIN.replace("defaults:\n", "defaults:\n  secret-thing: 1\n"),
-            "the defaults hold an unknown field or value",
+            "the defaults hold a field or value the auditor does not keep",
+        ),
+        (MAIN + "  1.10: {}\n", f"1 {OTHERS}"),
+        (MAIN + "groups: false\n", "1 section(s) the auditor does not read"),
+        (
+            MAIN + "groups:\n  g: {path_prefixes: [A]}\n  G: {path_prefixes: [B]}\n",
+            f"2 {OTHERS}",
+        ),
+        (MAIN + "  x/zzz:\n" + MORE + "  X/ZZZ:\n" + MORE, f"2 {OTHERS}"),
+        (
+            MAIN + "groups:\n  g: {path_prefixes: [A], match_paths: [B]}\n",
+            f"1 {OTHERS}",
         ),
         (
             MAIN + "  Tools/ѕecret-thing:\n" + MORE,
@@ -199,6 +226,10 @@ def test_a_catalog_problem_exits_1(check, text: str, line: str):
         MAIN + "groups:\n  g:\n    path_prefixes: [Tools/secret-thing]\n",
         MAIN + "groups:\n  g:\n    path_prefixes: secret-thing\n",
         MAIN + "groups:\n  g:\n    match_paths: [Secret-Thing]\n",
+        MAIN + "  Tools/Secret_Thing:\n" + MORE,
+        MAIN + "  Secret Thing:\n" + MORE,
+        MAIN + "  secret-thing old:\n" + MORE,
+        MAIN + "groups:\n  g:\n    path_prefixes: ['A/secret - thing/b']\n",
     ],
 )
 def test_a_name_that_is_not_public_is_counted_not_printed(check, text: str):
@@ -224,16 +255,14 @@ def test_a_name_that_yaml_reads_as_another_type_is_found(check, name: str, place
     assert name not in out
 
 
-@pytest.mark.parametrize(
-    "alias", ["[secret-thing]", "{secret-thing: 1}", "!!binary c2VjcmV0LXRoaW5n"]
-)
+@pytest.mark.parametrize("alias", ["[secret-thing]", "{secret-thing: 1}"])
 def test_an_alias_that_is_not_plain_text_is_refused(check, alias: str):
     code, out = check(MAIN.replace("  beta:\n", f"  beta:\n    aliases: [{alias}]\n"))
     assert code == 1
     assert "invalid: beta has a name that is not plain text" in out
     code, out = check(MAIN + f"  zzz:\n    aliases: [{alias}]\n" + MORE)
     assert code == 1
-    assert "1 other entries hold an invalid field, value or name" in out
+    assert f"1 {OTHERS}" in out
 
 
 def test_a_public_name_that_the_auditor_reads_differently_is_unclear(check):
@@ -243,21 +272,24 @@ def test_a_public_name_that_the_auditor_reads_differently_is_unclear(check):
     assert "unclear: the auditor finds no single entry for on\n" in out
 
 
-@pytest.mark.parametrize("field", catalog_check.DEFAULTED_FIELDS)
+@pytest.mark.parametrize("field", DEFAULTED)
 @pytest.mark.parametrize("value", ["montlhy", "false", "", "[monthly]", "{a: monthly}"])
 def test_a_wrong_value_is_not_hidden_by_the_default(check, field: str, value: str):
     base = FULL_DEFAULTS.replace("    lifecycle_state: dormant\n", "")
     assert check(base)[0] == 0
     code, out = check(base.replace("  beta:\n", f"  beta:\n    {field}: {value}\n"))
     assert code == 1
-    assert f"catalog-check: invalid: beta has an unknown {field}\n" in out
+    assert (
+        f"catalog-check: invalid: beta has a {field} the auditor does not keep as written\n"
+        in out
+    )
     for rest in (
         f"  secret-tool:\n    owner: o\n    {field}: {value}\n",
         f"groups:\n  g:\n    path_prefixes: [G]\n    {field}: {value}\n",
     ):
         code, out = check(FULL_DEFAULTS + rest)
         assert code == 1
-        assert "1 other entries hold an invalid field, value or name" in out
+        assert f"1 {OTHERS}" in out
         assert "secret-tool" not in out
 
 
@@ -275,22 +307,189 @@ def test_a_misspelled_field_is_not_hidden_by_the_default(check):
     assert "review_cadance" not in out
     code, out = check(MAIN + "  zzz:\n    alias: [secret-thing]\n" + MORE)
     assert code == 1
-    assert "1 other entries hold an invalid field, value or name" in out
+    assert f"1 {OTHERS}" in out
 
 
-def test_the_known_fields_are_those_the_loader_reads():
-    for reader, known in (
-        (portfolio_catalog._normalize_repo_entries, catalog_check.REPO_FIELDS),
-        (portfolio_catalog._normalize_group_entries, catalog_check.GROUP_FIELDS),
-    ):
-        read = set(re.findall(r'raw_value\.get\(\s*"(\w+)"', getsource(reader)))
-        assert read | {"operating_path", "intended_disposition"} == known
-    read = set(
-        re.findall(
-            r'defaults\.get\("(\w+)"', getsource(portfolio_catalog._normalize_defaults)
-        )
+def fields_of(reader) -> list[str]:
+    """Every field that a function of the loader reads from an entry."""
+    source = getsource(reader)
+    if "_normalize_operating_path(" in source:
+        source += getsource(portfolio_catalog._normalize_operating_path)
+    return sorted(set(re.findall(r'(?:raw_value|defaults)\.get\(\s*"(\w+)"', source)))
+
+
+REPO_FIELDS = fields_of(portfolio_catalog._normalize_repo_entries)
+GROUP_FIELDS = fields_of(portfolio_catalog._normalize_group_entries)
+DEFAULT_FIELDS = fields_of(portfolio_catalog._normalize_defaults)
+GOOD = {
+    "lifecycle_state": "Active",
+    "criticality": "high",
+    "review_cadence": "' weekly '",
+    "category": "fun",
+    "tool_provenance": "codex",
+    "operating_path": "maintain",
+    "doctor_standard": "basic",
+    "automation_eligible": "true",
+    "aliases": "[another]",
+    "path_prefixes": "[Tools/]",
+    "match_paths": "[Tools]",
+    "order": "7",
+}
+
+
+def with_field(place: str, field: str, value: str) -> str:
+    """Return a complete catalog in which one field has the given value."""
+    if place == "defaults":
+        start, _, rest = MAIN.partition("  review_cadence: monthly\n")
+        cadence = "" if field == "review_cadence" else "  review_cadence: monthly\n"
+        return f"{start}{cadence}  {field}: {value}\n{rest}"
+    if place == "groups":
+        paths = "" if field.endswith(("prefixes", "paths")) else "path_prefixes: [G], "
+        return MAIN + f"groups:\n  g: {{{paths}{field}: {value}}}\n"
+    head, beta = MAIN.split("  beta:\n")
+    beta = re.sub(rf"    {field}: .*\n", "", beta)
+    return f"{head}  beta:\n{beta}    {field}: {value}\n"
+
+
+@pytest.mark.parametrize(
+    ("place", "field"),
+    [("repos", field) for field in REPO_FIELDS]
+    + [("groups", field) for field in GROUP_FIELDS]
+    + [("defaults", field) for field in DEFAULT_FIELDS],
+)
+def test_every_field_of_the_loader_is_compared(check, place: str, field: str):
+    # The deprecated field always brings a warning of the loader.
+    good = GOOD.get(field, "Some text")
+    if field != "intended_disposition":
+        assert check(with_field(place, field, good)) == check()
+    # YAML reads the first as 16, the second as false and the third as nothing.
+    for value in ("0x10", "off", "~", "{a: b}", "[[a]]"):
+        code, out = check(with_field(place, field, value))
+        assert code == 1
+        assert {
+            "repos": "catalog-check: invalid: beta has a",
+            "groups": f"catalog-check: 1 {OTHERS}",
+            "defaults": "catalog-check: the defaults hold",
+        }[place] in out
+
+
+def test_the_loader_fields_are_found():
+    assert {"owner", "doctor_standard", "aliases", "operating_path"} < set(REPO_FIELDS)
+    assert {"order", "match_paths", "operating_path"} < set(GROUP_FIELDS)
+    assert set(DEFAULTED) < set(DEFAULT_FIELDS)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("doctor_standard", "fulll"),
+        ("automation_eligible", "ture"),
+        ("operating_path", "off"),
+        ("catalog_key", "beta"),
+        ("has_explicit_entry", "true"),
+    ],
+)
+def test_a_value_the_loader_drops_is_a_problem(check, field: str, value: str):
+    code, out = check(with_field("repos", field, value))
+    assert code == 1
+    assert "catalog-check: invalid: beta has a" in out
+
+
+def test_an_alias_the_loader_drops_is_a_problem(check):
+    for alias in ("null", "0", "''", "on"):
+        text = MAIN.replace("  beta:\n", f"  beta:\n    aliases: [{alias}]\n")
+        code, out = check(text)
+        assert code == 1
+        assert "invalid: beta has a name the auditor does not keep" in out
+
+
+def test_the_entry_the_auditor_uses_must_be_the_written_one(check):
+    """The key 1.10 is 1.1 for the auditor and takes the place of the alias."""
+    text = MAIN.replace("  beta:\n", "  beta:\n    aliases: ['1.1']\n")
+    rows = [*REPOS, row("1.1")]
+    rows.remove(row("beta"))
+    assert check(text, rows)[0] == 0
+    code, out = check(text + "  1.10:\n" + MORE, rows)
+    assert code == 1
+    assert "unclear: the auditor finds no single entry for 1.1\n" in out
+
+
+@pytest.mark.parametrize("field", ["owner", "purpose"])
+def test_owner_and_purpose_must_be_in_the_loaded_entry_too(check, monkeypatch, field):
+    load = catalog_check.load_portfolio_catalog
+
+    def load_without_field(path: Path):
+        loaded = load(path)
+        loaded["repos"]["beta"][field] = ""
+        return loaded
+
+    monkeypatch.setattr(catalog_check, "load_portfolio_catalog", load_without_field)
+    code, out = check()
+    assert code == 1
+    assert f"incomplete: beta has no {field}\n" in out
+
+
+def test_the_owner_in_a_full_name_is_not_a_repository(check):
+    text = MAIN.replace("  beta:", "  o/beta:")
+    assert check(text, [*REPOS, row("o", "PRIVATE")])[0] == 0
+    code, out = check(MAIN + "  o:\n" + MORE, [*REPOS, row("o", "PRIVATE")])
+    assert code == 1
+    assert LEAK in out
+
+
+def test_a_public_name_may_look_like_a_hidden_one(check):
+    rows = [REPOS[0], row("be_ta"), *REPOS[2:], row("be-ta", "PRIVATE")]
+    assert check(MAIN.replace("  beta:", "  Tools/be_ta:"), rows)[0] == 0
+    assert LEAK in check(MAIN.replace("  beta:", "  Tools/be ta:"), rows)[1]
+
+
+@pytest.mark.parametrize("host", ["", "github.com", "GitHub.com"])
+def test_the_usual_host_can_pass(check, host: str):
+    assert check(host=host)[0] == 0
+
+
+def test_another_host_proves_nothing(check):
+    code, out = check(host="secret-thing.example")
+    assert code == 2
+    assert "GH_HOST is set to a host other than github.com" in out
+
+
+def test_a_missing_scope_names_the_command(check):
+    _, out = check(MAIN, REPOS, without("owned_private_repos"))
+    assert out == (
+        "catalog-check: cannot check: GitHub does not report how many private "
+        "repositories the owner has; run gh auth refresh --scopes read:user (this "
+        "does not help when GH_TOKEN or GITHUB_TOKEN is set)\n"
     )
-    assert read == catalog_check.DEFAULT_FIELDS
+
+
+def test_a_catalog_over_the_size_limit_is_refused(check, monkeypatch):
+    monkeypatch.setattr(catalog_check, "MAX_CATALOG_BYTES", len(MAIN) - 1)
+    code, out = check()
+    assert code == 2
+    assert "the catalog is too large" in out
+    monkeypatch.setattr(catalog_check, "MAX_CATALOG_BYTES", len(MAIN))
+    assert check()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        re.sub(r"purpose: Second", "!!null purpose: Second", MAIN),
+        MAIN.replace("state: dormant", "state: !!null dormant"),
+        MAIN.replace("state: dormant", "state: ! dormant"),
+        MAIN + "!!null groups:\n  secret-thing: {path_prefixes: [A]}\n",
+        MAIN + "  zzz: !!map {owner: o}\n",
+        MAIN + "  zzz:\n    aliases: !!seq [a]\n",
+        MAIN + "  zzz:\n    aliases: [!!binary c2VjcmV0LXRoaW5n]\n",
+        MAIN + "  zzz: &secret-thing {owner: o}\n",
+        "%TAG !s! tag:secret-thing,2026:\n---" + MAIN,
+    ],
+)
+def test_tags_and_anchors_are_refused(check, text: str):
+    code, out = check(text)
+    assert code == 2
+    assert "YAML anchors, aliases or explicit tags" in out
 
 
 @pytest.mark.parametrize("field", ["owner", "purpose"])
@@ -311,7 +510,6 @@ def test_an_owner_or_purpose_without_words_is_missing(check, field: str, value: 
         MAIN.replace("  beta:", "  o/Beta:"),
         MAIN.replace("  beta:", "  zzz:\n    aliases: [beta]"),
         MAIN.replace("  beta:", "  ' Beta ':"),
-        MAIN.replace("  beta:", "  beta:\n    aliases: [null, 0]"),
         MAIN.replace("  beta:", "  beta:\n    aliases:"),
         "\ufeff" + MAIN,
         "---" + MAIN + "...\n",
@@ -321,7 +519,6 @@ def test_an_owner_or_purpose_without_words_is_missing(check, field: str, value: 
         "full name",
         "alias",
         "spaces",
-        "empty alias of another",
         "no alias",
         "byte order mark",
         "one marked document",
@@ -362,6 +559,10 @@ def test_every_way_to_name_a_repository_is_found(check, text: str):
 def test_a_catalog_that_cannot_be_read_in_full_exits_2(check, text: str | bytes):
     code, _ = check(text)
     assert code == 2
+
+
+def test_a_field_name_that_is_a_list_exits_2(check):
+    assert check(MAIN + "  zzz:\n    ? [secret-thing]\n    : 1\n")[0] == 2
 
 
 def test_an_inline_merge_key_is_a_problem(check):
@@ -574,23 +775,44 @@ def test_a_gh_program_that_misbehaves_exits_2(
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
-def test_make_prints_neither_the_arguments_nor_the_folder(tmp_path: Path):
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/x/secret-thing/c.yaml",
+        "/x/(secret-thing)/c.yaml",
+        "/x;secret-thing <a >b &",
+        '/x/"secret-thing',
+        "/x/'secret-thing",
+        "/x/secret-thing two  spaces/`c`.yaml",
+        "-secret-thing",
+    ],
+)
+def test_make_prints_no_path_and_passes_it_whole(tmp_path: Path, path: str):
     tools = tmp_path / "tools"
+    got = tmp_path / "got"
     program(
         tools,
         "uv",
         'case " $* " in *" --quiet "*) ;; *) echo "Building in $PWD" >&2 ;; esac\n'
-        'case " $* " in *"secret-thing"*) echo "catalog-check: got it" ;; esac\n'
-        "exit 2\n",
+        f"for last; do :; done; printf %s \"$last\" > '{got}'\n"
+        "echo 'catalog-check: got it'; exit 2\n",
     )
-    result = subprocess.run(
-        ["make", "catalog-check", "ARGS=--catalog /x/secret-thing/c.yaml"],
-        cwd=ROOT,
-        env={"PATH": f"{tools}:{os.environ['PATH']}"},
-        capture_output=True,
-        text=True,
-    )
-    printed = result.stdout + result.stderr
-    assert result.returncode == 2
-    assert "catalog-check: got it" in printed
-    assert "secret-thing" not in printed and str(ROOT) not in printed
+
+    def make(argument: str) -> str:
+        result = subprocess.run(
+            ["make", "catalog-check", argument],
+            cwd=ROOT,
+            env={"PATH": f"{tools}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        printed = result.stdout + result.stderr
+        assert result.returncode == 2
+        assert "secret-thing" not in printed and str(ROOT) not in printed
+        return printed
+
+    assert "catalog-check: got it" in make(f"CATALOG={path}")
+    assert got.read_text() == f"--catalog={path}"
+    got.unlink()
+    assert "catalog-check: cannot check: use CATALOG= or OWNER=" in make(f"ARGS={path}")
+    assert not got.exists()

@@ -4,18 +4,21 @@ Every public repository that is not archived must be claimed by exactly one
 catalog entry, with an owner, a purpose of at most 120 characters, a lifecycle
 state and a review cadence. An entry claims a repository by its name, its full
 name, the last part of a path key, or an alias, as in the auditor's own
-``catalog_entry_for_repo``. A field the auditor does not know, or a value it
-would silently replace by a default, is a problem.
+``catalog_entry_for_repo``. Every field and name is compared with what the
+auditor's loader made of it. One that the loader changed or dropped is a problem,
+apart from letter case and outer spaces.
 
-No repository key, alias, group key or group path may hold the name of a
-repository that is not public. These are compared as they are written in the
-file. Free text such as a purpose, and comments, are not searched for names.
+No repository key, alias, group key or group path may hold the name of one of the
+owner's repositories that is not public. Letter case does not matter, and ``-``,
+``_`` and spaces are equal. Free text such as a purpose, and comments, are not
+searched for names.
 
 The project list counts only when it is proven to be whole: ``gh`` must be signed
 in as the owner, a personal account, and the numbers of public and private
 repositories GitHub reports for that account must equal the numbers in the list.
 GitHub reports the private number only to a sign-in with the ``read:user`` or
-``user`` scope.
+``user`` scope. ``gh auth refresh --scopes read:user`` adds it, but does not help
+when ``GH_TOKEN`` or ``GITHUB_TOKEN`` is set.
 
 The output names public repositories only. Everything else is counted, because an
 entry, a loader message, a YAML excerpt, a path or a ``gh`` error can hold a
@@ -32,9 +35,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -43,11 +48,7 @@ import yaml
 
 from github_repo_auditor.portfolio_catalog import (
     DEFAULT_CATALOG_PATH,
-    VALID_CATEGORY_TAGS,
-    VALID_CRITICALITY,
-    VALID_LIFECYCLE_STATES,
-    VALID_REVIEW_CADENCE,
-    VALID_TOOL_PROVENANCE,
+    _normalize_relative_prefix,
     catalog_entry_for_repo,
     load_portfolio_catalog,
 )
@@ -59,44 +60,15 @@ GH_TIMEOUT_SECONDS = 120
 VISIBILITIES = {"PUBLIC", "PRIVATE", "INTERNAL"}
 REPO_NAME = re.compile(r"[A-Za-z0-9._-]+")
 
-YAML_TAG = "tag:yaml.org,2002:"
-# The types YAML gives to plain text such as on, null, 1.0 or 2026-01-01.
-SCALAR_TAGS = {
-    YAML_TAG + kind for kind in ("str", "null", "bool", "int", "float", "timestamp")
-}
-
-# The loader replaces an unknown value of these fields by the default, silently.
-DEFAULTED_FIELDS = {
-    "lifecycle_state": VALID_LIFECYCLE_STATES,
-    "criticality": VALID_CRITICALITY,
-    "review_cadence": VALID_REVIEW_CADENCE,
-    "category": VALID_CATEGORY_TAGS,
-    "tool_provenance": VALID_TOOL_PROVENANCE,
-}
-SHARED_FIELDS = {
-    *DEFAULTED_FIELDS,
-    "owner",
-    "team",
-    "purpose",
-    "operating_path",
-    "intended_disposition",
-    "maturity_program",
-    "target_maturity",
-    "notes",
-    "doctor_standard",
-}
-REPO_FIELDS = SHARED_FIELDS | {"aliases", "automation_eligible"}
-GROUP_FIELDS = SHARED_FIELDS | {
-    "label",
-    "section_marker",
-    "section_label",
-    "section_note",
-    "order",
-    "path_prefixes",
-    "match_paths",
-}
-DEFAULT_FIELDS = {*DEFAULTED_FIELDS, "maturity_program", "target_maturity"}
+GITHUB_HOST = "github.com"
 ROOT_FIELDS = {"defaults", "groups", "repos"}
+# The fields that hold names, by the field in which the loader keeps the entry's key.
+NAME_LISTS = {
+    "catalog_key": {"aliases"},
+    "group_key": {"path_prefixes", "match_paths"},
+}
+# What the loader adds to an entry by itself; the file cannot set these.
+LOADER_FIELDS = {"catalog_key", "group_key", "matched_by", "has_explicit_entry"}
 
 
 class CannotCheckError(Exception):
@@ -118,7 +90,7 @@ class WrittenCatalog:
     repos: list[WrittenEntry]
     groups: list[WrittenEntry]
     faulty_defaults: bool
-    unknown_sections: int
+    unread_sections: int
 
 
 def parse_repo_list(text: str) -> list[dict[str, Any]]:
@@ -154,6 +126,7 @@ def _run_gh(label: str, arguments: list[str]) -> str:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",
+            env={**os.environ, "GH_HOST": GITHUB_HOST},
             check=True,
             timeout=GH_TIMEOUT_SECONDS,
         ).stdout
@@ -195,7 +168,8 @@ def fetch_owned_counts(owner: str) -> dict[str, int]:
     if any(type(count) is not int for count in counts.values()):
         raise CannotCheckError(
             "GitHub does not report how many private repositories the owner has; "
-            "the gh sign-in needs the read:user scope"
+            "run gh auth refresh --scopes read:user (this does not help when "
+            "GH_TOKEN or GITHUB_TOKEN is set)"
         )
     return counts
 
@@ -205,6 +179,9 @@ def fetch_whole_repo_list(owner: str) -> list[dict[str, Any]]:
 
     A repository made or deleted meanwhile breaks the agreement, so try twice.
     """
+    host = os.environ.get("GH_HOST", "").strip().lower()
+    if host not in {"", GITHUB_HOST}:
+        raise CannotCheckError(f"GH_HOST is set to a host other than {GITHUB_HOST}")
     for _ in range(2):
         before = fetch_owned_counts(owner)
         repos = fetch_repo_list(owner)
@@ -223,51 +200,67 @@ def _pairs(node: yaml.Node | None) -> list[tuple[yaml.Node, yaml.Node]]:
     return node.value if isinstance(node, yaml.MappingNode) else []
 
 
-def _is_plain(node: yaml.Node | None) -> bool:
-    return isinstance(node, yaml.ScalarNode) and node.tag in SCALAR_TAGS
+def _has_words(value: object) -> bool:
+    return isinstance(value, str) and any(char.isalnum() for char in value)
 
 
 def _is_text(node: yaml.Node | None) -> bool:
+    return node is not None and node.tag.endswith(":str") and _has_words(node.value)
+
+
+def _is_kept(node: yaml.Node, fields: dict[str, Any], name: str) -> bool:
+    """Tell whether the loader made of a written value just what it says."""
     return (
         isinstance(node, yaml.ScalarNode)
-        and node.tag == YAML_TAG + "str"
-        and any(char.isalnum() for char in node.value)
+        and name in fields
+        and node.value.strip().lower() == str(fields[name]).strip().lower()
     )
 
 
 def _read_entries(
-    pairs: list[tuple[yaml.Node, yaml.Node]],
-    known: set[str],
-    name_lists: tuple[str, ...] = (),
+    section: yaml.Node | None, loaded: dict[str, Any], key_field: str
 ) -> list[WrittenEntry]:
-    """Collect keys, listed names and faulty fields before any type is guessed."""
+    """Collect every entry as it is written, and what the loader did not keep."""
+    pairs = _pairs(section)
+    keys = Counter(str(key.value).strip().lower() for key, _ in pairs)
     entries = []
-    for key, value in pairs:
-        fields = _pairs(value)
-        names, faults = [key], []
-        for field, content in fields:
-            if not isinstance(field, yaml.ScalarNode) or field.value not in known:
-                faults.append("a field the auditor does not know")
-            elif field.value in name_lists:
+    for key_node, value in pairs:
+        key = str(key_node.value).strip()
+        own = loaded.get(key.lower(), {})
+        names, faults = [key_node.value], []
+        if own.get(key_field) != key or keys[key.lower()] > 1:
+            faults.append("a key the auditor does not keep")
+        for field_node, content in _pairs(value):
+            field = str(field_node.value)
+            if field in NAME_LISTS[key_field]:
+                listed = [content]
                 if isinstance(content, yaml.SequenceNode):
-                    names += content.value
-                elif _is_plain(content):
-                    names += [content] if content.value else []
-                else:
-                    faults.append(f"an unreadable {field.value}")
-            elif field.value in DEFAULTED_FIELDS and not (
-                _is_plain(content)
-                and content.value.strip().lower() in DEFAULTED_FIELDS[field.value]
-            ):
-                faults.append(f"an unknown {field.value}")
-        if not all(_is_plain(name) for name in names):
-            faults.append("a name that is not plain text")
+                    listed = content.value
+                elif content.value == "":
+                    listed = []
+                for node in listed:
+                    if not isinstance(node, yaml.ScalarNode):
+                        faults.append("a name that is not plain text")
+                        continue
+                    names.append(node.value)
+                    if key_field == "group_key":
+                        prefix = _normalize_relative_prefix(node.value)
+                        kept = prefix in own.get("path_prefixes", [])
+                    else:
+                        reader = loaded.get(node.value.strip().lower(), {})
+                        kept = reader.get(key_field) == key
+                    if not kept:
+                        faults.append("a name the auditor does not keep")
+            elif field not in own or field in LOADER_FIELDS:
+                faults.append("a field the auditor does not know")
+            elif not _is_kept(content, own, field):
+                faults.append(f"a {field} the auditor does not keep as written")
         entries.append(
             WrittenEntry(
-                key=str(key.value).strip(),
-                names=[n.value for n in names if isinstance(n, yaml.ScalarNode)],
-                fields={str(field.value): content for field, content in fields},
-                faults=faults,
+                key,
+                names,
+                {str(field.value): content for field, content in _pairs(value)},
+                faults,
             )
         )
     return entries
@@ -284,9 +277,12 @@ def read_catalog(path: Path) -> tuple[WrittenCatalog, dict[str, Any]]:
             raise CannotCheckError("the catalog is too large")
         text = raw.decode("utf-8")
         root = yaml.compose(text, Loader=yaml.SafeLoader)
-        # An alias can repeat text without end or hide what an entry holds.
-        if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(text)):
-            raise CannotCheckError("the catalog uses YAML aliases (*name)")
+        # Anchors, aliases and tags can hide what an entry holds, or hold a name.
+        for event in yaml.parse(text):
+            if any(getattr(event, part, None) for part in ("anchor", "tag", "tags")):
+                raise CannotCheckError(
+                    "the catalog uses YAML anchors, aliases or explicit tags"
+                )
         loaded = load_portfolio_catalog(path)
         if path.read_bytes() != raw:
             raise CannotCheckError("the catalog changed while it was read")
@@ -303,19 +299,17 @@ def read_catalog(path: Path) -> tuple[WrittenCatalog, dict[str, Any]]:
     if len(sections) != len(pairs):
         raise CannotCheckError("the catalog holds a section twice")
     written = WrittenCatalog(
-        repos=_read_entries(_pairs(sections["repos"]), REPO_FIELDS, ("aliases",)),
-        groups=_read_entries(
-            _pairs(sections.get("groups")),
-            GROUP_FIELDS,
-            ("path_prefixes", "match_paths"),
-        ),
+        repos=_read_entries(sections["repos"], loaded["repos"], "catalog_key"),
+        groups=_read_entries(sections.get("groups"), loaded["groups"], "group_key"),
         faulty_defaults=any(
-            entry.faults
-            for entry in _read_entries(
-                [pair for pair in pairs if pair[0].value == "defaults"], DEFAULT_FIELDS
-            )
+            not _is_kept(value, loaded["defaults"], str(field.value))
+            for field, value in _pairs(sections.get("defaults"))
         ),
-        unknown_sections=len(set(sections) - ROOT_FIELDS),
+        unread_sections=sum(
+            name not in ROOT_FIELDS
+            or not (isinstance(value, yaml.MappingNode) or value.value == "")
+            for name, value in sections.items()
+        ),
     )
     return written, loaded
 
@@ -326,13 +320,22 @@ def _claims(entry: WrittenEntry) -> set[str]:
     return keys | {key.rsplit("/", 1)[-1] for key in keys}
 
 
-def _mentions(entry: WrittenEntry, owner: str) -> set[str]:
-    """Return every part of a key, alias or path that could be a repository name."""
+def _fold(name: str) -> str:
+    """Make spellings equal that differ in letter case or in ``-``, ``_``, space."""
+    lowered = name.strip().lower()
+    return re.sub(r"[-_\s]+", "-", lowered).strip("-") or lowered
+
+
+def _mentions(entry: WrittenEntry, owner: str, public: set[str]) -> set[str]:
+    """Return every part of a key, alias or path that could be a hidden name."""
     found: set[str] = set()
     for name in entry.names:
         text = name.strip().lower().removeprefix(f"{owner.lower()}/")
-        parts = re.findall(REPO_NAME, text)
-        found.update(parts, (part.removesuffix(".git") for part in parts))
+        parts = re.split(r"[^a-z0-9._\-\s]+", text) + REPO_NAME.findall(text)
+        for part in parts:
+            part = part.strip().removesuffix(".git")
+            if part not in public:
+                found.add(_fold(part))
     return found
 
 
@@ -348,16 +351,17 @@ def check_catalog(
     messages = len(loaded.get("errors", [])) + len(loaded.get("warnings", []))
     if messages:
         problems.append(f"the catalog loader reports {messages} problem(s)")
-    if written.unknown_sections:
+    if written.unread_sections:
         problems.append(
-            f"{written.unknown_sections} section(s) the auditor does not know"
+            f"{written.unread_sections} section(s) the auditor does not read"
         )
     if written.faulty_defaults:
-        problems.append("the defaults hold an unknown field or value")
+        problems.append("the defaults hold a field or value the auditor does not keep")
 
     everything = [*written.repos, *written.groups]
-    hidden = {repo["name"].lower() for repo in repos if repo["visibility"] != "PUBLIC"}
-    leaks = sum(1 for entry in everything if _mentions(entry, owner) & hidden)
+    public = {r["name"].lower() for r in repos if r["visibility"] == "PUBLIC"}
+    hidden = {_fold(r["name"]) for r in repos if r["visibility"] != "PUBLIC"}
+    leaks = sum(1 for entry in everything if _mentions(entry, owner, public) & hidden)
     if leaks:
         problems.append(f"{leaks} entries name a repository that is not public")
     foreign = sum(1 for entry in everything if not "".join(entry.names).isascii())
@@ -387,7 +391,7 @@ def check_catalog(
             problems.append(f"unclear: the auditor finds no single entry for {name}")
             continue
         for field in ("owner", "purpose"):
-            if not _is_text(source.fields.get(field)):
+            if not (_is_text(source.fields.get(field)) and _has_words(entry[field])):
                 problems.append(f"incomplete: {name} has no {field}")
         for field in ("lifecycle_state", "review_cadence"):
             if not entry.get(field):
@@ -404,7 +408,9 @@ def check_catalog(
     others = [e for i, e in enumerate(written.repos) if i not in users]
     faulty = sum(1 for entry in [*others, *written.groups] if entry.faults)
     if faulty:
-        problems.append(f"{faulty} other entries hold an invalid field, value or name")
+        problems.append(
+            f"{faulty} other entries hold a key, field, value or name the auditor does not keep"
+        )
     return problems
 
 
