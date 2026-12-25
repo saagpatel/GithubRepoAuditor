@@ -39,6 +39,8 @@ class BurndownReport:
     repos_touched: int  # distinct repos that appear in at least one entry
     repos_checked: int = 0  # repos in the alerts file that were checked in full
     unread_repos: tuple[str, ...] = ()  # sorted repos that were not
+    unfixed_alerts: int = 0  # critical or high runtime alerts without a fix
+    unfixed_repos: tuple[str, ...] = ()  # sorted repos that have them
 
     def to_dict(self) -> dict:
         return {
@@ -47,6 +49,8 @@ class BurndownReport:
             "repos_touched": self.repos_touched,
             "repos_checked": self.repos_checked,
             "unread_repos": list(self.unread_repos),
+            "unfixed_alerts": self.unfixed_alerts,
+            "unfixed_repos": list(self.unfixed_repos),
             "entries": [e.to_dict() for e in self.entries],
         }
 
@@ -140,6 +144,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
     groups: dict[str | tuple, dict] = {}
 
     unread: set[str] = set()
+    unfixed: list[str] = []  # one repo name per alert without a fix
 
     for raw_name, repo_data in ghas_data.items():
         # A saved file can hold characters that no report can be written with.
@@ -161,11 +166,13 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
             # Filter: runtime scope only (exclude "development" and None)
             if scope != "runtime":
                 continue
-            # Filter: fixable only
-            if not first_patched:
-                continue
             # Filter: critical or high severity only
             if severity not in _SEVERITY_RANK:
+                continue
+            # Filter: fixable only; the others are counted
+            if not first_patched:
+                if repo_name not in unread:
+                    unfixed.append(repo_name)
                 continue
 
             key = _advisory_key(detail)
@@ -219,6 +226,8 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
         repos_touched=len(all_repos_touched),
         repos_checked=len(ghas_data) - len(unread),
         unread_repos=tuple(sorted(unread)),
+        unfixed_alerts=len(unfixed),
+        unfixed_repos=tuple(sorted(set(unfixed))),
     )
 
 
@@ -228,14 +237,17 @@ def _repos_label(repos: tuple[str, ...]) -> str:
     return f"{label} (+{len(repos) - 4} more)" if len(repos) > 4 else label
 
 
-def render_burndown_markdown(report: BurndownReport) -> str:
+def render_burndown_markdown(report: BurndownReport, source: str = "") -> str:
     """Render the burndown report as a Markdown document.
 
     Produces a ``# Security Burndown`` heading, a summary line, and a ranked
     table of advisories.  An empty report is "clear" only when every repo in
-    the alerts file was read in full; the others are named first.
+    the alerts file was read in full and no critical or high runtime alert waits
+    for a fix; the exceptions are named first.  ``source`` names the alerts file.
     """
     lines: list[str] = ["# Security Burndown", ""]
+    if source:
+        lines += [f"Alerts file: {source}", ""]
 
     if report.unread_repos:
         lines.append(
@@ -243,12 +255,20 @@ def render_burndown_markdown(report: BurndownReport) -> str:
             f"checked in full: {', '.join(report.unread_repos)}."
         )
         lines.append("")
-        if not report.entries:
-            lines.append(
-                "No fixable prod-reachable high/critical advisories "
-                f"in the {report.repos_checked} repo(s) checked in full."
-            )
-            return "\n".join(lines)
+
+    if report.unfixed_alerts:
+        lines.append(
+            f"**No fix yet:** {report.unfixed_alerts} open critical or high runtime "
+            f"alert(s) in {', '.join(report.unfixed_repos)}."
+        )
+        lines.append("")
+
+    if not report.entries and (report.unread_repos or report.unfixed_alerts):
+        lines.append(
+            "No fixable prod-reachable high/critical advisories "
+            f"in the {report.repos_checked} repo(s) checked in full."
+        )
+        return "\n".join(lines)
 
     if not report.entries:
         lines.append(

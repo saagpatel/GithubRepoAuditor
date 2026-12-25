@@ -209,7 +209,7 @@ def run_security_burndown_mode(args: Any) -> None:
         )
         raise SystemExit(0)
     report = build_security_burndown(ghas_data)
-    markdown = render_burndown_markdown(report)
+    markdown = render_burndown_markdown(report, source=ghas_path.name)
     print(markdown)
     today = datetime.date.today().isoformat()
     out_path = output_dir / f"security-burndown-{username}-{today}.md"

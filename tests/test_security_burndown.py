@@ -1044,6 +1044,28 @@ class TestUnreadRepos:
         entry = {"dependabot": _counts(**{key: 1}), "dependabot_details": []}
         assert build_security_burndown({"r": entry}).unread_repos == ("r",)
 
+    def test_open_alert_without_a_fix_is_named_and_never_clear(self) -> None:
+        row = {
+            "scope": "runtime",
+            "severity": "critical",
+            "first_patched_version": None,
+        }
+        build_tool = {**row, "scope": "development"}
+        entry = {
+            "dependabot": _counts(critical=3),
+            "dependabot_details": [row, row, build_tool],
+            "dependabot_details_complete": True,
+        }
+        report = build_security_burndown({"b": entry, "a": entry})
+        assert (report.unfixed_alerts, report.unfixed_repos) == (4, ("a", "b"))
+        assert (report.repos_checked, report.unread_repos) == (2, ())
+        text = render_burndown_markdown(report, source="alerts.json")
+        assert (
+            "**No fix yet:** 4 open critical or high runtime alert(s) in a, b." in text
+        )
+        assert "Alerts file: alerts.json" in text
+        assert "clear" not in text
+
     @pytest.mark.parametrize("mark", [False, None, 1, 1.0, "true"])
     def test_only_true_marks_a_complete_list(self, mark: object) -> None:
         entry = {

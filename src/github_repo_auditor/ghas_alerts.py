@@ -23,8 +23,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from collections import defaultdict
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 
@@ -37,7 +39,7 @@ logger = logging.getLogger(__name__)
 GITHUB_API_BASE_URL = os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")
 
 # Sentinel params used to namespace GHAS cache entries separately from GitHub API
-_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts", "__count_contract": "2"}
+_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts", "__count_contract": "3"}
 
 # 403 / 404 / 410 → GHAS not enabled for this repo (expected, not an error)
 _EXPECTED_UNAVAILABLE_STATUSES = {403, 404, 410}
@@ -57,6 +59,26 @@ _CODE_SCANNING_BUCKET: dict[str, str] = {
 }
 
 
+def _next_position(resp: requests.Response) -> dict[str, str] | None:
+    """Return the ``page`` or ``after`` of the next link, or None on the last page.
+
+    Only the position is taken from the link, never its address. A next link
+    that does not name exactly one position raises ValueError.
+    """
+    header = resp.headers.get("Link", "")
+    next_url = resp.links.get("next", {}).get("url") or next_link_from_header(header)
+    if not next_url:
+        # The word "next" outside the addresses means that there is a next page.
+        if re.search(r"\bnext\b", re.sub(r"<[^>]*>", "", header), re.IGNORECASE):
+            raise ValueError("Next link cannot be read")
+        return None
+    query = parse_qs(urlsplit(next_url).query)
+    found = [(key, v) for key in ("page", "after") for v in query.get(key, [])]
+    if len(found) != 1:
+        raise ValueError("Next link does not name one position")
+    return dict(found)
+
+
 def _paginate(
     session: requests.Session,
     url: str,
@@ -69,13 +91,25 @@ def _paginate(
 
     Respects Retry-After on 429 via the session's HTTPAdapter Retry config.
     Fails soft: on non-2xx (after retries) raises HTTPError to the caller.
+
+    Every page is asked for at ``url`` with ``params``; a next link supplies only
+    the position. So it cannot lead to another host, repository or alert list, or
+    change the filters. A redirect, a cursor that comes round again and a
+    numbered page out of order raise ValueError, and the caller reports the count
+    as unavailable instead of complete.
     """
     results = [] if results is None else results
-    next_url: str | None = url
-    current_params = dict(params or {})
+    position: dict[str, str] = {}
+    pages = 0
+    cursors: set[str] = set()
 
-    while next_url:
-        resp = session.get(next_url, params=current_params, timeout=30)
+    while True:
+        resp = session.get(
+            url,
+            params={**(params or {}), **position},
+            timeout=30,
+            allow_redirects=False,
+        )
         resp.raise_for_status()
         if resp.status_code != 200:
             raise ValueError(
@@ -88,20 +122,19 @@ def _paginate(
         results.extend(rows)
         if len(rows) != len(page):
             raise ValueError("Expected a list of alert objects")
+        pages += 1
 
-        # After first page, params are baked into the next URL from Link header
-        current_params = {}
-
-        # Parse Link header for rel="next"
-        next_url = None
-        next_link = resp.links.get("next", {}).get("url")
-        if next_link:
-            next_url = next_link
-        else:
-            link_header = resp.headers.get("Link", "")
-            next_url = next_link_from_header(link_header)
-
-    return results
+        following = _next_position(resp)
+        if following is None:
+            return results
+        if "page" in following and following["page"] != str(pages + 1):
+            raise ValueError("Next page is not the one after this page")
+        if following.get("after") in cursors:
+            raise ValueError("Next page repeats an earlier page")
+        if position and position.keys() != following.keys():
+            raise ValueError("Next link changes from pages to cursors or back")
+        cursors.update(following.values())
+        position = following
 
 
 def _make_session(
