@@ -27,6 +27,7 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from github_repo_auditor import decision_answers
 from github_repo_auditor.security_admission import (
     SECURITY_PROVIDERS,
     derive_security_admission,
@@ -172,25 +173,24 @@ def _allowed_security_outcomes(project_name: str) -> list[dict[str, str]]:
             "label": "Accept",
             "effect": (
                 f"You allow one security follow-up in {project_name}. "
-                "Nothing starts by itself: the work is a separate step."
+                "Nothing starts by itself: the work is a separate step. The question "
+                "then waits under Answered for a clean check."
             ),
         },
         {
             "id": "defer",
             "label": "Defer",
             "effect": (
-                "You leave this for later. Nothing stores that, so the question stays "
-                "listed and is asked again with each new security check while any such "
-                "alert is open."
+                f"You leave this for later. The question rests under Answered for "
+                f"{decision_answers.DEFER_DAYS} days and is then asked again."
             ),
         },
         {
             "id": "reject",
             "label": "Reject",
             "effect": (
-                "You decline this for now. Nothing stores that, so the question stays "
-                "listed and is asked again with each new security check while any such "
-                "alert is open."
+                "You decline this for now. The question rests under Answered for as "
+                "long as no alert is new or worse."
             ),
         },
     ]
@@ -367,11 +367,51 @@ def _source_problem(
     return None
 
 
+def _listed_alerts(
+    portfolio_truth: dict[str, Any],
+) -> dict[str, dict[str, dict[int, str] | None]]:
+    """The blocking alerts of each decision key: per check, severity by number.
+
+    A repository listed twice has the alerts of all its entries. A check is None, not
+    known, unless every entry has observed it with a list that matches its counts.
+    """
+    known: dict[str, dict[str, dict[int, str] | None]] = {}
+    for project in _rows(portfolio_truth.get("projects")):
+        identity = _canonical_project_identity(project)
+        checks = known.setdefault(_decision_key(identity, SECURITY_DECISION_TYPE), {})
+        providers = _mapping(_mapping(project.get("security")).get("providers"))
+        for name in SECURITY_PROVIDERS:
+            provider = _mapping(providers.get(name))
+            counts = _mapping(provider.get("counts"))
+            found = decision_answers.read_list(name, provider.get("open_alerts"))
+            before = checks.get(name, {})
+            if (
+                before is None
+                or found is None
+                or provider.get("state") != "observed"
+                or any(
+                    list(found.values()).count(severity) != counts.get(severity)
+                    for severity in decision_answers.RANK[name]
+                )
+            ):
+                checks[name] = None
+                continue
+            rank = decision_answers.RANK[name]
+            checks[name] = before | {
+                number: max(
+                    severity, before.get(number, severity), key=rank.__getitem__
+                )
+                for number, severity in found.items()
+            }
+    return known
+
+
 def _security_decision(
     project: dict[str, Any],
     *,
     portfolio_truth: dict[str, Any],
     source_generation: dict[str, Any],
+    listed: dict[str, dict[str, dict[int, str] | None]],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     basics = _project_basics(project)
     declared = _mapping(project.get("declared"))
@@ -442,6 +482,7 @@ def _security_decision(
         "code_scanning_critical": admission.code_scanning_critical,
         "code_scanning_high": admission.code_scanning_high,
         "secret_scanning_open": admission.secret_scanning_open,
+        "open_alerts": decision_answers.write_alerts(listed[decision_key]),
     }
     fingerprint_payload = {
         "schema_version": FINGERPRINT_SCHEMA_VERSION,
@@ -486,11 +527,11 @@ def _security_decision(
         "readback_contract": readback_contract,
         "source_freshness": evaluated_at,
         "recommended_action": (
-            "No tool records your answer today. To accept, start the work yourself: "
-            "open the repository's Security tab on GitHub, or ask an agent for this one "
-            "follow-up. To defer or reject, you do not need to do anything. The alerts "
-            "are resolved only when a newer complete security check finds no critical or "
-            "high alerts and no leaked secrets."
+            "To answer, copy the command for your choice in Portfolio Command Center and "
+            "run it in Terminal, or give it to an agent. It counts from the next daily "
+            "check on. A new or worse alert always asks again, and no answer closes the "
+            "question: only a newer complete security check that finds no critical or "
+            "high alerts and no leaked secrets does."
         ),
         "do_not_refresh_docs_unless": (
             "Do not refresh context, roadmap, handoff, AGENTS, or docs unless "
@@ -505,6 +546,7 @@ def _build_candidates(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     projects = portfolio_truth.get("projects") or []
     source_generation = _source_generation(portfolio_truth)
+    listed = _listed_alerts(portfolio_truth)
     actionable: list[dict[str, Any]] = []
     withheld: list[dict[str, Any]] = []
     for project in projects:
@@ -520,6 +562,7 @@ def _build_candidates(
                 project,
                 portfolio_truth=portfolio_truth,
                 source_generation=source_generation,
+                listed=listed,
             )
             if item is not None:
                 actionable.append(item)
@@ -794,7 +837,7 @@ def _previous_questions(
         )
     return {
         _decision_key(_text(row["project_identity"]), SECURITY_DECISION_TYPE): row
-        for field in ("withheld_decisions", "decision_queue")
+        for field in ("withheld_decisions", "answered_decisions", "decision_queue")
         for row in _rows(previous_digest.get(field))
         if _is_question(row) and _text(row.get("project_identity"))
     }
@@ -922,10 +965,37 @@ def build_decision_digest(
     portfolio_truth: dict[str, Any],
     *,
     previous_digest: dict[str, Any] | None = None,
+    answers: dict[str, dict[str, Any]] | None = None,
+    answers_state: str = "none",
 ) -> dict[str, Any]:
-    """Build the deterministic producer-owned decision and readback digest."""
+    """Build the deterministic producer-owned decision and readback digest.
+
+    An answer from ``answers`` moves its question from ``decision_queue`` to
+    ``answered_decisions`` and does nothing else: the question is followed, closed
+    and compared with each new check exactly as without it.
+    """
     actionable, candidates = _build_candidates(portfolio_truth)
-    presented = actionable[:MAX_DECISION_QUEUE_ITEMS]
+    previous = _previous_questions(previous_digest)
+    listed = _listed_alerts(portfolio_truth)
+    asked = {item["decision_key"] for item in actionable}
+    answered = {
+        key: decision_answers.follow_answer(
+            entry,
+            previous.get(key),
+            listed.get(key, {}),
+            asking=key in asked,
+            evaluated=_parse_datetime(portfolio_truth.get("generated_at")),
+        )
+        for key, entry in (answers or {}).items()
+    }
+    resting = [
+        item
+        for item in actionable
+        if (state := answered.get(item["decision_key"]))
+        and state["asked_again_because"] is None
+    ]
+    asking = [item for item in actionable if item not in resting]
+    presented = asking[:MAX_DECISION_QUEUE_ITEMS]
     generation = _source_generation(portfolio_truth)
     questions = {
         item["decision_key"]: _withheld(
@@ -938,16 +1008,15 @@ def build_decision_digest(
             ),
             source_generation=generation,
         )
-        for item in actionable[MAX_DECISION_QUEUE_ITEMS:]
+        for item in asking[MAX_DECISION_QUEUE_ITEMS:]
     }
-    questions.update({item["decision_key"]: item for item in presented})
+    questions.update({item["decision_key"]: item for item in [*presented, *resting]})
     others: list[dict[str, Any]] = []
     for row in candidates:
         if _is_question(row):
             questions.setdefault(row["decision_key"], row)
         else:
             others.append(row)
-    previous = _previous_questions(previous_digest)
     kept: dict[str, dict[str, Any]] = {}
     superseded: list[dict[str, Any]] = []
     for key in sorted({*previous, *questions}):
@@ -956,6 +1025,8 @@ def build_decision_digest(
         )
         if row:
             kept[key] = row
+            if answered.get(key):
+                row["answer"] = answered[key]
         if ended:
             superseded.append(ended)
     withheld = [row for row in kept.values() if row["actionability"] == "withheld"]
@@ -964,7 +1035,7 @@ def build_decision_digest(
     summary = summarize_decision_queue(
         presented,
         withheld=withheld,
-        canonical_count=len(actionable),
+        canonical_count=len(asking),
     )
     return {
         "contract_version": DIGEST_CONTRACT_VERSION,
@@ -983,6 +1054,8 @@ def build_decision_digest(
             ).get("produced_at"),
         },
         "decision_queue": presented,
+        "answered_decisions": resting,
+        "answers_state": answers_state,
         "withheld_decisions": withheld,
         "superseded_decisions": superseded,
         "summary": summary,
@@ -1021,6 +1094,20 @@ def render_decision_digest_markdown(digest: dict[str, Any]) -> str:
                 f"Evidence observed `{item['evidence_observed_at']}`; valid until "
                 f"`{item['valid_until']}`. Next: {item['recommended_action']}"
             )
+    lines.extend(["", "### Answered"])
+    if digest.get("answers_state") == "damaged":
+        lines.append("- The file with the answers is damaged, so every question shows.")
+    answered = _rows(digest.get("answered_decisions"))
+    if not answered:
+        lines.append("- No answered question rests.")
+    for item in answered:
+        answer = _mapping(item.get("answer"))
+        again = answer.get("asks_again_at")
+        lines.append(
+            f"- **{item['project']}** [{item['decision_type']}]: "
+            f"{answer.get('outcome')} since `{answer.get('answered_at')}`"
+            + (f", asks again `{again}`." if again else ".")
+        )
     lines.extend(["", "### Withheld Decisions"])
     if not withheld:
         lines.append("- No incomplete decisions are withheld.")
@@ -1068,6 +1155,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--truth", type=Path, required=True)
     parser.add_argument("--previous-digest", type=Path)
     parser.add_argument(
+        "--answers",
+        type=Path,
+        help="another file with the owner's answers than the usual private one",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="explicit local custody path required for the rich digest-json format",
@@ -1094,7 +1186,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.previous_digest
         else None
     )
-    digest = build_decision_digest(truth, previous_digest=previous)
+    answers, state = decision_answers.load_answers(
+        args.answers or decision_answers.default_answers_path()
+    )
+    digest = build_decision_digest(
+        truth, previous_digest=previous, answers=answers, answers_state=state
+    )
     if args.format == "json":
         print(json.dumps(_safe_cli_digest(digest), indent=2, sort_keys=True))
     elif args.format == "digest-json":

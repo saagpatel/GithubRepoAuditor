@@ -602,29 +602,28 @@ def test_decision_texts_say_what_a_person_can_do() -> None:
             "id": "accept",
             "label": "Accept",
             "effect": "You allow one security follow-up in demo-repo. "
-            "Nothing starts by itself: the work is a separate step.",
+            "Nothing starts by itself: the work is a separate step. The question then "
+            "waits under Answered for a clean check.",
         },
         {
             "id": "defer",
             "label": "Defer",
-            "effect": "You leave this for later. Nothing stores that, so the "
-            "question stays listed and is asked again with each new security check "
-            "while any such alert is open.",
+            "effect": "You leave this for later. The question rests under Answered "
+            "for 7 days and is then asked again.",
         },
         {
             "id": "reject",
             "label": "Reject",
-            "effect": "You decline this for now. Nothing stores that, so the "
-            "question stays listed and is asked again with each new security check "
-            "while any such alert is open.",
+            "effect": "You decline this for now. The question rests under Answered "
+            "for as long as no alert is new or worse.",
         },
     ]
     assert item["recommended_action"] == (
-        "No tool records your answer today. To accept, start the work yourself: open "
-        "the repository's Security tab on GitHub, or ask an agent for this one "
-        "follow-up. To defer or reject, you do not need to do anything. The alerts are "
-        "resolved only when a newer complete security check finds no critical or high "
-        "alerts and no leaked secrets."
+        "To answer, copy the command for your choice in Portfolio Command Center and "
+        "run it in Terminal, or give it to an agent. It counts from the next daily "
+        "check on. A new or worse alert always asks again, and no answer closes the "
+        "question: only a newer complete security check that finds no critical or "
+        "high alerts and no leaked secrets does."
     )
     assert item["recommended_action"] in render_decision_digest_markdown(digest)
 

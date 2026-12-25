@@ -9,9 +9,13 @@ from github_repo_auditor.models import RepoMetadata
 
 
 @pytest.fixture(autouse=True)
-def clear_reckoning_overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def clear_reckoning_overlay_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Private runtime settings must not affect fixture exports."""
     monkeypatch.delenv("GHRA_RECKONING_OVERLAY", raising=False)
+    # Never the owner's own answers.
+    monkeypatch.setenv("GHRA_DECISION_ANSWERS", str(tmp_path / "no-answers.json"))
 
 
 @pytest.fixture

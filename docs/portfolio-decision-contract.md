@@ -3,13 +3,11 @@
 `portfolio_decision_digest_v2` is the producer-owned admission and readback
 contract for the existing portfolio decision surfaces. It does not add a queue
 or approval system. GithubRepoAuditor classifies from PortfolioTruth; PCC renders
-the same question and clocks read-only. No tool records the owner's answer today:
-the log that once took it is retired. Accepting means that the owner starts the
-follow-up; deferring or rejecting needs no step. The queue never reads an answer
-back, so a question stays listed and is asked again, under a new fingerprint, with
-each new security receipt while any such alert is open. The alerts are resolved only
-when a newer complete security check finds no critical or high alerts and no leaked
-secrets.
+the same question and clocks read-only. One command remembers
+the owner's answer in a private file, see "The owner's answer". An answer only decides
+in which list a question shows. It starts nothing and closes nothing: the alerts are
+resolved only when a newer complete security check finds no critical or high alerts and
+no leaked secrets.
 
 An actionable decision always carries a stable `decision_key`, an evidence-
 generation `decision_fingerprint`, the exact question and accountable owner,
@@ -78,6 +76,54 @@ This holds as long as each digest is built with the one before as
   are carried on; a withheld row without observation times uses the time of its
   receipt. Questions they had cut off were stored only as a number. They come back
   when a check next sees the alert, not before.
+
+## The owner's answer
+
+One command remembers an answer:
+
+```bash
+PYTHONPATH=src python3 -m github_repo_auditor.decision_answers reject \
+  sha256:THE-FINGERPRINT-OF-THE-QUESTION \
+  --digest output/portfolio-decision-digest-latest.json
+```
+
+The first word is `accept`, `defer`, `reject` or `undo`. The command writes one private
+file, `~/.local/share/github-repo-auditor/decision-answers.json`, outside every
+repository. It holds the decision key, the fingerprint, the answer, its time, and the
+number and severity of each alert that was listed (`evidence_reference.open_alerts`),
+and no project names. `GHRA_DECISION_ANSWERS` names another file.
+
+- An answer is only taken for a question of the latest digest, and only when that
+  digest lists the alerts. Otherwise an answer could cover an alert nobody saw.
+- The command locks the file, so two answers at once are both kept.
+- A damaged file is never overwritten. It counts as no answer at all.
+
+The next digest reads the file. A question whose answer still holds moves from
+`decision_queue` to `answered_decisions`, with an `answer`. Everything else about it
+stays: it is compared with every check and ends as described above.
+
+- An accepted question rests until a check is clean. A deferred one rests for seven
+  days. A rejected one rests as long as no alert is new or worse.
+- An answer covers the alerts that were listed when it was given and have been open in
+  every check since that listed its alerts, also on a day when the question was
+  withheld. Any other alert, or one that got worse than on any such day, moves the
+  question back to `decision_queue` with `asked_again_because`: `NEW_OR_WORSE_ALERT`,
+  `DEFERRAL_OVER`, or `ALERTS_NOT_LISTED` when a check does not name its alerts.
+- An incomplete check never counts as "nothing new". The question is then in
+  `withheld_decisions`, as without an answer.
+- An answer belongs to one question and is followed from digest to digest. When a
+  clean check closes the question, the answer ends too. If the alert opens again, that
+  is a new question.
+- `answers_state` is `none`, `read` or `damaged`. With a damaged file every question
+  shows. The file with the answers is the only thing read; `--answers` names another.
+- Like the end of a question, answers need each digest built with the one before. An
+  answer given in the minutes while a digest is being written counts one day later,
+  or not at all. Then the question is simply asked again.
+- An answered question takes no place in the limit of five. With more than five open
+  questions a closing row can therefore name another source and dates than without
+  answers. Which questions close is the same.
+- `canonical_decision_count` counts the questions that still ask, without the
+  answered ones.
 
 The producer-owned machine-readable shape is
 `config/portfolio-decision-digest-v2.schema.json`. Generate the rich local
