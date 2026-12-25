@@ -6,13 +6,19 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+import yaml
+
 from github_repo_auditor.project_registry import (
     build_index,
     build_project_registry,
     load_source_paths,
     normalize,
     resolve,
+    load_overrides_config,
 )
+
+pytestmark = pytest.mark.usefixtures("example_supplementary")
 
 
 def _snapshot(*identities: dict) -> dict:
@@ -55,9 +61,9 @@ SNAPSHOT = _snapshot(
     ),
     _ident("Notion", "Notion", "saagpatel/notion-operating-system"),
     _ident(
-        "PortfolioCommandCenter",
-        "PortfolioCommandCenter",
-        "saagpatel/PortfolioCommandCenter",
+        "ExampleCommandPanel",
+        "ExampleCommandPanel",
+        "saagpatel/ExampleCommandPanel",
     ),
     _ident("Fun:GamePrjs/DesktopPEt", "DesktopPEt", "saagpatel/DesktopPEt"),
 )
@@ -78,37 +84,37 @@ def test_normalize_strips_case_separators_and_taxonomy_path():
     assert normalize("MCP Audit") == "mcpaudit"
     assert normalize("MCPAudit") == "mcpaudit"
     assert normalize("ITPRJsViaClaude/SlackIncidentBot") == "slackincidentbot"
-    assert normalize("Devil's Advocate") == "devilsadvocate"
+    assert normalize("Angel's Share") == "angelsshare"
     assert normalize(None) == ""
 
 
 def test_build_includes_supplementary_projects_from_defaults():
     registry = build_project_registry(SNAPSHOT, overrides_config_path=None)
     keys = {e["canonical_key"] for e in registry["entries"]}
-    assert "supp:personal-ops" in keys
-    assert "supp:SecondBrain" in keys
+    assert "supp:example-ops" in keys
+    assert "supp:ExampleVault" in keys
     assert registry["entry_count"] == len(SNAPSHOT["projects"]) + 2
 
 
 def test_build_does_not_duplicate_supplementary_project_promoted_into_truth():
-    snapshot = _snapshot(_ident("supp:personal-ops", "personal-ops", None))
+    snapshot = _snapshot(_ident("supp:example-ops", "example-ops", None))
 
     registry = build_project_registry(snapshot, overrides_config_path=None)
-    personal_ops = [
+    example_ops = [
         entry
         for entry in registry["entries"]
-        if entry["canonical_key"] == "supp:personal-ops"
+        if entry["canonical_key"] == "supp:example-ops"
     ]
 
-    assert len(personal_ops) == 1
-    assert personal_ops[0]["source"] == "auditor"
+    assert len(example_ops) == 1
+    assert example_ops[0]["source"] == "auditor"
 
 
 def test_supp_key_is_emitted_for_repo_less_entries_only():
     # A repo-backed and a repo-less auditor project side by side.
     snapshot = _snapshot(
         _ident("MCPAudit", "MCPAudit", "saagpatel/MCPAudit"),
-        _ident("fable-os-divergence", "fable-os-divergence", repo=None),
+        _ident("example-divergence", "example-divergence", repo=None),
     )
     registry = build_project_registry(snapshot, overrides_config_path=None)
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
@@ -117,11 +123,11 @@ def test_supp_key_is_emitted_for_repo_less_entries_only():
     assert by_key["MCPAudit"]["supp_key"] is None
 
     # Repo-less auditor entry: gets a stable supp:<slug> key.
-    assert by_key["fable-os-divergence"]["supp_key"] == "supp:fable-os-divergence"
+    assert by_key["example-divergence"]["supp_key"] == "supp:example-divergence"
 
     # Hardcoded supplementary entry already carries a supp: canonical_key and
     # passes through unchanged (not double-prefixed).
-    assert by_key["supp:personal-ops"]["supp_key"] == "supp:personal-ops"
+    assert by_key["supp:example-ops"]["supp_key"] == "supp:example-ops"
 
 
 def test_supp_key_preserves_full_canonical_key_no_leaf_collision():
@@ -210,10 +216,10 @@ def test_resolve_collision_guard_screenshotselect():
 def test_resolve_supplementary_from_each_spelling():
     registry = build_project_registry(SNAPSHOT, overrides_config_path=None)
     index = build_index(registry)
-    assert resolve("personal-ops", index)["canonical_key"] == "supp:personal-ops"
-    assert resolve("personal_ops", index)["canonical_key"] == "supp:personal-ops"
-    assert resolve("Personal Ops", index)["canonical_key"] == "supp:personal-ops"
-    assert resolve("SecondBrain", index)["canonical_key"] == "supp:SecondBrain"
+    assert resolve("example-ops", index)["canonical_key"] == "supp:example-ops"
+    assert resolve("example_ops", index)["canonical_key"] == "supp:example-ops"
+    assert resolve("Example Ops", index)["canonical_key"] == "supp:example-ops"
+    assert resolve("ExampleVault", index)["canonical_key"] == "supp:ExampleVault"
 
 
 def test_projection_policy_is_published_from_defaults():
@@ -221,7 +227,7 @@ def test_projection_policy_is_published_from_defaults():
     policy = registry["projection_policy"]
     assert policy["schema_version"] == "notion_projection_policy.v2"
     assert policy["notion_title_aliases"]["DesktopPEt-ready"] == "DesktopPEt"
-    assert "SecondBrain" in policy["notion_projection_only_rows"]
+    assert "RAG Knowledge Base" in policy["notion_projection_only_rows"]
     assert policy["notion_truth_shadow_rows"]["agent-bridge-launch"] == "agent-bridge"
 
 
@@ -262,9 +268,7 @@ def test_build_degrades_gracefully_without_external_sources():
 
 
 def test_build_attaches_external_sources(tmp_path: Path):
-    bridge = _bridge_db(
-        tmp_path, ["MCPAudit", "PortfolioCommandCenter", "weekly-review"]
-    )
+    bridge = _bridge_db(tmp_path, ["MCPAudit", "ExampleCommandPanel", "weekly-review"])
     snap = _pid_snapshot(
         tmp_path,
         [
@@ -303,11 +307,11 @@ def test_build_attaches_external_sources(tmp_path: Path):
             "reason": "local runtime/app shell placeholder; not a portfolio-truth repo",
         }
     ]
-    # PortfolioCommandCenter resolves from bridge but has no Notion/memory row
-    assert by_key["PortfolioCommandCenter"]["bridge_project_names"] == [
-        "PortfolioCommandCenter"
+    # ExampleCommandPanel resolves from bridge but has no Notion/memory row
+    assert by_key["ExampleCommandPanel"]["bridge_project_names"] == [
+        "ExampleCommandPanel"
     ]
-    assert by_key["PortfolioCommandCenter"]["notion_local_title"] is None
+    assert by_key["ExampleCommandPanel"]["notion_local_title"] is None
 
 
 def test_normalized_key_collision_is_surfaced_not_silent():
@@ -520,23 +524,20 @@ def test_unambiguous_titles_are_unaffected_by_the_refusal(tmp_path: Path):
     assert by_key["MCPAudit"]["notion_local_page_id"] == "page-mcp"
 
 
-def test_personal_ops_has_one_identity_not_a_supplementary_duplicate():
-    # personal-ops is tracked by the auditor as saagpatel/personal-ops. A
-    # leftover supp:personal-ops enrollment would collide with it on the
-    # normalized form "personalops", and the collision would refuse the Notion
-    # binding for the most active project in bridge-db.
-    from github_repo_auditor.project_registry import load_overrides_config
-
+def test_tracked_overrides_leave_catalog_repos_their_own_identity():
+    # A repo in the catalog has its own identity. A supplementary entry under the same
+    # normalized name would collide with it and leave its Notion row unbound.
+    catalog = yaml.safe_load(Path("config/portfolio-catalog.yaml").read_text())
+    repos = {normalize(key.split("/")[-1]) for key in catalog["repos"]}
     _, supplementary, memory_meta, *_ = load_overrides_config(
         Path("config/project-registry-overrides.json")
     )
-    assert [
-        s["canonical_key"]
-        for s in supplementary
-        if "personal-ops" in s["canonical_key"]
-    ] == []
-    # Memory notes must point at the surviving identity, not the retired key.
-    assert "supp:personal-ops" not in memory_meta.values()
+    extra = {entry["canonical_key"] for entry in supplementary}
+    assert not {k for k in extra if normalize(k.removeprefix("supp:")) in repos}
+    # Memory notes must point at an identity that is still enrolled.
+    assert not {
+        v for v in memory_meta.values() if v.startswith("supp:") and v not in extra
+    }
 
 
 def test_configured_overrides_settle_the_private_public_collisions():
@@ -640,34 +641,6 @@ def test_registry_schema_version_pins_the_published_shape():
         "notion_local_ambiguous",
     }
     assert set(registry["warnings"]) == {"normalized_key_collisions"}
-
-
-def test_personal_ops_owns_its_own_notion_row(tmp_path: Path):
-    # The "Personal Ops" title used to be aliased onto operator-os-docs, from the
-    # era when personal-ops lived outside the Projects workspace and had no
-    # auditor identity of its own. The auditor tracks saagpatel/personal-ops
-    # directly now, so that alias would hand one project's Notion row to another
-    # the moment resolution order shifted. The row belongs to the repo.
-    snapshot = _snapshot(
-        _ident("personal-ops", "personal-ops", "saagpatel/personal-ops"),
-        _ident("operator-os-docs", "operator-os-docs", "saagpatel/operator-os-docs"),
-    )
-    snap = _pid_snapshot(
-        tmp_path,
-        [
-            {"title": "Personal Ops", "page_id": "page-personal-ops"},
-            {"title": "operator-os-docs", "page_id": "page-docs"},
-        ],
-    )
-    registry = build_project_registry(
-        snapshot,
-        notion_snapshot_path=snap,
-        overrides_config_path=Path("config/project-registry-overrides.json"),
-    )
-    by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    assert by_key["personal-ops"]["notion_local_page_id"] == "page-personal-ops"
-    assert by_key["operator-os-docs"]["notion_local_page_id"] == "page-docs"
-    assert registry["unmatched"]["notion_local"] == []
 
 
 def test_retired_bridge_store_is_not_read_by_default(tmp_path: Path) -> None:

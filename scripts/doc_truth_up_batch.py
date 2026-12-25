@@ -23,7 +23,7 @@ DEFAULT IS DRY-RUN. Pass ``--execute`` to actually invoke Claude.
 
 Usage:
     python scripts/doc_truth_up_batch.py                     # dry-run plan, tier 1
-    python scripts/doc_truth_up_batch.py --repo SignalDecay --execute   # pilot one repo
+    python scripts/doc_truth_up_batch.py --repo ExampleRepo --execute   # pilot one repo
     python scripts/doc_truth_up_batch.py --tier 1 --execute            # full tier-1 batch
     python scripts/doc_truth_up_batch.py --tier 2 --limit 6 --execute  # parallel tier-2 smoke
     python scripts/doc_truth_up_batch.py --tier 2 --concurrency 8 --execute  # full tier-2

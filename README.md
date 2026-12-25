@@ -535,6 +535,14 @@ Common fixes:
 - Missing baseline report: run a full audit before using `--repos`, `--incremental`, or other baseline-dependent workflows.
 - Config/profile errors: fix `audit-config.yaml` syntax or choose an existing scoring profile under `config/scoring-profiles/`.
 
+### Lists that stay on this machine
+
+`config/portfolio-catalog.yaml` is public. To describe repositories that should not be named there, keep a full catalog in `config/portfolio-catalog.local.yaml` and name it in each command: `--catalog config/portfolio-catalog.local.yaml`. A command without `--catalog` uses the public one, and then lists every other repository as undeclared.
+
+`config/notion-repo-map.json` and `config/project-registry-overrides.json` are public too. If `notion-repo-map.local.json` or `project-registry-overrides.local.json` lies beside them, it is used instead, as a whole. A local file that cannot be used stops the command that reads it.
+
+Git and Docker builds ignore all three local files.
+
 There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
 
 ## Proof Packages

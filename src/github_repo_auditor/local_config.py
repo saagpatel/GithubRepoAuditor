@@ -1,0 +1,60 @@
+"""Local JSON files that replace a tracked config file, for names that stay private."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+
+class LocalConfigError(Exception):
+    """A local config file is there but cannot be used. Never quotes the file."""
+
+
+def local_or_tracked(tracked: Path) -> Path:
+    """Return NAME.local.json if anything is at that path, else the tracked file.
+
+    The local file replaces the tracked one as a whole, so it must have at least the
+    same top-level keys with the same kind of value; keys that start with "_" are
+    comments. A file that is damaged or cut off is an error, because its readers would
+    take it for an empty one.
+    """
+    local = tracked.with_suffix(".local.json")
+    try:
+        os.lstat(local)
+    except FileNotFoundError:
+        return tracked
+    except OSError:
+        raise LocalConfigError(f"{local} cannot be read") from None
+    try:
+        public = local.samefile(tracked)
+        data = json.loads(
+            local.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys
+        )
+        wanted = json.loads(tracked.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        raise LocalConfigError(
+            f"{local} or {tracked.name} is not valid JSON or has a key twice"
+        ) from None
+    if public:
+        raise LocalConfigError(f"{local} is the public file under another name")
+    if not isinstance(data, dict) or not isinstance(wanted, dict):
+        raise LocalConfigError(f"{local} or {tracked.name} is not a JSON mapping")
+    unfit = [
+        key
+        for key, value in wanted.items()
+        if not key.startswith("_") and type(data.get(key)) is not type(value)
+    ]
+    if not isinstance(data.get("sources", {}), dict):
+        unfit.append("sources")
+    if unfit:
+        raise LocalConfigError(
+            f"{local}: {len(unfit)} key(s) of {tracked.name} are missing or of another type"
+        )
+    return local
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError
+    return dict(pairs)
