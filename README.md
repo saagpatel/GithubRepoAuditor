@@ -364,7 +364,7 @@ It replaces the tracked catalog as a whole, and `--catalog` still wins over both
 Git ignores it only in a checkout that has this change, so update the checkout first.
 Context recovery rewrites it without comments and first keeps a copy as `.bak` beside it.
 An unusable local catalog stops an `audit` command at the start. YAML aliases are refused.
-A warning at the start tells how many tracked entries are missing or differ in the local file.
+A warning at the start tells how many tracked entries are missing from the local file.
 `operator-os-seam-linter` keeps reading the tracked catalog, so pass it
 `--catalog config/portfolio-catalog.local.yaml` when the truth was built from the local one.
 

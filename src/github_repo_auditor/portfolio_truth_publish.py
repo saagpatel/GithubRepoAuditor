@@ -812,9 +812,14 @@ def _publish_portfolio_truth_locked(
     )
     registry_markdown = render_registry_markdown(build_result.snapshot)
     used_catalog = Path(str(build_result.catalog_data.get("path") or ""))
-    catalog_name = (
-        {"catalog_name": used_catalog.name} if is_local_catalog(used_catalog) else {}
-    )
+    catalog_name = {}
+    if is_local_catalog(used_catalog):
+        catalog_name = {
+            "catalog_name": used_catalog.name,
+            "differs_from_tracked": build_result.catalog_data.get(
+                "differs_from_tracked"
+            ),
+        }
     report_markdown = render_portfolio_report_markdown(
         build_result.snapshot, latest_name, **catalog_name
     )

@@ -172,18 +172,35 @@ def test_a_local_catalog_cut_off_between_entries_is_told_by_counts(
     assert _warnings(capsys) == ([], "")
 
     lines = whole.splitlines(keepends=True)
-    for kept, missing, differing in ((13, 6, 0), (12, 6, 1), (11, 6, 1)):
+    for kept in (13, 12):  # after a whole entry, and inside the fourth one
         local.write_text("".join(lines[:kept]))
-        if kept == 11:  # a key without any field is not a mapping
-            with pytest.raises(LocalConfigError, match="line 11: entry"):
-                load_portfolio_catalog()
-            continue
-        warnings, _ = _warnings(capsys)
-        assert warnings == [
-            f"Of 10 tracked catalog entries, {missing} are missing from the local "
-            f"portfolio catalog and {differing} differ there. The local one has 4 "
-            "entries. Check that it is complete."
+        assert _warnings(capsys)[0] == [
+            "Of 10 tracked catalog entries, 6 are missing from the local portfolio "
+            "catalog. The local one has 4 entries. Check that it was not cut off."
         ]
+    local.write_text("".join(lines[:11]))  # a key without fields is no mapping
+    with pytest.raises(LocalConfigError, match="line 11: entry"):
+        load_portfolio_catalog()
+
+
+def test_entries_that_differ_are_counted_without_a_warning(
+    local: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """Private entries and other values are what a complete local file is for."""
+    entry = "  {}:\n    owner: {}\n"
+    DEFAULT_CATALOG_PATH.write_text(
+        "repos:\n" + entry.format("open-tool", "o") + entry.format("other", "o")
+    )
+    local.write_text(
+        "repos:\n"
+        + entry.format("open-tool", "p")
+        + entry.format("other", "o")
+        + entry.format(SECRET, "o")
+    )
+    local.chmod(0o600)
+    assert _warnings(capsys) == ([], "")
+    assert load_portfolio_catalog()["differs_from_tracked"] == 1
+    assert "differs_from_tracked" not in load_portfolio_catalog(DEFAULT_CATALOG_PATH)
 
 
 def test_an_entry_under_another_name_is_not_missing(
@@ -196,8 +213,8 @@ def test_an_entry_under_another_name_is_not_missing(
     local.chmod(0o600)
     assert _warnings(capsys) == ([], "")
     local.write_text("repos:\n  o/open-tool:\n    owner: p\n")
-    assert "0 are missing" in _warnings(capsys)[0][0]
-    assert "1 differ" in _warnings(capsys)[0][0]
+    assert _warnings(capsys) == ([], "")
+    assert load_portfolio_catalog()["differs_from_tracked"] == 1
 
 
 def test_a_tracked_catalog_that_cannot_be_compared_is_told(

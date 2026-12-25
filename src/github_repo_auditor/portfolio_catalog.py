@@ -71,13 +71,14 @@ def check_local_catalog(catalog: Path | None) -> None:
             print_warning(warning)
 
 
-def _local_catalog_warnings(path: Path, catalog: dict[str, Any]) -> list[str]:
-    """Tell by counts how a local catalog departs from the tracked one beside it.
+def _compare_with_tracked(path: Path, catalog: dict[str, Any]) -> None:
+    """Warn when a local catalog lacks entries of the tracked one beside it.
 
     A file that was cut off between two entries is still valid YAML, so this is the
-    only sign of it.
+    only sign of it. Entries that differ are what a local catalog is for: they are
+    counted under ``differs_from_tracked`` for the report, without a warning.
     """
-    warnings: list[str] = []
+    warnings: list[str] = catalog["warnings"]
     if os.name == "posix" and path.stat().st_mode & 0o066:
         warnings.append(
             "Other users can read or change the local portfolio catalog; "
@@ -85,7 +86,7 @@ def _local_catalog_warnings(path: Path, catalog: dict[str, Any]) -> list[str]:
         )
     tracked_path = path.with_name(DEFAULT_CATALOG_PATH.name)
     if not os.path.lexists(tracked_path):
-        return warnings
+        return
     try:
         tracked = load_portfolio_catalog(tracked_path)
     except Exception:  # noqa: BLE001 - YAML text can raise anything
@@ -95,7 +96,7 @@ def _local_catalog_warnings(path: Path, catalog: dict[str, Any]) -> list[str]:
             "The local portfolio catalog was not compared with the tracked one, "
             "which cannot be read."
         )
-        return warnings
+        return
     names: dict[str, set[str]] = {}
     for name, entry in tracked["repos"].items():
         names.setdefault(entry["catalog_key"], set()).add(name)
@@ -110,14 +111,14 @@ def _local_catalog_warnings(path: Path, catalog: dict[str, Any]) -> list[str]:
             tracked["repos"][_normalize_key(key)]
         ):
             differing += 1
-    if missing or differing:
+    catalog["differs_from_tracked"] = differing
+    if missing:
         warnings.append(
             f"Of {len(names)} tracked catalog entries, {missing} are missing from the "
-            f"local portfolio catalog and {differing} differ there. "
+            "local portfolio catalog. "
             f"The local one has {len({e['catalog_key'] for e in catalog['repos'].values()})}"
-            " entries. Check that it is complete."
+            " entries. Check that it was not cut off."
         )
-    return warnings
 
 
 def _entry_values(entry: dict[str, Any]) -> dict[str, Any]:
@@ -291,7 +292,7 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
     catalog_path = path or default_catalog_path()
     if is_local_catalog(catalog_path):
         catalog = _read_local_catalog(catalog_path)[2]
-        catalog["warnings"] += _local_catalog_warnings(catalog_path, catalog)
+        _compare_with_tracked(catalog_path, catalog)
         return catalog
     if not catalog_path.is_file():
         return {

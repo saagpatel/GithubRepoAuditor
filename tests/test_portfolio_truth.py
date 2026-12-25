@@ -7453,7 +7453,10 @@ def test_cli_context_recovery_writes_only_to_the_local_catalog(
     text = portfolio_catalog.read_text()
     tracked.write_text(text)
     if with_local:
-        local.write_text(text + "  recoverme:\n    purpose: Made up.\n")
+        changed = text.replace("owner: d", "owner: e", 1)
+        assert changed != text
+        local.write_text(changed + "  recoverme:\n    purpose: Made up.\n")
+        local.chmod(0o600)
     target_repo = portfolio_workspace / "RecoverMe"
     target_repo.mkdir()
     _write(target_repo / "README.md", "# RecoverMe\n\nRecovery target.\n")
@@ -7474,12 +7477,16 @@ def test_cli_context_recovery_writes_only_to_the_local_catalog(
     report = (portfolio_workspace / "PORTFOLIO-AUDIT-REPORT.md").read_text()
     name = "portfolio-catalog.local.yaml" if with_local else "portfolio-catalog.yaml"
     assert f"come from `{name}` when present" in report
+    differs = "It differs from the tracked catalog in 1 of the shared entries."
+    assert (differs in report) == with_local
+    assert ("differs from the tracked" in report) == with_local
     used = local if with_local else tracked
     snapshot = json.loads((output_dir / "portfolio-truth-latest.json").read_text())
     assert (
         snapshot["inputs"]["catalog"]["sha256"]
         == hashlib.sha256(used.read_bytes()).hexdigest()
     )
+    assert "missing" not in str(snapshot["source_summary"]["catalog_warnings"])
     if with_local:
         repos = yaml.safe_load(local.read_text())["repos"]
         assert set(repos) == {"Alpha", "recoverme"}
