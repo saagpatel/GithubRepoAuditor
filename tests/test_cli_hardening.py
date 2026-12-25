@@ -2166,3 +2166,166 @@ def test_partial_run_basis_survives_report_readback(sample_metadata):
     assert restored.to_dict()["grade"] == "B"
     assert restored.scored_dimensions == ["readme", "testing"]
     assert restored.scored_weight_sum == 0.30
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+def test_regeneration_preserves_saved_comparison_from_json(
+    monkeypatch, tmp_path, sample_metadata, embedded
+):
+    from github_repo_auditor.report_enrichment import (
+        build_run_change_counts,
+        build_run_change_summary,
+    )
+    from github_repo_auditor.web_export import _render_html
+
+    monkeypatch.chdir(tmp_path)
+    data = _make_report_dict(sample_metadata)
+    comparison = {
+        "score_improvements": [{"name": "example"}],
+        "score_regressions": [],
+        "tier_changes": [],
+        "lens_deltas": {},
+        "average_score_delta": 0.0,
+    }
+    data["run_change_counts"] = build_run_change_counts(comparison)
+    data["run_change_summary"] = build_run_change_summary(comparison)
+    if embedded:
+        data.pop("repos_audited", None)
+        data["diff_data"] = {
+            **comparison,
+            "score_improvements": [{"name": "example"}, {"name": "second"}],
+            "operator_queue": [{"title": "Display must not become action evidence"}],
+        }
+    source = tmp_path / "audit-report-testuser-2026-03-29.json"
+    source.write_text(json.dumps(data))
+    captured = {}
+
+    enrich = run_audit._enrich_report_with_operator_state
+
+    def verify_isolation(report, *args, **kwargs):
+        assert kwargs["diff_dict"] is None
+        assert "diff_data" not in report.to_dict()
+        captured["operator_checked"] = True
+        return enrich(report, *args, **kwargs)
+
+    monkeypatch.setattr(
+        run_audit, "_enrich_report_with_operator_state", verify_isolation
+    )
+
+    def render(data, *_args, **kwargs):
+        assert "operator_queue" not in (kwargs["diff_data"] or {})
+        captured["html"] = _render_html(
+            data, trend_data=[], diff_data=kwargs["diff_data"]
+        )
+        return {"html_path": tmp_path / "dashboard.html"}
+
+    monkeypatch.setattr("github_repo_auditor.web_export.export_html_dashboard", render)
+    monkeypatch.setattr(
+        "github_repo_auditor.excel_export.export_excel",
+        lambda *a, **k: tmp_path / "audit.xlsx",
+    )
+    monkeypatch.setattr(
+        run_audit, "write_pcc_export", lambda *a, **k: tmp_path / "pcc.json"
+    )
+    monkeypatch.setattr(
+        run_audit, "write_raw_metadata", lambda *a, **k: tmp_path / "raw.json"
+    )
+    monkeypatch.setattr("github_repo_auditor.history.load_trend_data", lambda: [])
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_repo_score_history", lambda: {}
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.warehouse.write_warehouse_snapshot",
+        lambda *a, **k: tmp_path / "warehouse.db",
+    )
+    run_audit._regenerate_outputs_from_latest_report(
+        _make_args(html=True),
+        tmp_path,
+        client=None,
+        existing_report_path=source,
+        existing_report_data=json.loads(source.read_text()),
+    )
+    markdown = next(tmp_path.glob("*.md")).read_text()
+    assert captured["operator_checked"]
+    if embedded:
+        assert "Unknown repos audited" in captured["html"]
+        assert "Repos audited: Unknown" in markdown
+    for output in (captured["html"], markdown):
+        assert (
+            "2 meaningful improvements" if embedded else "1 meaningful improvements"
+        ) in output
+        assert "Display must not become action evidence" not in output
+        if embedded:
+            assert "1 meaningful improvements" not in output
+    assert json.loads(source.read_text()) == data
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+def test_approval_refresh_preserves_display_only_evidence(
+    tmp_path, monkeypatch, sample_metadata, embedded
+):
+    from github_repo_auditor import control_center_report_state as state
+    from github_repo_auditor import report_shared_artifacts as shared
+    from github_repo_auditor.web_export import _render_html
+
+    monkeypatch.chdir(tmp_path)
+    args = _make_args(html=True)
+    data = _make_report_dict(sample_metadata)
+    data.pop("repos_audited", None)
+    data["run_change_summary"] = "Previous measured summary."
+    data["run_change_counts"] = {"score_improvements": 3}
+    if embedded:
+        data["diff_data"] = {
+            "score_improvements": [{"name": "example"}],
+            "score_regressions": [],
+            "tier_changes": [],
+            "operator_queue": [{"title": "File only"}],
+        }
+    source = tmp_path / "audit-report-testuser-2026-03-29.json"
+    source.write_text(json.dumps(data))
+    monkeypatch.setattr(state, "find_previous", lambda *_: None)
+    monkeypatch.setattr(shared, "load_trend_data", lambda: [])
+    monkeypatch.setattr(shared, "load_repo_score_history", lambda: {})
+    for name in (
+        "write_pcc_export",
+        "write_raw_metadata",
+        "export_excel",
+        "write_warehouse_snapshot",
+    ):
+        monkeypatch.setattr(shared, name, lambda *a, **k: None)
+    monkeypatch.setattr(
+        shared, "write_approval_center_artifacts", lambda *a, **k: (None, None, {})
+    )
+
+    def control(payload, *a, **k):
+        assert not k["diff_dict"] and "diff_data" not in payload
+        return (None, None, None, None, {})
+
+    def review(payload, *a, **k):
+        assert not k["diff_data"] and "diff_data" not in payload
+
+    pages = []
+
+    def render(payload, *a, **k):
+        assert "operator_queue" not in (k["diff_data"] or {})
+        pages.append(_render_html(payload, trend_data=[], diff_data=k["diff_data"]))
+
+    monkeypatch.setattr(shared, "write_control_center_artifacts", control)
+    monkeypatch.setattr(shared, "export_review_pack", review)
+    monkeypatch.setattr(shared, "export_html_dashboard", render)
+    _, diff, report = state.refresh_latest_report_state(tmp_path, args)
+    assert not diff and "diff_data" not in report.to_dict()
+    outputs = shared.refresh_shared_artifacts_from_report(
+        report, tmp_path, args, diff_dict=diff
+    )
+    persisted = json.loads(outputs["json_path"].read_text())
+    assert "repos_audited" not in persisted
+    assert persisted.get("diff_data") == data.get("diff_data")
+    markdown = next(tmp_path.glob("*.md")).read_text()
+    assert "Unknown repos audited" in pages[0]
+    assert "Repos audited: Unknown" in markdown
+    for output in (markdown, pages[0]):
+        assert (
+            "1 meaningful improvements" if embedded else "Previous measured summary."
+        ) in output
+        assert "File only" not in output

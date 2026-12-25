@@ -1082,6 +1082,7 @@ def _write_report_outputs(
     archive: bool = True,
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
+    preserve_saved_comparison: bool = False,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1103,7 +1104,7 @@ def _write_report_outputs(
     elif json_path is None:
         raise ValueError("json_path is required when write_json is False")
 
-    if diff_source is None and write_json:
+    if diff_source is None and write_json and not preserve_saved_comparison:
         diff_source = find_previous(json_path.name)
 
     diff_dict = None
@@ -1142,8 +1143,11 @@ def _write_report_outputs(
     report = _apply_portfolio_catalog(report, args)
     report = _apply_scorecards(report, args)
     report = _apply_operating_paths(report)
-    report.run_change_summary = build_run_change_summary(diff_dict)
-    report.run_change_counts = build_run_change_counts(diff_dict)
+    if diff_source or not preserve_saved_comparison:
+        report.run_change_summary = build_run_change_summary(diff_dict)
+        report.run_change_counts = build_run_change_counts(diff_dict)
+    if preserve_saved_comparison and diff_source:
+        report.saved_comparison = diff_dict
     report_data = report.to_dict()
     if write_json:
         json_path = write_json_report(report, output_dir)
@@ -1171,7 +1175,13 @@ def _write_report_outputs(
     report.runtime_breakdown["workbook_build_seconds"] = round(
         perf_counter() - workbook_start, 3
     )
-    md_path = write_markdown_report(report, output_dir, diff_data=diff_dict)
+    # Never promote saved comparison rows to operator or sync inputs.
+    from github_repo_auditor.report_enrichment import effective_comparison
+
+    display_diff = effective_comparison(
+        {"diff_data": report.saved_comparison}, diff_dict
+    )
+    md_path = write_markdown_report(report, output_dir, diff_data=display_diff)
     pcc_path = write_pcc_export(report, output_dir)
     raw_path = write_raw_metadata(report, output_dir)
     warehouse_path = write_warehouse_snapshot(report, output_dir, json_path)
@@ -1280,12 +1290,15 @@ def _write_report_outputs(
     if args.html:
         from github_repo_auditor.web_export import export_html_dashboard
 
+        dashboard_data = dict(report_data)
+        if not report.repos_audited_recorded:
+            dashboard_data.pop("repos_audited", None)
         html_result = export_html_dashboard(
-            report_data,
+            dashboard_data,
             output_dir,
             trend_data,
             score_history,
-            diff_data=diff_dict,
+            diff_data=display_diff,
             portfolio_profile=args.portfolio_profile,
             collection=args.collection,
         )
@@ -1688,6 +1701,8 @@ def _regenerate_outputs_from_latest_report(
         write_json=needs_fresh_json,
         archive=needs_fresh_json,
         save_fingerprint_data=False,
+        diff_source=args.diff,
+        preserve_saved_comparison=True,
     )
     print(
         f"\n✓ Regenerated outputs from latest audit for {report.username}\n"

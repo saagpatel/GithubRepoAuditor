@@ -463,28 +463,21 @@ def _repo_last_movement(
 ) -> str:
     change = _repo_change(repo_name, diff_data)
     if change:
-        delta = change.get("delta")
-        if (
-            delta is None
-            and change.get("new_score") is not None
-            and change.get("old_score") is not None
-        ):
-            delta = float(change.get("new_score", 0.0) or 0.0) - float(
-                change.get("old_score", 0.0) or 0.0
-            )
-        if delta is not None:
-            delta_value = round(float(delta or 0.0), 3)
-            if abs(delta_value) < 0.005:
-                movement = "Held flat versus the last run."
-            elif delta_value > 0:
-                movement = f"Improved {delta_value:.3f} versus the last run."
-            else:
-                movement = f"Regressed {abs(delta_value):.3f} versus the last run."
-            old_tier = change.get("old_tier")
-            new_tier = change.get("new_tier")
-            if old_tier and new_tier and old_tier != new_tier:
-                return f"{movement} Tier moved {old_tier} -> {new_tier}."
-            return movement
+        delta = repository_delta_value(change)
+        if delta is None:
+            return "Score movement is unknown."
+        delta_value = round(delta, 3)
+        if abs(delta_value) < 0.005:
+            movement = "Held flat versus the last run."
+        elif delta_value > 0:
+            movement = f"Improved {delta_value:.3f} versus the last run."
+        else:
+            movement = f"Regressed {abs(delta_value):.3f} versus the last run."
+        old_tier = change.get("old_tier")
+        new_tier = change.get("new_tier")
+        if old_tier and new_tier and old_tier != new_tier:
+            return f"{movement} Tier moved {old_tier} -> {new_tier}."
+        return movement
 
     queue_item = _repo_queue_item(repo_name, report_data)
     review_summary = _mapping(_mapping(report_data).get("review_summary"))
@@ -503,34 +496,27 @@ def _repo_change_summary(
 ) -> str:
     change = _repo_change(repo_name, diff_data)
     if change:
-        delta = change.get("delta")
-        if (
-            delta is None
-            and change.get("new_score") is not None
-            and change.get("old_score") is not None
-        ):
-            delta = float(change.get("new_score", 0.0) or 0.0) - float(
-                change.get("old_score", 0.0) or 0.0
-            )
-        if delta is not None:
-            delta_value = round(float(delta or 0.0), 3)
-            direction = (
-                "improved"
-                if delta_value > 0.005
-                else "regressed"
-                if delta_value < -0.005
-                else "held flat"
-            )
-            summary = (
-                f"Score {direction} {abs(delta_value):.3f} since the last run."
-                if direction != "held flat"
-                else "Score held flat since the last run."
-            )
-            old_tier = change.get("old_tier")
-            new_tier = change.get("new_tier")
-            if old_tier and new_tier and old_tier != new_tier:
-                summary += f" Tier moved {old_tier} -> {new_tier}."
-            return summary
+        delta = repository_delta_value(change)
+        if delta is None:
+            return "Score movement is unknown."
+        delta_value = round(delta, 3)
+        direction = (
+            "improved"
+            if delta_value >= 0.005
+            else "regressed"
+            if delta_value <= -0.005
+            else "held flat"
+        )
+        summary = (
+            f"Score {direction} {abs(delta_value):.3f} since the last run."
+            if direction != "held flat"
+            else "Score held flat since the last run."
+        )
+        old_tier = change.get("old_tier")
+        new_tier = change.get("new_tier")
+        if old_tier and new_tier and old_tier != new_tier:
+            summary += f" Tier moved {old_tier} -> {new_tier}."
+        return summary
 
     queue_item = _repo_queue_item(repo_name, report_data)
     if queue_item.get("summary"):
@@ -546,6 +532,17 @@ def _repo_change_summary(
             or "Current-run hotspot pressure is present."
         )
 
+    if (
+        diff_data
+        or displayed_run_counts(_mapping(report_data), diff_data)
+        or _mapping(report_data).get("run_change_summary")
+        not in (
+            None,
+            "",
+            NO_BASELINE_SUMMARY,
+        )
+    ):
+        return "No comparison detail was recorded for this repository."
     return no_baseline_summary()
 
 
@@ -1033,11 +1030,12 @@ def build_weekly_review_pack(
     attention_limit: int = 5,
 ) -> dict[str, Any]:
     data = _mapping(report_data)
+    diff_data = effective_comparison(data, diff_data)
     audits = list(data.get("audits") or [])
     operator_summary = _mapping(data.get("operator_summary"))
     operator_queue = list(data.get("operator_queue") or [])
     portfolio_headline = operator_summary.get("headline") or (
-        f"Portfolio grade {data.get('portfolio_grade', 'F')} across {data.get('repos_audited', 0)} audited repos."
+        f"Portfolio grade {data.get('portfolio_grade', 'F')} across {display_report_count(data.get('repos_audited'))} audited repos."
     )
     repo_names: list[str] = []
     for item in operator_queue:
@@ -1084,9 +1082,7 @@ def build_weekly_review_pack(
         "suggested_reading_order": suggested_reading_order,
         "next_best_workflow_step": next_best_workflow_step,
         "portfolio_headline": str(portfolio_headline),
-        "run_change_summary": build_run_change_summary(
-            diff_data if diff_data is not None else data.get("diff_data")
-        ),
+        "run_change_summary": displayed_change_summary(data, diff_data),
         "queue_pressure_summary": build_queue_pressure_summary(data, diff_data),
         "trust_actionability_summary": build_trust_actionability_summary(data),
         "top_recommendation_summary": top_recommendation,
@@ -2712,28 +2708,249 @@ def build_action_handoff_summary(value: Any) -> str:
     return "Review the latest state and choose the next concrete follow-through step."
 
 
+def is_report_count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= 2**63 - 1
+
+
+def display_report_count(*values: object) -> str:
+    """Render only observed nonnegative integer counts."""
+    if not values or not all(is_report_count(value) for value in values):
+        return "Unknown"
+    total = sum(value for value in values if isinstance(value, int))
+    return str(total) if is_report_count(total) else "Unknown"
+
+
+def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] | None:
+    """Do not infer a clean preflight from missing counts or hide recorded failures."""
+    if summary is None or summary == {}:
+        return None
+    if not isinstance(summary, dict):
+        return (
+            "unknown",
+            "Unknown",
+            "Unknown",
+            [{"summary": "Preflight summary is unreadable"}],
+        )
+    warnings = display_report_count(summary.get("warnings"))
+    errors = display_report_count(summary.get("blocking_errors"))
+    checks = summary.get("checks")
+    entries = (
+        [check for check in checks if isinstance(check, dict)]
+        if isinstance(checks, list)
+        else []
+    )
+    status = summary.get("status")
+    if not isinstance(status, str):
+        status = "unknown"
+    if (
+        warnings == errors == "0"
+        and status.casefold()
+        not in {"blocked", "warning", "error", "failed", "failure"}
+        and not entries
+    ):
+        return None
+    return status, errors, warnings, entries
+
+
+def display_score_delta(value: object) -> str:
+    if type(value) in (int, float) and -1 <= value <= 1:
+        return f"{value:+.3f}"
+    return "Unknown"
+
+
+def repository_delta_value(change: object) -> float | None:
+    """Resolve a recorded delta or derive it from valid scores."""
+    if not isinstance(change, dict):
+        return None
+    delta = change.get("delta")
+    if type(delta) in (int, float) and -1 <= delta <= 1:
+        return float(delta)
+    old, new = change.get("old_score"), change.get("new_score")
+    if all(type(score) in (int, float) and 0 <= score <= 1 for score in (old, new)):
+        return float(new - old)
+    return None
+
+
+def repository_score_delta(change: object) -> str:
+    """Display a recorded delta or derive it from two valid scores."""
+    return display_score_delta(repository_delta_value(change))
+
+
+def comparison_repository_rows(comparison: object) -> list[dict]:
+    """Return readable repository rows for display."""
+    if not isinstance(comparison, dict):
+        return []
+    rows = comparison.get("repo_changes")
+    return (
+        [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    )
+
+
+def effective_comparison(data: dict, diff_data: dict | None) -> dict | None:
+    """Use an explicit comparison before an embedded one, then saved summaries."""
+    if diff_data:
+        return diff_data
+    embedded = data.get("diff_data")
+    if not isinstance(embedded, dict):
+        return None
+    # Reuse only the display fields understood by the report. An unreadable
+    # section is missing evidence, not a measured empty collection.
+    view = {}
+    for field in (
+        "score_improvements",
+        "score_regressions",
+        "security_changes",
+        "collection_changes",
+        "new_repos",
+        "tier_changes",
+        "score_changes",
+        "repo_changes",
+    ):
+        rows = embedded.get(field)
+        if not isinstance(rows, list):
+            continue
+        if field == "new_repos":
+            if all(isinstance(name, str) for name in rows):
+                view[field] = rows
+            continue
+        if not all(isinstance(row, dict) for row in rows):
+            continue
+        if field in {"repo_changes", "tier_changes", "score_changes"}:
+            if not all(
+                all(
+                    isinstance(row[key], str)
+                    for key in (
+                        "name",
+                        "repo",
+                        "repo_full_name",
+                        "old_tier",
+                        "new_tier",
+                    )
+                    if key in row
+                )
+                for row in rows
+            ):
+                continue
+            # Keep a named change even when a numeric field is unreadable.
+            # The same row can still contain a measured tier or two valid scores.
+            cleaned = []
+            for row in rows:
+                entry = dict(row)
+                for key in ("delta", "old_score", "new_score"):
+                    value = row.get(key)
+                    minimum = -1 if key == "delta" else 0
+                    if type(value) not in (int, float) or not minimum <= value <= 1:
+                        entry.pop(key, None)
+                cleaned.append(entry)
+            rows = cleaned
+        view[field] = rows
+    lenses = embedded.get("lens_deltas")
+    if isinstance(lenses, dict) and all(
+        isinstance(key, str) and type(value) in (int, float) and -1 <= value <= 1
+        for key, value in lenses.items()
+    ):
+        view["lens_deltas"] = lenses
+    delta = embedded.get("average_score_delta")
+    if type(delta) in (int, float) and -1 <= delta <= 1:
+        view["average_score_delta"] = delta
+    return view or None
+
+
+def displayed_run_counts(data: dict, diff_data: dict | None) -> dict:
+    """Prefer supplied evidence and distinguish first-run placeholders from counts."""
+    diff_data = effective_comparison(data, diff_data)
+    saved = data.get("run_change_counts", {})
+    if diff_data is None:
+        if data.get("run_change_summary") == NO_BASELINE_SUMMARY:
+            return {}
+        return saved if isinstance(saved, dict) else {}
+    if not isinstance(diff_data, dict) or not diff_data:
+        return {}
+    result = {}
+    for key in (
+        "score_improvements",
+        "score_regressions",
+        "security_changes",
+        "collection_changes",
+        "new_repos",
+    ):
+        rows = diff_data.get(key)
+        if isinstance(rows, list):
+            result[key] = len(rows)
+    tiers = diff_data.get("tier_changes")
+    if isinstance(tiers, list) and all(
+        isinstance(row, dict)
+        and isinstance(row.get("old_tier"), str)
+        and isinstance(row.get("new_tier"), str)
+        and all(
+            type(row.get(field)) in (int, float) and 0 <= row[field] <= 1
+            for field in ("old_score", "new_score")
+        )
+        for row in tiers
+    ):
+        observed = build_run_change_counts({"tier_changes": tiers})
+        for key in ("tier_promotions", "tier_demotions"):
+            result[key] = observed[key]
+    return result
+
+
+def displayed_change_summary(data: dict, diff_data: dict | None) -> str:
+    diff_data = effective_comparison(data, diff_data)
+    saved = data.get("run_change_summary")
+    if (
+        diff_data is None
+        and isinstance(saved, str)
+        and saved
+        and saved != NO_BASELINE_SUMMARY
+    ):
+        return saved
+    counts = displayed_run_counts(data, diff_data)
+    if diff_data is None and not counts:
+        return NO_BASELINE_SUMMARY
+    keys = (
+        "score_improvements",
+        "score_regressions",
+        "tier_promotions",
+        "tier_demotions",
+    )
+    if not all(is_report_count(counts.get(key)) for key in keys):
+        return "The comparison has incomplete change counts."
+    delta = (
+        diff_data.get("average_score_delta") if isinstance(diff_data, dict) else None
+    )
+    change = (
+        f"Average score moved {delta:+.3f}. "
+        if type(delta) in (int, float) and -1 <= delta <= 1
+        else ""
+    )
+    return (
+        f"{change}{counts['score_improvements']} meaningful improvements, "
+        f"{counts['score_regressions']} regressions, "
+        f"{counts['tier_promotions']} promotions, "
+        f"and {counts['tier_demotions']} demotions were recorded."
+    )
+
+
 def build_queue_pressure_summary(
     report_data: Any, diff_data: dict | None = None
 ) -> str:
     data = _mapping(report_data)
     operator_summary = _mapping(data.get("operator_summary"))
     counts = _mapping(operator_summary.get("counts"))
-    if counts:
+    if "counts" in operator_summary:
         return (
-            f"{counts.get('blocked', 0)} blocked, "
-            f"{counts.get('urgent', 0)} urgent, "
-            f"{counts.get('ready', 0)} ready, and "
-            f"{counts.get('deferred', 0)} deferred item(s) are currently in the queue."
+            f"{display_report_count(counts.get('blocked'))} blocked, "
+            f"{display_report_count(counts.get('urgent'))} urgent, "
+            f"{display_report_count(counts.get('ready'))} ready, and "
+            f"{display_report_count(counts.get('deferred'))} deferred item(s) are currently in the queue."
         )
 
-    run_change_counts = data.get("run_change_counts") or build_run_change_counts(
-        diff_data
-    )
+    run_change_counts = displayed_run_counts(data, diff_data)
     return (
-        f"{run_change_counts.get('score_improvements', 0)} improving, "
-        f"{run_change_counts.get('score_regressions', 0)} regressing, "
-        f"{run_change_counts.get('tier_promotions', 0)} promoted, and "
-        f"{run_change_counts.get('tier_demotions', 0)} demoted."
+        f"{display_report_count(run_change_counts.get('score_improvements'))} improving, "
+        f"{display_report_count(run_change_counts.get('score_regressions'))} regressing, "
+        f"{display_report_count(run_change_counts.get('tier_promotions'))} promoted, and "
+        f"{display_report_count(run_change_counts.get('tier_demotions'))} demoted."
     )
 
 

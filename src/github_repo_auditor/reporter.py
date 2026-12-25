@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
 from github_repo_auditor.models import AuditReport, RepoAudit
 from github_repo_auditor.report_enrichment import (
+    preflight_diagnostics,
+    display_report_count,
+    is_report_count,
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
     build_follow_through_escalation_status_label,
@@ -42,8 +46,12 @@ from github_repo_auditor.report_enrichment import (
     build_queue_pressure_summary,
     build_repo_briefing,
     build_risk_lookup,
-    build_run_change_counts,
-    build_run_change_summary,
+    display_score_delta,
+    repository_score_delta,
+    comparison_repository_rows,
+    displayed_run_counts,
+    effective_comparison,
+    displayed_change_summary,
     build_top_recommendation_summary,
     build_trust_actionability_summary,
     build_weekly_review_pack,
@@ -88,16 +96,6 @@ def _sanitize_for_json(obj: object) -> object:
     return obj
 
 
-def _has_preflight_issues(preflight_summary: dict) -> bool:
-    return bool(
-        preflight_summary
-        and (
-            preflight_summary.get("blocking_errors")
-            or preflight_summary.get("warnings")
-        )
-    )
-
-
 # ── JSON Report ──────────────────────────────────────────────────────
 
 
@@ -108,8 +106,15 @@ def write_json_report(report: AuditReport, output_dir: Path) -> Path:
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
 
+    # Saved comparison evidence belongs to the report file only. The ordinary
+    # report projection is also used by provider and operator integrations.
+    data = report.to_dict()
+    if report.saved_comparison is not None:
+        data["diff_data"] = report.saved_comparison
+    if not report.repos_audited_recorded:
+        data.pop("repos_audited", None)
     with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
+        json.dump(_sanitize_for_json(data), f, indent=2)
 
     return path
 
@@ -254,6 +259,8 @@ def write_markdown_report(
     diff_data: dict | None = None,
 ) -> Path:
     """Write human-readable Markdown audit report."""
+    if not isinstance(report.operator_summary, dict):
+        report = replace(report, operator_summary={"counts": None})
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "md"
@@ -279,11 +286,13 @@ def render_markdown_report(
     _w = lines.append
 
     # Header
+    audited = report.repos_audited if report.repos_audited_recorded else None
+    audited_text = display_report_count(audited)
     _w(f"# GitHub Repo Audit: {report.username}")
     _w("")
     _w(
         f"*Generated: {_date_str(report.generated_at)} | "
-        f"Repos audited: {report.repos_audited} / {report.total_repos} | "
+        f"Repos audited: {audited_text} / {report.total_repos} | "
         f"Portfolio Grade: **{report.portfolio_grade}***"
     )
     _w("")
@@ -294,28 +303,29 @@ def render_markdown_report(
     _w("| Metric | Value |")
     _w("|--------|-------|")
     _w(f"| Total repos | {report.total_repos} |")
-    _w(f"| Repos audited | {report.repos_audited} |")
+    _w(f"| Repos audited | {audited_text} |")
     _w(f"| Average score | {report.average_score:.2f} |")
     _w(f"| Errors | {len(report.errors)} |")
     _w(f"| Schema version | {report.schema_version} |")
     _w("")
 
-    if _has_preflight_issues(report.preflight_summary):
+    diagnostics = preflight_diagnostics(report.preflight_summary)
+    if diagnostics is not None:
+        status, errors, warnings, checks = diagnostics
         _w("### Preflight Diagnostics")
         _w("")
-        _w(
-            f"- Status: **{report.preflight_summary.get('status', 'unknown')}** | "
-            f"Errors: {report.preflight_summary.get('blocking_errors', 0)} | "
-            f"Warnings: {report.preflight_summary.get('warnings', 0)}"
-        )
-        for check in (report.preflight_summary.get("checks") or [])[:5]:
+        _w(f"- Status: **{status}** | Errors: {errors} | Warnings: {warnings}")
+        for check in checks[:5]:
             _w(
                 f"- {check.get('summary', 'Issue detected')} ({check.get('category', 'setup')})"
             )
         _w("")
 
     report_dict = report.to_dict()
-    run_change_counts = report.run_change_counts or build_run_change_counts(diff_data)
+    if not report.repos_audited_recorded:
+        report_dict.pop("repos_audited", None)
+    diff_data = effective_comparison({"diff_data": report.saved_comparison}, diff_data)
+    run_change_counts = displayed_run_counts(report_dict, diff_data)
     queue_pressure_summary = build_queue_pressure_summary(report_dict, diff_data)
     top_recommendation_summary = build_top_recommendation_summary(report_dict)
     trust_actionability_summary = build_trust_actionability_summary(report_dict)
@@ -335,16 +345,16 @@ def render_markdown_report(
     )
     _w("### Run Changes")
     _w("")
-    _w(f"- Summary: {report.run_change_summary or build_run_change_summary(diff_data)}")
+    _w(f"- Summary: {displayed_change_summary(report_dict, diff_data)}")
     _w(f"- Why It Matters: {weekly_reason}")
     _w(f"- What To Do Next: {weekly_decision}")
     _w(
         "- Counts: "
-        f"{run_change_counts.get('score_improvements', 0)} improvements, "
-        f"{run_change_counts.get('score_regressions', 0)} regressions, "
-        f"{run_change_counts.get('tier_promotions', 0)} promotions, "
-        f"{run_change_counts.get('tier_demotions', 0)} demotions, "
-        f"{run_change_counts.get('new_repos', 0)} new repos"
+        f"{display_report_count(run_change_counts.get('score_improvements'))} improvements, "
+        f"{display_report_count(run_change_counts.get('score_regressions'))} regressions, "
+        f"{display_report_count(run_change_counts.get('tier_promotions'))} promotions, "
+        f"{display_report_count(run_change_counts.get('tier_demotions'))} demotions, "
+        f"{display_report_count(run_change_counts.get('new_repos'))} new repos"
     )
     _w("")
 
@@ -366,7 +376,7 @@ def render_markdown_report(
         f"- Portfolio Headline: {weekly_pack.get('portfolio_headline', 'No weekly headline is recorded yet.')}"
     )
     _w(
-        f"- Run Changes: {weekly_pack.get('run_change_summary', build_run_change_summary(diff_data))}"
+        f"- Run Changes: {weekly_pack.get('run_change_summary', displayed_change_summary(report_dict, diff_data))}"
     )
     _w(
         f"- Queue Pressure: {weekly_pack.get('queue_pressure_summary', queue_pressure_summary)}"
@@ -1667,9 +1677,11 @@ def render_markdown_report(
                 f"- Control Center Artifact: `{report.operator_summary.get('control_center_reference')}`"
             )
         counts = report.operator_summary.get("counts", {})
+        if not isinstance(counts, dict):
+            counts = {}
         _w(
-            f"- Blocked: {counts.get('blocked', 0)} | Urgent: {counts.get('urgent', 0)} | "
-            f"Ready: {counts.get('ready', 0)} | Deferred: {counts.get('deferred', 0)}"
+            f"- Blocked: {display_report_count(counts.get('blocked'))} | Urgent: {display_report_count(counts.get('urgent'))} | "
+            f"Ready: {display_report_count(counts.get('ready'))} | Deferred: {display_report_count(counts.get('deferred'))}"
         )
         if report.operator_queue:
             _w("- Top Attention:")
@@ -1784,10 +1796,29 @@ def render_markdown_report(
     _w("")
     _w("| Tier | Count | Percentage |")
     _w("|------|-------|------------|")
+    distribution = report.tier_distribution
+    # Current reports serialize a sparse histogram, omitting empty tiers.
+    complete = (
+        isinstance(distribution, dict)
+        and is_report_count(audited)
+        and all(is_report_count(n) for n in distribution.values())
+        and sum(distribution.values()) == audited
+    )
     for tier in TIER_ORDER:
-        count = report.tier_distribution.get(tier, 0)
-        pct = round(count / report.repos_audited * 100) if report.repos_audited else 0
-        _w(f"| {tier.capitalize()} | {count} | {pct}% |")
+        count = (
+            distribution.get(tier, 0 if complete else None)
+            if isinstance(distribution, dict)
+            else None
+        )
+        pct = (
+            f"{round(count / audited * 100)}%"
+            if is_report_count(count)
+            and is_report_count(audited)
+            and 0 < audited
+            and count <= audited
+            else "Unknown"
+        )
+        _w(f"| {tier.capitalize()} | {display_report_count(count)} | {pct} |")
     _w("")
 
     # Language distribution
@@ -2087,21 +2118,38 @@ def render_markdown_report(
     if diff_data:
         _w("### Compare Summary")
         _w("")
-        _w(f"*Average score delta:* {diff_data.get('average_score_delta', 0):+.3f}")
+        _w(
+            f"*Average score delta:* {display_score_delta(diff_data.get('average_score_delta'))}"
+        )
         _w("")
-        if diff_data.get("lens_deltas"):
+        lens_deltas = diff_data.get("lens_deltas")
+        valid_lenses = [
+            (name, display_score_delta(delta))
+            for name, delta in (
+                lens_deltas if isinstance(lens_deltas, dict) else {}
+            ).items()
+            if isinstance(name, str) and type(delta) in (int, float)
+        ]
+        if valid_lenses:
             _w("| Lens | Delta |")
             _w("|------|-------|")
-            for lens_name, delta in diff_data.get("lens_deltas", {}).items():
-                _w(f"| {lens_name} | {delta:+.3f} |")
+            for lens_name, delta in valid_lenses:
+                _w(f"| {lens_name} | {delta} |")
             _w("")
-        repo_changes = diff_data.get("repo_changes", [])
+        else:
+            _w(
+                "No lens changes."
+                if lens_deltas == {}
+                else "No lens comparisons were recorded."
+            )
+            _w("")
+        repo_changes = comparison_repository_rows(diff_data)
         if repo_changes:
             _w("| Repo | Score Delta | Tier |")
             _w("|------|-------------|------|")
             for change in repo_changes[:8]:
                 _w(
-                    f"| {change.get('name', '—')} | {change.get('delta', 0):+.3f} | "
+                    f"| {change.get('name', '—')} | {repository_score_delta(change)} | "
                     f"{change.get('old_tier', '—')} → {change.get('new_tier', '—')} |"
                 )
             _w("")

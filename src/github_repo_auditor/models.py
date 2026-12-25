@@ -236,6 +236,9 @@ class AuditReport:
     scorecard_programs: dict = field(default_factory=dict)
     run_change_summary: str = ""
     run_change_counts: dict = field(default_factory=dict)
+    repos_audited_recorded: bool = field(default=True, repr=False, kw_only=True)
+    # Saved comparison data is for display only. Never forward it to providers.
+    saved_comparison: dict | None = field(default=None, repr=False, kw_only=True)
     runtime_breakdown: dict = field(default_factory=dict)
     reconciliation: object | None = None  # RegistryReconciliation when --registry used
 

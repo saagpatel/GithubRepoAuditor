@@ -555,6 +555,9 @@ def build_dashboard_kpi_specs(
     tiers: dict[str, Any],
     risk_lookup: dict[str, str] | None = None,
 ) -> list[tuple[str, Any, str | None, str | None]]:
+    from github_repo_auditor.report_enrichment import is_report_count
+
+    work = (tiers.get("skeleton", 0), tiers.get("abandoned", 0))
     specs: list[tuple[str, Any, str | None, str | None]] = [
         ("Portfolio Grade", grade, None, None),
         ("Avg Score", f"{average_score:.2f}", None, None),
@@ -563,7 +566,9 @@ def build_dashboard_kpi_specs(
         ("WIP", tiers.get("wip", 0), "D97706", "Quick Wins"),
         (
             "Needs Work",
-            tiers.get("skeleton", 0) + tiers.get("abandoned", 0),
+            sum(work)
+            if all(is_report_count(n) for n in work) and is_report_count(sum(work))
+            else "Unknown",
             "C2410C",
             None,
         ),

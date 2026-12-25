@@ -1823,6 +1823,23 @@ def _build_excel_workbook(
     portfolio_truth: dict | None = None,
     local_initiatives: bool = True,
 ) -> None:
+    from github_repo_auditor.report_enrichment import is_report_count
+
+    # File regeneration preserves missing measurements. Supply a display
+    # label to every worksheet without filling in the saved count.
+    if not is_report_count(data.get("repos_audited")):
+        data = {**data, "repos_audited": "Unknown"}
+    tiers = data.get("tier_distribution", {})
+    if not isinstance(tiers, dict):
+        tiers = dict.fromkeys(("shipped", "functional", "wip", "skeleton", "abandoned"))
+    if any(not is_report_count(n) for n in tiers.values()):
+        data = {
+            **data,
+            "tier_distribution": {
+                tier: n if is_report_count(n) else "Unknown"
+                for tier, n in tiers.items()
+            },
+        }
     _build_excel_workbook_runner(
         wb,
         data,
