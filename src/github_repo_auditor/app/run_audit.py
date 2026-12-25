@@ -1053,14 +1053,13 @@ def _write_ghas_report(
     audits: list[dict],
     args,
     output_dir: Path,
-    cache: ResponseCache | None,
 ) -> None:
     """Save the open security alerts that security-burndown reads later."""
     from github_repo_auditor.ghas_alert_details import fetch_alerts_with_details
     from github_repo_auditor.ghas_alerts import format_ghas_summary
 
     token = getattr(args, "token", None) or None
-    ghas_data = fetch_alerts_with_details(audits, token=token, cache=cache)
+    ghas_data = fetch_alerts_with_details(audits, token=token)
     print_info(format_ghas_summary(ghas_data))
     if ghas_data:
         ghas_path = (
@@ -1345,9 +1344,7 @@ def _write_report_outputs(
             print_info(f"Vulnerability report: {vuln_path}")
 
     if getattr(args, "ghas_alerts", False) or getattr(args, "vuln_check", False):
-        _write_ghas_report(
-            report, report_data.get("audits", []), args, output_dir, cache
-        )
+        _write_ghas_report(report, report_data.get("audits", []), args, output_dir)
 
     if getattr(args, "ossf_scorecard", False):
         from github_repo_auditor.ossf_scorecard import (

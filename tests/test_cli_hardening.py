@@ -2058,7 +2058,7 @@ def test_write_report_outputs_forwards_analyst_view_args(
 
     outputs = run_audit._write_report_outputs(report, args, tmp_path)
 
-    ((ghas_report, audits, ghas_args, ghas_dir, _cache),) = ghas_calls
+    ((ghas_report, audits, ghas_args, ghas_dir),) = ghas_calls
     assert (ghas_report, ghas_args, ghas_dir) == (report, args, tmp_path)
     assert len(audits) == len(report.audits)
     assert html_calls["portfolio_profile"] == "shipping"

@@ -74,44 +74,50 @@ def _is_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _is_known(detail: object) -> bool:
-    """True when the row says enough to decide whether it belongs in the report."""
-    if not isinstance(detail, dict):
-        return False
+def _is_readable(detail: object) -> bool:
     texts = ("severity", "package", "ecosystem", "ghsa_id", "first_patched_version")
-    if not all(isinstance(detail.get(key), str | None) for key in texts):
-        return False
+    return isinstance(detail, dict) and all(
+        isinstance(detail.get(key), str | None) for key in texts
+    )
+
+
+def _is_decided(detail: dict, *, null_means_no_fix: bool) -> bool:
+    """True when the row says enough to keep it in the report or leave it out."""
     severity = (detail.get("severity") or "").lower()
     if severity not in _SEVERITY_RANK:
         return severity in _COUNT_KEYS
-    if "first_patched_version" not in detail:
-        return False
-    # Without a fix the row stays out of the report, whatever its scope is.
-    return not detail["first_patched_version"] or detail.get("scope") in (
-        "runtime",
-        "development",
-    )
+    if detail.get("scope") == "development":
+        return True
+    fixed = detail.get("first_patched_version", "")
+    if fixed is None:
+        return null_means_no_fix
+    return bool(fixed) and detail.get("scope") == "runtime"
 
 
 def _checked_in_full(repo_data: object) -> bool:
     """True when nothing says that some of the repo's alerts were missed.
 
-    The counts come from a second read of the same alerts. So missing or odd
-    counts, or more counted than listed alerts of one severity, mean that the list is
-    not the whole picture. Older files have no completeness mark and stored
-    every failed read as an empty list.
+    Older files have no ``dependabot_details_complete``. They stored a failed
+    read as an empty list and an unknown fix as null, and their counts came from
+    a read of their own. So there a null fix is unknown, and more counted than
+    listed alerts of one severity mean that the list is not the whole picture.
     """
     if not isinstance(repo_data, dict):
         return False
     details = repo_data.get("dependabot_details")
     counts = repo_data.get("dependabot")
+    complete = repo_data.get("dependabot_details_complete")
     if (
         not isinstance(details, list)
-        or repo_data.get("dependabot_details_complete", True) is not True
+        or complete not in (True, None)
         or not isinstance(counts, dict)
         or counts.get("available") is not True
         or not all(_is_count(counts.get(key)) for key in _COUNT_KEYS)
-        or not all(_is_known(detail) for detail in details)
+        or not all(
+            _is_readable(detail)
+            and _is_decided(detail, null_means_no_fix=complete is True)
+            for detail in details
+        )
     ):
         return False
     listed = Counter(detail["severity"].lower() for detail in details)
@@ -146,10 +152,10 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
 
         # A partly read repo still lists what was found.
         for detail in details if isinstance(details, list) else []:
-            if not _is_known(detail):
+            if not _is_readable(detail):
                 continue
             scope = detail.get("scope")
-            severity = detail["severity"].lower()
+            severity = (detail.get("severity") or "").lower()
             first_patched = detail.get("first_patched_version")
 
             # Filter: runtime scope only (exclude "development" and None)

@@ -146,12 +146,16 @@ def _fetch_dependabot_counts(
     session: requests.Session,
     owner: str,
     repo: str,
+    rows: list[dict] | None = None,
 ) -> dict:
-    """Fetch open Dependabot alert counts grouped by severity."""
+    """Fetch open Dependabot alert counts grouped by severity.
+
+    Pass ``rows`` to keep the alerts themselves, also those read before a failure.
+    """
     base: dict = {"critical": 0, "high": 0, "medium": 0, "low": 0, "available": False}
     url = f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts"
     try:
-        alerts = _paginate(session, url, {"state": "open", "per_page": "100"})
+        alerts = _paginate(session, url, {"state": "open", "per_page": "100"}, rows)
         counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
         for alert in alerts:
             severity = (
@@ -277,6 +281,7 @@ def fetch_ghas_alerts(
     token: str | None = None,
     cache: ResponseCache | None = None,
     session: requests.Session | None = None,
+    dependabot_rows: dict[str, list[dict]] | None = None,
 ) -> dict[str, dict]:
     """Fetch open Dependabot/CodeQL/Secret-scanning alert counts for each repo.
 
@@ -316,8 +321,11 @@ def fetch_ghas_alerts(
                 results[repo_name] = json.loads(cached)  # type: ignore[arg-type]
                 continue
 
+        rows: list[dict] = []
+        if dependabot_rows is not None:
+            dependabot_rows[repo_name] = rows
         repo_result: dict = {
-            "dependabot": _fetch_dependabot_counts(s, owner, repo),
+            "dependabot": _fetch_dependabot_counts(s, owner, repo, rows),
             "code_scanning": _fetch_code_scanning_counts(s, owner, repo),
             "secret_scanning": _fetch_secret_scanning_counts(s, owner, repo),
         }
