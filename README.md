@@ -541,6 +541,16 @@ There is also a longer operator guide in [docs/operator-troubleshooting.md](docs
 
 `config/portfolio-catalog.yaml` is public and lists public repositories only. A full catalog can stay in `config/portfolio-catalog.local.yaml`, which Git and Docker builds ignore. Name it with `--catalog config/portfolio-catalog.local.yaml`; it is used instead of the public one, so it needs the public rows too.
 
+A checkout that needs more than the public rows: copy its full catalog before you update it, and name the copy in every command that reads a catalog. Truth generation, the cohort plan and the seam linter each use the public one unless told otherwise, so change them all before the next scheduled run:
+
+```bash
+cp config/portfolio-catalog.yaml config/portfolio-catalog.local.yaml
+git pull --ff-only
+audit report <github-username> --portfolio-truth --catalog config/portfolio-catalog.local.yaml
+python -m github_repo_auditor.portfolio_cohort_plan --catalog config/portfolio-catalog.local.yaml
+python -m github_repo_auditor.operator_os_seam_linter --catalog config/portfolio-catalog.local.yaml
+```
+
 ## Proof Packages
 
 Cross-repo done-state proof now uses `proof-package.v1`; see
