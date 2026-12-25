@@ -19,6 +19,7 @@ from github_repo_auditor.baseline_context import (
     build_baseline_context_from_args,
     build_watch_state,
     compare_baseline_context,
+    effective_sbom_settings,
     extract_baseline_context,
     format_mismatch_value,
     normalize_scoring_profile,
@@ -266,6 +267,8 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         )
         return
 
+    # Resume changes the work queue, never the portfolio used for scoring.
+    pending_repos = repos
     resumed_names: set[str] = set()
     resumed_audits: list[RepoAudit] = []
     if getattr(args, "resume", False):
@@ -273,7 +276,24 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
 
         saved = load_progress(output_dir)
         if saved:
-            completed_dicts, _run_meta = saved
+            completed_dicts, run_meta = saved
+            if completed_dicts:
+                saved_context = (
+                    run_meta.get("baseline_context") or {}
+                    if isinstance(run_meta, dict)
+                    else {}
+                )
+                expected_settings = effective_sbom_settings(args)
+                if not isinstance(saved_context, dict) or any(
+                    type(saved_context.get(key)) is not type(value)
+                    or saved_context.get(key) != value
+                    for key, value in expected_settings.items()
+                ):
+                    print_warning(
+                        "Saved progress has incompatible or unknown SBOM settings. "
+                        "Preserve it for inspection and run a full audit without --resume."
+                    )
+                    return
             for audit_dict in completed_dicts:
                 try:
                     resumed_audits.append(_audit_from_dict(audit_dict))
@@ -285,11 +305,11 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
                 print_info(
                     f"Resumed {len(resumed_audits)} previously completed repo(s)"
                 )
-                repos = [r for r in repos if r.name not in resumed_names]
+                pending_repos = [r for r in repos if r.name not in resumed_names]
 
     runtime_stats: dict[str, float] = {}
     audits = _analyze_repos(
-        repos,
+        pending_repos,
         args=args,
         client=client,
         portfolio_lang_freq=_portfolio_lang_freq_for_filtered_baseline(repos),
@@ -587,7 +607,13 @@ def _analyze_repos(
             _warehouse_conn = None
 
     def _analyze_one(repo_meta: RepoMetadata, repo_path: Path) -> RepoAudit:
-        worker_client = GitHubClient(token=client.token, cache=client.cache)
+        worker_client = GitHubClient(
+            token=client.token,
+            cache=client.cache,
+            allow_github_sbom_generation=effective_sbom_settings(args)[
+                "github_sbom_generation"
+            ],
+        )
         _commit_sha = repo_meta.pushed_at.isoformat() if repo_meta.pushed_at else ""
         results = run_all_analyzers(
             repo_path,
@@ -773,6 +799,7 @@ def _analyze_repos(
                 _warehouse_conn,
                 _fresh_run,
                 commit_sha_map=_sha_map,
+                sbom_source=getattr(args, "sbom_source", "lockfile"),
             )
             _checked = _reconcile_report["checked"]
             _matched = _reconcile_report["matched"]
@@ -1742,6 +1769,13 @@ def _run_incremental_audit(
     repos = _filter_repos(
         all_repos, skip_forks=args.skip_forks, skip_archived=args.skip_archived
     )
+    baseline_context = build_baseline_context_from_args(
+        args, scoring_profile=scoring_profile_name, portfolio_baseline_size=len(repos)
+    )
+    if not _ensure_partial_run_baseline_compatible(
+        existing_report_data, baseline_context
+    ):
+        return
 
     # Compare current pushed_at timestamps against stored fingerprints
     changed: list[str] = []

@@ -1161,8 +1161,18 @@ def build_parser() -> argparse.ArgumentParser:
         dest="sbom_source",
         help=(
             "Dependency count source.  'lockfile' (default) uses local manifest parsing. "
-            "'github' fetches the SPDX SBOM from GitHub's dependency graph API, "
-            "which catches transitive deps and works without a clone."
+            "'github' uses generated GitHub SBOMs only with "
+            "--allow-github-sbom-generation; unavailable results fall back to lockfiles. "
+            "Offline and dry-run modes suppress generation."
+        ),
+    )
+    parser.add_argument(
+        "--allow-github-sbom-generation",
+        action="store_true",
+        help=(
+            "Allow GitHub to generate SBOM reports for audited repositories. "
+            "GitHub may retain generated reports for up to one week. "
+            "Suppressed in offline and dry-run modes."
         ),
     )
     parser.add_argument(
@@ -2134,6 +2144,15 @@ def _run_pr_head_evidence_mode(args) -> None:
     run_pr_head_evidence_mode(args)
 
 
+def _explicit_sbom_authority(args: object, raw_argv: list[str]) -> bool:
+    """Only the parsed, fully spelled command-line flag grants authority."""
+    option_argv = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    return (
+        getattr(args, "allow_github_sbom_generation", False) is True
+        and "--allow-github-sbom-generation" in option_argv
+    )
+
+
 # ── Main entry point ──────────────────────────────────────────────────
 def main() -> None:
     raw_argv = sys.argv[1:]
@@ -2202,6 +2221,12 @@ def main() -> None:
     config_inspection = inspect_config(Path(args.config) if args.config else None)
     if config_inspection.data:
         merge_config_with_args(args, config_inspection.data)
+    explicit_sbom = _explicit_sbom_authority(args, raw_argv)
+    if getattr(args, "allow_github_sbom_generation", False) and not explicit_sbom:
+        parser.error(
+            "use the full --allow-github-sbom-generation flag to authorize generation"
+        )
+    setattr(args, "_explicit_github_sbom_generation", explicit_sbom)
     setattr(args, "_preflight_summary", {})
     if not getattr(args, "approval_reviewer", None):
         args.approval_reviewer = default_approval_reviewer()

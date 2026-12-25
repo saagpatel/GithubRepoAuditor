@@ -10,6 +10,8 @@ BASELINE_SIGNATURE_FIELDS = (
     "skip_archived",
     "scorecard",
     "security_offline",
+    "github_sbom_generation",
+    "sbom_source",
 )
 BASELINE_CONTEXT_FIELDS = BASELINE_SIGNATURE_FIELDS + ("portfolio_baseline_size",)
 FIELD_LABELS = {
@@ -19,6 +21,8 @@ FIELD_LABELS = {
     "skip_archived": "skip archived",
     "scorecard": "scorecard",
     "security_offline": "security offline",
+    "github_sbom_generation": "GitHub SBOM generation",
+    "sbom_source": "dependency source",
     "portfolio_baseline_size": "portfolio baseline size",
 }
 WATCH_REASON_SUMMARIES = {
@@ -44,6 +48,21 @@ def _compute_signature(payload: dict) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def effective_sbom_settings(args) -> dict:
+    """Describe the SBOM authority and source actually available to audit workers."""
+    enabled = (
+        getattr(args, "_explicit_github_sbom_generation", False) is True
+        and not getattr(args, "security_offline", False)
+        and not getattr(args, "dry_run", False)
+    )
+    source = (
+        "github"
+        if enabled and getattr(args, "sbom_source", "lockfile") == "github"
+        else "lockfile"
+    )
+    return {"github_sbom_generation": bool(enabled), "sbom_source": source}
+
+
 def build_filter_signature(
     *,
     username: str,
@@ -52,6 +71,8 @@ def build_filter_signature(
     skip_archived: bool,
     scorecard: bool,
     security_offline: bool,
+    github_sbom_generation: bool = False,
+    sbom_source: str = "lockfile",
 ) -> str:
     payload = {
         "username": username,
@@ -60,6 +81,8 @@ def build_filter_signature(
         "skip_archived": bool(skip_archived),
         "scorecard": bool(scorecard),
         "security_offline": bool(security_offline),
+        "github_sbom_generation": bool(github_sbom_generation),
+        "sbom_source": sbom_source,
     }
     return _compute_signature(payload)
 
@@ -72,6 +95,7 @@ def build_filter_signature_from_args(args, *, scoring_profile: str) -> str:
         skip_archived=bool(getattr(args, "skip_archived", False)),
         scorecard=bool(getattr(args, "scorecard", False)),
         security_offline=bool(getattr(args, "security_offline", False)),
+        **effective_sbom_settings(args),
     )
 
 
@@ -84,6 +108,8 @@ def build_baseline_context(
     scorecard: bool,
     security_offline: bool,
     portfolio_baseline_size: int,
+    github_sbom_generation: bool = False,
+    sbom_source: str = "lockfile",
 ) -> dict:
     context = {
         "username": username,
@@ -92,6 +118,8 @@ def build_baseline_context(
         "skip_archived": bool(skip_archived),
         "scorecard": bool(scorecard),
         "security_offline": bool(security_offline),
+        "github_sbom_generation": bool(github_sbom_generation),
+        "sbom_source": sbom_source,
         "portfolio_baseline_size": int(portfolio_baseline_size),
     }
     context["baseline_signature"] = _compute_signature(context)
@@ -109,6 +137,7 @@ def build_baseline_context_from_args(
         scorecard=bool(getattr(args, "scorecard", False)),
         security_offline=bool(getattr(args, "security_offline", False)),
         portfolio_baseline_size=portfolio_baseline_size,
+        **effective_sbom_settings(args),
     )
 
 
@@ -120,6 +149,7 @@ def build_requested_baseline_context(args, *, scoring_profile: str) -> dict:
         "skip_archived": bool(getattr(args, "skip_archived", False)),
         "scorecard": bool(getattr(args, "scorecard", False)),
         "security_offline": bool(getattr(args, "security_offline", False)),
+        **effective_sbom_settings(args),
         "filter_signature": build_filter_signature_from_args(
             args, scoring_profile=scoring_profile
         ),
@@ -210,7 +240,10 @@ def compare_baseline_context(
                 }
             )
             continue
-        if expected.get(field) != actual.get(field):
+        if expected.get(field) != actual.get(field) or (
+            field in {"github_sbom_generation", "sbom_source"}
+            and type(expected.get(field)) is not type(actual.get(field))
+        ):
             mismatches.append(
                 {
                     "field": field,

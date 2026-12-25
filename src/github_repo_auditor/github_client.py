@@ -4,6 +4,7 @@ import base64
 import logging
 import sys
 import time
+from threading import Lock
 from collections.abc import Callable
 from urllib.parse import quote
 
@@ -12,6 +13,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
 from github_repo_auditor.cache import ResponseCache
+from github_repo_auditor.github_sbom import generate_sbom, valid_repository_components
 from github_repo_auditor.http_link_header import next_link_from_header
 from github_repo_auditor.models import RepoMetadata
 
@@ -43,9 +45,14 @@ class GitHubClient:
         self,
         token: str | None = None,
         cache: ResponseCache | None = None,
+        *,
+        allow_github_sbom_generation: bool = False,
     ) -> None:
         self.token = token
         self.cache = cache
+        self._allow_github_sbom_generation = allow_github_sbom_generation is True
+        self._sbom_results: dict[tuple[str, str], dict] = {}
+        self._sbom_lock = Lock()
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -490,102 +497,42 @@ class GitHubClient:
                 "note": 0,
             }
 
-    def get_sbom_exportability(self, owner: str, repo: str) -> dict:
-        """Check whether the SBOM export endpoint is available for a repo."""
-        try:
-            data = self._fetch_json(
-                f"{API_BASE}/repos/{owner}/{repo}/dependency-graph/sbom"
-            )
-            payload = data if isinstance(data, dict) else {}
-            packages = payload.get("sbom", {}).get("packages", [])
-            return {
-                "available": True,
-                "http_status": 200,
-                "package_count": len(packages) if isinstance(packages, list) else 0,
-            }
-        except requests.HTTPError as exc:
-            status = self._http_error_status(exc)
-            logger.warning(
-                "Failed to fetch SBOM exportability for %s/%s: %s", owner, repo, exc
-            )
+    def _generated_sbom(self, owner: str, repo: str) -> dict:
+        if getattr(
+            self, "_allow_github_sbom_generation", False
+        ) is not True or not valid_repository_components(owner, repo):
             return {
                 "available": False,
-                "http_status": status,
-                "package_count": None,
+                "http_status": None,
+                "reason": "GitHub SBOM generation not enabled",
             }
+        # Share a result, including failures, between dependency and security
+        # readers for this client. Never cache a signed URL or raw download.
+        key = (owner.casefold(), repo.casefold())
+        with self._sbom_lock:
+            if key not in self._sbom_results:
+                self._sbom_results[key] = generate_sbom(owner, repo, self.token)
+            return self._sbom_results[key]
+
+    def get_sbom_exportability(self, owner: str, repo: str) -> dict:
+        """Report availability only for a verified generated SBOM."""
+        result = self._generated_sbom(owner, repo)
+        return {
+            "available": result["available"],
+            "http_status": result.get("http_status"),
+            "package_count": result.get("package_count"),
+        }
 
     def get_dependency_sbom(self, owner: str, repo: str) -> dict:
-        """Fetch SPDX SBOM from GitHub's dependency graph and parse package list.
-
-        Uses ``GET /repos/{owner}/{repo}/dependency-graph/sbom`` — a synchronous
-        endpoint that returns SPDX 2.3 JSON directly (no async polling needed).
-
-        Returns:
-            {
-                "available": True,
-                "packages": [{"name": str, "version": str, "purl": str}, ...],
-                "package_count": int,
-                "spdx_version": str,
-            }
-            or
-            {
-                "available": False,
-                "http_status": int | None,
-                "reason": str,
-            }
-
-        Failure handling:
-          - 403 / 404: dependency graph disabled or private repo without access —
-            logged at INFO (expected, not an error).
-          - Other HTTP errors: logged at WARNING, ``available=False`` returned.
-          - Network errors: logged at WARNING, ``available=False`` returned.
-        """
-        url = f"{API_BASE}/repos/{owner}/{repo}/dependency-graph/sbom"
-        try:
-            data = self._fetch_json(url)
-        except requests.HTTPError as exc:
-            status = self._http_error_status(exc)
-            if status in EXPECTED_SECURITY_ENDPOINT_UNAVAILABLE_STATUSES:
-                logger.info(
-                    "SBOM endpoint unavailable for %s/%s (%s) — dependency graph disabled or no access",
-                    owner,
-                    repo,
-                    status,
-                )
-            else:
-                logger.warning("Failed to fetch SBOM for %s/%s: %s", owner, repo, exc)
-            return {"available": False, "http_status": status, "reason": str(exc)}
-        except requests.RequestException as exc:
-            logger.warning(
-                "Network error fetching SBOM for %s/%s: %s", owner, repo, exc
-            )
-            return {"available": False, "http_status": None, "reason": str(exc)}
-
-        payload = data if isinstance(data, dict) else {}
-        sbom = payload.get("sbom", {}) if isinstance(payload.get("sbom"), dict) else {}
-        raw_packages = sbom.get("packages", [])
-        if not isinstance(raw_packages, list):
-            raw_packages = []
-
-        packages = []
-        for pkg in raw_packages:
-            if not isinstance(pkg, dict):
-                continue
-            name: str = pkg.get("name", "")
-            version: str = pkg.get("versionInfo", "")
-            # Extract PURL from externalRefs
-            purl = ""
-            for ref in pkg.get("externalRefs", []) or []:
-                if isinstance(ref, dict) and ref.get("referenceType") == "purl":
-                    purl = ref.get("referenceLocator", "")
-                    break
-            packages.append({"name": name, "version": version, "purl": purl})
-
+        """Return parsed packages from the opt-in asynchronous SBOM flow."""
+        result = self._generated_sbom(owner, repo)
         return {
-            "available": True,
-            "packages": packages,
-            "package_count": len(packages),
-            "spdx_version": sbom.get("spdxVersion", ""),
+            **result,
+            **(
+                {"packages": [dict(p) for p in result["packages"]]}
+                if result.get("available")
+                else {}
+            ),
         }
 
     def get_repo_topics(self, owner: str, repo: str) -> dict:

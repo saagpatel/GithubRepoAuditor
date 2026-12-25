@@ -164,7 +164,7 @@ class TestGitHubClientHardening:
         }
         assert code_scanning["warning"] == 1
         assert code_scanning["note"] == 1
-        assert client.get_sbom_exportability("o", "r")["package_count"] == 2
+        assert client.get_sbom_exportability("o", "r")["package_count"] is None
         assert client.get_repo_security_and_analysis("o", "r")["available"] is True
 
     def test_security_endpoints_fail_soft_on_http_error(self, monkeypatch):

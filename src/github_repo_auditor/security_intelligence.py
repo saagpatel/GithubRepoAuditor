@@ -212,9 +212,6 @@ def load_github_security(
     if sbom.get("available"):
         dependency_graph_enabled = True
         dependency_graph_status = "enabled"
-    elif sbom.get("http_status") == 404:
-        dependency_graph_enabled = False
-        dependency_graph_status = "not-configured"
 
     secret_scanning_status = "unavailable"
     if analysis.get("secret_scanning", {}).get("status") == "enabled":
@@ -239,8 +236,6 @@ def load_github_security(
         evidence.append(f"Dependency graph: {dependency_graph_status}")
     if sbom.get("available"):
         evidence.append("SBOM export available")
-    elif sbom.get("http_status") == 404:
-        evidence.append("SBOM export unavailable")
     if code_scanning_status != "unavailable":
         evidence.append(
             "Code scanning: "
@@ -272,12 +267,8 @@ def load_github_security(
         "security_and_analysis_available": repo_security.get("available", False),
         "dependency_graph_enabled": dependency_graph_enabled,
         "dependency_graph_status": dependency_graph_status,
-        "sbom_exportable": True
-        if sbom.get("available")
-        else (False if sbom.get("http_status") == 404 else None),
-        "sbom_status": "enabled"
-        if sbom.get("available")
-        else ("not-configured" if sbom.get("http_status") == 404 else "unavailable"),
+        "sbom_exportable": True if sbom.get("available") else None,
+        "sbom_status": "enabled" if sbom.get("available") else "unavailable",
         "code_scanning_status": code_scanning_status,
         "code_scanning_alerts": code_scan.get("open_alerts"),
         "code_scanning_critical_alerts": code_scan.get("critical", 0),

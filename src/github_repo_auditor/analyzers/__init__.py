@@ -86,6 +86,23 @@ def _result_from_dict(d: dict) -> AnalyzerResult:
     )
 
 
+def analyzer_cache_inputs_hash(
+    analyzer: BaseAnalyzer,
+    repo_path: Path,
+    metadata: RepoMetadata,
+    sbom_source: str = "lockfile",
+) -> str | None:
+    """Return the same cache identity for execution and reconciliation."""
+    if isinstance(analyzer, DependenciesAnalyzer) and sbom_source == "github":
+        # External SBOM observations cannot be reconciled against local files.
+        return None
+    inputs_hash = analyzer.cache_inputs_hash(repo_path, metadata)
+    if inputs_hash is not None and isinstance(analyzer, DependenciesAnalyzer):
+        # Legacy unnamespaced entries may contain GitHub-derived results.
+        return f"lockfile-v2:{inputs_hash}"
+    return inputs_hash
+
+
 def run_with_cache(
     analyzer: BaseAnalyzer,
     repo_path: Path,
@@ -111,7 +128,9 @@ def run_with_cache(
     inputs_hash: str | None = None
     if conn is not None:
         try:
-            inputs_hash = analyzer.cache_inputs_hash(repo_path, metadata)
+            inputs_hash = analyzer_cache_inputs_hash(
+                analyzer, repo_path, metadata, sbom_source
+            )
         except Exception as exc:
             logger.warning(
                 "cache_inputs_hash failed for %s on %s: %s",

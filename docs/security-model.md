@@ -105,15 +105,35 @@ Override the endpoint with `OSSF_SCORECARD_BASE_URL` (useful for test isolation)
 
 ## GitHub SBOM as Dependency Source
 
-Pass `--sbom-source github` to switch `DependenciesAnalyzer` from manifest counts to GitHub's dependency-graph SBOM endpoint.
+GitHub SBOM generation requires the explicit CLI flag
+`--allow-github-sbom-generation`. Without it, GitHub SBOM evidence is
+unavailable and the dependency analyzer falls back to local manifests, even
+when `--sbom-source github` is set. Configuration and saved reports cannot
+enable generation. `--security-offline` and `--dry-run` suppress generation even with the flag.
 
-Endpoint: `GET /repos/{owner}/{repo}/dependency-graph/sbom` — returns an SPDX 2.3 document. Required scope: `repo` for private repos (same token used elsewhere).
+With opt-in, the client requests a report through GitHub's asynchronous
+`generate-report` endpoint, polls the repository-bound `fetch-report` URL
+a bounded number of times, and downloads the SPDX document without GitHub
+credentials or redirects. Only supported HTTPS download hosts and bounded
+responses are accepted. Unavailable, pending, malformed, or mismatched
+reports remain unavailable. The dependency analyzer falls back to lockfiles.
+The two readers share an in-memory result during the repository audit.
+GitHub may retain a generated report for up to one week. The client makes
+at most four polling requests per generation attempt. API metadata is
+limited to 64 KiB and downloads to 16 MiB. Timeouts limit network inactivity.
+Unsupported download hosts and content encodings return unavailable.
 
-Failure behavior: a 403 or 404 falls back to manifest counts for that repo and continues without raising an exception.
+The reader supports a GitHub-shaped SPDX 2.3 document with one described
+repository and uniquely identified packages connected by dependency
+relationships. The export package count includes the repository. Dependency
+scoring excludes it. A repository-only document has zero dependencies.
 
-Advantages over manifest counts: includes transitive dependencies absent from manifests; does not require a local clone for the dep pass.
+Partial runs require a baseline with matching effective generation and
+dependency-source settings. When those settings are unknown or incompatible,
+run a full audit before reusing scores. Prior results never grant permission
+to generate another report.
 
-Default is `--sbom-source lockfile`, which preserves existing behavior.
+See [GitHub's SBOM API documentation](https://docs.github.com/en/rest/dependency-graph/sboms).
 
 ## Governed Controls
 
