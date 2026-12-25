@@ -495,10 +495,6 @@ def test_identity_resolution_supplementary_project_resolves(tmp_path: Path) -> N
     # claude-code-harness is a repo-less supplementary registry project (absent
     # from portfolio-truth). Both its name and its supp: canonical key must
     # resolve, not flag as minted dialects.
-    #
-    # personal-ops used to stand here. It graduated: the auditor now tracks it as
-    # saagpatel/personal-ops, so its supplementary enrollment was retired and
-    # supp:personal-ops is no longer a key the registry can emit.
     truth, markdown = _passing_paths(tmp_path)
     _write_identity_truth(truth)
     bridge_db = tmp_path / "bridge.db"
@@ -579,15 +575,17 @@ def test_identity_resolution_repo_less_truth_project_resolves(tmp_path: Path) ->
         projects=[
             {
                 "identity": {
-                    "project_key": "continuity",
-                    "display_name": "continuity",
+                    "project_key": "example-runbook",
+                    "display_name": "example-runbook",
                     "repo_full_name": None,
                 }
             },
         ],
     )
     bridge_db = tmp_path / "bridge.db"
-    _write_bridge_db(bridge_db, activity_rows=[("continuity", "supp:continuity")])
+    _write_bridge_db(
+        bridge_db, activity_rows=[("example-runbook", "supp:example-runbook")]
+    )
     result = lint_operator_os_seams(
         truth_path=truth, markdown_paths=markdown, bridge_db_path=bridge_db, now=NOW
     )

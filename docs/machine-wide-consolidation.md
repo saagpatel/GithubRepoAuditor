@@ -53,20 +53,16 @@ The first verified run of the since-removed restart packet reported:
 - repos without upstream: `20`
 - repos ahead or behind upstream: `26`
 
-The top active working set was:
+The top active working set had 12 repos. Those with a public repository, by rank:
 
-1. `personal-ops`
-2. `codexkit`
-3. `GithubRepoAuditor`
-4. `ITPRJsViaClaude/SlackIncidentBot`
-5. `cross-system-smoke`
-6. `Fun:GamePrjs/LoreKeeper`
-7. `notification-hub`
-8. `portfolio-health`
-9. `bridge-db`
-10. `mcpforge`
-11. `Notion`
-12. `PortfolioCommandCenter`
+- 3: `GithubRepoAuditor`
+- 4: `ITPRJsViaClaude/SlackIncidentBot`
+- 6: `Fun:GamePrjs/LoreKeeper`
+- 7: `notification-hub`
+- 8: `portfolio-health`
+- 9: `bridge-db`
+- 10: `mcpforge`
+- 11: `Notion`
 
 These counts are evidence from one run, not a permanent registry. Several of these
 repos are retired since. Re-query `output/portfolio-truth-latest.json` before making

@@ -40,8 +40,9 @@ from github_repo_auditor.portfolio_truth_reconcile import (
 NOW = datetime(2026, 8, 24, 1, 0, tzinfo=timezone.utc)
 
 ELEVEN = tuple(f"saagpatel/repo-{index:02d}" for index in range(1, 12))
-DEPARTING = "saagpatel/portfolio-index"
-INCOMING = "saagpatel/safelight"
+DEPARTING = "saagpatel/example-index"
+# Sorts after ELEVEN, as DEPARTING sorts before it.
+INCOMING = "saagpatel/sample-lamp"
 
 
 # --------------------------------------------------------------------------
@@ -234,7 +235,7 @@ def test_case_03_expansion_is_red_without_the_transition_protocol() -> None:
 
 def test_case_04_local_only_project_stays_outside_the_github_denominator() -> None:
     local_only = SimpleNamespace(
-        identity=SimpleNamespace(project_key="safelight", repo_full_name=""),
+        identity=SimpleNamespace(project_key="sample-lamp", repo_full_name=""),
         derived=SimpleNamespace(attention_state="active-product", archived=False),
     )
     outcome = _validate_security_receipt_cohort_identity(
@@ -722,7 +723,7 @@ def test_case_16_same_size_swap_with_stale_membership_is_refused() -> None:
         ValueError,
         match=(
             r"receipt_only=\['saagpatel/repo-11'\]; "
-            r"derived_only=\['saagpatel/safelight'\]"
+            r"derived_only=\['saagpatel/sample-lamp'\]"
         ),
     ):
         _reconcile(
@@ -832,8 +833,8 @@ def test_case_23_receipt_validator_refuses_a_legacy_receipt_by_name() -> None:
 def test_case_27_supplementary_identity_declaring_a_repository_hard_errors() -> None:
     supplementary = SimpleNamespace(
         identity=SimpleNamespace(
-            project_key="supp:personal-ops",
-            repo_full_name="saagpatel/personal-ops",
+            project_key="supp:example-ops",
+            repo_full_name="saagpatel/example-ops",
         ),
         derived=SimpleNamespace(attention_state="active-infra", archived=False),
     )
@@ -843,8 +844,8 @@ def test_case_27_supplementary_identity_declaring_a_repository_hard_errors() -> 
         _validate_security_receipt_cohort_identity(
             projects=[supplementary],
             candidate_projects=[supplementary],
-            security_alerts_by_name={"saagpatel/personal-ops": _entry()},
-            required_repositories=("saagpatel/personal-ops",),
+            security_alerts_by_name={"saagpatel/example-ops": _entry()},
+            required_repositories=("saagpatel/example-ops",),
             outgoing_repositories=(),
             transition=_transition(kind="steady"),
         )

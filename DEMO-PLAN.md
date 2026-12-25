@@ -81,7 +81,7 @@ If the recording needs live-shaped data, create a sanitized output directory fir
 - Notion database rows or page IDs.
 - Gmail, Calendar, Drive, Slack, or task data.
 - Codex sessions, memories, hook logs, or SQLite databases.
-- SecondBrain raw captures or conversation exports.
+- Raw knowledge captures or conversation exports.
 - Tokens, cookies, env values, terminal scrollback, hostnames, or account settings.
 
 ## Redaction Checklist
@@ -92,7 +92,7 @@ Before publishing:
 - [ ] Confirm no private repo names are readable.
 - [ ] Confirm no terminal panes or local paths are visible.
 - [ ] Confirm no account names, tokens, hostnames, or private URLs are visible.
-- [ ] Confirm screenshots and video frames do not expose Notion, email, calendar, Slack, or SecondBrain.
+- [ ] Confirm screenshots and video frames do not expose Notion, email, calendar, Slack, or private notes.
 - [ ] Confirm any local live proof package is described as private/local evidence only.
 
 ## Verification Checklist

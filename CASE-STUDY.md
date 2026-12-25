@@ -59,9 +59,9 @@ The public wedge keeps this system deliberately narrow:
 The broader local machine adds other surfaces in private use:
 
 - `bridge-db` for compact cross-agent receipts and state coordination.
-- `personal-ops` for private inbox, planning, approvals, and local operator workflows.
+- A local operator service for private inbox, planning, approvals, and local operator workflows.
 - `notification-hub` for local event routing, review queues, and noise control.
-- `SecondBrain` for private synthesized knowledge and source-grounded lessons.
+- A private knowledge vault for synthesized knowledge and source-grounded lessons.
 - Codex and ChatGPT Pro workflow docs for advisory-only model review.
 
 Those adjacent systems are useful because they prove the operating model under real pressure. They are not required for the public demo.
@@ -83,8 +83,8 @@ The demo proof package lives under `docs/demo-proof/public-fixture/`. It is buil
 The product should not expose raw local operating state. These surfaces are private by design:
 
 - Local Codex sessions, memories, reports, hooks, secrets, config, and SQLite state.
-- Gmail, Calendar, Drive, task, approval, and daemon state from `personal-ops`.
-- Raw SecondBrain captures, conversation exports, vault history, and private notes.
+- Gmail, Calendar, Drive, task, approval, and daemon state from the local operator service.
+- Raw knowledge captures, conversation exports, vault history, and private notes.
 - Real Notion databases, project rows, tokens, API traces, and live write receipts.
 - `bridge-db` live SQLite contents, handoffs, snapshots, receipts, recall logs, and activity rows.
 - `notification-hub` events, Slack routing, local queue state, and review logs.

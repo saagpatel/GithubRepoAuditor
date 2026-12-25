@@ -9,14 +9,14 @@ from pathlib import Path
 import pytest
 
 from github_repo_auditor.project_registry import (
+    DEFAULT_SUPPLEMENTARY,
     build_index,
     build_project_registry,
+    load_overrides_config,
     load_source_paths,
     normalize,
     resolve,
 )
-
-pytestmark = pytest.mark.usefixtures("example_supplementary")
 
 
 def _snapshot(*identities: dict) -> dict:
@@ -82,10 +82,11 @@ def test_normalize_strips_case_separators_and_taxonomy_path():
     assert normalize("MCP Audit") == "mcpaudit"
     assert normalize("MCPAudit") == "mcpaudit"
     assert normalize("ITPRJsViaClaude/SlackIncidentBot") == "slackincidentbot"
-    assert normalize("Devil's Advocate") == "devilsadvocate"
+    assert normalize("Angel's Share") == "angelsshare"
     assert normalize(None) == ""
 
 
+@pytest.mark.usefixtures("example_supplementary")
 def test_build_includes_supplementary_projects_from_defaults():
     registry = build_project_registry(SNAPSHOT, overrides_config_path=None)
     keys = {e["canonical_key"] for e in registry["entries"]}
@@ -94,6 +95,7 @@ def test_build_includes_supplementary_projects_from_defaults():
     assert registry["entry_count"] == len(SNAPSHOT["projects"]) + 2
 
 
+@pytest.mark.usefixtures("example_supplementary")
 def test_build_does_not_duplicate_supplementary_project_promoted_into_truth():
     snapshot = _snapshot(_ident("supp:example-ops", "example-ops", None))
 
@@ -108,11 +110,12 @@ def test_build_does_not_duplicate_supplementary_project_promoted_into_truth():
     assert example_ops[0]["source"] == "auditor"
 
 
+@pytest.mark.usefixtures("example_supplementary")
 def test_supp_key_is_emitted_for_repo_less_entries_only():
     # A repo-backed and a repo-less auditor project side by side.
     snapshot = _snapshot(
         _ident("MCPAudit", "MCPAudit", "saagpatel/MCPAudit"),
-        _ident("fable-os-divergence", "fable-os-divergence", repo=None),
+        _ident("example-divergence", "example-divergence", repo=None),
     )
     registry = build_project_registry(snapshot, overrides_config_path=None)
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
@@ -121,7 +124,7 @@ def test_supp_key_is_emitted_for_repo_less_entries_only():
     assert by_key["MCPAudit"]["supp_key"] is None
 
     # Repo-less auditor entry: gets a stable supp:<slug> key.
-    assert by_key["fable-os-divergence"]["supp_key"] == "supp:fable-os-divergence"
+    assert by_key["example-divergence"]["supp_key"] == "supp:example-divergence"
 
     # A supplementary entry already carries a supp: canonical_key and passes
     # through unchanged (not double-prefixed).
@@ -211,6 +214,7 @@ def test_resolve_collision_guard_screenshotselect():
     assert result["canonical_key"] != "ITPRJsViaClaude/ScreenshotAnnotate"
 
 
+@pytest.mark.usefixtures("example_supplementary")
 def test_resolve_supplementary_from_each_spelling():
     registry = build_project_registry(SNAPSHOT, overrides_config_path=None)
     index = build_index(registry)
@@ -524,23 +528,18 @@ def test_unambiguous_titles_are_unaffected_by_the_refusal(tmp_path: Path):
     assert by_key["MCPAudit"]["notion_local_page_id"] == "page-mcp"
 
 
-def test_personal_ops_has_one_identity_not_a_supplementary_duplicate():
-    # personal-ops is tracked by the auditor as saagpatel/personal-ops. A
-    # leftover supp:personal-ops enrollment would collide with it on the
-    # normalized form "personalops", and the collision would refuse the Notion
-    # binding for the most active project in bridge-db.
-    from github_repo_auditor.project_registry import load_overrides_config
-
+def test_config_enrolls_no_supplementary_duplicate_of_a_tracked_repo():
+    # A project the auditor tracks as a repository must not be enrolled as
+    # supplementary too: both share one normalized form, and that collision
+    # would refuse the Notion binding of the tracked project. The list is
+    # pinned, so whoever adds an entry has to check that.
     _, supplementary, memory_meta, *_ = load_overrides_config(
         Path("config/project-registry-overrides.json")
     )
-    assert [
-        s["canonical_key"]
-        for s in supplementary
-        if "personal-ops" in s["canonical_key"]
-    ] == []
-    # Memory notes must point at the surviving identity, not the retired key.
-    assert "supp:personal-ops" not in memory_meta.values()
+    assert [s["canonical_key"] for s in supplementary] == ["supp:claude-code-harness"]
+    # A memory note may name a supplementary key only while it is enrolled.
+    enrolled = {s["canonical_key"] for s in supplementary}
+    assert {v for v in memory_meta.values() if v.startswith("supp:")} <= enrolled
 
 
 def test_configured_overrides_settle_the_private_public_collisions():
@@ -646,32 +645,56 @@ def test_registry_schema_version_pins_the_published_shape():
     assert set(registry["warnings"]) == {"normalized_key_collisions"}
 
 
-def test_personal_ops_owns_its_own_notion_row(tmp_path: Path):
-    # The "Personal Ops" title used to be aliased onto operator-os-docs, from the
-    # era when personal-ops lived outside the Projects workspace and had no
-    # auditor identity of its own. The auditor tracks saagpatel/personal-ops
-    # directly now, so that alias would hand one project's Notion row to another
-    # the moment resolution order shifted. The row belongs to the repo.
+def test_a_promoted_project_owns_its_notion_row_under_the_shipped_config(
+    tmp_path: Path,
+):
+    # A built-in supplementary project that the shipped config no longer enrolls is
+    # treated here as a tracked repo. An override or a title alias in that config must not hand
+    # its Notion row to another project. Every project they point to is in the snapshot,
+    # so any such redirect would find its target.
+    config = Path("config/project-registry-overrides.json")
+    overrides, supplementary, _, _, aliases, *_ = load_overrides_config(config)
+    enrolled = {s["canonical_key"] for s in supplementary}
+    promoted = [
+        s["display_name"]
+        for s in DEFAULT_SUPPLEMENTARY
+        if s["canonical_key"] not in enrolled
+    ]
+    assert promoted
+    targets = {
+        target
+        for target in (*overrides.values(), *aliases.values())
+        if not target.startswith("supp:")
+        and normalize(target) not in map(normalize, promoted)
+    }
     snapshot = _snapshot(
-        _ident("personal-ops", "personal-ops", "saagpatel/personal-ops"),
-        _ident("operator-os-docs", "operator-os-docs", "saagpatel/operator-os-docs"),
+        *(_ident(name, name, f"saagpatel/{name}") for name in promoted),
+        *(_ident(name, name) for name in sorted(targets)),
     )
     snap = _pid_snapshot(
         tmp_path,
         [
-            {"title": "Personal Ops", "page_id": "page-personal-ops"},
-            {"title": "operator-os-docs", "page_id": "page-docs"},
+            {"title": name.replace("-", " ").title(), "page_id": f"page-{name}"}
+            for name in promoted
         ],
     )
     registry = build_project_registry(
-        snapshot,
-        notion_snapshot_path=snap,
-        overrides_config_path=Path("config/project-registry-overrides.json"),
+        snapshot, notion_snapshot_path=snap, overrides_config_path=config
     )
-    by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    assert by_key["personal-ops"]["notion_local_page_id"] == "page-personal-ops"
-    assert by_key["operator-os-docs"]["notion_local_page_id"] == "page-docs"
-    assert registry["unmatched"]["notion_local"] == []
+    bound = {
+        e["canonical_key"]: e["notion_local_page_id"]
+        for e in registry["entries"]
+        if e.get("notion_local_page_id")
+    }
+    assert bound == {name: f"page-{name}" for name in promoted}
+    # The entries themselves: one of these names leads to its own project and to no
+    # other, and no other name leads to it. A new shorthand for one needs a change here.
+    own = {normalize(name): name for name in promoted}
+    for raw, to in (*overrides.items(), *aliases.items()):
+        if normalize(raw) in own:
+            assert to == own[normalize(raw)], raw
+        else:
+            assert to not in promoted, raw
 
 
 def test_retired_bridge_store_is_not_read_by_default(tmp_path: Path) -> None:

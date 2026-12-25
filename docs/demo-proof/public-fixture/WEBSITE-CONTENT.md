@@ -28,7 +28,7 @@ portfolio to one decision.
 
 The public demo does not expose the real local portfolio, real repo names, local
 absolute paths, live security findings, terminals, account state, Notion, email,
-calendar, Slack, bridge-db, personal-ops, SecondBrain, tokens, cookies, env
+calendar, Slack, bridge-db, private services or notes, tokens, cookies, env
 values, or raw agent/session records. The shareable product is the operating
 pattern: generated truth, visible risk, grouped remediation, trend evidence, and
 human approval gates.
