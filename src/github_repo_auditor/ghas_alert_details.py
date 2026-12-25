@@ -62,8 +62,7 @@ def _details(alerts: list[dict]) -> tuple[list[dict], bool]:
             complete = False
             continue
         details.append(detail)
-        matters = detail["severity"] in ("critical", "high")
-        if matters and detail["scope"] != "development":
+        if detail["severity"] in ("critical", "high"):
             complete = complete and _says_whether_fixed(alert)
     return details, complete
 

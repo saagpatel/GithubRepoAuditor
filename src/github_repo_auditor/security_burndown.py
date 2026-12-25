@@ -82,16 +82,13 @@ def _is_readable(detail: object) -> bool:
 
 
 def _is_decided(detail: dict, *, null_means_no_fix: bool) -> bool:
-    """True when the row says enough to keep it in the report or leave it out."""
+    """True for a known severity and, if critical or high, a known fix and scope."""
     severity = (detail.get("severity") or "").lower()
     if severity not in _SEVERITY_RANK:
         return severity in _COUNT_KEYS
-    if detail.get("scope") == "development":
-        return True
     fixed = detail.get("first_patched_version", "")
-    if fixed is None:
-        return null_means_no_fix
-    return bool(fixed) and detail.get("scope") == "runtime"
+    knows_fix = bool(fixed) or (fixed is None and null_means_no_fix)
+    return knows_fix and detail.get("scope") in ("runtime", "development")
 
 
 def _checked_in_full(repo_data: object) -> bool:
@@ -106,16 +103,15 @@ def _checked_in_full(repo_data: object) -> bool:
         return False
     details = repo_data.get("dependabot_details")
     counts = repo_data.get("dependabot")
-    complete = repo_data.get("dependabot_details_complete")
+    legacy = "dependabot_details_complete" not in repo_data
     if (
         not isinstance(details, list)
-        or complete not in (True, None)
+        or not (legacy or repo_data["dependabot_details_complete"] is True)
         or not isinstance(counts, dict)
         or counts.get("available") is not True
         or not all(_is_count(counts.get(key)) for key in _COUNT_KEYS)
         or not all(
-            _is_readable(detail)
-            and _is_decided(detail, null_means_no_fix=complete is True)
+            _is_readable(detail) and _is_decided(detail, null_means_no_fix=not legacy)
             for detail in details
         )
     ):

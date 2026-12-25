@@ -1015,6 +1015,32 @@ class TestUnreadRepos:
         assert [row["package"] for row in entry["dependabot_details"]] == ["axios"]
         assert entry["dependabot_details_complete"] is False
 
+    @pytest.mark.parametrize(
+        "row",
+        [
+            {"scope": "development", "severity": "high"},
+            {"scope": None, "severity": "critical", "first_patched_version": None},
+            {"severity": "high", "first_patched_version": "2"},
+        ],
+        ids=["build tool, no word on a fix", "no fix, no scope", "no scope"],
+    )
+    def test_serious_alert_needs_a_known_fix_and_scope(self, row: dict) -> None:
+        entry = {
+            "dependabot": _counts(),
+            "dependabot_details": [row],
+            "dependabot_details_complete": True,
+        }
+        assert build_security_burndown({"r": entry}).unread_repos == ("r",)
+
+    @pytest.mark.parametrize("mark", [False, None, 1, 1.0, "true"])
+    def test_only_true_marks_a_complete_list(self, mark: object) -> None:
+        entry = {
+            "dependabot": _counts(),
+            "dependabot_details": [],
+            "dependabot_details_complete": mark,
+        }
+        assert build_security_burndown({"r": entry}).unread_repos == ("r",)
+
     def test_older_file_with_a_null_fix_is_not_clear(self) -> None:
         row = {
             "package": "axios",
@@ -1040,11 +1066,14 @@ class TestUnreadRepos:
         "row",
         [
             {"scope": "development", "severity": "high", "first_patched_version": "2"},
-            {"scope": "development", "severity": "high"},
-            {"scope": None, "severity": "critical", "first_patched_version": None},
+            {
+                "scope": "runtime",
+                "severity": "critical",
+                "first_patched_version": None,
+            },
             {"scope": None, "severity": "low", "first_patched_version": "2"},
         ],
-        ids=["build tool", "build tool, no word on a fix", "no fix", "low"],
+        ids=["build tool", "no fix", "low"],
     )
     def test_alerts_outside_the_report_do_not_make_a_gap(self, row: dict) -> None:
         entry = {
