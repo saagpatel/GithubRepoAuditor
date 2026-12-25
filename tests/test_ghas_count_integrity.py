@@ -25,9 +25,88 @@ def response(status, body):
     return result
 
 
+def _numbered(body):
+    if not isinstance(body, list):
+        return body
+    numbered = []
+    for index, row in enumerate(body, 1):
+        if isinstance(row, dict) and "number" not in row:
+            numbered.append({**row, "number": index})
+        else:
+            numbered.append(row)
+    return numbered
+
+
+def _graphql_from_rest(status, body):
+    result = requests.Response()
+    result.status_code = status
+    result.url = "https://example.invalid/graphql"
+    if status != 200:
+        result._content = json.dumps(body).encode()
+        return result
+    nodes = []
+    if isinstance(body, list):
+        for index, row in enumerate(_numbered(body), 1):
+            if not isinstance(row, dict):
+                nodes.append(row)
+                continue
+            severity = (
+                (row.get("security_advisory") or {}).get("severity")
+                or (row.get("security_vulnerability") or {}).get("severity")
+                or ""
+            )
+            gql = {"medium": "MODERATE"}.get(severity, str(severity).upper())
+            nodes.append(
+                {
+                    "number": row.get("number", index),
+                    "securityAdvisory": {"severity": gql} if severity else {},
+                    "securityVulnerability": {"severity": gql} if severity else {},
+                }
+            )
+        payload = {
+            "data": {
+                "repository": {
+                    "isArchived": False,
+                    "hasVulnerabilityAlertsEnabled": True,
+                    "vulnerabilityAlerts": {
+                        "totalCount": len(nodes),
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": nodes,
+                    },
+                }
+            }
+        }
+    else:
+        payload = body
+    result._content = json.dumps(payload).encode()
+    return result
+
+
 def session_for(*responses):
     session = MagicMock(spec=requests.Session)
-    session.get.side_effect = responses
+    remaining = list(responses)
+
+    def _get(url, params=None, timeout=None, allow_redirects=False):
+        page = (params or {}).get("page", 1)
+        if page > 1:
+            empty = requests.Response()
+            empty.status_code = 200
+            empty.url = url
+            empty._content = b"[]"
+            return empty
+        current = remaining.pop(0)
+        if current.status_code == 200:
+            body = current.json()
+            current._content = json.dumps(_numbered(body)).encode()
+        return current
+
+    def _post(url, json=None, timeout=None, allow_redirects=False):
+        current = remaining.pop(0)
+        body = current.json() if current.content else {}
+        return _graphql_from_rest(current.status_code, body)
+
+    session.get.side_effect = _get
+    session.post.side_effect = _post
     return session
 
 
@@ -121,11 +200,12 @@ def test_ranking_ignores_unavailable_cached_counts():
     assert "100 critical" not in summary
 
 
-def test_old_cache_namespace_is_not_reused():
+@pytest.mark.parametrize("old", [{}, {"__count_contract": "2"}])
+def test_old_cache_namespace_is_not_reused(old):
     cache = ResponseCache()
     cache.put(
         "ghas-alerts-owner/repo",
-        {"__source": "ghas-alerts"},
+        {"__source": "ghas-alerts", **old},
         json.dumps({"dependabot": {"critical": 99, "available": True}}),
     )
     session = session_for(*(response(200, []) for _ in range(3)))
@@ -135,5 +215,6 @@ def test_old_cache_namespace_is_not_reused():
         cache=cache,
         session=session,
     )
-    assert session.get.call_count == 3
+    assert session.get.call_count == 2
+    assert session.post.call_count == 1
     assert result["repo"]["dependabot"]["critical"] == 0
