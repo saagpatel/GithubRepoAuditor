@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 
+CHECKOUT_CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
 PROJECT_MAP_NAME = "notion-repo-map.json"
 OVERRIDES_NAME = "project-registry-overrides.json"
 
@@ -34,10 +35,10 @@ def local_or_tracked(tracked: Path) -> Path:
         return tracked
     except OSError:
         raise LocalConfigError(f"{local} cannot be read") from None
-    if not local.is_file():
-        # Also a pipe: reading it would wait for ever.
-        raise LocalConfigError(f"{local} is not a file")
     try:
+        if not local.is_file():
+            # Also a pipe: reading it would wait for ever.
+            raise LocalConfigError(f"{local} is not a file")
         public = local.samefile(tracked)
         data = json.loads(
             local.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys
@@ -56,15 +57,12 @@ def local_or_tracked(tracked: Path) -> Path:
         for key, value in wanted.items()
         if not key.startswith("_") and type(data.get(key)) is not type(value)
     ]
-    if not isinstance(data.get("sources", {}), dict):
-        unfit.append("sources")
-    if tracked.name == PROJECT_MAP_NAME:
-        unfit += [
-            key
-            for key, row in data.items()
-            if not key.startswith("_")
-            and not (isinstance(row, dict) and _is_text(row.get("localProjectId", "")))
-        ]
+    fits = _fits_map if tracked.name == PROJECT_MAP_NAME else _fits_overrides
+    unfit += [
+        key
+        for key, value in data.items()
+        if not key.startswith("_") and not fits(key, value)
+    ]
     if unfit:
         raise LocalConfigError(
             f"{local}: {len(unfit)} key(s) are missing or of another type"
@@ -72,11 +70,31 @@ def local_or_tracked(tracked: Path) -> Path:
     return local
 
 
-def _is_text(value: object) -> bool:
-    return isinstance(value, str)
+def _fits_map(_key: str, row: object) -> bool:
+    return isinstance(row, dict) and isinstance(row.get("localProjectId", ""), str)
+
+
+def _fits_overrides(key: str, value: object) -> bool:
+    if isinstance(value, dict):
+        # "sources" may switch one off with null; every other mapping holds text only.
+        kinds = (str, type(None)) if key == "sources" else str
+        return all(isinstance(item, kinds) for item in value.values())
+    if isinstance(value, list):
+        return all(
+            isinstance(row, dict) and isinstance(row.get("canonical_key"), str)
+            for row in value
+        )
+    return isinstance(value, str) and key != "sources"
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     if len(dict(pairs)) != len(pairs):
         raise ValueError
     return dict(pairs)
+
+
+def check_local_config() -> None:
+    """End a command before it does anything if one of the local files is unusable."""
+    for folder in {Path("config").absolute(), CHECKOUT_CONFIG_DIR}:
+        for name in (PROJECT_MAP_NAME, OVERRIDES_NAME):
+            local_or_tracked(folder / name)

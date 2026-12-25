@@ -721,3 +721,20 @@ def test_live_catalog_migration_is_lossless_for_every_entry() -> None:
             f"group '{group_key}' resolves to a different path: "
             f"{before_path} vs {after_path}"
         )
+
+
+def test_the_public_catalog_keeps_the_status_of_renamed_and_shortened_rows() -> None:
+    path = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
+    repos = load_portfolio_catalog(path)["repos"]
+    for name, *status in (
+        ("LegalDocsReview", "archived", "archive", "it-work", "monthly"),
+        ("SpecCompanion", "archived", "archive", "vanity", "quarterly"),
+        ("bridge-db", "active", "maintain", "infrastructure", "weekly"),
+        # "productivity" is no known category, so it reads as "vanity", as before.
+        ("SignalFlow", "archived", "archive", "vanity", "quarterly"),
+        ("DesktopTerrarium", "dormant", "experiment", "fun", "monthly"),
+        ("notion-operating-system", "active", "maintain", "it-work", "weekly"),
+    ):
+        row = repos[name.lower()]
+        fields = ("lifecycle_state", "operating_path", "category", "review_cadence")
+        assert [row[field] for field in fields] == status, name

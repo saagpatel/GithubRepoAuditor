@@ -14,11 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
-from github_repo_auditor.local_config import (
-    OVERRIDES_NAME,
-    PROJECT_MAP_NAME,
-    local_or_tracked,
-)
+from github_repo_auditor.local_config import check_local_config
 from github_repo_auditor.analyzers import run_all_analyzers
 from github_repo_auditor.baseline_context import (
     build_baseline_context_from_args,
@@ -202,6 +198,8 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         should_block_run,
     )
 
+    # Again here: a watch run starts many cycles, and a file can change in between.
+    check_local_config()
     if args.preflight_mode != "off":
         preflight = run_diagnostics(
             args, config_inspection=config_inspection, full=False
@@ -923,11 +921,6 @@ def _apply_ops_writeback(
 ) -> None:
     if not args.campaign:
         return
-    if args.writeback_apply:
-        # A damaged local file ends the run here, before GitHub is changed. Whatever
-        # the target is: the Notion export and sync read these files later on.
-        for name in (PROJECT_MAP_NAME, OVERRIDES_NAME):
-            local_or_tracked(Path("config") / name)
 
     github_projects_config = None
     operator_context: dict[str, dict] = {}

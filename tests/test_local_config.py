@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from github_repo_auditor import (
+    cli,
+    local_config,
     notion_sync,
     operator_os_seam_linter,
     portfolio_truth_publish,
 )
+from github_repo_auditor.app import run_audit
 from github_repo_auditor.local_config import LocalConfigError, local_or_tracked
 from github_repo_auditor.notion_export import _load_project_map
 from github_repo_auditor.portfolio_truth_sources import _load_notion_title_aliases
@@ -141,30 +145,64 @@ def test_the_linter_stops(config: Path, monkeypatch, capsys) -> None:
     assert "overrides.local.json" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("target", ["all", "notion", "github"])
-@pytest.mark.parametrize(
-    ("name", "text"),
-    [
-        ("notion-repo-map", "{"),
-        ("notion-repo-map", '{"open-repo": {}, "quiet-repo": []}'),
-        ("notion-repo-map", '{"open-repo": {}, "quiet-repo": {"localProjectId": 1}}'),
-        ("project-registry-overrides", "{"),
-    ],
-)
-def test_a_damaged_file_stops_a_campaign_before_github_is_changed(
-    config: Path, monkeypatch, target: str, name: str, text: str
-) -> None:
-    from github_repo_auditor import ops_writeback
-    from github_repo_auditor.app import run_audit
+DAMAGED = [
+    ("notion-repo-map", "{"),
+    ("notion-repo-map", '{"open-repo": {}, "quiet-repo": []}'),
+    ("notion-repo-map", '{"open-repo": {}, "quiet-repo": {"localProjectId": 1}}'),
+    *(
+        ("project-registry-overrides", '{"notion_title_aliases": {}, ' + more + "}")
+        for more in (
+            '"supplementary": ["quiet-repo"]',
+            '"supplementary": [{"display_name": "quiet-repo"}]',
+            '"sources": {"notion_snapshot": 1}',
+            '"sources": "quiet-repo"',
+            '"overrides": {"quiet-repo": null}',
+            '"memory_meta": 1',
+        )
+    ),
+]
 
+
+@pytest.mark.parametrize(("name", "text"), DAMAGED)
+def test_a_damaged_file_ends_every_audit_command_before_it_does_anything(
+    config: Path, monkeypatch, name: str, text: str
+) -> None:
     (config / f"{name}.local.json").write_text(text)
     monkeypatch.chdir(config.parent)
+    monkeypatch.setattr(cli, "_gh_auth_token", lambda: None)
     monkeypatch.setattr(
-        ops_writeback, "apply_github_writeback", lambda *_, **__: pytest.fail("sent")
+        "github_repo_auditor.config.inspect_config", lambda *_: pytest.fail("went on")
     )
-    args = SimpleNamespace(campaign="x", writeback_apply=True, writeback_target=target)
-    with pytest.raises(LocalConfigError, match=f"{name}.local.json"):
-        run_audit._apply_ops_writeback(None, args, object(), config.parent)
+    monkeypatch.setattr(sys, "argv", ["audit", "report", "u", "--upload-badges"])
+    with pytest.raises(LocalConfigError, match=f"{name}.local.json") as stopped:
+        cli.main()
+    assert SECRET not in str(stopped.value)
+
+
+def test_every_watch_cycle_checks_again(config: Path, monkeypatch) -> None:
+    (config / "notion-repo-map.local.json").write_text("{")
+    monkeypatch.chdir(config.parent)
+    with pytest.raises(LocalConfigError):
+        run_audit._run_main_audit_cycle(SimpleNamespace(), None)
+
+
+def test_the_files_beside_the_program_are_checked_from_any_folder(
+    config: Path, tmp_path: Path, monkeypatch
+) -> None:
+    (config / "project-registry-overrides.local.json").write_text("{")
+    monkeypatch.chdir(tmp_path.parent)
+    monkeypatch.setattr(local_config, "CHECKOUT_CONFIG_DIR", config)
+    with pytest.raises(LocalConfigError):
+        local_config.check_local_config()
+
+
+def test_the_public_files_themselves_would_be_usable(tmp_path: Path) -> None:
+    for name in (local_config.PROJECT_MAP_NAME, local_config.OVERRIDES_NAME):
+        text = (local_config.CHECKOUT_CONFIG_DIR / name).read_text()
+        (tmp_path / name).write_text(text)
+        local = tmp_path / name.replace(".json", ".local.json")
+        local.write_text(text)
+        assert local_or_tracked(tmp_path / name) == local
 
 
 def test_the_watch_loop_does_not_go_on_with_a_damaged_file(monkeypatch) -> None:

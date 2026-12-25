@@ -1018,8 +1018,9 @@ repos:
     owner: d
     purpose: Local CLI that turns Notion into a governed project system for publishing, syncing and reviews.
     lifecycle_state: active
-    review_cadence: monthly
+    review_cadence: weekly
     operating_path: maintain
+    category: it-work
   saagpatel:
     owner: d
     purpose: Public GitHub profile page for the portfolio.
