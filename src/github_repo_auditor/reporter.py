@@ -101,15 +101,35 @@ def _has_preflight_issues(preflight_summary: dict) -> bool:
 # ── JSON Report ──────────────────────────────────────────────────────
 
 
+def public_report_data(report: AuditReport) -> dict:
+    """Build the exact JSON projection used by the report writer."""
+    original = report.to_dict()
+    projected = json.loads(json.dumps(_sanitize_for_json(original), allow_nan=False))
+    if original["username"] != projected["username"]:
+        raise ValueError("Report sanitization changes the username")
+    seen = set()
+    for before, after in zip(original["audits"], projected["audits"], strict=True):
+        for key in ("name", "full_name"):
+            if before["metadata"].get(key) != after["metadata"].get(key):
+                raise ValueError("Report sanitization changes a repository identity")
+        metadata = after["metadata"]
+        identity = (metadata.get("full_name") or metadata["name"]).casefold()
+        if identity in seen:
+            raise ValueError("Report contains duplicate repository identities")
+        seen.add(identity)
+    return projected
+
+
 def write_json_report(report: AuditReport, output_dir: Path) -> Path:
     """Write the full audit report as JSON."""
+    data = public_report_data(report)
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
 
     with open(path, "w") as f:
-        json.dump(_sanitize_for_json(report.to_dict()), f, indent=2)
+        json.dump(data, f, indent=2)
 
     return path
 

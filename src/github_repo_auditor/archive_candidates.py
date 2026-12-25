@@ -37,9 +37,15 @@ def export_archive_report(
     candidates: list[dict],
     username: str,
     output_dir: Path,
+    *,
+    report_path: Path | None = None,
 ) -> dict:
     """Generate archive-candidates markdown. Returns {report_path, count}."""
-    date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if report_path is None:
+        date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        report_path = output_dir / f"archive-candidates-{date}.md"
+    else:
+        date = report_path.stem.removeprefix("archive-candidates-")
     lines = [
         "# Archive Candidates",
         "",
@@ -60,7 +66,6 @@ def export_archive_report(
             lines.append(f"| {c['name']} | {scores_str} | {cmd} |")
 
     lines.append("")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    path = output_dir / f"archive-candidates-{date}.md"
-    path.write_text("\n".join(lines))
-    return {"report_path": path, "count": len(candidates)}
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text("\n".join(lines))
+    return {"report_path": report_path, "count": len(candidates)}
