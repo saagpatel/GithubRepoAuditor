@@ -55,13 +55,16 @@ from github_repo_auditor.portfolio_truth_types import (
     SecurityFields,
     display_activity_status,
 )
-from github_repo_auditor.project_registry import DEFAULT_SUPPLEMENTARY
+from github_repo_auditor.project_registry import load_overrides_config
 from github_repo_auditor.registry_parser import _normalize
 from github_repo_auditor.security_admission import derive_security_admission
 
 logger = logging.getLogger(__name__)
 
 # ── Strict signal constants (mirror src/github_repo_auditor/analyzers/testing.py and cicd.py) ──
+REGISTRY_OVERRIDES_PATH = (
+    Path(__file__).resolve().parents[2] / "config" / "project-registry-overrides.json"
+)
 _TEST_DIRS = frozenset(("test", "tests", "__tests__", "spec", "test_suite"))
 _TEST_PATTERNS = (
     "test_*.py",
@@ -1205,10 +1208,17 @@ def build_portfolio_truth_snapshot(
 def _cataloged_supplementary_projects(
     *, catalog_data: dict[str, Any], now: datetime
 ) -> list[dict[str, Any]]:
-    """Promote explicitly cataloged repo-less Operator OS identities into truth."""
+    """Promote explicitly cataloged repo-less Operator OS identities into truth.
+
+    They come from the overrides file that the project registry reads too, so an
+    operator enrolls one there and in the catalog.
+    """
 
     projects: list[dict[str, Any]] = []
-    for supplementary in DEFAULT_SUPPLEMENTARY:
+    _, enrolled, *_ = load_overrides_config(REGISTRY_OVERRIDES_PATH)
+    for supplementary in enrolled:
+        if supplementary.get("repo_full_name"):
+            continue
         name = str(supplementary.get("display_name") or "").strip()
         canonical_key = str(supplementary.get("canonical_key") or "").strip()
         if not name or not canonical_key:
