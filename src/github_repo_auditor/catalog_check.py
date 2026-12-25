@@ -11,8 +11,10 @@ apart from letter case and outer spaces.
 No repository key, alias, group key or group path may hold the name of one of the
 owner's repositories that is not public. The words of that name, which are its runs
 of letters and digits, must not follow each other there, whatever stands between or
-around them. A name whose words are written together is not found. Free text such as
-a purpose or a group label, and comments, are not searched for names.
+around them. The one exception is a run that lies wholly inside one path part that is
+itself the name of a public repository. Words written together or apart (``mytool``
+against ``my-tool``) and percent-encoded names are not found. Free text such as a
+purpose or a group label, and comments, are not searched for names.
 
 The project list counts only when it is proven to be whole: ``gh`` must be signed
 in as the owner, a personal account, and the numbers of public and private
@@ -332,18 +334,26 @@ def _names_hidden(
 ) -> bool:
     """Tell whether the words of a hidden name follow each other in a written name.
 
-    A path part that is a public name counts as that public repository.
+    A run counts across path parts too. It is cleared only if it lies wholly inside
+    one part that is itself the name of a public repository.
     """
     clear = {_words(name) for name in public} - hidden
     for name in entry.names:
         text = name.strip().lower().removeprefix(f"{owner.lower()}/")
-        parts = [
-            "|" if part.strip() in public or _words(part) in clear else _words(part)
-            for part in re.split(r"[/\\]", text)
-        ]
-        line = f" {' '.join(filter(None, parts))} "
-        if any(f" {words} " in line for words in hidden):
-            return True
+        words: list[str] = []
+        places: list[tuple[int, bool]] = []
+        for number, part in enumerate(re.split(r"[/\\]", text)):
+            is_public = part.strip() in public or _words(part) in clear
+            for word in _words(part).split():
+                words.append(word)
+                places.append((number, is_public))
+        for run in (hidden_name.split() for hidden_name in hidden):
+            for start in range(len(words) - len(run) + 1):
+                end = start + len(run)
+                inside = set(places[start:end])
+                cleared = len(inside) == 1 and places[start][1]
+                if words[start:end] == run and not cleared:
+                    return True
     return False
 
 

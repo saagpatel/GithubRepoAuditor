@@ -477,8 +477,21 @@ def test_a_public_name_may_hold_the_words_of_a_hidden_one(check):
     assert LEAK in check(text.replace("My Pod", "My Pod two"), rows)[1]
 
 
-def test_words_written_together_are_a_known_limit(check):
-    assert check(MAIN + "  SecretThings:\n" + MORE)[0] == 0
+@pytest.mark.parametrize(
+    "name",
+    ["secret/thing", "o/secret/thing", "Tools/secret/thing two", "a secret/thing"],
+)
+def test_a_public_part_clears_no_run_that_leaves_it(check, name: str):
+    """The hidden secret-thing begins inside a public part and ends outside it."""
+    rows = [*REPOS, row("secret", archived=True), row("a-secret", archived=True)]
+    code, out = check(MAIN + f"  {name}:\n" + MORE, rows)
+    assert code == 1
+    assert LEAK in out
+
+
+def test_words_written_together_or_apart_are_a_known_limit(check):
+    for name in ("SecretThings", "secretthing", "se-cret-thing", "secret%2Dthing"):
+        assert check(MAIN + f"  {name}:\n" + MORE)[0] == 0
 
 
 @pytest.mark.parametrize("host", ["", "github.com", "GitHub.com"])
@@ -884,4 +897,6 @@ def test_make_takes_a_value_only_from_the_environment(make, value: str):
         assert arguments == []
         if "$(secret-thing" not in value:
             assert "catalog-check: cannot check: write CATALOG=" in printed
-    assert make(ARGS="secret-thing")[1] == []
+    printed, arguments = make(ARGS="secret-thing")
+    assert arguments == []
+    assert "catalog-check: cannot check: ARGS is set in the environment" in printed

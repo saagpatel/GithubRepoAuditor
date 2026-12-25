@@ -66,7 +66,8 @@ workbook-signoff:
 # After "make", a value would be expanded by make, so any variable there is refused.
 # The recipe is silent and uv is quiet, because a path can hold a private name.
 catalog-check:
-	@if [ -n "$(if $(MAKEOVERRIDES),x)$$ARGS" ]; then echo "catalog-check: cannot check: write CATALOG= or OWNER= before make and nothing after the target"; exit 2; fi
+	@if [ -n "$(if $(MAKEOVERRIDES),x)" ]; then echo "catalog-check: cannot check: write CATALOG= or OWNER= before make and nothing after the target"; exit 2; fi
+	@if [ -n "$$ARGS" ]; then echo "catalog-check: cannot check: ARGS is set in the environment and this target does not take it; unset it"; exit 2; fi
 	@$(SOURCE_ENV) uv run --quiet --locked python -m github_repo_auditor.catalog_check $${OWNER+"--owner=$$OWNER"} $${CATALOG+"--catalog=$$CATALOG"}
 
 test:

@@ -363,12 +363,14 @@ for the focused fixture check and broader suites with their required extras.
 repositories. Every public repository that is not archived needs exactly one complete
 entry. No repository key, alias, group key or group path may name one of your
 repositories that is not public. Names are compared word by word: `my-tool`, `My_Tool`
-and `Old my tool` all name `my-tool`. The output names public repositories only and
-counts the rest.
+and `Old my tool` all name `my-tool`. The one exception is words that lie wholly inside
+one path part that is itself the name of a public repository. The output names public
+repositories only and counts the rest.
 
-The check knows only the owner's own repositories. It does not find a name whose words
-are written together, such as `MyTool`. It does not search free text, such as a purpose
-or a group label, or comments. It refuses YAML anchors, aliases and explicit tags.
+The check knows only the owner's own repositories. Words written together or apart
+(`mytool` against `my-tool`) and percent-encoded names are not found. Free text, such as
+a purpose or a group label, and comments are not searched. YAML anchors, aliases and
+explicit tags are refused.
 
 The check needs `gh` signed in to github.com as the owner, with the `read:user` or
 `user` scope. Without it GitHub does not report how many private repositories there
