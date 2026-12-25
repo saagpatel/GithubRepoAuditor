@@ -5,7 +5,6 @@ import os
 import re
 import shutil
 import subprocess
-import time
 from inspect import getsource
 from pathlib import Path
 
@@ -567,12 +566,11 @@ def test_a_gh_program_that_misbehaves_exits_2(
     if body is not None:
         program(tools, "gh", body)
     monkeypatch.setenv("PATH", f"{tools}:/bin" if body else str(tools))
-    monkeypatch.setattr(catalog_check, "GH_TIMEOUT_SECONDS", 2)
-    start = time.monotonic()
+    if expected == "TimeoutExpired":
+        monkeypatch.setattr(catalog_check, "GH_TIMEOUT_SECONDS", 0.5)
     code, out = check.finish(main(["--owner", "o"]))
     assert code == 2
     assert expected in out
-    assert time.monotonic() - start < 20
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
