@@ -4,7 +4,7 @@ This proof package covers the public-safe Portfolio Command Center demo path.
 
 This package is designed for external sharing. It uses committed fixture data
 and generated demo artifacts under `output/demo/`, so it does not require
-private repo state, tokens, Notion, bridge-db, personal-ops, SecondBrain, or
+private repo state, tokens, Notion, bridge-db, private services or notes, or
 notification-hub.
 
 ## Generate The Evidence
@@ -82,7 +82,7 @@ needs a human pass for frame-level privacy review.
 
 Do not publish live local portfolio output, real repo names, local absolute
 paths, security findings from the real portfolio, terminals, account menus,
-Notion, email, calendar, Slack, bridge-db, personal-ops, SecondBrain, tokens,
+Notion, email, calendar, Slack, bridge-db, private services or notes, tokens,
 cookies, env values, or raw agent/session state. The public asset is the pattern:
 fixture-backed truth, visible risk, grouped remediation, trend evidence, and one
 operator-approved next move.

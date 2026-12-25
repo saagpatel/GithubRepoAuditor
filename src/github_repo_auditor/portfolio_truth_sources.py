@@ -94,7 +94,7 @@ PROJECT_MARKERS = frozenset(
 # A match skips the directory AND its subtree during discovery, so neither the
 # container nor anything nested under it reaches the catalog-completeness gate.
 #   nogoprjs     -> operator-flagged "no-go" projects, never pursued
-#   smoke-export -> generated AuraForge signed-smoke-export bundles (no real repo)
+#   smoke-export -> generated signed-smoke-export bundles (no real repo)
 IGNORE_PROJECT_DIR_TOKENS = frozenset({"nogoprjs", "smoke-export"})
 IGNORE_PROJECT_DIR_NAMES = frozenset(
     {

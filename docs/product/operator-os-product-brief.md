@@ -61,7 +61,7 @@ This wedge is strong because it is concrete:
 ## Too Private To Productize Directly
 
 - Personal email, calendar, Drive, task, approval, and daemon state.
-- Raw SecondBrain captures and conversation exports.
+- Raw knowledge captures and conversation exports.
 - Live bridge-db SQLite state, handoffs, recall logs, and shipped-sync receipts.
 - Notification logs, Slack routing, and local queue state.
 - Notion database rows, page IDs, tokens, and live write receipts.
@@ -77,7 +77,7 @@ Use fixture-backed Portfolio Command Center:
 3. Show five frames: Portfolio, Risk + Security, Burndown, Trends, Weekly Digest.
 4. Close on the Operator OS thesis.
 
-The public demo should not require GitHub tokens, Notion tokens, bridge-db, personal-ops, SecondBrain, notification-hub, or local private logs.
+The public demo should not require GitHub tokens, Notion tokens, bridge-db, private services or notes, notification-hub, or local private logs.
 
 ## MVP Product Package
 

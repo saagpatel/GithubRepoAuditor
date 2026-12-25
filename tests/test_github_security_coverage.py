@@ -765,7 +765,7 @@ def test_default_attention_cohort_is_exact_and_fail_closed() -> None:
     truth["projects"].append(
         {
             "identity": {
-                "project_key": "supp:personal-ops",
+                "project_key": "supp:example-ops",
                 "repo_full_name": "",
             },
             "derived": {"attention_state": "active-infra"},

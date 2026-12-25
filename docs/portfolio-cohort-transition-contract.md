@@ -86,7 +86,7 @@ It contains metadata only and is outside the publication transaction, so the
 prior truth and reports remain untouched. In-memory snapshot builds carry the
 same diagnostics on `CohortR3Error` without writing files.
 
-Operator-scripts integration: advance `release-pins.json`'s
+Integration into the scheduled job scripts: advance `release-pins.json`'s
 `auditor_truth_ref.value` to the reviewed producer commit containing this fix,
 then regenerate and activate the governed release manifest. Both wrappers read
 that shared pin through release preflight; keep one pin. Extend

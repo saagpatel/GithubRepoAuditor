@@ -1,4 +1,4 @@
-"""Deterministic PortfolioTruth fixture shared with PortfolioCommandCenter.
+"""Deterministic PortfolioTruth fixture shared with Portfolio Command Center.
 
 The full public demo remains a rolling, portfolio-scale artifact. This smaller
 fixture is the stable producer/consumer compatibility seam: it carries one row
@@ -84,7 +84,7 @@ def _build_fixture(contract_version: str) -> dict[str, Any]:
 
 
 def build_contract_fixture() -> dict[str, Any]:
-    """Return the byte-stable legacy PortfolioCommandCenter fixture."""
+    """Return the byte-stable legacy Portfolio Command Center fixture."""
     return _build_fixture(CONTRACT_VERSION)
 
 

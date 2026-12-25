@@ -410,9 +410,9 @@ def test_catalog_entry_matches_path_before_full_name_and_bare_name():
 def test_catalog_entry_matches_unambiguous_path_basename():
     catalog = {
         "repos": {
-            "_machine/machine-control-tower": {
+            "_machine/example-tower": {
                 "owner": "d",
-                "catalog_key": "_machine/machine-control-tower",
+                "catalog_key": "_machine/example-tower",
                 "matched_by": "full-name",
                 "has_explicit_entry": True,
             },
@@ -420,7 +420,7 @@ def test_catalog_entry_matches_unambiguous_path_basename():
     }
 
     entry = catalog_entry_for_repo(
-        {"name": "machine-control-tower", "full_name": "user/machine-control-tower"},
+        {"name": "example-tower", "full_name": "user/example-tower"},
         catalog,
     )
 

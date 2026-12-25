@@ -70,7 +70,7 @@ Visual inspection confirmed the frames show fixture labels only:
 - advisories and packages are synthetic (`demo-crypto-core`, `demo-ui-kit`,
   `demo-transport`, `GHSA-DEMO-0001` through `GHSA-DEMO-0003`);
 - no terminal, browser chrome, account menu, token, email, calendar, Slack,
-  Notion row, bridge-db row, personal-ops data, SecondBrain content, or real
+  Notion row, bridge-db row, private service data, private notes, or real
   security finding is visible.
 
 The OCR sweep ran `tesseract` over all eight frames and searched the extracted
