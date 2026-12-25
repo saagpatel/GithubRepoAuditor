@@ -21,7 +21,6 @@ from github_repo_auditor.github_security_coverage import (
     derive_default_attention_cohort,
     verified_security_coverage_receipt_binding,
 )
-from github_repo_auditor.local_config import local_or_tracked
 from github_repo_auditor.portfolio_cohort_plan_contract import (
     COHORT_TRANSITION_PROTOCOL,
 )
@@ -312,11 +311,9 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
     """Render the canonical cross-store project registry from a snapshot.
 
     External sources (bridge-db, Notion snapshot, memory) degrade gracefully
-    when absent. Only an unusable local overrides file fails the publish run.
+    when absent, so this never fails the publish run.
     """
-    overrides_config_path = local_or_tracked(
-        _CONFIG_DIR / "project-registry-overrides.json"
-    )
+    overrides_config_path = _CONFIG_DIR / "project-registry-overrides.json"
     sources = load_source_paths(overrides_config_path)
 
     scoring_pageids: dict[str, str] = {}

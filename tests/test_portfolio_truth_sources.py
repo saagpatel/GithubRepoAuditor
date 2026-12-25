@@ -641,7 +641,7 @@ def test_declared_path_to_other_full_clone_overrides_head_reason() -> None:
 
 # --- discovery ignore-list: transient / non-project directories ---
 # NoGoPRJs (operator-flagged never-pursued), `*-smoke-export` (generated
-# smoke-test bundles), and `*-tmp-<ts>` clones are scratch artifacts, not real
+# AuraForge bundles), and `*-tmp-<ts>` clones are scratch artifacts, not real
 # projects. Discovery must skip them (and their subtrees) so they never reach
 # the catalog-completeness gate.
 
@@ -649,7 +649,7 @@ def test_declared_path_to_other_full_clone_overrides_head_reason() -> None:
 def test_ignore_predicate_matches_transient_dirs() -> None:
     assert _is_ignored_project_dir("Misc:NoGoPRJs")  # colon form, as on disk
     assert _is_ignored_project_dir("NoGoPRJs")
-    assert _is_ignored_project_dir("example-signed-smoke-export")
+    assert _is_ignored_project_dir("auraforge-signed-smoke-export")
     assert _is_ignored_project_dir("resume-evolver-tmp-1776063720")
     assert _is_ignored_project_dir("Codex Backups")
     assert workspace_exclusion_reason("Codex Backups") == "backup-container"
@@ -676,7 +676,7 @@ def test_workspace_exclusion_reason_domain_matches_every_policy_branch() -> None
         ("_fable-worktrees", False),
         ("packets", True),
         ("Misc:NoGoPRJs", False),
-        ("example-smoke-export", False),
+        ("auraforge-smoke-export", False),
         ("repo-tmp-1776063720", False),
     )
     observed = {
@@ -690,7 +690,7 @@ def test_ignore_predicate_keeps_real_projects() -> None:
     # guard against over-broad matching: legit names that merely resemble a rule
     for name in (
         "GithubRepoAuditor",
-        "ExampleKit-public",
+        "ApplyKit-public",
         "cost-tracker",
         "resume-evolver",  # the real repo, sans -tmp-<ts> suffix
         "smoke-test-runner",  # "smoke" but not "smoke-export"
@@ -709,7 +709,7 @@ def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
 
     _project("LegitProject")  # real top-level project -> kept
     _project("NoGoPRJs", "app")  # nested under ignored container -> skipped
-    _project("example-signed-smoke-export", "foo-plan")  # ignored bundle -> skipped
+    _project("auraforge-signed-smoke-export", "foo-plan")  # ignored bundle -> skipped
     _project("resume-evolver-tmp-1776063720")  # top-level tmp clone -> skipped
     _project("Documents", "Codex Backups", "Wave 2R Post-Update", "README-fixture")
     _project("Documents", "RealNestedProject")
@@ -717,8 +717,8 @@ def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
     _project("_backups", "old-repo")
     _project("_preserved-local-artifacts", "saved-repo")
     _project("sweep-reports", "branch-hygiene-2026-07-03")
-    _project("_fable-worktrees", "example-ops-worklist-phase1")
-    _project("_codex-worktrees", "example-ops-truth-authority")
+    _project("_fable-worktrees", "personal-ops-worklist-phase1")
+    _project("_codex-worktrees", "personal-ops-truth-authority")
     _project("Campaign", "packets")
     _project("Campaign", "prompts")
 

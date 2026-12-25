@@ -241,7 +241,7 @@ fired correctly, but it does **not** reflect the codex working branch (which sti
 branch when the auditor audits itself.
 
 **Second-order nuance (not a bucket error):** 3 of the 12 `agree_present` rows
-(`LoreKeeper`, +2) have `evidence_in_primary=false` — the tool reports
+(`LoreKeeper`, `Afterimage`, +1) have `evidence_in_primary=false` — the tool reports
 present (from a matched primary-file heading) but the verifier found the *runnable command*
 in `README.md`. "Right for the wrong reason." Preserved in `rows.json`; doesn't change the
 present/absent verdict. A v2 could escalate this to its own bucket.
@@ -340,7 +340,7 @@ residual `fn_blind_spot` cells are almost entirely this layer-2 problem; the 2 `
 remain the LoreKeeper malformed-fence artifact.
 
 **Methodological finding — the verifier (Haiku) is not perfectly deterministic.** Re-running on
-identical files flipped exactly **1 of 96 cells** (one repo's `next_recommended_move`,
+identical files flipped exactly **1 of 96 cells** (Afterimage `next_recommended_move`,
 `agree_present`→`fp_overclaim`; the verifier wobbled on whether a generic portfolio-context
 block counts as a real "next move"). So a fresh re-run conflates the fix with ~1% verifier
 noise. **To measure a fix, hold the verifier verdicts constant and recompute only `tool_today`**
@@ -380,7 +380,7 @@ across the two fixes. (Baseline shows 79% here, not the earlier 80%, only becaus
 verdict set is applied across all three columns — making the deltas pure tool-effects.)
 
 **Residual at 90% (≈10 cells) is now mostly non-heuristic or deliberately deferred:** the 2
-LoreKeeper malformed-fence cells (generator bug), one boilerplate/variance cell, the
+LoreKeeper malformed-fence cells (generator bug), the Afterimage boilerplate/variance cell, the
 GithubRepoAuditor branch confound, and a few deferred bespoke-heading/nested cases. Further gains
 need either the riskier layer-2 work or upstream doc/generator fixes — not more file/lead-paragraph
 plumbing.

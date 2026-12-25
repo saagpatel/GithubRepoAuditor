@@ -25,7 +25,12 @@ jq '{generated_at,total:(.projects|length),counts:.source_summary.attention_stat
    `.cowork`, `.serena`, dependency directories, build outputs, and
    `evals/fixtures` as excluded unless the task explicitly says archive
    forensics or fixture maintenance.
-3. Resolve dirty operating repos before lower-signal product drift.
+3. Resolve dirty operating repos before lower-signal product drift. The usual
+   operating set is:
+   - `~/Projects/GithubRepoAuditor`
+   - `~/Projects/PortfolioCommandCenter`
+   - `~/Projects/Notion`
+   - `~/Projects/mcpforge`
 4. Convert broad repo drift into decisions:
    - active now
    - verify and land
@@ -48,8 +53,24 @@ The first verified run of the since-removed restart packet reported:
 - repos without upstream: `20`
 - repos ahead or behind upstream: `26`
 
-These counts are evidence from one run, not a permanent registry. Re-query
-`output/portfolio-truth-latest.json` before making a new decision.
+The top active working set was:
+
+1. `personal-ops`
+2. `codexkit`
+3. `GithubRepoAuditor`
+4. `ITPRJsViaClaude/SlackIncidentBot`
+5. `cross-system-smoke`
+6. `Fun:GamePrjs/LoreKeeper`
+7. `notification-hub`
+8. `portfolio-health`
+9. `bridge-db`
+10. `mcpforge`
+11. `Notion`
+12. `PortfolioCommandCenter`
+
+These counts are evidence from one run, not a permanent registry. Several of these
+repos are retired since. Re-query `output/portfolio-truth-latest.json` before making
+a new decision.
 
 ## Next Strong Lane
 

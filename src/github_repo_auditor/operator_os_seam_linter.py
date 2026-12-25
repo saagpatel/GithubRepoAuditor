@@ -19,7 +19,6 @@ from github_repo_auditor.portfolio_truth_types import (
     SCHEMA_VERSION,
     truth_latest_path,
 )
-from github_repo_auditor.local_config import LocalConfigError, local_or_tracked
 from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
 from github_repo_auditor.portfolio_truth_sources import (
     WORKSPACE_DISCOVERY_POLICY_VERSION,
@@ -27,6 +26,8 @@ from github_repo_auditor.portfolio_truth_sources import (
 )
 from github_repo_auditor.project_registry import (
     BRIDGE_CANONICAL_KEY_DISAGREEMENTS,
+    DEFAULT_NOTION_PROJECTION_ONLY_ROWS,
+    DEFAULT_NOTION_TITLE_ALIASES,
     IDENTITY_ALIAS_MAP,
     IDENTITY_ALIAS_MAP_DEPRECATES_AFTER,
     load_overrides_config,
@@ -202,10 +203,6 @@ def build_worklist_payload(result: SeamLintResult) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    try:
-        local_or_tracked(DEFAULT_PROJECT_REGISTRY_OVERRIDES_PATH)
-    except LocalConfigError as error:
-        parser.error(str(error))
     workspace_root = Path(args.workspace_root).expanduser()
     output_dir = Path(args.output_dir).expanduser()
     truth_path = (
@@ -742,10 +739,7 @@ def _check_identity_resolution(
     identity_since: datetime | None,
 ) -> list[SeamLintFinding]:
     resolver = _build_identity_resolver(truth)
-    *_, projection_only_rows, _ = load_overrides_config(
-        local_or_tracked(DEFAULT_PROJECT_REGISTRY_OVERRIDES_PATH)
-    )
-    projection_only = {normalize(row) for row in projection_only_rows}
+    projection_only = {normalize(row) for row in DEFAULT_NOTION_PROJECTION_ONLY_ROWS}
     findings: list[SeamLintFinding] = []
     checked = resolved = explicit_unresolved = 0
 
@@ -875,8 +869,8 @@ def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
     # portfolio-truth does not track) must come from the same operator-owned
     # config consumed by the registry generator. Falling back to built-ins
     # preserves degraded operation when that config is absent.
-    _, supplementary, _, _, title_aliases, *_ = load_overrides_config(
-        local_or_tracked(DEFAULT_PROJECT_REGISTRY_OVERRIDES_PATH)
+    _, supplementary, *_ = load_overrides_config(
+        DEFAULT_PROJECT_REGISTRY_OVERRIDES_PATH
     )
     for supp_entry in supplementary:
         canonical = supp_entry.get("canonical_key")
@@ -891,7 +885,7 @@ def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
     # Notion title aliases (e.g. "OrbitForge (staging)" -> OrbitForge): resolve
     # the alias target to its canonical, then map the drifted title onto it so
     # the identity check honors the projection policy the registry already uses.
-    for raw_title, target in title_aliases.items():
+    for raw_title, target in DEFAULT_NOTION_TITLE_ALIASES.items():
         canonical = resolver.get(normalize(target))
         if canonical:
             _add_identity_alias(resolver, raw_title, canonical)

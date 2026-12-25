@@ -13,6 +13,7 @@ This note records the narrow truth update from the 2026-06-14 portfolio attentio
 ## Deferred Decisions
 
 - `AIGCCore` remains active infrastructure. The snapshot's Notion advisory still says `Archive` / `Archived`, but archiving or changing lifecycle/disposition requires explicit operator approval.
+- `personal-ops` remains supplementary registry evidence, not a first-class portfolio truth row. Adding it to portfolio truth requires explicit operator approval because it lives outside `~/Projects` and would widen the registry contract.
 
 ## Verification
 

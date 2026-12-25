@@ -10,7 +10,6 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from github_repo_auditor.local_config import local_or_tracked
 from github_repo_auditor.registry_parser import _normalize
 
 RAW_EXCERPT_LIMIT = 2000
@@ -152,13 +151,11 @@ def _load_project_map(config_dir: Path) -> dict[str, dict]:
     The project registry takes page ids from the live Notion snapshot instead,
     so nothing else reads this file.
     """
-    path = local_or_tracked(config_dir / "notion-repo-map.json")
+    path = config_dir / "notion-repo-map.json"
     if not path.is_file():
         return {}
     try:
-        rows = json.loads(path.read_text())
-        # Keys that start with "_" are comments, not repositories.
-        return {name: row for name, row in rows.items() if not name.startswith("_")}
+        return json.loads(path.read_text())
     except (json.JSONDecodeError, OSError):
         return {}
 

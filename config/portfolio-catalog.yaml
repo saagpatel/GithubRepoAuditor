@@ -131,7 +131,7 @@ repos:
     maturity_program: maintain
     target_maturity: operating
     automation_eligible: false
-    notes: "Reactivated by an operator decision on 2026-07-17 (formerly a settled portfolio-recovery exclusion). Archived on GitHub 2026-10-12."
+    notes: "Reactivated by operator-approved 2026-07-17 Portfolio Tribunal ledger (formerly a settled portfolio-recovery exclusion). Archived on GitHub 2026-10-12."
   EvolutionSandbox:
     owner: d
     lifecycle_state: archived
@@ -187,6 +187,13 @@ repos:
     operating_path: archive
     category: infrastructure
     tool_provenance: codex
+  OrbitMechanic:
+    owner: d
+    lifecycle_state: archived
+    review_cadence: quarterly
+    operating_path: archive
+    tool_provenance: claude-code
+    notes: Local checkout for the canonical saagpatel/OrbitMechanics browser-game repo.
   saagpatel/OrbitMechanics:
     owner: d
     purpose: browser orbital-mechanics puzzle game with real Newtonian physics and handcrafted levels
@@ -198,7 +205,7 @@ repos:
     tool_provenance: claude-code
     maturity_program: maintain
     target_maturity: operating
-    notes: Canonical GitHub repo identity. Archived on GitHub 2026-10-12.
+    notes: Canonical GitHub repo identity; local checkout remains OrbitMechanic. Archived on GitHub 2026-10-12.
   saagpatel/operant:
     owner: d
     purpose: operating-agent calibration benchmark for evaluating agent decision quality and orchestration judgment
@@ -211,7 +218,20 @@ repos:
     maturity_program: maintain
     target_maturity: operating
     doctor_standard: full
-    notes: Canonical GitHub repo identity for OPERANT.
+    notes: Canonical GitHub repo identity for OPERANT; keep this aligned with the local operant-public checkout contract.
+  operant-public:
+    owner: d
+    purpose: operating-agent calibration benchmark with shipped public MCP access
+    lifecycle_state: active
+    criticality: high
+    review_cadence: weekly
+    operating_path: maintain
+    category: infrastructure
+    tool_provenance: claude-code
+    maturity_program: maintain
+    target_maturity: operating
+    doctor_standard: full
+    notes: Canonical operating project is OPERANT / saagpatel/operant; local checkout remains operant-public. operant-mcp is the shipped MCP distribution slice, not a separate active project.
   PageDiffBookmark:
     owner: d
     lifecycle_state: archived
@@ -290,7 +310,7 @@ repos:
     review_cadence: weekly
     operating_path: archive
     tool_provenance: claude-code
-  seismoscope:
+  Seismoscope:
     owner: d
     lifecycle_state: archived
     review_cadence: weekly
@@ -310,6 +330,13 @@ repos:
     operating_path: archive
     category: vanity
     tool_provenance: claude-code
+  desktop_terrarium:
+    owner: d
+    lifecycle_state: dormant
+    review_cadence: monthly
+    operating_path: experiment
+    category: fun
+    tool_provenance: codex
   APIReverse:
     owner: d
     lifecycle_state: archived
@@ -367,6 +394,13 @@ repos:
     operating_path: archive
     category: vanity
     tool_provenance: claude-code
+  Interruption Resume Studio:
+    owner: d
+    lifecycle_state: archived
+    review_cadence: quarterly
+    operating_path: archive
+    category: it-work
+    tool_provenance: claude-code
   mcpforge:
     owner: d
     purpose: FastMCP server generator and validation toolkit
@@ -416,14 +450,12 @@ repos:
     tool_provenance: claude-code
   NeuralNetwork:
     owner: d
-    purpose: In-browser playground for training small neural networks on MNIST and CIFAR-10.
     lifecycle_state: dormant
     review_cadence: quarterly
     operating_path: maintain
     tool_provenance: claude-code
   notification-hub:
     owner: d
-    purpose: Local notification daemon for AI-tool events.
     lifecycle_state: manual-only
     review_cadence: weekly
     operating_path: maintain
@@ -437,6 +469,13 @@ repos:
     operating_path: archive
     category: vanity
     tool_provenance: claude-code
+  Pulse Orbit:
+    owner: d
+    lifecycle_state: archived
+    review_cadence: quarterly
+    operating_path: archive
+    category: vanity
+    tool_provenance: claude-code
   ReturnRadar:
     owner: d
     lifecycle_state: archived
@@ -444,9 +483,7 @@ repos:
     operating_path: archive
     category: vanity
     tool_provenance: claude-code
-  signal-noise:
-    aliases:
-    - saagpatel/signal-noise
+  Signal & Noise:
     owner: d
     purpose: public Signal & Noise portfolio surface
     lifecycle_state: active
@@ -458,9 +495,10 @@ repos:
     maturity_program: maintain
     target_maturity: operating
     automation_eligible: false
+    aliases:
+      - signal-noise
   SpecCompanion:
     owner: d
-    purpose: Desktop app that checks whether code meets a spec by running generated tests.
     lifecycle_state: archived
     review_cadence: quarterly
     operating_path: archive
@@ -494,7 +532,7 @@ repos:
     operating_path: archive
     tool_provenance: claude-code
     maturity_program: maintain
-    notes: Archived from active operator attention on 2026-06-13. Keep this repo archived/deferred unless explicitly reactivated.
+    notes: Archived from active operator attention on 2026-06-13. The corrupt local checkout was preserved at ~/Projects/GhostRoutes.corrupt-20260613T124820Z and ~/Projects/GhostRoutes was restored from a fresh origin clone. Keep this repo archived/deferred unless explicitly reactivated.
   Liminal:
     owner: d
     purpose: focused atmospheric iOS experience being finished as an Oddworks release
@@ -509,14 +547,12 @@ repos:
     notes: "Verified unsigned device Release bundle and external cohort packet exist; physical-device, human-proof, signing, and publication gates were never closed. Oddworks reactivated this lane on 2026-07-12. Archived on GitHub 2026-10-12."
   Nocturne:
     owner: d
-    purpose: iOS app that estimates night-sky light pollution with the camera and compares it to a pristine sky.
     lifecycle_state: archived
     review_cadence: quarterly
     operating_path: archive
     tool_provenance: claude-code
   Redact:
     owner: d
-    purpose: iOS writing app where finished paragraphs fade behind black bars so you cannot edit them.
     lifecycle_state: archived
     review_cadence: quarterly
     operating_path: archive
@@ -574,7 +610,7 @@ repos:
     operating_path: archive
     category: fun
     tool_provenance: codex
-  StatusPage:
+  MoneyPRJsViaGPT/StatusPage:
     owner: d
     purpose: GPT-built StatusPage SaaS/beta variant kept as an archived reference
       path
@@ -592,6 +628,12 @@ repos:
     operating_path: archive
     category: it-work
     tool_provenance: codex
+  KBFreshnessDetector:
+    owner: d
+    lifecycle_state: archived
+    review_cadence: monthly
+    operating_path: archive
+    category: it-work
   LoreKeeper:
     owner: d
     lifecycle_state: archived
@@ -599,7 +641,7 @@ repos:
     operating_path: archive
     category: fun
     tool_provenance: codex
-  OrbitForge:
+  Fun:GamePrjs/OrbitForge:
     owner: d
     purpose: active desktop N-body gravity simulator with Rust physics and React/Three.js
       visuals
@@ -614,6 +656,13 @@ repos:
     review_cadence: monthly
     operating_path: archive
     category: it-work
+  PomGambler:
+    owner: d
+    lifecycle_state: archived
+    review_cadence: monthly
+    operating_path: archive
+    category: fun
+    tool_provenance: codex
   ScreenshotAnnotate:
     owner: d
     lifecycle_state: archived
@@ -647,9 +696,8 @@ repos:
     maturity_program: finish
     target_maturity: operating
     notes: "Oddworks lane; its local worktree held uncommitted src-tauri deletions at archive time. Archived on GitHub 2026-10-12."
-  DesktopPet:
+  DesktopPEt:
     owner: d
-    purpose: Tauri desktop penguin that evolves as you finish focus sessions.
     lifecycle_state: dormant
     review_cadence: quarterly
     operating_path: maintain
@@ -693,7 +741,6 @@ repos:
       confirm purpose/criticality.'
   sovereign:
     owner: d
-    purpose: 'Browser-based geopolitical simulator: apply policy levers to 18 countries and watch effects over 60 months.'
     lifecycle_state: dormant
     review_cadence: quarterly
     operating_path: maintain
@@ -733,6 +780,12 @@ repos:
     review_cadence: quarterly
     operating_path: archive
     category: it-work
+  Notion:
+    owner: d
+    lifecycle_state: active
+    review_cadence: weekly
+    operating_path: maintain
+    category: it-work
   PortfolioCommandCenter-public:
     owner: d
     lifecycle_state: archived
@@ -740,7 +793,7 @@ repos:
     operating_path: archive
     category: infrastructure
     tool_provenance: codex
-    purpose: Public-safe demo mirror retained for fixture and demo workflows, not an independent ideation source.
+    purpose: Public-safe demo mirror retained for fixture/demo workflows, not an independent ideation source.
     notes: Keep non-default.
   Pressfield:
     owner: d
@@ -753,8 +806,6 @@ repos:
     review_cadence: quarterly
     operating_path: archive
   cross-provider-egress-guard:
-    aliases:
-    - saagpatel/cross-provider-egress-guard
     owner: d
     purpose: destination-aware egress-control hardening lane for Claude Code and Codex hook surfaces
     lifecycle_state: archived
@@ -768,9 +819,10 @@ repos:
     automation_eligible: false
     doctor_standard: basic
     notes: "Lane was live end-to-end as of 2026-06-12. Archived on GitHub 2026-10-12."
+    aliases:
+      - egress-guard-oss
   rag-knowledge-base:
     owner: d
-    purpose: Local-first RAG knowledge base.
     lifecycle_state: manual-only
     review_cadence: weekly
     operating_path: maintain
@@ -789,14 +841,12 @@ repos:
     notes: "Oddworks lane; its local feature branch was dirty and behind origin at archive time. Archived on GitHub 2026-10-12."
   LegalDocsReview:
     owner: d
-    purpose: Desktop app that reviews contracts locally with clause extraction, risk scoring and comparison.
     lifecycle_state: archived
     review_cadence: monthly
     operating_path: archive
     category: it-work
   Relay:
     owner: d
-    purpose: Encrypted file transfer between computers, direct over QUIC with a relay fallback.
     lifecycle_state: dormant
     review_cadence: monthly
     operating_path: maintain
@@ -814,6 +864,12 @@ repos:
     operating_path: archive
     category: infrastructure
     tool_provenance: claude-code
+  IncidentMgmt:
+    owner: d
+    lifecycle_state: archived
+    review_cadence: quarterly
+    operating_path: archive
+    category: it-work
   SlackIncidentBot:
     owner: d
     lifecycle_state: archived
@@ -851,7 +907,7 @@ repos:
     operating_path: archive
     category: commercial
     tool_provenance: gpt
-  FreelanceInvoice:
+  FreeLanceInvoice:
     owner: d
     lifecycle_state: archived
     review_cadence: quarterly
@@ -904,42 +960,35 @@ repos:
   # --- 2026-07-04 portfolio working-set reconciliation: finish contracts ---
   agent-session-replay:
     owner: d
-    purpose: Local viewer that turns Claude Code and Codex transcripts into timelines and findings.
     lifecycle_state: active
     review_cadence: weekly
     operating_path: finish
     maturity_program: finish
   proof-pr:
     owner: d
-    purpose: Standard and command line tool for pull requests that carry their own proof bundle.
     lifecycle_state: active
     review_cadence: weekly
     operating_path: finish
     maturity_program: finish
   agent-permission-diff-bot:
     owner: d
-    purpose: Flags pull requests that change what an agent can read, write, deploy or reach.
     lifecycle_state: active
     review_cadence: weekly
     operating_path: finish
     maturity_program: finish
-  # --- 2026-07-04 portfolio working-set reconciliation: maintain contracts ---
   shadow-mcp:
     owner: d
-    purpose: Finds and risk-grades the MCP servers installed on this machine.
     lifecycle_state: active
     review_cadence: monthly
     operating_path: maintain
   portfolio-mcp:
     owner: d
-    purpose: Read-only MCP server over the public portfolio site writing, projects and benchmark results.
     lifecycle_state: manual-only
     review_cadence: monthly
     operating_path: maintain
     category: infrastructure
   harness-scorecard:
     owner: d
-    purpose: Read-only A to F maturity grader for Claude Code and Codex harness setups.
     lifecycle_state: active
     review_cadence: monthly
     operating_path: maintain
@@ -950,26 +999,21 @@ repos:
     operating_path: archive
   plumbline:
     owner: d
-    purpose: Open agent-trace schema with a scorer that grades whether a run took the right path.
     lifecycle_state: active
     review_cadence: monthly
     operating_path: maintain
-  # --- 2026-07-04 portfolio working-set reconciliation: experiment contracts ---
   mcp-kit:
     owner: d
-    purpose: 'Shared scripts for MCP servers: manifest signing, protocol probes, version checks and CORS helpers.'
     lifecycle_state: active
     review_cadence: monthly
     operating_path: experiment
     maturity_program: experiment
     category: infrastructure
-  # --- 2026-07-04 portfolio working-set reconciliation: archive contracts ---
   awesome-mcp-servers:
     owner: d
     lifecycle_state: archived
     review_cadence: quarterly
     operating_path: archive
-  # --- 2026-07-17: contracts for previously uncataloged KEEP repos ---
   ccusage:
     owner: d
     purpose: upstream-contribution fork of the ccusage CLI (Claude Code usage/cost
@@ -990,95 +1034,3 @@ repos:
     category: commercial
     tool_provenance: claude-code
     notes: "Archived on GitHub 2026-10-12. The Vercel deployment stays up."
-  agent-harness-hardening:
-    owner: d
-    purpose: Patches and tests that harden an AI coding-agent harness, with a taxonomy of bypass classes.
-    lifecycle_state: active
-    review_cadence: monthly
-    operating_path: maintain
-  checkseal:
-    owner: d
-    purpose: Signed receipts that record which checks ran on an artifact and how strongly each one binds.
-    lifecycle_state: active
-    review_cadence: monthly
-    operating_path: maintain
-  DesktopTerrarium:
-    aliases:
-    - saagpatel/DesktopTerrarium
-    owner: d
-    purpose: Bevy desktop terrarium whose plants and weather follow your keyboard and mouse activity.
-    lifecycle_state: dormant
-    review_cadence: monthly
-    operating_path: experiment
-    category: fun
-    tool_provenance: codex
-  notion-operating-system:
-    aliases:
-    - saagpatel/notion-operating-system
-    owner: d
-    purpose: Local CLI that turns Notion into a governed project system for publishing, syncing and reviews.
-    lifecycle_state: active
-    review_cadence: weekly
-    operating_path: maintain
-    category: it-work
-  saagpatel:
-    owner: d
-    purpose: Public GitHub profile page for the portfolio.
-    lifecycle_state: active
-    review_cadence: monthly
-    operating_path: maintain
-  vcr-core:
-    owner: d
-    purpose: Shared schema, verdict terms and scoring for the Verified-Check Record program.
-    lifecycle_state: active
-    review_cadence: monthly
-    operating_path: maintain
-  verification-ledger:
-    owner: d
-    purpose: Coordination ledger for local agent fleets, with a conformance suite that tests its guarantees.
-    lifecycle_state: active
-    review_cadence: monthly
-    operating_path: maintain
-  InterruptionResumeStudio:
-    aliases:
-    - saagpatel/InterruptionResumeStudio
-    owner: d
-    lifecycle_state: archived
-    review_cadence: quarterly
-    operating_path: archive
-    category: it-work
-    tool_provenance: claude-code
-  Pulse-Orbit:
-    aliases:
-    - saagpatel/Pulse-Orbit
-    owner: d
-    lifecycle_state: archived
-    review_cadence: quarterly
-    operating_path: archive
-    category: vanity
-    tool_provenance: claude-code
-  KBFreshness:
-    aliases:
-    - saagpatel/KBFreshness
-    owner: d
-    lifecycle_state: archived
-    review_cadence: monthly
-    operating_path: archive
-    category: it-work
-  PomGambler-prod:
-    aliases:
-    - saagpatel/PomGambler-prod
-    owner: d
-    lifecycle_state: archived
-    review_cadence: monthly
-    operating_path: archive
-    category: fun
-    tool_provenance: codex
-  IncidentManagement:
-    aliases:
-    - saagpatel/IncidentManagement
-    owner: d
-    lifecycle_state: archived
-    review_cadence: quarterly
-    operating_path: archive
-    category: it-work

@@ -1,5 +1,5 @@
 {
-	"_comment": "Operator-editable enrollment for the canonical project registry. 'overrides' pins hard normalization failures (drifted identifier -> canonical project_key), and settles collisions where two projects share a normalized form: a Notion binding on such a form is refused unless an override names the owner, so an entry that looks like a self-map ('ReturnRadar' -> 'ReturnRadar') is the operator deciding which of the colliding projects owns that Notion row. 'supplementary' enrolls real operator-OS projects the auditor does not track as git repos. 'memory_meta' maps ~/.claude memory note-slugs to their parent project (or '' for pure meta-notes). 'notion_projection_policy_schema_version', 'notion_title_aliases', 'notion_projection_only_rows', and 'notion_truth_shadow_rows' explain Local Portfolio projection differences that are not distinct GithubRepoAuditor truth projects. Consumed by src/github_repo_auditor/project_registry.py and smoke checks; falls back to built-in defaults if this file is absent.",
+	"_comment": "Operator-editable enrollment for the canonical project registry. 'overrides' pins hard normalization failures (drifted identifier -> canonical project_key), and settles collisions where two projects share a normalized form: a Notion binding on such a form is refused unless an override names the owner, so an entry that looks like a self-map ('ReturnRadar' -> 'ReturnRadar') is the operator deciding which of the colliding projects owns that Notion row. 'supplementary' enrolls real operator-OS projects the auditor does not track as git repos. 'memory_meta' maps ~/.claude memory note-slugs to their parent project (or '' for pure meta-notes). 'notion_projection_policy_schema_version', 'notion_title_aliases', 'notion_projection_only_rows', and 'notion_truth_shadow_rows' explain Local Portfolio projection differences that are not distinct GithubRepoAuditor truth projects. Consumed by src/github_repo_auditor/project_registry.py and cross-system smoke checks; falls back to built-in defaults if this file is absent.",
 	"overrides": {
 		"jcc": "JobCommandCenter",
 		"jsm_export": "JSMTicketAnalyticsExport",
@@ -7,6 +7,7 @@
 		"claude-harness-modernization": "supp:claude-code-harness",
 		"netmapper": "NetworkMapper",
 		"notion_os": "Notion",
+		"mcpaudit-web": "MCPAudit",
 		"operant-mcp": "operant-public",
 		"portfolio-code-health": "portfolio-health",
 		"screenshotselect": "ScreenshottoDataSelect",
@@ -22,9 +23,27 @@
 			"group_key": "operator_infra",
 			"lifecycle_state": "manual-only",
 			"note": "Machine-wide Claude Code harness operating surface under ~/.claude; tracked as shipped/monitor-only, not a standalone repo."
+		},
+		{
+			"canonical_key": "operator-scripts",
+			"display_name": "operator-scripts",
+			"repo_full_name": "saagpatel/operator-scripts",
+			"group_key": "operator_infra",
+			"lifecycle_state": "active",
+			"note": "Private scheduled-job scripts repository rooted at ~/scripts, outside the default ~/Projects audit scan."
+		},
+		{
+			"canonical_key": "supp:SecondBrain",
+			"display_name": "SecondBrain",
+			"repo_full_name": null,
+			"group_key": "operator_infra",
+			"lifecycle_state": "active",
+			"note": "4-layer knowledge vault at ~/Documents/SecondBrain (engraph-indexed). Not a git repo; absent from auditor."
 		}
 	],
 	"memory_meta": {
+		"personal_ops_codebase": "personal-ops",
+		"personal_ops_vision": "personal-ops",
 		"github_repo_auditor_future_arcs": "GithubRepoAuditor",
 		"skill_library_port_2026-05": "",
 		"skill_eval_harness_2026-05": ""
@@ -44,15 +63,19 @@
 		"OPERANT": "operant-public",
 		"OrbitMechanics": "OrbitMechanic",
 		"OrbitForge (staging)": "OrbitForge",
+		"PhantomFrequencies": "Phantom Frequencies",
 		"PomGambler-prod": "PomGambler",
 		"seismoscope": "Seismoscope",
 		"signal-noise": "Signal & Noise"
 	},
 	"notion_projection_only_rows": {
+		"app": "local runtime/app shell placeholder; not a portfolio-truth repo",
 		"RAG Knowledge Base": "notion planning row; not a portfolio-truth repo",
-		"Sandbox Local Portfolio Project": "actuation sandbox fixture row"
+		"Sandbox Local Portfolio Project": "actuation sandbox fixture row",
+		"SecondBrain": "knowledge vault under ~/Documents; not a ~/Projects repo"
 	},
 	"notion_truth_shadow_rows": {
-		"agent-bridge-launch": "agent-bridge"
+		"agent-bridge-launch": "agent-bridge",
+		"PortfolioCommandCenter-public": "PortfolioCommandCenter"
 	}
 }

@@ -193,22 +193,23 @@ def test_catalog_entry_for_repo_defaults_automation_eligible_false():
     assert entry["automation_eligible"] is False
 
 
-def test_live_catalog_archives_tribunal_reactivated_recovery_repo() -> None:
+def test_live_catalog_archives_tribunal_reactivated_recovery_repos() -> None:
     # The 2026-06 recovery settlement archived this one and the 2026-07-17
-    # operator decision reactivated it; the reckoning then archived it
-    # on GitHub, so the row carries the archive contract again.
+    # Portfolio Tribunal ledger reactivated it; the reckoning then archived
+    # it on GitHub, so the row carries the archive contract again.
     # Automation stays off.
     catalog_path = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
     catalog = load_portfolio_catalog(catalog_path)
 
-    entry = catalog["repos"]["engraph"]
-    assert entry["lifecycle_state"] == "archived"
-    assert entry["operating_path"] == "archive"
-    # Migrated off the deprecated field; read-compat fallback is covered
-    # separately by test_load_portfolio_catalog_warns_on_deprecated_disposition.
-    assert entry["intended_disposition"] == ""
-    assert entry["maturity_program"] == "maintain"
-    assert entry["automation_eligible"] is False
+    for repo_name in ("engraph",):
+        entry = catalog["repos"][repo_name]
+        assert entry["lifecycle_state"] == "archived"
+        assert entry["operating_path"] == "archive"
+        # Migrated off the deprecated field; read-compat fallback is covered
+        # separately by test_load_portfolio_catalog_warns_on_deprecated_disposition.
+        assert entry["intended_disposition"] == ""
+        assert entry["maturity_program"] == "maintain"
+        assert entry["automation_eligible"] is False
 
 
 def test_live_catalog_matches_operator_attention_reconciliation() -> None:
@@ -234,9 +235,19 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
     assert explainer["lifecycle_state"] == "archived"
     assert explainer["operating_path"] == "archive"
 
+    # OPERANT has one logical identity with two catalog lookup keys: the canonical
+    # GitHub full name and the local checkout basename. Normalize that alias before
+    # asserting exclusivity so a duplicate lookup contract is not mistaken for
+    # another project.
+    operant_alias = catalog["repos"]["operant-public"]
+    canonical_operant = catalog["repos"]["saagpatel/operant"]
+    for field in ("lifecycle_state", "operating_path", "category"):
+        assert operant_alias[field] == canonical_operant[field]
+
+    attention_aliases = {"operant-public": "saagpatel/operant"}
     eligible_catalog_keys = {
-        entry["catalog_key"].lower()
-        for entry in catalog["repos"].values()
+        attention_aliases.get(repo_name, repo_name)
+        for repo_name, entry in catalog["repos"].items()
         if entry["lifecycle_state"] == "active"
         and entry["operating_path"] in {"maintain", "finish"}
         and entry["category"] in {"infrastructure", "commercial"}
@@ -254,9 +265,12 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
     for repo_name in manual_only:
         assert catalog["repos"][repo_name.lower()]["lifecycle_state"] == "manual-only"
 
-    # These were archived on GitHub, so each row carries the archive contract.
+    # The reckoning archived these on GitHub; each repo row now carries the
+    # archive contract, overriding its former manual-only or active state.
     for repo_name in (
+        # wave 0
         "portfolio-health",
+        # waves 1-3
         "knowledgecore",
         "AIWorkFlow",
         "DNSWatcher",
@@ -265,6 +279,7 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
         "Chromafield",
         "Seismoscope",
         "JSMTicketAnalyticsExport",
+        # waves 4-8
         "agent-bridge",
         "cross-provider-egress-guard",
         "cost-tracker",
@@ -274,6 +289,8 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
         "BattleGrid",
         "ccusage",
         "gpt_rag",
+        # Both the local-path row and the canonical GitHub row must agree.
+        "OrbitMechanic",
         "saagpatel/OrbitMechanics",
     ):
         entry = catalog["repos"][repo_name.lower()]
@@ -281,13 +298,15 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
         assert entry["operating_path"] == "archive"
 
 
-def test_live_catalog_finds_a_renamed_folder_by_its_full_name() -> None:
+def test_live_catalog_resolves_egress_alias_to_canonical_archived_entry() -> None:
     catalog_path = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
     catalog = load_portfolio_catalog(catalog_path)
 
     assert catalog["errors"] == []
     assert catalog["warnings"] == []
-    assert "egress-guard-oss" not in catalog["repos"]
+    assert catalog["repos"]["egress-guard-oss"]["catalog_key"] == (
+        "cross-provider-egress-guard"
+    )
 
     entry = catalog_entry_for_repo(
         {
@@ -299,7 +318,7 @@ def test_live_catalog_finds_a_renamed_folder_by_its_full_name() -> None:
     )
 
     assert entry["catalog_key"] == "cross-provider-egress-guard"
-    assert entry["matched_by"] == "full-name"
+    assert entry["matched_by"] == "path"
     assert entry["lifecycle_state"] == "archived"
     assert entry["operating_path"] == "archive"
     assert entry["category"] == "infrastructure"
@@ -392,9 +411,9 @@ def test_catalog_entry_matches_path_before_full_name_and_bare_name():
 def test_catalog_entry_matches_unambiguous_path_basename():
     catalog = {
         "repos": {
-            "_machine/example-tower": {
+            "_machine/machine-control-tower": {
                 "owner": "d",
-                "catalog_key": "_machine/example-tower",
+                "catalog_key": "_machine/machine-control-tower",
                 "matched_by": "full-name",
                 "has_explicit_entry": True,
             },
@@ -402,7 +421,7 @@ def test_catalog_entry_matches_unambiguous_path_basename():
     }
 
     entry = catalog_entry_for_repo(
-        {"name": "example-tower", "full_name": "user/example-tower"},
+        {"name": "machine-control-tower", "full_name": "user/machine-control-tower"},
         catalog,
     )
 
@@ -651,7 +670,7 @@ def test_live_catalog_migration_is_lossless_for_every_entry() -> None:
     migration: reconstruct the pre-migration catalog by mechanically inverting the
     rename on the live (migrated) file, then assert every repo and group entry
     resolves to the identical *stable path* either way. This runs against the real,
-    full catalog, not a toy sample.
+    full catalog (179 repo entries), not a toy sample.
 
     `path_source` is deliberately NOT required to match: moving a value from the
     deprecated `intended_disposition` fallback to the canonical `operating_path`
@@ -721,20 +740,3 @@ def test_live_catalog_migration_is_lossless_for_every_entry() -> None:
             f"group '{group_key}' resolves to a different path: "
             f"{before_path} vs {after_path}"
         )
-
-
-def test_the_public_catalog_keeps_the_status_of_renamed_and_shortened_rows() -> None:
-    path = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
-    repos = load_portfolio_catalog(path)["repos"]
-    for name, *status in (
-        ("LegalDocsReview", "archived", "archive", "it-work", "monthly"),
-        ("SpecCompanion", "archived", "archive", "vanity", "quarterly"),
-        ("bridge-db", "active", "maintain", "infrastructure", "weekly"),
-        # "productivity" is no known category, so it reads as "vanity", as before.
-        ("SignalFlow", "archived", "archive", "vanity", "quarterly"),
-        ("DesktopTerrarium", "dormant", "experiment", "fun", "monthly"),
-        ("notion-operating-system", "active", "maintain", "it-work", "weekly"),
-    ):
-        row = repos[name.lower()]
-        fields = ("lifecycle_state", "operating_path", "category", "review_cadence")
-        assert [row[field] for field in fields] == status, name

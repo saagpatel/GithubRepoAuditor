@@ -535,13 +535,9 @@ Common fixes:
 - Missing baseline report: run a full audit before using `--repos`, `--incremental`, or other baseline-dependent workflows.
 - Config/profile errors: fix `audit-config.yaml` syntax or choose an existing scoring profile under `config/scoring-profiles/`.
 
-### Lists that stay on this machine
+### A catalog that stays on this machine
 
-`config/portfolio-catalog.yaml` is public. To describe repositories that should not be named there, keep a full catalog in `config/portfolio-catalog.local.yaml` and name it with `--catalog config/portfolio-catalog.local.yaml` or with a `catalog:` entry in `audit-config.yaml`. A command that finds neither uses the public one, and then lists every other repository as undeclared. So does a run whose named catalog is missing: it counts as empty. `operator-os-seam-linter` and the cohort plan do not read `audit-config.yaml`; give them `--catalog`.
-
-`config/notion-repo-map.json` and `config/project-registry-overrides.json` are public too. If `notion-repo-map.local.json` or `project-registry-overrides.local.json` lies beside them, it is used instead, as a whole. An `audit` command that can read them ends at the start if one of the two cannot be used; `serve`, `pr-evidence`, `security-gate` and `security-burndown` do not read them.
-
-Git and Docker builds ignore all three local files.
+`config/portfolio-catalog.yaml` is public and lists public repositories only. A full catalog can stay in `config/portfolio-catalog.local.yaml`, which Git and Docker builds ignore. Name it with `--catalog config/portfolio-catalog.local.yaml`; it is used instead of the public one, so it needs the public rows too.
 
 There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
 

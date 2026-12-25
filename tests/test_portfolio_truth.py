@@ -71,8 +71,6 @@ from github_repo_auditor.portfolio_truth_validate import (
 from github_repo_auditor.project_registry import build_project_registry
 from github_repo_auditor.registry_parser import parse_registry
 
-pytestmark = pytest.mark.usefixtures("example_supplementary")
-
 
 @pytest.fixture
 def isolated_cli_providers(monkeypatch, tmp_path):
@@ -419,7 +417,7 @@ def test_git_remote_full_name_prefers_canonical_remote(tmp_path: Path) -> None:
             "remote",
             "add",
             "origin",
-            "https://github.com/saagpatel/GithubRepoAuditor-private-archive-20200101.git",
+            "https://github.com/saagpatel/GithubRepoAuditor-private-archive-20260518.git",
         ],
         cwd=repo,
         capture_output=True,
@@ -444,7 +442,7 @@ def test_git_remote_full_name_prefers_canonical_remote(tmp_path: Path) -> None:
 def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
     tmp_path: Path,
 ) -> None:
-    repo = tmp_path / "ExampleKit"
+    repo = tmp_path / "ApplyKit"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True)
     subprocess.run(
@@ -453,7 +451,7 @@ def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
             "remote",
             "add",
             "origin",
-            "https://github.com/saagpatel/ExampleKit-private-archive-20200101.git",
+            "https://github.com/saagpatel/ApplyKit-private-archive-20260517.git",
         ],
         cwd=repo,
         capture_output=True,
@@ -465,14 +463,14 @@ def test_git_remote_full_name_prefers_matching_public_remote_for_archive_origin(
             "remote",
             "add",
             "legacy-origin",
-            "https://github.com/saagpatel/ExampleKit.git",
+            "https://github.com/saagpatel/ApplyKit.git",
         ],
         cwd=repo,
         capture_output=True,
         check=True,
     )
 
-    assert _git_remote_full_name(repo) == "saagpatel/ExampleKit"
+    assert _git_remote_full_name(repo) == "saagpatel/ApplyKit"
 
 
 def test_git_remote_full_name_keeps_normal_origin(tmp_path: Path) -> None:
@@ -544,7 +542,7 @@ def test_notion_context_uses_fresh_verified_snapshot_when_live_api_unavailable(
     snapshot_path = tmp_path / "project-snapshot.json"
     projects = [
         {
-            "title": "example-scripts",
+            "title": "operator-scripts",
             "portfolio_call": "Maintain",
             "operating_queue": "Watch",
             "current_state": "Shipped",
@@ -576,7 +574,7 @@ def test_notion_context_uses_fresh_verified_snapshot_when_live_api_unavailable(
         tmp_path / "config", snapshot_path=snapshot_path
     )
 
-    assert context["examplescripts"] == {
+    assert context["operatorscripts"] == {
         "portfolio_call": "Maintain",
         "momentum": "Watch",
         "current_state": "Shipped",
@@ -595,7 +593,7 @@ def test_notion_context_rejects_snapshot_without_verified_live_receipt(
                 "schema_version": "2.0.0",
                 "generated_at": datetime.now(timezone.utc).isoformat(),
                 "project_count": 1,
-                "projects": [{"title": "example-scripts"}],
+                "projects": [{"title": "operator-scripts"}],
                 "content_sha256": "not-relevant",
                 "live_read_receipt": {"state": "unverified", "page_count": 1},
                 "attention_authority_receipt": {"state": "verified"},
@@ -2180,29 +2178,29 @@ groups:
     validate_truth_snapshot(result.snapshot)
 
 
-def _live_catalog_with_examples(tmp_path: Path) -> Path:
-    """The tracked catalog plus made-up entries for what a local catalog can hold."""
+def _live_catalog_with_unlisted_rows(tmp_path: Path) -> Path:
+    """The tracked catalog plus rows that only a private catalog has."""
     live = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
-    examples = {
-        "example-panel": ("active", "maintain", "infrastructure"),
-        "example-lamp": ("active", "maintain", "commercial"),
-        "example-site": ("manual-only", "maintain", "infrastructure"),
-        "example-smoke": ("manual-only", "maintain", "infrastructure"),
-        "example-runbook": ("manual-only", "maintain", "infrastructure"),
-        "example-index": ("manual-only", "maintain", "commercial"),
-        "ExampleKit": ("archived", "archive", "commercial"),
-        "example-ops": ("active", "maintain", "infrastructure"),
-    }
-    catalog = yaml.safe_load(live.read_text())
-    for name, (state, operating_path, category) in examples.items():
+    catalog = yaml.safe_load(live.read_text(encoding="utf-8"))
+    for name, state, operating_path, category in (
+        ("PortfolioCommandCenter", "active", "maintain", "infrastructure"),
+        ("personal-ops", "active", "maintain", "infrastructure"),
+        ("safelight", "active", "maintain", "commercial"),
+        ("mcpaudit-web", "manual-only", "finish", "vanity"),
+        ("cross-system-smoke", "manual-only", "maintain", "infrastructure"),
+        ("continuity", "manual-only", "maintain", "infrastructure"),
+        ("ApplyKit", "archived", "archive", "commercial"),
+        ("portfolio-index", "manual-only", "maintain", "commercial"),
+    ):
+        assert name not in catalog["repos"]
         catalog["repos"][name] = {
             "owner": "o",
             "lifecycle_state": state,
             "operating_path": operating_path,
             "category": category,
         }
-    path = tmp_path / "live-catalog.yaml"
-    path.write_text(yaml.safe_dump(catalog, sort_keys=False))
+    path = tmp_path / "catalog-with-unlisted-rows.yaml"
+    path.write_text(yaml.safe_dump(catalog, sort_keys=False), encoding="utf-8")
     return path
 
 
@@ -2211,9 +2209,9 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
 ) -> None:
     """Pin the operator's Tier 0 policy at generated-output level.
 
-    example-ops lives outside the audited Projects workspace, so portfolio truth
+    personal-ops lives outside the audited Projects workspace, so portfolio truth
     carries the workspace's logical identities while the generated canonical project
-    registry carries example-ops as its established supplementary identity.
+    registry carries personal-ops as its established supplementary identity.
     """
 
     workspace = tmp_path / "workspace"
@@ -2222,21 +2220,22 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     repo_projects = {
         "MCPAudit": None,
         "mcp-trust": None,
+        "bridge-db": None,
         "GithubRepoAuditor": None,
-        "example-panel": None,
+        "PortfolioCommandCenter": None,
         "operant-public": "saagpatel/operant",
         "AIGCCore": None,
-        "example-lamp": None,
+        "safelight": None,
     }
     supporting_or_retired = (
-        "example-site",
+        "mcpaudit-web",
         "mcpforge",
         "notification-hub",
-        "example-smoke",
-        "example-runbook",
-        "ExampleKit",
+        "cross-system-smoke",
+        "continuity",
+        "ApplyKit",
         "operator-os-explainer",
-        "example-index",
+        "portfolio-index",
     )
 
     for name, remote in {
@@ -2270,7 +2269,7 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
 
     result = build_portfolio_truth_snapshot(
         workspace_root=workspace,
-        catalog_path=_live_catalog_with_examples(tmp_path),
+        catalog_path=_live_catalog_with_unlisted_rows(tmp_path),
         include_notion=False,
         now=now,
     )
@@ -2286,16 +2285,18 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     assert active == {
         "MCPAudit": "active-infra",
         "mcp-trust": "active-infra",
+        "bridge-db": "active-infra",
         "GithubRepoAuditor": "active-infra",
-        "example-panel": "active-infra",
-        "example-ops": "active-infra",
+        "PortfolioCommandCenter": "active-infra",
+        "personal-ops": "active-infra",
         "saagpatel/operant": "active-infra",
         "AIGCCore": "active-infra",
-        "example-lamp": "active-product",
+        "safelight": "active-product",
     }
-    # These rows carry the archive contract, so they derive archived rather than
-    # manual-only.
-    archived = {"ExampleKit", "operator-os-explainer"}
+    # ApplyKit and operator-os-explainer were archived on GitHub by the reckoning;
+    # their catalog rows carry the archive contract, so they derive archived
+    # rather than manual-only.
+    archived = {"ApplyKit", "operator-os-explainer"}
     for name in supporting_or_retired:
         expected = "archived" if name in archived else "manual-only"
         assert by_display_name[name].derived.attention_state == expected
@@ -2305,45 +2306,45 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
         overrides_config_path=None,
     )
     registry_by_key = {entry["canonical_key"]: entry for entry in registry["entries"]}
-    assert registry_by_key["supp:example-ops"]["lifecycle_state"] == "active"
-    assert registry_by_key["supp:example-ops"]["group_key"] == "operator_infra"
+    assert registry_by_key["supp:personal-ops"]["lifecycle_state"] == "active"
+    assert registry_by_key["supp:personal-ops"]["group_key"] == "operator_infra"
     coverage_by_source = {row["source"]: row for row in result.snapshot.coverage}
-    assert coverage_by_source["workspace"]["project_count"] == 15
-    assert coverage_by_source["git"]["project_count"] == 15
+    assert coverage_by_source["workspace"]["project_count"] == 16
+    assert coverage_by_source["git"]["project_count"] == 16
     assert coverage_by_source["supplementary_registry"]["project_count"] == 1
-    assert coverage_by_source["github_security"]["project_count"] == 15
-    assert coverage_by_source["github_security"]["unknown_count"] == 15
+    assert coverage_by_source["github_security"]["project_count"] == 16
+    assert coverage_by_source["github_security"]["unknown_count"] == 16
     assert coverage_by_source["github_security"]["cohort_repository_count"] == 1
     assert coverage_by_source["github_security"]["cohort_unknown_count"] == 1
     security_rollup = result.snapshot.to_dict()["rollups"]["security"]
-    assert security_rollup["unknown_count"] == 15
-    assert security_rollup["unavailable_count"] == 15
-    lamp = by_display_name["example-lamp"]
-    assert lamp.identity.project_key == "example-lamp"
-    assert lamp.identity.repo_full_name == ""
-    assert lamp.derived.attention_state == "active-product"
-    assert lamp.security.coverage_state == "unknown"
-    assert lamp.security.cohort_member is False
-    assert lamp.security.cohort_policy == ""
-    assert by_display_name["example-index"].identity.project_key == "example-index"
-    assert by_display_name["example-index"].derived.attention_state == "manual-only"
-    assert result.catalog_data["repos"]["example-ops"]["lifecycle_state"] == "active"
-    example_ops = by_display_name["example-ops"]
-    assert example_ops.identity.project_key == "supp:example-ops"
-    assert example_ops.identity.group_key == "operator_infra"
-    assert example_ops.identity.group_label == "Operator Infrastructure"
-    assert example_ops.identity.section_marker == "Supplementary Projects"
-    assert example_ops.identity.section_label == "Operator OS"
-    assert example_ops.derived.activity_status == "stale"
-    assert example_ops.derived.attention_state == "active-infra"
-    assert example_ops.security.cohort_member is False
+    assert security_rollup["unknown_count"] == 16
+    assert security_rollup["unavailable_count"] == 16
+    safelight = by_display_name["safelight"]
+    assert safelight.identity.project_key == "safelight"
+    assert safelight.identity.repo_full_name == ""
+    assert safelight.derived.attention_state == "active-product"
+    assert safelight.security.coverage_state == "unknown"
+    assert safelight.security.cohort_member is False
+    assert safelight.security.cohort_policy == ""
+    assert by_display_name["portfolio-index"].identity.project_key == "portfolio-index"
+    assert by_display_name["portfolio-index"].derived.attention_state == "manual-only"
+    assert result.catalog_data["repos"]["personal-ops"]["lifecycle_state"] == "active"
+    personal_ops = by_display_name["personal-ops"]
+    assert personal_ops.identity.project_key == "supp:personal-ops"
+    assert personal_ops.identity.group_key == "operator_infra"
+    assert personal_ops.identity.group_label == "Operator Infrastructure"
+    assert personal_ops.identity.section_marker == "Supplementary Projects"
+    assert personal_ops.identity.section_label == "Operator OS"
+    assert personal_ops.derived.activity_status == "stale"
+    assert personal_ops.derived.attention_state == "active-infra"
+    assert personal_ops.security.cohort_member is False
     assert (
-        example_ops.provenance["derived.context_quality"]["source"]
+        personal_ops.provenance["derived.context_quality"]["source"]
         == "supplementary-registry"
     )
 
 
-def test_live_catalog_resolves_current_eleven_repo_cohort_and_renamed_folder(
+def test_live_catalog_resolves_current_eleven_repo_cohort_and_egress_alias(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace"
@@ -2352,17 +2353,20 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_renamed_folder(
     expected_repositories = {
         "agent-permission-diff-bot": "saagpatel/agent-permission-diff-bot",
         "AIGCCore": "saagpatel/AIGCCore",
+        "bridge-db": "saagpatel/bridge-db",
         "GithubRepoAuditor": "saagpatel/GithubRepoAuditor",
         "mcp-trust": "saagpatel/mcp-trust",
         "MCPAudit": "saagpatel/MCPAudit",
         "operant-public": "saagpatel/operant",
-        "example-panel": "saagpatel/example-panel",
+        "PortfolioCommandCenter": "saagpatel/PortfolioCommandCenter",
         "proof-pr": "saagpatel/proof-pr",
     }
     # The reckoning archived these on GitHub; their catalog rows carry the archive
     # contract, so they derive archived and stay outside the cohort.
     excluded_egress_repositories = {
-        "cross-provider-egress-guard": ("saagpatel/example-guard-private"),
+        "cross-provider-egress-guard": (
+            "saagpatel/cross-provider-egress-guard-private"
+        ),
         "egress-guard-oss": "saagpatel/cross-provider-egress-guard",
         "operator-os-explainer": "saagpatel/operator-os-explainer",
     }
@@ -2403,7 +2407,7 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_renamed_folder(
 
     result = build_portfolio_truth_snapshot(
         workspace_root=workspace,
-        catalog_path=_live_catalog_with_examples(tmp_path),
+        catalog_path=_live_catalog_with_unlisted_rows(tmp_path),
         include_notion=False,
         now=now,
     )
@@ -2424,32 +2428,32 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_renamed_folder(
     for name in ("agent-permission-diff-bot", "proof-pr"):
         assert by_display_name[name].derived.attention_state == "decision-needed"
     assert derive_default_attention_cohort(
-        result.snapshot.to_dict(), expected_count=8
+        result.snapshot.to_dict(), expected_count=9
     ) == tuple(sorted(expected_repositories.values(), key=str.lower))
 
 
-def test_discovered_example_ops_replaces_supplementary_registry_identity(
+def test_discovered_personal_ops_replaces_supplementary_registry_identity(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace"
-    project = workspace / "example-ops"
+    project = workspace / "personal-ops"
     project.mkdir(parents=True)
-    _write(project / "README.md", "# example-ops\n\nWorkspace checkout.\n")
+    _write(project / "README.md", "# personal-ops\n\nWorkspace checkout.\n")
 
     result = build_portfolio_truth_snapshot(
         workspace_root=workspace,
-        catalog_path=_live_catalog_with_examples(tmp_path),
+        catalog_path=_live_catalog_with_unlisted_rows(tmp_path),
         include_notion=False,
         now=datetime(2026, 7, 18, 12, tzinfo=timezone.utc),
     )
     matches = [
         item
         for item in result.snapshot.projects
-        if item.identity.display_name == "example-ops"
+        if item.identity.display_name == "personal-ops"
     ]
 
     assert len(matches) == 1
-    assert matches[0].identity.project_key == "supp:example-ops"
+    assert matches[0].identity.project_key == "supp:personal-ops"
     assert matches[0].security.cohort_member is False
     assert (
         matches[0]
@@ -3289,17 +3293,17 @@ def test_bound_security_identity_and_high_findings_reach_decision_queue(
         capture_output=True,
         check=True,
     )
-    local_only_path = portfolio_workspace / "EXAMPLE-LAMP"
+    local_only_path = portfolio_workspace / "SAFELIGHT"
     local_only_path.mkdir()
     _write(
         local_only_path / "README.md",
-        "# EXAMPLE-LAMP\n\nLocal-only active product fixture.\n",
+        "# SAFELIGHT\n\nLocal-only active product fixture.\n",
     )
     _set_mtime(local_only_path / "README.md", now.timestamp())
     portfolio_catalog.write_text(
         portfolio_catalog.read_text()
         + """
-  EXAMPLE-LAMP:
+  SAFELIGHT:
     owner: d
     lifecycle_state: active
     review_cadence: weekly
@@ -3383,10 +3387,10 @@ def test_bound_security_identity_and_high_findings_reach_decision_queue(
         for project in truth["projects"]
         if project["identity"]["display_name"] == "Alpha"
     )
-    lamp = next(
+    safelight = next(
         project
         for project in truth["projects"]
-        if project["identity"]["display_name"] == "EXAMPLE-LAMP"
+        if project["identity"]["display_name"] == "SAFELIGHT"
     )
     decision = next(
         item for item in build_decision_queue(truth) if item["project"] == "Alpha"
@@ -3398,11 +3402,11 @@ def test_bound_security_identity_and_high_findings_reach_decision_queue(
     assert alpha["security"]["dependabot_medium"] == 1
     assert decision["decision_type"] == "security follow-up"
     assert "critical=0, high=2" in decision["evidence"][0]
-    assert lamp["identity"]["repo_full_name"] == ""
-    assert lamp["derived"]["attention_state"] == "active-product"
-    assert lamp["security"]["coverage_state"] == "unknown"
-    assert lamp["security"]["cohort_member"] is False
-    assert lamp["security"]["cohort_policy"] == ""
+    assert safelight["identity"]["repo_full_name"] == ""
+    assert safelight["derived"]["attention_state"] == "active-product"
+    assert safelight["security"]["coverage_state"] == "unknown"
+    assert safelight["security"]["cohort_member"] is False
+    assert safelight["security"]["cohort_policy"] == ""
     assert truth["inputs"]["github_security"]["cohort_repository_count"] == 1
     validate_truth_snapshot(result.snapshot)
 
@@ -3639,7 +3643,7 @@ repos:
     review_cadence: weekly
     operating_path: maintain
     category: infrastructure
-  example-ops:
+  personal-ops:
     owner: d
     lifecycle_state: active
     review_cadence: weekly
@@ -3707,9 +3711,9 @@ repos:
     }
 
     assert projects["Alpha"].security.cohort_member is True
-    assert projects["example-ops"].identity.project_key == "supp:example-ops"
-    assert projects["example-ops"].identity.repo_full_name == ""
-    assert projects["example-ops"].security.cohort_member is False
+    assert projects["personal-ops"].identity.project_key == "supp:personal-ops"
+    assert projects["personal-ops"].identity.repo_full_name == ""
+    assert projects["personal-ops"].security.cohort_member is False
     assert result.snapshot.rollups.security["cohort_repository_count"] == 1
 
 

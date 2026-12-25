@@ -102,7 +102,7 @@ def main() -> None:
         if not (Path(repo) / ".git").is_dir() or Path(repo).resolve() == REPO_ROOT:
             continue  # skip non-git and the auditor repo itself (self-audit confound)
         # A genuine reconciliation branch carries DOC-RECONCILIATION.md as its marker —
-        # this excludes coincidentally-named pre-existing branches.
+        # this excludes coincidentally-named pre-existing branches (e.g. SignalDecay).
         has_recon = (
             _has_branch(repo, branch)
             and _git(repo, "cat-file", "-e", f"{branch}:DOC-RECONCILIATION.md").returncode == 0

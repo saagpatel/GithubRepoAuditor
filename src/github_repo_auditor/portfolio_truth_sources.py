@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from github_repo_auditor.local_config import local_or_tracked
 from github_repo_auditor.notion_registry import load_notion_project_context
 from github_repo_auditor.portfolio_catalog import group_entry_for_path
 from github_repo_auditor.portfolio_context_contract import analyze_project_context
@@ -980,7 +979,7 @@ def _load_verified_notion_snapshot_context(
 
 
 def _load_notion_title_aliases(config_dir: Path) -> dict[str, str]:
-    path = local_or_tracked(config_dir / "project-registry-overrides.json")
+    path = config_dir / "project-registry-overrides.json"
     if not path.is_file():
         return {}
     try:

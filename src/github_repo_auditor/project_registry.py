@@ -83,7 +83,7 @@ BRIDGE_CANONICAL_KEY_DISAGREEMENTS: dict[str, str] = {
     ),
 }
 
-# Built-in fallbacks for a missing config/project-registry-overrides.json.
+# Built-in fallbacks, mirrored by config/project-registry-overrides.json.
 # Hard normalization failures: drifted identifier -> canonical project_key.
 DEFAULT_OVERRIDES: dict[str, str] = {
     "jcc": "JobCommandCenter",

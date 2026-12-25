@@ -2198,9 +2198,7 @@ def main() -> None:
 
     # Load config file and merge into args (CLI flags take precedence)
     from github_repo_auditor.config import inspect_config, merge_config_with_args
-    from github_repo_auditor.local_config import check_local_config
 
-    check_local_config()
     config_inspection = inspect_config(Path(args.config) if args.config else None)
     if config_inspection.data:
         merge_config_with_args(args, config_inspection.data)
