@@ -8,13 +8,18 @@ no entry. Entries are found with the auditor's own identity rules
 The check reads the network only when no ``--gh-json`` file is given, and then
 only through ``gh``.
 
-Private repositories are not checked by default, because the tracked catalog
-must not name them. ``--include-private`` checks them too, against whatever
+Only public repositories are checked by default, because the tracked catalog
+must not name private ones. Private and internal repositories are skipped and
+counted, never named. ``--include-private`` checks them too, against whatever
 catalog file is given; their names then appear in the output of that run, so
 keep it out of tracked files.
 
-Exit codes: 0 every repository checked and listed, 1 the catalog has problems,
-2 the project list or the catalog could not be read in full, so nothing is proven.
+Exit codes when run as ``python -m github_repo_auditor.catalog_check``: 0 every
+repository checked and listed, 1 the catalog has problems, 2 the project list or
+the catalog could not be read in full, so nothing is proven. ``make
+catalog-check`` turns every failure into make's own exit 2, so under make read
+the last output line: ``catalog-check: ok``, ``catalog-check: FAIL`` or
+``catalog-check: cannot check``.
 """
 
 from __future__ import annotations
@@ -107,7 +112,7 @@ def repos_to_check(
             repo
             for repo in repos
             if not repo["isArchived"]
-            and (include_private or repo["visibility"].upper() != "PRIVATE")
+            and (include_private or repo["visibility"].upper() == "PUBLIC")
         ),
         key=lambda repo: repo["name"].lower(),
     )
@@ -121,6 +126,7 @@ def check_catalog(
 ) -> list[str]:
     """Return one problem line per failure; an empty list means the check passes."""
     problems = [f"catalog: {error}" for error in catalog.get("errors", [])]
+    problems += [f"catalog: {warning}" for warning in catalog.get("warnings", [])]
     entries = catalog.get("repos", {})
     owner_key = owner.lower()
     claims: dict[str, list[str]] = {}
@@ -135,9 +141,10 @@ def check_catalog(
             continue
         claims.setdefault(catalog_key, []).append(name)
         direct = {
-            entries[k]["catalog_key"]
-            for k in {name.lower(), f"{owner_key}/{name.lower()}"}
-            if k in entries
+            entry["catalog_key"]
+            for key, entry in entries.items()
+            if key in {name.lower(), f"{owner_key}/{name.lower()}"}
+            or ("/" in key and key.rsplit("/", 1)[-1] == name.lower())
         }
         if len(direct) > 1:
             problems.append(f"listed twice: {name} is {' and '.join(sorted(direct))}")
@@ -181,7 +188,7 @@ def catalog_is_readable(path: Path) -> str | None:
         return f"{path} cannot be read: {exc}"
     try:
         loaded = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError, TypeError) as exc:
         return f"{path} is not valid YAML: {exc}"
     if loaded is not None and not isinstance(loaded, dict):
         return f"{path} does not hold a mapping at the top"
@@ -200,7 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--include-private",
         action="store_true",
-        help="also check private repositories (their names appear in the output)",
+        help="also check private and internal repositories (their names appear in "
+        "the output). Exit 0/1/2 as documented; under make read the last line",
     )
     args = parser.parse_args(argv)
     try:
@@ -215,7 +223,11 @@ def main(argv: list[str] | None = None) -> int:
     if unreadable:
         print(f"catalog-check: cannot check: {unreadable}")
         return 2
-    catalog = load_portfolio_catalog(args.catalog)
+    try:
+        catalog = load_portfolio_catalog(args.catalog)
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+        print(f"catalog-check: cannot check: the catalog cannot be built: {exc}")
+        return 2
     if not catalog.get("exists"):
         print(f"catalog-check: cannot check: {args.catalog} not found")
         return 2
@@ -229,13 +241,13 @@ def main(argv: list[str] | None = None) -> int:
     skipped = sum(
         1
         for repo in repos
-        if not repo["isArchived"] and repo["visibility"].upper() == "PRIVATE"
+        if not repo["isArchived"] and repo["visibility"].upper() != "PUBLIC"
     )
     scope = "public and private" if args.include_private else "public"
     note = (
         ""
         if args.include_private or not skipped
-        else f", {skipped} private not checked (--include-private)"
+        else f", {skipped} not public, not checked (--include-private)"
     )
     print(
         f"catalog-check: {'FAIL' if problems else 'ok'}: "

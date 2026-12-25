@@ -81,7 +81,7 @@ def test_private_repositories_are_skipped_by_default_and_never_named(
     out = capsys.readouterr().out
     assert "gamma" not in out
     assert "2 public repositories checked" in out
-    assert "1 private not checked" in out
+    assert "1 not public, not checked" in out
 
 
 def test_include_private_checks_private_repositories(tmp_path: Path, capsys):
@@ -257,3 +257,68 @@ def test_gh_failure_and_a_cut_off_list_are_errors(monkeypatch: pytest.MonkeyPatc
     assert len(fetch_repo_list("o", limit=5)) == 4
     with pytest.raises(RepoListError, match="cut off"):
         fetch_repo_list("o", limit=4)
+
+
+ENTRY = "    owner: o\n    purpose: Again.\n    lifecycle_state: {}\n    review_cadence: monthly\n"
+
+
+@pytest.mark.parametrize("second", ["  ALPHA:", "  Tools/alpha:", "  o/alpha:"])
+def test_a_second_entry_for_one_repository_exits_1(tmp_path: Path, second: str):
+    text = MAIN + second + "\n" + ENTRY.format("dormant")
+    assert cli(tmp_path, write(tmp_path, text), REPOS[:2]) == 1
+
+
+@pytest.mark.parametrize("second", ["  Tools/alpha:", "  o/alpha:"])
+def test_a_path_or_owner_twin_is_listed_twice(tmp_path: Path, second: str):
+    text = MAIN + second + "\n" + ENTRY.format("dormant")
+    problems = run(write(tmp_path, text), REPOS[:2])
+    assert any(p.startswith("listed twice: alpha") for p in problems)
+
+
+def test_a_repeated_spelling_is_reported_as_a_problem(tmp_path: Path, capsys):
+    text = MAIN + "  ALPHA:\n" + ENTRY.format("dormant")
+    assert cli(tmp_path, write(tmp_path, text), REPOS[:2]) == 1
+    assert "catalog-check: catalog:" in capsys.readouterr().out
+
+
+def test_loader_errors_are_problems(tmp_path: Path, capsys):
+    text = MAIN + "  unrelated: 5\n"
+    assert cli(tmp_path, write(tmp_path, text), REPOS[:2]) == 1
+    assert "catalog: " in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "extra", ["  gamma:\n    notes: 2026-13-45\n", "  ? [a, b]\n  : 1\n"]
+)
+def test_a_catalog_that_cannot_be_built_exits_2(tmp_path: Path, extra: str, capsys):
+    assert cli(tmp_path, write(tmp_path, MAIN + extra), REPOS[:2]) == 2
+    assert "Traceback" not in capsys.readouterr().out
+
+
+def test_internal_repositories_are_not_public(tmp_path: Path, capsys):
+    rows = [
+        *REPOS[:2],
+        {"name": "inner", "visibility": "INTERNAL", "isArchived": False},
+    ]
+    path = write(tmp_path)
+    assert cli(tmp_path, path, rows) == 0
+    out = capsys.readouterr().out
+    assert "inner" not in out
+    assert "2 public repositories checked" in out
+    assert "1 not public, not checked" in out
+    assert cli(tmp_path, path, rows, "--include-private") == 1
+    assert "missing: inner" in capsys.readouterr().out
+
+
+def test_the_last_line_names_the_result_for_make(tmp_path: Path, capsys):
+    path = write(tmp_path)
+    cli(tmp_path, path, REPOS)
+    assert capsys.readouterr().out.splitlines()[-1].startswith("catalog-check: ok")
+    cli(tmp_path, write(tmp_path, MAIN.replace("beta", "zzz")), REPOS)
+    assert capsys.readouterr().out.splitlines()[-1].startswith("catalog-check: FAIL")
+    cli(tmp_path, tmp_path / "none.yaml", REPOS)
+    assert (
+        capsys.readouterr()
+        .out.splitlines()[-1]
+        .startswith("catalog-check: cannot check")
+    )
