@@ -92,6 +92,45 @@ def test_same_key_in_two_files_is_a_catalog_error(tmp_path: Path):
     assert any("duplicates an entry" in p for p in run(path))
 
 
+def test_another_spelling_never_replaces_an_entry(tmp_path: Path):
+    alpha = (
+        "  ALPHA:\n    owner: x\n    purpose: Other.\n    lifecycle_state: archived\n"
+    )
+    other_file = write(tmp_path, private=PRIVATE + alpha)
+    assert any("duplicates an entry" in p for p in run(other_file))
+    assert load_portfolio_catalog(other_file)["repos"]["alpha"]["owner"] == "o"
+    same_file = write(tmp_path, MAIN + alpha, private=PRIVATE)
+    assert any("listed twice" in p for p in run(same_file))
+    assert load_portfolio_catalog(same_file)["repos"]["alpha"]["owner"] == "o"
+
+
+def test_an_entry_wins_over_an_alias_of_another_entry(tmp_path: Path):
+    text = MAIN.replace("  alpha:\n", "  alpha:\n    aliases: [gamma]\n")
+    catalog = load_portfolio_catalog(write(tmp_path, text, private=PRIVATE))
+    assert catalog["errors"] == []
+    assert catalog["repos"]["gamma"]["purpose"] == "Made up private tool."
+    assert any("takes the place of an alias" in w for w in catalog["warnings"])
+
+
+def test_extra_file_that_cannot_be_read_is_a_catalog_error(tmp_path: Path):
+    path = write(tmp_path)
+    extra = tmp_path / "portfolio-catalog.private.yaml"
+    extra.mkdir()
+    assert any("Failed to read" in p for p in run(path, public_only=True))
+    extra.rmdir()
+    extra.symlink_to(tmp_path / "gone.yaml")
+    assert any("Failed to read" in p for p in run(path, public_only=True))
+
+
+@pytest.mark.parametrize("count", [30, 1000])
+def test_a_saved_list_that_ends_at_a_limit_is_not_ok(tmp_path: Path, count: int):
+    listing = tmp_path / "repos.json"
+    row = {"name": "alpha", "visibility": "PUBLIC", "isArchived": False}
+    listing.write_text(json.dumps([row] * count), encoding="utf-8")
+    args = ["--gh-json", str(listing), "--owner", "o"]
+    assert main([*args, "--catalog", str(write(tmp_path))]) == 2
+
+
 def test_entry_without_purpose_or_with_long_purpose_fails(tmp_path: Path):
     text = MAIN.replace("Second made up public tool.", "x" * 121)
     text = text.replace("    purpose: Made up public tool for the fixture.\n", "")

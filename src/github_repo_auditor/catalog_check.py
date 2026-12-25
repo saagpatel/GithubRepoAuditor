@@ -25,6 +25,7 @@ from github_repo_auditor.portfolio_catalog import (
 
 MAX_PURPOSE_CHARS = 120
 REPO_LIMIT = 1000
+GH_DEFAULT_LIMIT = 30  # `gh repo list` stops here unless told otherwise
 
 
 class RepoListError(Exception):
@@ -51,6 +52,17 @@ def parse_repo_list(text: str) -> list[dict[str, Any]]:
                 "a project has no name, visibility or archived state in the list"
             )
     return loaded
+
+
+def read_saved_list(path: Path) -> list[dict[str, Any]]:
+    """Read a saved list; one that ends exactly at a limit may be cut off."""
+    repos = parse_repo_list(path.read_text(encoding="utf-8"))
+    if len(repos) == GH_DEFAULT_LIMIT or len(repos) >= REPO_LIMIT:
+        raise RepoListError(
+            f"the saved list has {len(repos)} projects and may be cut off; "
+            "run without --gh-json"
+        )
+    return repos
 
 
 def fetch_repo_list(owner: str, limit: int = REPO_LIMIT) -> list[dict[str, Any]]:
@@ -122,7 +134,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--owner", default="saagpatel")
     parser.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG_PATH)
-    parser.add_argument("--gh-json", type=Path, help="saved `gh repo list` output")
+    parser.add_argument(
+        "--gh-json",
+        type=Path,
+        help="saved `gh repo list --limit 1000 --json name,visibility,isArchived`",
+    )
     parser.add_argument(
         "--public-only",
         action="store_true",
@@ -131,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.gh_json:
-            repos = parse_repo_list(args.gh_json.read_text(encoding="utf-8"))
+            repos = read_saved_list(args.gh_json)
         else:
             repos = fetch_repo_list(args.owner)
     except (RepoListError, OSError, UnicodeDecodeError) as exc:

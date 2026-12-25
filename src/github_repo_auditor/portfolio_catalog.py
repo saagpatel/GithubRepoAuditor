@@ -155,11 +155,13 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
     raw_repos = loaded.get("repos") or {}
     if isinstance(raw_repos, dict):
         raw_repos = dict(raw_repos)
+        # Entry names ignore case, so two spellings are one entry.
+        names = {_normalize_key(_safe_text(key)) for key in raw_repos}
         for part in EXTRA_CATALOG_PARTS:
             extra_path = catalog_path.with_name(
                 f"{catalog_path.stem}.{part}{catalog_path.suffix}"
             )
-            if not extra_path.is_file():
+            if not (extra_path.exists() or extra_path.is_symlink()):
                 continue
             extra_paths.append(str(extra_path))
             try:
@@ -169,7 +171,7 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
                     )
                     or {}
                 )
-            except (UnicodeDecodeError, yaml.YAMLError) as exc:
+            except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
                 errors.append(f"Failed to read {extra_path.name}: {exc}")
                 continue
             extra_repos = extra.get("repos") if isinstance(extra, dict) else None
@@ -177,12 +179,14 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
                 errors.append(f"{extra_path.name} must hold a repos mapping.")
                 continue
             for key, value in extra_repos.items():
-                if key in raw_repos:
+                name = _normalize_key(_safe_text(key))
+                if name in names:
                     errors.append(
                         f"Portfolio catalog entry '{key}' in {extra_path.name} "
                         "duplicates an entry in another catalog file."
                     )
                     continue
+                names.add(name)
                 raw_repos[key] = value
     defaults = _normalize_defaults(loaded.get("defaults") or {}, errors)
     groups = _normalize_group_entries(
@@ -413,12 +417,16 @@ def _normalize_repo_entries(
         return {}
 
     normalized_entries: dict[str, dict[str, Any]] = {}
-    seen_bare_names: set[str] = set()
+    own_names: set[str] = set()  # entry names, without aliases
 
     for raw_key, raw_value in entries.items():
         key = _safe_text(raw_key)
         if not key:
             continue
+        if _normalize_key(key) in own_names:
+            errors.append(f"Portfolio catalog entry '{key}' is listed twice.")
+            continue
+        own_names.add(_normalize_key(key))
         if not isinstance(raw_value, dict):
             errors.append(f"Portfolio catalog entry '{key}' must be a mapping.")
             continue
@@ -484,14 +492,10 @@ def _normalize_repo_entries(
                     f"Portfolio catalog entry '{key}' has invalid {field_name}: {raw_enum}."
                 )
 
-        if "/" not in key:
-            bare_key = _normalize_key(key)
-            if bare_key in seen_bare_names:
-                warnings.append(
-                    f"Portfolio catalog bare repo key '{key}' is duplicated and may be ambiguous."
-                )
-            seen_bare_names.add(bare_key)
-
+        if _normalize_key(key) in normalized_entries:
+            warnings.append(
+                f"Portfolio catalog entry '{key}' takes the place of an alias."
+            )
         normalized_entries[_normalize_key(key)] = normalized
         for raw_alias in aliases:
             alias = _safe_text(raw_alias)
