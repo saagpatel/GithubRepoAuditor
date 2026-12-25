@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from collections import Counter
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -52,6 +53,14 @@ def default_catalog_path(root: Path = Path(".")) -> Path:
         return root / DEFAULT_CATALOG_PATH
     _read_local_catalog(local)
     return local
+
+
+def is_regular_file(path: Path) -> bool:
+    """Like Path.is_file, which hides a missing permission from Python 3.14 on."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def is_local_catalog(path: Path) -> bool:
@@ -129,7 +138,7 @@ def _read_local_catalog(path: Path) -> tuple[str, dict[str, Any], dict[str, Any]
     """Return text, mapping and loaded form, or stop without quoting the file."""
     tracked = path.with_name(DEFAULT_CATALOG_PATH.name)
     try:
-        if not path.is_file():
+        if not is_regular_file(path):
             raise LocalConfigError(f"{path} is missing, a broken link or not a file.")
         if path.resolve().name == tracked.name or (
             tracked.exists() and path.samefile(tracked)
@@ -184,7 +193,7 @@ def read_catalog_source(path: Path) -> tuple[str, dict[str, Any]]:
     if not os.path.lexists(path):
         return "", {}
     try:
-        if not path.is_file():
+        if not is_regular_file(path):
             raise LocalConfigError(f"{path} is a broken link or not a file.")
         raw = path.read_bytes().decode("utf-8")
         loaded = _parse_catalog(raw)
