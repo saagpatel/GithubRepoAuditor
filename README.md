@@ -541,14 +541,9 @@ There is also a longer operator guide in [docs/operator-troubleshooting.md](docs
 
 `config/portfolio-catalog.yaml` is public and lists public repositories only. A full catalog can stay in `config/portfolio-catalog.local.yaml`, which Git and Docker builds ignore. Name it with `--catalog config/portfolio-catalog.local.yaml`; it is used instead of the public one, so it needs the public rows too.
 
-A checkout that needs more than the public rows: copy its full catalog before you update it.
+A checkout that needs more than the public rows: copy `config/portfolio-catalog.yaml` to `config/portfolio-catalog.local.yaml` before you update it. If a local catalog is already there, keep it and check that it has the rows you need.
 
-```bash
-cp config/portfolio-catalog.yaml config/portfolio-catalog.local.yaml
-git pull --ff-only
-```
-
-Then add `--catalog config/portfolio-catalog.local.yaml` to the commands you already run, before the next scheduled run, and keep their other options and their order. That goes for `portfolio_cohort_plan`, `operator_os_seam_linter` and every `audit` command that reads or writes a catalog, among them `--portfolio-truth`, `--portfolio-context-recovery` and `--execute-proposals`. Each of them uses the public catalog unless told otherwise. For `audit` commands, `catalog: config/portfolio-catalog.local.yaml` in `audit-config.yaml` does the same.
+After the update, add `--catalog config/portfolio-catalog.local.yaml` to the commands you already run, before the next scheduled run, and keep their other options and their order. That goes for `portfolio_cohort_plan`, `operator_os_seam_linter` and every `audit` command that reads or writes a catalog, among them `--portfolio-truth`, `--portfolio-context-recovery` and `--execute-proposals`. Each of them uses the public catalog unless told otherwise. For `audit` commands, `catalog: config/portfolio-catalog.local.yaml` in `audit-config.yaml` does the same.
 
 ## Proof Packages
 
