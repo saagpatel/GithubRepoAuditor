@@ -74,7 +74,6 @@ def test_a_named_catalog_that_is_no_file_stops_the_run(
         "catalog: 2026-99-99\n",
         "catalog: ~nobody-here/a.yaml\n",
         f"catalog: {'x' * 5000}\n",
-        f"catalog: {LOCAL}\ncatalog: config/portfolio-catalog.yaml\n",
     ],
 )
 def test_a_config_file_that_cannot_be_used_stops_the_run(
@@ -186,10 +185,43 @@ def test_a_link_to_the_public_catalog_stops_the_run(
     with pytest.raises(SystemExit):
         _run(monkeypatch, folder)
     assert "a link to the public one" in capsys.readouterr().err
-    (folder / "audit-config.yaml").write_text(
-        "catalog: config/portfolio-catalog.yaml\n"
-    )
-    assert len(_run(monkeypatch, folder)) == 1
+    for named in (
+        "config/portfolio-catalog.yaml",
+        "config/../config/portfolio-catalog.yaml",
+    ):
+        (folder / "audit-config.yaml").write_text(f"catalog: {named}\n")
+        assert _run(monkeypatch, folder) == [Path(named)]
+
+
+def test_a_catalog_named_twice_stops_the_run_but_merged_options_work(
+    folder: Path, monkeypatch, capsys
+) -> None:
+    public = "config/portfolio-catalog.yaml"
+    (folder / public).write_text("repos:\n  open-repo:\n    owner: me\n")
+    config = folder / "audit-config.yaml"
+    config.write_text(f"catalog: {LOCAL}\ncatalog: {public}\n")
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, folder)
+    assert "the config file cannot be read" in capsys.readouterr().err
+    config.write_text(f"<<: {{verbose: true, html: true}}\ncatalog: {LOCAL}\n")
+    assert _run(monkeypatch, folder) == [Path(LOCAL)]
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs modes")
+def test_a_config_link_into_a_locked_folder_is_named(
+    folder: Path, monkeypatch, capsys
+) -> None:
+    (folder / "locked").mkdir()
+    (folder / "audit-config.yaml").rename(folder / "locked/config.yaml")
+    (folder / "audit-config.yaml").symlink_to("locked/config.yaml")
+    (folder / "locked").chmod(0)
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            _run(monkeypatch, folder)
+    finally:
+        (folder / "locked").chmod(0o700)
+    assert stopped.value.code == 2
+    assert "the config file cannot be read" in capsys.readouterr().err
 
 
 def test_the_error_says_that_preflight_still_stops(

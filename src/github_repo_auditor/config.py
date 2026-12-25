@@ -20,8 +20,13 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
     """Inspect audit config without throwing parse errors into the CLI."""
     if config_path is None:
         config_path = Path("audit-config.yaml")
-    if not config_path.is_file():
-        return ConfigInspection(path=config_path, exists=False)
+    try:
+        if not config_path.is_file():
+            return ConfigInspection(path=config_path, exists=False)
+    except OSError as exc:
+        return ConfigInspection(
+            path=config_path, exists=True, errors=[f"Failed to open config file: {exc}"]
+        )
     try:
         import yaml
     except ImportError:
@@ -31,8 +36,10 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
     try:
         text = config_path.read_text(encoding="utf-8")
         loaded = yaml.safe_load(text)
-        if isinstance(loaded, dict) and len(yaml.compose(text).value) != len(loaded):
-            raise ValueError("an option is set twice")
+        if isinstance(loaded, dict) and loaded:
+            options = [key.value for key, _ in yaml.compose(text).value]
+            if len({*options}) != len(options):
+                raise ValueError("an option is set twice")
     except (OSError, ValueError, yaml.YAMLError) as exc:
         return ConfigInspection(
             path=config_path,

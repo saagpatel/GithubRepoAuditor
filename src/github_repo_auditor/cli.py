@@ -2146,14 +2146,14 @@ def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
         load_portfolio_catalog,
     )
 
-    path = Path(args.config or "audit-config.yaml")
-    if not path.is_file() and (args.config or os.path.lexists(path)):
-        return "the config file is not a file"
     if getattr(inspection, "errors", None):
         return (
             "the config file cannot be read; fix it, or pass --catalog "
             "(preflight still stops on errors in the config file)"
         )
+    path = Path(args.config or "audit-config.yaml")
+    if not path.is_file() and (args.config or os.path.lexists(path)):
+        return "the config file is not a file"
     if "catalog" not in inspection.data:
         return ""
     named = inspection.data["catalog"]
@@ -2161,8 +2161,8 @@ def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
         if not isinstance(named, str) or not Path(named).expanduser().is_file():
             return "the catalog named in the config file is not a file"
         args.catalog = Path(named).expanduser()
-        public = DEFAULT_CATALOG_PATH.resolve()
-        if args.catalog.resolve() == public and args.catalog.absolute() != public:
+        openly = os.path.abspath(args.catalog) == os.path.abspath(DEFAULT_CATALOG_PATH)
+        if not openly and args.catalog.resolve() == DEFAULT_CATALOG_PATH.resolve():
             return "the catalog named in the config file is a link to the public one"
         loaded = load_portfolio_catalog(args.catalog)
     except (OSError, RuntimeError, ValueError) as error:
