@@ -20,7 +20,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -189,13 +189,15 @@ def follow_answer(
     old: dict[str, Any] | None,
     today: Mapping[str, dict[int, str] | None],
     *,
+    unlisted: Collection[str] = (),
     asking: bool,
     evaluated: datetime | None,
 ) -> dict[str, Any] | None:
     """What an answer still says today, or None when it says nothing.
 
     ``old`` is the question's row in the digest before, ``today`` the alerts of each
-    check, and ``asking`` whether the question could be asked today. An answer belongs
+    check, ``unlisted`` the checks that looked but could not list them, and ``asking``
+    whether the question could be asked today. An answer belongs
     to the question it was given to: it is followed from digest to digest, and ends
     with that question. A question that comes back later starts without it.
 
@@ -220,7 +222,9 @@ def follow_answer(
     if covers is None:
         return None
 
-    covers = _still_covered(covers, today)
+    # A check that looked but could not list its alerts may have seen one gone. Nobody
+    # knows which, so nothing of it stays covered.
+    covers = _still_covered(covers, today) | {name: {} for name in unlisted}
     again = answered + timedelta(days=DEFER_DAYS)
     because = None
     new = sum(

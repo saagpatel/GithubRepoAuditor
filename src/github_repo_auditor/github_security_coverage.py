@@ -218,6 +218,7 @@ _COUNT_KEYS = {
     "code_scanning": ("critical", "high", "warning", "note"),
     "secret_scanning": ("open",),
 }
+_ALERTS_PER_PAGE = 100
 # The severities whose alerts are listed one by one in ``open_alerts``.
 _BLOCKING_SEVERITIES = {
     "dependabot": ("critical", "high"),
@@ -1478,7 +1479,7 @@ def _fetch_provider(
 ) -> tuple[dict[str, Any], bool]:
     endpoint = _ENDPOINTS[provider]
     next_url: str | None = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
-    params: dict[str, str] = {"state": "open", "per_page": "100"}
+    params: dict[str, str] = {"state": "open", "per_page": str(_ALERTS_PER_PAGE)}
     headers: dict[str, str] = {}
     # "Not modified" would only repeat what the prior receipt knows, so a receipt
     # that does not list its alerts is read in full once.
@@ -1617,6 +1618,9 @@ def _fetch_provider(
         next_url = response.links.get("next", {}).get("url")
         if next_url:
             several_pages = True
+        elif len(page) >= _ALERTS_PER_PAGE and not response.links:
+            # A full page without any link does not say whether it was the last.
+            listed.append({"number": None, "severity": None})
         if reserve_reached:
             budget.stop_reason = "quota_reserve"
             if next_url:

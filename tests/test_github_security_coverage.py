@@ -1507,6 +1507,20 @@ def test_alert_of_unreadable_severity_leaves_the_list_unknown(
     assert observed.get("open_alerts") == ([] if known else None)
 
 
+@pytest.mark.parametrize(
+    ("count", "links", "known"),
+    [(99, {}, True), (100, {}, False), (100, {"first": {"url": "x"}}, True)],
+)
+def test_a_full_page_without_any_link_leaves_the_list_unknown(
+    count: int, links: dict, known: bool
+) -> None:
+    page = _Response(200, [_dependabot(n, "high") for n in range(1, count + 1)])
+    page.links = links
+    observed = _providers(_one_repository(page, _Response(), _Response()))["dependabot"]
+    assert observed["counts"]["high"] == count
+    assert ("open_alerts" in observed) is known
+
+
 def test_alerts_on_several_pages_are_read_in_full_every_time() -> None:
     tagged = {"ETag": '"page"'}
     receipt = _one_repository(

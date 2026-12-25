@@ -40,6 +40,17 @@ def _provider(counts: dict[str, int], observed_at: str = OBSERVED_AT) -> dict:
         "completed": True,
         "zero_findings": sum(counts.values()) == 0,
         "counts": counts,
+        "open_alerts": [
+            {"number": number, "severity": severity}
+            for number, severity in enumerate(
+                (
+                    severity
+                    for severity in ("critical", "high", "open")
+                    for _ in range(counts.get(severity, 0))
+                ),
+                start=1,
+            )
+        ],
     }
 
 
