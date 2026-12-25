@@ -2446,7 +2446,7 @@ def test_a_project_enrolled_in_the_overrides_file_enters_truth(
                     {"canonical_key": "supp:Quiet Vault", "display_name": "Quiet Vault"}
                     | row,
                     {
-                        "canonical_key": "example-scripts",
+                        "canonical_key": "supp:example-scripts",
                         "display_name": "example-scripts",
                         "repo_full_name": "example-owner/example-scripts",
                     }
