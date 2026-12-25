@@ -12,6 +12,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor import portfolio_truth_sources as sources
 from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
 from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
 
@@ -701,6 +702,22 @@ def test_ignore_predicate_keeps_real_projects() -> None:
         assert not _is_ignored_project_dir(name), name
 
 
+def test_a_file_deleted_during_the_scan_does_not_end_it(tmp_path, monkeypatch) -> None:
+    project = tmp_path / "ExampleProject"
+    project.mkdir()
+    (project / "README.md").write_text("# fixture")
+    listed = sources._walk_context_candidates
+
+    def list_then_lose_one(root: Path, *, depth: int) -> list[Path]:
+        return [root / "AGENTS.md", *listed(root, depth=depth)]
+
+    monkeypatch.setattr(sources, "_walk_context_candidates", list_then_lose_one)
+    (found,) = discover_workspace_projects(
+        tmp_path, catalog_data={}, now=datetime(2026, 6, 2, tzinfo=timezone.utc)
+    )
+    assert found["context_files"] == ["README.md"]
+
+
 def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
     def _project(*parts: str) -> None:
         d = tmp_path.joinpath(*parts)
@@ -719,6 +736,7 @@ def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
     _project("sweep-reports", "branch-hygiene-2026-07-03")
     _project("_fable-worktrees", "personal-ops-worklist-phase1")
     _project("_codex-worktrees", "personal-ops-truth-authority")
+    _project("_claude-worktrees", "example-feature")
     _project("Campaign", "packets")
     _project("Campaign", "prompts")
 
@@ -734,7 +752,7 @@ def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
         "backup-container": 2,
         "generated-evidence": 1,
         "generated-reports": 1,
-        "linked-worktree-container": 2,
+        "linked-worktree-container": 3,
         "nested-content": 2,
         "operator-excluded": 1,
         "preserved-artifacts": 1,
