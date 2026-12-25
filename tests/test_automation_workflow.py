@@ -601,6 +601,66 @@ def test_execute_skips_proposal_with_no_matching_project(tmp_path: Path) -> None
     assert results[0].detail == "project-not-found"
 
 
+def _run_one(tmp_path: Path, proposal: AutomationProposal, *projects):
+    for project in projects:
+        (tmp_path / project.identity.path).mkdir(parents=True, exist_ok=True)
+    proposals_path = tmp_path / "pending-proposals.json"
+    _write(proposals_path, proposal)
+    runner = FakeRunner()
+    results = execute_approved_proposals(
+        proposals_path=proposals_path,
+        snapshot=_snapshot(*projects),
+        workspace_root=tmp_path,
+        catalog_path=tmp_path / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=runner,
+    )
+    return results, runner, proposals_path
+
+
+def test_qualified_proposal_does_not_fall_back_to_same_name_project(
+    tmp_path: Path,
+) -> None:
+    other = _project(display_name="Shared", path="Shared", repo_full_name="beta/Shared")
+    proposal = _proposal(display_name="Shared", repo_full_name="gone/Shared")
+
+    results, runner, proposals_path = _run_one(tmp_path, proposal, other)
+
+    assert results[0].outcome == "skipped"
+    assert results[0].detail == "project-not-found"
+    assert runner.calls == []
+    assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
+
+
+def test_qualified_proposal_matches_slug_ignoring_case(tmp_path: Path) -> None:
+    project = _project(
+        display_name="Shared", path="Shared", repo_full_name="Beta/Shared"
+    )
+    proposal = _proposal(display_name="Renamed", repo_full_name="beta/shared")
+
+    results, _, _ = _run_one(tmp_path, proposal, project)
+
+    assert results[0].outcome == "applied"
+
+
+def test_name_only_proposal_skips_ambiguous_duplicate_project_name(
+    tmp_path: Path,
+) -> None:
+    first = _project(display_name="Shared", path="a/Shared", repo_full_name="a/Shared")
+    second = _project(display_name="Shared", path="b/Shared", repo_full_name="b/Shared")
+    proposal = _proposal(
+        action_type=ACTION_CATALOG_SEED, display_name="Shared", repo_full_name=""
+    )
+
+    results, runner, proposals_path = _run_one(tmp_path, proposal, first, second)
+
+    assert results[0].outcome == "skipped"
+    assert results[0].detail == "project-not-found"
+    assert runner.calls == []
+    assert load_proposals(proposals_path)[0].status == STATUS_APPROVED
+
+
 def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
     tmp_path: Path,
 ) -> None:
