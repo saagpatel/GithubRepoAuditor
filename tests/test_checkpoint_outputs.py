@@ -576,6 +576,66 @@ def test_finalized_report_byte_limit_is_shared_after_serialization(report, monke
         render_checkpoint_workbook(payload)
 
 
+def test_bounded_json_preserves_publisher_encoding():
+    value = {
+        "unicode": "é🌿" * 3000,
+        "escapes": '"\\\n\t\x01',
+        "nested": [[], {}, [None, True, False, 1, -0.0, 1.25e-10]],
+    }
+    expected = json.dumps(
+        checkpoint_outputs.normalize_checkpoint_json(value), indent=2, allow_nan=False
+    ).encode()
+    assert checkpoint_outputs._json_bytes(value) == expected
+
+
+def test_publisher_stops_nested_serialization_at_limit(report, monkeypatch):
+    nested = ["leaf"] * 10000 + ["unvisited-sentinel"]
+    for _ in range(12):
+        nested = [nested]
+    report.baseline_context = {"nested": nested}
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 50000
+    )
+    normalize = checkpoint_outputs.normalize_checkpoint_json
+
+    def guarded(value):
+        if isinstance(value, str) and value == "unvisited-sentinel":
+            pytest.fail("serialization traversed beyond the byte limit")
+        return normalize(value)
+
+    monkeypatch.setattr(checkpoint_outputs, "normalize_checkpoint_json", guarded)
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+@pytest.mark.parametrize("long_text", ["é" * 256000, "🌿" * 900])
+def test_rejects_long_strings_before_normalization(
+    report, monkeypatch, as_key, long_text
+):
+    report.baseline_context = {long_text: "value"} if as_key else {"key": long_text}
+    monkeypatch.setattr(
+        checkpoint_outputs.checkpoint_codec, "MAX_CHECKPOINT_BYTES", 1024
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("normalization ran before the raw input budget check")
+
+    monkeypatch.setattr(
+        checkpoint_outputs, "require_checkpoint_credential_free", forbidden
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        checkpoint_outputs.prepare_checkpoint_outputs(report)
+
+
+@pytest.mark.parametrize("as_key", [False, True])
+def test_credentials_across_escape_chunks_are_rejected(as_key):
+    text = "x" * 4094 + " token\x01=synthetic-marker"
+    value = {text: "value"} if as_key else {"key": text}
+    with pytest.raises(ValueError, match="credential"):
+        checkpoint_outputs._json_bytes(value)
+
+
 @pytest.mark.parametrize(
     "username", ["owner\tname", "owner/name", "../owner", "owner\x01"]
 )

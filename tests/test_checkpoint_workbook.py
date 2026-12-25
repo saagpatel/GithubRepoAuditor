@@ -1,6 +1,7 @@
 """Synthetic, offline checks for checkpoint-only workbook rendering."""
 
 import builtins
+import copy
 import io
 import json
 from pathlib import Path
@@ -115,13 +116,22 @@ def test_checkpoint_rejects_oversized_workbook(monkeypatch):
         b'{"audits":[],"audits":[]}',
         b'{"audits":[],"score":NaN}',
         b'{"audits":[],"score":1e999}',
-        b'{"audits":[{"metadata":{"name":"service"}},{"metadata":{"name":"Service"}}]}',
         "not bytes",
     ],
 )
 def test_checkpoint_rejects_unsupported_or_ambiguous_input(payload):
     with pytest.raises(ValueError):
         checkpoint_workbook.render_checkpoint_workbook(payload)
+
+
+def test_checkpoint_rejects_case_ambiguous_repository_names():
+    data = report()
+    second = copy.deepcopy(data["audits"][0])
+    second["metadata"].update(name="Service", full_name="other/Service")
+    data["audits"].append(second)
+    data["repos_audited"] = 2
+    with pytest.raises(ValueError, match="ambiguous short name"):
+        checkpoint_workbook.render_checkpoint_workbook(json.dumps(data).encode("utf-8"))
 
 
 def test_scope_notice_precedes_long_dashboard_narrative(monkeypatch):
