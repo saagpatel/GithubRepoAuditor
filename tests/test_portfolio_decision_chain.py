@@ -65,6 +65,7 @@ def _entry(
         security["providers"][check].update(
             {"state": "unknown", "observed_at": "", "counts": {}, "completed": False}
         )
+        del security["providers"][check]["open_alerts"]
     return entry
 
 
@@ -201,6 +202,21 @@ def test_zero_seen_before_the_alert_does_not_close(check: str, looked: float) ->
     assert row["closure_eligible"] is False
     assert _held(second) == {"r": "READBACK_SOURCE_NOT_NEWER"}
     assert _closed(third) == ["r"]
+
+
+@pytest.mark.parametrize("check", CHECKS)
+def test_a_zero_without_a_list_of_alerts_does_not_close(check: str) -> None:
+    """An alert of unknown severity is in no count and leaves the list out."""
+    unread = _entry("a", 24)
+    del unread["security"]["providers"][check]["open_alerts"]
+    asked, unclear, clean = _chain(
+        _truth_at(0, _entry("a", 0, alerts=(check,))),
+        _truth_at(24, unread),
+        _truth_at(48, _entry("a", 48)),
+    )
+    assert _listed(asked) == ["a"]
+    assert _closed(unclear) == [] and _held(unclear) == {"a": "READBACK_MISSING"}
+    assert _closed(clean) == ["a"]
 
 
 def test_a_receipt_that_is_not_newer_does_not_close() -> None:

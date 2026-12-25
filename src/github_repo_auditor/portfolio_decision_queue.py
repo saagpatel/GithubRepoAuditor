@@ -406,6 +406,23 @@ def _listed_alerts(
     return known
 
 
+def _unlisted_checks(
+    portfolio_truth: dict[str, Any],
+    listed: dict[str, dict[str, dict[int, str] | None]],
+) -> dict[str, set[str]]:
+    """The checks of each decision key that looked, but could not list their alerts."""
+    unlisted: dict[str, set[str]] = {}
+    for project in _rows(portfolio_truth.get("projects")):
+        identity = _canonical_project_identity(project)
+        key = _decision_key(identity, SECURITY_DECISION_TYPE)
+        providers = _mapping(_mapping(project.get("security")).get("providers"))
+        for name in SECURITY_PROVIDERS:
+            looked = _mapping(providers.get(name)).get("state") == "observed"
+            if looked and listed[key][name] is None:
+                unlisted.setdefault(key, set()).add(name)
+    return unlisted
+
+
 def _security_decision(
     project: dict[str, Any],
     *,
@@ -772,6 +789,7 @@ def _readback_failure(
     projects: list[dict[str, Any]],
     state: dict[str, Any],
     generation: dict[str, Any],
+    listed: dict[str, dict[int, str] | None],
 ) -> tuple[str, str, str] | None:
     """Why the current check does not close the question, or None when it does.
 
@@ -802,6 +820,9 @@ def _readback_failure(
     elif any(check.has_findings for check in checks):
         code = "READBACK_STILL_OPEN"
     elif not all(check.evidence_complete for check in checks):
+        code = "READBACK_MISSING"
+    elif any(listed.get(name) is None for name in SECURITY_PROVIDERS):
+        # A count of zero can leave out an alert whose severity nobody could read.
         code = "READBACK_MISSING"
     elif problem:
         other = problem[0] in _OTHER_SOURCE_CODES
@@ -894,6 +915,7 @@ def _follow_question(
     old: dict[str, Any] | None,
     current: dict[str, Any] | None,
     generation: dict[str, Any],
+    listed: dict[str, dict[int, str] | None],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Carry one question forward.
 
@@ -908,7 +930,7 @@ def _follow_question(
     ]
     before = _unsettled(old) if old else {}
     failure = (
-        _readback_failure(portfolio_truth, projects, before, generation)
+        _readback_failure(portfolio_truth, projects, before, generation, listed)
         if old
         else None
     )
@@ -977,12 +999,14 @@ def build_decision_digest(
     actionable, candidates = _build_candidates(portfolio_truth)
     previous = _previous_questions(previous_digest)
     listed = _listed_alerts(portfolio_truth)
+    unlisted = _unlisted_checks(portfolio_truth, listed)
     asked = {item["decision_key"] for item in actionable}
     answered = {
         key: decision_answers.follow_answer(
             entry,
             previous.get(key),
             listed.get(key, {}),
+            unlisted=unlisted.get(key, ()),
             asking=key in asked,
             evaluated=_parse_datetime(portfolio_truth.get("generated_at")),
         )
@@ -1021,7 +1045,11 @@ def build_decision_digest(
     superseded: list[dict[str, Any]] = []
     for key in sorted({*previous, *questions}):
         row, ended = _follow_question(
-            portfolio_truth, previous.get(key), questions.get(key), generation
+            portfolio_truth,
+            previous.get(key),
+            questions.get(key),
+            generation,
+            listed.get(key, {}),
         )
         if row:
             kept[key] = row
