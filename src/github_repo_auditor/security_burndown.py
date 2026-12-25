@@ -77,7 +77,9 @@ def _is_count(value: object) -> bool:
 def _is_readable(detail: object) -> bool:
     texts = ("severity", "package", "ecosystem", "ghsa_id", "first_patched_version")
     return isinstance(detail, dict) and all(
-        isinstance(detail.get(key), str | None) for key in texts
+        detail.get(key) is None
+        or (isinstance(detail[key], str) and detail[key].isprintable())
+        for key in texts
     )
 
 
@@ -87,7 +89,7 @@ def _is_decided(detail: dict, *, null_means_no_fix: bool) -> bool:
     if severity not in _SEVERITY_RANK:
         return severity in _COUNT_KEYS
     fixed = detail.get("first_patched_version", "")
-    knows_fix = bool(fixed) or (fixed is None and null_means_no_fix)
+    knows_fix = null_means_no_fix if fixed is None else bool(fixed.strip())
     return knows_fix and detail.get("scope") in ("runtime", "development")
 
 
@@ -139,7 +141,9 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
 
     unread: set[str] = set()
 
-    for repo_name, repo_data in ghas_data.items():
+    for raw_name, repo_data in ghas_data.items():
+        # A saved file can hold characters that no report can be written with.
+        repo_name = raw_name.encode("utf-8", "replace").decode()
         if not _checked_in_full(repo_data):
             unread.add(repo_name)
         details = (
@@ -152,7 +156,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
                 continue
             scope = detail.get("scope")
             severity = (detail.get("severity") or "").lower()
-            first_patched = detail.get("first_patched_version")
+            first_patched = (detail.get("first_patched_version") or "").strip()
 
             # Filter: runtime scope only (exclude "development" and None)
             if scope != "runtime":

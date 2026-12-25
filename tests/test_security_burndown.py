@@ -1021,8 +1021,10 @@ class TestUnreadRepos:
             {"scope": "development", "severity": "high"},
             {"scope": None, "severity": "critical", "first_patched_version": None},
             {"severity": "high", "first_patched_version": "2"},
+            {"scope": "runtime", "severity": "high", "first_patched_version": " "},
+            {"severity": "low", "ghsa_id": "\ud800"},
         ],
-        ids=["build tool, no word on a fix", "no fix, no scope", "no scope"],
+        ids=["build tool, no word", "no fix, no scope", "no scope", "blank", "odd id"],
     )
     def test_serious_alert_needs_a_known_fix_and_scope(self, row: dict) -> None:
         entry = {
@@ -1030,6 +1032,16 @@ class TestUnreadRepos:
             "dependabot_details": [row],
             "dependabot_details_complete": True,
         }
+        assert build_security_burndown({"r": entry}).unread_repos == ("r",)
+
+    def test_report_can_be_written_for_an_odd_name_and_names_are_sorted(self) -> None:
+        report = build_security_burndown({"z": {}, "a\ud800": {}})
+        assert report.unread_repos == ("a?", "z")
+        assert render_burndown_markdown(report).encode("utf-8")
+
+    @pytest.mark.parametrize("key", ["medium", "low"])
+    def test_older_file_with_fewer_minor_rows_is_incomplete(self, key: str) -> None:
+        entry = {"dependabot": _counts(**{key: 1}), "dependabot_details": []}
         assert build_security_burndown({"r": entry}).unread_repos == ("r",)
 
     @pytest.mark.parametrize("mark", [False, None, 1, 1.0, "true"])
