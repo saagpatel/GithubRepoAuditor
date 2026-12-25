@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from collections import defaultdict
 from urllib.parse import urlsplit
@@ -58,6 +59,28 @@ _CODE_SCANNING_BUCKET: dict[str, str] = {
 }
 
 
+# GitHub's next links name the repository by number: a list read from
+# /repos/OWNER/NAME/... continues at /repositories/ID/...
+_REPOSITORY_PATH = re.compile(
+    r"^(?P<api>.*?)/(?:repos/(?P<name>[^/]+/[^/]+)|repositories/(?P<id>\d+))/(?P<rest>.+)$"
+)
+
+
+def _continues(current: str, following: str) -> bool:
+    """Whether a next link stays on the same host, repository and alert list."""
+    here, there = urlsplit(current), urlsplit(following)
+    if (here.scheme, here.netloc) != (there.scheme, there.netloc):
+        return False
+    old, new = _REPOSITORY_PATH.match(here.path), _REPOSITORY_PATH.match(there.path)
+    if old is None or new is None:
+        return here.path == there.path
+    if (old["api"], old["rest"]) != (new["api"], new["rest"]):
+        return False
+    if old["name"] and new["name"]:
+        return old["name"].lower() == new["name"].lower()
+    return not old["id"] or old["id"] == new["id"]
+
+
 def _paginate(
     session: requests.Session,
     url: str,
@@ -67,13 +90,13 @@ def _paginate(
 
     Respects Retry-After on 429 via the session's HTTPAdapter Retry config.
     Fails soft: on non-2xx (after retries) raises HTTPError to the caller.
-    A next link that repeats a page already read, or that leaves the original
-    host or path, raises ValueError so the caller reports the count as
-    unavailable instead of complete.
+    A next link that repeats a page already read, or that leaves this
+    repository's alert list, raises ValueError so the caller reports the count
+    as unavailable instead of complete.
     """
     results: list[dict] = []
     next_url: str | None = url
-    origin = urlsplit(url)
+    current = url
     seen = {url}
     current_params = dict(params or {})
 
@@ -102,16 +125,12 @@ def _paginate(
             next_url = next_link_from_header(link_header)
 
         if next_url:
-            target = urlsplit(next_url)
-            if (target.scheme, target.netloc, target.path) != (
-                origin.scheme,
-                origin.netloc,
-                origin.path,
-            ):
+            if not _continues(current, next_url):
                 raise ValueError("Next page leaves the original alert endpoint")
             if next_url in seen:
                 raise ValueError("Next page repeats an earlier page")
             seen.add(next_url)
+            current = next_url
 
     return results
 
