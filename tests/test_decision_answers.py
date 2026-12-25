@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import stat
 import subprocess
@@ -237,12 +238,18 @@ def test_answers_given_at_the_same_time_are_all_kept(tmp_path: Path) -> None:
     report.write_text(json.dumps(digest))
     command = [sys.executable, "-m", "github_repo_auditor.decision_answers", "reject"]
     files = ["--digest", str(report), "--answers", str(answers)]
+    # Nobody writes while another answer holds the lock.
+    lock = open(tmp_path / ".answers.json.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
     running = [
         subprocess.Popen(
             [*command, row["decision_fingerprint"], *files], stdout=subprocess.DEVNULL
         )
         for row in digest["decision_queue"]
     ]
+    with pytest.raises(subprocess.TimeoutExpired):
+        running[0].wait(timeout=1.5)
+    lock.close()
     assert [process.wait() for process in running] == [0] * 5
     found, state = load_answers(answers)
     assert state == "read" and len(found) == 5
