@@ -124,7 +124,8 @@ pytest_add_cli_args_test_selection = [
 target-version = "py312"
 
 [tool.uv]
-required-version = ">=0.13.9,<0.14"
+# Dependabot brings its own uv (0.13.7 in December 2026). A higher floor stops its updates.
+required-version = ">=0.13.0"
 constraint-dependencies = [
     # fpdf2's Pillow range still permits versions affected by GHSA-332p-7hrc-92wf
     # and the related Pillow advisories.
