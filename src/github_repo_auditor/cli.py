@@ -2205,7 +2205,9 @@ def main() -> None:
         merge_config_with_args(args, config_inspection.data)
     if not catalog_given and not getattr(args, "doctor", False):
         # Without the catalog the config file names, repositories would be described from
-        # the wrong one, or as undeclared. `--doctor` still runs and reports such a file.
+        # the wrong one, or as undeclared. `--doctor` still runs.
+        if args.config and not Path(args.config).is_file():
+            parser.error("the file given with --config is not a file")
         if getattr(config_inspection, "errors", None):
             parser.error("the config file cannot be read; fix it or pass --catalog")
         named = getattr(args, "catalog", None)

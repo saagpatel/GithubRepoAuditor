@@ -75,6 +75,22 @@ def test_a_config_file_that_cannot_be_used_stops_the_run(
         assert _run(monkeypatch, folder, "--catalog", LOCAL) == [Path(LOCAL)]
 
 
+def test_another_config_file_and_a_home_path(folder: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(folder))
+    (folder / "audit-config.yaml").unlink()
+    (folder / "other.yaml").write_text(f"catalog: ~/{LOCAL}\n")
+    assert _run(monkeypatch, folder, "--config", "other.yaml") == [folder / LOCAL]
+
+
+def test_a_config_path_with_a_typo_stops_the_run(
+    folder: Path, monkeypatch, capsys
+) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        _run(monkeypatch, folder, "--config", "typo.yaml")
+    assert stopped.value.code == 2
+    assert "--config is not a file" in capsys.readouterr().err
+
+
 def test_reports_read_the_named_catalog(folder: Path, monkeypatch) -> None:
     from github_repo_auditor import report_portfolio_catalog as module
 
