@@ -2142,15 +2142,18 @@ def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
     Going on without it would describe repositories from the wrong catalog, or as
     undeclared, and could write to the public one.
     """
-    from github_repo_auditor.portfolio_catalog import named_catalog_problem
+    from github_repo_auditor.portfolio_catalog import (
+        named_catalog_problem,
+        require_catalog,
+    )
 
     if getattr(inspection, "errors", None):
         return (
             "the config file cannot be read; fix it, or pass --catalog "
             "(preflight still stops on errors in the config file)"
         )
-    path = Path(args.config or "audit-config.yaml")
-    if not path.is_file() and (args.config or os.path.lexists(path)):
+    path = Path("audit-config.yaml" if args.config is None else args.config)
+    if not path.is_file() and (args.config is not None or os.path.lexists(path)):
         return "the config file is not a file"
     if "catalog" not in inspection.data:
         return ""
@@ -2158,6 +2161,7 @@ def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
     problem = named_catalog_problem(args.config_catalog)
     if not problem:
         args.catalog = Path(args.config_catalog).expanduser()
+        require_catalog(args.catalog)
     return problem
 
 
@@ -2224,11 +2228,15 @@ def main() -> None:
 
     # Load config file and merge into args (CLI flags take precedence)
     from github_repo_auditor.config import inspect_config, merge_config_with_args
+    from github_repo_auditor.portfolio_catalog import require_catalog
 
-    config_inspection = inspect_config(Path(args.config) if args.config else None)
+    config_inspection = inspect_config(
+        None if args.config is None else Path(args.config)
+    )
     catalog_given = getattr(args, "catalog", None) is not None
     if config_inspection.data:
         merge_config_with_args(args, config_inspection.data)
+    require_catalog(None)
     problem = "" if catalog_given else _use_named_catalog(args, config_inspection)
     if problem and not getattr(args, "doctor", False):
         parser.error(problem)

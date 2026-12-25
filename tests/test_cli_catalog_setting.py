@@ -11,9 +11,18 @@ from types import SimpleNamespace
 import pytest
 
 from github_repo_auditor import cli
-from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
+from github_repo_auditor.portfolio_catalog import (
+    load_portfolio_catalog,
+    require_catalog,
+)
 
 LOCAL = "config/portfolio-catalog.local.yaml"
+
+
+@pytest.fixture(autouse=True)
+def no_required_catalog_afterwards():
+    yield
+    require_catalog(None)
 
 
 def _run(monkeypatch, folder: Path, *extra: str) -> list[object]:
@@ -228,6 +237,58 @@ def test_unusual_but_valid_options_run(folder: Path, monkeypatch, options: str) 
     text = f"catalog: {LOCAL}\n{options}\n"
     (folder / "audit-config.yaml").write_text(text)
     assert _run(monkeypatch, folder) == [Path(LOCAL)]
+
+
+def test_a_catalog_that_goes_away_during_a_run_never_counts_as_empty(
+    folder: Path, monkeypatch
+) -> None:
+    from github_repo_auditor.control_center_snapshot import load_portfolio_catalog as a
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        load_portfolio_catalog as b,
+    )
+    from github_repo_auditor.report_portfolio_catalog import load_portfolio_catalog as c
+
+    assert _run(monkeypatch, folder) == [Path(LOCAL)]
+    assert {id(a), id(b), id(c)} == {id(load_portfolio_catalog)}
+    assert load_portfolio_catalog(Path(LOCAL))["repos"]
+    (folder / LOCAL).write_text("repos: {}\n")
+    with pytest.raises(SystemExit, match="no repositories"):
+        load_portfolio_catalog(Path(LOCAL))
+    (folder / LOCAL).unlink()
+    with pytest.raises(SystemExit, match="is not a file"):
+        load_portfolio_catalog(folder / LOCAL)
+    # Other catalogs, and a later run without the setting, load as before.
+    assert load_portfolio_catalog(Path("other.yaml"))["repos"] == {}
+    (folder / "audit-config.yaml").unlink()
+    _run(monkeypatch, folder)
+    assert load_portfolio_catalog(Path(LOCAL))["repos"] == {}
+
+
+def test_an_empty_config_path_is_not_an_omitted_one(
+    folder: Path, monkeypatch, capsys
+) -> None:
+    (folder / "audit-config.yaml").unlink()
+    with pytest.raises(SystemExit) as stopped:
+        _run(monkeypatch, folder, "--config", "")
+    assert stopped.value.code == 2
+    assert "the config file is not a file" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "text", ["token: 'made-up-token\n", "token: made-up-token: x\n"]
+)
+def test_a_damaged_config_file_never_shows_its_content(
+    folder: Path, monkeypatch, capsys, text: str
+) -> None:
+    (folder / "audit-config.yaml").write_text(text)
+    with pytest.raises(SystemExit) as stopped:
+        _run(monkeypatch, folder, "--doctor")
+    assert stopped.value.code == 1
+    (report,) = (folder / "output").glob("*diagnostics*.json")
+    shown = "".join(capsys.readouterr()) + report.read_text()
+    assert "Failed to parse config file" in shown
+    assert re.search("in line [0-9]+, column", shown)
+    assert "made-up-token" not in shown
 
 
 def test_a_later_cycle_stops_if_the_named_catalog_is_gone(

@@ -57,6 +57,36 @@ def _declared_operating_path(entry: dict[str, Any]) -> str:
     ).lower()
 
 
+class NamedCatalogError(SystemExit):
+    """Ends the run, also where a reader would catch an ordinary error."""
+
+
+_required: str | None = None
+
+
+def require_catalog(path: Path | None) -> None:
+    """From now on, never load this catalog as an empty one; None ends the rule.
+
+    A run opens the catalog several times. If the file that the config names is gone
+    or damaged by then, every repository would count as undeclared.
+    """
+    global _required
+    _required = None if path is None else os.path.abspath(path)
+
+
+def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
+    if _required is None or os.path.abspath(path or DEFAULT_CATALOG_PATH) != _required:
+        return _load_catalog(path)
+    try:
+        catalog = _load_catalog(path)
+        if catalog["repos"] and not catalog["errors"]:
+            return catalog
+    except Exception:  # noqa: BLE001 - the reason is named below
+        pass
+    problem = named_catalog_problem(_required) or "the catalog changed during the run"
+    raise NamedCatalogError(f"Error: {problem}")
+
+
 def named_catalog_problem(named: object) -> str:
     """Say why a catalog that the config file names cannot be used, else ""."""
     try:
@@ -67,7 +97,7 @@ def named_catalog_problem(named: object) -> str:
         if not openly and DEFAULT_CATALOG_PATH.exists():
             if path.samefile(DEFAULT_CATALOG_PATH):
                 return "the catalog named in the config file is the public one"
-        loaded = load_portfolio_catalog(path)
+        loaded = _load_catalog(path)
     except Exception as error:  # noqa: BLE001 - YAML text can raise anything
         kind = type(error).__name__
         return f"the catalog named in the config file cannot be read: {kind}"
@@ -76,7 +106,7 @@ def named_catalog_problem(named: object) -> str:
     return ""
 
 
-def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
+def _load_catalog(path: Path | None = None) -> dict[str, Any]:
     catalog_path = path or DEFAULT_CATALOG_PATH
     if not catalog_path.is_file():
         return {

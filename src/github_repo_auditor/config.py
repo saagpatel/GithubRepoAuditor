@@ -16,6 +16,19 @@ class ConfigInspection:
     warnings: list[str] = field(default_factory=list)
 
 
+class DoubleOptionError(ValueError):
+    """The config file sets one option twice."""
+
+
+def _safe_reason(error: Exception) -> str:
+    """Name kind and place of an error. Its own text can quote the file, also a token."""
+    if isinstance(error, DoubleOptionError):
+        return str(error)
+    mark = getattr(error, "problem_mark", None)
+    place = f" in line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+    return f"{type(error).__name__}{place}"
+
+
 def inspect_config(config_path: Path | None = None) -> ConfigInspection:
     """Inspect audit config without throwing parse errors into the CLI."""
     if config_path is None:
@@ -25,7 +38,9 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
             return ConfigInspection(path=config_path, exists=False)
     except OSError as exc:
         return ConfigInspection(
-            path=config_path, exists=True, errors=[f"Failed to open config file: {exc}"]
+            path=config_path,
+            exists=True,
+            errors=[f"Failed to open config file: {_safe_reason(exc)}"],
         )
     try:
         import yaml
@@ -37,12 +52,12 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
         text = config_path.read_text(encoding="utf-8")
         loaded = yaml.safe_load(text)
         if _sets_an_option_twice(yaml.compose(text)):
-            raise ValueError("an option is set twice")
+            raise DoubleOptionError("an option is set twice")
     except Exception as exc:  # noqa: BLE001 - YAML text can raise anything
         return ConfigInspection(
             path=config_path,
             exists=True,
-            errors=[f"Failed to parse config file: {exc}"],
+            errors=[f"Failed to parse config file: {_safe_reason(exc)}"],
         )
 
     if loaded is None:
