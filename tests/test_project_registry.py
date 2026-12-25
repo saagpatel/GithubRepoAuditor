@@ -9,8 +9,10 @@ from pathlib import Path
 import pytest
 
 from github_repo_auditor.project_registry import (
+    DEFAULT_SUPPLEMENTARY,
     build_index,
     build_project_registry,
+    load_overrides_config,
     load_source_paths,
     normalize,
     resolve,
@@ -531,8 +533,6 @@ def test_config_enrolls_no_supplementary_duplicate_of_a_tracked_repo():
     # supplementary too: both share one normalized form, and that collision
     # would refuse the Notion binding of the tracked project. The list is
     # pinned, so whoever adds an entry has to check that.
-    from github_repo_auditor.project_registry import load_overrides_config
-
     _, supplementary, memory_meta, *_ = load_overrides_config(
         Path("config/project-registry-overrides.json")
     )
@@ -645,36 +645,54 @@ def test_registry_schema_version_pins_the_published_shape():
     assert set(registry["warnings"]) == {"normalized_key_collisions"}
 
 
-def test_a_tracked_repo_owns_its_own_notion_row(tmp_path: Path):
-    # A title was once aliased onto another project, from the era when its own
-    # project had no auditor identity. Such an alias hands one project's Notion
-    # row to another the moment resolution order shifts. The row belongs to the
-    # repo.
+def test_a_promoted_project_owns_its_notion_row_under_the_shipped_config(
+    tmp_path: Path,
+):
+    # A built-in supplementary project that the shipped config no longer enrolls is
+    # tracked as a repo now. An override or a title alias in that config must not hand
+    # its Notion row to another project. Every project they point to is in the snapshot,
+    # so any such redirect would find its target.
+    config = Path("config/project-registry-overrides.json")
+    overrides, supplementary, _, _, aliases, *_ = load_overrides_config(config)
+    enrolled = {s["canonical_key"] for s in supplementary}
+    promoted = [
+        s["display_name"]
+        for s in DEFAULT_SUPPLEMENTARY
+        if s["canonical_key"] not in enrolled
+    ]
+    assert promoted
+    targets = {
+        target
+        for target in (*overrides.values(), *aliases.values())
+        if not target.startswith("supp:")
+        and normalize(target) not in map(normalize, promoted)
+    }
     snapshot = _snapshot(
-        _ident("example-ops", "example-ops", "saagpatel/example-ops"),
-        _ident("example-docs", "example-docs", "saagpatel/example-docs"),
+        *(_ident(name, name, f"saagpatel/{name}") for name in promoted),
+        *(_ident(name, name) for name in sorted(targets)),
     )
     snap = _pid_snapshot(
         tmp_path,
         [
-            {"title": "Example Ops", "page_id": "page-example-ops"},
-            {"title": "example-docs", "page_id": "page-docs"},
+            {"title": name.replace("-", " ").title(), "page_id": f"page-{name}"}
+            for name in promoted
         ],
     )
     registry = build_project_registry(
-        snapshot,
-        notion_snapshot_path=snap,
-        overrides_config_path=Path("config/project-registry-overrides.json"),
+        snapshot, notion_snapshot_path=snap, overrides_config_path=config
     )
-    by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    assert by_key["example-ops"]["notion_local_page_id"] == "page-example-ops"
-    assert by_key["example-docs"]["notion_local_page_id"] == "page-docs"
+    bound = {
+        e["canonical_key"]: e["notion_local_page_id"]
+        for e in registry["entries"]
+        if e.get("notion_local_page_id")
+    }
+    assert bound == {name: f"page-{name}" for name in promoted}
+    # An alias loses against a direct match today, so check those entries themselves too.
+    own = {normalize(name) for name in promoted}
+    assert [
+        t for t, to in aliases.items() if normalize(t) in own - {normalize(to)}
+    ] == []
     assert registry["unmatched"]["notion_local"] == []
-    # In the config, one normalized name must be the start of the other. That stops an
-    # alias onto an unrelated project; an acronym needs a change here.
-    for title, target in registry["projection_policy"]["notion_title_aliases"].items():
-        shorter, longer = sorted((normalize(title), normalize(target)), key=len)
-        assert shorter and longer.startswith(shorter), title
 
 
 def test_retired_bridge_store_is_not_read_by_default(tmp_path: Path) -> None:
