@@ -772,6 +772,7 @@ def _readback_failure(
     projects: list[dict[str, Any]],
     state: dict[str, Any],
     generation: dict[str, Any],
+    listed: dict[str, dict[int, str] | None],
 ) -> tuple[str, str, str] | None:
     """Why the current check does not close the question, or None when it does.
 
@@ -802,6 +803,9 @@ def _readback_failure(
     elif any(check.has_findings for check in checks):
         code = "READBACK_STILL_OPEN"
     elif not all(check.evidence_complete for check in checks):
+        code = "READBACK_MISSING"
+    elif any(listed.get(name) is None for name in SECURITY_PROVIDERS):
+        # A count of zero can leave out an alert whose severity nobody could read.
         code = "READBACK_MISSING"
     elif problem:
         other = problem[0] in _OTHER_SOURCE_CODES
@@ -894,6 +898,7 @@ def _follow_question(
     old: dict[str, Any] | None,
     current: dict[str, Any] | None,
     generation: dict[str, Any],
+    listed: dict[str, dict[int, str] | None],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Carry one question forward.
 
@@ -908,7 +913,7 @@ def _follow_question(
     ]
     before = _unsettled(old) if old else {}
     failure = (
-        _readback_failure(portfolio_truth, projects, before, generation)
+        _readback_failure(portfolio_truth, projects, before, generation, listed)
         if old
         else None
     )
@@ -1021,7 +1026,11 @@ def build_decision_digest(
     superseded: list[dict[str, Any]] = []
     for key in sorted({*previous, *questions}):
         row, ended = _follow_question(
-            portfolio_truth, previous.get(key), questions.get(key), generation
+            portfolio_truth,
+            previous.get(key),
+            questions.get(key),
+            generation,
+            listed.get(key, {}),
         )
         if row:
             kept[key] = row

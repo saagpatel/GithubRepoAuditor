@@ -370,6 +370,7 @@ def _numbered(rng: random.Random, truth: dict) -> None:
             provider = project["security"]["providers"][check]
             count = project["security"][COUNT[check]]
             severity = "open" if check == "secret_scanning" else "high"
+            provider.pop("open_alerts", None)
             if provider["state"] == "observed" and rng.random() > 0.02:
                 numbers = rng.choices((1, 2, 3), weights=(8, 1, 1), k=count)
                 provider["open_alerts"] = [

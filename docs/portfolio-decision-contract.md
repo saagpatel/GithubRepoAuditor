@@ -53,6 +53,8 @@ This holds as long as each digest is built with the one before as
 - A check that closes a question passes the same source and clock tests as a check
   that asks one. Its receipt, and each of its three observations, must be later than
   the times stored with the question.
+- Each check must also list its open alerts, even when that list is empty. An alert
+  whose severity nobody can read is in no count, so a zero alone closes nothing.
 - A question that cannot be listed is a row in `withheld_decisions`. Questions beyond
   the limit are there with `READBACK_STILL_OPEN`, and `truncated_decision_count`
   still counts them.
