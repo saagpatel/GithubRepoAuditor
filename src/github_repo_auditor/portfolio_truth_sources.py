@@ -105,6 +105,7 @@ IGNORE_PROJECT_DIR_NAMES = frozenset(
         "sweep-reports",
         "_fable-worktrees",
         "_codex-worktrees",
+        "_claude-worktrees",
     }
 )
 IGNORE_NESTED_PROJECT_DIR_NAMES = frozenset({"packets", "prompts"})
@@ -160,7 +161,7 @@ def workspace_exclusion_reason(name: str, *, nested: bool = False) -> str | None
         return "scratch-container"
     if lowered == "sweep-reports":
         return "generated-reports"
-    if lowered in {"_fable-worktrees", "_codex-worktrees"}:
+    if lowered in {"_fable-worktrees", "_codex-worktrees", "_claude-worktrees"}:
         return "linked-worktree-container"
     if nested and lowered in IGNORE_NESTED_PROJECT_DIR_NAMES:
         return "nested-content"
@@ -1069,7 +1070,12 @@ def _collect_context_files(project_path: Path) -> list[str]:
     for candidate in _walk_context_candidates(project_path, depth=MAX_CONTEXT_DEPTH):
         if candidate.name not in TEXT_ALLOWLIST:
             continue
-        if candidate.stat().st_size > MAX_CONTEXT_BYTES:
+        try:
+            too_big = candidate.stat().st_size > MAX_CONTEXT_BYTES
+        except FileNotFoundError:
+            # Deleted since the folder was listed, so it is no context any more.
+            continue
+        if too_big:
             continue
         found.append(candidate.relative_to(project_path).as_posix())
     return sorted(found)
