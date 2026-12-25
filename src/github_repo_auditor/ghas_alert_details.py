@@ -2,8 +2,8 @@
 
 Fetches the same open-alert stream that fetch_ghas_alerts uses for counts, but
 extracts per-alert detail fields needed by the security burndown.  Lives in a
-separate module so ghas_alerts.py (a token-session file) stays byte-for-byte
-unchanged and doesn't trigger CodeQL clear-text-logging checks.
+separate module so that ghas_alerts.py, which holds the token session, has no code
+that handles alert text next to log calls (CodeQL clear-text-logging checks).
 
 CodeQL-avoidance contract (enforced in every except handler):
   - No interpolated values in log calls — no owner, repo, exc, status, or
@@ -20,9 +20,8 @@ import requests
 
 from github_repo_auditor.ghas_alerts import (
     _EXPECTED_UNAVAILABLE_STATUSES,
-    GITHUB_API_BASE_URL,
+    _fetch_dependabot_alerts,
     _make_session,
-    _paginate,
 )
 
 logger = logging.getLogger(__name__)
@@ -88,10 +87,9 @@ def fetch_dependabot_details(
             continue
 
         owner, repo = full_name.split("/", 1)
-        url = f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts"
 
         try:
-            alerts = _paginate(s, url, {"state": "open", "per_page": "100"})
+            alerts = _fetch_dependabot_alerts(s, owner, repo)
             results[repo_name] = [_extract_detail(a) for a in alerts]
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None

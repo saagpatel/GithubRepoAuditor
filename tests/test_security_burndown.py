@@ -56,23 +56,82 @@ def _make_dep_alert(
     }
 
 
+def _gql_alert(alert: dict, number: int) -> dict:
+    advisory = alert.get("security_advisory") or {}
+    vulnerability = alert.get("security_vulnerability") or {}
+    dependency = alert.get("dependency") or {}
+    package = dependency.get("package") or {}
+    severity = advisory.get("severity") or vulnerability.get("severity") or ""
+    gql = {"medium": "MODERATE"}.get(severity, severity.upper() if severity else "")
+    patched = vulnerability.get("first_patched_version")
+    scope = dependency.get("scope")
+    ecosystem = package.get("ecosystem")
+    return {
+        "number": alert.get("number", number),
+        "state": "OPEN",
+        "dependencyScope": scope.upper() if isinstance(scope, str) else None,
+        "vulnerableManifestPath": dependency.get("manifest_path"),
+        "securityAdvisory": {
+            "ghsaId": advisory.get("ghsa_id"),
+            "severity": gql or None,
+        },
+        "securityVulnerability": {
+            "severity": (
+                {"medium": "MODERATE"}.get(
+                    vulnerability.get("severity"),
+                    str(vulnerability.get("severity") or "").upper(),
+                )
+                or None
+            ),
+            "package": {
+                "name": package.get("name"),
+                "ecosystem": ecosystem.upper() if isinstance(ecosystem, str) else None,
+            },
+            "firstPatchedVersion": (
+                {"identifier": patched.get("identifier")}
+                if isinstance(patched, dict)
+                else None
+            ),
+        },
+    }
+
+
+def _graphql_response(alerts: list) -> requests.Response:
+    nodes = []
+    for index, alert in enumerate(alerts, 1):
+        if isinstance(alert, dict) and "number" not in alert:
+            alert = {**alert, "number": index}
+        nodes.append(_gql_alert(alert, index) if isinstance(alert, dict) else alert)
+    payload = {
+        "data": {
+            "repository": {
+                "vulnerabilityAlerts": {
+                    "totalCount": len([n for n in nodes if isinstance(n, dict)]),
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": nodes,
+                },
+            }
+        }
+    }
+    resp = requests.Response()
+    resp.status_code = 200
+    resp.url = "https://example.invalid/graphql"
+    resp._content = json.dumps(payload).encode()
+    return resp
+
+
+def _empty_list() -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = 200
+    resp._content = b"[]"
+    return resp
+
+
 def _mock_session_dep(alerts: list) -> MagicMock:
-    """Return a mock session that serves alerts from the dependabot endpoint."""
+    """Return a mock session that serves Dependabot alerts through GraphQL."""
     session = MagicMock(spec=requests.Session)
-
-    def _get(url: str, params=None, timeout=None):
-        resp = MagicMock(spec=requests.Response)
-        resp.status_code = 200
-        resp.raise_for_status = MagicMock()
-        resp.links = {}
-        resp.headers = {}
-        if "dependabot" in url:
-            resp.json.return_value = alerts
-        else:
-            resp.json.return_value = []
-        return resp
-
-    session.get.side_effect = _get
+    session.post.return_value = _graphql_response(alerts)
+    session.get.return_value = _empty_list()
     return session
 
 
@@ -157,10 +216,11 @@ class TestFetchDependabotDetails:
     def test_http_error_expected_status_returns_empty_list_no_crash(self) -> None:
         """403/404/410 → repo gets empty list, no exception raised."""
         session = MagicMock(spec=requests.Session)
+        session.get.return_value = _empty_list()
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 403
         exc = requests.HTTPError(response=resp)
-        session.get.side_effect = exc
+        session.post.side_effect = exc
         result = fetch_dependabot_details(
             [_make_audit("private")], token="tok", session=session
         )
@@ -169,10 +229,11 @@ class TestFetchDependabotDetails:
     def test_http_error_unexpected_status_returns_empty_list_no_crash(self) -> None:
         """500 → repo gets empty list, no exception raised."""
         session = MagicMock(spec=requests.Session)
+        session.get.return_value = _empty_list()
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 500
         exc = requests.HTTPError(response=resp)
-        session.get.side_effect = exc
+        session.post.side_effect = exc
         result = fetch_dependabot_details(
             [_make_audit("flaky")], token="tok", session=session
         )
@@ -181,7 +242,8 @@ class TestFetchDependabotDetails:
     def test_generic_exception_returns_empty_list_no_crash(self) -> None:
         """Any unexpected exception → repo gets empty list, no exception propagated."""
         session = MagicMock(spec=requests.Session)
-        session.get.side_effect = RuntimeError("network exploded")
+        session.get.return_value = _empty_list()
+        session.post.side_effect = RuntimeError("network exploded")
         result = fetch_dependabot_details(
             [_make_audit("broken")], token="tok", session=session
         )
@@ -195,20 +257,16 @@ class TestFetchDependabotDetails:
         """A failure on one repo does not prevent other repos from being fetched."""
         call_count = {"n": 0}
 
-        def _get(url: str, params=None, timeout=None):
+        def _post(url: str, json=None, timeout=None, allow_redirects=True):
             call_count["n"] += 1
-            if "bad-repo" in url:
+            name = ((json or {}).get("variables") or {}).get("name")
+            if name == "bad-repo":
                 raise RuntimeError("forced failure")
-            resp = MagicMock(spec=requests.Response)
-            resp.status_code = 200
-            resp.raise_for_status = MagicMock()
-            resp.links = {}
-            resp.headers = {}
-            resp.json.return_value = [_make_dep_alert(package="pkg")]
-            return resp
+            return _graphql_response([_make_dep_alert(package="pkg")])
 
         session = MagicMock(spec=requests.Session)
-        session.get.side_effect = _get
+        session.get.return_value = _empty_list()
+        session.post.side_effect = _post
         audits = [_make_audit("good-repo"), _make_audit("bad-repo")]
         result = fetch_dependabot_details(audits, token="tok", session=session)
         assert result["good-repo"][0]["package"] == "pkg"

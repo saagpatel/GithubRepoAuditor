@@ -1,6 +1,7 @@
 """GitHub Advanced Security (GHAS) alert fetcher.
 
-Surfaces open alert counts from three GitHub endpoints per repo:
+Surfaces open alert counts per repo, code and secret scanning from REST lists and
+Dependabot from GraphQL:
   - Dependabot alerts   (severities: critical / high / medium / low)
   - Code-scanning alerts (bucketed: critical / high / warning / note)
   - Secret-scanning alerts (count of open alerts only)
@@ -29,7 +30,6 @@ from collections import defaultdict
 import requests
 
 from github_repo_auditor.cache import ResponseCache
-from github_repo_auditor.http_link_header import next_link_from_header
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 GITHUB_API_BASE_URL = os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")
 
 # Sentinel params used to namespace GHAS cache entries separately from GitHub API
-_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts", "__count_contract": "2"}
+_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts", "__count_contract": "3"}
 
 # 403 / 404 / 410 → GHAS not enabled for this repo (expected, not an error)
 _EXPECTED_UNAVAILABLE_STATUSES = {403, 404, 410}
@@ -57,45 +57,221 @@ _CODE_SCANNING_BUCKET: dict[str, str] = {
 }
 
 
-def _paginate(
-    session: requests.Session,
-    url: str,
-    params: dict | None = None,
-) -> list[dict]:
-    """Follow Link-header pagination, collecting all results.
+_ALERT_PAGE_LIMIT = 100
+_DEPENDABOT_QUERY = (
+    "query($owner:String!,$name:String!,$after:String,"
+    "$states:[RepositoryVulnerabilityAlertState!]){"
+    "repository(owner:$owner,name:$name){"
+    "vulnerabilityAlerts(first:100,after:$after,states:$states){"
+    "totalCount pageInfo{hasNextPage endCursor} nodes{"
+    "number state createdAt fixedAt dismissedAt dependencyScope "
+    "vulnerableManifestPath securityAdvisory{ghsaId severity} "
+    "securityVulnerability{severity package{name ecosystem} "
+    "firstPatchedVersion{identifier}}}}}}"
+)
+_GQL_SEVERITY = {
+    "LOW": "low",
+    "MODERATE": "medium",
+    "HIGH": "high",
+    "CRITICAL": "critical",
+}
 
-    Respects Retry-After on 429 via the session's HTTPAdapter Retry config.
-    Fails soft: on non-2xx (after retries) raises HTTPError to the caller.
-    """
-    results: list[dict] = []
-    next_url: str | None = url
-    current_params = dict(params or {})
 
-    while next_url:
-        resp = session.get(next_url, params=current_params, timeout=30)
+def _alert_number(row: dict) -> int:
+    number = row.get("number")
+    if type(number) is not int or number < 1:
+        raise ValueError("Alert number is not a positive integer")
+    return number
+
+
+def _http_status_error(status: int) -> requests.HTTPError:
+    response = requests.Response()
+    response.status_code = status
+    return requests.HTTPError(response=response)
+
+
+def _ok_json(resp: requests.Response) -> object:
+    if resp.status_code != 200:
         resp.raise_for_status()
-        if resp.status_code != 200:
-            raise ValueError(
-                f"Expected a complete HTTP 200 response, got {resp.status_code}"
+        raise ValueError("Expected a complete HTTP 200 response")
+    return resp.json()
+
+
+def _object_rows(value: object, message: str) -> list[dict]:
+    if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+        raise ValueError(message)
+    return value
+
+
+def _paginate(
+    session: requests.Session, url: str, params: dict | None = None
+) -> list[dict]:
+    """Read numbered REST pages until a page is empty. A short page is not the end.
+
+    Gap: if an alert closes while a numbered list is being read, later alerts
+    move up and one can be missed.
+    """
+    query, rows, seen, filled, page = dict(params or {}), [], set(), 0, 1
+    query["per_page"] = 100
+    while True:
+        query["page"] = page
+        page_rows = _object_rows(
+            _ok_json(session.get(url, params=query, timeout=30, allow_redirects=False)),
+            "Expected a list of alert objects",
+        )
+        if not page_rows:
+            return rows
+        filled += 1
+        if filled > _ALERT_PAGE_LIMIT:
+            raise ValueError("not read")
+        for row in page_rows:
+            number = _alert_number(row)
+            if number in seen:
+                raise ValueError("Duplicate alert number")
+            seen.add(number)
+        rows.extend(page_rows)
+        page += 1
+
+
+def _gql_severity(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return ""
+    return _GQL_SEVERITY.get(value, value.lower())
+
+
+def _dependabot_node_to_rest(node: dict, owner: str, repo: str) -> dict:
+    advisory = node.get("securityAdvisory")
+    advisory = advisory if isinstance(advisory, dict) else {}
+    vuln = node.get("securityVulnerability")
+    vuln = vuln if isinstance(vuln, dict) else {}
+    package = vuln.get("package")
+    package = package if isinstance(package, dict) else {}
+    patched = vuln.get("firstPatchedVersion")
+    ecosystem = package.get("ecosystem")
+    scope = node.get("dependencyScope")
+    number = node.get("number")
+    return {
+        "number": number,
+        "state": node.get("state").lower()
+        if isinstance(node.get("state"), str)
+        else None,
+        "url": f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts/{number}",
+        "html_url": f"https://github.com/{owner}/{repo}/security/dependabot/{number}",
+        "created_at": node.get("createdAt"),
+        "fixed_at": node.get("fixedAt"),
+        "dismissed_at": node.get("dismissedAt"),
+        "security_advisory": {
+            "ghsa_id": advisory.get("ghsaId"),
+            "severity": _gql_severity(advisory.get("severity")),
+        },
+        "security_vulnerability": {
+            "severity": _gql_severity(vuln.get("severity")),
+            "first_patched_version": (
+                {"identifier": patched.get("identifier")}
+                if isinstance(patched, dict)
+                else None
+            ),
+        },
+        "dependency": {
+            "package": {
+                "name": package.get("name"),
+                "ecosystem": ecosystem.lower() if isinstance(ecosystem, str) else None,
+            },
+            "scope": scope.lower() if isinstance(scope, str) else None,
+            "manifest_path": node.get("vulnerableManifestPath"),
+        },
+    }
+
+
+def _graphql_connection(payload: object) -> tuple[list[dict], int, bool, object]:
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a GraphQL object")
+    data = payload.get("data")
+    repository = data.get("repository") if isinstance(data, dict) else None
+    errors = payload.get("errors")
+    if errors:
+        kinds = {e.get("type") if isinstance(e, dict) else None for e in errors}
+        if repository is None and kinds <= {"NOT_FOUND", "FORBIDDEN"}:
+            raise _http_status_error(404)
+        raise ValueError("GraphQL errors")
+    if not isinstance(repository, dict):
+        raise ValueError("Expected a repository")
+    connection = repository.get("vulnerabilityAlerts")
+    if not isinstance(connection, dict):
+        raise ValueError("Expected vulnerabilityAlerts")
+    page_total, page_info = connection.get("totalCount"), connection.get("pageInfo")
+    if type(page_total) is not int or page_total < 0:
+        raise ValueError("Invalid totalCount")
+    nodes = _object_rows(connection.get("nodes"), "Expected alert nodes")
+    if (
+        not isinstance(page_info, dict)
+        or type(page_info.get("hasNextPage")) is not bool
+    ):
+        raise ValueError("Expected pageInfo")
+    return nodes, page_total, page_info["hasNextPage"], page_info.get("endCursor")
+
+
+def _fetch_dependabot_alerts(
+    session: requests.Session, owner: str, repo: str, states: list[str] | None = None
+) -> list[dict]:
+    """Read Dependabot alerts through GraphQL cursors and map nodes to REST shape.
+
+    GraphQL answers "0 alerts" where the caller may not read them, where alerts are off and
+    for an archived repository. REST says 403 there, so it is asked first.
+    Gap: alerts that close and open during the read, so that the total stays the same.
+    """
+    wanted = list(states or ["OPEN"])
+    first = _object_rows(
+        _ok_json(
+            session.get(
+                f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts",
+                params={"state": ",".join(wanted).lower(), "per_page": 1},
+                timeout=30,
+                allow_redirects=False,
             )
-        page = resp.json()
-        if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
-            raise ValueError("Expected a list of alert objects")
-        results.extend(page)
-
-        # After first page, params are baked into the next URL from Link header
-        current_params = {}
-
-        # Parse Link header for rel="next"
-        next_url = None
-        next_link = resp.links.get("next", {}).get("url")
-        if next_link:
-            next_url = next_link
-        else:
-            link_header = resp.headers.get("Link", "")
-            next_url = next_link_from_header(link_header)
-
-    return results
+        ),
+        "Expected a list of alert objects",
+    )
+    after, seen_cursors, seen_numbers, alerts, total = None, set(), set(), [], None
+    for _page in range(_ALERT_PAGE_LIMIT):
+        payload = _ok_json(
+            session.post(
+                f"{GITHUB_API_BASE_URL}/graphql",
+                json={
+                    "query": _DEPENDABOT_QUERY,
+                    "variables": {
+                        "owner": owner,
+                        "name": repo,
+                        "after": after,
+                        "states": wanted,
+                    },
+                },
+                timeout=30,
+                allow_redirects=False,
+            )
+        )
+        nodes, page_total, has_next, cursor = _graphql_connection(payload)
+        if total is None:
+            total = page_total
+        elif page_total != total:
+            raise ValueError("totalCount changed")
+        for node in nodes:
+            number = _alert_number(node)
+            if number in seen_numbers:
+                raise ValueError("Duplicate alert number")
+            seen_numbers.add(number)
+            alerts.append(_dependabot_node_to_rest(node, owner, repo))
+        if not has_next:
+            if len(alerts) != total:
+                raise ValueError("Dependabot rows do not match totalCount")
+            if any(_alert_number(row) not in seen_numbers for row in first):
+                raise ValueError("REST has a Dependabot alert that GraphQL lacks")
+            return alerts
+        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            raise ValueError("Invalid GraphQL cursor")
+        seen_cursors.add(cursor)
+        after = cursor
+    raise ValueError("not read")
 
 
 def _make_session(
@@ -143,9 +319,8 @@ def _fetch_dependabot_counts(
 ) -> dict:
     """Fetch open Dependabot alert counts grouped by severity."""
     base: dict = {"critical": 0, "high": 0, "medium": 0, "low": 0, "available": False}
-    url = f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts"
     try:
-        alerts = _paginate(session, url, {"state": "open", "per_page": "100"})
+        alerts = _fetch_dependabot_alerts(session, owner, repo)
         counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
         for alert in alerts:
             severity = (
