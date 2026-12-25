@@ -149,9 +149,7 @@ def _project_basics(project: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _allowed_security_outcomes(
-    project_name: str, valid_until: str
-) -> list[dict[str, str]]:
+def _allowed_security_outcomes(project_name: str) -> list[dict[str, str]]:
     return [
         {
             "id": "accept",
@@ -164,14 +162,19 @@ def _allowed_security_outcomes(
         {
             "id": "defer",
             "label": "Defer",
-            "effect": f"You set this question aside until {valid_until}.",
+            "effect": (
+                "You leave this for later. Nothing stores that, so the question stays "
+                "listed and is asked again with each new security check while any such "
+                "alert is open."
+            ),
         },
         {
             "id": "reject",
             "label": "Reject",
             "effect": (
-                "You decline this for the evidence as it is now. "
-                "The question comes back when newer evidence differs."
+                "You decline this for now. Nothing stores that, so the question stays "
+                "listed and is asked again with each new security check while any such "
+                "alert is open."
             ),
         },
     ]
@@ -379,7 +382,7 @@ def _security_decision(
     valid_until = _iso(valid_until_dt)
     evidence_observed_at = _iso(evidence_observed)
     evaluated_at = _iso(evaluated)
-    allowed_outcomes = _allowed_security_outcomes(basics["project"], valid_until)
+    allowed_outcomes = _allowed_security_outcomes(basics["project"])
     approval_boundary = _approval_boundary()
     readback_contract = _readback_contract(basics["project_identity"])
     question = (
@@ -450,9 +453,9 @@ def _security_decision(
         "recommended_action": (
             "No tool records your answer today. To accept, start the work yourself: "
             "open the repository's Security tab on GitHub, or ask an agent for this one "
-            "follow-up. To defer or reject, you do not need to do anything. The question "
-            "counts as closed only when a newer complete security check finds none of "
-            "these alerts open."
+            "follow-up. To defer or reject, you do not need to do anything. The alerts "
+            "are resolved only when a newer complete security check finds no critical or "
+            "high alerts and no leaked secrets."
         ),
         "do_not_refresh_docs_unless": (
             "Do not refresh context, roadmap, handoff, AGENTS, or docs unless "

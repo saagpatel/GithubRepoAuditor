@@ -6,8 +6,10 @@ or approval system. GithubRepoAuditor classifies from PortfolioTruth; PCC render
 the same question and clocks read-only. No tool records the owner's answer today:
 the log that once took it is retired. Accepting means that the owner starts the
 follow-up; deferring or rejecting needs no step. The queue never reads an answer
-back. Only a newer complete security receipt closes a decision, and a newer
-receipt that still reports findings asks again under a new fingerprint.
+back, so a question stays listed and is asked again, under a new fingerprint, with
+each new security receipt while any such alert is open. The alerts are resolved only
+when a newer complete security check finds no critical or high alerts and no leaked
+secrets.
 
 An actionable decision always carries a stable `decision_key`, an evidence-
 generation `decision_fingerprint`, the exact question and accountable owner,

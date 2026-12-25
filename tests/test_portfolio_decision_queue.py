@@ -436,19 +436,26 @@ def test_decision_texts_say_what_a_person_can_do() -> None:
         {
             "id": "defer",
             "label": "Defer",
-            "effect": "You set this question aside until 2026-08-06T13:03:15+00:00.",
+            "effect": "You leave this for later. Nothing stores that, so the "
+            "question stays listed and is asked again with each new security check "
+            "while any such alert is open.",
         },
         {
             "id": "reject",
             "label": "Reject",
-            "effect": "You decline this for the evidence as it is now. "
-            "The question comes back when newer evidence differs.",
+            "effect": "You decline this for now. Nothing stores that, so the "
+            "question stays listed and is asked again with each new security check "
+            "while any such alert is open.",
         },
     ]
-    action = item["recommended_action"]
-    assert action.startswith("No tool records your answer today.")
-    assert "Security tab on GitHub" in action
-    assert "Personal Ops" not in render_decision_digest_markdown(digest)
+    assert item["recommended_action"] == (
+        "No tool records your answer today. To accept, start the work yourself: open "
+        "the repository's Security tab on GitHub, or ask an agent for this one "
+        "follow-up. To defer or reject, you do not need to do anything. The alerts are "
+        "resolved only when a newer complete security check finds no critical or high "
+        "alerts and no leaked secrets."
+    )
+    assert item["recommended_action"] in render_decision_digest_markdown(digest)
 
 
 def test_wording_change_gives_one_new_fingerprint_and_closes_nothing() -> None:
