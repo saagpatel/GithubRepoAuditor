@@ -1048,6 +1048,28 @@ def _apply_ops_writeback(
     report.campaign_history = report.action_runs + historical_entries[:20]
 
 
+def _write_ghas_report(
+    report: AuditReport,
+    audits: list[dict],
+    args,
+    output_dir: Path,
+) -> None:
+    """Save the open security alerts that security-burndown reads later."""
+    from github_repo_auditor.ghas_alert_details import fetch_alerts_with_details
+    from github_repo_auditor.ghas_alerts import format_ghas_summary
+
+    token = getattr(args, "token", None) or None
+    ghas_data = fetch_alerts_with_details(audits, token=token)
+    print_info(format_ghas_summary(ghas_data))
+    if ghas_data:
+        ghas_path = (
+            output_dir
+            / f"ghas-alerts-{report.username}-{_date_str(report.generated_at)}.json"
+        )
+        ghas_path.write_text(json.dumps(ghas_data, indent=2, default=str))
+        print_info(f"GHAS alerts report: {ghas_path}")
+
+
 def _write_report_outputs(
     report: AuditReport,
     args,
@@ -1322,35 +1344,7 @@ def _write_report_outputs(
             print_info(f"Vulnerability report: {vuln_path}")
 
     if getattr(args, "ghas_alerts", False) or getattr(args, "vuln_check", False):
-        from github_repo_auditor.ghas_alert_details import fetch_dependabot_details
-        from github_repo_auditor.ghas_alerts import (
-            fetch_ghas_alerts,
-            format_ghas_summary,
-        )
-
-        ghas_token: str | None = getattr(args, "token", None) or None
-        ghas_data = fetch_ghas_alerts(
-            report_data.get("audits", []),
-            token=ghas_token,
-            cache=cache,
-        )
-        # Enrich each repo entry with per-alert detail for security-burndown.
-        # fetch_dependabot_details reads the same alerts as fetch_ghas_alerts.
-        dep_details = fetch_dependabot_details(
-            report_data.get("audits", []),
-            token=ghas_token,
-            cache=cache,
-        )
-        for repo_name in ghas_data:
-            ghas_data[repo_name]["dependabot_details"] = dep_details.get(repo_name, [])
-        print_info(format_ghas_summary(ghas_data))
-        if ghas_data:
-            ghas_path = (
-                output_dir
-                / f"ghas-alerts-{report.username}-{_date_str(report.generated_at)}.json"
-            )
-            ghas_path.write_text(json.dumps(ghas_data, indent=2, default=str))
-            print_info(f"GHAS alerts report: {ghas_path}")
+        _write_ghas_report(report, report_data.get("audits", []), args, output_dir)
 
     if getattr(args, "ossf_scorecard", False):
         from github_repo_auditor.ossf_scorecard import (
