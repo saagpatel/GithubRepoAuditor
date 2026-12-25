@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 import requests
 
 from github_repo_auditor.ghas_alerts import (
@@ -33,7 +34,7 @@ def _mock_session_get(responses: dict[str, object]) -> MagicMock:
     """Return a mock session whose .get() dispatches by URL prefix."""
     session = MagicMock(spec=requests.Session)
 
-    def _get(url: str, params=None, timeout=None):
+    def _get(url: str, params=None, timeout=None, allow_redirects=True):
         for key, body in responses.items():
             if key in url:
                 resp = MagicMock(spec=requests.Response)
@@ -182,17 +183,17 @@ class TestPagination:
 
         call_count = {"n": 0}
 
-        # Use a non-path token ("page2token") in the next URL so it won't
-        # accidentally match "dependabot" again on the second call.
-        page2_url = "https://api.github.com/repos/octocat/paged-repo/dependabot/alerts?cursor=page2token"
+        page2_url = (
+            "https://api.github.com/repositories/42/dependabot/alerts?after=page2token"
+        )
 
-        def _get(url: str, params=None, timeout=None):
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
             resp = MagicMock(spec=requests.Response)
             resp.status_code = 200
             resp.raise_for_status = MagicMock()
             call_count["n"] += 1
 
-            if "page2token" in url:
+            if (params or {}).get("after") == "page2token":
                 # Second page of dependabot alerts (followed from Link header)
                 resp.json.return_value = page2_alerts
                 resp.links = {}
@@ -221,84 +222,79 @@ class TestPagination:
         assert dep["high"] == 2
 
 
-def _paged_session(next_urls: list[str], calls: list[str]) -> MagicMock:
-    """Dependabot answers one alert per page and points at the listed links in turn."""
+class TestPageLinks:
+    """A next link supplies the page position and nothing else."""
 
-    def _get(url: str, params=None, timeout=None):
-        calls.append(url)
-        resp = MagicMock(spec=requests.Response)
-        resp.status_code = 200
-        resp.raise_for_status = MagicMock()
-        resp.headers = {}
-        page = sum("dependabot" in c for c in calls)
-        if "dependabot" in url:
-            resp.json.return_value = [{"security_advisory": {"severity": "high"}}]
-            link = next_urls[page - 1] if page <= len(next_urls) else None
-            resp.links = {"next": {"url": link}} if link else {}
-        else:
-            resp.json.return_value = []
+    URL = "https://api.github.com/repos/octocat/one-repo/dependabot/alerts"
+
+    def _read(
+        self, *next_urls: str, statuses: tuple[int, ...] = ()
+    ) -> tuple[dict, list[tuple[str, dict]]]:
+        """Serve one high alert per page; page N points at the Nth link."""
+        calls: list[tuple[str, dict]] = []
+
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
+            resp = MagicMock(spec=requests.Response)
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.headers = {}
             resp.links = {}
-        return resp
+            resp.json.return_value = []
+            if "dependabot" in url:
+                assert allow_redirects is False
+                calls.append((url, dict(params or {})))
+                n = len(calls)
+                resp.json.return_value = [{"security_advisory": {"severity": "high"}}]
+                if n <= len(statuses):
+                    resp.status_code = statuses[n - 1]
+                if n <= len(next_urls):
+                    resp.links = {"next": {"url": next_urls[n - 1]}}
+            return resp
 
-    session = MagicMock(spec=requests.Session)
-    session.get.side_effect = _get
-    return session
-
-
-class TestPaginationGuards:
-    BASE = "https://api.github.com/repos/octocat/loop-repo/dependabot/alerts"
-
-    def _dependabot(self, *next_urls: str) -> tuple[dict, list[str]]:
-        calls: list[str] = []
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = _get
         result = fetch_ghas_alerts(
-            [_make_audit("loop-repo")],
-            token="tok",
-            session=_paged_session(list(next_urls), calls),
+            [_make_audit("one-repo")], token="tok", session=session
         )
-        return result["loop-repo"]["dependabot"], [
-            c for c in calls if "dependabot" in c
-        ]
+        return result["one-repo"]["dependabot"], calls
 
-    def test_real_next_links_name_the_repository_by_number(self) -> None:
-        numbered = "https://api.github.com/repositories/42/dependabot/alerts"
-        dep, calls = self._dependabot(f"{numbered}?after=a", f"{numbered}?after=b")
+    def test_pages_are_read_at_the_original_address_with_the_original_filters(
+        self,
+    ) -> None:
+        dep, calls = self._read(
+            "https://api.github.com/repositories/42/dependabot/alerts?after=a",
+            "https://example.com/repos/other/repo/code-scanning/alerts?state=closed&per_page=1&after=b#x",
+        )
+        filters = {"state": "open", "per_page": "100"}
+        assert calls == [
+            (self.URL, filters),
+            (self.URL, {**filters, "after": "a"}),
+            (self.URL, {**filters, "after": "b"}),
+        ]
         assert dep["available"] is True
         assert dep["high"] == 3
-        assert len(calls) == 3
 
-    def test_repeated_page_stops_and_is_not_complete(self) -> None:
-        dep, calls = self._dependabot(*[f"{self.BASE}?page=2"] * 20)
+    @pytest.mark.parametrize(
+        ("next_urls", "requests_made"),
+        [
+            (["?page=1"], 1),
+            (["?page=2"] * 5, 2),
+            (["?after=a", "?after=b", "?after=a#again"], 3),
+            (["?state=open&per_page=100"], 1),
+        ],
+        ids=["back to the first page", "same page", "earlier cursor", "no position"],
+    )
+    def test_a_page_that_comes_round_again_is_not_a_complete_count(
+        self, next_urls: list[str], requests_made: int
+    ) -> None:
+        dep, calls = self._read(*[self.URL + u for u in next_urls])
+        assert dep["available"] is False
+        assert len(calls) == requests_made
+
+    def test_a_redirect_is_not_followed(self) -> None:
+        dep, calls = self._read(self.URL + "?page=2", statuses=(200, 302))
         assert dep["available"] is False
         assert len(calls) == 2
-
-    def test_next_link_to_another_numbered_repository_is_not_followed(self) -> None:
-        dep, calls = self._dependabot(
-            "https://api.github.com/repositories/42/dependabot/alerts?after=a",
-            "https://api.github.com/repositories/43/dependabot/alerts?after=b",
-        )
-        assert dep["available"] is False
-        assert len(calls) == 2
-
-    def test_next_link_to_another_alert_list_is_not_followed(self) -> None:
-        dep, calls = self._dependabot(
-            "https://api.github.com/repositories/42/code-scanning/alerts?page=2"
-        )
-        assert dep["available"] is False
-        assert len(calls) == 1
-
-    def test_next_link_to_another_host_is_not_followed(self) -> None:
-        dep, calls = self._dependabot(
-            "https://example.com/repos/octocat/loop-repo/dependabot/alerts?page=2"
-        )
-        assert dep["available"] is False
-        assert len(calls) == 1
-
-    def test_next_link_to_another_path_is_not_followed(self) -> None:
-        dep, calls = self._dependabot(
-            "https://api.github.com/repos/octocat/other/dependabot/alerts?page=2"
-        )
-        assert dep["available"] is False
-        assert len(calls) == 1
 
 
 # ---------------------------------------------------------------------------
