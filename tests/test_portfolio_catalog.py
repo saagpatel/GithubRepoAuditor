@@ -194,9 +194,8 @@ def test_catalog_entry_for_repo_defaults_automation_eligible_false():
 
 
 def test_live_catalog_archives_tribunal_reactivated_recovery_repos() -> None:
-    # The 2026-06 recovery settlement archived this one and the 2026-07-17
-    # Portfolio Tribunal ledger reactivated it; the reckoning then archived
-    # it on GitHub, so the row carries the archive contract again.
+    # Archived in 2026-06, reactivated by an operator decision on 2026-07-17, then
+    # archived on GitHub, so the row carries the archive contract again.
     # Automation stays off.
     catalog_path = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
     catalog = load_portfolio_catalog(catalog_path)
