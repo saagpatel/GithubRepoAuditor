@@ -2186,7 +2186,7 @@ def _live_catalog_with_examples(tmp_path: Path) -> Path:
     examples = {
         "example-panel": ("active", "maintain", "infrastructure"),
         "example-lamp": ("active", "maintain", "commercial"),
-        "example-site": ("manual-only", "maintain", "infrastructure"),
+        "example-site": ("manual-only", "finish", "vanity"),
         "example-smoke": ("manual-only", "maintain", "infrastructure"),
         "example-runbook": ("manual-only", "maintain", "infrastructure"),
         "example-index": ("manual-only", "maintain", "commercial"),
@@ -2222,6 +2222,7 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     repo_projects = {
         "MCPAudit": None,
         "mcp-trust": None,
+        "bridge-db": None,
         "GithubRepoAuditor": None,
         "example-panel": None,
         "operant-public": "saagpatel/operant",
@@ -2286,6 +2287,7 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     assert active == {
         "MCPAudit": "active-infra",
         "mcp-trust": "active-infra",
+        "bridge-db": "active-infra",
         "GithubRepoAuditor": "active-infra",
         "example-panel": "active-infra",
         "example-ops": "active-infra",
@@ -2308,16 +2310,16 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     assert registry_by_key["supp:example-ops"]["lifecycle_state"] == "active"
     assert registry_by_key["supp:example-ops"]["group_key"] == "operator_infra"
     coverage_by_source = {row["source"]: row for row in result.snapshot.coverage}
-    assert coverage_by_source["workspace"]["project_count"] == 15
-    assert coverage_by_source["git"]["project_count"] == 15
+    assert coverage_by_source["workspace"]["project_count"] == 16
+    assert coverage_by_source["git"]["project_count"] == 16
     assert coverage_by_source["supplementary_registry"]["project_count"] == 1
-    assert coverage_by_source["github_security"]["project_count"] == 15
-    assert coverage_by_source["github_security"]["unknown_count"] == 15
+    assert coverage_by_source["github_security"]["project_count"] == 16
+    assert coverage_by_source["github_security"]["unknown_count"] == 16
     assert coverage_by_source["github_security"]["cohort_repository_count"] == 1
     assert coverage_by_source["github_security"]["cohort_unknown_count"] == 1
     security_rollup = result.snapshot.to_dict()["rollups"]["security"]
-    assert security_rollup["unknown_count"] == 15
-    assert security_rollup["unavailable_count"] == 15
+    assert security_rollup["unknown_count"] == 16
+    assert security_rollup["unavailable_count"] == 16
     lamp = by_display_name["example-lamp"]
     assert lamp.identity.project_key == "example-lamp"
     assert lamp.identity.repo_full_name == ""
@@ -2343,7 +2345,7 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     )
 
 
-def test_live_catalog_resolves_current_eleven_repo_cohort_and_renamed_folder(
+def test_live_catalog_resolves_current_cohort_and_renamed_folder(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace"
@@ -2352,6 +2354,7 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_renamed_folder(
     expected_repositories = {
         "agent-permission-diff-bot": "saagpatel/agent-permission-diff-bot",
         "AIGCCore": "saagpatel/AIGCCore",
+        "bridge-db": "saagpatel/bridge-db",
         "GithubRepoAuditor": "saagpatel/GithubRepoAuditor",
         "mcp-trust": "saagpatel/mcp-trust",
         "MCPAudit": "saagpatel/MCPAudit",
@@ -2424,7 +2427,7 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_renamed_folder(
     for name in ("agent-permission-diff-bot", "proof-pr"):
         assert by_display_name[name].derived.attention_state == "decision-needed"
     assert derive_default_attention_cohort(
-        result.snapshot.to_dict(), expected_count=8
+        result.snapshot.to_dict(), expected_count=9
     ) == tuple(sorted(expected_repositories.values(), key=str.lower))
 
 
