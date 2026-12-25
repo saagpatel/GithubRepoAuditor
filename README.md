@@ -535,11 +535,11 @@ Common fixes:
 - Missing baseline report: run a full audit before using `--repos`, `--incremental`, or other baseline-dependent workflows.
 - Config/profile errors: fix `audit-config.yaml` syntax or choose an existing scoring profile under `config/scoring-profiles/`.
 
+There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
+
 ### A catalog that stays on this machine
 
 `config/portfolio-catalog.yaml` is public and lists public repositories only. A full catalog can stay in `config/portfolio-catalog.local.yaml`, which Git and Docker builds ignore. Name it with `--catalog config/portfolio-catalog.local.yaml`; it is used instead of the public one, so it needs the public rows too.
-
-There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
 
 ## Proof Packages
 

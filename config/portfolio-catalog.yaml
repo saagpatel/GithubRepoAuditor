@@ -131,7 +131,7 @@ repos:
     maturity_program: maintain
     target_maturity: operating
     automation_eligible: false
-    notes: "Reactivated by operator-approved 2026-07-17 Portfolio Tribunal ledger (formerly a settled portfolio-recovery exclusion). Archived on GitHub 2026-10-12."
+    notes: "Reactivated by an operator decision on 2026-07-17 (formerly a settled portfolio-recovery exclusion). Archived on GitHub 2026-10-12."
   EvolutionSandbox:
     owner: d
     lifecycle_state: archived
@@ -976,6 +976,7 @@ repos:
     review_cadence: weekly
     operating_path: finish
     maturity_program: finish
+  # --- 2026-07-04 portfolio working-set reconciliation: maintain contracts ---
   shadow-mcp:
     owner: d
     lifecycle_state: active
@@ -1002,6 +1003,7 @@ repos:
     lifecycle_state: active
     review_cadence: monthly
     operating_path: maintain
+  # --- 2026-07-04 portfolio working-set reconciliation: experiment contracts ---
   mcp-kit:
     owner: d
     lifecycle_state: active
@@ -1009,11 +1011,13 @@ repos:
     operating_path: experiment
     maturity_program: experiment
     category: infrastructure
+  # --- 2026-07-04 portfolio working-set reconciliation: archive contracts ---
   awesome-mcp-servers:
     owner: d
     lifecycle_state: archived
     review_cadence: quarterly
     operating_path: archive
+  # --- 2026-07-17: contracts for previously uncataloged KEEP repos ---
   ccusage:
     owner: d
     purpose: upstream-contribution fork of the ccusage CLI (Claude Code usage/cost

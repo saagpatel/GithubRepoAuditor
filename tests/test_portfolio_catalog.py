@@ -670,7 +670,7 @@ def test_live_catalog_migration_is_lossless_for_every_entry() -> None:
     migration: reconstruct the pre-migration catalog by mechanically inverting the
     rename on the live (migrated) file, then assert every repo and group entry
     resolves to the identical *stable path* either way. This runs against the real,
-    full catalog (179 repo entries), not a toy sample.
+    full tracked catalog, not a toy sample.
 
     `path_source` is deliberately NOT required to match: moving a value from the
     deprecated `intended_disposition` fallback to the canonical `operating_path`
