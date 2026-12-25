@@ -492,8 +492,8 @@ def derive_default_attention_cohort(
         if derived.get("attention_state") not in DEFAULT_ATTENTION_STATES:
             continue
         if project_key.startswith("supp:"):
-            # Supplementary projects such as personal-ops are real portfolio
-            # identities, but they do not have a GitHub repository to query.
+            # Supplementary projects are real portfolio identities, but they do
+            # not have a GitHub repository to query.
             continue
         if not repo_full_name:
             # Active local-only projects remain in PortfolioTruth and its

@@ -11,7 +11,7 @@ secondary natural key. A normalization function bridges the majority of
 spelling differences; a small curated override table (see
 ``config/project-registry-overrides.json``) handles the cases where even
 normalization diverges, plus supplementary entries for operator-OS projects
-the auditor does not track (e.g. ``personal-ops``).
+the auditor does not track.
 
 Every external source is optional: a missing bridge-db / Notion snapshot /
 memory dir degrades to reduced coverage rather than failing the run.
@@ -40,16 +40,11 @@ IDENTITY_ALIAS_MAP: dict[str, str] = {
     "OPERANT": "saagpatel/operant",
     "CryptForge": "saagpatel/CryptForge",
     "Fun:GamePrjs/ CryptForge": "saagpatel/CryptForge",
-    "Devil-s-Advocate": "saagpatel/devils-advocate",
-    "devils-advocate": "saagpatel/devils-advocate",
     "GithubRepoAuditor": "saagpatel/GithubRepoAuditor",
     "github-repo-auditor": "saagpatel/GithubRepoAuditor",
     "MCPAudit": "saagpatel/MCPAudit",
-    "mcpaudit-web": "saagpatel/MCPAudit",
     "Notion": "saagpatel/Notion",
     "notion_os": "saagpatel/Notion",
-    "fable-outputs": "saagpatel/fable-outputs",
-    "fable-second-sprint": "saagpatel/fable-second-sprint",
     "portfolio-mcp": "saagpatel/portfolio-mcp",
     "mcp-trust": "saagpatel/mcp-trust",
     "agent-bridge": "saagpatel/agent-bridge",
@@ -57,22 +52,16 @@ IDENTITY_ALIAS_MAP: dict[str, str] = {
     "cost-tracker": "saagpatel/cost-tracker",
     "notification-hub": "saagpatel/notification-hub",
     "portfolio-code-health": "saagpatel/portfolio-code-health",
-    "portfolio-index": "saagpatel/portfolio-index",
     "AIWorkFlow": "saagpatel/AIWorkFlow",
-    "ApplyKit": "saagpatel/ApplyKit",
     "Signal & Noise": "saagpatel/SignalAndNoise",
     "Signal---Noise": "saagpatel/SignalAndNoise",
     # 2026-07-07 Lane C identity-migration drift: genuine project dialects
-    # (operant lab/run activity, a session-scoped portfolio-index variant, the
-    # public-repo alias, an evals sub-run, and the repo-style spelling of the
-    # repo-less personal-ops). Noise (tmp dirs, prompt fragments, ephemeral run
-    # ids) is deliberately excluded and tracked as emitter hygiene.
+    # (operant lab/run activity and the public-repo alias). Noise (tmp dirs,
+    # prompt fragments, ephemeral run ids) is deliberately excluded and tracked
+    # as emitter hygiene.
     "o2-fable-runpack": "saagpatel/operant",
     "operant-public-lab-runs": "saagpatel/operant",
-    "portfolio-index-session24": "saagpatel/portfolio-index",
     "GithubRepoAuditor-public": "saagpatel/GithubRepoAuditor",
-    "evals-agent-eval": "saagpatel/evals",
-    "saagpatel/personal-ops": "supp:personal-ops",
 }
 
 BRIDGE_CANONICAL_KEY_DISAGREEMENTS: dict[str, str] = {
@@ -95,43 +84,13 @@ DEFAULT_OVERRIDES: dict[str, str] = {
     "interruptionresume": "Interruption Resume Studio",
 }
 
-# Real operator-OS projects absent from the auditor's repo registry.
-DEFAULT_SUPPLEMENTARY: list[dict] = [
-    {
-        "canonical_key": "supp:personal-ops",
-        "display_name": "personal-ops",
-        "repo_full_name": None,
-        "group_key": "operator_infra",
-        "group_label": "Operator Infrastructure",
-        "section_marker": "Supplementary Projects",
-        "section_label": "Operator OS",
-        "lifecycle_state": "active",
-        "note": (
-            "Local operator control plane (127.0.0.1:46210). Most active "
-            "project in bridge-db yet absent from auditor portfolio-truth."
-        ),
-    },
-    {
-        "canonical_key": "supp:SecondBrain",
-        "display_name": "SecondBrain",
-        "repo_full_name": None,
-        "group_key": "operator_infra",
-        "group_label": "Operator Infrastructure",
-        "section_marker": "Supplementary Projects",
-        "section_label": "Operator OS",
-        "lifecycle_state": "active",
-        "note": (
-            "4-layer knowledge vault at ~/Documents/SecondBrain "
-            "(engraph-indexed). Not a git repo; absent from auditor."
-        ),
-    },
-]
+# Real operator-OS projects absent from the auditor's repo registry. None ship
+# built in.
+DEFAULT_SUPPLEMENTARY: list[dict] = []
 
 # Memory slugs that are notes about a project, not their own project.
 # slug -> parent canonical_key (empty string = pure meta, attach to nothing).
 DEFAULT_MEMORY_META: dict[str, str] = {
-    "personal_ops_codebase": "supp:personal-ops",
-    "personal_ops_vision": "supp:personal-ops",
     "github_repo_auditor_future_arcs": "GithubRepoAuditor",
     "skill_library_port_2026-05": "",
     "skill_eval_harness_2026-05": "",
@@ -150,7 +109,6 @@ DEFAULT_NOTION_PROJECTION_ONLY_ROWS: dict[str, str] = {
     "app": "local runtime/app shell placeholder; not a portfolio-truth repo",
     "claude-code-harness": "local agent harness projection; outside repo-root truth",
     "Sandbox Local Portfolio Project": "actuation sandbox fixture row",
-    "SecondBrain": "knowledge vault under ~/Documents; not a ~/Projects repo",
     "RAG Knowledge Base": "notion planning row; not a portfolio-truth repo",
 }
 
