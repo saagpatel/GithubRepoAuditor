@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import random
+import re
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import requests
 
 from github_repo_auditor.ghas_alerts import (
     _GHAS_CACHE_PARAMS,
+    _MAX_PAGES,
+    _paginate,
     fetch_ghas_alerts,
     format_ghas_summary,
 )
@@ -33,13 +39,12 @@ def _mock_session_get(responses: dict[str, object]) -> MagicMock:
     """Return a mock session whose .get() dispatches by URL prefix."""
     session = MagicMock(spec=requests.Session)
 
-    def _get(url: str, params=None, timeout=None):
+    def _get(url: str, params=None, timeout=None, allow_redirects=True):
         for key, body in responses.items():
             if key in url:
                 resp = MagicMock(spec=requests.Response)
                 resp.status_code = 200
                 resp.json.return_value = body
-                resp.links = {}
                 resp.headers = {}
                 resp.raise_for_status = MagicMock()
                 return resp
@@ -182,29 +187,27 @@ class TestPagination:
 
         call_count = {"n": 0}
 
-        # Use a non-path token ("page2token") in the next URL so it won't
-        # accidentally match "dependabot" again on the second call.
-        page2_url = "https://api.github.com/repos/octocat/paged-repo/dependabot/alerts?cursor=page2token"
+        next_link = (
+            "<https://api.github.com/repositories/42/dependabot/alerts"
+            '?state=open&per_page=100&after=page2token>; rel="next"'
+        )
 
-        def _get(url: str, params=None, timeout=None):
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
             resp = MagicMock(spec=requests.Response)
             resp.status_code = 200
             resp.raise_for_status = MagicMock()
             call_count["n"] += 1
 
-            if "page2token" in url:
-                # Second page of dependabot alerts (followed from Link header)
+            if (params or {}).get("after") == "page2token":
+                # Second page of dependabot alerts (position from Link header)
                 resp.json.return_value = page2_alerts
-                resp.links = {}
                 resp.headers = {}
             elif "dependabot" in url:
                 # First page of dependabot alerts
                 resp.json.return_value = page1_alerts
-                resp.links = {"next": {"url": page2_url}}
-                resp.headers = {}
+                resp.headers = {"Link": next_link}
             else:
                 resp.json.return_value = []
-                resp.links = {}
                 resp.headers = {}
             return resp
 
@@ -219,6 +222,280 @@ class TestPagination:
         dep = result["paged-repo"]["dependabot"]
         assert dep["critical"] == 3
         assert dep["high"] == 2
+
+
+URL = "https://api.github.com/repos/octocat/one-repo/dependabot/alerts"
+BY_NUMBER = "https://api.github.com/repositories/42/dependabot/alerts"
+FILTERS = {"state": "open", "per_page": "100"}
+
+
+def _next(position: str, address: str = BY_NUMBER) -> str:
+    """The next entry of a Link header as GitHub writes it."""
+    return f'<{address}?state=open&per_page=100&{position}>; rel="next"'
+
+
+def _serve(*pages: tuple[str | None, object]) -> MagicMock:
+    """A session that answers request N with page N: (Link header, body)."""
+    responses = []
+    for link, body in pages:
+        resp = requests.Response()
+        resp.status_code, resp._content = 200, json.dumps(body).encode()
+        if link is not None:
+            resp.headers["Link"] = link
+        responses.append(resp)
+    session = MagicMock(spec=requests.Session)
+    session.get.side_effect = responses
+    return session
+
+
+class TestPageLinks:
+    """Complete only when the next link is exactly known on every page."""
+
+    def _stops(self, *links: str) -> None:
+        """The last link must stop the read there and keep the rows so far."""
+        served = [(link, [{"number": n}]) for n, link in enumerate(links)]
+        session, rows = _serve(*served, (None, [])), []
+        with pytest.raises(ValueError):
+            _paginate(session, URL, FILTERS, rows)
+        assert session.get.call_count == len(links)
+        assert rows == [body[0] for _, body in served]
+
+    @pytest.mark.parametrize("address", [URL, BY_NUMBER])
+    @pytest.mark.parametrize(
+        "positions", [("page=2", "page=3"), ("after=b", "after=a")]
+    )
+    def test_every_page_is_read_at_the_original_address(
+        self, address: str, positions: tuple[str, str]
+    ) -> None:
+        prev = f'<{address}?state=open&per_page=100&page=1>; rel="prev"'
+        session = _serve(
+            (_next(positions[0], address), [{"n": 1}]),
+            (f"{prev}, {_next(positions[1], address)}", [{"n": 2}]),
+            (prev, [{"n": 3}]),
+        )
+        assert _paginate(session, URL, FILTERS) == [{"n": 1}, {"n": 2}, {"n": 3}]
+        asked = [(c.args[0], c.kwargs["params"]) for c in session.get.call_args_list]
+        steps = [dict([position.split("=")]) for position in positions]
+        assert asked == [(URL, FILTERS), *[(URL, {**FILTERS, **s}) for s in steps]]
+
+    def test_a_cursor_is_passed_on_unchanged(self) -> None:
+        session = _serve((_next("after=a%2Bb%2F%3D%3D"), []), (None, []))
+        _paginate(session, URL, FILTERS)
+        assert session.get.call_args.kwargs["params"]["after"] == "a+b/=="
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            f"{_next('after=a')}, {_next('after=b')}",
+            f"{_next('after=a')}, {_next('after=a')}",
+            f"{_next('per_page=100')}, {_next('state=open')}",
+            f'<{URL}?state=open&per_page=100>; rel="next", ' * 2
+            + f'<{URL}?page=1>; rel="prev"',
+        ],
+        ids=["two cursors", "same cursor twice", "bad twice", "no position twice"],
+    )
+    def test_two_next_targets_stop_the_read(self, link: str) -> None:
+        self._stops(link)
+
+    @pytest.mark.parametrize(
+        "position",
+        [
+            "after=b&page=",
+            "page=2&page=",
+            "page=2&page=3",
+            "page=2&after=a",
+            "after=",
+            "after=%20",
+            "after",
+            "page=2&",
+            "after=%ff",
+            "page=2&before=a",
+            "page=2&state=open",
+            "page=2&state=closed",
+            "page=2&sort=created",
+            "per_page=100",
+        ],
+    )
+    def test_anything_but_one_position_stops_the_read(self, position: str) -> None:
+        self._stops(_next(position))
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            f"{URL}?state=closed&per_page=100&page=2",
+            f"{URL}?state=open&page=2",
+            f"{URL}?page=2",
+            URL,
+            f"{URL}?state=open&per_page=100&after=a#x",
+            f"{URL}/?state=open&per_page=100&page=2",
+            "/repos/octocat/one-repo/dependabot/alerts?state=open&per_page=100&page=2",
+            *(
+                address + "?state=open&per_page=100&page=2"
+                for address in (
+                    URL.replace("api.github.com", "example.com"),
+                    URL.replace("https", "http"),
+                    URL.replace("one-repo", "other"),
+                    URL.replace("dependabot", "code-scanning"),
+                    BY_NUMBER.replace("dependabot", "code-scanning"),
+                    BY_NUMBER.replace("42", "x"),
+                )
+            ),
+        ],
+    )
+    def test_a_link_to_another_list_stops_the_read(self, target: str) -> None:
+        self._stops(f'<{target}>; rel="next"')
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "",
+            "next",
+            '<>; rel="next"',
+            _next("page=2").replace('"next"', "next"),
+            _next("page=2").replace("rel=", "Rel="),
+            _next("page=2").replace("rel=", "rel*="),
+            _next("page=2").replace('"next"', '"next last"'),
+            _next("page=2").replace('"next"', '"last,next"'),
+            _next("page=2").replace("; ", "; title=a; "),
+            _next("page=2") + ",",
+            _next("page=2") + "; x=1",
+            _next("after=\u00e9"),
+            f'<{URL}?page=1>; rel="prev", <{URL}?page=2; rel="next"',
+        ],
+    )
+    def test_a_header_that_cannot_be_read_stops_the_read(self, link: str) -> None:
+        self._stops(link)
+
+    @pytest.mark.parametrize(
+        "positions",
+        [
+            ("page=1",),
+            ("page=3",),
+            ("page=two",),
+            ("page=02",),
+            ("page=2", "page=2"),
+            ("page=2", "page=4"),
+            ("after=a", "after=a"),
+            ("after=a", "after=b", "after=a"),
+            ("page=2", "after=a"),
+            ("after=a", "page=3"),
+        ],
+    )
+    def test_pages_out_of_order_stop_the_read(self, positions: tuple[str, ...]) -> None:
+        self._stops(*map(_next, positions))
+
+    def test_the_page_limit_stops_the_read(self) -> None:
+        self._stops(*[_next(f"after=c{n}") for n in range(_MAX_PAGES)])
+
+    def test_the_limit_itself_can_still_be_complete(self) -> None:
+        pages = [(_next(f"page={n}"), [{}]) for n in range(2, _MAX_PAGES + 1)]
+        assert len(_paginate(_serve(*pages, (None, [{}])), URL, FILTERS)) == _MAX_PAGES
+
+    @pytest.mark.parametrize("body", [None, {}, "text", [{"n": 2}, None]])
+    def test_a_body_that_is_no_alert_list_stops_the_read(self, body: object) -> None:
+        rows: list[dict] = []
+        with pytest.raises(ValueError):
+            _paginate(
+                _serve((_next("page=2"), [{"n": 1}]), (None, body)), URL, FILTERS, rows
+            )
+        assert rows == ([{"n": 1}, {"n": 2}] if isinstance(body, list) else [{"n": 1}])
+
+    @pytest.mark.parametrize("status", [206, 301, 302, 404, 500])
+    def test_a_redirect_or_error_stops_the_read(self, status: int) -> None:
+        session = _serve((_next("page=2"), [{"n": 1}]), (None, []))
+        real = list(session.get.side_effect)
+        real[1].status_code = status
+        session.get.side_effect = real
+        rows: list[dict] = []
+        with pytest.raises((ValueError, requests.HTTPError)):
+            _paginate(session, URL, FILTERS, rows)
+        assert rows == [{"n": 1}]
+        assert session.get.call_args.kwargs["allow_redirects"] is False
+
+    def test_an_unreadable_link_makes_every_count_unavailable(self) -> None:
+        link = f"{_next('after=a')}, {_next('after=b')}"
+        session = _serve(*[(link, [])] * 3)
+        data = fetch_ghas_alerts([_make_audit("r")], token="tok", session=session)
+        assert not any(kind["available"] for kind in data["r"].values())
+
+
+class TestRandomPageChains:
+    """Random chains: complete is allowed only when every page was read."""
+
+    SEED, CHAINS = 439, 5_000
+    ODD = (
+        lambda link: "",
+        lambda link: f"{link}, {link.replace('100&', '100&x')}",
+        lambda link: f"{link}, {link}",
+        lambda link: link.replace('"', ""),
+        lambda link: link.replace("rel=", "REL="),
+        lambda link: link.replace('"next"', '"next prev"'),
+        lambda link: link.replace(">", "&page=>"),
+        lambda link: link.replace(">", "&after=>"),
+        lambda link: link.replace(">", "&page=9>"),
+        lambda link: link.replace(">", "&q=1>"),
+        lambda link: link.replace(">", "#x>"),
+        lambda link: link.replace(">", ""),
+        lambda link: link.replace("open", "closed"),
+        lambda link: link.replace("api.", "www."),
+        lambda link: link.replace("dependabot", "other"),
+        lambda link: re.sub("(page|after)=[^&>]*>", ">", link),
+        lambda link: re.sub("(page|after)=[^&>]*>", r"\\1=>", link),
+    )
+
+    def test_complete_means_every_page_was_read(self) -> None:
+        rng = random.Random(self.SEED)
+        complete = stopped = 0
+        for _ in range(self.CHAINS):
+            size = rng.randint(1, 6)
+            numbered = rng.random() < 0.5
+            names = [str(n + 1) if numbered else f"c{n}" for n in range(size)]
+            kind = "page" if numbered else "after"
+            following = [n + 1 for n in range(size)]
+            clean = True
+            if rng.random() < 0.3:
+                n = rng.randrange(size)
+                # A cursor that skips a page looks like any other, so none does here.
+                following[n] = rng.randrange(size if numbered else n + 1)
+                clean = following[n] == n + 1
+            links: list[str | None] = []
+            for n in range(size):
+                if following[n] == size:
+                    links.append(rng.choice([None, f'<{URL}?page=1>; rel="prev"']))
+                    continue
+                address = rng.choice([URL, BY_NUMBER])
+                link = _next(f"{kind}={names[following[n]]}", address)
+                if rng.random() < 0.1:
+                    link, clean = rng.choice(self.ODD)(link), False
+                if rng.random() < 0.3:
+                    other = f'<{URL}?page=1>; rel="{rng.choice(["prev", "last"])}"'
+                    link = ", ".join(rng.sample([link, other], 2))
+                links.append(link)
+            read: list[int] = []
+
+            def _get(url: str, params: dict, **_: object) -> requests.Response:
+                assert url == URL
+                assert {k: params[k] for k in FILTERS} == FILTERS
+                n = names.index(params[kind]) if kind in params else 0
+                read.append(n)
+                return SimpleNamespace(
+                    status_code=200,
+                    raise_for_status=lambda: None,
+                    json=lambda: [{"n": n}],
+                    headers={} if links[n] is None else {"Link": links[n]},
+                )
+
+            session, rows = SimpleNamespace(get=_get), []
+            try:
+                _paginate(session, URL, FILTERS, rows)
+            except ValueError:
+                stopped += 1
+                assert not clean
+            else:
+                complete += 1
+                assert read == list(range(size)), links
+            assert rows == [{"n": n} for n in read]
+        assert min(complete, stopped) > self.CHAINS // 4
 
 
 # ---------------------------------------------------------------------------

@@ -23,13 +23,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from collections import defaultdict
+from urllib.parse import parse_qsl
 
 import requests
 
 from github_repo_auditor.cache import ResponseCache
-from github_repo_auditor.http_link_header import next_link_from_header
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ logger = logging.getLogger(__name__)
 GITHUB_API_BASE_URL = os.environ.get("GITHUB_API_BASE_URL", "https://api.github.com")
 
 # Sentinel params used to namespace GHAS cache entries separately from GitHub API
-_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts", "__count_contract": "2"}
+_GHAS_CACHE_PARAMS = {"__source": "ghas-alerts", "__count_contract": "3"}
 
 # 403 / 404 / 410 → GHAS not enabled for this repo (expected, not an error)
 _EXPECTED_UNAVAILABLE_STATUSES = {403, 404, 410}
@@ -57,45 +58,72 @@ _CODE_SCANNING_BUCKET: dict[str, str] = {
 }
 
 
-def _paginate(
-    session: requests.Session,
-    url: str,
-    params: dict | None = None,
-) -> list[dict]:
-    """Follow Link-header pagination, collecting all results.
+# One entry of a Link header, exactly as GitHub writes it.
+_LINK = r'<([^<>\s#]+)>; rel="(next|prev|first|last)"'
+_MAX_PAGES = 100
 
-    Respects Retry-After on 429 via the session's HTTPAdapter Retry config.
-    Fails soft: on non-2xx (after retries) raises HTTPError to the caller.
+
+def _next_position(header: str | None, url: str, params: dict) -> dict[str, str]:
+    """Return the ``page`` or ``after`` to ask for next; empty on the last page.
+
+    The next link must be this request plus that one position; GitHub may write
+    the repository in it as a number. Anything else raises ValueError.
     """
-    results: list[dict] = []
-    next_url: str | None = url
-    current_params = dict(params or {})
+    if header is None:
+        return {}
+    if not (header.isascii() and re.fullmatch(f"{_LINK}(, {_LINK})*", header)):
+        raise ValueError("Link header cannot be read")
+    targets = [target for target, rel in re.findall(_LINK, header) if rel == "next"]
+    if not targets:
+        return {}
+    address, _, query = targets[0].partition("?")
+    address = re.sub(r"/repositories/[0-9]+/", "/repositories/0/", address)
+    numbered = re.sub(r"/repos/[^/]+/[^/]+/", "/repositories/0/", url)
+    pairs = parse_qsl(query, True, True, errors="strict")
+    added = [(k, v) for k, v in pairs if k in ("page", "after") and v.strip()]
+    expected = sorted([*params.items(), *added])
+    if (len(targets), len(added)) != (1, 1) or address not in (url, numbered):
+        raise ValueError("Next link does not name one position in this list")
+    if sorted(pairs) != expected:
+        raise ValueError("Next link changes the request")
+    return dict(added)
 
-    while next_url:
-        resp = session.get(next_url, params=current_params, timeout=30)
+
+def _paginate(
+    session: requests.Session, url: str, params: dict, rows: list[dict] | None = None
+) -> list[dict]:
+    """Read every page of an alert list, or raise.
+
+    Pass ``rows`` to keep what was read before a failure. Every page is asked for
+    at ``url``; a next link supplies only the position.
+    """
+    rows = [] if rows is None else rows
+    position: dict[str, str] = {}
+    seen: set[str] = set()
+    for number in range(1, _MAX_PAGES + 1):
+        query = {**params, **position}
+        resp = session.get(url, params=query, timeout=30, allow_redirects=False)
         resp.raise_for_status()
         if resp.status_code != 200:
-            raise ValueError(
-                f"Expected a complete HTTP 200 response, got {resp.status_code}"
-            )
+            raise ValueError(f"Expected HTTP 200, got {resp.status_code}")
         page = resp.json()
-        if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+        if not isinstance(page, list):
+            raise ValueError("Expected a list of alerts")
+        rows.extend(row for row in page if isinstance(row, dict))
+        if not all(isinstance(row, dict) for row in page):
             raise ValueError("Expected a list of alert objects")
-        results.extend(page)
-
-        # After first page, params are baked into the next URL from Link header
-        current_params = {}
-
-        # Parse Link header for rel="next"
-        next_url = None
-        next_link = resp.links.get("next", {}).get("url")
-        if next_link:
-            next_url = next_link
-        else:
-            link_header = resp.headers.get("Link", "")
-            next_url = next_link_from_header(link_header)
-
-    return results
+        following = _next_position(resp.headers.get("Link"), url, params)
+        if not following:
+            return rows
+        if (
+            following.get("page", str(number + 1)) != str(number + 1)
+            or following.keys() != (position or following).keys()
+            or not seen.isdisjoint(following.values())
+        ):
+            raise ValueError("Next link does not lead to the next page")
+        seen.update(following.values())
+        position = following
+    raise ValueError("More pages than this reader follows")
 
 
 def _make_session(
