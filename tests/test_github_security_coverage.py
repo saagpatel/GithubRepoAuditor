@@ -31,6 +31,7 @@ from github_repo_auditor.github_security_coverage import (
     write_security_coverage_receipt,
 )
 from github_repo_auditor.portfolio_truth_reconcile import _select_security_entry
+from github_repo_auditor.security_provider_validation import validate_security_provider
 from github_repo_auditor.portfolio_truth_status import (
     load_security_coverage_by_full_name,
 )
@@ -1421,6 +1422,145 @@ def test_malformed_provider_payload_has_exact_fail_closed_reason_code() -> None:
     assert provider["reason_code"] == outcome["reason_code"]
     assert provider["completed"] is False
     assert provider["zero_findings"] is None
+
+
+def _dependabot(number: object, severity: str) -> dict[str, Any]:
+    return {"number": number, "security_advisory": {"severity": severity}}
+
+
+def _one_repository(*responses: _Response, prior: dict | None = None) -> dict[str, Any]:
+    """The providers of a single repository, after a round trip through the loader."""
+    session = _Session([*responses, _remote_graphql_response(1)])
+    receipt = _collect(session=session, cohort_count=1, prior=prior)
+    loaded = validate_security_coverage_receipt(
+        receipt, expected_cohort_count=1, now=NOW
+    )
+    kept = loaded.entries_by_full_name["owner/repo-00"]["providers"]
+    assert kept == _providers(receipt)
+    return receipt
+
+
+def _providers(receipt: dict[str, Any]) -> dict[str, Any]:
+    return receipt["repositories"]["owner/repo-00"]["providers"]
+
+
+def test_receipt_names_each_blocking_alert_by_number_and_severity_only() -> None:
+    receipt = _one_repository(
+        _Response(
+            200,
+            [
+                _dependabot(9, "high"),
+                _dependabot(8, "medium"),
+                _dependabot(3, "critical"),
+            ],
+        ),
+        _Response(
+            200,
+            [
+                {"number": 5, "rule": {"severity": "error"}},
+                {"number": 6, "rule": {"severity": "warning"}},
+            ],
+        ),
+        _Response(200, [{"number": 2, "secret": "made-up", "secret_type": "x"}]),
+    )
+
+    assert {name: p["open_alerts"] for name, p in _providers(receipt).items()} == {
+        "dependabot": [
+            {"number": 3, "severity": "critical"},
+            {"number": 9, "severity": "high"},
+        ],
+        "code_scanning": [{"number": 5, "severity": "high"}],
+        "secret_scanning": [{"number": 2, "severity": "open"}],
+    }
+    assert "made-up" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("numbers", [(None, 4), ("4", 5), (True, 5), (4, 4), (0, 1)])
+def test_alert_without_a_number_of_its_own_counts_but_leaves_the_list_unknown(
+    numbers: tuple,
+) -> None:
+    page = [_dependabot(number, "high") for number in numbers]
+    receipt = _one_repository(_Response(200, page), _Response(), _Response())
+
+    dependabot = _providers(receipt)["dependabot"]
+    assert dependabot["counts"]["high"] == 2
+    assert "open_alerts" not in dependabot
+
+
+def test_receipt_from_before_the_list_is_read_in_full_once() -> None:
+    page = [_dependabot(4, "high")]
+    tagged = {"ETag": '"stable"'}
+    first = _one_repository(
+        _Response(200, page, headers=tagged), _Response(), _Response()
+    )
+    older = deepcopy(first)
+    _providers(older)["dependabot"].pop("open_alerts")
+    session = _Session(
+        [
+            _Response(200, page, headers=tagged),
+            _Response(),
+            _Response(),
+            _remote_graphql_response(1),
+        ]
+    )
+    again = _collect(session=session, cohort_count=1, prior=older)
+    assert not session.calls[0][1]["headers"]
+    assert _providers(again) == _providers(first)
+
+    session = _Session(
+        [
+            _Response(304, headers=tagged),
+            _Response(),
+            _Response(),
+            _remote_graphql_response(1),
+        ]
+    )
+    unchanged = _collect(session=session, cohort_count=1, prior=first)
+    assert session.calls[0][1]["headers"] == {"If-None-Match": '"stable"'}
+    assert _providers(unchanged)["dependabot"]["open_alerts"] == [
+        {"number": 4, "severity": "high"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        [],
+        [{"number": 4, "severity": "critical"}],
+        [{"number": 4, "severity": "high"}, {"number": 5, "severity": "high"}],
+        [{"number": 4, "severity": "high", "title": "x"}],
+        [{"number": 4.0, "severity": "high"}],
+        {"number": 4, "severity": "high"},
+        None,
+    ],
+)
+def test_a_list_of_alerts_that_the_counts_contradict_is_refused(listed: object) -> None:
+    provider = _provider_result(
+        "dependabot",
+        state="observed",
+        observed_at=NOW.isoformat(),
+        http_status=200,
+        pagination_complete=True,
+        counts={"critical": 0, "high": 1, "medium": 0, "low": 0},
+        open_alerts=[{"number": 4, "severity": "high"}],
+    )
+    assert validate_normalized_security_provider("dependabot", provider) == provider
+    validate_security_provider("dependabot", provider)
+    for check, error in (
+        (validate_normalized_security_provider, SecurityCoverageError),
+        (validate_security_provider, ValueError),
+    ):
+        with pytest.raises(error):
+            check("dependabot", provider | {"open_alerts": listed})
+
+
+def test_a_check_that_saw_nothing_cannot_list_alerts() -> None:
+    provider = _provider_result(
+        "dependabot", state="stale", **NORMALIZED_PROVIDER_STATE_FIXTURES["stale"]
+    )
+    for check in (validate_normalized_security_provider, validate_security_provider):
+        with pytest.raises(ValueError):
+            check("dependabot", provider | {"open_alerts": []})
 
 
 def test_conditional_304_reuses_only_valid_prior_counts() -> None:

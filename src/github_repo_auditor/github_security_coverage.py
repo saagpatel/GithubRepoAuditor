@@ -1,6 +1,7 @@
 """Bounded, receipt-backed GitHub security coverage collection.
 
-The receipt is intentionally count-only.  It records enough provenance to make
+The receipt holds counts, and the GitHub number and severity of each open alert that
+blocks (critical, high, or a leaked secret).  It records enough provenance to make
 PortfolioTruth coverage claims auditable without persisting credentials, raw
 alerts, or secret-scanning payloads.
 """
@@ -215,6 +216,12 @@ _ENDPOINTS = {
 _COUNT_KEYS = {
     "dependabot": ("critical", "high", "medium", "low"),
     "code_scanning": ("critical", "high", "warning", "note"),
+    "secret_scanning": ("open",),
+}
+# The severities whose alerts are listed one by one in ``open_alerts``.
+_BLOCKING_SEVERITIES = {
+    "dependabot": ("critical", "high"),
+    "code_scanning": ("critical", "high"),
     "secret_scanning": ("open",),
 }
 _CODE_SCANNING_BUCKET = {
@@ -745,6 +752,32 @@ def _validate_normalized_remote_repository(value: dict[str, Any]) -> None:
         )
 
 
+def validate_open_alerts(provider: str, value: Any, counts: Any) -> None:
+    """Refuse a list of alerts that does not say exactly what the counts say."""
+    severities = _BLOCKING_SEVERITIES[provider]
+    if not isinstance(value, list) or not isinstance(counts, dict):
+        raise SecurityCoverageError(f"{provider}.open_alerts needs an observed result")
+    numbers: list[int] = []
+    found = {severity: 0 for severity in severities}
+    for alert in value:
+        if (
+            not isinstance(alert, dict)
+            or set(alert) != {"number", "severity"}
+            or type(alert["number"]) is not int
+            or alert["number"] < 1
+            or alert["severity"] not in severities
+        ):
+            raise SecurityCoverageError(f"{provider}.open_alerts entry is invalid")
+        numbers.append(alert["number"])
+        found[alert["severity"]] += 1
+    if numbers != sorted(set(numbers)):
+        raise SecurityCoverageError(
+            f"{provider}.open_alerts must name each alert once, in order"
+        )
+    if any(found[severity] != counts.get(severity) for severity in severities):
+        raise SecurityCoverageError(f"{provider}.open_alerts do not match the counts")
+
+
 def _provider_result(
     provider: str,
     *,
@@ -759,6 +792,7 @@ def _provider_result(
     conditional_request: bool = False,
     conditional_result: str = "not_used",
     http_classification: str | None = None,
+    open_alerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if state not in PROVIDER_STATES:
         raise SecurityCoverageError(f"invalid provider state: {state}")
@@ -792,6 +826,8 @@ def _provider_result(
         ),
         "counts": counts if state == "observed" else None,
     }
+    if open_alerts is not None:
+        result["open_alerts"] = open_alerts
     validate_normalized_security_provider(provider, result)
     return result
 
@@ -830,7 +866,9 @@ def validate_normalized_security_provider(
         raise SecurityCoverageError(
             f"{provider} normalized result is missing fields: {missing}"
         )
-    unexpected = sorted(value.keys() - required)
+    # Receipts from before the alerts were listed have no ``open_alerts``. Its absence
+    # means "not known", never "none".
+    unexpected = sorted(value.keys() - required - {"open_alerts"})
     if unexpected:
         raise SecurityCoverageError(
             f"{provider} normalized result has unexpected fields: {unexpected}"
@@ -1032,6 +1070,8 @@ def validate_normalized_security_provider(
             )
 
     counts = value.get("counts")
+    if "open_alerts" in value:
+        validate_open_alerts(provider, value["open_alerts"], counts)
     if state == "observed":
         if (
             not isinstance(counts, dict)
@@ -1105,8 +1145,14 @@ def _classify_failure(provider: str, response: requests.Response) -> tuple[str, 
     return "malformed", f"unexpected_http_{status}"
 
 
-def _accumulate(provider: str, counts: dict[str, int], alerts: list[Any]) -> bool:
+def _accumulate(
+    provider: str,
+    counts: dict[str, int],
+    alerts: list[Any],
+    listed: list[dict[str, Any]],
+) -> bool:
     for alert in alerts:
+        bucket = None
         if not isinstance(alert, dict):
             return False
         if provider == "dependabot":
@@ -1115,19 +1161,36 @@ def _accumulate(provider: str, counts: dict[str, int], alerts: list[Any]) -> boo
             severity = _text(
                 advisory.get("severity") or vulnerability.get("severity")
             ).lower()
-            if severity in counts:
-                counts[severity] += 1
+            bucket = severity if severity in counts else None
         elif provider == "code_scanning":
             rule = _mapping(alert.get("rule"))
             severity = _text(
                 rule.get("security_severity_level") or rule.get("severity")
             ).lower()
             bucket = _CODE_SCANNING_BUCKET.get(severity)
-            if bucket:
-                counts[bucket] += 1
         else:
-            counts["open"] += 1
+            bucket = "open"
+        if bucket:
+            counts[bucket] += 1
+        if bucket in _BLOCKING_SEVERITIES[provider]:
+            listed.append({"number": alert.get("number"), "severity": bucket})
     return True
+
+
+def _known_alerts(
+    provider: str, listed: Any, counts: Any
+) -> list[dict[str, Any]] | None:
+    """The alerts, or None when the list does not say exactly what the counts say."""
+    try:
+        validate_open_alerts(provider, listed, counts)
+    except SecurityCoverageError:
+        return None
+    return listed
+
+
+def _alert_order(alert: dict[str, Any]) -> int:
+    number = alert["number"]
+    return number if type(number) is int else 0
 
 
 def _prior_provider(
@@ -1414,10 +1477,13 @@ def _fetch_provider(
     next_url: str | None = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
     params: dict[str, str] = {"state": "open", "per_page": "100"}
     headers: dict[str, str] = {}
-    prior_etag = _text(prior.get("etag"))
+    # "Not modified" would only repeat what the prior receipt knows, so a receipt
+    # that does not list its alerts is read in full once.
+    prior_etag = _text(prior.get("etag")) if "open_alerts" in prior else ""
     if prior_etag:
         headers["If-None-Match"] = prior_etag
     counts = _empty_counts(provider)
+    listed: list[dict[str, Any]] = []
     first_response = True
     etag = last_modified = None
 
@@ -1497,6 +1563,7 @@ def _fetch_provider(
                     },
                     conditional_request=True,
                     conditional_result="not_modified",
+                    open_alerts=prior.get("open_alerts"),
                 ),
                 reserve_reached,
             )
@@ -1526,7 +1593,9 @@ def _fetch_provider(
             page = response.json()
         except ValueError:
             page = None
-        if not isinstance(page, list) or not _accumulate(provider, counts, page):
+        if not isinstance(page, list) or not _accumulate(
+            provider, counts, page, listed
+        ):
             return (
                 _provider_result(
                     provider,
@@ -1571,6 +1640,7 @@ def _fetch_provider(
         counts=counts,
         conditional_request=bool(prior_etag),
         conditional_result="modified" if prior_etag else "not_used",
+        open_alerts=_known_alerts(provider, sorted(listed, key=_alert_order), counts),
     )
     return result, budget.stop_reason == "quota_reserve"
 
@@ -2386,6 +2456,8 @@ def _validate_provider(
         "zero_findings": raw_zero_findings if normalized_completed else None,
         "counts": counts,
     }
+    if state == "observed" and "open_alerts" in data:
+        normalized["open_alerts"] = data["open_alerts"]
     return validate_normalized_security_provider(
         provider,
         normalized,
