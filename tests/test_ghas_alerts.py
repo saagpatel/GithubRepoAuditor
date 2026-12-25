@@ -537,6 +537,18 @@ class TestFormatGhasSummary:
         assert "13 critical" in msg  # 8+5
         assert "foo" in msg  # top exposed repo
 
+    def test_unread_repos_are_named_not_counted_as_zero(self) -> None:
+        read, unread = {"available": True}, {"available": False}
+        kinds = ("dependabot", "code_scanning", "secret_scanning")
+        msg = format_ghas_summary(
+            {"a": dict.fromkeys(kinds, unread), "b": dict.fromkeys(kinds, read)}
+        )
+        assert "Not read: Dependabot in 1 repos" in msg
+        msg = format_ghas_summary({"a": dict.fromkeys(kinds, unread)})
+        assert "0 open" not in msg
+        msg = format_ghas_summary({"b": dict.fromkeys(kinds, read)})
+        assert "Not read" not in msg
+
     def test_top_repos_sorted_by_critical_desc(self) -> None:
         alerts = {
             "low-risk": {

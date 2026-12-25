@@ -1336,8 +1336,7 @@ def _write_report_outputs(
         )
         # Enrich each repo entry with per-alert detail for security-burndown.
         # fetch_dependabot_details paginates the same endpoint as fetch_ghas_alerts
-        # but lives in a separate module to keep ghas_alerts.py byte-identical to
-        # main (editing it triggers ruff-format reflows that CodeQL flags).
+        # but lives in a separate module, away from that file's log calls.
         dep_details = fetch_dependabot_details(
             report_data.get("audits", []),
             token=ghas_token,

@@ -2,8 +2,8 @@
 
 Fetches the same open-alert stream that fetch_ghas_alerts uses for counts, but
 extracts per-alert detail fields needed by the security burndown.  Lives in a
-separate module so ghas_alerts.py (a token-session file) stays byte-for-byte
-unchanged and doesn't trigger CodeQL clear-text-logging checks.
+separate module so detail fields never pass through ghas_alerts.py (a
+token-session file) and its log calls.
 
 CodeQL-avoidance contract (enforced in every except handler):
   - No interpolated values in log calls — no owner, repo, exc, status, or

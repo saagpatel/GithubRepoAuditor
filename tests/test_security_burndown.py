@@ -950,7 +950,7 @@ class TestUnreadRepos:
             {"renamed": {"dependabot_details": details["renamed"]}}
         )
         assert report.unread_repos == ("renamed",)
-        assert report.to_dict()["complete"] is False
+        assert report.to_dict()["repos_checked"] == 0
         md = render_burndown_markdown(report)
         assert "Incomplete" in md and "renamed" in md
         assert "clear" not in md
@@ -966,13 +966,39 @@ class TestUnreadRepos:
         (written,) = tmp_path.glob("security-burndown-*.md")
         assert "Incomplete" in written.read_text(encoding="utf-8")
 
-    def test_empty_list_beside_unavailable_counts_is_unread(self) -> None:
-        old = {"dependabot": {"available": False}, "dependabot_details": []}
-        read = {"dependabot": {"available": True}, "dependabot_details": []}
-        report = build_security_burndown({"old": old, "read": read})
-        assert report.unread_repos == ("old",)
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            {"dependabot": {"available": False}, "dependabot_details": []},
+            {
+                "dependabot": {"available": True, "critical": 3},
+                "dependabot_details": [],
+            },
+            {"dependabot_details": [{"scope": "runtime", "severity": "severe"}]},
+            {"dependabot": {"available": True, "critical": 3}},
+            None,
+        ],
+        ids=["no counts", "counted but not listed", "odd severity", "no list", "null"],
+    )
+    def test_a_gap_beside_a_clean_repo_is_never_clear(self, entry: object) -> None:
+        clean = {"dependabot": {"available": True}, "dependabot_details": []}
+        report = build_security_burndown({"gap": entry, "clean": clean})
+        assert (report.unread_repos, report.repos_checked) == (("gap",), 1)
+        assert "clear" not in render_burndown_markdown(report)
+
+    def test_a_partly_read_repo_still_lists_what_was_found(self) -> None:
+        found = {
+            "package": "axios",
+            "scope": "runtime",
+            "severity": "high",
+            "first_patched_version": "1.6.0",
+        }
+        report = build_security_burndown(
+            {"r": {"dependabot": {"available": False}, "dependabot_details": [found]}}
+        )
+        md = render_burndown_markdown(report)
+        assert "Incomplete" in md and "axios" in md
 
     def test_all_repos_read_and_empty_is_clear(self) -> None:
         report = build_security_burndown({"r": {"dependabot_details": []}})
-        assert report.to_dict()["complete"] is True
-        assert "clear" in render_burndown_markdown(report)
+        assert "clear (1 repo(s) checked)" in render_burndown_markdown(report)
