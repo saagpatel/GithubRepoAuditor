@@ -689,11 +689,12 @@ def test_a_promoted_project_owns_its_notion_row_under_the_shipped_config(
     assert bound == {name: f"page-{name}" for name in promoted}
     # The entries themselves: one of these names leads to its own project and to no
     # other, and no other name leads to it. A new shorthand for one needs a change here.
-    own = {normalize(name) for name in promoted}
-    entries = (*overrides.items(), *aliases.items())
-    assert [
-        raw for raw, to in entries if (normalize(raw) in own) != (to in promoted)
-    ] == []
+    own = {normalize(name): name for name in promoted}
+    for raw, to in (*overrides.items(), *aliases.items()):
+        if normalize(raw) in own:
+            assert to == own[normalize(raw)], raw
+        else:
+            assert to not in promoted, raw
 
 
 def test_retired_bridge_store_is_not_read_by_default(tmp_path: Path) -> None:
