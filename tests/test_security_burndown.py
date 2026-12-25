@@ -125,7 +125,7 @@ class TestFetchDependabotDetails:
         assert d["manifest_path"] == "frontend/package.json"
 
     def test_missing_fields_return_none_not_keyerror(self) -> None:
-        """Completely bare alert dict — no KeyError, all detail fields are None."""
+        """Completely bare alert dict — no KeyError, nothing is known."""
         session = _mock_session_dep([{}])
         result, incomplete = _read_details(
             [_make_audit("bare-repo")], token="tok", session=session
@@ -135,18 +135,18 @@ class TestFetchDependabotDetails:
         assert d["ecosystem"] is None
         assert d["scope"] is None
         assert d["ghsa_id"] is None
-        assert d["first_patched_version"] is None
+        assert "first_patched_version" not in d
         assert d["severity"] is None
 
-    def test_no_first_patched_version_gives_none(self) -> None:
-        """Alert without first_patched_version → detail.first_patched_version is None."""
+    def test_no_word_on_a_fix_is_kept_apart_from_no_fix(self) -> None:
+        """Alert without first_patched_version → the detail has no such key."""
         alert = _make_dep_alert()
         del alert["security_vulnerability"]["first_patched_version"]
         session = _mock_session_dep([alert])
         result, incomplete = _read_details(
             [_make_audit("repo")], token="tok", session=session
         )
-        assert result["repo"][0]["first_patched_version"] is None
+        assert "first_patched_version" not in result["repo"][0]
 
     def test_severity_fallback_to_vulnerability_field(self) -> None:
         """When security_advisory.severity absent, falls back to security_vulnerability.severity."""
@@ -1039,11 +1039,6 @@ class TestUnreadRepos:
         assert report.unread_repos == ("a?", "z")
         assert render_burndown_markdown(report).encode("utf-8")
 
-    @pytest.mark.parametrize("key", ["medium", "low"])
-    def test_older_file_with_fewer_minor_rows_is_incomplete(self, key: str) -> None:
-        entry = {"dependabot": _counts(**{key: 1}), "dependabot_details": []}
-        assert build_security_burndown({"r": entry}).unread_repos == ("r",)
-
     def test_open_alert_without_a_fix_is_named_and_never_clear(self) -> None:
         row = {
             "scope": "runtime",
@@ -1075,17 +1070,36 @@ class TestUnreadRepos:
         }
         assert build_security_burndown({"r": entry}).unread_repos == ("r",)
 
-    def test_older_file_with_a_null_fix_is_not_clear(self) -> None:
+    @pytest.mark.parametrize("fix", [None, "2"])
+    def test_older_file_is_never_checked_in_full(self, fix: str | None) -> None:
         row = {
-            "package": "axios",
+            "ghsa_id": "GHSA-1",
+            "scope": "runtime",
+            "severity": "critical",
+            "first_patched_version": fix,
+        }
+        old = {"dependabot": _counts(critical=1), "dependabot_details": [row]}
+        empty = {"dependabot": _counts(), "dependabot_details": []}
+        report = build_security_burndown({"a": old, "b": empty})
+        assert (report.repos_checked, report.unread_repos) == (0, ("a", "b"))
+        assert [e.ghsa_id for e in report.entries] == (["GHSA-1"] if fix else [])
+        assert report.unfixed_alerts == 0  # null could mean unknown there
+
+    def test_alert_without_a_fix_counts_in_a_partly_read_repo(self) -> None:
+        none = {
             "scope": "runtime",
             "severity": "critical",
             "first_patched_version": None,
         }
-        old = {"dependabot": _counts(critical=1), "dependabot_details": [row]}
-        assert build_security_burndown({"r": old}).unread_repos == ("r",)
-        new = {**old, "dependabot_details_complete": True}
-        assert build_security_burndown({"r": new}).unread_repos == ()
+        unknown = {"scope": "runtime", "severity": "critical"}
+        entry = {
+            "dependabot": _counts(),
+            "dependabot_details": [none, unknown],
+            "dependabot_details_complete": False,
+        }
+        report = build_security_burndown({"r": entry})
+        assert report.unread_repos == ("r",)
+        assert (report.unfixed_alerts, report.unfixed_repos) == (1, ("r",))
 
     @pytest.mark.parametrize("severity", ["low", "medium"])
     def test_minor_alert_without_word_on_a_fix_is_no_gap(self, severity: str) -> None:
@@ -1226,8 +1240,10 @@ class TestUnreadRepos:
         ],
     )
     def test_a_gap_beside_a_clean_repo_is_never_clear(self, entry: object) -> None:
-        clean = {"dependabot": _counts(), "dependabot_details": []}
-        report = build_security_burndown({"gap": entry, "clean": clean})
+        mark = {"dependabot_details_complete": True}  # so only the gap itself counts
+        clean = {"dependabot": _counts(), "dependabot_details": [], **mark}
+        gap = {**mark, **entry} if isinstance(entry, dict) else entry
+        report = build_security_burndown({"gap": gap, "clean": clean})
         saved = report.to_dict()
         assert (saved["unread_repos"], saved["repos_checked"]) == (["gap"], 1)
         assert "clear" not in render_burndown_markdown(report)
@@ -1246,9 +1262,12 @@ class TestUnreadRepos:
         assert "Incomplete" in md and "axios" in md
 
     def test_all_repos_read_and_empty_is_clear(self) -> None:
-        report = build_security_burndown(
-            {"r": {"dependabot": _counts(), "dependabot_details": []}}
-        )
+        entry = {
+            "dependabot": _counts(),
+            "dependabot_details": [],
+            "dependabot_details_complete": True,
+        }
+        report = build_security_burndown({"r": entry})
         assert "clear (1 repo(s) checked)" in render_burndown_markdown(report)
 
     @pytest.mark.parametrize(

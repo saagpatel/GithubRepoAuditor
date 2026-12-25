@@ -87,39 +87,36 @@ def _is_readable(detail: object) -> bool:
     )
 
 
-def _is_decided(detail: dict, *, null_means_no_fix: bool) -> bool:
-    """True for a known severity and, if critical or high, a known fix and scope."""
+def _is_decided(detail: dict) -> bool:
+    """True for a known severity and, if critical or high, a known fix and scope.
+
+    A null fix means that there is none; a missing key means that it is unknown.
+    """
     severity = (detail.get("severity") or "").lower()
     if severity not in _SEVERITY_RANK:
         return severity in _COUNT_KEYS
     fixed = detail.get("first_patched_version", "")
-    knows_fix = null_means_no_fix if fixed is None else bool(fixed.strip())
+    knows_fix = fixed is None or bool(fixed.strip())
     return knows_fix and detail.get("scope") in ("runtime", "development")
 
 
 def _checked_in_full(repo_data: object) -> bool:
-    """True when nothing says that some of the repo's alerts were missed.
+    """True when the audit marked the list as complete and the rows bear it out.
 
-    Older files have no ``dependabot_details_complete``. They stored a failed
-    read as an empty list and an unknown fix as null, and their counts came from
-    a read of their own. So there a null fix is unknown, and more counted than
-    listed alerts of one severity mean that the list is not the whole picture.
+    Older files have no ``dependabot_details_complete``. They stored a failed or
+    cut-short read like a full one, so they never count as checked in full.
     """
     if not isinstance(repo_data, dict):
         return False
     details = repo_data.get("dependabot_details")
     counts = repo_data.get("dependabot")
-    legacy = "dependabot_details_complete" not in repo_data
     if (
         not isinstance(details, list)
-        or not (legacy or repo_data["dependabot_details_complete"] is True)
+        or repo_data.get("dependabot_details_complete") is not True
         or not isinstance(counts, dict)
         or counts.get("available") is not True
         or not all(_is_count(counts.get(key)) for key in _COUNT_KEYS)
-        or not all(
-            _is_readable(detail) and _is_decided(detail, null_means_no_fix=not legacy)
-            for detail in details
-        )
+        or not all(_is_readable(detail) and _is_decided(detail) for detail in details)
     ):
         return False
     listed = Counter(detail["severity"].lower() for detail in details)
@@ -171,7 +168,9 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
                 continue
             # Filter: fixable only; the others are counted
             if not first_patched:
-                if repo_name not in unread:
+                # Older files also wrote null when the fix was unknown.
+                says_none = detail.get("first_patched_version", "") is None
+                if says_none and "dependabot_details_complete" in repo_data:
                     unfixed.append(repo_name)
                 continue
 

@@ -1,9 +1,8 @@
 """Per-alert Dependabot detail for the security burndown.
 
 ``fetch_ghas_alerts`` reads the alerts and counts them; this module turns the
-same rows into the fields that the burndown needs.  It lives apart so that
-detail fields never pass through ghas_alerts.py (a token-session file) and its
-log calls, and it logs nothing itself.
+same rows into the fields that the burndown needs.  It lives apart from the
+session and its log calls, and it logs nothing itself.
 """
 
 from __future__ import annotations
@@ -61,9 +60,11 @@ def _details(alerts: list[dict]) -> tuple[list[dict], bool]:
         except (AttributeError, TypeError):
             complete = False
             continue
+        if not _says_whether_fixed(alert):
+            del detail["first_patched_version"]  # unknown is not the same as none
         details.append(detail)
         if detail["severity"] in ("critical", "high"):
-            complete = complete and _says_whether_fixed(alert)
+            complete = complete and "first_patched_version" in detail
     return details, complete
 
 
