@@ -157,21 +157,21 @@ def _allowed_security_outcomes(
             "id": "accept",
             "label": "Accept",
             "effect": (
-                f"Approve one repository-scoped security follow-up for {project_name}; "
-                "execution remains a separate operator-gated action."
+                f"You allow one security follow-up in {project_name}. "
+                "Nothing starts by itself: the work is a separate step."
             ),
         },
         {
             "id": "defer",
             "label": "Defer",
-            "effect": f"Defer this exact evidence fingerprint until {valid_until}.",
+            "effect": f"You set this question aside until {valid_until}.",
         },
         {
             "id": "reject",
             "label": "Reject",
             "effect": (
-                "Reject this exact evidence fingerprint; a newer authoritative "
-                "fingerprint reopens review."
+                "You decline this for the evidence as it is now. "
+                "The question comes back when newer evidence differs."
             ),
         },
     ]
@@ -383,9 +383,9 @@ def _security_decision(
     approval_boundary = _approval_boundary()
     readback_contract = _readback_contract(basics["project_identity"])
     question = (
-        f"Should {owner} approve one repository-scoped security follow-up for "
-        f"{basics['project']} against {critical} critical and {high} high "
-        f"alerts plus {secrets} open secret-scanning findings before {valid_until}?"
+        f"Should {owner} allow one security follow-up in {basics['project']} "
+        f"before {valid_until}? Open GitHub alerts: {critical} critical, "
+        f"{high} high, {secrets} for leaked secrets."
     )
     evidence_reference = {
         "source_id": _text(github_source.get("source_id")),
@@ -429,7 +429,10 @@ def _security_decision(
         "owner": owner,
         "allowed_outcomes": allowed_outcomes,
         "approval_boundary": approval_boundary,
-        "why_now": "Current authoritative GitHub security evidence reports admitted blocking findings.",
+        "why_now": (
+            "The latest complete GitHub security check found open critical or high "
+            "alerts, or leaked secrets, in this repository."
+        ),
         "evidence": [
             "security_risk=true; "
             f"critical={critical}, high={high}, open_secrets={secrets}; "
@@ -445,9 +448,11 @@ def _security_decision(
         "readback_contract": readback_contract,
         "source_freshness": evaluated_at,
         "recommended_action": (
-            "Record accept, defer, or reject in the existing Personal Ops outcome log. "
-            "After accept, execute the repository-owned security lane separately and wait "
-            "for a newer authoritative security receipt."
+            "No tool records your answer today. To accept, start the work yourself: "
+            "open the repository's Security tab on GitHub, or ask an agent for this one "
+            "follow-up. To defer or reject, you do not need to do anything. The question "
+            "counts as closed only when a newer complete security check finds none of "
+            "these alerts open."
         ),
         "do_not_refresh_docs_unless": (
             "Do not refresh context, roadmap, handoff, AGENTS, or docs unless "

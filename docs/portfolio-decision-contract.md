@@ -2,9 +2,12 @@
 
 `portfolio_decision_digest_v2` is the producer-owned admission and readback
 contract for the existing portfolio decision surfaces. It does not add a queue
-or approval system. GithubRepoAuditor classifies from PortfolioTruth; Personal
-Ops records the operator outcome in its existing coordination outcome log; PCC
-renders the same question and clocks read-only.
+or approval system. GithubRepoAuditor classifies from PortfolioTruth; PCC renders
+the same question and clocks read-only. No tool records the owner's answer today:
+the log that once took it is retired. Accepting means that the owner starts the
+follow-up; deferring or rejecting needs no step. The queue never reads an answer
+back. Only a newer complete security receipt closes a decision, and a newer
+receipt that still reports findings asks again under a new fingerprint.
 
 An actionable decision always carries a stable `decision_key`, an evidence-
 generation `decision_fingerprint`, the exact question and accountable owner,
@@ -15,6 +18,12 @@ contract. The current security policy expires 36 hours after the oldest
 admitted Dependabot, CodeQL, or secret-scanning observation, reflecting the
 verified daily producer cadence plus one bounded grace window. Regenerating
 PortfolioTruth never moves that clock.
+
+The fingerprint covers the question and the outcome texts, so a wording change
+gives each open decision a new fingerprint once, while its `decision_key` stays.
+With `--previous-digest` the old fingerprint is then listed as `reopened`
+(`CONTRACT_FINGERPRINT_CHANGED` on the same receipt, `READBACK_STILL_OPEN` on a
+newer one) and is never eligible for closure.
 
 Security decisions carry the shared `SecurityAdmissionV1` identity and the
 provider-specific blocking counts. A CodeQL high/critical finding or an open
