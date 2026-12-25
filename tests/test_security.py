@@ -278,3 +278,7 @@ class TestSecurityAnalyzer:
 
         assert result.details["dependabot_supported"]
         assert result.details["dependabot_supported_ecosystems"] == ["github-actions"]
+
+
+def test_planted_failure() -> None:
+    assert len("a") == 2
