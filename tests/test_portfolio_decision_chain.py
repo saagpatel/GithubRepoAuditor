@@ -129,6 +129,7 @@ def _check_schema(value: object, rule: dict) -> None:
             "array": list,
             "string": str,
             "boolean": bool,
+            "integer": int,
             "null": type(None),
         }
         names = rule["type"] if isinstance(rule["type"], list) else [rule["type"]]

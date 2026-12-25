@@ -124,19 +124,19 @@
   "expected_security_decisions": {
     "payments-api": {
       "decision_key": "sha256:fddaff8be63ec131629eb8b3eb2f2232b999f3730748fcfc407f467a915a23cd",
-      "decision_fingerprint": "sha256:55eac191589dcf79f8fec00904b7b7c9495e68ecad326059f8327d9ff2253b4f"
+      "decision_fingerprint": "sha256:afe236ba2a4048a2254f69a8ee494ddb935914c76f10317ef2d4ba8b19e377fc"
     },
     "audit-engine": {
       "decision_key": "sha256:595399eab7f31296ce96f7277673d955ad7fd0d540e37da54b5ce12f4cc5eb6e",
-      "decision_fingerprint": "sha256:6765c57b11d7603e839fd80c0dd5ed55fa588da8687e064403c72b3789f9ca36"
+      "decision_fingerprint": "sha256:ab00eba063237561bfe4e8356b06668026ef2dcfa561cafa0933461915bddce4"
     },
     "trust-store": {
       "decision_key": "sha256:98e4e3ebbadc0a4479704f33e0ca9d991fdb87defa6eb7ce8eb7654d821066f8",
-      "decision_fingerprint": "sha256:6272fca0f1158acdf33da106dbb9bbd10fc6c2255b8dfb68a0984ec83790b44f"
+      "decision_fingerprint": "sha256:edbedf8a51223c39b15218d0ecd2e7e42b808edd5a58b8b0dfcd98e0c471bfac"
     },
     "security-console": {
       "decision_key": "sha256:2fec2aef256380d1957c3cbf6cf332bf04d04050e62bf5d8cf5413e3ae2fe89f",
-      "decision_fingerprint": "sha256:7f2b73563adbb95409d3b203f998499b384a002c0fe1df63592fa2ed08b077a0"
+      "decision_fingerprint": "sha256:db9002d870eccd5abb5f76a5d07c371b4ea4d4153f04cc9a2666aa9d99eeb89d"
     }
   },
   "expected_withheld": {

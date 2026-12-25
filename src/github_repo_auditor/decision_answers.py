@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -21,7 +22,7 @@ import sys
 import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,10 @@ ANSWERS_SCHEMA_VERSION = "portfolio_decision_answers_v1"
 DIGEST_CONTRACT_VERSION = "portfolio_decision_digest_v2"
 OUTCOMES = ("accept", "defer", "reject")
 DEFER_DAYS = 7
+# Why an answered question is asked again.
+ALERTS_NOT_LISTED = "ALERTS_NOT_LISTED"
+NEW_OR_WORSE_ALERT = "NEW_OR_WORSE_ALERT"
+DEFERRAL_OVER = "DEFERRAL_OVER"
 
 _SHA256_ID = re.compile("sha256:[0-9a-f]{64}")
 # Every severity that is listed, and which one is worse.
@@ -150,6 +155,97 @@ def load_answers(path: Path) -> tuple[dict[str, dict[str, Any]], str]:
     ):
         return {}, "damaged"
     return answers, "read"
+
+
+def _answer_id(entry: dict[str, Any]) -> str:
+    text = json.dumps(entry, separators=(",", ":"), sort_keys=True)
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _still_covered(
+    covers: Alerts, today: Mapping[str, dict[int, str] | None]
+) -> Alerts:
+    """Only what is open today, and no worse than today, stays covered.
+
+    An alert that is gone or became milder was there to be seen. If it opens or gets
+    worse again, that is news. A check that is not known says nothing.
+    """
+    kept: Alerts = {}
+    for provider, seen in covers.items():
+        listed = today.get(provider)
+        if listed is None:
+            kept[provider] = seen
+            continue
+        kept[provider] = {
+            number: min(severity, listed[number], key=RANK[provider].__getitem__)
+            for number, severity in seen.items()
+            if number in listed
+        }
+    return kept
+
+
+def follow_answer(
+    entry: dict[str, Any],
+    old: dict[str, Any] | None,
+    today: Mapping[str, dict[int, str] | None],
+    *,
+    asking: bool,
+    evaluated: datetime | None,
+) -> dict[str, Any] | None:
+    """What an answer still says today, or None when it says nothing.
+
+    ``old`` is the question's row in the digest before, ``today`` the alerts of each
+    check, and ``asking`` whether the question could be asked today. An answer belongs
+    to the question it was given to: it is followed from digest to digest, and ends
+    with that question. A question that comes back later starts without it.
+
+    ``covers`` holds the alerts that were listed when the owner answered and have
+    been open in every check since that listed its alerts.
+    """
+    answered = _time(entry["answered_at"])
+    if not old or not answered or not evaluated or answered > evaluated:
+        return None
+    answer_id = _answer_id(entry)
+    before = _mapping(old.get("answer"))
+    fingerprint = entry["decision_fingerprint"]
+    covers = None
+    if before.get("answer_id") == answer_id:
+        covers = read_alerts(before.get("covers"))
+    elif fingerprint == old.get("decision_fingerprint"):
+        covers = read_alerts(entry["open_alerts"])
+    elif fingerprint == _mapping(old.get("supersedes")).get("decision_fingerprint"):
+        # The answer came while the digest before was being written.
+        seen, listed = read_alerts(entry["open_alerts"]), _listed(old)
+        covers = _still_covered(seen, listed) if seen and listed else None
+    if covers is None:
+        return None
+
+    covers = _still_covered(covers, today)
+    again = answered + timedelta(days=DEFER_DAYS)
+    because = None
+    new = sum(
+        RANK[provider][severity]
+        > RANK[provider].get(covers[provider].get(number, ""), 0)
+        for provider in SECURITY_PROVIDERS
+        for number, severity in (today.get(provider) or {}).items()
+    )
+    if not asking:
+        new = 0
+    elif new:
+        because = NEW_OR_WORSE_ALERT
+    elif any(today.get(provider) is None for provider in SECURITY_PROVIDERS):
+        because = ALERTS_NOT_LISTED
+    elif entry["outcome"] == "defer" and evaluated >= again:
+        because = DEFERRAL_OVER
+    return {
+        "answer_id": answer_id,
+        "outcome": entry["outcome"],
+        "answered_at": answered.isoformat(),
+        "asks_again_at": again.isoformat() if entry["outcome"] == "defer" else None,
+        "covers": write_alerts(covers),
+        "asked_again_because": because,
+        "new_or_worse_alerts": new,
+    }
 
 
 @contextmanager
