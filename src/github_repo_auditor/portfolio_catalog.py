@@ -32,6 +32,10 @@ VALID_TOOL_PROVENANCE = {"claude-code", "codex", "gpt", "grok", "claude-ai", "un
 VALID_DOCTOR_STANDARDS = {"full", "basic"}
 VALID_AUTOMATION_ELIGIBLE = {"true", "false"}
 DEFAULT_CATALOG_PATH = Path("config") / "portfolio-catalog.yaml"
+# Siblings of the catalog file, merged when present: archived public projects
+# live in `<stem>.archived.yaml`, private projects in the untracked
+# `<stem>.private.yaml`. Only their `repos` mapping is read.
+EXTRA_CATALOG_PARTS = ("archived", "private")
 
 
 def _safe_text(value: Any) -> str:
@@ -147,15 +151,47 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
 
     errors: list[str] = []
     warnings: list[str] = []
+    extra_paths: list[str] = []
+    raw_repos = loaded.get("repos") or {}
+    if isinstance(raw_repos, dict):
+        raw_repos = dict(raw_repos)
+        for part in EXTRA_CATALOG_PARTS:
+            extra_path = catalog_path.with_name(
+                f"{catalog_path.stem}.{part}{catalog_path.suffix}"
+            )
+            if not extra_path.is_file():
+                continue
+            extra_paths.append(str(extra_path))
+            try:
+                extra = (
+                    yaml.load(
+                        extra_path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader
+                    )
+                    or {}
+                )
+            except (UnicodeDecodeError, yaml.YAMLError) as exc:
+                errors.append(f"Failed to read {extra_path.name}: {exc}")
+                continue
+            extra_repos = extra.get("repos") if isinstance(extra, dict) else None
+            if not isinstance(extra_repos, dict):
+                errors.append(f"{extra_path.name} must hold a repos mapping.")
+                continue
+            for key, value in extra_repos.items():
+                if key in raw_repos:
+                    errors.append(
+                        f"Portfolio catalog entry '{key}' in {extra_path.name} "
+                        "duplicates an entry in another catalog file."
+                    )
+                    continue
+                raw_repos[key] = value
     defaults = _normalize_defaults(loaded.get("defaults") or {}, errors)
     groups = _normalize_group_entries(
         loaded.get("groups") or {}, defaults, errors, warnings
     )
-    repos = _normalize_repo_entries(
-        loaded.get("repos") or {}, defaults, errors, warnings
-    )
+    repos = _normalize_repo_entries(raw_repos, defaults, errors, warnings)
     return {
         "path": str(catalog_path),
+        "extra_paths": extra_paths,
         "exists": True,
         "errors": errors,
         "warnings": warnings,

@@ -5,6 +5,8 @@ import tempfile
 
 from pathlib import Path
 
+import pytest
+
 from github_repo_auditor.portfolio_catalog import (
     build_catalog_line,
     build_intent_alignment_summary,
@@ -15,6 +17,13 @@ from github_repo_auditor.portfolio_catalog import (
     load_portfolio_catalog,
 )
 from github_repo_auditor.portfolio_pathing import resolve_declared_operating_path
+
+needs_private_catalog = pytest.mark.skipif(
+    not (
+        Path(__file__).parents[1] / "config" / "portfolio-catalog.private.yaml"
+    ).is_file(),
+    reason="needs the untracked private catalog file",
+)
 
 
 def test_load_portfolio_catalog_accepts_defaults_and_repo_entries(tmp_path: Path):
@@ -193,6 +202,7 @@ def test_catalog_entry_for_repo_defaults_automation_eligible_false():
     assert entry["automation_eligible"] is False
 
 
+@needs_private_catalog
 def test_live_catalog_archives_tribunal_reactivated_recovery_repos() -> None:
     # The 2026-06 recovery settlement archived these two and the 2026-07-17
     # Portfolio Tribunal ledger reactivated them; the reckoning then archived
@@ -212,6 +222,7 @@ def test_live_catalog_archives_tribunal_reactivated_recovery_repos() -> None:
         assert entry["automation_eligible"] is False
 
 
+@needs_private_catalog
 def test_live_catalog_matches_operator_attention_reconciliation() -> None:
     catalog_path = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
     catalog = load_portfolio_catalog(catalog_path)
@@ -708,23 +719,28 @@ def test_live_catalog_migration_is_lossless_for_every_entry() -> None:
     the fallback. What must not change is the routing decision itself, since risk
     tier and attention state are pure functions of the resolved path value."""
     live_path = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
-    migrated_text = live_path.read_text()
+    # The live catalog is the main file plus its archived and private siblings.
+    parts = [
+        live_path,
+        *(Path(path) for path in load_portfolio_catalog(live_path)["extra_paths"]),
+    ]
+    migrated_text = "\n".join(path.read_text() for path in parts)
     assert "intended_disposition:" not in migrated_text, (
         "fixture assumption: the live catalog has fully migrated to operating_path"
-    )
-
-    pre_migration_text = re.sub(
-        r"^(\s*)operating_path:",
-        r"\1intended_disposition:",
-        migrated_text,
-        flags=re.MULTILINE,
     )
 
     migrated = load_portfolio_catalog(live_path)
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         pre_migration_path = Path(tmp_dir) / "portfolio-catalog.yaml"
-        pre_migration_path.write_text(pre_migration_text)
+        for path in parts:
+            old_text = re.sub(
+                r"^(\s*)operating_path:",
+                r"\1intended_disposition:",
+                path.read_text(),
+                flags=re.MULTILINE,
+            )
+            (Path(tmp_dir) / path.name).write_text(old_text)
         pre_migration = load_portfolio_catalog(pre_migration_path)
 
     assert pre_migration["errors"] == []

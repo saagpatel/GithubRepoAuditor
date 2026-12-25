@@ -70,6 +70,13 @@ from github_repo_auditor.portfolio_truth_validate import (
 from github_repo_auditor.project_registry import build_project_registry
 from github_repo_auditor.registry_parser import parse_registry
 
+needs_private_catalog = pytest.mark.skipif(
+    not (
+        Path(__file__).parents[1] / "config" / "portfolio-catalog.private.yaml"
+    ).is_file(),
+    reason="needs the untracked private catalog file",
+)
+
 
 @pytest.fixture
 def isolated_cli_providers(monkeypatch, tmp_path):
@@ -2177,6 +2184,7 @@ groups:
     validate_truth_snapshot(result.snapshot)
 
 
+@needs_private_catalog
 def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     tmp_path: Path,
 ) -> None:
@@ -2284,7 +2292,11 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     coverage_by_source = {row["source"]: row for row in result.snapshot.coverage}
     assert coverage_by_source["workspace"]["project_count"] == 16
     assert coverage_by_source["git"]["project_count"] == 16
-    assert coverage_by_source["supplementary_registry"]["project_count"] == 1
+    # personal-ops, plus SecondBrain now that it has a private catalog entry.
+    assert coverage_by_source["supplementary_registry"]["project_count"] == sum(
+        project.identity.project_key.startswith("supp:")
+        for project in result.snapshot.projects
+    )
     assert coverage_by_source["github_security"]["project_count"] == 16
     assert coverage_by_source["github_security"]["unknown_count"] == 16
     assert coverage_by_source["github_security"]["cohort_repository_count"] == 1
@@ -2317,6 +2329,7 @@ def test_live_catalog_produces_exact_tier_zero_attention_semantics(
     )
 
 
+@needs_private_catalog
 def test_live_catalog_resolves_current_eleven_repo_cohort_and_egress_alias(
     tmp_path: Path,
 ) -> None:
@@ -2405,6 +2418,7 @@ def test_live_catalog_resolves_current_eleven_repo_cohort_and_egress_alias(
     ) == tuple(sorted(expected_repositories.values(), key=str.lower))
 
 
+@needs_private_catalog
 def test_discovered_personal_ops_replaces_supplementary_registry_identity(
     tmp_path: Path,
 ) -> None:
@@ -2435,7 +2449,10 @@ def test_discovered_personal_ops_replaces_supplementary_registry_identity(
     )
     by_source = {row["source"]: row for row in result.snapshot.coverage}
     assert by_source["workspace"]["project_count"] == 0
-    assert by_source["supplementary_registry"]["project_count"] == 1
+    assert by_source["supplementary_registry"]["project_count"] == sum(
+        item.identity.project_key.startswith("supp:")
+        for item in result.snapshot.projects
+    )
 
 
 def test_workspace_supplementary_directory_stays_in_coverage_denominators(

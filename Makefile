@@ -1,4 +1,4 @@
-.PHONY: setup check check-python check-web require-tools install install-dev doctor audit control-center demo benchmark workbook-gate workbook-signoff test lint format type-check run clean release-gate build shiv dist-check release publish-pypi
+.PHONY: setup check check-python check-web catalog-check require-tools install install-dev doctor audit control-center demo benchmark workbook-gate workbook-signoff test lint format type-check run clean release-gate build shiv dist-check release publish-pypi
 .DEFAULT_GOAL := install
 
 PYTHON := uv run --locked python
@@ -60,6 +60,9 @@ workbook-gate:
 
 workbook-signoff:
 	$(SOURCE_ENV) $(PYTHON) -m github_repo_auditor.workbook_gate --record-signoff $(ARGS)
+
+catalog-check:
+	$(SOURCE_ENV) uv run --locked python -m github_repo_auditor.catalog_check $(ARGS)
 
 test:
 	$(SOURCE_ENV) $(PYTHON) -m pytest tests/ -v
