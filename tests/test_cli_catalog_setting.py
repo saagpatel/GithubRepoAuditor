@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -114,6 +115,7 @@ def test_a_config_path_with_a_typo_stops_the_run(
         "- a\n",
         "repos:\n  a: 1\n",
         "repos:\n  a: {owner: me}\n  b: 1\n",
+        "repos: {[a, b]: {owner: me}}\n",
     ],
 )
 def test_a_named_catalog_with_errors_stops_the_run(
@@ -123,7 +125,8 @@ def test_a_named_catalog_with_errors_stops_the_run(
     with pytest.raises(SystemExit) as stopped:
         _run(monkeypatch, folder)
     assert stopped.value.code == 2
-    assert "has errors or no repositories" in capsys.readouterr().err
+    shown = capsys.readouterr().err
+    assert re.search("has errors or no repositories|be read: TypeError", shown)
 
 
 def test_a_broken_link_as_config_file_stops_the_run(
@@ -187,13 +190,45 @@ def test_a_link_to_the_public_catalog_stops_the_run(
     (folder / LOCAL).symlink_to(public.name)
     with pytest.raises(SystemExit):
         _run(monkeypatch, folder)
-    assert "a link to the public one" in capsys.readouterr().err
+    assert "is the public one" in capsys.readouterr().err
     for named in (
         "config/portfolio-catalog.yaml",
         "config/../config/portfolio-catalog.yaml",
     ):
         (folder / "audit-config.yaml").write_text(f"catalog: {named}\n")
         assert _run(monkeypatch, folder) == [Path(named)]
+
+
+@pytest.mark.parametrize("alias", ["hard link", "other letters"])
+def test_another_name_for_the_public_catalog_stops_the_run(
+    folder: Path, monkeypatch, capsys, alias: str
+) -> None:
+    public = folder / "config/portfolio-catalog.yaml"
+    public.write_text("repos:\n  open-repo:\n    owner: me\n")
+    if alias == "hard link":
+        (folder / LOCAL).unlink()
+        os.link(public, folder / LOCAL)
+    else:
+        named = Path("CONFIG/PORTFOLIO-CATALOG.YAML")
+        if not (folder / named).exists():
+            pytest.skip("this file system tells letters apart")
+        (folder / "audit-config.yaml").write_text(f"catalog: {named}\n")
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, folder)
+    assert "is the public one" in capsys.readouterr().err
+
+
+def test_the_real_doctor_report_counts_an_unusable_catalog(
+    folder: Path, monkeypatch, capsys
+) -> None:
+    (folder / LOCAL).unlink()
+    with pytest.raises(SystemExit) as stopped:
+        _run(monkeypatch, folder, "--doctor")
+    assert stopped.value.code == 1
+    (report,) = (folder / "output").glob("*diagnostics*.json")
+    saved = json.loads(report.read_text())
+    assert saved["blocking_errors"] >= 1
+    assert "the catalog named in the config file is not a file" in report.read_text()
 
 
 def test_a_catalog_named_twice_stops_the_run_but_merged_options_work(
@@ -203,6 +238,10 @@ def test_a_catalog_named_twice_stops_the_run_but_merged_options_work(
     (folder / public).write_text("repos:\n  open-repo:\n    owner: me\n")
     config = folder / "audit-config.yaml"
     config.write_text(f"catalog: {LOCAL}\ncatalog: {public}\n")
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, folder)
+    assert "the config file cannot be read" in capsys.readouterr().err
+    config.write_text(f"<<: {{catalog: {LOCAL}, catalog: {public}}}\n")
     with pytest.raises(SystemExit):
         _run(monkeypatch, folder)
     assert "the config file cannot be read" in capsys.readouterr().err

@@ -2162,10 +2162,11 @@ def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
             return "the catalog named in the config file is not a file"
         args.catalog = Path(named).expanduser()
         openly = os.path.abspath(args.catalog) == os.path.abspath(DEFAULT_CATALOG_PATH)
-        if not openly and args.catalog.resolve() == DEFAULT_CATALOG_PATH.resolve():
-            return "the catalog named in the config file is a link to the public one"
+        if not openly and DEFAULT_CATALOG_PATH.exists():
+            if args.catalog.samefile(DEFAULT_CATALOG_PATH):
+                return "the catalog named in the config file is the public one"
         loaded = load_portfolio_catalog(args.catalog)
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
         return f"the catalog named in the config file cannot be read: {type(error).__name__}"
     if loaded["errors"] or not loaded["repos"]:
         return "the catalog named in the config file has errors or no repositories"
@@ -2265,6 +2266,8 @@ def main() -> None:
     if problem:
         # Only the diagnosis may go on, also beside a flag that would run another mode.
         print_warning(problem)
+        if not config_inspection.errors:
+            config_inspection.errors.append(problem)  # so the report counts it too
         _run_doctor_mode(args, config_inspection)
         raise SystemExit(1)
 

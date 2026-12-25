@@ -36,10 +36,8 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
     try:
         text = config_path.read_text(encoding="utf-8")
         loaded = yaml.safe_load(text)
-        if isinstance(loaded, dict) and loaded:
-            options = [key.value for key, _ in yaml.compose(text).value]
-            if len({*options}) != len(options):
-                raise ValueError("an option is set twice")
+        if _sets_an_option_twice(yaml.compose(text)):
+            raise ValueError("an option is set twice")
     except (OSError, ValueError, yaml.YAMLError) as exc:
         return ConfigInspection(
             path=config_path,
@@ -56,6 +54,23 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
             errors=["Config root must be a YAML mapping of option names to values."],
         )
     return ConfigInspection(path=config_path, exists=True, data=loaded)
+
+
+def _sets_an_option_twice(root) -> bool:
+    """Look at every mapping of a YAML node tree, also at merged and nested ones."""
+    todo, seen = [root], set()
+    while todo:
+        node = todo.pop()
+        if id(node) in seen or not isinstance(getattr(node, "value", None), list):
+            continue
+        seen.add(id(node))
+        pairs = [item for item in node.value if isinstance(item, tuple)]
+        names = [str(key.value) for key, _ in pairs]
+        if len({*names}) != len(names):
+            return True
+        todo += [value for _, value in pairs]
+        todo += [item for item in node.value if not isinstance(item, tuple)]
+    return False
 
 
 def load_config(config_path: Path | None = None) -> dict:
