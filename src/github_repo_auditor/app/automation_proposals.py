@@ -147,7 +147,7 @@ def run_automation_proposals_mode(args) -> None:
         )
         build_result = build_portfolio_truth_snapshot(
             workspace_root=workspace_root,
-            catalog_path=catalog_path if catalog_path.exists() else None,
+            catalog_path=catalog_path,
             legacy_registry_path=legacy_registry_path,
             include_notion=True,
         )

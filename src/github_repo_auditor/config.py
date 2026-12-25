@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,7 +52,7 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
     try:
         text = config_path.read_text(encoding="utf-8")
         loaded = yaml.safe_load(text)
-        if _sets_an_option_twice(yaml.compose(text)):
+        if _sets_the_catalog_unclearly(yaml.compose(text)):
             raise DoubleOptionError("an option is set twice")
     except Exception as exc:  # noqa: BLE001 - YAML text can raise anything
         return ConfigInspection(
@@ -71,9 +72,13 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
     return ConfigInspection(path=config_path, exists=True, data=loaded)
 
 
-def _sets_an_option_twice(root) -> bool:
-    """Look at every mapping of a YAML node tree, also at merged and nested ones."""
-    todo, seen = [root], set()
+def _sets_the_catalog_unclearly(root) -> bool:
+    """True if a file that names a catalog sets any option twice, at any level.
+
+    YAML takes the last one, which can be the public catalog. A file without
+    ``catalog`` is read as before.
+    """
+    todo, seen, names_catalog, doubled = [root], set(), False, False
     while todo:
         node = todo.pop()
         if id(node) in seen or not isinstance(getattr(node, "value", None), list):
@@ -81,11 +86,11 @@ def _sets_an_option_twice(root) -> bool:
         seen.add(id(node))
         pairs = [item for item in node.value if isinstance(item, tuple)]
         names = [(key.tag, str(key.value)) for key, _ in pairs]
-        if len({*names}) != len(names):
-            return True
+        names_catalog |= any(name == "catalog" for _, name in names)
+        doubled |= len({*names}) != len(names)
         todo += [value for _, value in pairs]
         todo += [item for item in node.value if not isinstance(item, tuple)]
-    return False
+    return names_catalog and doubled
 
 
 def load_config(config_path: Path | None = None) -> dict:
@@ -250,11 +255,14 @@ def validate_config_data(config: dict) -> list[dict]:
     for key, value in config.items():
         expected_type = _EXPECTED_TYPES.get(key)
         if expected_type is None:
+            # A missing space ("token:abc") turns a value into part of the key.
+            plain = re.fullmatch(r"[A-Za-z_-]{1,40}", str(key))
+            shown = key if plain else "(not shown, it is no plain name)"
             issues.append(
                 {
                     "severity": "warning",
-                    "key": key,
-                    "summary": f"Unknown config key: {key}",
+                    "key": shown,
+                    "summary": f"Unknown config key: {shown}",
                     "details": "This option is not recognized and will be ignored.",
                 }
             )

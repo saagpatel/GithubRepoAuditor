@@ -1101,6 +1101,10 @@ def _write_report_outputs(
     )
     from github_repo_auditor.warehouse import write_warehouse_snapshot
 
+    from github_repo_auditor.portfolio_catalog import check_required_catalog
+
+    # Before the first file is written and before anything is sent.
+    check_required_catalog()
     output_start = perf_counter()
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)

@@ -8,6 +8,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.portfolio_catalog import (
+    is_required_catalog,
+    named_catalog_problem,
+)
 from github_repo_auditor.portfolio_context_contract import (
     MANAGED_CONTEXT_END,
     MANAGED_CONTEXT_START,
@@ -365,7 +369,19 @@ def _catalog_repo_key(project: PortfolioTruthProject) -> str:
 def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -> None:
     if yaml is None:
         return
-    data = yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
+    # OSError, not SystemExit: callers still have to save what they finished before.
+    if is_required_catalog(catalog_path):
+        if problem := named_catalog_problem(str(catalog_path)):
+            raise OSError(problem)
+    try:
+        data = (
+            yaml.safe_load(catalog_path.read_text(encoding="utf-8"))
+            if catalog_path.is_file()
+            else {}
+        )
+    except (ValueError, yaml.YAMLError) as error:
+        # Its own text can quote the catalog.
+        raise OSError(f"the catalog cannot be read: {type(error).__name__}") from None
     if not isinstance(data, dict):
         data = {}
     repos = data.setdefault("repos", {})

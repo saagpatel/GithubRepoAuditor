@@ -2249,6 +2249,16 @@ def main() -> None:
         inferred = subcommand or "run"
         _emit_legacy_deprecation_warning(inferred)
 
+    if problem:
+        # Only the diagnosis may go on, also beside a flag that would run another mode.
+        print_warning(problem)
+        # The report counts what is among the errors of a config file that exists.
+        errors = config_inspection.errors or [problem]
+        config_inspection = replace(config_inspection, exists=True, errors=errors)
+        args.username = args.username or "unknown"  # the config may have held it
+        _run_doctor_mode(args, config_inspection)
+        raise SystemExit(1)
+
     if getattr(args, "username", None) is None and subcommand != "serve":
         parser.error(
             "the following arguments are required: username "
@@ -2258,15 +2268,6 @@ def main() -> None:
     mode_state = validate_cli_mode_args(args, parser.error)
     portfolio_truth_mode = mode_state.portfolio_truth_mode
     portfolio_context_recovery_mode = mode_state.portfolio_context_recovery_mode
-
-    if problem:
-        # Only the diagnosis may go on, also beside a flag that would run another mode.
-        print_warning(problem)
-        # The report counts what is among the errors of a config file that exists.
-        errors = config_inspection.errors or [problem]
-        config_inspection = replace(config_inspection, exists=True, errors=errors)
-        _run_doctor_mode(args, config_inspection)
-        raise SystemExit(1)
 
     if getattr(args, "reset_prefs", False):
         from github_repo_auditor.operator_prefs import prefs_path, reset_prefs

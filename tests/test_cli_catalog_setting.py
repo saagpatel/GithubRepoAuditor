@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from github_repo_auditor import cli
+from github_repo_auditor.config import inspect_config, validate_config_data
 from github_repo_auditor.portfolio_catalog import (
     load_portfolio_catalog,
     require_catalog,
@@ -289,6 +290,114 @@ def test_a_damaged_config_file_never_shows_its_content(
     assert "Failed to parse config file" in shown
     assert re.search("in line [0-9]+, column", shown)
     assert "made-up-token" not in shown
+
+
+def _names_the_catalog(folder: Path, monkeypatch) -> Path:
+    monkeypatch.chdir(folder)
+    public = folder / "config/portfolio-catalog.yaml"
+    public.write_text("repos:\n  open-repo:\n    owner: me\n")
+    require_catalog(Path(LOCAL))
+    return folder / LOCAL
+
+
+def test_proposals_never_fall_back_to_the_public_catalog(
+    folder: Path, monkeypatch
+) -> None:
+    from github_repo_auditor.app import automation_proposals as module
+
+    used: list[Path | None] = []
+
+    def build(**given: object) -> None:
+        used.append(given["catalog_path"])
+        raise LookupError
+
+    _names_the_catalog(folder, monkeypatch).unlink()
+    monkeypatch.setattr(
+        "github_repo_auditor.automation_proposals.executable_proposals",
+        lambda _: ["one"],
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot",
+        build,
+    )
+    args = SimpleNamespace(
+        output_dir="output", execute_proposals=True, catalog=Path(LOCAL), apply=True
+    )
+    with pytest.raises(LookupError):
+        module.run_automation_proposals_mode(args)
+    assert used == [Path(LOCAL)]
+
+
+@pytest.mark.parametrize("text", [None, "repos: {}\n", "secret-repo: 'open\n"])
+def test_seeds_are_not_written_into_a_catalog_that_is_unusable_by_now(
+    folder: Path, monkeypatch, text: str | None
+) -> None:
+    from github_repo_auditor.portfolio_context_recovery import _merge_catalog_seeds
+
+    local = _names_the_catalog(folder, monkeypatch)
+    local.unlink()
+    if text is not None:
+        local.write_text(text)
+    with pytest.raises(OSError) as stopped:
+        _merge_catalog_seeds(Path(LOCAL), {"a": {"owner": "me"}})
+    assert "secret-repo" not in str(stopped.value)
+    assert (local.read_text() if local.exists() else None) == text
+    # A catalog given with --catalog may still be new, and a damaged one is not quoted.
+    _merge_catalog_seeds(Path("new.yaml"), {"a": {"owner": "me"}})
+    assert load_portfolio_catalog(Path("new.yaml"))["repos"]["a"]["owner"] == "me"
+    Path("new.yaml").write_text("secret-repo: 'open\n")
+    with pytest.raises(OSError, match="cannot be read") as stopped:
+        _merge_catalog_seeds(Path("new.yaml"), {"a": {"owner": "me"}})
+    assert "secret-repo" not in str(stopped.value)
+
+
+def test_outputs_stop_before_anything_is_sent_or_written(
+    folder: Path, monkeypatch
+) -> None:
+    from github_repo_auditor.app import run_audit
+
+    _names_the_catalog(folder, monkeypatch).unlink()
+    sent: list[str] = []
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", lambda *_: sent.append("x"))
+    with pytest.raises(SystemExit, match="is not a file"):
+        run_audit._write_report_outputs(None, SimpleNamespace(), folder / "output")
+    assert (sent, (folder / "output").exists()) == ([], False)
+
+
+def test_a_context_triage_stops_too(folder: Path, monkeypatch) -> None:
+    from github_repo_auditor.app import portfolio_analysis
+
+    _names_the_catalog(folder, monkeypatch).unlink()
+    output = folder / "output"
+    output.mkdir()
+    (output / "portfolio-truth-latest.json").write_text('{"projects": []}')
+    args = SimpleNamespace(catalog=Path(LOCAL), output_dir=str(output))
+    with pytest.raises(SystemExit, match="is not a file"):
+        portfolio_analysis._run_context_triage_mode(args)
+    assert not list(output.glob("context-triage-*"))
+
+
+def test_doctor_works_when_the_config_would_have_held_the_user_name(
+    folder: Path, monkeypatch
+) -> None:
+    (folder / "audit-config.yaml").write_text("username: me\ncatalog: [\n")
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr(cli, "_gh_auth_token", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["audit", "run", "--doctor"])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 1
+    assert list((folder / "output").glob("diagnostics-unknown-*.json"))
+
+
+def test_an_odd_key_is_not_shown() -> None:
+    (issue,) = validate_config_data({"token:made-up": None})
+    assert "made-up" not in str(issue)
+
+
+def test_a_file_without_a_catalog_may_set_an_option_twice(tmp_path: Path) -> None:
+    (tmp_path / "c.yaml").write_text("html: true\nhtml: false\n")
+    assert inspect_config(tmp_path / "c.yaml").data == {"html": False}
 
 
 def test_a_later_cycle_stops_if_the_named_catalog_is_gone(

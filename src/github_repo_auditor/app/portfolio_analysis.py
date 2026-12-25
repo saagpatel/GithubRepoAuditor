@@ -140,6 +140,7 @@ def _run_context_triage_mode(args) -> None:
     from datetime import date, datetime, timezone
 
     from github_repo_auditor.catalog_validator import validate_catalog
+    from github_repo_auditor.portfolio_catalog import check_required_catalog
     from github_repo_auditor.portfolio_context_triage import run_triage
 
     output_dir = Path(args.output_dir)
@@ -168,6 +169,7 @@ def _run_context_triage_mode(args) -> None:
         project_key = identity.get("project_key") or ""
         name = identity.get("display_name") or project.get("name", "")
         repo_keys.extend(key for key in (project_key, name) if key)
+    check_required_catalog()
     catalog_scores = (
         validate_catalog(catalog_path, sorted(set(repo_keys)))
         if catalog_path.exists()

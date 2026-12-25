@@ -74,8 +74,18 @@ def require_catalog(path: Path | None) -> None:
     _required = None if path is None else os.path.abspath(path)
 
 
+def is_required_catalog(path: Path) -> bool:
+    return _required is not None and os.path.abspath(path) == _required
+
+
+def check_required_catalog() -> None:
+    """End the run if the catalog that the config file names is unusable by now."""
+    if _required is not None:
+        load_portfolio_catalog(Path(_required))
+
+
 def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
-    if _required is None or os.path.abspath(path or DEFAULT_CATALOG_PATH) != _required:
+    if not is_required_catalog(path or DEFAULT_CATALOG_PATH):
         return _load_catalog(path)
     try:
         catalog = _load_catalog(path)
