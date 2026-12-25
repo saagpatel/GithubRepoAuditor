@@ -262,6 +262,23 @@ def test_a_check_that_does_not_list_the_alerts_asks_again(days: Days) -> None:
     assert days.answers.read_bytes() == before
 
 
+@pytest.mark.parametrize("left", [{}, {4: "high"}])
+def test_a_check_that_looked_without_a_list_ends_what_an_answer_covers(
+    days: Days, left: dict
+) -> None:
+    """An alert of unknown severity leaves the list out; alert 5 is gone that day."""
+    both = {4: "high", 5: "high"}
+    days.check(dependabot=both)
+    days.answer("reject")
+    entry = with_alerts(_entry("a", DAY), dependabot=left)
+    del entry["security"]["providers"]["dependabot"]["open_alerts"]
+    days.digest = _digest(DAY, days.digest, days.answers, entry)
+    assert not days.digest["answered_decisions"]
+    days.day = 2
+    days.check(dependabot=both)
+    assert days.where == "decision NEW_OR_WORSE_ALERT"
+
+
 def test_a_clean_check_closes_the_question_and_itsgive(days: Days) -> None:
     days.check(**ONE)
     days.answer("reject")
@@ -393,11 +410,14 @@ def _open(truth: dict) -> dict[str, dict[str, set[int] | None]]:
     return known
 
 
-def _narrow(shown: dict[str, dict[str, set[int]]], truth_open: dict) -> None:
-    for name, seen in shown.items():
-        for check, numbers in truth_open.get(name, {}).items():
-            if numbers is not None:
-                seen[check] &= numbers
+def _narrow(shown: dict[str, dict[str, set[int]]], truth: dict) -> None:
+    """Gone is what a check no longer lists, and all of a check that cannot list."""
+    today = _open(truth)
+    for project in truth["projects"]:
+        name = project["identity"]["display_name"]
+        for check, provider in project["security"]["providers"].items():
+            if name in shown and provider["state"] == "observed":
+                shown[name][check] &= today[name][check] or set()
 
 
 def test_random_answers_change_nothing_but_the_list(tmp_path: Path) -> None:
@@ -457,7 +477,7 @@ def test_random_answers_change_nothing_but_the_list(tmp_path: Path) -> None:
                 for digest in (plain, answered)
             ]
             assert open_and_closed[0] == open_and_closed[1], seed
-            _narrow(shown, today)
+            _narrow(shown, truth)
             for row in answered["answered_decisions"]:
                 for check, numbers in today[row["project"]].items():
                     assert numbers is not None, (seed, row["project"])
@@ -468,7 +488,7 @@ def test_random_answers_change_nothing_but_the_list(tmp_path: Path) -> None:
             for name in open_and_closed[1][1]:
                 seen["closed with an answer"] += shown.pop(name, None) is not None
                 late.pop(name, None)
-            _narrow(late, today)
+            _narrow(late, truth)
             seen["late"] += len(late)
             shown.update(late)
             shown.update(answer_some(answered, hours + 1, 0.6))

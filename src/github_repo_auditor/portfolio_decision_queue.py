@@ -406,6 +406,23 @@ def _listed_alerts(
     return known
 
 
+def _unlisted_checks(
+    portfolio_truth: dict[str, Any],
+    listed: dict[str, dict[str, dict[int, str] | None]],
+) -> dict[str, set[str]]:
+    """The checks of each decision key that looked, but could not list their alerts."""
+    unlisted: dict[str, set[str]] = {}
+    for project in _rows(portfolio_truth.get("projects")):
+        identity = _canonical_project_identity(project)
+        key = _decision_key(identity, SECURITY_DECISION_TYPE)
+        providers = _mapping(_mapping(project.get("security")).get("providers"))
+        for name in SECURITY_PROVIDERS:
+            looked = _mapping(providers.get(name)).get("state") == "observed"
+            if looked and listed[key][name] is None:
+                unlisted.setdefault(key, set()).add(name)
+    return unlisted
+
+
 def _security_decision(
     project: dict[str, Any],
     *,
@@ -982,12 +999,14 @@ def build_decision_digest(
     actionable, candidates = _build_candidates(portfolio_truth)
     previous = _previous_questions(previous_digest)
     listed = _listed_alerts(portfolio_truth)
+    unlisted = _unlisted_checks(portfolio_truth, listed)
     asked = {item["decision_key"] for item in actionable}
     answered = {
         key: decision_answers.follow_answer(
             entry,
             previous.get(key),
             listed.get(key, {}),
+            unlisted=unlisted.get(key, ()),
             asking=key in asked,
             evaluated=_parse_datetime(portfolio_truth.get("generated_at")),
         )

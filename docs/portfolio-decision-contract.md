@@ -54,7 +54,8 @@ This holds as long as each digest is built with the one before as
   that asks one. Its receipt, and each of its three observations, must be later than
   the times stored with the question.
 - Each check must also list its open alerts, even when that list is empty. An alert
-  whose severity nobody can read is in no count, so a zero alone closes nothing.
+  whose severity nobody can read is in no count, so a zero alone closes nothing. The
+  same holds for a full page of 100 alerts without any link to a next page.
 - A question that cannot be listed is a row in `withheld_decisions`. Questions beyond
   the limit are there with `READBACK_STILL_OPEN`, and `truncated_decision_count`
   still counts them.
@@ -111,6 +112,8 @@ stays: it is compared with every check and ends as described above.
   withheld. Any other alert, or one that got worse than on any such day, moves the
   question back to `decision_queue` with `asked_again_because`: `NEW_OR_WORSE_ALERT`,
   `DEFERRAL_OVER`, or `ALERTS_NOT_LISTED` when a check does not name its alerts.
+- When a check looked but could not list its alerts, an answer covers none of that
+  check any more, because one of them may have been gone.
 - An incomplete check never counts as "nothing new". The question is then in
   `withheld_decisions`, as without an answer.
 - An answer belongs to one question and is followed from digest to digest. When a
