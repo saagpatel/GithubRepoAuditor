@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 
+from github_repo_auditor import ghas_alerts
 from github_repo_auditor.ghas_alerts import (
     _GHAS_CACHE_PARAMS,
     _paginate,
@@ -228,22 +229,32 @@ BY_NUMBER = "https://api.github.com/repositories/42/dependabot/alerts"
 FILTERS = {"state": "open", "per_page": "100"}
 
 
+def _link(rel: str, position: str, address: str = BY_NUMBER) -> str:
+    """One entry of a Link header as GitHub writes it."""
+    return f'<{address}?state=open&per_page=100&{position}>; rel="{rel}"'
+
+
 def _next(position: str, address: str = BY_NUMBER) -> str:
-    """The next entry of a Link header as GitHub writes it."""
-    return f'<{address}?state=open&per_page=100&{position}>; rel="next"'
+    return _link("next", position, address)
+
+
+def _middle(number: int, position: str, address: str = BY_NUMBER) -> str:
+    """The header of page ``number`` when ``position`` comes next."""
+    if number == 1:
+        return _next(position, address)
+    before = f"page={number - 1}" if "page" in position else f"before=b{number}"
+    return f"{_link('prev', before, address)}, {_next(position, address)}"
 
 
 def _back(page: int) -> str:
-    """The Link header of the last page, which has no rel="last"."""
-    start = f"<{BY_NUMBER}?state=open&per_page=100"
-    return f'{start}&page={page - 1}>; rel="prev", {start}&page=1>; rel="first"'
+    """The header of the last page, which names no last page."""
+    return f"{_link('prev', f'page={page - 1}')}, {_link('first', 'page=1')}"
 
 
 def _beyond(last: int) -> str:
     """The header GitHub sends for a page number after the last page."""
-    start = f"<{BY_NUMBER}?state=open&per_page=100"
-    prev, end = (f'{start}&page={last}>; rel="{rel}"' for rel in ("prev", "last"))
-    return f'{prev}, {end}, {start}&page=1>; rel="first"'
+    ends = ", ".join(_link(rel, f"page={last}") for rel in ("prev", "last"))
+    return f"{ends}, {_link('first', 'page=1')}"
 
 
 def _page(link: str | None, body: object) -> requests.Response:
@@ -264,7 +275,7 @@ def _serve(*pages: tuple[str | None, object]) -> MagicMock:
 
 
 class TestPageLinks:
-    """Complete only when the next link is exactly known on every page."""
+    """Complete only when every page says what is expected of it."""
 
     def _stops(self, *links: str) -> None:
         """The last link must stop the read there and keep the rows so far."""
@@ -282,11 +293,10 @@ class TestPageLinks:
     def test_every_page_is_read_at_the_original_address(
         self, address: str, positions: tuple[str, str]
     ) -> None:
-        prev = f'<{address}?state=open&per_page=100&page=1>; rel="prev"'
         session = _serve(
-            (_next(positions[0], address), [{"n": 1}]),
-            (f"{prev}, {_next(positions[1], address)}", [{"n": 2}]),
-            (prev, [{"n": 3}]),
+            (_middle(1, positions[0], address), [{"n": 1}]),
+            (_middle(2, positions[1], address), [{"n": 2}]),
+            (_back(3), [{"n": 3}]),
         )
         assert _paginate(session, URL, FILTERS) == [{"n": 1}, {"n": 2}, {"n": 3}]
         asked = [(c.args[0], c.kwargs["params"]) for c in session.get.call_args_list]
@@ -305,9 +315,10 @@ class TestPageLinks:
             f"{_next('after=a')}, {_next('after=a')}",
             f"{_next('per_page=100')}, {_next('state=open')}",
             f'<{URL}?state=open&per_page=100>; rel="next", ' * 2
-            + f'<{URL}?page=1>; rel="prev"',
+            + _link("first", "page=1"),
+            f"{_next('page=2')}, {_link('last', 'page=2')}, {_link('last', 'page=3')}",
         ],
-        ids=["two cursors", "same cursor twice", "bad twice", "no position twice"],
+        ids=["two cursors", "same cursor", "bad twice", "no position", "two last"],
     )
     def test_two_next_targets_stop_the_read(self, link: str) -> None:
         self._stops(link)
@@ -324,6 +335,11 @@ class TestPageLinks:
             "after",
             "page=2&",
             "after=%ff",
+            "after=%ZZ",
+            "after=a%",
+            "after=a%4",
+            "after=a%4g",
+            "page=2&%zz=1",
             "page=2&before=a",
             "page=2&state=open",
             "page=2&state=closed",
@@ -397,30 +413,99 @@ class TestPageLinks:
         ],
     )
     def test_pages_out_of_order_stop_the_read(self, positions: tuple[str, ...]) -> None:
-        self._stops(*map(_next, positions))
+        self._stops(*(_middle(n, p) for n, p in enumerate(positions, 1)))
 
     def test_the_page_limit_stops_the_read(self) -> None:
-        self._stops(*[_next(f"after=c{n}") for n in range(100)])
+        self._stops(*[_middle(n, f"after=c{n}") for n in range(1, 101)])
 
     def test_the_limit_itself_can_still_be_complete(self) -> None:
-        pages = [(_next(f"page={n}"), [{}]) for n in range(2, 101)]
+        pages = [(_middle(n, f"page={n + 1}"), [{}]) for n in range(1, 100)]
         assert len(_paginate(_serve(*pages, (_back(100), [{}])), URL, FILTERS)) == 100
 
-    @pytest.mark.parametrize("link", [_beyond(2), _beyond(9), None])
+    @pytest.mark.parametrize(
+        "link", [_beyond(2), _beyond(9), None, _link("first", "page=1"), _back(2)]
+    )
     def test_a_later_page_without_next_must_say_it_is_the_last(
         self, link: str | None
     ) -> None:
         """An alert closed during the read can leave the next page number empty."""
         session = _serve(
-            (_next("page=2"), [{"n": 1}]), (_next("page=3"), [{"n": 2}]), (link, [])
+            (_next("page=2"), [{"n": 1}]),
+            (_middle(2, "page=3"), [{"n": 2}]),
+            (link, []),
         )
         rows: list[dict] = []
         with pytest.raises(ValueError):
             _paginate(session, URL, FILTERS, rows)
         assert rows == [{"n": 1}, {"n": 2}]
 
-    def test_a_first_page_that_names_a_last_page_stops_the_read(self) -> None:
-        self._stops(_beyond(1))
+    @pytest.mark.parametrize(
+        "link", [_beyond(1), _link("last", "page=1"), _link("prev", "page=0")]
+    )
+    def test_a_single_page_names_no_other_page(self, link: str) -> None:
+        self._stops(link)
+
+    @pytest.mark.parametrize("last", [(3, None), (3, 2), (2, 3)])
+    def test_the_list_must_reach_every_last_page_it_named(
+        self, last: tuple[int, int | None]
+    ) -> None:
+        """Three pages were named and only two came: the count is not available."""
+        first = f"{_next('page=2')}, {_link('last', f'page={last[0]}')}"
+        if last[1] is None:
+            pages = [(first, []), (_back(2), [])]
+        else:
+            second = f"{_middle(2, 'page=3')}, {_link('last', f'page={last[1]}')}"
+            pages = [(first, []), (second, []), (_back(3), [])]
+        address = {"dependabot": pages, "code-scanning": pages}
+        asked: dict[str, int] = dict.fromkeys(address, 0)
+
+        def _get(url: str, **_: object) -> requests.Response:
+            kind = url.split("/")[-2]
+            if kind not in address:
+                return _page(None, [])
+            asked[kind] += 1
+            link, body = address[kind][asked[kind] - 1]
+            return _page(link and link.replace("dependabot", kind), body)
+
+        data = fetch_ghas_alerts(
+            [_make_audit("one-repo")], token="tok", session=SimpleNamespace(get=_get)
+        )["one-repo"]
+        complete = last[1] is not None
+        assert data["dependabot"]["available"] is complete
+        assert data["code_scanning"]["available"] is complete
+        assert data["secret_scanning"]["available"] is True
+
+    @pytest.mark.parametrize("last", ["page=x", "page=", "after=1", "before=1"])
+    def test_a_last_page_that_cannot_be_read_stops_the_read(self, last: str) -> None:
+        self._stops(f"{_next('page=2')}, {_link('last', last)}")
+
+    @pytest.mark.parametrize(
+        "wrong", [_link("prev", "page=2"), _link("first", "page=2")]
+    )
+    def test_links_of_another_page_stop_the_read(self, wrong: str) -> None:
+        right = _link("prev", "page=1")
+        final = wrong if '"prev"' in wrong else f"{right}, {wrong}"
+        self._stops(_next("page=2"), final)
+
+    def test_an_alert_that_comes_twice_stops_the_read(self) -> None:
+        """The list moved while it was read, so another alert may be missing."""
+        same = [{"number": 7}]
+        session = _serve((_next("page=2"), same), (_back(2), same))
+        with pytest.raises(ValueError):
+            _paginate(session, URL, FILTERS)
+
+    @pytest.mark.parametrize("path", ["repos/octocat/one-repo", "repositories/7"])
+    def test_a_proxy_address_may_look_like_a_repository_number(
+        self, path: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base = "https://proxy.test/repositories/42"
+        monkeypatch.setattr(ghas_alerts, "GITHUB_API_BASE_URL", base)
+        url = f"{base}/repos/octocat/one-repo/dependabot/alerts"
+        link = _next("page=2", f"{base}/{path}/dependabot/alerts")
+        session = _serve((link, [{"n": 1}]), (link.replace("42", "43"), []))
+        with pytest.raises(ValueError, match="not this request"):
+            _paginate(session, url, FILTERS)
+        assert session.get.call_count == 2
 
     @pytest.mark.parametrize("body", [None, {}, "text", [{"n": 2}, None]])
     def test_a_body_that_is_no_alert_list_stops_the_read(self, body: object) -> None:
@@ -454,10 +539,8 @@ class TestRandomPageChains:
     """Random chains: complete is allowed only when every page was read."""
 
     SEED, CHAINS = 439, 5_000
+    # Ways to spoil the next link of a page.
     ODD = (
-        lambda link: "",
-        lambda link: None,
-        lambda link: _beyond(9),
         lambda link: f"{link}, {link.replace('100&', '100&x')}",
         lambda link: f"{link}, {link}",
         lambda link: link.replace('"', ""),
@@ -468,13 +551,52 @@ class TestRandomPageChains:
         lambda link: link.replace(">", "&page=9>"),
         lambda link: link.replace(">", "&q=1>"),
         lambda link: link.replace(">", "#x>"),
+        lambda link: link.replace(">", "%ZZ>"),
         lambda link: link.replace(">", ""),
         lambda link: link.replace("open", "closed"),
         lambda link: link.replace("api.", "www."),
         lambda link: link.replace("dependabot", "other"),
         lambda link: re.sub("(page|after)=[^&>]*>", ">", link),
-        lambda link: re.sub("(page|after)=[^&>]*>", r"\\1=>", link),
+        lambda link: re.sub("(page|after)=[^&>]*>", r"\1=>", link),
     )
+
+    def _spoil(self, rng: random.Random, n: int, size: int, page: dict) -> None:
+        """Make one thing wrong on page ``n`` (from 0) of ``size`` pages."""
+        links, final = page["links"], n == size - 1
+        numbered = page["numbered"]
+        faults = ["early last", "blank header", "same alert"]
+        faults += ["odd next", "jump"] if not final else []
+        faults += ["no prev", "no header", "wrong prev"] if n else ["prev"]
+        # A first page without any link looks like a list of one page.
+        faults += ["cut short"] if numbered and n and not final else []
+        faults += ["high last"] if numbered and not final else []
+        fault = rng.choice(faults)
+        if fault == "early last":
+            links.pop("next", None)
+            links["last"] = _link("last", f"page={rng.randint(1, 9)}")
+        elif fault == "blank header":
+            page["links"] = {"": ""}
+        elif fault == "same alert":
+            page["rows"] = [{"number": 0}] * (1 if n else 2)
+        elif fault == "odd next":
+            links["next"] = rng.choice(self.ODD)(links["next"])
+        elif fault == "jump":
+            # A cursor that skips a page looks like any other, so none does here.
+            others = [m for m in range(size) if m <= n or (numbered and m != n + 1)]
+            m = rng.choice(others)
+            links["next"] = _next(f"page={m + 1}" if numbered else f"after=c{m}")
+        elif fault == "no prev":
+            del links["prev"]
+        elif fault == "no header":
+            page["links"] = {}
+        elif fault == "wrong prev":
+            links["prev"] = _link("prev", f"page={rng.choice([n - 1, n + 1])}")
+        elif fault == "prev":
+            links["prev"] = _link("prev", "page=1")
+        elif fault == "cut short":
+            del links["next"], links["last"]
+        elif fault == "high last":
+            links["last"] = _link("last", f"page={size + rng.randint(1, 3)}")
 
     def test_complete_means_every_page_was_read(self) -> None:
         rng = random.Random(self.SEED)
@@ -482,49 +604,48 @@ class TestRandomPageChains:
         for _ in range(self.CHAINS):
             size = rng.randint(1, 6)
             numbered = rng.random() < 0.5
-            names = [str(n + 1) if numbered else f"c{n}" for n in range(size)]
-            kind = "page" if numbered else "after"
-            following = [n + 1 for n in range(size)]
-            clean = True
-            if rng.random() < 0.3:
-                n = rng.randrange(size)
-                # A cursor that skips a page looks like any other, so none does here.
-                following[n] = rng.randrange(size if numbered else n + 1)
-                clean = following[n] == n + 1
-            links: list[str | None] = []
+            pages: list[dict] = []
             for n in range(size):
-                if following[n] == size:
-                    links.append(_back(size) if n else None)
-                    continue
                 address = rng.choice([URL, BY_NUMBER])
-                link = _next(f"{kind}={names[following[n]]}", address)
-                if rng.random() < 0.1:
-                    odd = rng.choice(self.ODD)
-                    # No header on the first page is what a single page looks like.
-                    link, clean = odd(link) if n or odd(link) else "", False
-                if link and rng.random() < 0.3:
-                    other = f'<{URL}?page=1>; rel="{rng.choice(["prev", "last"])}"'
-                    link = ", ".join(rng.sample([link, other], 2))
-                links.append(link)
+                named = {}
+                if n:
+                    named["prev"] = f"page={n}" if numbered else f"before=c{n}"
+                if n and numbered:
+                    named["first"] = "page=1"
+                if n < size - 1:
+                    named["next"] = f"page={n + 2}" if numbered else f"after=c{n + 1}"
+                if n < size - 1 and numbered:
+                    named["last"] = f"page={size}"
+                links = {rel: _link(rel, at, address) for rel, at in named.items()}
+                pages.append(
+                    {"links": links, "numbered": numbered, "rows": [{"number": n}]}
+                )
+            clean = rng.random() < 0.55
+            if not clean:
+                n = rng.randrange(size)
+                self._spoil(rng, n, size, pages[n])
             read: list[int] = []
 
             def _get(url: str, params: dict, **_: object) -> requests.Response:
                 assert url == URL
                 assert {k: params[k] for k in FILTERS} == FILTERS
-                n = names.index(params[kind]) if kind in params else 0
+                n = int(params.get("page", 1)) - 1
+                n = int(params["after"][1:]) if "after" in params else n
                 read.append(n)
-                return _page(links[n], [{"n": n}])
+                entries = list(pages[n]["links"].values())
+                rng.shuffle(entries)
+                return _page(", ".join(entries) if entries else None, pages[n]["rows"])
 
             session, rows = SimpleNamespace(get=_get), []
             try:
                 _paginate(session, URL, FILTERS, rows)
             except ValueError:
                 stopped += 1
-                assert not clean
+                assert not clean, pages
             else:
                 complete += 1
-                assert read == list(range(size)), links
-            assert rows == [{"n": n} for n in read]
+                assert clean and read == list(range(size)), pages
+            assert rows == [row for n in read for row in pages[n]["rows"]]
         assert min(complete, stopped) > self.CHAINS // 4
 
 

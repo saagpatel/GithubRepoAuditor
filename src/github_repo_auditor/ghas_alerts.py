@@ -58,38 +58,38 @@ _CODE_SCANNING_BUCKET: dict[str, str] = {
 }
 
 
-# One entry of a Link header, exactly as GitHub writes it.
-_LINK = r'<([^<>\s#]+)>; rel="(next|prev|first|last)"'
+# One entry of a Link header, exactly as GitHub writes it, and what each may name.
+_LINK = r'<((?:[^<>\s#%]|%[0-9A-Fa-f]{2})+)>; rel="(next|prev|first|last)"'
+_NAMES = {"next": "page after", "prev": "page before", "first": "page", "last": "page"}
 _MAX_PAGES = 100
 
 
-def _next_position(header: str | None, url: str, params: dict) -> dict[str, str]:
-    """Return the ``page`` or ``after`` to ask for next; empty on the last page.
+def _read_links(header: str | None, url: str, params: dict) -> dict[str, tuple]:
+    """Return the position that each link names, such as ``("page", "2")``.
 
-    The next link must be this request plus that one position; GitHub may write
-    the repository in it as a number. Anything else raises ValueError.
+    Every link must be this request plus one position; GitHub may write the
+    repository in it as a number. Anything else raises ValueError.
     """
     if header is None:
         return {}
     if not (header.isascii() and re.fullmatch(f"{_LINK}(, {_LINK})*", header)):
         raise ValueError("Link header cannot be read")
-    links = re.findall(_LINK, header)
-    targets = [target for target, rel in links if rel == "next"]
-    if not targets:
-        if any(rel == "last" for _, rel in links):
-            raise ValueError("The last page never names a last page")
-        return {}
-    address, _, query = targets[0].partition("?")
-    address = re.sub(r"/repositories/[0-9]+/", "/repositories/0/", address)
-    numbered = re.sub(r"/repos/[^/]+/[^/]+/", "/repositories/0/", url)
-    pairs = parse_qsl(query, True, True, errors="strict")
-    added = [(k, v) for k, v in pairs if k in ("page", "after") and v.strip()]
-    expected = sorted([*params.items(), *added])
-    if (len(targets), len(added)) != (1, 1) or address not in (url, numbered):
-        raise ValueError("Next link does not name one position in this list")
-    if sorted(pairs) != expected:
-        raise ValueError("Next link changes the request")
-    return dict(added)
+    kind_of_list = "/".join(url.split("/")[-2:])
+    numbered = f"{re.escape(GITHUB_API_BASE_URL)}/repositories/[0-9]+/{kind_of_list}"
+    links: dict[str, tuple] = {}
+    for target, rel in re.findall(_LINK, header):
+        address, _, query = target.partition("?")
+        pairs = parse_qsl(query, True, True, errors="strict")
+        added = [(k, v) for k, v in pairs if k in _NAMES[rel].split() and v.strip()]
+        if (
+            rel in links
+            or len(added) != 1
+            or sorted(pairs) != sorted([*params.items(), *added])
+            or (address != url and not re.fullmatch(numbered, address))
+        ):
+            raise ValueError("A link is not this request plus one position")
+        links[rel] = added[0]
+    return links
 
 
 def _paginate(
@@ -103,6 +103,7 @@ def _paginate(
     rows = [] if rows is None else rows
     position: dict[str, str] = {}
     seen: set[str] = set()
+    last = 1  # the highest last page that any page of this read has named
     for number in range(1, _MAX_PAGES + 1):
         query = {**params, **position}
         resp = session.get(url, params=query, timeout=30, allow_redirects=False)
@@ -115,19 +116,26 @@ def _paginate(
         rows.extend(row for row in page if isinstance(row, dict))
         if not all(isinstance(row, dict) for row in page):
             raise ValueError("Expected a list of alert objects")
-        # Only a first page may come without the header; later ones link back.
-        header = resp.headers.get("Link", "" if position else None)
-        following = _next_position(header, url, params)
-        if not following:
-            return rows
-        if (
-            following.get("page", str(number + 1)) != str(number + 1)
-            or following.keys() != (position or following).keys()
-            or not seen.isdisjoint(following.values())
+        alerts = [str(row["number"]) for row in rows if "number" in row]
+        if len(set(alerts)) != len(alerts):
+            raise ValueError("The list moved: an alert came twice")
+        links = _read_links(resp.headers.get("Link"), url, params)
+        near = {"first": "1", "prev": str(number - 1), "next": str(number + 1)}
+        if ("prev" in links) != (number > 1) or any(
+            kind == "page" and value != near.get(rel, value)
+            for rel, (kind, value) in links.items()
         ):
+            raise ValueError("The links do not belong to this page")
+        last = max(last, int(links.get("last", ("page", "1"))[1]))
+        if "next" not in links:
+            if "last" in links or number < last:
+                raise ValueError("The list ended before its last page")
+            return rows
+        kind, value = links["next"]
+        if value in seen or (position and kind not in position):
             raise ValueError("Next link does not lead to the next page")
-        seen.update(following.values())
-        position = following
+        seen.add(value)
+        position = {kind: value}
     raise ValueError("More pages than this reader follows")
 
 
