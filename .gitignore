@@ -67,3 +67,7 @@ build/
 *.key
 id_ed25519
 *.mobileprovision
+
+# Local settings and a local catalog can name private repositories
+/audit-config.yaml
+/config/portfolio-catalog.local.yaml

@@ -537,6 +537,14 @@ Common fixes:
 
 There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
 
+### A catalog that stays on this machine
+
+`config/portfolio-catalog.yaml` is public and lists public repositories only. A full catalog can stay in `config/portfolio-catalog.local.yaml`, which Git and Docker builds ignore. Name it with `--catalog config/portfolio-catalog.local.yaml`; it is used instead of the public one, so it needs the public rows too.
+
+A checkout that needs more than the public rows: between two scheduled runs, copy `config/portfolio-catalog.yaml` to `config/portfolio-catalog.local.yaml`, then update the checkout. Do not commit the copy: Git ignores it only after the update. If a local catalog is already there, keep it and check that it has the rows you need. If you have already updated, take the earlier `config/portfolio-catalog.yaml` from Git history instead.
+
+After the update, add `--catalog config/portfolio-catalog.local.yaml` to the commands you already run, before the next scheduled run, and keep their other options and their order. That goes for `portfolio_cohort_plan`, `operator_os_seam_linter` and every `audit` command that reads or writes a catalog, among them `--portfolio-truth`, `--portfolio-context-recovery` and `--execute-proposals`. Each of them uses the public catalog unless told otherwise. For `audit` commands, `catalog: config/portfolio-catalog.local.yaml` in `audit-config.yaml` does the same. Check the path in each checkout: `--portfolio-truth` treats a missing file as an empty catalog, without a warning.
+
 ## Proof Packages
 
 Cross-repo done-state proof now uses `proof-package.v1`; see

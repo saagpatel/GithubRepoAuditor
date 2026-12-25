@@ -194,14 +194,13 @@ def test_catalog_entry_for_repo_defaults_automation_eligible_false():
 
 
 def test_live_catalog_archives_tribunal_reactivated_recovery_repos() -> None:
-    # The 2026-06 recovery settlement archived these two and the 2026-07-17
-    # Portfolio Tribunal ledger reactivated them; the reckoning then archived
-    # both on GitHub, so each row carries the archive contract again.
+    # Archived in 2026-06, reactivated by an operator decision on 2026-07-17, then
+    # archived on GitHub, so the row carries the archive contract again.
     # Automation stays off.
     catalog_path = Path(__file__).parents[1] / "config" / "portfolio-catalog.yaml"
     catalog = load_portfolio_catalog(catalog_path)
 
-    for repo_name in ("engraph", "reliability-vault"):
+    for repo_name in ("engraph",):
         entry = catalog["repos"][repo_name]
         assert entry["lifecycle_state"] == "archived"
         assert entry["operating_path"] == "archive"
@@ -221,11 +220,8 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
         "mcp-trust": "infrastructure",
         "bridge-db": "infrastructure",
         "GithubRepoAuditor": "infrastructure",
-        "PortfolioCommandCenter": "infrastructure",
-        "personal-ops": "infrastructure",
         "saagpatel/operant": "infrastructure",
         "AIGCCore": "infrastructure",
-        "safelight": "commercial",
     }
     for repo_name, category in tier_zero.items():
         entry = catalog["repos"][repo_name.lower()]
@@ -238,15 +234,10 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
     assert explainer["lifecycle_state"] == "archived"
     assert explainer["operating_path"] == "archive"
 
-    portfolio_index = catalog["repos"]["portfolio-index"]
-    assert portfolio_index["lifecycle_state"] == "manual-only"
-    assert portfolio_index["operating_path"] == "maintain"
-    assert portfolio_index["category"] == "commercial"
-
     # OPERANT has one logical identity with two catalog lookup keys: the canonical
     # GitHub full name and the local checkout basename. Normalize that alias before
-    # asserting exclusivity so a duplicate lookup contract is not mistaken for a
-    # ninth project.
+    # asserting exclusivity so a duplicate lookup contract is not mistaken for
+    # another project.
     operant_alias = catalog["repos"]["operant-public"]
     canonical_operant = catalog["repos"]["saagpatel/operant"]
     for field in ("lifecycle_state", "operating_path", "category"):
@@ -266,11 +257,7 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
     # the operator asks for them. They do not create default portfolio attention.
     manual_only = {
         "mcpforge",
-        "mcpaudit-web",
         "notification-hub",
-        "cross-system-smoke",
-        "continuity",
-        "portfolio-index",
         "portfolio-mcp",
         "rag-knowledge-base",
     }
@@ -281,41 +268,25 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
     # archive contract, overriding its former manual-only or active state.
     for repo_name in (
         # wave 0
-        "portfolio-tribunal",
-        "consolidation-map",
-        "Lazarus",
-        "repository-renaissance",
         "portfolio-health",
         # waves 1-3
-        "_machine/machine-control-tower",
         "knowledgecore",
-        "operating-memory-os",
-        "ApplyKit",
         "AIWorkFlow",
-        "OddworksCabinet",
         "DNSWatcher",
         "AssistSupport",
         "Calibrate",
         "Chromafield",
         "Seismoscope",
         "JSMTicketAnalyticsExport",
-        "operator-os-docs",
         # waves 4-8
         "agent-bridge",
         "cross-provider-egress-guard",
         "cost-tracker",
-        "peer-agent-tools",
         "JobCommandCenter",
-        "Phantom Frequencies",
-        "SignalDecay",
-        "Afterimage",
         "Liminal",
         "DeepTank",
         "BattleGrid",
-        "Temper",
-        "book-two-manuscript",
         "ccusage",
-        "manipulable-library",
         "gpt_rag",
         # Both the local-path row and the canonical GitHub row must agree.
         "OrbitMechanic",
@@ -698,7 +669,7 @@ def test_live_catalog_migration_is_lossless_for_every_entry() -> None:
     migration: reconstruct the pre-migration catalog by mechanically inverting the
     rename on the live (migrated) file, then assert every repo and group entry
     resolves to the identical *stable path* either way. This runs against the real,
-    full catalog (179 repo entries), not a toy sample.
+    full tracked catalog, not a toy sample.
 
     `path_source` is deliberately NOT required to match: moving a value from the
     deprecated `intended_disposition` fallback to the canonical `operating_path`
