@@ -119,6 +119,8 @@ DEFAULT_SUPPLEMENTARY: list[dict] = [
 # Memory slugs that are notes about a project, not their own project.
 # slug -> parent canonical_key (empty string = pure meta, attach to nothing).
 DEFAULT_MEMORY_META: dict[str, str] = {
+    "personal_ops_codebase": "supp:personal-ops",
+    "personal_ops_vision": "supp:personal-ops",
     "github_repo_auditor_future_arcs": "GithubRepoAuditor",
     "skill_library_port_2026-05": "",
     "skill_eval_harness_2026-05": "",
