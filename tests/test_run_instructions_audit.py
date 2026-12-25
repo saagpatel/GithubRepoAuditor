@@ -20,7 +20,7 @@ from github_repo_auditor.run_instructions_audit import (
 def test_is_fork_junk_flags_known_patterns():
     assert is_fork_junk("AssistSupport-openssl-cve-2026-42327")
     assert is_fork_junk("BrowserHistoryVisualizer-security-fix")
-    assert is_fork_junk("ApplyKit-private-history-backup-20260517.bundle")
+    assert is_fork_junk("ExampleKit-private-history-backup-20200101.bundle")
     assert not is_fork_junk("Fun:GamePrjs/BattleGrid")
     assert not is_fork_junk("mcpforge")
 

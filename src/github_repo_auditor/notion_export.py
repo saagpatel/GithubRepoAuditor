@@ -10,6 +10,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor.local_config import local_or_tracked
 from github_repo_auditor.registry_parser import _normalize
 
 RAW_EXCERPT_LIMIT = 2000
@@ -151,7 +152,7 @@ def _load_project_map(config_dir: Path) -> dict[str, dict]:
     The project registry takes page ids from the live Notion snapshot instead,
     so nothing else reads this file.
     """
-    path = config_dir / "notion-repo-map.json"
+    path = local_or_tracked(config_dir / "notion-repo-map.json")
     if not path.is_file():
         return {}
     try:

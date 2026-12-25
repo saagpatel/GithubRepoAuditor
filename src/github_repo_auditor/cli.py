@@ -2198,6 +2198,7 @@ def main() -> None:
 
     # Load config file and merge into args (CLI flags take precedence)
     from github_repo_auditor.config import inspect_config, merge_config_with_args
+    from github_repo_auditor.local_config import LocalConfigError, check_local_config
 
     config_inspection = inspect_config(Path(args.config) if args.config else None)
     catalog_given = getattr(args, "catalog", None) is not None
@@ -2215,6 +2216,11 @@ def main() -> None:
             args.catalog = Path(str(named)).expanduser()
             if not isinstance(named, str) or not args.catalog.is_file():
                 parser.error("the catalog named in the config file is not a file")
+    if not getattr(args, "doctor", False):
+        try:
+            check_local_config()
+        except LocalConfigError as error:
+            parser.error(str(error))
     setattr(args, "_preflight_summary", {})
     if not getattr(args, "approval_reviewer", None):
         args.approval_reviewer = default_approval_reviewer()

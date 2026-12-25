@@ -106,11 +106,16 @@ def test_reports_read_the_named_catalog(folder: Path, monkeypatch) -> None:
         module.apply_portfolio_catalog(None, SimpleNamespace(catalog=args[0]))
 
 
-def test_git_ignores_both_local_files() -> None:
+def test_git_ignores_the_local_files() -> None:
     root = Path(__file__).parents[1]
     if not (root / ".git").exists():
         pytest.skip("not a Git checkout")
-    names = ["audit-config.yaml", LOCAL]
+    names = [
+        "audit-config.yaml",
+        LOCAL,
+        "config/notion-repo-map.local.json",
+        "config/project-registry-overrides.local.json",
+    ]
     found = subprocess.run(
         ["git", "check-ignore", *names], cwd=root, capture_output=True, text=True
     )
