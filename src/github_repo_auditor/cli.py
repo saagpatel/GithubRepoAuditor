@@ -2201,7 +2201,13 @@ def main() -> None:
 
     config_inspection = inspect_config(Path(args.config) if args.config else None)
     if config_inspection.data:
+        given = getattr(args, "catalog", None)
         merge_config_with_args(args, config_inspection.data)
+        if given is None and getattr(args, "catalog", None) is not None:
+            args.catalog = Path(args.catalog).expanduser()
+            if not args.catalog.is_file():
+                # Going on would describe every repository as undeclared.
+                parser.error("the catalog named in the config file is not a file")
     setattr(args, "_preflight_summary", {})
     if not getattr(args, "approval_reviewer", None):
         args.approval_reviewer = default_approval_reviewer()

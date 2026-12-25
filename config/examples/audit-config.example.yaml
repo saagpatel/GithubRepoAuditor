@@ -24,6 +24,9 @@ portfolio_profile: default
 # collection: showcase
 # scoring_profile: shipping
 
+# A catalog that names private repositories stays in a file Git ignores
+# catalog: config/portfolio-catalog.local.yaml
+
 # Optional enrichment
 # scorecard: true
 # notion_sync: true

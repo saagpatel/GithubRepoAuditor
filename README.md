@@ -535,6 +535,16 @@ Common fixes:
 - Missing baseline report: run a full audit before using `--repos`, `--incremental`, or other baseline-dependent workflows.
 - Config/profile errors: fix `audit-config.yaml` syntax or choose an existing scoring profile under `config/scoring-profiles/`.
 
+### A catalog that stays on this machine
+
+`config/portfolio-catalog.yaml` is public. To describe repositories that should not be named there, keep a full catalog in `config/portfolio-catalog.local.yaml` and name it once in `audit-config.yaml`:
+
+```yaml
+catalog: config/portfolio-catalog.local.yaml
+```
+
+Git ignores both files. The local catalog replaces the public one for every `audit` run in that folder, so it needs the public entries too, and commands that write to the catalog write to the local file. `--catalog` still wins. If the file is missing, the run stops. `operator-os-seam-linter` and the cohort plan do not read `audit-config.yaml`; give them `--catalog`.
+
 There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
 
 ## Proof Packages
