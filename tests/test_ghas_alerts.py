@@ -14,7 +14,6 @@ import requests
 
 from github_repo_auditor.ghas_alerts import (
     _GHAS_CACHE_PARAMS,
-    _MAX_PAGES,
     _paginate,
     fetch_ghas_alerts,
     format_ghas_summary,
@@ -201,7 +200,7 @@ class TestPagination:
             if (params or {}).get("after") == "page2token":
                 # Second page of dependabot alerts (position from Link header)
                 resp.json.return_value = page2_alerts
-                resp.headers = {}
+                resp.headers = {"Link": _back(2)}
             elif "dependabot" in url:
                 # First page of dependabot alerts
                 resp.json.return_value = page1_alerts
@@ -234,17 +233,33 @@ def _next(position: str, address: str = BY_NUMBER) -> str:
     return f'<{address}?state=open&per_page=100&{position}>; rel="next"'
 
 
+def _back(page: int) -> str:
+    """The Link header of the last page, which has no rel="last"."""
+    start = f"<{BY_NUMBER}?state=open&per_page=100"
+    return f'{start}&page={page - 1}>; rel="prev", {start}&page=1>; rel="first"'
+
+
+def _beyond(last: int) -> str:
+    """The header GitHub sends for a page number after the last page."""
+    start = f"<{BY_NUMBER}?state=open&per_page=100"
+    prev, end = (f'{start}&page={last}>; rel="{rel}"' for rel in ("prev", "last"))
+    return f'{prev}, {end}, {start}&page=1>; rel="first"'
+
+
+def _page(link: str | None, body: object) -> requests.Response:
+    """A real response, so that every way to read its links works."""
+    resp = requests.Response()
+    resp.status_code, resp._content = 200, json.dumps(body).encode()
+    resp.encoding = "utf-8"
+    if link is not None:
+        resp.headers["Link"] = link
+    return resp
+
+
 def _serve(*pages: tuple[str | None, object]) -> MagicMock:
     """A session that answers request N with page N: (Link header, body)."""
-    responses = []
-    for link, body in pages:
-        resp = requests.Response()
-        resp.status_code, resp._content = 200, json.dumps(body).encode()
-        if link is not None:
-            resp.headers["Link"] = link
-        responses.append(resp)
     session = MagicMock(spec=requests.Session)
-    session.get.side_effect = responses
+    session.get.side_effect = [_page(link, body) for link, body in pages]
     return session
 
 
@@ -279,7 +294,7 @@ class TestPageLinks:
         assert asked == [(URL, FILTERS), *[(URL, {**FILTERS, **s}) for s in steps]]
 
     def test_a_cursor_is_passed_on_unchanged(self) -> None:
-        session = _serve((_next("after=a%2Bb%2F%3D%3D"), []), (None, []))
+        session = _serve((_next("after=a%2Bb%2F%3D%3D"), []), (_back(2), []))
         _paginate(session, URL, FILTERS)
         assert session.get.call_args.kwargs["params"]["after"] == "a+b/=="
 
@@ -385,11 +400,27 @@ class TestPageLinks:
         self._stops(*map(_next, positions))
 
     def test_the_page_limit_stops_the_read(self) -> None:
-        self._stops(*[_next(f"after=c{n}") for n in range(_MAX_PAGES)])
+        self._stops(*[_next(f"after=c{n}") for n in range(100)])
 
     def test_the_limit_itself_can_still_be_complete(self) -> None:
-        pages = [(_next(f"page={n}"), [{}]) for n in range(2, _MAX_PAGES + 1)]
-        assert len(_paginate(_serve(*pages, (None, [{}])), URL, FILTERS)) == _MAX_PAGES
+        pages = [(_next(f"page={n}"), [{}]) for n in range(2, 101)]
+        assert len(_paginate(_serve(*pages, (_back(100), [{}])), URL, FILTERS)) == 100
+
+    @pytest.mark.parametrize("link", [_beyond(2), _beyond(9), None])
+    def test_a_later_page_without_next_must_say_it_is_the_last(
+        self, link: str | None
+    ) -> None:
+        """An alert closed during the read can leave the next page number empty."""
+        session = _serve(
+            (_next("page=2"), [{"n": 1}]), (_next("page=3"), [{"n": 2}]), (link, [])
+        )
+        rows: list[dict] = []
+        with pytest.raises(ValueError):
+            _paginate(session, URL, FILTERS, rows)
+        assert rows == [{"n": 1}, {"n": 2}]
+
+    def test_a_first_page_that_names_a_last_page_stops_the_read(self) -> None:
+        self._stops(_beyond(1))
 
     @pytest.mark.parametrize("body", [None, {}, "text", [{"n": 2}, None]])
     def test_a_body_that_is_no_alert_list_stops_the_read(self, body: object) -> None:
@@ -425,6 +456,8 @@ class TestRandomPageChains:
     SEED, CHAINS = 439, 5_000
     ODD = (
         lambda link: "",
+        lambda link: None,
+        lambda link: _beyond(9),
         lambda link: f"{link}, {link.replace('100&', '100&x')}",
         lambda link: f"{link}, {link}",
         lambda link: link.replace('"', ""),
@@ -461,13 +494,15 @@ class TestRandomPageChains:
             links: list[str | None] = []
             for n in range(size):
                 if following[n] == size:
-                    links.append(rng.choice([None, f'<{URL}?page=1>; rel="prev"']))
+                    links.append(_back(size) if n else None)
                     continue
                 address = rng.choice([URL, BY_NUMBER])
                 link = _next(f"{kind}={names[following[n]]}", address)
                 if rng.random() < 0.1:
-                    link, clean = rng.choice(self.ODD)(link), False
-                if rng.random() < 0.3:
+                    odd = rng.choice(self.ODD)
+                    # No header on the first page is what a single page looks like.
+                    link, clean = odd(link) if n or odd(link) else "", False
+                if link and rng.random() < 0.3:
                     other = f'<{URL}?page=1>; rel="{rng.choice(["prev", "last"])}"'
                     link = ", ".join(rng.sample([link, other], 2))
                 links.append(link)
@@ -478,12 +513,7 @@ class TestRandomPageChains:
                 assert {k: params[k] for k in FILTERS} == FILTERS
                 n = names.index(params[kind]) if kind in params else 0
                 read.append(n)
-                return SimpleNamespace(
-                    status_code=200,
-                    raise_for_status=lambda: None,
-                    json=lambda: [{"n": n}],
-                    headers={} if links[n] is None else {"Link": links[n]},
-                )
+                return _page(links[n], [{"n": n}])
 
             session, rows = SimpleNamespace(get=_get), []
             try:

@@ -73,8 +73,11 @@ def _next_position(header: str | None, url: str, params: dict) -> dict[str, str]
         return {}
     if not (header.isascii() and re.fullmatch(f"{_LINK}(, {_LINK})*", header)):
         raise ValueError("Link header cannot be read")
-    targets = [target for target, rel in re.findall(_LINK, header) if rel == "next"]
+    links = re.findall(_LINK, header)
+    targets = [target for target, rel in links if rel == "next"]
     if not targets:
+        if any(rel == "last" for _, rel in links):
+            raise ValueError("The last page never names a last page")
         return {}
     address, _, query = targets[0].partition("?")
     address = re.sub(r"/repositories/[0-9]+/", "/repositories/0/", address)
@@ -112,7 +115,9 @@ def _paginate(
         rows.extend(row for row in page if isinstance(row, dict))
         if not all(isinstance(row, dict) for row in page):
             raise ValueError("Expected a list of alert objects")
-        following = _next_position(resp.headers.get("Link"), url, params)
+        # Only a first page may come without the header; later ones link back.
+        header = resp.headers.get("Link", "" if position else None)
+        following = _next_position(header, url, params)
         if not following:
             return rows
         if (
