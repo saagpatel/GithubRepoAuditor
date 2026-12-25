@@ -10,6 +10,8 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 
+from github_repo_auditor import ghas_alert_details, ghas_alerts
+from github_repo_auditor.app.run_audit import _write_ghas_report
 from github_repo_auditor.cli import _run_security_burndown_mode
 from github_repo_auditor.ghas_alert_details import (
     attach_dependabot_details,
@@ -985,6 +987,53 @@ class TestUnreadRepos:
         assert ("Incomplete" not in text) is complete
         assert ("GHSA" in text) is bool(found)
         assert "clear" not in text
+
+    def test_audit_saves_that_only_the_detail_read_failed(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        reads = {"dependabot": 0}
+
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
+            resp = requests.Response()
+            resp.status_code, resp._content = 200, b"[]"
+            if "dependabot" in url:
+                reads["dependabot"] += 1
+                # Counts are read first. The second read of the same page fails.
+                resp.status_code = 200 if reads["dependabot"] == 1 else 502
+            return resp
+
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = _get
+        monkeypatch.setattr(
+            ghas_alert_details, "_make_session", lambda token, _session: session
+        )
+        monkeypatch.setattr(ghas_alerts, "_make_session", lambda token, _: session)
+        _write_ghas_report(
+            SimpleNamespace(
+                username="octocat", generated_at=datetime.datetime(2026, 1, 1)
+            ),
+            [_make_audit("repo")],
+            SimpleNamespace(token="tok"),
+            tmp_path,
+            None,
+        )
+        (path,) = tmp_path.glob("ghas-alerts-octocat-*.json")
+        entry = json.loads(path.read_text(encoding="utf-8"))["repo"]
+        assert entry["dependabot"]["available"] is True
+        assert entry["dependabot_details_complete"] is False
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            {"scope": "development", "severity": "high", "first_patched_version": "2"},
+            {"scope": None, "severity": "critical", "first_patched_version": None},
+            {"scope": None, "severity": "low", "first_patched_version": "2"},
+        ],
+        ids=["build tool", "no fix", "low"],
+    )
+    def test_alerts_outside_the_report_do_not_make_a_gap(self, row: dict) -> None:
+        entry = {"dependabot": {"available": True}, "dependabot_details": [row]}
+        assert build_security_burndown({"r": entry}).unread_repos == ()
 
     def test_repo_without_a_detail_read_is_incomplete(self) -> None:
         entry: dict = {"repo": {}}
