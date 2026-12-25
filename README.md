@@ -543,7 +543,7 @@ Common fixes:
 catalog: config/portfolio-catalog.local.yaml
 ```
 
-Git ignores both files. The local catalog replaces the public one for every `audit` run in that folder, so it needs the public entries too, and commands that write to the catalog write to the local file. The path counts from the folder where you run `audit`. `--catalog` still wins. If the file is missing, has errors or lists no repository, the setting is empty or `audit-config.yaml` cannot be read, the run stops; only `--doctor` still runs and names the problem. `--catalog` helps then too, but a run with preflight needs a readable `audit-config.yaml` anyway. `audit serve`, `audit security-gate`, `audit security-burndown`, `operator-os-seam-linter` and the cohort plan do not read `audit-config.yaml`; runs started from `audit serve` do.
+Git ignores both files. The local catalog replaces the public one for every `audit` run in that folder, so it needs the public entries too, and commands that write to the catalog write to the local file. The path counts from the folder where you run `audit`. `--catalog` still wins. If the file is missing, has errors or lists no repository, the setting is empty or `audit-config.yaml` cannot be read, the run stops; only `--doctor` still runs, names the problem and ends with an error. `--catalog` helps then too, but preflight still stops on errors in `audit-config.yaml`. `audit serve`, `audit security-gate`, `audit security-burndown`, `operator-os-seam-linter` and the cohort plan do not read `audit-config.yaml`; runs started from `audit serve` do.
 
 There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
 

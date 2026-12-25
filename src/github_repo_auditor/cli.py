@@ -2141,7 +2141,10 @@ def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
     Going on without it would describe repositories from the wrong catalog, or as
     undeclared, and could write to the public one.
     """
-    from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
+    from github_repo_auditor.portfolio_catalog import (
+        DEFAULT_CATALOG_PATH,
+        load_portfolio_catalog,
+    )
 
     path = Path(args.config or "audit-config.yaml")
     if not path.is_file() and (args.config or os.path.lexists(path)):
@@ -2149,21 +2152,24 @@ def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
     if getattr(inspection, "errors", None):
         return (
             "the config file cannot be read; fix it, or pass --catalog "
-            "(a run with preflight needs a readable config file anyway)"
+            "(preflight still stops on errors in the config file)"
         )
     if "catalog" not in inspection.data:
         return ""
     named = inspection.data["catalog"]
-    if isinstance(named, str) and named.strip():
+    try:
+        if not isinstance(named, str) or not Path(named).expanduser().is_file():
+            return "the catalog named in the config file is not a file"
         args.catalog = Path(named).expanduser()
-        if args.catalog.is_file():
-            loaded = load_portfolio_catalog(args.catalog)
-            if loaded["errors"] or not loaded["repos"]:
-                return (
-                    "the catalog named in the config file has errors or no repositories"
-                )
-            return ""
-    return "the catalog named in the config file is not a file"
+        public = DEFAULT_CATALOG_PATH.resolve()
+        if args.catalog.resolve() == public and args.catalog.absolute() != public:
+            return "the catalog named in the config file is a link to the public one"
+        loaded = load_portfolio_catalog(args.catalog)
+    except (OSError, RuntimeError, ValueError) as error:
+        return f"the catalog named in the config file cannot be read: {type(error).__name__}"
+    if loaded["errors"] or not loaded["repos"]:
+        return "the catalog named in the config file has errors or no repositories"
+    return ""
 
 
 def main() -> None:
@@ -2260,7 +2266,7 @@ def main() -> None:
         # Only the diagnosis may go on, also beside a flag that would run another mode.
         print_warning(problem)
         _run_doctor_mode(args, config_inspection)
-        return
+        raise SystemExit(1)
 
     if getattr(args, "reset_prefs", False):
         from github_repo_auditor.operator_prefs import prefs_path, reset_prefs

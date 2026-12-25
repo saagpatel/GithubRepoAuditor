@@ -29,9 +29,11 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
         print(f"  {message}", file=sys.stderr)
         return ConfigInspection(path=config_path, exists=True, errors=[message])
     try:
-        with open(config_path) as f:
-            loaded = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError) as exc:
+        text = config_path.read_text(encoding="utf-8")
+        loaded = yaml.safe_load(text)
+        if isinstance(loaded, dict) and len(yaml.compose(text).value) != len(loaded):
+            raise ValueError("an option is set twice")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         return ConfigInspection(
             path=config_path,
             exists=True,

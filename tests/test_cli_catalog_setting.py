@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -64,7 +65,17 @@ def test_a_named_catalog_that_is_no_file_stops_the_run(
 
 @pytest.mark.parametrize(
     "text",
-    ["catalog: [unclosed", "- a list", "catalog: 5\n", "catalog:\n", "catalog: ' '\n"],
+    [
+        "catalog: [unclosed",
+        "- a list",
+        "catalog: 5\n",
+        "catalog:\n",
+        "catalog: ' '\n",
+        "catalog: 2026-99-99\n",
+        "catalog: ~nobody-here/a.yaml\n",
+        f"catalog: {'x' * 5000}\n",
+        f"catalog: {LOCAL}\ncatalog: config/portfolio-catalog.yaml\n",
+    ],
 )
 def test_a_config_file_that_cannot_be_used_stops_the_run(
     folder: Path, monkeypatch, capsys, text: str
@@ -95,7 +106,15 @@ def test_a_config_path_with_a_typo_stops_the_run(
 
 
 @pytest.mark.parametrize(
-    "text", ["", "repos: [", "repos: {}\n", "- a\n", "repos:\n  a: 1\n"]
+    "text",
+    [
+        "",
+        "repos: [",
+        "repos: {}\n",
+        "- a\n",
+        "repos:\n  a: 1\n",
+        "repos:\n  a: {owner: me}\n  b: 1\n",
+    ],
 )
 def test_a_named_catalog_with_errors_stops_the_run(
     folder: Path, monkeypatch, capsys, text: str
@@ -125,14 +144,61 @@ def test_doctor_beside_an_action_runs_only_the_diagnosis_if_the_catalog_is_unusa
     if not usable:
         (folder / LOCAL).unlink()
     ran: list[str] = []
+    code = 0
     monkeypatch.setattr(cli, "_run_doctor_mode", lambda *_: ran.append("doctor"))
     monkeypatch.setattr(
         cli, "run_automation_proposals_mode", lambda *_: ran.append("proposals")
     )
-    _run(monkeypatch, folder, "--doctor", "--execute-proposals", "--apply")
+    try:
+        _run(monkeypatch, folder, "--doctor", "--execute-proposals", "--apply")
+    except SystemExit as stopped:
+        code = stopped.code
+    assert code == (0 if usable else 1)
     assert ran == (["proposals"] if usable else ["doctor"])
     named = "the catalog named in the config file is not a file"
     assert (named in "".join(capsys.readouterr())) is not usable
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs modes")
+@pytest.mark.parametrize("locked", [LOCAL, "config", "audit-config.yaml"])
+def test_doctor_names_a_file_that_cannot_be_read(
+    folder: Path, monkeypatch, capsys, locked: str
+) -> None:
+    monkeypatch.setattr(cli, "_run_doctor_mode", lambda *_: None)
+    mode = (folder / locked).stat().st_mode
+    (folder / locked).chmod(0)
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            _run(monkeypatch, folder, "--doctor")
+    finally:
+        (folder / locked).chmod(mode)
+    assert stopped.value.code == 1
+    assert "cannot be read" in "".join(capsys.readouterr())
+
+
+def test_a_link_to_the_public_catalog_stops_the_run(
+    folder: Path, monkeypatch, capsys
+) -> None:
+    public = folder / "config/portfolio-catalog.yaml"
+    public.write_text("repos:\n  open-repo:\n    owner: me\n")
+    (folder / LOCAL).unlink()
+    (folder / LOCAL).symlink_to(public.name)
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, folder)
+    assert "a link to the public one" in capsys.readouterr().err
+    (folder / "audit-config.yaml").write_text(
+        "catalog: config/portfolio-catalog.yaml\n"
+    )
+    assert len(_run(monkeypatch, folder)) == 1
+
+
+def test_the_error_says_that_preflight_still_stops(
+    folder: Path, monkeypatch, capsys
+) -> None:
+    (folder / "audit-config.yaml").write_text("catalog: [")
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, folder)
+    assert "preflight still stops on errors" in capsys.readouterr().err
 
 
 def test_a_default_run_checks_the_setting_before_preflight(
