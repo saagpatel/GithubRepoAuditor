@@ -61,7 +61,8 @@ def run(path: Path, *, public_only: bool = False) -> list[str]:
 
 
 def test_complete_catalog_passes_and_archived_repos_need_no_entry(tmp_path: Path):
-    assert run(write(tmp_path, private=PRIVATE)) == []
+    path = write(tmp_path, private=PRIVATE)
+    assert run(path) == []
 
 
 def test_removing_one_entry_fails(tmp_path: Path):
