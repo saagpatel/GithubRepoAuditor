@@ -61,7 +61,7 @@ workbook-gate:
 workbook-signoff:
 	$(SOURCE_ENV) $(PYTHON) -m github_repo_auditor.workbook_gate --record-signoff $(ARGS)
 
-# Last output line is ok, FAIL or cannot check; make reports any failure as exit 2.
+# Read the last line that starts with catalog-check:. Make reports any failure as exit 2.
 catalog-check:
 	$(SOURCE_ENV) uv run --locked python -m github_repo_auditor.catalog_check $(ARGS)
 

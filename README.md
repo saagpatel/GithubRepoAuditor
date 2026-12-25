@@ -360,12 +360,10 @@ for the focused fixture check and broader suites with their required extras.
 ### Check the portfolio catalog
 
 `make catalog-check` compares `config/portfolio-catalog.yaml` with your live GitHub
-repositories. Every public, non-archived repository must be claimed by exactly one
-entry. Private and internal repositories are skipped and counted, never named;
-`ARGS=--include-private` checks them too and prints their names. Run as
-`python -m github_repo_auditor.catalog_check` it exits 0 (ok), 1 (problems) or 2
-(nothing proven). Under `make`, every failure shows as make's exit 2, so read the
-last line: `catalog-check: ok`, `FAIL` or `cannot check`.
+repositories. Every public repository that is not archived needs exactly one complete
+entry, and the tracked catalog must not name repositories that are not public. The
+output names public repositories only and counts the rest. Read the last line that
+starts with `catalog-check:`. It says `ok`, `FAIL` or `cannot check`.
 
 ## Status
 
