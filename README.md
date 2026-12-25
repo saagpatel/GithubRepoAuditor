@@ -235,7 +235,7 @@ output is private operator evidence unless it has been intentionally sanitized.
 ```bash
 git clone https://github.com/saagpatel/GithubRepoAuditor.git
 cd GithubRepoAuditor
-uv sync --locked --extra config   # requires uv 0.13.9 or newer, see Prerequisites
+uv sync --locked --extra config   # use uv 0.13.9 or newer, see Prerequisites
 make demo
 ```
 
