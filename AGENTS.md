@@ -62,7 +62,8 @@ uv run operator-os-seam-linter --identity-resolution --identity-since 2026-07-03
 Use `--identity-since` for regression-gate checks after producer fixes. It
 filters timestamped local stores only: bridge-db activity, session-costs, and
 notification-hub durable events. Untimestamped Notion snapshot rows are skipped
-in since-window mode.
+in since-window mode. bridge-db and notification-hub are retired: without
+`--bridge-db` or `--notification-db` pointing at an old copy, neither is read.
 
 ### Cursor Cloud specific instructions
 

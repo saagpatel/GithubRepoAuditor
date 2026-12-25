@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from github_repo_auditor.operator_os_seam_linter import (
+    _build_parser,
     build_worklist_payload,
     lint_operator_os_seams,
     main,
@@ -883,3 +884,10 @@ def test_cli_exits_nonzero_and_writes_worklist_on_failure(tmp_path: Path) -> Non
     assert code == 1
     payload = json.loads(worklist.read_text())
     assert payload["items"][0]["kind"] == "operator_os_seam_linter"
+
+
+def test_retired_stores_have_no_default_path() -> None:
+    args = _build_parser().parse_args(["--identity-resolution"])
+
+    assert args.bridge_db is None
+    assert args.notification_db is None

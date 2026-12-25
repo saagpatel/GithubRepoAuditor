@@ -160,9 +160,9 @@ DEFAULT_NOTION_TRUTH_SHADOW_ROWS: dict[str, str] = {
 }
 
 # Operator-machine source locations (overridable via the "sources" block of
-# config/project-registry-overrides.json). Every source is optional.
+# config/project-registry-overrides.json). Every source is optional. The bridge_db
+# store is retired and has no default; set it there to read an old copy.
 DEFAULT_SOURCES: dict[str, str] = {
-    "bridge_db": "~/.local/share/bridge-db/bridge.db",
     "notion_snapshot": "~/.local/share/notion-os/project-snapshot.json",
     "memory_dir": "~/.claude/projects/-Users-d/memory",
     "scoring_data_source_id": "35e04e4d-bcd8-45c0-b783-238edef210f7",
@@ -259,6 +259,7 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
 
     Returns a dict with ``bridge_db``/``notion_snapshot``/``memory_dir`` as
     expanded ``Path`` objects and ``scoring_data_source_id`` as a string.
+    ``bridge_db`` is ``None`` unless the config names one.
     """
     sources = dict(DEFAULT_SOURCES)
     if config_path is not None and config_path.exists():
@@ -268,8 +269,9 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
         except (json.JSONDecodeError, OSError):
             # Optional source overrides are best-effort; keep built-in defaults.
             pass
+    bridge_db = sources.get("bridge_db")
     return {
-        "bridge_db": Path(sources["bridge_db"]).expanduser(),
+        "bridge_db": Path(bridge_db).expanduser() if bridge_db else None,
         "notion_snapshot": Path(sources["notion_snapshot"]).expanduser(),
         "memory_dir": Path(sources["memory_dir"]).expanduser(),
         "scoring_data_source_id": sources.get("scoring_data_source_id"),
