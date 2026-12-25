@@ -177,7 +177,7 @@ demo, benchmark, and direct exporter calls require an explicit overlay argument.
 ### Prerequisites
 
 - Python 3.12 to 3.14 (3.15 is not supported yet; pick a supported interpreter, for example `uv python install 3.13`)
-- [uv](https://docs.astral.sh/uv/) 0.13.9 or newer (for example the current Homebrew uv) for the `make` targets (`make setup`, `make demo`, `make check`). `pyproject.toml` sets `required-version = ">=0.13.9"`; CI runs exactly 0.13.9. Install or update with `brew install uv` or `curl -LsSf https://astral.sh/uv/0.13.9/install.sh | sh`. uv picks its own supported project interpreter (see the Python range above). The plain `pip install` paths below do not need uv.
+- [uv](https://docs.astral.sh/uv/) 0.13.9 or newer (for example the current Homebrew uv) for the `make` targets (`make setup`, `make demo`, `make check`). `pyproject.toml` sets `required-version = ">=0.13.0"`; CI runs exactly 0.13.9. Install or update with `brew install uv` or `curl -LsSf https://astral.sh/uv/0.13.9/install.sh | sh`. uv picks its own supported project interpreter (see the Python range above). The plain `pip install` paths below do not need uv.
 - pnpm and Node (versions pinned in `web/`) for `make setup` and `make check`
 - A GitHub account (public repos work without a token)
 - `GITHUB_TOKEN` env var or `gh` CLI authenticated (for private repos and higher rate limits)
