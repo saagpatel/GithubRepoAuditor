@@ -116,8 +116,8 @@ def _sanitized_snapshot_for_rendering(snapshot: dict) -> dict:
     setup = raw_setup if isinstance(raw_setup, dict) else {}
     safe_status = _persisted_status(setup.get("status", "unknown"))
 
-    def safe_count(value: object) -> int:
-        return value if isinstance(value, int) and value >= 0 else 0
+    def safe_count(value: object) -> int | None:
+        return value if type(value) is int and 0 <= value <= 1_000_000 else None
 
     raw_queue = snapshot.get("operator_queue")
     safe_queue = []
@@ -141,8 +141,11 @@ def _sanitized_snapshot_for_rendering(snapshot: dict) -> dict:
         "operator_summary": {"headline": _SAFE_MARKDOWN_TEXT},
         "operator_setup_health": {
             "status": safe_status,
-            "blocking_errors": safe_count(setup.get("blocking_errors")),
-            "warnings": safe_count(setup.get("warnings")),
+            **{
+                key: count
+                for key in ("blocking_errors", "warnings")
+                if (count := safe_count(setup.get(key))) is not None
+            },
         },
         "operator_queue": safe_queue,
         "operator_recent_changes": [],
@@ -195,6 +198,8 @@ def _persistable_control_center_payload(
     the in-memory return value.  Durable artifacts intentionally retain only
     fixed labels, finite statuses, and bounded structural counts; arbitrary
     prose, identifiers, paths, URLs, and provider-authored values are omitted.
+    Setup-health counts are omitted when unavailable or outside the supported
+    range. Consumers must display an omitted count as Unknown.
     """
     setup = snapshot.get("operator_setup_health")
     setup = setup if isinstance(setup, dict) else {}
@@ -223,8 +228,12 @@ def _persistable_control_center_payload(
         },
         "operator_setup_health": {
             "status": _persisted_status(setup.get("status")),
-            "blocking_errors": _persisted_count(setup.get("blocking_errors")),
-            "warnings": _persisted_count(setup.get("warnings")),
+            # Missing counts are omitted in v2. Present values remain integers.
+            **{
+                key: _persisted_count(setup[key])
+                for key in ("blocking_errors", "warnings")
+                if type(setup.get(key)) is int and 0 <= setup[key] <= 1_000_000
+            },
         },
         "operator_queue_summary": {
             "count": _persisted_count(len(queue_items)),

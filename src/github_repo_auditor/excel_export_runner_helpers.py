@@ -236,8 +236,11 @@ def export_excel_workbook(
     inject_native_sparklines,
     build_template_sparkline_specs,
     reckoning_overlay: ReckoningOverlay | None = None,
+    report_data: dict | None = None,
 ) -> Path:
-    data = json.loads(report_path.read_text())
+    data = (
+        report_data if report_data is not None else json.loads(report_path.read_text())
+    )
     _require_unique_workbook_repo_names(data)
 
     portfolio_truth = None

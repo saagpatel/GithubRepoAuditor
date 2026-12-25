@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from github_repo_auditor.preflight_evidence import interpret_preflight, provider_scope
 from github_repo_auditor.ops_writeback import (
     CAMPAIGN_DEFINITIONS,
     build_campaign_bundle,
@@ -33,29 +34,37 @@ QUEUE_CAMPAIGN_PRIORITY = [
 
 
 def _preflight_checks(report_data: dict[str, Any]) -> list[dict[str, Any]]:
-    return list((report_data.get("preflight_summary") or {}).get("checks") or [])
+    return list(interpret_preflight(report_data.get("preflight_summary", {})).checks)
 
 
-def _has_blocking_check(report_data: dict[str, Any], keywords: tuple[str, ...]) -> bool:
+def _preflight_evidence_readable(report_data: dict[str, Any]) -> bool:
+    if "preflight_summary" not in report_data:
+        return True
+    if report_data["preflight_summary"] is None:
+        return False
+    return interpret_preflight(report_data["preflight_summary"]).readable
+
+
+def _has_blocking_check(report_data: dict[str, Any], target: str) -> bool:
     for check in _preflight_checks(report_data):
         status = str(check.get("status") or check.get("severity") or "").lower()
         if status != "error":
             continue
-        haystack = " ".join(
-            str(check.get(key) or "").lower()
-            for key in ("key", "category", "summary", "details")
-        )
-        if any(keyword in haystack for keyword in keywords):
+        if provider_scope(check) in (None, "both", target):
             return True
     return False
 
 
 def _github_ready(report_data: dict[str, Any]) -> bool:
-    return not _has_blocking_check(report_data, ("github", "writeback"))
+    return _preflight_evidence_readable(report_data) and not _has_blocking_check(
+        report_data, "github"
+    )
 
 
 def _notion_ready(report_data: dict[str, Any]) -> bool:
-    return not _has_blocking_check(report_data, ("notion",))
+    return _preflight_evidence_readable(report_data) and not _has_blocking_check(
+        report_data, "notion"
+    )
 
 
 def _github_projects_ready(report_data: dict[str, Any]) -> bool:
@@ -142,6 +151,8 @@ def _top_repos(actions: list[dict[str, Any]]) -> list[str]:
 def _blocking_reason(
     report_data: dict[str, Any], campaign_type: str, recommended_target: str
 ) -> str:
+    if not _preflight_evidence_readable(report_data):
+        return "Saved preflight evidence is incomplete or contradictory. Review it before syncing outward."
     if recommended_target == "none":
         return "Writeback prerequisites are missing, so this campaign should stay local until target access is healthy."
     if campaign_type == "security-review" and not _governance_ready(

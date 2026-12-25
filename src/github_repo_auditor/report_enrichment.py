@@ -2712,6 +2712,71 @@ def build_action_handoff_summary(value: Any) -> str:
     return "Review the latest state and choose the next concrete follow-through step."
 
 
+def is_report_count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= 2**63 - 1
+
+
+def display_report_count(*values: object) -> str:
+    """Render only observed nonnegative integer counts."""
+    if not values or not all(is_report_count(value) for value in values):
+        return "Unknown"
+    total = sum(value for value in values if isinstance(value, int))
+    return str(total) if is_report_count(total) else "Unknown"
+
+
+def preflight_diagnostics(summary: object) -> tuple[str, str, str, list[dict]] | None:
+    """Render recorded counts and retain diagnostics about unreadable evidence."""
+    from github_repo_auditor.preflight_evidence import (
+        has_diagnostic_text,
+        interpret_preflight,
+        provider_scope,
+    )
+
+    evidence = interpret_preflight(summary)
+    if evidence.absent:
+        return None
+    notices = []
+    if not evidence.readable:
+        message = (
+            "Preflight summary is unreadable"
+            if not isinstance(summary, dict)
+            else "Preflight checks or summary are unreadable or inconsistent"
+        )
+        notices.append({"summary": message, "category": "setup", "_notice": True})
+    notices.extend(
+        {
+            "summary": f"Preflight check {index} is unreadable or inconsistent",
+            "category": "setup",
+            "_notice": True,
+        }
+        for index in evidence.unreadable_rows[:2]
+    )
+    category_only = [
+        check
+        for check in evidence.checks
+        if not has_diagnostic_text(check)
+        and provider_scope(check) in ("github", "notion")
+    ]
+    notices.extend(
+        {
+            "summary": f"Preflight {check['status']} category: {check['category'].strip()}",
+            "category": "setup",
+            "_notice": True,
+        }
+        for check in category_only[:2]
+    )
+    # Empty or malformed rows must not consume the display budget. Retain
+    # usable text even when another field in the same row was malformed.
+    entries = notices + [
+        dict(check) for check in evidence.checks if has_diagnostic_text(check)
+    ]
+    errors = display_report_count(evidence.errors)
+    warnings = display_report_count(evidence.warnings)
+    if evidence.readable and errors == warnings == "0" and not entries:
+        return None
+    return evidence.status, errors, warnings, entries
+
+
 def build_queue_pressure_summary(
     report_data: Any, diff_data: dict | None = None
 ) -> str:

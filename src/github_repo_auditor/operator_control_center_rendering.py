@@ -403,10 +403,16 @@ def render_control_center_markdown(
         lines.append(
             f"*Control Center Artifact:* `{summary['control_center_reference']}`"
         )
+    from github_repo_auditor.preflight_evidence import count_value
+
+    def setup_count(key: str) -> str:
+        count = count_value(setup_health.get(key))
+        return str(count) if count is not None else "Unknown"
+
     lines.append(
         f"*Setup Health:* {setup_health.get('status', 'unknown')} | "
-        f"Errors: {setup_health.get('blocking_errors', 0)} | "
-        f"Warnings: {setup_health.get('warnings', 0)}"
+        f"Errors: {setup_count('blocking_errors')} | "
+        f"Warnings: {setup_count('warnings')}"
     )
     lines.append("")
     queue = snapshot.get("operator_queue", [])

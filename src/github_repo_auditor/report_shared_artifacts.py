@@ -16,6 +16,7 @@ from github_repo_auditor.operator_approval_artifacts import (
 from github_repo_auditor.operator_control_center_artifacts import (
     write_control_center_artifacts,
 )
+from github_repo_auditor.preflight_evidence import interpret_preflight
 from github_repo_auditor.report_state import report_artifact_datetime
 from github_repo_auditor.reporter import (
     write_json_report,
@@ -77,13 +78,17 @@ def refresh_shared_artifacts_from_report(
         collection=args.collection,
     )
     artifact_generated_at = report_artifact_datetime(json_path, report.generated_at)
+    report_data = report.to_dict()
     snapshot = {
+        "operator_setup_health": interpret_preflight(
+            report_data.get("preflight_summary", {})
+        ).setup_health(),
         "operator_summary": report.operator_summary,
         "operator_queue": report.operator_queue,
     }
     control_json, control_md, weekly_json, weekly_md, _control_payload = (
         write_control_center_artifacts(
-            report.to_dict(),
+            report_data,
             snapshot,
             output_dir,
             username=report.username,

@@ -216,7 +216,13 @@ def build_operator_snapshot(
     age_reference = _parse_report_datetime(
         report_data.get("generated_at")
     ) or datetime.now(timezone.utc)
-    preflight = report_data.get("preflight_summary") or {}
+    from github_repo_auditor.preflight_evidence import (
+        diagnostic_fields,
+        interpret_preflight,
+    )
+
+    preflight_evidence = interpret_preflight(report_data.get("preflight_summary", {}))
+    checks = preflight_evidence.checks
     review_summary = report_data.get("review_summary") or {}
     review_targets = report_data.get("review_targets") or []
     managed_state_drift = report_data.get("managed_state_drift") or []
@@ -229,10 +235,27 @@ def build_operator_snapshot(
     writeback_preview = report_data.get("writeback_preview") or {}
     rollback_preview = report_data.get("rollback_preview") or {}
 
-    for check in preflight.get("checks") or []:
+    if not preflight_evidence.readable:
+        queue.append(
+            _queue_item(
+                item_id="setup:unreadable-preflight",
+                kind="setup",
+                lane="blocked",
+                priority=100,
+                repo="",
+                title="Preflight evidence needs review",
+                summary="Saved preflight evidence is incomplete or contradictory.",
+                recommended_action="Review the saved preflight evidence before syncing.",
+                source_run_id=review_summary.get("source_run_id", ""),
+                age_reference=age_reference,
+                links=[],
+            )
+        )
+    for check in checks:
         status = check.get("status", check.get("severity", "warning"))
         if status != "error":
             continue
+        heading, detail, fix = diagnostic_fields(check)
         queue.append(
             _queue_item(
                 item_id=f"setup:{check.get('key', check.get('category', 'issue'))}",
@@ -240,11 +263,10 @@ def build_operator_snapshot(
                 lane="blocked",
                 priority=100,
                 repo="",
-                title=check.get("summary", "Setup issue"),
-                summary=check.get("details") or check.get("summary", "Setup issue"),
-                recommended_action=check.get(
-                    "recommended_fix", "Resolve the setup blocker before the next run."
-                ),
+                title=heading or "Setup issue",
+                summary=detail or heading or "Setup issue",
+                recommended_action=fix
+                or "Resolve the setup blocker before the next run.",
                 source_run_id=review_summary.get("source_run_id", ""),
                 age_reference=age_reference,
                 links=[],
@@ -590,11 +612,8 @@ def build_operator_snapshot(
         report_data.get("username", ""),
         limit=HISTORY_WINDOW_RUNS - 1,
     )
-    setup_health = {
-        "status": preflight.get("status", "unknown"),
-        "blocking_errors": preflight.get("blocking_errors", 0),
-        "warnings": preflight.get("warnings", 0),
-    }
+
+    setup_health = preflight_evidence.setup_health()
     counts = {
         lane: sum(1 for item in queue if item["lane"] == lane) for lane in LANE_ORDER
     }

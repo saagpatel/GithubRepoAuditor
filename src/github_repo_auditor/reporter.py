@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import re
+import string
 from datetime import datetime
 from pathlib import Path
-
 from github_repo_auditor.models import AuditReport, RepoAudit
+from github_repo_auditor.preflight_evidence import diagnostic_fields
 from github_repo_auditor.report_enrichment import (
+    preflight_diagnostics,
     build_follow_through_checkpoint,
     build_follow_through_checkpoint_status_label,
     build_follow_through_escalation_status_label,
@@ -56,6 +58,25 @@ from github_repo_auditor.weekly_scheduling_overlay import resolve_weekly_story_v
 TIER_ORDER = ["shipped", "functional", "wip", "skeleton", "abandoned"]
 
 
+def _markdown_literal(value: str) -> str:
+    """Keep saved diagnostic text inline and prevent Markdown interpretation."""
+    line = " ".join(value.splitlines())
+    # Leave prose sentence endings readable in plain-text reports. Keep
+    # escaping ordered-list markers, domain separators and other syntax.
+    return "".join(
+        char
+        if char not in string.punctuation
+        or (
+            char == "."
+            and i > 0
+            and line[i - 1].isalpha()
+            and (i + 1 == len(line) or line[i + 1].isspace())
+        )
+        else f"\\{char}"
+        for i, char in enumerate(line)
+    )
+
+
 def _date_str(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d")
 
@@ -86,16 +107,6 @@ def _sanitize_for_json(obj: object) -> object:
     if isinstance(obj, list):
         return [_sanitize_for_json(v) for v in obj]
     return obj
-
-
-def _has_preflight_issues(preflight_summary: dict) -> bool:
-    return bool(
-        preflight_summary
-        and (
-            preflight_summary.get("blocking_errors")
-            or preflight_summary.get("warnings")
-        )
-    )
 
 
 # ── JSON Report ──────────────────────────────────────────────────────
@@ -198,7 +209,7 @@ def raw_metadata_data(report: AuditReport) -> dict:
         "audits": [a.to_dict() for a in report.audits],
         "errors": report.errors,
     }
-    if report.preflight_summary:
+    if report.preflight_summary != {}:
         data["preflight_summary"] = report.preflight_summary
 
     return data
@@ -300,18 +311,25 @@ def render_markdown_report(
     _w(f"| Schema version | {report.schema_version} |")
     _w("")
 
-    if _has_preflight_issues(report.preflight_summary):
+    diagnostics = preflight_diagnostics(report.preflight_summary)
+    if diagnostics is not None:
+        status, errors, warnings, checks = diagnostics
         _w("### Preflight Diagnostics")
         _w("")
-        _w(
-            f"- Status: **{report.preflight_summary.get('status', 'unknown')}** | "
-            f"Errors: {report.preflight_summary.get('blocking_errors', 0)} | "
-            f"Warnings: {report.preflight_summary.get('warnings', 0)}"
-        )
-        for check in (report.preflight_summary.get("checks") or [])[:5]:
+        _w(f"- Status: **{status}** | Errors: {errors} | Warnings: {warnings}")
+        notices = [check for check in checks if check.get("_notice")]
+        details = [check for check in checks if not check.get("_notice")]
+        for check in notices + details[:5]:
+            heading, detail, fix = diagnostic_fields(check)
+            category = (check.get("category") or "").strip() or "setup"
             _w(
-                f"- {check.get('summary', 'Issue detected')} ({check.get('category', 'setup')})"
+                f"- {_markdown_literal(heading or 'Issue detected')} "
+                f"({_markdown_literal(category)})"
             )
+            if detail:
+                _w(f"  {_markdown_literal(detail)}")
+            if fix and fix != heading:
+                _w(f"  Suggested fix: {_markdown_literal(fix)}")
         _w("")
 
     report_dict = report.to_dict()
