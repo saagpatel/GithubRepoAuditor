@@ -497,6 +497,8 @@ def test_withheld_question_leaves_once_a_complete_clean_receipt_arrives() -> Non
     third = build_decision_digest(third_truth, previous_digest=second)
     assert third["withheld_decisions"] == []
     assert third["decision_queue"] == []
+    [row] = third["superseded_decisions"]
+    assert row["reason_code"] == "AUTHORITATIVE_READBACK_CLOSED"
 
 
 def test_complete_zero_receipt_closes_even_without_an_owner() -> None:
@@ -536,7 +538,9 @@ def test_open_question_beyond_the_queue_limit_is_not_closed() -> None:
     [row] = second["superseded_decisions"]
     assert row["closure_eligible"] is False
     assert row["reason_code"] == "READBACK_STILL_OPEN"
-    assert second["withheld_decisions"] == []
+    [held] = second["withheld_decisions"]
+    assert held["project"] == "zz-last"
+    assert held["withheld_reason_code"] == "READBACK_STILL_OPEN"
 
 
 def test_newer_nonzero_receipt_reopens_with_superseding_fingerprint() -> None:
