@@ -1,9 +1,19 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
-from github_repo_auditor.catalog_check import check_catalog, main
+import pytest
+
+from github_repo_auditor import catalog_check
+from github_repo_auditor.catalog_check import (
+    RepoListError,
+    check_catalog,
+    fetch_repo_list,
+    main,
+    repos_to_check,
+)
 from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
 
 MAIN = """
@@ -45,8 +55,9 @@ def write(tmp_path: Path, main_text: str = MAIN, **parts: str) -> Path:
     return path
 
 
-def run(path: Path, **kwargs: bool) -> list[str]:
-    return check_catalog(load_portfolio_catalog(path), REPOS, owner="o", **kwargs)
+def run(path: Path, *, public_only: bool = False) -> list[str]:
+    repos = repos_to_check(REPOS, public_only=public_only)
+    return check_catalog(load_portfolio_catalog(path), repos, owner="o")
 
 
 def test_complete_catalog_passes_and_archived_repos_need_no_entry(tmp_path: Path):
@@ -99,3 +110,59 @@ def test_cli_exit_codes_with_saved_repo_list(tmp_path: Path, capsys):
     path.write_text(MAIN.replace("  beta:", "  other:"), encoding="utf-8")
     assert main(args) == 1
     assert "missing: beta" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        "",
+        "null",
+        "[]",
+        "{}",
+        '[{"name": "alpha"}]',
+        '[{"name": "", "visibility": "PUBLIC", "isArchived": false}]',
+        '[{"name": "old", "visibility": "PUBLIC", "isArchived": true}]',
+    ],
+    ids=["nothing", "null", "empty", "object", "no state", "no name", "only archived"],
+)
+def test_a_list_that_proves_nothing_is_never_ok(tmp_path: Path, saved: str, capsys):
+    path = write(tmp_path, private=PRIVATE)
+    listing = tmp_path / "repos.json"
+    listing.write_text(saved, encoding="utf-8")
+    assert main(["--gh-json", str(listing), "--catalog", str(path)]) == 2
+    assert "cannot check" in capsys.readouterr().out
+
+
+def test_missing_list_or_catalog_is_not_a_catalog_problem(tmp_path: Path):
+    path = write(tmp_path, private=PRIVATE)
+    listing = tmp_path / "repos.json"
+    assert main(["--gh-json", str(listing), "--catalog", str(path)]) == 2
+    listing.write_text(json.dumps(REPOS), encoding="utf-8")
+    nowhere = str(tmp_path / "none.yaml")
+    assert main(["--gh-json", str(listing), "--catalog", nowhere]) == 2
+
+
+def test_public_only_counts_what_it_checked(tmp_path: Path, capsys):
+    path = write(tmp_path)
+    listing = tmp_path / "repos.json"
+    listing.write_text(json.dumps(REPOS), encoding="utf-8")
+    args = ["--gh-json", str(listing), "--owner", "o", "--catalog", str(path)]
+    assert main([*args, "--public-only"]) == 0
+    assert "ok: 2 public repositories checked" in capsys.readouterr().out
+
+
+def test_gh_failure_and_a_cut_off_list_are_errors(monkeypatch: pytest.MonkeyPatch):
+    def failing(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, stderr="not logged in")
+
+    monkeypatch.setattr(catalog_check.subprocess, "run", failing)
+    with pytest.raises(RepoListError, match="not logged in"):
+        fetch_repo_list("o")
+
+    def full_page(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(REPOS))
+
+    monkeypatch.setattr(catalog_check.subprocess, "run", full_page)
+    assert len(fetch_repo_list("o", limit=5)) == 4
+    with pytest.raises(RepoListError, match="cut off"):
+        fetch_repo_list("o", limit=4)

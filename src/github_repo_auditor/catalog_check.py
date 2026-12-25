@@ -2,8 +2,11 @@
 
 Every GitHub repository that is not archived must appear exactly once, with an
 owner, a plain purpose sentence of at most 120 characters, a lifecycle state and
-a review cadence. Archived repositories need no entry. The check never reads the
-network unless no ``--gh-json`` file is given, and then only through ``gh``.
+a review cadence. Archived repositories need no entry. The check reads the
+network only when no ``--gh-json`` file is given, and then only through ``gh``.
+
+Exit codes: 0 every repository checked and listed, 1 the catalog has problems,
+2 the project list or the catalog could not be read in full, so nothing is proven.
 """
 
 from __future__ import annotations
@@ -21,19 +24,68 @@ from github_repo_auditor.portfolio_catalog import (
 )
 
 MAX_PURPOSE_CHARS = 120
+REPO_LIMIT = 1000
 
 
-def fetch_repo_list(owner: str, limit: int = 300) -> list[dict[str, Any]]:
-    fields = "name,visibility,isArchived,description,pushedAt"
-    result = subprocess.run(
-        ["gh", "repo", "list", owner, "--limit", str(limit), "--json", fields],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=120,
+class RepoListError(Exception):
+    """The project list is missing, malformed or incomplete."""
+
+
+def parse_repo_list(text: str) -> list[dict[str, Any]]:
+    """Return the repositories, or raise when the list cannot prove anything."""
+    try:
+        loaded = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RepoListError(f"the project list is not valid JSON: {exc}") from exc
+    if not isinstance(loaded, list) or not loaded:
+        raise RepoListError("the project list is empty or not a list")
+    for repo in loaded:
+        if (
+            not isinstance(repo, dict)
+            or not isinstance(repo.get("name"), str)
+            or not repo["name"]
+            or not isinstance(repo.get("isArchived"), bool)
+            or not isinstance(repo.get("visibility"), str)
+        ):
+            raise RepoListError(
+                "a project has no name, visibility or archived state in the list"
+            )
+    return loaded
+
+
+def fetch_repo_list(owner: str, limit: int = REPO_LIMIT) -> list[dict[str, Any]]:
+    command = ["gh", "repo", "list", owner, "--limit", str(limit)]
+    try:
+        result = subprocess.run(
+            [*command, "--json", "name,visibility,isArchived"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RepoListError(f"gh repo list failed: {exc.stderr.strip()}") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RepoListError(f"gh repo list failed: {exc}") from exc
+    repos = parse_repo_list(result.stdout)
+    if len(repos) >= limit:
+        raise RepoListError(f"gh returned {limit} projects, the list may be cut off")
+    return repos
+
+
+def repos_to_check(
+    repos: list[dict[str, Any]], *, public_only: bool = False
+) -> list[dict[str, Any]]:
+    """Current repositories in name order, without the private ones on request."""
+    return sorted(
+        (
+            repo
+            for repo in repos
+            if not repo["isArchived"]
+            and (not public_only or repo["visibility"].upper() == "PUBLIC")
+        ),
+        key=lambda repo: repo["name"].lower(),
     )
-    loaded = json.loads(result.stdout)
-    return loaded if isinstance(loaded, list) else []
 
 
 def check_catalog(
@@ -41,18 +93,13 @@ def check_catalog(
     repos: list[dict[str, Any]],
     *,
     owner: str,
-    public_only: bool = False,
 ) -> list[str]:
     """Return one problem line per failure; an empty list means the check passes."""
     problems = [f"catalog: {error}" for error in catalog.get("errors", [])]
     entries = catalog.get("repos", {})
     owner_key = owner.lower()
-    for repo in sorted(repos, key=lambda r: str(r.get("name", "")).lower()):
-        name = str(repo.get("name", ""))
-        if repo.get("isArchived") or not name:
-            continue
-        if public_only and str(repo.get("visibility", "")).upper() != "PUBLIC":
-            continue
+    for repo in repos:
+        name = repo["name"]
         keys = {name.lower(), f"{owner_key}/{name.lower()}"}
         matches = sorted({entries[k]["catalog_key"] for k in keys if k in entries})
         if not matches:
@@ -82,23 +129,28 @@ def main(argv: list[str] | None = None) -> int:
         help="skip private repositories (for machines without the private catalog)",
     )
     args = parser.parse_args(argv)
-    if args.gh_json:
-        repos = json.loads(args.gh_json.read_text(encoding="utf-8"))
-    else:
-        repos = fetch_repo_list(args.owner)
+    try:
+        if args.gh_json:
+            repos = parse_repo_list(args.gh_json.read_text(encoding="utf-8"))
+        else:
+            repos = fetch_repo_list(args.owner)
+    except (RepoListError, OSError, UnicodeDecodeError) as exc:
+        print(f"catalog-check: cannot check: {exc}")
+        return 2
     catalog = load_portfolio_catalog(args.catalog)
     if not catalog.get("exists"):
-        print(f"catalog-check: {args.catalog} not found")
-        return 1
-    problems = check_catalog(
-        catalog, repos, owner=args.owner, public_only=args.public_only
-    )
-    current = [r for r in repos if not r.get("isArchived")]
+        print(f"catalog-check: cannot check: {args.catalog} not found")
+        return 2
+    current = repos_to_check(repos, public_only=args.public_only)
+    if not current:
+        print("catalog-check: cannot check: no current repository in the list")
+        return 2
+    problems = check_catalog(catalog, current, owner=args.owner)
     for line in problems:
         print(f"catalog-check: {line}")
-    verdict = "FAIL" if problems else "ok"
     print(
-        f"catalog-check: {verdict}: {len(current)} current repositories, "
+        f"catalog-check: {'FAIL' if problems else 'ok'}: "
+        f"{len(current)} {'public ' if args.public_only else ''}repositories checked, "
         f"{len(problems)} problem(s), files: "
         f"{', '.join([str(args.catalog), *catalog.get('extra_paths', [])])}"
     )
