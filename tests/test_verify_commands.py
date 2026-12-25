@@ -8,7 +8,7 @@ import pytest
 VERIFY_LIST = Path(__file__).resolve().parents[1] / ".codex" / "verify.commands"
 
 
-# Every way to start the auditor itself, as opposed to checking its code.
+# The usual ways to start the auditor itself, as opposed to checking its code.
 AUDITOR = re.compile(
     r"(?<![\w/.-])audit\b|github_repo_auditor\.cli|\bmake\s+(audit|demo)\b"
 )
