@@ -2,10 +2,10 @@
 
 This proof package covers the public-safe Portfolio Command Center demo path.
 
-Unlike the private local proof package in `../2026-06-07/`, this package is
-designed for external sharing. It uses committed fixture data and generated demo
-artifacts under `output/demo/`, so it does not require private repo state,
-tokens, Notion, bridge-db, personal-ops, SecondBrain, or notification-hub.
+This package is designed for external sharing. It uses committed fixture data
+and generated demo artifacts under `output/demo/`, so it does not require
+private repo state, tokens, Notion, bridge-db, personal-ops, SecondBrain, or
+notification-hub.
 
 ## Generate The Evidence
 

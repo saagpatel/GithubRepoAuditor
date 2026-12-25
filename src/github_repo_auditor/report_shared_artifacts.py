@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.cli_output import print_warning
 from github_repo_auditor.excel_export import export_excel
+from github_repo_auditor.excel_export_runner_helpers import WorkbookSelectorError
 from github_repo_auditor.history import load_repo_score_history, load_trend_data
 from github_repo_auditor.models import AuditReport
 from github_repo_auditor.operator_approval_artifacts import (
@@ -42,19 +44,22 @@ def refresh_shared_artifacts_from_report(
     write_raw_metadata(report, output_dir)
     trend_data = load_trend_data()
     score_history = load_repo_score_history()
-    export_excel(
-        json_path,
-        output_dir
-        / f"audit-dashboard-{report.username}-{report.generated_at.strftime('%Y-%m-%d')}.xlsx",
-        trend_data=trend_data,
-        diff_data=diff_dict,
-        score_history=score_history,
-        portfolio_profile=args.portfolio_profile,
-        collection=args.collection,
-        excel_mode=args.excel_mode,
-        truth_dir=output_dir,
-        reckoning_overlay=getattr(args, "reckoning_overlay", None),
-    )
+    try:
+        export_excel(
+            json_path,
+            output_dir
+            / f"audit-dashboard-{report.username}-{report.generated_at.strftime('%Y-%m-%d')}.xlsx",
+            trend_data=trend_data,
+            diff_data=diff_dict,
+            score_history=score_history,
+            portfolio_profile=args.portfolio_profile,
+            collection=args.collection,
+            excel_mode=args.excel_mode,
+            truth_dir=output_dir,
+            reckoning_overlay=getattr(args, "reckoning_overlay", None),
+        )
+    except WorkbookSelectorError as error:
+        print_warning(f"Workbook skipped: {error}")
     export_review_pack(
         report.to_dict(),
         output_dir,

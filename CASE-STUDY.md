@@ -76,9 +76,7 @@ The public-safe demo should show the Portfolio Command Center running over fixtu
 4. Trend charts that show whether risk is improving or getting worse.
 5. A weekly digest that gives one headline, one decision, and one next move.
 
-The private local proof package for the 2026-06-07 five-tab demo lives under `docs/demo-proof/2026-06-07/`. It proves the live local demo, but it is not the public publishing package because it may reveal real local portfolio details.
-
-For public sharing, use the fixture-backed package under `docs/demo-proof/public-fixture/`.
+The demo proof package lives under `docs/demo-proof/public-fixture/`. It is built from committed fixture data, so every frame shows synthetic projects.
 
 ## What Stays Private
 
@@ -125,5 +123,4 @@ The first wedge is Portfolio Command Center:
 - [90-second demo plan](DEMO-PLAN.md)
 - [Fixture demo source](fixtures/demo/sample-report.json)
 - [Public fixture proof package](docs/demo-proof/public-fixture/README.md)
-- [Private local demo proof package](docs/demo-proof/2026-06-07/README.md)
 - [Portfolio Command Center](../PortfolioCommandCenter/README.md)

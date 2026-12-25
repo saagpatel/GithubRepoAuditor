@@ -72,6 +72,19 @@ def _scorecard_repo_path(metadata: RepoMetadata) -> str:
     return f"github.com/{metadata.full_name}"
 
 
+def valid_scorecard_score(score: object) -> bool:
+    """Only measured Scorecard results can support coverage."""
+    return type(score) in (int, float) and 0 <= score <= 10
+
+
+def scorecard_target_matches(target: object, full_name: str) -> bool:
+    return (
+        isinstance(target, str)
+        and target.isascii()
+        and target.lower() == f"github.com/{full_name}".lower()
+    )
+
+
 def load_scorecard_security(metadata: RepoMetadata) -> dict:
     if metadata.private:
         return {
@@ -98,15 +111,59 @@ def load_scorecard_security(metadata: RepoMetadata) -> dict:
             "repo": _scorecard_repo_path(metadata),
         }
 
-    checks = {
-        check["name"]: {
+    # A response without a target remains an unverified observation.
+    if isinstance(payload, dict) and "repo" not in payload:
+        return {
+            "available": False,
+            "enabled": True,
+            "score": None,
+            "observed_score": payload.get("score")
+            if valid_scorecard_score(payload.get("score"))
+            else None,
+            "checks": {},
+            "reason": "scorecard-target-unverified",
+            "repo": None,
+        }
+    if isinstance(payload, dict) and "repo" in payload:
+        repo = payload["repo"]
+        if not isinstance(repo, dict) or not scorecard_target_matches(
+            repo.get("name"), metadata.full_name
+        ):
+            return {
+                "available": False,
+                "enabled": True,
+                "score": None,
+                "checks": {},
+                "reason": "scorecard-target-conflict",
+                "repo": None,
+            }
+
+    if not isinstance(payload, dict) or not valid_scorecard_score(payload.get("score")):
+        return {
+            "available": False,
+            "enabled": True,
+            "score": None,
+            "checks": {},
+            "reason": "invalid-scorecard-result",
+            "repo": _scorecard_repo_path(metadata),
+        }
+
+    checks = {}
+    entries = payload.get("checks")
+    for check in entries if isinstance(entries, list) else ():
+        if not isinstance(check, dict):
+            continue
+        name = check.get("name")
+        if not isinstance(name, str) or name not in SCORECARD_CHECKS:
+            continue
+        documentation = check.get("documentation")
+        checks[name] = {
             "score": check.get("score"),
             "reason": check.get("reason", ""),
-            "documentation_url": (check.get("documentation") or {}).get("url", ""),
+            "documentation_url": documentation.get("url", "")
+            if isinstance(documentation, dict)
+            else "",
         }
-        for check in payload.get("checks", [])
-        if check.get("name") in SCORECARD_CHECKS
-    }
     return {
         "available": True,
         "enabled": True,
