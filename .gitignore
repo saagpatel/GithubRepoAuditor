@@ -57,5 +57,3 @@ build/
 
 # Clone-local uv toolchain (see README Prerequisites)
 .uv-tool/
-# Private catalog entries (private repositories and projects not on GitHub); merged by the loader when present.
-config/portfolio-catalog.private.yaml
