@@ -157,3 +157,35 @@ def xctest_repo(tmp_path: Path) -> Path:
         "import XCTest\nclass HelperTest: XCTestCase {}\n"
     )
     return repo
+
+
+@pytest.fixture
+def local_weekly_truth(tmp_path, monkeypatch):
+    """A real local snapshot from a synthetic workspace, without provider calls."""
+    from datetime import datetime, timezone
+    from github_repo_auditor import weekly_command_center
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    # Simulate a supported local mount on containerized test runners.
+    monkeypatch.setattr(weekly_command_center, "require_linux_mount", lambda fd: None)
+    workspace = tmp_path / "workspace"
+    (workspace / "Example").mkdir(parents=True)
+    (workspace / "Example" / "README.md").write_text("# Example")
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "defaults:\n  lifecycle_state: maintenance\n  criticality: medium\n"
+        "  review_cadence: monthly\n  category: vanity\n  tool_provenance: unknown\n"
+        "repos:\n  Example:\n    lifecycle_state: active\n"
+    )
+    legacy = tmp_path / "registry.md"
+    legacy.write_text("# Registry")
+    return build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=catalog,
+        legacy_registry_path=legacy,
+        include_notion=False,
+        now=datetime(2026, 3, 30, 12, tzinfo=timezone.utc),
+    ).snapshot.to_dict()

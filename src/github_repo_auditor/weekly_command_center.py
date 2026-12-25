@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
-from functools import partial
+import os
+import stat
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.linux_publication_mount import require_linux_mount
 from github_repo_auditor.portfolio_automation import select_automation_candidates
 from github_repo_auditor.portfolio_decision_queue import build_decision_digest
 from github_repo_auditor.portfolio_truth_types import (
@@ -17,8 +20,10 @@ from github_repo_auditor.portfolio_truth_trends import (
     render_movement_summary,
 )
 from github_repo_auditor.report_enrichment import build_weekly_review_pack
+from github_repo_auditor.replacement_metadata import require_private_access
 from github_repo_auditor.security_admission import derive_security_admission
-from github_repo_auditor.timestamps import parse_utc_timestamp
+from github_repo_auditor.strict_json import load_unique_json
+from github_repo_auditor.timestamps import source_datetime
 
 CONTRACT_VERSION = "weekly_command_center_digest_v1"
 AUTHORITY_CAP = "bounded-automation"
@@ -137,11 +142,9 @@ def _mapping(value: Any) -> dict[str, Any]:
     return {}
 
 
-_parse_datetime = partial(
-    parse_utc_timestamp,
-    naive="assume_utc",
-    coerce=True,
-)
+def _parse_datetime(value: object) -> datetime | None:
+    instant = source_datetime(value)
+    return instant.astimezone(timezone.utc) if instant is not None else None
 
 
 def _source_freshness(
@@ -151,7 +154,13 @@ def _source_freshness(
     truth_generated_at = _parse_datetime(portfolio_truth.get("generated_at"))
     status = "current"
     summary = "Control-center source report and portfolio truth are aligned enough to read together."
-    if (
+    if truth_generated_at is None:
+        status = "unknown"
+        summary = (
+            "Portfolio truth freshness is unknown; refresh portfolio truth before "
+            "treating queue pressure as current."
+        )
+    elif (
         truth_generated_at
         and report_generated_at
         and truth_generated_at > report_generated_at
@@ -218,11 +227,99 @@ def latest_portfolio_truth_path(output_dir: Path) -> Path | None:
     return latest if latest.is_file() else None
 
 
-def load_latest_portfolio_truth(output_dir: Path) -> tuple[Path | None, dict[str, Any]]:
-    path = latest_portfolio_truth_path(output_dir)
-    if not path:
+def load_latest_portfolio_truth(
+    output_dir: Path, *, security_max_age_hours: int = 24
+) -> tuple[Path | None, dict[str, Any]]:
+    """Read one local regular truth file, or return unavailable evidence."""
+    if sys.platform not in {"linux", "darwin"}:
         return None, {}
-    return path, json.loads(path.read_text())
+    path = truth_latest_path(output_dir)
+    directory = fd = None
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        directory = os.open(output_dir, flags | os.O_DIRECTORY)
+        require_linux_mount(directory)
+        if sys.platform == "darwin":
+            require_private_access(directory, directory=True, parent=True)
+        directory_stat = os.fstat(directory)
+        if directory_stat.st_uid != os.getuid() or directory_stat.st_mode & 0o022:
+            return None, {}
+        before = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode):
+            return None, {}
+        fd = os.open(path.name, flags, dir_fd=directory)
+        require_linux_mount(fd)
+        if sys.platform == "darwin":
+            require_private_access(fd, directory=False, parent=True)
+
+        def identity(info: os.stat_result) -> tuple:
+            return (
+                info.st_dev,
+                info.st_ino,
+                info.st_mode,
+                info.st_nlink,
+                info.st_uid,
+                info.st_gid,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            )
+
+        initial = os.fstat(fd)
+        if (
+            identity(before) != identity(initial)
+            or not stat.S_ISREG(initial.st_mode)
+            or initial.st_nlink != 1
+            or initial.st_uid != os.getuid()
+            or initial.st_mode & 0o022
+            or not 0 < initial.st_size <= 64 * 1024 * 1024
+        ):
+            return None, {}
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(initial.st_size + 1)
+        current_directory = os.stat(output_dir, follow_symlinks=False)
+        if (
+            len(raw) != initial.st_size
+            or identity(os.fstat(fd)) != identity(initial)
+            or identity(os.stat(path.name, dir_fd=directory, follow_symlinks=False))
+            != identity(initial)
+            or not os.path.samestat(current_directory, directory_stat)
+            or current_directory.st_uid != os.getuid()
+            or current_directory.st_mode & 0o022
+        ):
+            return None, {}
+        payload = load_unique_json(raw.decode("utf-8"))
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("projects"), list
+        ):
+            return None, {}
+        if _parse_datetime(payload.get("generated_at")) is None:
+            return None, {}
+        # Use the same local snapshot contract as publication and cohort planning.
+        # A failed read never establishes freshness or supplies proposal evidence.
+        from github_repo_auditor.portfolio_truth_validate import (
+            canonicalize_prior_security_truth_payload,
+        )
+
+        payload = canonicalize_prior_security_truth_payload(
+            payload, security_max_age_hours=security_max_age_hours
+        )
+        return path, payload
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ):
+        return None, {}
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if directory is not None:
+            os.close(directory)
 
 
 def build_weekly_command_center_digest(

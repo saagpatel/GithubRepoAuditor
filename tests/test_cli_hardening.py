@@ -846,6 +846,7 @@ def test_main_control_center_writes_artifacts_without_audit(
 
 
 def test_main_control_center_suppresses_queue_when_portfolio_truth_is_newer(
+    local_weekly_truth,
     monkeypatch,
     tmp_path,
     sample_metadata,
@@ -862,7 +863,7 @@ def test_main_control_center_suppresses_queue_when_portfolio_truth_is_newer(
     report_data["operator_queue"] = [{"repo": "StaleRepo"}]
     report_path.write_text("{}")
     (tmp_path / "portfolio-truth-latest.json").write_text(
-        json.dumps({"generated_at": "2026-03-30T12:00:00+00:00", "projects": []})
+        json.dumps(local_weekly_truth)
     )
 
     monkeypatch.setattr(cli, "build_parser", lambda: FakeParser(args))

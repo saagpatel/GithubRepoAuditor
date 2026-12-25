@@ -261,6 +261,7 @@ def test_build_weekly_command_center_digest_prefers_control_center_snapshot_focu
     digest = build_weekly_command_center_digest(
         report_data,
         snapshot,
+        portfolio_truth={"generated_at": report_data["generated_at"], "projects": []},
         generated_at="2026-04-14T12:00:00+00:00",
     )
 

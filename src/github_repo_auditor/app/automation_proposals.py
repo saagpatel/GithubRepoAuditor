@@ -86,10 +86,15 @@ def run_automation_proposals_mode(args) -> None:
             load_latest_portfolio_truth,
         )
 
-        _truth_path, truth = load_latest_portfolio_truth(output_dir)
+        _truth_path, truth = load_latest_portfolio_truth(
+            output_dir,
+            security_max_age_hours=getattr(
+                args, "portfolio_truth_security_max_age_hours", 24
+            ),
+        )
         if not truth:
             print_warning(
-                "No portfolio truth snapshot found. Run --portfolio-truth first."
+                "Portfolio truth is missing or unverified. Check the snapshot before proposing automation."
             )
             return
         try:

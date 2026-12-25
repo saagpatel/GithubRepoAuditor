@@ -20,7 +20,7 @@ def _stub_artifact_dependencies(tmp_path, monkeypatch, *, weekly_digest=None):
         artifacts, "control_center_paths", lambda *_args: (json_path, md_path)
     )
     monkeypatch.setattr(
-        artifacts, "load_latest_portfolio_truth", lambda *_args: (None, {})
+        artifacts, "load_latest_portfolio_truth", lambda *_args, **_kwargs: (None, {})
     )
     monkeypatch.setattr(
         artifacts,

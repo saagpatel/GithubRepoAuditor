@@ -163,7 +163,9 @@ def test_generation_rechecks_version_before_rewrite(tmp_path, monkeypatch):
         {"contract_version": "future-private", "proposals": [_row()]}
     ).encode()
     monkeypatch.setattr(
-        weekly_command_center, "load_latest_portfolio_truth", lambda _: (None, object())
+        weekly_command_center,
+        "load_latest_portfolio_truth",
+        lambda _, **kwargs: (None, object()),
     )
     monkeypatch.setattr(
         app,

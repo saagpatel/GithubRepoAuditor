@@ -88,6 +88,9 @@ def refresh_shared_artifacts_from_report(
             output_dir,
             username=report.username,
             generated_at=artifact_generated_at,
+            security_max_age_hours=getattr(
+                args, "portfolio_truth_security_max_age_hours", 24
+            ),
             report_reference=str(json_path),
             diff_dict=diff_dict,
         )
