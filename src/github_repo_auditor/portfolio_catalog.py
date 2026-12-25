@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections import Counter
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -54,6 +55,25 @@ def _declared_operating_path(entry: dict[str, Any]) -> str:
     return _safe_text(
         entry.get("operating_path") or entry.get("intended_disposition")
     ).lower()
+
+
+def named_catalog_problem(named: object) -> str:
+    """Say why a catalog that the config file names cannot be used, else ""."""
+    try:
+        if not isinstance(named, str) or not Path(named).expanduser().is_file():
+            return "the catalog named in the config file is not a file"
+        path = Path(named).expanduser()
+        openly = os.path.abspath(path) == os.path.abspath(DEFAULT_CATALOG_PATH)
+        if not openly and DEFAULT_CATALOG_PATH.exists():
+            if path.samefile(DEFAULT_CATALOG_PATH):
+                return "the catalog named in the config file is the public one"
+        loaded = load_portfolio_catalog(path)
+    except Exception as error:  # noqa: BLE001 - YAML text can raise anything
+        kind = type(error).__name__
+        return f"the catalog named in the config file cannot be read: {kind}"
+    if loaded["errors"] or not loaded["repos"]:
+        return "the catalog named in the config file has errors or no repositories"
+    return ""
 
 
 def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:

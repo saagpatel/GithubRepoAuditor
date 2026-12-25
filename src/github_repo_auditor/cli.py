@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import warnings
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -2141,10 +2142,7 @@ def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
     Going on without it would describe repositories from the wrong catalog, or as
     undeclared, and could write to the public one.
     """
-    from github_repo_auditor.portfolio_catalog import (
-        DEFAULT_CATALOG_PATH,
-        load_portfolio_catalog,
-    )
+    from github_repo_auditor.portfolio_catalog import named_catalog_problem
 
     if getattr(inspection, "errors", None):
         return (
@@ -2156,21 +2154,11 @@ def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
         return "the config file is not a file"
     if "catalog" not in inspection.data:
         return ""
-    named = inspection.data["catalog"]
-    try:
-        if not isinstance(named, str) or not Path(named).expanduser().is_file():
-            return "the catalog named in the config file is not a file"
-        args.catalog = Path(named).expanduser()
-        openly = os.path.abspath(args.catalog) == os.path.abspath(DEFAULT_CATALOG_PATH)
-        if not openly and DEFAULT_CATALOG_PATH.exists():
-            if args.catalog.samefile(DEFAULT_CATALOG_PATH):
-                return "the catalog named in the config file is the public one"
-        loaded = load_portfolio_catalog(args.catalog)
-    except (OSError, RuntimeError, TypeError, ValueError) as error:
-        return f"the catalog named in the config file cannot be read: {type(error).__name__}"
-    if loaded["errors"] or not loaded["repos"]:
-        return "the catalog named in the config file has errors or no repositories"
-    return ""
+    args.config_catalog = inspection.data["catalog"]
+    problem = named_catalog_problem(args.config_catalog)
+    if not problem:
+        args.catalog = Path(args.config_catalog).expanduser()
+    return problem
 
 
 def main() -> None:
@@ -2266,8 +2254,9 @@ def main() -> None:
     if problem:
         # Only the diagnosis may go on, also beside a flag that would run another mode.
         print_warning(problem)
-        if not config_inspection.errors:
-            config_inspection.errors.append(problem)  # so the report counts it too
+        # The report counts what is among the errors of a config file that exists.
+        errors = config_inspection.errors or [problem]
+        config_inspection = replace(config_inspection, exists=True, errors=errors)
         _run_doctor_mode(args, config_inspection)
         raise SystemExit(1)
 

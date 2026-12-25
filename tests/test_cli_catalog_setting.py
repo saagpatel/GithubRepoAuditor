@@ -74,6 +74,10 @@ def test_a_named_catalog_that_is_no_file_stops_the_run(
         "catalog:\n",
         "catalog: ' '\n",
         "catalog: 2026-99-99\n",
+        "x: !!bool z\n",
+        "x: !!timestamp z\n",
+        "x: " + "[" * 5000,
+        "<<: [{catalog: a, catalog: b}]\n",
         "catalog: ~nobody-here/a.yaml\n",
         f"catalog: {'x' * 5000}\n",
     ],
@@ -116,6 +120,7 @@ def test_a_config_path_with_a_typo_stops_the_run(
         "repos:\n  a: 1\n",
         "repos:\n  a: {owner: me}\n  b: 1\n",
         "repos: {[a, b]: {owner: me}}\n",
+        "x: !!bool z\n",
     ],
 )
 def test_a_named_catalog_with_errors_stops_the_run(
@@ -126,7 +131,7 @@ def test_a_named_catalog_with_errors_stops_the_run(
         _run(monkeypatch, folder)
     assert stopped.value.code == 2
     shown = capsys.readouterr().err
-    assert re.search("has errors or no repositories|be read: TypeError", shown)
+    assert re.search("has errors or no repositories|be read: (Type|Key)Error", shown)
 
 
 def test_a_broken_link_as_config_file_stops_the_run(
@@ -218,17 +223,49 @@ def test_another_name_for_the_public_catalog_stops_the_run(
     assert "is the public one" in capsys.readouterr().err
 
 
-def test_the_real_doctor_report_counts_an_unusable_catalog(
-    folder: Path, monkeypatch, capsys
+@pytest.mark.parametrize("options", ["a: &b [*b]", "x: {1: a, '1': b}"])
+def test_unusual_but_valid_options_run(folder: Path, monkeypatch, options: str) -> None:
+    text = f"catalog: {LOCAL}\n{options}\n"
+    (folder / "audit-config.yaml").write_text(text)
+    assert _run(monkeypatch, folder) == [Path(LOCAL)]
+
+
+def test_a_later_cycle_stops_if_the_named_catalog_is_gone(
+    folder: Path, monkeypatch
 ) -> None:
+    from github_repo_auditor.app.run_audit import _run_main_audit_cycle
+
     (folder / LOCAL).unlink()
+    monkeypatch.chdir(folder)
+    args = SimpleNamespace(config_catalog=LOCAL, catalog=Path(LOCAL))
+    with pytest.raises(SystemExit, match="is not a file"):
+        _run_main_audit_cycle(args, None)
+
+
+@pytest.mark.parametrize(
+    ("fault", "named"),
+    [
+        ("catalog", "the catalog named in the config file is not a file"),
+        ("typo", "the config file is not a file"),
+        ("link", "the config file is not a file"),
+    ],
+)
+def test_the_real_doctor_report_counts_every_reason(
+    folder: Path, monkeypatch, fault: str, named: str
+) -> None:
+    extra = ("--config", "typo.yaml") if fault == "typo" else ()
+    if fault == "catalog":
+        (folder / LOCAL).unlink()
+    elif fault == "link":
+        (folder / "audit-config.yaml").unlink()
+        (folder / "audit-config.yaml").symlink_to("gone.yaml")
     with pytest.raises(SystemExit) as stopped:
-        _run(monkeypatch, folder, "--doctor")
+        _run(monkeypatch, folder, "--doctor", *extra)
     assert stopped.value.code == 1
     (report,) = (folder / "output").glob("*diagnostics*.json")
     saved = json.loads(report.read_text())
     assert saved["blocking_errors"] >= 1
-    assert "the catalog named in the config file is not a file" in report.read_text()
+    assert named in report.read_text()
 
 
 def test_a_catalog_named_twice_stops_the_run_but_merged_options_work(

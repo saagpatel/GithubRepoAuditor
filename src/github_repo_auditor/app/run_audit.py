@@ -196,6 +196,12 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         run_diagnostics,
         should_block_run,
     )
+    from github_repo_auditor.portfolio_catalog import named_catalog_problem
+
+    # Again here: a watch run starts many cycles, and the file can change in between.
+    named = getattr(args, "config_catalog", None)
+    if named is not None and (problem := named_catalog_problem(named)):
+        raise SystemExit(f"Error: {problem}")
 
     if args.preflight_mode != "off":
         preflight = run_diagnostics(

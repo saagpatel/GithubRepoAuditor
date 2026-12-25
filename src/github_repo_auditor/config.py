@@ -38,7 +38,7 @@ def inspect_config(config_path: Path | None = None) -> ConfigInspection:
         loaded = yaml.safe_load(text)
         if _sets_an_option_twice(yaml.compose(text)):
             raise ValueError("an option is set twice")
-    except (OSError, ValueError, yaml.YAMLError) as exc:
+    except Exception as exc:  # noqa: BLE001 - YAML text can raise anything
         return ConfigInspection(
             path=config_path,
             exists=True,
@@ -65,7 +65,7 @@ def _sets_an_option_twice(root) -> bool:
             continue
         seen.add(id(node))
         pairs = [item for item in node.value if isinstance(item, tuple)]
-        names = [str(key.value) for key, _ in pairs]
+        names = [(key.tag, str(key.value)) for key, _ in pairs]
         if len({*names}) != len(names):
             return True
         todo += [value for _, value in pairs]
