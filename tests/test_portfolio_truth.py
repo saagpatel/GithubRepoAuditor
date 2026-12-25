@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
 from github_repo_auditor.cli import main
 from github_repo_auditor.github_security_coverage import (
@@ -7434,6 +7435,56 @@ def test_cli_context_recovery_dry_run_does_not_mutate_repo(
 
     assert list(output_dir.glob("context-recovery-plan-*.json"))
     assert not (target_repo / "AGENTS.md").exists()
+
+
+@pytest.mark.usefixtures("isolated_cli_providers")
+@pytest.mark.parametrize("with_local", [False, True])
+def test_cli_context_recovery_writes_only_to_the_local_catalog(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_local: bool,
+) -> None:
+    monkeypatch.setenv("GHRA_REQUIRE_PRODUCER_EVIDENCE", "0")
+    tracked = tmp_path / "config" / "portfolio-catalog.yaml"
+    local = tmp_path / "config" / "portfolio-catalog.local.yaml"
+    text = portfolio_catalog.read_text()
+    tracked.write_text(text)
+    if with_local:
+        local.write_text(text + "  recoverme:\n    purpose: Made up.\n")
+    target_repo = portfolio_workspace / "RecoverMe"
+    target_repo.mkdir()
+    _write(target_repo / "README.md", "# RecoverMe\n\nRecovery target.\n")
+    _write(target_repo / "package.json", '{"dependencies":{"react":"19.0.0"}}')
+    output_dir = tmp_path / "output"
+    argv = ["audit", "testuser", "--portfolio-context-recovery"]
+    argv += ["--apply-context-recovery", "--registry", str(legacy_registry)]
+    argv += ["--workspace-root", str(portfolio_workspace)]
+    argv += ["--output-dir", str(output_dir)]
+    monkeypatch.setattr("sys.argv", argv)
+
+    main()
+
+    assert (target_repo / "AGENTS.md").exists()
+    assert tracked.read_text() == text
+    assert local.exists() == with_local
+    assert (tmp_path / "config" / f"{local.name}.bak").exists() == with_local
+    report = (portfolio_workspace / "PORTFOLIO-AUDIT-REPORT.md").read_text()
+    name = "portfolio-catalog.local.yaml" if with_local else "portfolio-catalog.yaml"
+    assert f"come from `{name}` when present" in report
+    used = local if with_local else tracked
+    snapshot = json.loads((output_dir / "portfolio-truth-latest.json").read_text())
+    assert (
+        snapshot["inputs"]["catalog"]["sha256"]
+        == hashlib.sha256(used.read_bytes()).hexdigest()
+    )
+    if with_local:
+        repos = yaml.safe_load(local.read_text())["repos"]
+        assert set(repos) == {"Alpha", "recoverme"}
+        assert repos["recoverme"]["purpose"] == "Made up."
+        assert repos["recoverme"]["owner"] == "d"
 
 
 def test_allow_dirty_worktree_makes_dirty_repos_eligible(

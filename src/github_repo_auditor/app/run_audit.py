@@ -196,6 +196,10 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         run_diagnostics,
         should_block_run,
     )
+    from github_repo_auditor.portfolio_catalog import check_local_catalog
+
+    # Again here: a watch run starts many cycles.
+    check_local_catalog(getattr(args, "catalog", None))
 
     if args.preflight_mode != "off":
         preflight = run_diagnostics(

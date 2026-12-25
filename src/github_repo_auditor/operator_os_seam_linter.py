@@ -19,7 +19,11 @@ from github_repo_auditor.portfolio_truth_types import (
     SCHEMA_VERSION,
     truth_latest_path,
 )
-from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
+from github_repo_auditor.portfolio_catalog import (
+    LocalConfigError,
+    check_local_catalog,
+    load_portfolio_catalog,
+)
 from github_repo_auditor.portfolio_truth_sources import (
     WORKSPACE_DISCOVERY_POLICY_VERSION,
     workspace_exclusion_reason,
@@ -117,6 +121,8 @@ def lint_operator_os_seams(
     catalog_path: Path | None = None,
     now: datetime | None = None,
 ) -> SeamLintResult:
+    if catalog_path is not None:
+        check_local_catalog(catalog_path)
     generated_at = _aware(now or datetime.now(UTC))
     findings: list[SeamLintFinding] = []
     truth = _load_truth_artifact(truth_path, findings)
@@ -201,6 +207,13 @@ def build_worklist_payload(result: SeamLintResult) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except LocalConfigError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     workspace_root = Path(args.workspace_root).expanduser()

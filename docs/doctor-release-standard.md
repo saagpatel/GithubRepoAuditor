@@ -58,7 +58,7 @@ npm run check:all     # frontend type-check + Rust cargo check + tests
 
 ## Tracking
 
-- **`declared.doctor_standard`** — set in `config/portfolio-catalog.yaml` for repos that have adopted the standard (`full` or `basic`). Empty string means no standard is declared.
+- **`declared.doctor_standard`** — set in the portfolio catalog for repos that have adopted the standard (`full` or `basic`). Empty string means no standard is declared.
 - **`risk.doctor_gap`** — derived boolean on each truth project. `true` when the repo is in `STRATEGIC_REPOS` but `doctor_standard` is empty, indicating the standard has not yet been declared or adopted.
 
 ## Conformance

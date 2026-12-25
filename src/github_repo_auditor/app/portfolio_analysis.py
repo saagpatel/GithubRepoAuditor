@@ -140,6 +140,7 @@ def _run_context_triage_mode(args) -> None:
     from datetime import date, datetime, timezone
 
     from github_repo_auditor.catalog_validator import validate_catalog
+    from github_repo_auditor.portfolio_catalog import default_catalog_path
     from github_repo_auditor.portfolio_context_triage import run_triage
 
     output_dir = Path(args.output_dir)
@@ -158,9 +159,7 @@ def _run_context_triage_mode(args) -> None:
 
     projects = truth.get("projects", [])
     catalog_path = (
-        Path(args.catalog)
-        if getattr(args, "catalog", None)
-        else Path("config/portfolio-catalog.yaml")
+        Path(args.catalog) if getattr(args, "catalog", None) else default_catalog_path()
     )
     repo_keys: list[str] = []
     for project in projects:

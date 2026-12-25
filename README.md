@@ -357,6 +357,16 @@ For a full description of all flags grouped by workflow, see
 Use the [contributor verification lanes](CONTRIBUTING.md#safe-smoke-and-focused-tests)
 for the focused fixture check and broader suites with their required extras.
 
+### Use a local catalog
+
+To keep entries out of Git, put a complete catalog at `config/portfolio-catalog.local.yaml`.
+It replaces the tracked catalog as a whole, and `--catalog` still wins over both.
+Git ignores it only in a checkout that has this change, so update the checkout first.
+Context recovery rewrites it without comments and first keeps a copy as `.bak` beside it.
+An unusable local catalog stops an `audit` command at the start. YAML aliases are refused.
+`operator-os-seam-linter` keeps reading the tracked catalog, so pass it
+`--catalog config/portfolio-catalog.local.yaml` when the truth was built from the local one.
+
 ## Status
 
 ### Stack

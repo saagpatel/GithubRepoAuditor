@@ -43,6 +43,7 @@ from github_repo_auditor.automation_proposals import (
     mark_executed,
     save_proposals,
 )
+from github_repo_auditor.portfolio_catalog import LocalConfigError
 from github_repo_auditor.portfolio_context_recovery import (
     _catalog_repo_key,
     _suggested_catalog_seed,
@@ -202,7 +203,7 @@ def execute_approved_proposals(
                 branch_prefix=branch_prefix,
                 default_branch=default_branch,
             )
-        except (AutomationExecutionError, OSError) as error:
+        except (AutomationExecutionError, LocalConfigError, OSError) as error:
             result = ExecutionResult(proposal.proposal_id, "failed", str(error).strip())
 
         results.append(result)

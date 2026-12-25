@@ -12,6 +12,10 @@ from github_repo_auditor.github_security_coverage import (
     SecurityCoverageError,
     SecurityCoverageReceiptBinding,
 )
+from github_repo_auditor.portfolio_catalog import (
+    DEFAULT_CATALOG_PATH,
+    default_catalog_path,
+)
 from github_repo_auditor.portfolio_context_recovery import (
     apply_context_recovery_plan,
     build_context_recovery_plan,
@@ -241,7 +245,11 @@ def run_portfolio_context_recovery_mode(args: Any) -> None:
         else workspace_root / "PORTFOLIO-AUDIT-REPORT.md"
     )
     legacy_registry_path = Path(args.registry) if args.registry else registry_output
-    catalog_path = Path(args.catalog) if args.catalog else None
+    catalog_path = Path(args.catalog) if args.catalog else default_catalog_path()
+    # The tracked catalog is only written when --catalog names it.
+    seeds_path = (
+        catalog_path if args.catalog or catalog_path != DEFAULT_CATALOG_PATH else None
+    )
     build_result = build_portfolio_truth_snapshot(
         workspace_root=workspace_root,
         catalog_path=catalog_path,
@@ -271,7 +279,7 @@ def run_portfolio_context_recovery_mode(args: Any) -> None:
         build_result.snapshot,
         plan,
         workspace_root=workspace_root,
-        catalog_path=catalog_path,
+        catalog_path=seeds_path,
         limit=args.context_recovery_limit,
     )
     if apply_result.failed_projects:

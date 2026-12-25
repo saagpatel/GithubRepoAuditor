@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,6 +13,21 @@ from github_repo_auditor.models import RepoMetadata
 def clear_reckoning_overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Private runtime settings must not affect fixture exports."""
     monkeypatch.delenv("GHRA_RECKONING_OVERLAY", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def ignore_local_config_of_this_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The owner's local config files must not decide test results."""
+    config = Path(__file__).resolve().parents[1] / "config"
+    lexists = os.path.lexists
+
+    def lexists_elsewhere(path: str | Path) -> bool:
+        path = Path(path)
+        if ".local." in path.name and path.parent.resolve() == config:
+            return False
+        return lexists(path)
+
+    monkeypatch.setattr(os.path, "lexists", lexists_elsewhere)
 
 
 @pytest.fixture

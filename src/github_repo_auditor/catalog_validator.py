@@ -6,7 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import yaml
+from github_repo_auditor.portfolio_catalog import read_catalog_source
 
 REQUIRED_FIELDS: tuple[str, ...] = (
     "owner",
@@ -38,9 +38,5 @@ def validate_catalog(catalog_path: Path, repo_names: list[str]) -> dict[str, flo
 
     Repos not present in the catalog score 0.0.
     """
-    repos: dict[str, Any] = {}
-    if catalog_path.is_file():
-        data = yaml.safe_load(catalog_path.read_text()) or {}
-        repos = data.get("repos", {}) if isinstance(data, dict) else {}
-
+    repos = read_catalog_source(catalog_path)[1].get("repos") or {}
     return {name: score_catalog_entry(repos.get(name)) for name in repo_names}

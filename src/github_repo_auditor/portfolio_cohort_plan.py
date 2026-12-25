@@ -22,6 +22,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor.portfolio_catalog import default_catalog_path
 from github_repo_auditor.portfolio_cohort_plan_contract import (
     CohortPlanError,
     build_cohort_plan_payload,
@@ -232,8 +233,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    catalog_path = args.catalog or (args.repo_root / "config/portfolio-catalog.yaml")
     try:
+        catalog_path = args.catalog or default_catalog_path(args.repo_root)
         producer_commit = _resolve_producer_commit(args.repo_root, args.producer_commit)
         payload = build_cohort_plan(
             truth_path=args.truth,

@@ -976,7 +976,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--catalog",
         type=Path,
         default=None,
-        help="Path to portfolio-catalog.yaml for local repo ownership and lifecycle contracts",
+        help=(
+            "Path to the catalog of repo ownership and lifecycle contracts (default: "
+            "config/portfolio-catalog.local.yaml if present, else "
+            "config/portfolio-catalog.yaml)"
+        ),
     )
     parser.add_argument(
         "--skip-forks",
@@ -2136,6 +2140,15 @@ def _run_pr_head_evidence_mode(args) -> None:
 
 # ── Main entry point ──────────────────────────────────────────────────
 def main() -> None:
+    from github_repo_auditor.portfolio_catalog import LocalConfigError
+
+    try:
+        _main()
+    except LocalConfigError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def _main() -> None:
     raw_argv = sys.argv[1:]
 
     # This local-only command must not construct the legacy parser because its
@@ -2189,6 +2202,7 @@ def main() -> None:
         is_legacy = False  # --serve / --help / empty: not a deprecated invocation
 
     from github_repo_auditor.approval_ledger import default_approval_reviewer
+    from github_repo_auditor.portfolio_catalog import check_local_catalog
 
     # ── Subcommand: serve ────────────────────────────────────────────
     subcommand = getattr(args, "_subcommand", None)
@@ -2227,6 +2241,8 @@ def main() -> None:
         reset_prefs(prefs_path(Path(args.output_dir)))
         print_info("Operator prefs reset: suppression hints cleared.")
         return
+
+    check_local_catalog(getattr(args, "catalog", None))
 
     if args.approval_center:
         _run_approval_center_mode(args, parser)

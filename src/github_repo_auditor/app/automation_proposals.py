@@ -121,6 +121,7 @@ def run_automation_proposals_mode(args) -> None:
     if getattr(args, "execute_proposals", False):
         from github_repo_auditor.automation_proposals import executable_proposals
         from github_repo_auditor.automation_workflow import execute_approved_proposals
+        from github_repo_auditor.portfolio_catalog import default_catalog_path
         from github_repo_auditor.portfolio_truth_reconcile import (
             build_portfolio_truth_snapshot,
         )
@@ -135,7 +136,7 @@ def run_automation_proposals_mode(args) -> None:
         catalog_path = (
             Path(args.catalog)
             if getattr(args, "catalog", None)
-            else Path("config/portfolio-catalog.yaml")
+            else default_catalog_path()
         )
         registry_output = (
             Path(args.registry_output)

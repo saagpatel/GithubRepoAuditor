@@ -7,11 +7,11 @@ from typing import Any
 
 from github_repo_auditor.models import AuditReport
 from github_repo_auditor.portfolio_catalog import (
-    DEFAULT_CATALOG_PATH,
     build_catalog_line,
     build_intent_alignment_summary,
     build_portfolio_catalog_summary,
     catalog_entry_for_repo,
+    default_catalog_path,
     evaluate_intent_alignment,
     load_portfolio_catalog,
 )
@@ -19,7 +19,7 @@ from github_repo_auditor.report_enrichment import build_operator_focus
 
 
 def apply_portfolio_catalog(report: AuditReport, args: Any) -> AuditReport:
-    catalog_path = getattr(args, "catalog", None) or DEFAULT_CATALOG_PATH
+    catalog_path = getattr(args, "catalog", None) or default_catalog_path()
     catalog_data = load_portfolio_catalog(Path(catalog_path))
     queue_by_repo = {
         str(item.get("repo") or item.get("repo_name") or "").strip(): item

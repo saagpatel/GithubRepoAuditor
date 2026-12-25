@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections import Counter
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -32,6 +33,145 @@ VALID_TOOL_PROVENANCE = {"claude-code", "codex", "gpt", "grok", "claude-ai", "un
 VALID_DOCTOR_STANDARDS = {"full", "basic"}
 VALID_AUTOMATION_ELIGIBLE = {"true", "false"}
 DEFAULT_CATALOG_PATH = Path("config") / "portfolio-catalog.yaml"
+LOCAL_CATALOG_PATH = Path("config") / "portfolio-catalog.local.yaml"
+
+
+class LocalConfigError(ValueError):
+    """A local config file is there but cannot be used."""
+
+
+def default_catalog_path(root: Path = Path(".")) -> Path:
+    """Return the catalog to use when no path is given.
+
+    A local catalog replaces the tracked one as a whole. If anything is at its
+    path, the tracked file is never used instead, so a local file that cannot be
+    used is an error.
+    """
+    local = root / LOCAL_CATALOG_PATH
+    if not os.path.lexists(local):
+        return root / DEFAULT_CATALOG_PATH
+    _read_local_catalog(local)
+    return local
+
+
+def is_local_catalog(path: Path) -> bool:
+    return path.name == LOCAL_CATALOG_PATH.name
+
+
+def check_local_catalog(catalog: Path | None) -> None:
+    """Stop a run before its first write if the local catalog it needs is unusable."""
+    if catalog is None:
+        default_catalog_path()
+    elif is_local_catalog(Path(catalog)):
+        load_portfolio_catalog(Path(catalog))
+
+
+def _read_local_catalog(path: Path) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Return text, mapping and loaded form, or stop without quoting the file."""
+    tracked = path.with_name(DEFAULT_CATALOG_PATH.name)
+    try:
+        if not path.is_file():
+            raise LocalConfigError(f"{path} is missing, a broken link or not a file.")
+        if path.resolve().name == tracked.name or (
+            tracked.exists() and path.samefile(tracked)
+        ):
+            raise LocalConfigError(f"{path} is a link to the tracked catalog.")
+        raw = path.read_bytes().decode("utf-8")
+        import yaml
+
+        # Nested aliases can grow without bound once they are read as text.
+        for event in yaml.parse(raw) if "*" in raw else ():
+            if isinstance(event, yaml.AliasEvent):
+                line = event.start_mark.line + 1
+                raise LocalConfigError(f"{path} is not valid: line {line}: YAML alias.")
+        loaded = _parse_catalog(raw)
+        if not isinstance(loaded, dict):
+            raise LocalConfigError(f"{path} is not valid: the root is not a mapping.")
+        catalog = _normalize_catalog(path, loaded)
+        if catalog["errors"]:
+            places = _message_places(raw, loaded, slot=0)
+            where = places[0] if places else "check defaults, groups and repos"
+            raise LocalConfigError(f"{path} is not valid: {where}.")
+        if not catalog["repos"]:
+            raise LocalConfigError(f"{path} is not valid: it lists no repositories.")
+        if catalog["warnings"]:
+            places = _message_places(raw, loaded, slot=1)
+            catalog["warnings"] = [
+                f"The local portfolio catalog has {len(catalog['warnings'])} warning(s)"
+                + (f": {', '.join(places)}." if places else ".")
+            ]
+    except LocalConfigError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - YAML text can raise anything
+        raise _unusable(path, exc) from None
+    return raw, loaded, catalog
+
+
+def _unusable(path: Path, exc: Exception) -> LocalConfigError:
+    """Name line and type of an error; its own text can quote the file."""
+    mark = getattr(exc, "problem_mark", None)
+    line = mark.line + 1 if mark else getattr(exc, "catalog_line", None)
+    where = f"line {line}: " if line else ""
+    return LocalConfigError(f"{path} cannot be used: {where}{type(exc).__name__}.")
+
+
+def read_catalog_source(path: Path) -> tuple[str, dict[str, Any]]:
+    """Return a catalog as written: its text and its parsed mapping.
+
+    A catalog that is not there yet is empty, but a local one must exist and be valid.
+    """
+    if is_local_catalog(path):
+        return _read_local_catalog(path)[:2]
+    if not os.path.lexists(path):
+        return "", {}
+    try:
+        if not path.is_file():
+            raise LocalConfigError(f"{path} is a broken link or not a file.")
+        raw = path.read_bytes().decode("utf-8")
+        loaded = _parse_catalog(raw)
+    except LocalConfigError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - YAML text can raise anything
+        raise _unusable(path, exc) from None
+    if not isinstance(loaded, dict):
+        raise LocalConfigError(f"{path} is not valid: the root is not a mapping.")
+    return raw, loaded
+
+
+def _message_places(raw: str, loaded: dict[str, Any], *, slot: int) -> list[str]:
+    """Name line and field behind loader errors (slot 0) or warnings (slot 1)."""
+    import yaml
+
+    nodes = {key.value: value for key, value in yaml.compose(raw).value}
+    places: list[str] = []
+
+    def count(normalize: Any, key: Any, entry: Any) -> int:
+        messages: tuple[list[str], list[str]] = ([], [])
+        normalize({key: entry}, {}, *messages)
+        return len(messages[slot])
+
+    for section, normalize in (
+        ("groups", _normalize_group_entries),
+        ("repos", _normalize_repo_entries),
+    ):
+        entries = loaded.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for (key_node, value_node), (key, entry) in zip(
+            nodes[section].value, entries.items()
+        ):
+            total = count(normalize, key, entry)
+            if not total:
+                continue
+            pairs = zip(value_node.value, entry) if isinstance(entry, dict) else ()
+            fields = [
+                f"line {node.start_mark.line + 1}: {field}"
+                for (node, _), field in pairs
+                if count(normalize, key, {k: v for k, v in entry.items() if k != field})
+                < total
+            ]
+            places += fields or [f"line {key_node.start_mark.line + 1}: entry"]
+    return places
 
 
 def _safe_text(value: Any) -> str:
@@ -56,8 +196,43 @@ def _declared_operating_path(entry: dict[str, Any]) -> str:
     ).lower()
 
 
+def _parse_catalog(raw: str) -> Any:
+    import yaml
+
+    class UniqueKeyLoader(yaml.SafeLoader):
+        pass
+
+    def construct_unique_mapping(
+        loader: Any, node: Any, deep: bool = False
+    ) -> dict[Any, Any]:
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            try:
+                key = loader.construct_object(key_node, deep=deep)
+                if key in mapping:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"duplicate mapping key {key!r}",
+                        key_node.start_mark,
+                    )
+                mapping[key] = loader.construct_object(value_node, deep=deep)
+            except (TypeError, ValueError) as exc:
+                if not hasattr(exc, "catalog_line"):
+                    setattr(exc, "catalog_line", key_node.start_mark.line + 1)
+                raise
+        return mapping
+
+    UniqueKeyLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
+    )
+    return yaml.load(raw, Loader=UniqueKeyLoader) or {}
+
+
 def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
-    catalog_path = path or DEFAULT_CATALOG_PATH
+    catalog_path = path or default_catalog_path()
+    if is_local_catalog(catalog_path) and os.path.lexists(catalog_path):
+        return _read_local_catalog(catalog_path)[2]
     if not catalog_path.is_file():
         return {
             "path": str(catalog_path),
@@ -84,32 +259,9 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
             "repos": {},
         }
 
-    class UniqueKeyLoader(yaml.SafeLoader):
-        pass
-
-    def construct_unique_mapping(
-        loader: Any, node: Any, deep: bool = False
-    ) -> dict[Any, Any]:
-        mapping: dict[Any, Any] = {}
-        for key_node, value_node in node.value:
-            key = loader.construct_object(key_node, deep=deep)
-            if key in mapping:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"duplicate mapping key {key!r}",
-                    key_node.start_mark,
-                )
-            mapping[key] = loader.construct_object(value_node, deep=deep)
-        return mapping
-
-    UniqueKeyLoader.add_constructor(
-        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_unique_mapping
-    )
-
     try:
         raw = catalog_path.read_text(encoding="utf-8")
-        loaded = yaml.load(raw, Loader=UniqueKeyLoader) or {}
+        loaded = _parse_catalog(raw)
     except UnicodeDecodeError as exc:
         return {
             "path": str(catalog_path),
@@ -145,6 +297,10 @@ def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
             "repos": {},
         }
 
+    return _normalize_catalog(catalog_path, loaded)
+
+
+def _normalize_catalog(catalog_path: Path, loaded: dict[str, Any]) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
     defaults = _normalize_defaults(loaded.get("defaults") or {}, errors)

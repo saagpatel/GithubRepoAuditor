@@ -116,7 +116,10 @@ def render_registry_markdown(snapshot: PortfolioTruthSnapshot) -> str:
 
 
 def render_portfolio_report_markdown(
-    snapshot: PortfolioTruthSnapshot, latest_json_path: str
+    snapshot: PortfolioTruthSnapshot,
+    latest_json_path: str,
+    *,
+    catalog_name: str = "portfolio-catalog.yaml",
 ) -> str:
     generated = snapshot.generated_at.astimezone(timezone.utc).strftime("%Y-%m-%d")
     grouped = _group_projects(snapshot.projects)
@@ -178,7 +181,7 @@ def render_portfolio_report_markdown(
         "## Audit Methodology",
         "",
         "- The truth layer scans the local workspace first, using directory metadata and small allowlisted context files only.",
-        "- Declared ownership, lifecycle, review cadence, category, and tool hints come from `portfolio-catalog.yaml` when present.",
+        f"- Declared ownership, lifecycle, review cadence, category, and tool hints come from `{catalog_name}` when present.",
         "- Local git recency and safe filesystem timestamps drive the derived activity and compatibility status fields.",
         "- Registry status describes activity recency; attention state decides whether an item deserves default operator attention.",
         "- Legacy registry values are treated as migration evidence only; they do not override derived activity or context truth.",

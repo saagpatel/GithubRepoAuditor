@@ -21,6 +21,7 @@ from github_repo_auditor.github_security_coverage import (
     derive_default_attention_cohort,
     verified_security_coverage_receipt_binding,
 )
+from github_repo_auditor.portfolio_catalog import is_local_catalog
 from github_repo_auditor.portfolio_cohort_plan_contract import (
     COHORT_TRANSITION_PROTOCOL,
 )
@@ -810,8 +811,12 @@ def _publish_portfolio_truth_locked(
         build_result.snapshot, include_notion=include_notion
     )
     registry_markdown = render_registry_markdown(build_result.snapshot)
+    used_catalog = Path(str(build_result.catalog_data.get("path") or ""))
+    catalog_name = (
+        {"catalog_name": used_catalog.name} if is_local_catalog(used_catalog) else {}
+    )
     report_markdown = render_portfolio_report_markdown(
-        build_result.snapshot, latest_name
+        build_result.snapshot, latest_name, **catalog_name
     )
 
     validate_registry_markdown(registry_markdown, build_result.snapshot)

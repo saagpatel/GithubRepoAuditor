@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.portfolio_catalog import (
+    LocalConfigError,
+    is_local_catalog,
+    read_catalog_source,
+)
 from github_repo_auditor.portfolio_context_contract import (
     MANAGED_CONTEXT_END,
     MANAGED_CONTEXT_START,
@@ -193,6 +201,9 @@ def apply_context_recovery_plan(
     if limit is not None:
         eligible_targets = eligible_targets[:limit]
 
+    if catalog_path and eligible_targets:
+        _keep_catalog_copy(catalog_path, *read_catalog_source(catalog_path))
+
     updated: list[str] = []
     skipped: list[str] = []
     failed: list[str] = []
@@ -365,22 +376,81 @@ def _catalog_repo_key(project: PortfolioTruthProject) -> str:
 def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -> None:
     if yaml is None:
         return
-    data = yaml.safe_load(catalog_path.read_text()) if catalog_path.is_file() else {}
-    if not isinstance(data, dict):
-        data = {}
+    text, data = read_catalog_source(catalog_path)
+    _keep_catalog_copy(catalog_path, text, data)
     repos = data.setdefault("repos", {})
     if not isinstance(repos, dict):
         repos = {}
         data["repos"] = repos
-    for repo_key, seed in seeds.items():
+    # A second entry under a key or alias would hide the full entry behind the seed.
+    owners: dict[str, Any] = {}
+    for key, entry in repos.items():
+        aliases = entry.get("aliases") if isinstance(entry, dict) else None
+        for alias in aliases if isinstance(aliases, list) else []:
+            owners.setdefault(str(alias).strip().lower(), key)
+    owners.update({str(key).strip().lower(): key for key in repos})
+    path_names = {name.rsplit("/", 1)[-1] for name in owners if "/" in name}
+    for name, seed in seeds.items():
+        normalized = name.strip().lower()
+        if normalized not in owners and normalized in path_names:
+            continue  # listed by path; it may be this project or a namesake
+        repo_key = owners.get(normalized, name)
         existing = repos.get(repo_key)
-        if not isinstance(existing, dict):
-            existing = {}
+        # A copy: YAML aliases let two entries share one mapping.
+        existing = dict(existing) if isinstance(existing, dict) else {}
         for field_name, value in seed.items():
             if value and not existing.get(field_name):
                 existing[field_name] = value
         repos[repo_key] = existing
-    catalog_path.write_text(yaml.safe_dump(data, sort_keys=False))
+    try:
+        _replace_file(
+            catalog_path.resolve(), yaml.safe_dump(data, sort_keys=False).encode()
+        )
+    except OSError as exc:
+        raise LocalConfigError(
+            f"{catalog_path} cannot be written: {type(exc).__name__}."
+        ) from exc
+
+
+def _keep_catalog_copy(catalog_path: Path, text: str, data: dict[str, Any]) -> None:
+    """Copy a local catalog: a rewrite drops comments, and Git has no copy."""
+    if not is_local_catalog(catalog_path):
+        return
+    try:
+        raw = text.encode()
+        copies = list(catalog_path.parent.glob(f"{catalog_path.name}.bak*"))
+        rewritten = yaml.safe_dump(data, sort_keys=False).encode()
+        if copies and (
+            raw == rewritten or any(copy.read_bytes() == raw for copy in copies)
+        ):
+            return
+        number = 1
+        copy = catalog_path.with_name(f"{catalog_path.name}.bak")
+        while os.path.lexists(copy):
+            number += 1
+            copy = catalog_path.with_name(f"{catalog_path.name}.bak{number}")
+        _replace_file(copy, raw)
+    except OSError as exc:
+        raise LocalConfigError(
+            f"{catalog_path} cannot be copied before the rewrite: {type(exc).__name__}."
+        ) from exc
+
+
+def _replace_file(path: Path, content: bytes) -> None:
+    """Write a whole file or nothing; a new file is readable by its owner only."""
+    handle, name = tempfile.mkstemp(
+        dir=path.parent, prefix=f"{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            shutil.copymode(path, name)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def _build_context_sections(

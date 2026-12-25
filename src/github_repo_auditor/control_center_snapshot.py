@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from github_repo_auditor.portfolio_catalog import (
-    DEFAULT_CATALOG_PATH,
     build_catalog_line,
     catalog_entry_for_repo,
+    default_catalog_path,
     evaluate_intent_alignment,
     load_portfolio_catalog,
 )
@@ -31,7 +31,7 @@ def enrich_control_center_snapshot_from_report(
             "operator_queue": snapshot.get("operator_queue", []),
         }
     )
-    catalog_path = getattr(args, "catalog", None) or DEFAULT_CATALOG_PATH
+    catalog_path = getattr(args, "catalog", None) or default_catalog_path()
     catalog_data = load_portfolio_catalog(Path(catalog_path))
     queue_by_repo = {
         str(item.get("repo") or item.get("repo_name") or "").strip(): item
