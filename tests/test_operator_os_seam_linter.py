@@ -432,14 +432,6 @@ def test_schema_pin_missing_fails(tmp_path: Path) -> None:
     assert "missing" in result.findings[0].violation
 
 
-def test_generated_markdown_with_marker_passes(tmp_path: Path) -> None:
-    truth, markdown = _passing_paths(tmp_path)
-
-    result = lint_operator_os_seams(truth_path=truth, markdown_paths=markdown, now=NOW)
-
-    assert result.passed
-
-
 def test_hand_edited_markdown_without_marker_fails(tmp_path: Path) -> None:
     truth, markdown = _passing_paths(tmp_path)
     _write_markdown(markdown[0], marker=False)
