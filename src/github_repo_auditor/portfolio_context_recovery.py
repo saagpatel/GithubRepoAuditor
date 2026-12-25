@@ -379,7 +379,7 @@ def _merge_catalog_seeds(catalog_path: Path, seeds: dict[str, dict[str, str]]) -
             if catalog_path.is_file()
             else {}
         )
-    except (ValueError, yaml.YAMLError) as error:
+    except Exception as error:  # noqa: BLE001 - YAML text can raise anything
         # Its own text can quote the catalog.
         raise OSError(f"the catalog cannot be read: {type(error).__name__}") from None
     if not isinstance(data, dict):

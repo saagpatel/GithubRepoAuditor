@@ -345,10 +345,57 @@ def test_seeds_are_not_written_into_a_catalog_that_is_unusable_by_now(
     # A catalog given with --catalog may still be new, and a damaged one is not quoted.
     _merge_catalog_seeds(Path("new.yaml"), {"a": {"owner": "me"}})
     assert load_portfolio_catalog(Path("new.yaml"))["repos"]["a"]["owner"] == "me"
-    Path("new.yaml").write_text("secret-repo: 'open\n")
-    with pytest.raises(OSError, match="cannot be read") as stopped:
-        _merge_catalog_seeds(Path("new.yaml"), {"a": {"owner": "me"}})
-    assert "secret-repo" not in str(stopped.value)
+    for damaged in ("secret-repo: 'open\n", "secret-repo: !!bool z\n"):
+        Path("new.yaml").write_text(damaged)
+        with pytest.raises(OSError, match="cannot be read") as stopped:
+            _merge_catalog_seeds(Path("new.yaml"), {"a": {"owner": "me"}})
+        assert "secret-repo" not in str(stopped.value)
+
+
+@pytest.mark.parametrize("gone", [True, False])
+def test_context_recovery_checks_before_it_writes_and_ends_without_a_traceback(
+    folder: Path, monkeypatch, gone: bool
+) -> None:
+    from github_repo_auditor.app import portfolio_truth as module
+
+    local = _names_the_catalog(folder, monkeypatch)
+    wrote: list[str] = []
+
+    def plan(*_: object, **__: object) -> SimpleNamespace:
+        if gone:
+            local.unlink()
+        return SimpleNamespace(projects=[], target_project_count=0)
+
+    def apply(*_: object, **__: object) -> None:
+        wrote.append("x")
+        raise OSError("disk full")
+
+    home = "github_repo_auditor.portfolio_context_recovery."
+    snapshot = (
+        "github_repo_auditor.portfolio_truth_reconcile.build_portfolio_truth_snapshot"
+    )
+    for name, stub in (
+        (snapshot, lambda **_: SimpleNamespace(snapshot=None)),
+        (home + "build_context_recovery_plan", plan),
+        (home + "write_context_recovery_plan_artifacts", lambda *_, **__: ("a", "b")),
+        (home + "apply_context_recovery_plan", apply),
+    ):
+        monkeypatch.setattr(name, stub)
+        if hasattr(module, name.rsplit(".", 1)[1]):
+            monkeypatch.setattr(module, name.rsplit(".", 1)[1], stub)
+    args = SimpleNamespace(
+        catalog=Path(LOCAL),
+        output_dir="output",
+        workspace_root=str(folder),
+        registry=None,
+        registry_output=None,
+        portfolio_report_output=None,
+        apply_context_recovery=True,
+        context_recovery_limit=None,
+    )
+    with pytest.raises(SystemExit, match="is not a file" if gone else "disk full"):
+        module.run_portfolio_context_recovery_mode(args)
+    assert wrote == ([] if gone else ["x"])
 
 
 def test_outputs_stop_before_anything_is_sent_or_written(

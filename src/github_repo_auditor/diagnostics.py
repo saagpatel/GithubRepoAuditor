@@ -134,7 +134,7 @@ def run_diagnostics(
     )
     requested_features = infer_requested_features(args)
     checks: list[DiagnosticCheck] = []
-    output_dir = Path(getattr(args, "output_dir", "output"))
+    output_dir = Path(str(getattr(args, "output_dir", "output")))
 
     _add_github_auth_checks(checks, args)
     _add_config_checks(checks, args, config_inspection, full=full)

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.portfolio_catalog import check_required_catalog
 from github_repo_auditor.cli_output import print_info
 from github_repo_auditor.github_security_coverage import (
     DEFAULT_EXPECTED_GITHUB_COHORT_COUNT,
@@ -267,13 +268,18 @@ def run_portfolio_context_recovery_mode(args: Any) -> None:
     )
     if not args.apply_context_recovery:
         return
-    apply_result = apply_context_recovery_plan(
-        build_result.snapshot,
-        plan,
-        workspace_root=workspace_root,
-        catalog_path=catalog_path,
-        limit=args.context_recovery_limit,
-    )
+    # Before the first project file is written.
+    check_required_catalog()
+    try:
+        apply_result = apply_context_recovery_plan(
+            build_result.snapshot,
+            plan,
+            workspace_root=workspace_root,
+            catalog_path=catalog_path,
+            limit=args.context_recovery_limit,
+        )
+    except OSError as error:
+        raise SystemExit(f"Error: context recovery stopped: {error}") from None
     if apply_result.failed_projects:
         raise SystemExit(
             "Context recovery failed for: " + ", ".join(apply_result.failed_projects)
