@@ -201,7 +201,7 @@ class TestPagination:
             if (params or {}).get("after") == "page2token":
                 # Second page of dependabot alerts (position from Link header)
                 resp.json.return_value = page2_alerts
-                resp.headers = {"Link": _back(2)}
+                resp.headers = {"Link": CURSOR_END}
             elif "dependabot" in url:
                 # First page of dependabot alerts
                 resp.json.return_value = page1_alerts
@@ -251,6 +251,9 @@ def _back(page: int) -> str:
     return f"{_link('prev', f'page={page - 1}')}, {_link('first', 'page=1')}"
 
 
+CURSOR_END = _link("prev", "before=b")
+
+
 def _beyond(last: int) -> str:
     """The header GitHub sends for a page number after the last page."""
     ends = ", ".join(_link(rel, f"page={last}") for rel in ("prev", "last"))
@@ -296,7 +299,7 @@ class TestPageLinks:
         session = _serve(
             (_middle(1, positions[0], address), [{"n": 1}]),
             (_middle(2, positions[1], address), [{"n": 2}]),
-            (_back(3), [{"n": 3}]),
+            (_back(3) if "page" in positions[0] else CURSOR_END, [{"n": 3}]),
         )
         assert _paginate(session, URL, FILTERS) == [{"n": 1}, {"n": 2}, {"n": 3}]
         asked = [(c.args[0], c.kwargs["params"]) for c in session.get.call_args_list]
@@ -304,7 +307,7 @@ class TestPageLinks:
         assert asked == [(URL, FILTERS), *[(URL, {**FILTERS, **s}) for s in steps]]
 
     def test_a_cursor_is_passed_on_unchanged(self) -> None:
-        session = _serve((_next("after=a%2Bb%2F%3D%3D"), []), (_back(2), []))
+        session = _serve((_next("after=a%2Bb%2F%3D%3D"), []), (CURSOR_END, []))
         _paginate(session, URL, FILTERS)
         assert session.get.call_args.kwargs["params"]["after"] == "a+b/=="
 
@@ -369,6 +372,7 @@ class TestPageLinks:
                     URL.replace("dependabot", "code-scanning"),
                     BY_NUMBER.replace("dependabot", "code-scanning"),
                     BY_NUMBER.replace("42", "x"),
+                    BY_NUMBER.replace("api.", "apiX"),
                 )
             ),
         ],
@@ -440,16 +444,34 @@ class TestPageLinks:
         assert rows == [{"n": 1}, {"n": 2}]
 
     @pytest.mark.parametrize(
-        "link", [_beyond(1), _link("last", "page=1"), _link("prev", "page=0")]
+        "link",
+        [
+            _beyond(1),
+            _link("last", "page=1"),
+            _link("last", "page=2"),
+            _link("prev", "page=0"),
+        ],
     )
     def test_a_single_page_names_no_other_page(self, link: str) -> None:
         self._stops(link)
 
-    @pytest.mark.parametrize("last", [(3, None), (3, 2), (2, 3)])
+    @pytest.mark.parametrize(
+        ("last", "complete"),
+        [
+            ((3, None), False),
+            ((3, 3), True),
+            ((2, 3), True),
+            ((4, 3), False),
+            ((3, 2), False),
+            ((3, 1), False),
+            ((1, 3), False),
+            ((0, 3), False),
+        ],
+    )
     def test_the_list_must_reach_every_last_page_it_named(
-        self, last: tuple[int, int | None]
+        self, last: tuple[int, int | None], complete: bool
     ) -> None:
-        """Three pages were named and only two came: the count is not available."""
+        """Page 1 and page 2 name a last page; the list has two or three pages."""
         first = f"{_next('page=2')}, {_link('last', f'page={last[0]}')}"
         if last[1] is None:
             pages = [(first, []), (_back(2), [])]
@@ -470,7 +492,6 @@ class TestPageLinks:
         data = fetch_ghas_alerts(
             [_make_audit("one-repo")], token="tok", session=SimpleNamespace(get=_get)
         )["one-repo"]
-        complete = last[1] is not None
         assert data["dependabot"]["available"] is complete
         assert data["code_scanning"]["available"] is complete
         assert data["secret_scanning"]["available"] is True
@@ -486,6 +507,12 @@ class TestPageLinks:
         right = _link("prev", "page=1")
         final = wrong if '"prev"' in wrong else f"{right}, {wrong}"
         self._stops(_next("page=2"), final)
+
+    def test_page_numbers_and_cursors_do_not_mix(self) -> None:
+        self._stops(_next("after=a"), _link("prev", "page=1"))
+        self._stops(_next("page=2"), CURSOR_END)
+        self._stops(f"{_next('after=a')}, {_link('last', 'page=3')}")
+        self._stops(f"{_next('after=a')}, {_link('first', 'page=1')}")
 
     def test_an_alert_that_comes_twice_stops_the_read(self) -> None:
         """The list moved while it was read, so another alert may be missing."""
@@ -569,7 +596,7 @@ class TestRandomPageChains:
         faults += ["no prev", "no header", "wrong prev"] if n else ["prev"]
         # A first page without any link looks like a list of one page.
         faults += ["cut short"] if numbered and n and not final else []
-        faults += ["high last"] if numbered and not final else []
+        faults += ["high last", "low last"] if numbered and not final else []
         fault = rng.choice(faults)
         if fault == "early last":
             links.pop("next", None)
@@ -590,11 +617,14 @@ class TestRandomPageChains:
         elif fault == "no header":
             page["links"] = {}
         elif fault == "wrong prev":
-            links["prev"] = _link("prev", f"page={rng.choice([n - 1, n + 1])}")
+            wrong = [n - 1, n + 1] if numbered else [n]
+            links["prev"] = _link("prev", f"page={rng.choice(wrong)}")
         elif fault == "prev":
             links["prev"] = _link("prev", "page=1")
         elif fault == "cut short":
             del links["next"], links["last"]
+        elif fault == "low last":
+            links["last"] = _link("last", f"page={rng.randint(0, n + 1)}")
         elif fault == "high last":
             links["last"] = _link("last", f"page={size + rng.randint(1, 3)}")
 

@@ -103,6 +103,7 @@ def _paginate(
     rows = [] if rows is None else rows
     position: dict[str, str] = {}
     seen: set[str] = set()
+    numbered: set[bool] = set()  # a list has page numbers or cursors, never both
     last = 1  # the highest last page that any page of this read has named
     for number in range(1, _MAX_PAGES + 1):
         query = {**params, **position}
@@ -120,20 +121,21 @@ def _paginate(
         if len(set(alerts)) != len(alerts):
             raise ValueError("The list moved: an alert came twice")
         links = _read_links(resp.headers.get("Link"), url, params)
+        numbered |= {kind == "page" for kind, _ in links.values()}
+        named = {rel: value for rel, (kind, value) in links.items() if kind == "page"}
+        end = int(named.pop("last", number + 1))
         near = {"first": "1", "prev": str(number - 1), "next": str(number + 1)}
-        if ("prev" in links) != (number > 1) or any(
-            kind == "page" and value != near.get(rel, value)
-            for rel, (kind, value) in links.items()
-        ):
+        fits = named.items() <= near.items() and end > number and len(numbered) < 2
+        if not fits or ("prev" in links) != (number > 1):
             raise ValueError("The links do not belong to this page")
-        last = max(last, int(links.get("last", ("page", "1"))[1]))
         if "next" not in links:
             if "last" in links or number < last:
                 raise ValueError("The list ended before its last page")
             return rows
+        last = max(last, end)
         kind, value = links["next"]
-        if value in seen or (position and kind not in position):
-            raise ValueError("Next link does not lead to the next page")
+        if value in seen:
+            raise ValueError("Next link leads back to an earlier page")
         seen.add(value)
         position = {kind: value}
     raise ValueError("More pages than this reader follows")
