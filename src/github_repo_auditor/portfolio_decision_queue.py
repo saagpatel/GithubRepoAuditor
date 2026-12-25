@@ -27,6 +27,7 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from github_repo_auditor import decision_answers
 from github_repo_auditor.security_admission import (
     SECURITY_PROVIDERS,
     derive_security_admission,
@@ -367,6 +368,18 @@ def _source_problem(
     return None
 
 
+def _open_alerts(project: dict[str, Any]) -> dict[str, Any] | None:
+    """Number and severity of every blocking alert, or None unless all are known."""
+    providers = _mapping(_mapping(project.get("security")).get("providers"))
+    alerts = decision_answers.read_alerts(
+        {
+            name: _mapping(providers.get(name)).get("open_alerts")
+            for name in SECURITY_PROVIDERS
+        }
+    )
+    return decision_answers.write_alerts(alerts) if alerts is not None else None
+
+
 def _security_decision(
     project: dict[str, Any],
     *,
@@ -442,6 +455,7 @@ def _security_decision(
         "code_scanning_critical": admission.code_scanning_critical,
         "code_scanning_high": admission.code_scanning_high,
         "secret_scanning_open": admission.secret_scanning_open,
+        "open_alerts": _open_alerts(project),
     }
     fingerprint_payload = {
         "schema_version": FINGERPRINT_SCHEMA_VERSION,

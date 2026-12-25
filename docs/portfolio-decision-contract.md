@@ -79,6 +79,27 @@ This holds as long as each digest is built with the one before as
   receipt. Questions they had cut off were stored only as a number. They come back
   when a check next sees the alert, not before.
 
+## The owner's answer
+
+One command remembers an answer:
+
+```bash
+PYTHONPATH=src python3 -m github_repo_auditor.decision_answers reject \
+  sha256:THE-FINGERPRINT-OF-THE-QUESTION \
+  --digest output/portfolio-decision-digest-latest.json
+```
+
+The first word is `accept`, `defer`, `reject` or `undo`. The command writes one private
+file, `~/.local/share/github-repo-auditor/decision-answers.json`, outside every
+repository. It holds the decision key, the fingerprint, the answer, its time, and the
+number and severity of each alert that was listed (`evidence_reference.open_alerts`),
+and no project names. `GHRA_DECISION_ANSWERS` names another file.
+
+- An answer is only taken for a question of the latest digest, and only when that
+  digest lists the alerts. Otherwise an answer could cover an alert nobody saw.
+- The command locks the file, so two answers at once are both kept.
+- A damaged file is never overwritten. It counts as no answer at all.
+
 The producer-owned machine-readable shape is
 `config/portfolio-decision-digest-v2.schema.json`. Generate the rich local
 artifact only through an explicit custody path:
