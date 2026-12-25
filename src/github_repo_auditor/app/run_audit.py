@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
+from github_repo_auditor.local_config import local_or_tracked
 from github_repo_auditor.analyzers import run_all_analyzers
 from github_repo_auditor.baseline_context import (
     build_baseline_context_from_args,
@@ -918,6 +919,9 @@ def _apply_ops_writeback(
 ) -> None:
     if not args.campaign:
         return
+    if args.writeback_apply and args.writeback_target in {"notion", "all"}:
+        # A damaged local file ends the run here, before GitHub is changed.
+        local_or_tracked(Path("config") / "notion-repo-map.json")
 
     github_projects_config = None
     operator_context: dict[str, dict] = {}

@@ -12,7 +12,6 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode
 
-from github_repo_auditor.local_config import LocalConfigError
 from github_repo_auditor.notion_client import (
     DEFAULT_NOTION_VERSION,
     NotionOutcomeUnknownError,
@@ -371,8 +370,6 @@ def sync_campaign_actions(
         from github_repo_auditor.notion_export import _load_project_map
 
         project_map = _load_project_map(config_dir)
-    except LocalConfigError:
-        raise
     except Exception:
         project_map = {}
 

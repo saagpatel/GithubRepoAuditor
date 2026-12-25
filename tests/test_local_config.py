@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -138,3 +139,23 @@ def test_the_linter_stops(config: Path, monkeypatch, capsys) -> None:
         operator_os_seam_linter.main([])
     assert stopped.value.code == 2
     assert "overrides.local.json" in capsys.readouterr().err
+
+
+def test_a_damaged_map_stops_a_campaign_before_github_is_changed(
+    config: Path, monkeypatch
+) -> None:
+    from github_repo_auditor import ops_writeback
+    from github_repo_auditor.app import run_audit
+
+    (config / "notion-repo-map.local.json").write_text("{")
+    monkeypatch.chdir(config.parent)
+    monkeypatch.setattr(
+        ops_writeback, "apply_github_writeback", lambda *_, **__: pytest.fail("sent")
+    )
+    args = SimpleNamespace(campaign="x", writeback_apply=True, writeback_target="all")
+    with pytest.raises(LocalConfigError, match="notion-repo-map.local.json"):
+        run_audit._apply_ops_writeback(None, args, object(), config.parent)
+
+
+def test_the_watch_loop_does_not_go_on_with_a_damaged_file() -> None:
+    assert not issubclass(LocalConfigError, Exception)

@@ -7,8 +7,12 @@ import os
 from pathlib import Path
 
 
-class LocalConfigError(Exception):
-    """A local config file is there but cannot be used. Never quotes the file."""
+class LocalConfigError(SystemExit):
+    """A local config file is there but cannot be used. Never quotes the file.
+
+    It ends the command with its message, also where a reader or the watch loop
+    would catch an ordinary error and go on as if the file were empty.
+    """
 
 
 def local_or_tracked(tracked: Path) -> Path:
