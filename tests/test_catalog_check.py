@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -111,6 +112,18 @@ def test_complete_catalog_passes_and_counts_what_it_left_out(check):
             MAIN + "  Tools/zzz:\n    aliases: [Inner-Thing]\n" + MORE,
             "1 entries name a repository that is not public",
         ),
+        (
+            MAIN.replace("  alpha:\n", "  alpha:\n    aliases: [o/Secret-Thing]\n"),
+            "1 entries name a repository that is not public",
+        ),
+        (
+            MAIN.replace("  alpha:", "  secret-thing:\n    aliases: [alpha]"),
+            "1 entries name a repository that is not public",
+        ),
+        (
+            MAIN.replace("  alpha:", "  Tools/alpha:\n    aliases: [Other/alpha]"),
+            "unclear: the auditor finds no single entry for alpha",
+        ),
     ],
 )
 def test_a_catalog_problem_exits_1(check, text: str, line: str):
@@ -125,8 +138,10 @@ def test_a_catalog_problem_exits_1(check, text: str, line: str):
         MAIN.replace("  beta:", "  Tools/beta:"),
         MAIN.replace("  beta:", "  o/Beta:"),
         MAIN.replace("  beta:", "  zzz:\n    aliases: [beta]"),
+        MAIN.replace("  beta:", "  ' Beta ':"),
+        MAIN.replace("  beta:", "  beta:\n    aliases: [null, 0]"),
     ],
-    ids=["path", "full name", "alias"],
+    ids=["path", "full name", "alias", "spaces", "empty alias of another"],
 )
 def test_every_way_to_name_a_repository_is_found(check, text: str):
     code, _ = check(text)
@@ -147,6 +162,9 @@ def test_every_way_to_name_a_repository_is_found(check, text: str):
         "repos: []\n",
         MAIN + "  secret-thing:\n    notes: 2026-13-45\n",
         MAIN + "  ? [a, b]\n  : 1\n",
+        MAIN + "  zzz: !!bool secret-thing\n",
+        MAIN + "  zzz: !!int ''\n",
+        MAIN + "  zzz: " + "[" * 3000 + "\n",
     ],
 )
 def test_a_catalog_that_cannot_be_read_in_full_exits_2(check, text: str | bytes):
@@ -181,6 +199,9 @@ def test_an_exact_repeated_key_is_a_problem(check):
         [REPOS[0], {"name": "beta", "visibility": "", "isArchived": False}],
         [REPOS[0], {"name": "beta", "visibility": "pubic", "isArchived": False}],
         [REPOS[0], {"name": "beta", "visibility": "PUBLIC", "isArchived": "no"}],
+        [REPOS[0], {"name": "beta", "visibility": ["PUBLIC"], "isArchived": False}],
+        "[" * 100_000,
+        "[" + "1" * 5000 + "]",
         REPOS[2:],
     ],
 )
@@ -190,14 +211,21 @@ def test_a_list_that_proves_nothing_exits_2(check, rows: object):
 
 
 def test_gh_failure_and_a_cut_off_list_are_errors(monkeypatch: pytest.MonkeyPatch):
-    def failing(command, **kwargs):
-        raise subprocess.CalledProcessError(1, command, stderr="not logged in")
-
-    monkeypatch.setattr(catalog_check.subprocess, "run", failing)
-    with pytest.raises(CannotCheckError, match="not logged in"):
-        fetch_repo_list("o")
+    for error, text in (
+        (subprocess.CalledProcessError(4, "gh", stderr="secret-thing"), "exit code 4"),
+        (subprocess.TimeoutExpired("gh secret-thing", 120), "TimeoutExpired"),
+        (FileNotFoundError("secret-thing"), "FileNotFoundError"),
+        (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "secret-thing"), "UnicodeDecode"),
+    ):
+        failing = Mock(side_effect=error)
+        monkeypatch.setattr(catalog_check.subprocess, "run", failing)
+        with pytest.raises(CannotCheckError, match=text) as caught:
+            fetch_repo_list("o")
+        assert "secret-thing" not in str(caught.value)
 
     def full_page(command, **kwargs):
+        assert command[:6] == ["gh", "repo", "list", "o", "--limit", command[5]]
+        assert command[6:] == ["--json", "name,visibility,isArchived"]
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(REPOS))
 
     monkeypatch.setattr(catalog_check.subprocess, "run", full_page)

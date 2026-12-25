@@ -4,11 +4,12 @@ Every public repository that is not archived must be claimed by exactly one
 catalog entry, with an owner, a purpose of at most 120 characters, a lifecycle
 state and a review cadence. An entry claims a repository by its name, its full
 name, the last part of a path key, or an alias, as in the auditor's own
-``catalog_entry_for_repo``. The tracked catalog must not name repositories that
-are not public.
+``catalog_entry_for_repo``. No key or alias in the tracked catalog may be the
+name of a repository that is not public. Free text such as a purpose is not
+searched for names.
 
-The output names public repositories only. Everything else is counted, because
-an entry, a loader message or a YAML excerpt can hold a private name.
+The output names public repositories only. Everything else is counted, because an
+entry, a loader message, a YAML excerpt or a ``gh`` error can hold a private name.
 
 Exit codes of ``python -m github_repo_auditor.catalog_check``: 0 every public
 repository is listed, 1 the catalog has problems, 2 the project list or the
@@ -47,7 +48,7 @@ def parse_repo_list(text: str) -> list[dict[str, Any]]:
     """Return the repositories, or raise when the list cannot prove anything."""
     try:
         loaded = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise CannotCheckError("the project list is not valid JSON") from exc
     if not isinstance(loaded, list) or not loaded:
         raise CannotCheckError("the project list is empty or not a list")
@@ -57,7 +58,8 @@ def parse_repo_list(text: str) -> list[dict[str, Any]]:
             or not isinstance(repo.get("name"), str)
             or not repo["name"].strip()
             or not isinstance(repo.get("isArchived"), bool)
-            or repo.get("visibility") not in VISIBILITIES
+            or not isinstance(repo.get("visibility"), str)
+            or repo["visibility"] not in VISIBILITIES
         ):
             raise CannotCheckError(
                 "a project has no name, visibility or archived state in the list"
@@ -76,9 +78,11 @@ def fetch_repo_list(owner: str, limit: int = REPO_LIMIT) -> list[dict[str, Any]]
             timeout=120,
         )
     except subprocess.CalledProcessError as exc:
-        raise CannotCheckError(f"gh repo list failed: {exc.stderr.strip()}") from exc
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CannotCheckError(f"gh repo list failed: {exc}") from exc
+        raise CannotCheckError(
+            f"gh repo list failed with exit code {exc.returncode}; run it by hand"
+        ) from exc
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as exc:
+        raise CannotCheckError(f"gh repo list failed ({type(exc).__name__})") from exc
     repos = parse_repo_list(result.stdout)
     if len(repos) >= limit:
         raise CannotCheckError(f"gh returned {limit} projects, the list may be cut off")
@@ -90,7 +94,7 @@ def read_catalog(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
         written = yaml.safe_load(path.read_text(encoding="utf-8"))
         loaded = load_portfolio_catalog(path)
-    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+    except Exception as exc:  # noqa: BLE001 - YAML tags can raise anything
         raise CannotCheckError(f"{path} cannot be read ({type(exc).__name__})") from exc
     if not isinstance(written, dict) or not isinstance(written.get("repos"), dict):
         raise CannotCheckError(f"{path} holds no mapping with a repos mapping")
@@ -101,7 +105,7 @@ def _claims(entry_key: object, entry: object) -> set[str]:
     """Return every name under which one written entry can be found."""
     aliases = entry.get("aliases") if isinstance(entry, dict) else None
     names = [entry_key, *(aliases if isinstance(aliases, list) else [])]
-    keys = {str(name).strip().lower() for name in names}
+    keys = {str(name or "").strip().lower() for name in names} - {""}
     return keys | {key.rsplit("/", 1)[-1] for key in keys}
 
 
@@ -119,13 +123,10 @@ def check_catalog(
         problems.append(f"the catalog loader reports {messages} problem(s)")
 
     entries = [_claims(key, entry) for key, entry in written["repos"].items()]
-    public = {
-        repo["name"].strip().lower() for repo in repos if repo["visibility"] == "PUBLIC"
-    }
     hidden = {
         repo["name"].strip().lower() for repo in repos if repo["visibility"] != "PUBLIC"
     }
-    leaks = sum(1 for names in entries if names & hidden and not names & public)
+    leaks = sum(1 for names in entries if names & hidden)
     if leaks:
         problems.append(f"{leaks} entries name a repository that is not public")
 
@@ -143,6 +144,9 @@ def check_catalog(
         entry = catalog_entry_for_repo(
             {"name": name, "full_name": f"{owner}/{name}"}, loaded
         )
+        if not entry.get("catalog_key"):
+            problems.append(f"unclear: the auditor finds no single entry for {name}")
+            continue
         for field in ("owner", "purpose", "lifecycle_state", "review_cadence"):
             if not entry.get(field):
                 problems.append(f"incomplete: {name} has no {field}")

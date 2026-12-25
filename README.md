@@ -361,8 +361,9 @@ for the focused fixture check and broader suites with their required extras.
 
 `make catalog-check` compares `config/portfolio-catalog.yaml` with your live GitHub
 repositories. Every public repository that is not archived needs exactly one complete
-entry, and the tracked catalog must not name repositories that are not public. The
-output names public repositories only and counts the rest. Read the last line that
+entry, and no key or alias may be the name of a repository that is not public. The
+output names public repositories only and counts the rest. For another account, add
+`ARGS="--owner NAME"`. Read the last line that
 starts with `catalog-check:`. It says `ok`, `FAIL` or `cannot check`.
 
 ## Status
