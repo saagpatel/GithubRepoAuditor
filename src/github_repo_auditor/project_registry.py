@@ -139,6 +139,7 @@ DEFAULT_NOTION_PROJECTION_ONLY_ROWS: dict[str, str] = {
     "app": "local runtime/app shell placeholder; not a portfolio-truth repo",
     "claude-code-harness": "local agent harness projection; outside repo-root truth",
     "Sandbox Local Portfolio Project": "actuation sandbox fixture row",
+    "SecondBrain": "knowledge vault under ~/Documents; not a ~/Projects repo",
     "RAG Knowledge Base": "notion planning row; not a portfolio-truth repo",
 }
 
