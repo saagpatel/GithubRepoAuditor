@@ -56,12 +56,13 @@ IDENTITY_ALIAS_MAP: dict[str, str] = {
     "Signal & Noise": "saagpatel/SignalAndNoise",
     "Signal---Noise": "saagpatel/SignalAndNoise",
     # 2026-07-07 Lane C identity-migration drift: genuine project dialects
-    # (operant lab/run activity and the public-repo alias). Noise (tmp dirs,
-    # prompt fragments, ephemeral run ids) is deliberately excluded and tracked
-    # as emitter hygiene.
+    # (operant lab/run activity, the public-repo alias, and the repo-style
+    # spelling of a repo-less project). Noise (tmp dirs, prompt fragments,
+    # ephemeral run ids) is deliberately excluded and tracked as emitter hygiene.
     "o2-fable-runpack": "saagpatel/operant",
     "operant-public-lab-runs": "saagpatel/operant",
     "GithubRepoAuditor-public": "saagpatel/GithubRepoAuditor",
+    "saagpatel/personal-ops": "supp:personal-ops",
 }
 
 BRIDGE_CANONICAL_KEY_DISAGREEMENTS: dict[str, str] = {
