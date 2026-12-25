@@ -537,7 +537,7 @@ Common fixes:
 
 ### Lists that stay on this machine
 
-`config/portfolio-catalog.yaml` is public. To describe repositories that should not be named there, keep a full catalog in `config/portfolio-catalog.local.yaml` and name it with `--catalog config/portfolio-catalog.local.yaml` or with a `catalog:` entry in `audit-config.yaml`. A command that finds neither uses the public one, and then lists every other repository as undeclared. So does a run whose named catalog is missing: it counts as empty.
+`config/portfolio-catalog.yaml` is public. To describe repositories that should not be named there, keep a full catalog in `config/portfolio-catalog.local.yaml` and name it with `--catalog config/portfolio-catalog.local.yaml` or with a `catalog:` entry in `audit-config.yaml`. A command that finds neither uses the public one, and then lists every other repository as undeclared. So does a run whose named catalog is missing: it counts as empty. `operator-os-seam-linter` and the cohort plan do not read `audit-config.yaml`; give them `--catalog`.
 
 `config/notion-repo-map.json` and `config/project-registry-overrides.json` are public too. If `notion-repo-map.local.json` or `project-registry-overrides.local.json` lies beside them, it is used instead, as a whole. A local file that cannot be used ends the command that reads it, also a `--watch` run.
 

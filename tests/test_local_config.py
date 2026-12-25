@@ -157,5 +157,12 @@ def test_a_damaged_map_stops_a_campaign_before_github_is_changed(
         run_audit._apply_ops_writeback(None, args, object(), config.parent)
 
 
-def test_the_watch_loop_does_not_go_on_with_a_damaged_file() -> None:
-    assert not issubclass(LocalConfigError, Exception)
+def test_the_watch_loop_does_not_go_on_with_a_damaged_file(monkeypatch) -> None:
+    from github_repo_auditor import watch
+
+    def audit() -> None:
+        raise LocalConfigError("damaged")
+
+    monkeypatch.setattr(watch.time, "sleep", lambda _: pytest.fail("went on"))
+    with pytest.raises(LocalConfigError):
+        watch.run_watch_loop(audit, interval=1)
