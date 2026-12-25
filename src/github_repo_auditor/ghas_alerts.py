@@ -220,7 +220,7 @@ def _fetch_dependabot_alerts(
     GraphQL answers "0 alerts" where the caller may not read them, where alerts are off and
     for an archived repository. REST says 403 there, so it is asked first.
     Gap: alerts that close and open during the read, so that the total stays the same.
-    An empty list passed as ``rows`` is filled and keeps what was read before a failure.
+    An empty list passed as ``rows`` is filled and keeps the pages read before a failure.
     """
     wanted = list(states or ["OPEN"])
     first = _object_rows(
@@ -254,16 +254,16 @@ def _fetch_dependabot_alerts(
             )
         )
         nodes, page_total, has_next, cursor = _graphql_connection(payload)
-        if total is None:
-            total = page_total
-        elif page_total != total:
-            raise ValueError("totalCount changed")
         for node in nodes:
             number = _alert_number(node)
             if number in seen_numbers:
                 raise ValueError("Duplicate alert number")
             seen_numbers.add(number)
             alerts.append(_dependabot_node_to_rest(node, owner, repo))
+        if total is None:
+            total = page_total
+        elif page_total != total:
+            raise ValueError("totalCount changed")
         if not has_next:
             if len(alerts) != total:
                 raise ValueError("Dependabot rows do not match totalCount")

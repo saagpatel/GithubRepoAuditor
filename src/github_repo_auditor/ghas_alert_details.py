@@ -75,7 +75,7 @@ def fetch_alerts_with_details(
     first_patched_version and manifest_path, and ``dependabot_details_complete``.
     That flag is the answer of the check that the burndown itself uses.
     Counts and rows come from the same read, so nothing is taken from the cache.
-    After a failed read the list holds what was read before it, possibly nothing.
+    After a failed read the list holds the pages read before it, possibly none.
     """
     alerts: dict[str, list[dict]] = {}
     ghas_data = fetch_ghas_alerts(
