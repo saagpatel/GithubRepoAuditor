@@ -2437,7 +2437,7 @@ def test_a_project_enrolled_in_the_overrides_file_enters_truth(
 ) -> None:
     from github_repo_auditor import portfolio_truth_reconcile
 
-    row = {"group_key": "operator_infra", "lifecycle_state": "active"}
+    row = {"group_key": "example-group", "lifecycle_state": "active"}
     overrides = tmp_path / "overrides.json"
     overrides.write_text(
         json.dumps(

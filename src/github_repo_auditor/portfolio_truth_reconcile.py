@@ -61,10 +61,11 @@ from github_repo_auditor.security_admission import derive_security_admission
 
 logger = logging.getLogger(__name__)
 
-# ── Strict signal constants (mirror src/github_repo_auditor/analyzers/testing.py and cicd.py) ──
 REGISTRY_OVERRIDES_PATH = (
     Path(__file__).resolve().parents[2] / "config" / "project-registry-overrides.json"
 )
+
+# ── Strict signal constants (mirror src/github_repo_auditor/analyzers/testing.py and cicd.py) ──
 _TEST_DIRS = frozenset(("test", "tests", "__tests__", "spec", "test_suite"))
 _TEST_PATTERNS = (
     "test_*.py",
@@ -1218,11 +1219,17 @@ def _cataloged_supplementary_projects(
     _, enrolled, *_ = load_overrides_config(REGISTRY_OVERRIDES_PATH)
     for supplementary in enrolled:
         if supplementary.get("repo_full_name"):
+            # Discovery finds these; a "supp:" key never has a repository.
             continue
         name = str(supplementary.get("display_name") or "").strip()
         canonical_key = str(supplementary.get("canonical_key") or "").strip()
-        if not name or not canonical_key:
+        if not name or not canonical_key.startswith("supp:"):
+            # Publication and the security cohort tell these projects by the prefix.
             continue
+        group_key = str(supplementary.get("group_key") or "operator_infra")
+        default_label = (
+            "Operator Infrastructure" if group_key == "operator_infra" else group_key
+        )
         catalog_entry = catalog_entry_for_repo(
             {"name": name, "full_name": name, "path": canonical_key},
             catalog_data,
@@ -1236,11 +1243,9 @@ def _cataloged_supplementary_projects(
                 "path": canonical_key,
                 "top_level_dir": "supplementary",
                 "group_entry": {
-                    "group_key": str(
-                        supplementary.get("group_key") or "operator_infra"
-                    ),
+                    "group_key": group_key,
                     "group_label": str(
-                        supplementary.get("group_label") or "Operator Infrastructure"
+                        supplementary.get("group_label") or default_label
                     ),
                     "section_marker": str(
                         supplementary.get("section_marker") or "Supplementary Projects"
