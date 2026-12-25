@@ -59,11 +59,69 @@ def is_local_catalog(path: Path) -> bool:
 
 
 def check_local_catalog(catalog: Path | None) -> None:
-    """Stop a run before its first write if the local catalog it needs is unusable."""
-    if catalog is None:
-        default_catalog_path()
-    elif is_local_catalog(Path(catalog)):
-        load_portfolio_catalog(Path(catalog))
+    """Stop a run before its first write if the local catalog it needs is unusable.
+
+    Warnings about a usable one go to stderr here, before the work starts.
+    """
+    path = default_catalog_path() if catalog is None else Path(catalog)
+    if is_local_catalog(path):
+        from github_repo_auditor.cli_output import print_warning
+
+        for warning in load_portfolio_catalog(path)["warnings"]:
+            print_warning(warning)
+
+
+def _local_catalog_warnings(path: Path, catalog: dict[str, Any]) -> list[str]:
+    """Tell by counts how a local catalog departs from the tracked one beside it.
+
+    A file that was cut off between two entries is still valid YAML, so this is the
+    only sign of it.
+    """
+    warnings: list[str] = []
+    if os.name == "posix" and path.stat().st_mode & 0o066:
+        warnings.append(
+            "Other users can read or change the local portfolio catalog; "
+            "set its mode to 600."
+        )
+    tracked_path = path.with_name(DEFAULT_CATALOG_PATH.name)
+    if not os.path.lexists(tracked_path):
+        return warnings
+    try:
+        tracked = load_portfolio_catalog(tracked_path)
+    except Exception:  # noqa: BLE001 - YAML text can raise anything
+        tracked = {"errors": ["unreadable"], "exists": True, "repos": {}}
+    if tracked["errors"] or not tracked["exists"]:
+        warnings.append(
+            "The local portfolio catalog was not compared with the tracked one, "
+            "which cannot be read."
+        )
+        return warnings
+    names: dict[str, set[str]] = {}
+    for name, entry in tracked["repos"].items():
+        names.setdefault(entry["catalog_key"], set()).add(name)
+    missing = differing = 0
+    for key, known_as in names.items():
+        # The entry's own key first, then its aliases.
+        order = sorted(known_as, key=lambda name: (name != _normalize_key(key), name))
+        found = [catalog["repos"][name] for name in order if name in catalog["repos"]]
+        if not found:
+            missing += 1
+        elif _entry_values(found[0]) != _entry_values(
+            tracked["repos"][_normalize_key(key)]
+        ):
+            differing += 1
+    if missing or differing:
+        warnings.append(
+            f"Of {len(names)} tracked catalog entries, {missing} are missing from the "
+            f"local portfolio catalog and {differing} differ there. "
+            f"The local one has {len({e['catalog_key'] for e in catalog['repos'].values()})}"
+            " entries. Check that it is complete."
+        )
+    return warnings
+
+
+def _entry_values(entry: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in entry.items() if k not in ("catalog_key", "matched_by")}
 
 
 def _read_local_catalog(path: Path) -> tuple[str, dict[str, Any], dict[str, Any]]:
@@ -231,8 +289,10 @@ def _parse_catalog(raw: str) -> Any:
 
 def load_portfolio_catalog(path: Path | None = None) -> dict[str, Any]:
     catalog_path = path or default_catalog_path()
-    if is_local_catalog(catalog_path) and os.path.lexists(catalog_path):
-        return _read_local_catalog(catalog_path)[2]
+    if is_local_catalog(catalog_path):
+        catalog = _read_local_catalog(catalog_path)[2]
+        catalog["warnings"] += _local_catalog_warnings(catalog_path, catalog)
+        return catalog
     if not catalog_path.is_file():
         return {
             "path": str(catalog_path),

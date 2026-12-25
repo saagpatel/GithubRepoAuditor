@@ -25,6 +25,7 @@ from github_repo_auditor.portfolio_catalog import (
     DEFAULT_CATALOG_PATH,
     LOCAL_CATALOG_PATH,
     LocalConfigError,
+    check_local_catalog,
     default_catalog_path,
     load_portfolio_catalog,
 )
@@ -143,9 +144,101 @@ def test_warnings_of_the_local_catalog_name_no_entry(local: Path) -> None:
         f"repos:\n  {SECRET}:\n    intended_disposition: maintain\n"
         f"  {SECRET.upper()}:\n    owner: o\n"
     )
-    assert load_portfolio_catalog()["warnings"] == [
+    assert load_portfolio_catalog()["warnings"][0] == (
         "The local portfolio catalog has 2 warning(s): line 3: intended_disposition."
-    ]
+    )
+
+
+def _warnings(capsys: pytest.CaptureFixture) -> tuple[list[str], str]:
+    """Return the loader's warnings and what the start of a run prints of them."""
+    warnings = load_portfolio_catalog()["warnings"]
+    check_local_catalog(None)
+    printed = capsys.readouterr()
+    shown = " ".join(printed.err.split())
+    assert printed.out == ""
+    assert all(warning in shown for warning in warnings)
+    assert SECRET not in shown and "open-tool" not in shown
+    return warnings, shown
+
+
+def test_a_local_catalog_cut_off_between_entries_is_told_by_counts(
+    local: Path, capsys: pytest.CaptureFixture
+) -> None:
+    entry = "  {}:\n    owner: o\n    purpose: Made up.\n"
+    whole = "repos:\n" + "".join(entry.format(f"tool-{n}") for n in range(10))
+    DEFAULT_CATALOG_PATH.write_text(whole)
+    local.write_text(whole + entry.format(SECRET))
+    local.chmod(0o600)
+    assert _warnings(capsys) == ([], "")
+
+    lines = whole.splitlines(keepends=True)
+    for kept, missing, differing in ((13, 6, 0), (12, 6, 1), (11, 6, 1)):
+        local.write_text("".join(lines[:kept]))
+        if kept == 11:  # a key without any field is not a mapping
+            with pytest.raises(LocalConfigError, match="line 11: entry"):
+                load_portfolio_catalog()
+            continue
+        warnings, _ = _warnings(capsys)
+        assert warnings == [
+            f"Of 10 tracked catalog entries, {missing} are missing from the local "
+            f"portfolio catalog and {differing} differ there. The local one has 4 "
+            "entries. Check that it is complete."
+        ]
+
+
+def test_an_entry_under_another_name_is_not_missing(
+    local: Path, capsys: pytest.CaptureFixture
+) -> None:
+    DEFAULT_CATALOG_PATH.write_text(
+        "repos:\n  open-tool:\n    aliases: [o/open-tool]\n    owner: o\n"
+    )
+    local.write_text("repos:\n  Folder:\n    aliases: [Open-Tool]\n    owner: o\n")
+    local.chmod(0o600)
+    assert _warnings(capsys) == ([], "")
+    local.write_text("repos:\n  o/open-tool:\n    owner: p\n")
+    assert "0 are missing" in _warnings(capsys)[0][0]
+    assert "1 differ" in _warnings(capsys)[0][0]
+
+
+def test_a_tracked_catalog_that_cannot_be_compared_is_told(
+    local: Path, capsys: pytest.CaptureFixture
+) -> None:
+    local.write_text(ENTRY.format(SECRET))
+    local.chmod(0o600)
+    for text in (f"repos: [{SECRET}", f"repos:\n  {SECRET}: {{a: 2025-99-99}}\n"):
+        DEFAULT_CATALOG_PATH.write_text(text)
+        assert "was not compared" in _warnings(capsys)[0][0]
+    DEFAULT_CATALOG_PATH.unlink()
+    assert _warnings(capsys) == ([], "")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs file modes")
+@pytest.mark.parametrize("mode", [0o600, 0o700, 0o640, 0o604, 0o620, 0o602])
+def test_a_local_catalog_open_to_others_is_told(
+    local: Path, capsys: pytest.CaptureFixture, mode: int
+) -> None:
+    local.write_text(DEFAULT_CATALOG_PATH.read_text())
+    local.chmod(mode)
+    warnings, _ = _warnings(capsys)
+    assert bool(warnings) == (mode not in (0o600, 0o700))
+    assert all("set its mode to 600" in warning for warning in warnings)
+
+
+def test_an_explicit_local_catalog_that_is_not_there_stops(
+    local: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from github_repo_auditor import cli
+
+    for path in (local, Path("elsewhere") / local.name):
+        with pytest.raises(LocalConfigError, match="is missing"):
+            load_portfolio_catalog(path)
+    reached = Mock()
+    monkeypatch.setattr(cli, "_run_main_audit_cycle", reached)
+    argv = ["audit", "run", "someone", "--token", "made-up", "--config", "none.yaml"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--catalog", str(local)])
+    with pytest.raises(SystemExit, match="is missing"):
+        cli.main()
+    reached.assert_not_called()
 
 
 class Stop(Exception):
