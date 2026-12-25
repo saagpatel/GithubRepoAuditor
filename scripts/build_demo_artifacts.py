@@ -224,8 +224,16 @@ def _write_demo_command_center_artifacts() -> None:
 
 
 def _write_demo_warehouse(report_data: dict[str, Any], report_path) -> None:
-    from github_repo_auditor.models import AnalyzerResult, AuditReport, RepoAudit, RepoMetadata
-    from github_repo_auditor.warehouse import WAREHOUSE_FILENAME, write_warehouse_snapshot
+    from github_repo_auditor.models import (
+        AnalyzerResult,
+        AuditReport,
+        RepoAudit,
+        RepoMetadata,
+    )
+    from github_repo_auditor.warehouse import (
+        WAREHOUSE_FILENAME,
+        write_warehouse_snapshot,
+    )
 
     generated_at = _parse_generated_at(report_data.get("generated_at"))
     warehouse_path = OUTPUT_DIR / WAREHOUSE_FILENAME
@@ -324,7 +332,10 @@ def _write_demo_warehouse(report_data: dict[str, Any], report_path) -> None:
         run_change_summary=report_data.get("run_change_summary", ""),
         run_change_counts=dict(report_data.get("run_change_counts", {})),
     )
-    write_warehouse_snapshot(report, OUTPUT_DIR, report_path)
+    # Stored relative to the database, so no folder of this computer ends up in it.
+    write_warehouse_snapshot(
+        report, OUTPUT_DIR, Path(report_path.name), demo_relative=True
+    )
 
 
 if __name__ == "__main__":
