@@ -105,7 +105,8 @@ stays: it is compared with every check and ends as described above.
 - An accepted question rests until a check is clean. A deferred one rests for seven
   days. A rejected one rests as long as no alert is new or worse.
 - An answer covers the alerts that were listed when it was given and have been open in
-  every complete check since. Any other alert, or one that got worse, moves the
+  every check since that listed its alerts, also on a day when the question was
+  withheld. Any other alert, or one that got worse than on any such day, moves the
   question back to `decision_queue` with `asked_again_because`: `NEW_OR_WORSE_ALERT`,
   `DEFERRAL_OVER`, or `ALERTS_NOT_LISTED` when a check does not name its alerts.
 - An incomplete check never counts as "nothing new". The question is then in
@@ -115,6 +116,12 @@ stays: it is compared with every check and ends as described above.
   is a new question.
 - `answers_state` is `none`, `read` or `damaged`. With a damaged file every question
   shows. The file with the answers is the only thing read; `--answers` names another.
+- Like the end of a question, answers need each digest built with the one before. An
+  answer given in the minutes while a digest is being written counts one day later,
+  or not at all. Then the question is simply asked again.
+- An answered question takes no place in the limit of five. With more than five open
+  questions a closing row can therefore name another source and dates than without
+  answers. Which questions close is the same.
 - `canonical_decision_count` counts the questions that still ask, without the
   answered ones.
 

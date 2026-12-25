@@ -367,16 +367,43 @@ def _source_problem(
     return None
 
 
-def _open_alerts(project: dict[str, Any]) -> dict[str, Any] | None:
-    """Number and severity of every blocking alert, or None unless all are known."""
-    providers = _mapping(_mapping(project.get("security")).get("providers"))
-    alerts = decision_answers.read_alerts(
-        {
-            name: _mapping(providers.get(name)).get("open_alerts")
-            for name in SECURITY_PROVIDERS
-        }
-    )
-    return decision_answers.write_alerts(alerts) if alerts is not None else None
+def _listed_alerts(
+    portfolio_truth: dict[str, Any],
+) -> dict[str, dict[str, dict[int, str] | None]]:
+    """The blocking alerts of each decision key: per check, severity by number.
+
+    A repository listed twice has the alerts of all its entries. A check is None, not
+    known, unless every entry has observed it with a list that matches its counts.
+    """
+    known: dict[str, dict[str, dict[int, str] | None]] = {}
+    for project in _rows(portfolio_truth.get("projects")):
+        identity = _canonical_project_identity(project)
+        checks = known.setdefault(_decision_key(identity, SECURITY_DECISION_TYPE), {})
+        providers = _mapping(_mapping(project.get("security")).get("providers"))
+        for name in SECURITY_PROVIDERS:
+            provider = _mapping(providers.get(name))
+            counts = _mapping(provider.get("counts"))
+            found = decision_answers.read_list(name, provider.get("open_alerts"))
+            before = checks.get(name, {})
+            if (
+                before is None
+                or found is None
+                or provider.get("state") != "observed"
+                or any(
+                    list(found.values()).count(severity) != counts.get(severity)
+                    for severity in decision_answers.RANK[name]
+                )
+            ):
+                checks[name] = None
+                continue
+            rank = decision_answers.RANK[name]
+            checks[name] = before | {
+                number: max(
+                    severity, before.get(number, severity), key=rank.__getitem__
+                )
+                for number, severity in found.items()
+            }
+    return known
 
 
 def _security_decision(
@@ -384,6 +411,7 @@ def _security_decision(
     *,
     portfolio_truth: dict[str, Any],
     source_generation: dict[str, Any],
+    listed: dict[str, dict[str, dict[int, str] | None]],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     basics = _project_basics(project)
     declared = _mapping(project.get("declared"))
@@ -454,7 +482,7 @@ def _security_decision(
         "code_scanning_critical": admission.code_scanning_critical,
         "code_scanning_high": admission.code_scanning_high,
         "secret_scanning_open": admission.secret_scanning_open,
-        "open_alerts": _open_alerts(project),
+        "open_alerts": decision_answers.write_alerts(listed[decision_key]),
     }
     fingerprint_payload = {
         "schema_version": FINGERPRINT_SCHEMA_VERSION,
@@ -518,6 +546,7 @@ def _build_candidates(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     projects = portfolio_truth.get("projects") or []
     source_generation = _source_generation(portfolio_truth)
+    listed = _listed_alerts(portfolio_truth)
     actionable: list[dict[str, Any]] = []
     withheld: list[dict[str, Any]] = []
     for project in projects:
@@ -533,6 +562,7 @@ def _build_candidates(
                 project,
                 portfolio_truth=portfolio_truth,
                 source_generation=source_generation,
+                listed=listed,
             )
             if item is not None:
                 actionable.append(item)
@@ -946,13 +976,15 @@ def build_decision_digest(
     """
     actionable, candidates = _build_candidates(portfolio_truth)
     previous = _previous_questions(previous_digest)
-    today = {item["decision_key"]: item for item in actionable}
+    listed = _listed_alerts(portfolio_truth)
+    asked = {item["decision_key"] for item in actionable}
     answered = {
         key: decision_answers.follow_answer(
             entry,
             previous.get(key),
-            today.get(key),
-            _parse_datetime(portfolio_truth.get("generated_at")),
+            listed.get(key, {}),
+            asking=key in asked,
+            evaluated=_parse_datetime(portfolio_truth.get("generated_at")),
         )
         for key, entry in (answers or {}).items()
     }

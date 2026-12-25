@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -137,6 +138,90 @@ def test_an_alert_that_was_gone_for_a_day_is_new_when_it_returns(days: Days) -> 
     assert days.where == "answered"
     days.check(dependabot={4: "high", 5: "high"})
     assert days.where == "decision NEW_OR_WORSE_ALERT"
+
+
+def test_an_alert_that_was_milder_for_a_day_is_worse_when_it_returns(
+    days: Days,
+) -> None:
+    days.check(dependabot={4: "critical"})
+    days.answer("reject")
+    days.check(**ONE)
+    assert days.where == "answered"
+    days.check(dependabot={4: "critical"})
+    assert days.where == "decision NEW_OR_WORSE_ALERT"
+
+
+def _no_owner(entry: dict) -> None:
+    entry["declared"]["owner"] = ""
+
+
+def _archived(entry: dict) -> None:
+    entry["derived"]["attention_state"] = "archived"
+
+
+def _old_look(entry: dict) -> None:
+    entry["security"]["providers"]["code_scanning"]["observed_at"] = _at(0)
+
+
+@pytest.mark.parametrize(
+    ("change", "left"),
+    [(_no_owner, ONE), (_archived, ONE), (_old_look, {})],
+)
+def test_an_alert_that_was_gone_on_a_day_without_a_question_is_new(
+    days: Days, change: Callable, left: dict
+) -> None:
+    both = {4: "high", 5: "high"}
+    days.check(dependabot=both)
+    days.answer("reject")
+    entry = with_alerts(_entry("a", DAY), **left)
+    change(entry)
+    days.digest = _digest(DAY, days.digest, days.answers, entry)
+    assert days.where == "withheld"
+    days.day = 2
+    days.check(dependabot=both)
+    assert days.where == "decision NEW_OR_WORSE_ALERT"
+
+
+def test_a_late_answer_does_not_cover_an_alert_that_was_gone_meanwhile(
+    days: Days,
+) -> None:
+    both = {4: "high", 5: "high"}
+    first = days.check(dependabot=both)
+    days.check(**ONE)  # written without the answer below
+    give("reject", first, days.answers, DAY + 0.06)
+    days.check(dependabot=both)
+    assert days.where == "decision NEW_OR_WORSE_ALERT"
+
+
+def _alert_9(entry: dict) -> dict:
+    return with_alerts(entry, dependabot={4: "high", 9: "critical"})
+
+
+def _incomplete(entry: dict) -> dict:
+    del entry["security"]["providers"]["code_scanning"]["open_alerts"]
+    return entry
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize(
+    ("second", "because"),
+    [
+        (lambda: _alert_9(_entry("a", DAY)), "NEW_OR_WORSE_ALERT"),
+        (lambda: _alert_9(_entry("a", DAY, state="archived")), "NEW_OR_WORSE_ALERT"),
+        (
+            lambda: _incomplete(with_alerts(_entry("a", DAY), **ONE)),
+            "ALERTS_NOT_LISTED",
+        ),
+    ],
+)
+def test_a_repository_listed_twice_rests_only_if_both_entries_allow_it(
+    days: Days, second: Callable, because: str, order: int
+) -> None:
+    days.check(**ONE)
+    days.answer("reject")
+    entries = [with_alerts(_entry("a", DAY), **ONE), second()][::order]
+    days.digest = _digest(DAY, days.digest, days.answers, *entries)
+    assert days.where == f"decision {because}"
 
 
 def test_a_deferred_question_is_asked_again_after_seven_days(days: Days) -> None:
@@ -292,77 +377,102 @@ def _numbered(rng: random.Random, truth: dict) -> None:
                 ]
 
 
+def _open(truth: dict) -> dict[str, dict[str, set[int] | None]]:
+    """The model: open alerts per repository and check, None where one is unknown."""
+    known: dict[str, dict[str, set[int] | None]] = {}
+    for project in truth["projects"]:
+        checks = known.setdefault(project["identity"]["display_name"], {})
+        for check in CHECKS:
+            listed = project["security"]["providers"][check].get("open_alerts")
+            before = checks.get(check, set())
+            unknown = listed is None or before is None
+            checks[check] = (
+                None if unknown else before | {alert["number"] for alert in listed}
+            )
+    return known
+
+
+def _narrow(shown: dict[str, dict[str, set[int]]], truth_open: dict) -> None:
+    for name, seen in shown.items():
+        for check, numbers in truth_open.get(name, {}).items():
+            if numbers is not None:
+                seen[check] &= numbers
+
+
 def test_random_answers_change_nothing_but_the_list(tmp_path: Path) -> None:
     seen: Counter[str] = Counter()
-    for seed in range(40):
+    report = tmp_path / "digest.json"
+    for seed in range(60):
         rng = random.Random(1000 + seed)
         plain = answered = None
         answers = tmp_path / f"{seed}.json"
-        shown: dict[str, set] = {}  # the alerts in front of the owner at the answer
+        shown: dict[str, dict[str, set[int]]] = {}  # what the owner saw, still open
+
+        def answer_some(digest: dict, hours: float, chance: float) -> dict:
+            """Answer to what is on the page; gives what was seen by it."""
+            report.write_text(json.dumps(digest))
+            given = {}
+            for row in digest["decision_queue"] + digest["answered_decisions"]:
+                alerts = row["evidence_reference"]["open_alerts"]
+                if alerts is None or rng.random() > chance:
+                    continue
+                outcome = rng.choice(("accept", "defer", "reject", "undo"))
+                record_answer(
+                    outcome,
+                    row["decision_fingerprint"],
+                    digest_path=report,
+                    answers_path=answers,
+                    now=datetime.fromisoformat(_at(hours)),
+                )
+                given[row["project"]] = {
+                    check: {alert["number"] for alert in alerts[check]}
+                    if outcome != "undo"
+                    else set()
+                    for check in CHECKS
+                }
+            return given
+
         for truth, _, _, hours in random_chain(seed):
             _numbered(rng, truth)
+            today = _open(truth)
             found, state = load_answers(answers)
+            # Some answers come after the truth was made and before the digest is there.
+            late = answer_some(answered, hours + 0.06, 0.1) if answered else {}
             plain = build_decision_digest(truth, previous_digest=plain)
             answered = build_decision_digest(
                 truth, previous_digest=answered, answers=found, answers_state=state
             )
             _check_schema(answered, SCHEMA)
             fields = ("decision_queue", "answered_decisions", "withheld_decisions")
-            every = [
-                sorted(row["decision_key"] for f in fields for row in digest[f])
-                for digest in (plain, answered)
-            ]
-            assert every[0] == every[1], seed
-            closed = [
-                sorted(
-                    row["decision_key"]
-                    for row in digest["superseded_decisions"]
-                    if row["closure_eligible"]
+            open_and_closed = [
+                (
+                    sorted(row["decision_key"] for f in fields for row in digest[f]),
+                    sorted(
+                        row["project"]
+                        for row in digest["superseded_decisions"]
+                        if row["closure_eligible"]
+                    ),
                 )
                 for digest in (plain, answered)
             ]
-            assert closed[0] == closed[1], seed
-            for key in closed[1]:
-                seen["closed with an answer"] += shown.pop(key, None) is not None
+            assert open_and_closed[0] == open_and_closed[1], seed
+            _narrow(shown, today)
             for row in answered["answered_decisions"]:
-                now = _pairs(row["evidence_reference"]["open_alerts"])
-                assert now and now <= shown[row["decision_key"]], seed
+                for check, numbers in today[row["project"]].items():
+                    assert numbers is not None, (seed, row["project"])
+                    assert numbers <= shown[row["project"]][check], (seed, hours)
                 seen[f"rests: {row['answer']['outcome']}"] += 1
             for row in answered["decision_queue"]:
                 seen[f"{row.get('answer', {}).get('asked_again_because')}"] += 1
-            for row in answered["decision_queue"] + answered["answered_decisions"]:
-                # An alert that is gone today is a new one when it comes back.
-                # A check that does not list its alerts says nothing about them.
-                if (
-                    row["evidence_reference"]["open_alerts"]
-                    and row["decision_key"] in shown
-                ):
-                    shown[row["decision_key"]] &= _pairs(
-                        row["evidence_reference"]["open_alerts"]
-                    )
-                if rng.random() < 0.6 and row["evidence_reference"]["open_alerts"]:
-                    outcome = rng.choice(("accept", "defer", "reject", "undo"))
-                    report = tmp_path / "digest.json"
-                    report.write_text(json.dumps(answered))
-                    now = datetime.fromisoformat(_at(hours + 1))
-                    record_answer(
-                        outcome,
-                        row["decision_fingerprint"],
-                        digest_path=report,
-                        answers_path=answers,
-                        now=now,
-                    )
-                    shown[row["decision_key"]] = (
-                        set()
-                        if outcome == "undo"
-                        else _pairs(row["evidence_reference"]["open_alerts"])
-                    )
+            for name in open_and_closed[1][1]:
+                seen["closed with an answer"] += shown.pop(name, None) is not None
+                late.pop(name, None)
+            _narrow(late, today)
+            seen["late"] += len(late)
+            shown.update(late)
+            shown.update(answer_some(answered, hours + 1, 0.6))
     for situation in (
         *("closed with an answer", "rests: accept", "rests: defer", "rests: reject"),
-        *("NEW_OR_WORSE_ALERT", "ALERTS_NOT_LISTED"),
+        *("NEW_OR_WORSE_ALERT", "ALERTS_NOT_LISTED", "late"),
     ):
         assert seen[situation] >= 5, (situation, seen)
-
-
-def _pairs(listed: dict) -> set[tuple[str, int]]:
-    return {(check, alert["number"]) for check in listed for alert in listed[check]}

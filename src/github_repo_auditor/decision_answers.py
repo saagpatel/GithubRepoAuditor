@@ -20,7 +20,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,7 +40,7 @@ DEFERRAL_OVER = "DEFERRAL_OVER"
 
 _SHA256_ID = re.compile("sha256:[0-9a-f]{64}")
 # Every severity that is listed, and which one is worse.
-_RANK = {
+RANK = {
     "dependabot": {"high": 1, "critical": 2},
     "code_scanning": {"high": 1, "critical": 2},
     "secret_scanning": {"open": 1},
@@ -73,35 +73,48 @@ def _time(value: Any) -> datetime | None:
         return None
 
 
+def read_list(provider: str, listed: Any) -> dict[int, str] | None:
+    """Severity by alert number, or None when this is not a list of alerts."""
+    found: dict[int, str] = {}
+    for alert in listed if isinstance(listed, list) else [None]:
+        if (
+            not isinstance(alert, dict)
+            or set(alert) != {"number", "severity"}
+            or type(alert["number"]) is not int
+            or alert["number"] in found
+            or alert["severity"] not in list(RANK[provider])
+        ):
+            return None
+        found[alert["number"]] = alert["severity"]
+    return found
+
+
 def read_alerts(value: Any) -> Alerts | None:
-    """Severity by alert number for each check, or None unless all three are listed."""
+    """The alerts of each check, or None unless all three are listed."""
     if not isinstance(value, dict) or set(value) != set(SECURITY_PROVIDERS):
         return None
     alerts: Alerts = {}
-    for provider, listed in value.items():
-        found: dict[int, str] = {}
-        for alert in listed if isinstance(listed, list) else [None]:
-            if (
-                not isinstance(alert, dict)
-                or set(alert) != {"number", "severity"}
-                or type(alert["number"]) is not int
-                or alert["number"] in found
-                or alert["severity"] not in list(_RANK[provider])
-            ):
-                return None
-            found[alert["number"]] = alert["severity"]
+    for provider in SECURITY_PROVIDERS:
+        found = read_list(provider, value[provider])
+        if found is None:
+            return None
         alerts[provider] = found
     return alerts
 
 
-def write_alerts(alerts: Alerts) -> dict[str, list[dict[str, Any]]]:
-    return {
-        provider: [
-            {"number": number, "severity": alerts[provider][number]}
-            for number in sorted(alerts[provider])
+def write_alerts(
+    alerts: Mapping[str, dict[int, str] | None],
+) -> dict[str, list[dict[str, Any]]] | None:
+    """The lists for a file, or None unless all three are known."""
+    written = {}
+    for provider in SECURITY_PROVIDERS:
+        listed = alerts[provider]
+        if listed is None:
+            return None
+        written[provider] = [
+            {"number": number, "severity": listed[number]} for number in sorted(listed)
         ]
-        for provider in SECURITY_PROVIDERS
-    }
+    return written
 
 
 def _listed(row: dict[str, Any]) -> Alerts | None:
@@ -149,61 +162,81 @@ def _answer_id(entry: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _still_covered(
+    covers: Alerts, today: Mapping[str, dict[int, str] | None]
+) -> Alerts:
+    """Only what is open today, and no worse than today, stays covered.
+
+    An alert that is gone or became milder was there to be seen. If it opens or gets
+    worse again, that is news. A check that is not known says nothing.
+    """
+    kept: Alerts = {}
+    for provider, seen in covers.items():
+        listed = today.get(provider)
+        if listed is None:
+            kept[provider] = seen
+            continue
+        kept[provider] = {
+            number: min(severity, listed[number], key=RANK[provider].__getitem__)
+            for number, severity in seen.items()
+            if number in listed
+        }
+    return kept
+
+
 def follow_answer(
-    entry: dict[str, Any] | None,
+    entry: dict[str, Any],
     old: dict[str, Any] | None,
-    item: dict[str, Any] | None,
+    today: Mapping[str, dict[int, str] | None],
+    *,
+    asking: bool,
     evaluated: datetime | None,
 ) -> dict[str, Any] | None:
     """What an answer still says today, or None when it says nothing.
 
-    ``old`` is the question's row in the digest before, ``item`` its actionable row
-    today, if there is one. An answer belongs to the question it was given to: it is
-    followed from digest to digest, and ends with that question. A question that
-    comes back later starts without it.
+    ``old`` is the question's row in the digest before, ``today`` the alerts of each
+    check, and ``asking`` whether the question could be asked today. An answer belongs
+    to the question it was given to: it is followed from digest to digest, and ends
+    with that question. A question that comes back later starts without it.
 
     ``covers`` holds the alerts that were listed when the owner answered and have
-    been open in every complete check since.
+    been open in every check since that listed its alerts.
     """
-    answered = _time(entry["answered_at"]) if entry else None
-    if not entry or not old or not answered or not evaluated or answered > evaluated:
+    answered = _time(entry["answered_at"])
+    if not old or not answered or not evaluated or answered > evaluated:
         return None
     answer_id = _answer_id(entry)
     before = _mapping(old.get("answer"))
+    fingerprint = entry["decision_fingerprint"]
+    covers = None
     if before.get("answer_id") == answer_id:
         covers = read_alerts(before.get("covers"))
-    elif entry["decision_fingerprint"] in (
-        old.get("decision_fingerprint"),
-        # The answer came while the digest before was being written.
-        _mapping(old.get("supersedes")).get("decision_fingerprint"),
-    ):
+    elif fingerprint == old.get("decision_fingerprint"):
         covers = read_alerts(entry["open_alerts"])
-    else:
-        covers = None
+    elif fingerprint == _mapping(old.get("supersedes")).get("decision_fingerprint"):
+        # The answer came while the digest before was being written.
+        seen, listed = read_alerts(entry["open_alerts"]), _listed(old)
+        covers = _still_covered(seen, listed) if seen and listed else None
     if covers is None:
         return None
 
+    covers = _still_covered(covers, today)
     again = answered + timedelta(days=DEFER_DAYS)
-    because, new = None, 0
-    if item is not None:
-        today = _listed(item)
-        if today is None:
-            because = ALERTS_NOT_LISTED
-        else:
-            covers = {
-                provider: {n: s for n, s in seen.items() if n in today[provider]}
-                for provider, seen in covers.items()
-            }
-            new = sum(
-                _RANK[provider][severity]
-                > _RANK[provider].get(covers[provider].get(number, ""), 0)
-                for provider, listed in today.items()
-                for number, severity in listed.items()
-            )
-            if new:
-                because = NEW_OR_WORSE_ALERT
-            elif entry["outcome"] == "defer" and evaluated >= again:
-                because = DEFERRAL_OVER
+    because = None
+    new = sum(
+        RANK[provider][severity]
+        > RANK[provider].get(covers[provider].get(number, ""), 0)
+        for provider in SECURITY_PROVIDERS
+        for number, severity in (today.get(provider) or {}).items()
+    )
+    if not asking:
+        new = 0
+    elif new:
+        because = NEW_OR_WORSE_ALERT
+    elif any(today.get(provider) is None for provider in SECURITY_PROVIDERS):
+        because = ALERTS_NOT_LISTED
+    elif entry["outcome"] == "defer" and evaluated >= again:
+        because = DEFERRAL_OVER
     return {
         "answer_id": answer_id,
         "outcome": entry["outcome"],
@@ -273,6 +306,7 @@ def record_answer(
     now: datetime,
 ) -> str:
     """Store or take back one answer, and give a sentence that says what happened."""
+    answers_path = Path(os.path.realpath(answers_path))
     with _only_writer(answers_path):
         asked, keys = _digest_rows(digest_path)
         item = next(
@@ -293,6 +327,8 @@ def record_answer(
         # Answers to questions that have ended say nothing any more.
         answers = {key: entry for key, entry in answers.items() if key in keys}
         key = item.get("decision_key")
+        if not isinstance(key, str):
+            raise AnswersError("The daily report is damaged. Nothing was saved.")
         if outcome == "undo":
             if answers.pop(key, None) is None:
                 return "There was no answer to take back."

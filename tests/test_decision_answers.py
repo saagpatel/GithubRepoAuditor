@@ -161,6 +161,45 @@ def test_an_answer_needs_a_question_of_today_with_its_alerts(
     assert answers.read_bytes() == before
 
 
+def test_the_open_alerts_of_a_question_are_those_of_every_entry_or_unknown() -> None:
+    def listed(change=lambda entry: None):
+        entries = [
+            with_alerts(_entry("a", 0), dependabot={4: "high"}),
+            with_alerts(_entry("a", 0), dependabot={4: "critical", 9: "high"}),
+        ]
+        change(entries[1])
+        for order in (entries, entries[::-1]):
+            (row,) = build_decision_digest(_truth_at(0, *order))["decision_queue"]
+            yield row["evidence_reference"]["open_alerts"]
+
+    for alerts in listed():
+        assert alerts["dependabot"] == [
+            {"number": 4, "severity": "critical"},
+            {"number": 9, "severity": "high"},
+        ]
+
+    def unlisted(entry: dict) -> None:
+        del entry["security"]["providers"]["code_scanning"]["open_alerts"]
+
+    def miscounted(entry: dict) -> None:
+        entry["security"]["providers"]["dependabot"]["open_alerts"].pop()
+
+    def unobserved(entry: dict) -> None:
+        entry["security"]["providers"]["code_scanning"]["state"] = "stale"
+
+    for change in (unlisted, miscounted, unobserved):
+        assert list(listed(change)) == [None, None], change
+
+
+def test_a_linked_file_stays_a_link(tmp_path: Path, digest: dict) -> None:
+    real, link = tmp_path / "a" / "real.json", tmp_path / "b" / "answers.json"
+    real.parent.mkdir()
+    link.parent.mkdir()
+    link.symlink_to(real)
+    give("reject", digest, link, 8)
+    assert link.is_symlink() and load_answers(real)[1] == "read"
+
+
 def test_answers_to_questions_that_ended_are_dropped(answers: Path) -> None:
     first = build_decision_digest(_truth_at(0, with_alerts(_entry("a", 0), **ONE)))
     give("reject", first, answers, 8)
@@ -213,12 +252,17 @@ def test_the_command_says_in_plain_words_what_went_wrong(
     tmp_path: Path, digest: dict, capsys: pytest.CaptureFixture[str]
 ) -> None:
     report = tmp_path / "digest.json"
-    question = digest["decision_queue"][0]["decision_fingerprint"]
+    row = digest["decision_queue"][0]
+    question = row["decision_fingerprint"]
     for content, words in (
         (None, "cannot be read"),
         ("{", "cannot be read"),
         ("[]", "not the daily report"),
         (json.dumps(digest | {"decision_queue": 5}), "not in today's report"),
+        (
+            json.dumps(digest | {"decision_queue": [row | {"decision_key": []}]}),
+            "damaged",
+        ),
     ):
         if content is not None:
             report.write_text(content)
