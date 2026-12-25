@@ -146,7 +146,7 @@ def _dependabot_node_to_rest(node: dict, owner: str, repo: str) -> dict:
     vuln = vuln if isinstance(vuln, dict) else {}
     package = vuln.get("package")
     package = package if isinstance(package, dict) else {}
-    patched = vuln.get("firstPatchedVersion")
+    patched = vuln.get("firstPatchedVersion", "unknown")
     ecosystem = package.get("ecosystem")
     scope = node.get("dependencyScope")
     number = node.get("number")
@@ -166,11 +166,8 @@ def _dependabot_node_to_rest(node: dict, owner: str, repo: str) -> dict:
         },
         "security_vulnerability": {
             "severity": _gql_severity(vuln.get("severity")),
-            "first_patched_version": (
-                {"identifier": patched.get("identifier")}
-                if isinstance(patched, dict)
-                else None
-            ),
+            # Left out when GitHub did not say, because None means "no fix exists".
+            **({"first_patched_version": patched} if patched != "unknown" else {}),
         },
         "dependency": {
             "package": {
@@ -212,13 +209,18 @@ def _graphql_connection(payload: object) -> tuple[list[dict], int, bool, object]
 
 
 def _fetch_dependabot_alerts(
-    session: requests.Session, owner: str, repo: str, states: list[str] | None = None
+    session: requests.Session,
+    owner: str,
+    repo: str,
+    states: list[str] | None = None,
+    rows: list[dict] | None = None,
 ) -> list[dict]:
     """Read Dependabot alerts through GraphQL cursors and map nodes to REST shape.
 
     GraphQL answers "0 alerts" where the caller may not read them, where alerts are off and
     for an archived repository. REST says 403 there, so it is asked first.
     Gap: alerts that close and open during the read, so that the total stays the same.
+    An empty list passed as ``rows`` is filled and keeps the pages read before a failure.
     """
     wanted = list(states or ["OPEN"])
     first = _object_rows(
@@ -232,7 +234,8 @@ def _fetch_dependabot_alerts(
         ),
         "Expected a list of alert objects",
     )
-    after, seen_cursors, seen_numbers, alerts, total = None, set(), set(), [], None
+    alerts = [] if rows is None else rows
+    after, seen_cursors, seen_numbers, total = None, set(), set(), None
     for _page in range(_ALERT_PAGE_LIMIT):
         payload = _ok_json(
             session.post(
@@ -251,16 +254,16 @@ def _fetch_dependabot_alerts(
             )
         )
         nodes, page_total, has_next, cursor = _graphql_connection(payload)
-        if total is None:
-            total = page_total
-        elif page_total != total:
-            raise ValueError("totalCount changed")
         for node in nodes:
             number = _alert_number(node)
             if number in seen_numbers:
                 raise ValueError("Duplicate alert number")
             seen_numbers.add(number)
             alerts.append(_dependabot_node_to_rest(node, owner, repo))
+        if total is None:
+            total = page_total
+        elif page_total != total:
+            raise ValueError("totalCount changed")
         if not has_next:
             if len(alerts) != total:
                 raise ValueError("Dependabot rows do not match totalCount")
@@ -316,11 +319,15 @@ def _fetch_dependabot_counts(
     session: requests.Session,
     owner: str,
     repo: str,
+    rows: list[dict] | None = None,
 ) -> dict:
-    """Fetch open Dependabot alert counts grouped by severity."""
+    """Fetch open Dependabot alert counts grouped by severity.
+
+    Pass ``rows`` to keep the alerts themselves, also those read before a failure.
+    """
     base: dict = {"critical": 0, "high": 0, "medium": 0, "low": 0, "available": False}
     try:
-        alerts = _fetch_dependabot_alerts(session, owner, repo)
+        alerts = _fetch_dependabot_alerts(session, owner, repo, rows=rows)
         counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
         for alert in alerts:
             severity = (
@@ -446,6 +453,7 @@ def fetch_ghas_alerts(
     token: str | None = None,
     cache: ResponseCache | None = None,
     session: requests.Session | None = None,
+    dependabot_rows: dict[str, list[dict]] | None = None,
 ) -> dict[str, dict]:
     """Fetch open Dependabot/CodeQL/Secret-scanning alert counts for each repo.
 
@@ -458,6 +466,8 @@ def fetch_ghas_alerts(
     Repos with no GitHub token are skipped (all categories get available=False).
     403/404/410 responses indicate GHAS is not enabled for that repo — recorded
     as available=False with zero counts, not raised as errors.
+
+    Pass ``dependabot_rows`` to get the Dependabot alerts that were read, per repo.
     """
     if not token:
         print("GHAS alerts skipped: no GitHub token available", file=sys.stderr)
@@ -485,8 +495,11 @@ def fetch_ghas_alerts(
                 results[repo_name] = json.loads(cached)  # type: ignore[arg-type]
                 continue
 
+        rows: list[dict] = []
+        if dependabot_rows is not None:
+            dependabot_rows[repo_name] = rows
         repo_result: dict = {
-            "dependabot": _fetch_dependabot_counts(s, owner, repo),
+            "dependabot": _fetch_dependabot_counts(s, owner, repo, rows),
             "code_scanning": _fetch_code_scanning_counts(s, owner, repo),
             "secret_scanning": _fetch_secret_scanning_counts(s, owner, repo),
         }
@@ -502,13 +515,14 @@ def fetch_ghas_alerts(
 
 
 def format_ghas_summary(alerts: dict[str, dict]) -> str:
-    """Format GHAS alert results for terminal output (4-6 lines max).
+    """Format GHAS alert results for terminal output (4-7 lines max).
 
     Example:
         GHAS Alerts (open):
           Dependabot: 12 critical, 47 high across 23 repos
           Code Scanning: 3 critical, 8 high across 7 repos
           Secret Scanning: 2 open across 2 repos
+          Not read: Dependabot in 2 repos, Code Scanning in 4 repos
           Top exposed repos: foo (8 critical), bar (5 critical), baz (3 critical)
     """
     if not alerts:
@@ -521,6 +535,7 @@ def format_ghas_summary(alerts: dict[str, dict]) -> str:
     dep_repos = 0
     cs_repos = 0
     ss_repos = 0
+    unread: dict[str, int] = defaultdict(int)
 
     # Accumulate per-repo critical counts for top-N ranking
     repo_critical: dict[str, int] = {}
@@ -529,6 +544,14 @@ def format_ghas_summary(alerts: dict[str, dict]) -> str:
         dep = data.get("dependabot", {})
         cs = data.get("code_scanning", {})
         ss = data.get("secret_scanning", {})
+
+        for label, counts in (
+            ("Dependabot", dep),
+            ("Code Scanning", cs),
+            ("Secret Scanning", ss),
+        ):
+            if not counts.get("available"):
+                unread[label] += 1
 
         if dep.get("available"):
             for k in ("critical", "high", "medium", "low"):
@@ -573,7 +596,15 @@ def format_ghas_summary(alerts: dict[str, dict]) -> str:
     else:
         lines.append("  Code Scanning: unavailable or no data")
 
-    lines.append(f"  Secret Scanning: {ss_open} open across {ss_repos} repos")
+    if unread["Secret Scanning"] < len(alerts):
+        lines.append(f"  Secret Scanning: {ss_open} open across {ss_repos} repos")
+    else:
+        lines.append("  Secret Scanning: unavailable or no data")
+
+    # A repo that could not be read is missing from the totals above.
+    if any(unread.values()):
+        parts = [f"{label} in {n} repos" for label, n in unread.items() if n]
+        lines.append(f"  Not read: {', '.join(parts)}")
 
     if repo_critical:
         top = sorted(repo_critical.items(), key=lambda x: -x[1])[:3]

@@ -2050,8 +2050,17 @@ def test_write_report_outputs_forwards_analyst_view_args(
         "github_repo_auditor.review_pack.export_review_pack", _record_review_pack
     )
 
+    ghas_calls: list[tuple] = []
+    monkeypatch.setattr(
+        run_audit, "_write_ghas_report", lambda *a: ghas_calls.append(a)
+    )
+    args.ghas_alerts = True
+
     outputs = run_audit._write_report_outputs(report, args, tmp_path)
 
+    ((ghas_report, audits, ghas_args, ghas_dir),) = ghas_calls
+    assert (ghas_report, ghas_args, ghas_dir) == (report, args, tmp_path)
+    assert len(audits) == len(report.audits)
     assert html_calls["portfolio_profile"] == "shipping"
     assert html_calls["collection"] == "showcase"
     assert excel_calls["excel_mode"] == "standard"
