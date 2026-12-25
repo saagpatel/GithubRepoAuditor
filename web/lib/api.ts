@@ -175,3 +175,5 @@ function messageForStatus(status: number, username: string): string {
 			return `Something went wrong (HTTP ${status}).`;
 	}
 }
+
+export const planted: number = "text";
