@@ -274,6 +274,10 @@ class TestPageLinks:
         assert dep["available"] is True
         assert dep["high"] == 3
 
+    def test_numbered_pages_in_order_are_complete(self) -> None:
+        dep, calls = self._read(*[f"{self.URL}?page={n}" for n in (2, 3)])
+        assert (dep["available"], dep["high"], len(calls)) == (True, 3, 3)
+
     @pytest.mark.parametrize(
         ("next_urls", "requests_made"),
         [
@@ -281,10 +285,21 @@ class TestPageLinks:
             (["?page=2"] * 5, 2),
             (["?after=a", "?after=b", "?after=a#again"], 3),
             (["?state=open&per_page=100"], 1),
+            (["?page=3"], 1),
+            (["?page=2", "?page=4"], 2),
+            (["?page=two"], 1),
         ],
-        ids=["back to the first page", "same page", "earlier cursor", "no position"],
+        ids=[
+            "back to the first page",
+            "same page",
+            "earlier cursor",
+            "no position",
+            "skipped page",
+            "later skipped page",
+            "no number",
+        ],
     )
-    def test_a_page_that_comes_round_again_is_not_a_complete_count(
+    def test_pages_out_of_order_are_not_a_complete_count(
         self, next_urls: list[str], requests_made: int
     ) -> None:
         dep, calls = self._read(*[self.URL + u for u in next_urls])

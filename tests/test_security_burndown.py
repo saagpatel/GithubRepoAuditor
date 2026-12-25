@@ -11,7 +11,10 @@ import pytest
 import requests
 
 from github_repo_auditor.cli import _run_security_burndown_mode
-from github_repo_auditor.ghas_alert_details import fetch_dependabot_details
+from github_repo_auditor.ghas_alert_details import (
+    attach_dependabot_details,
+    fetch_dependabot_details,
+)
 from github_repo_auditor.security_burndown import (
     BurndownEntry,
     BurndownReport,
@@ -96,10 +99,10 @@ class TestFetchDependabotDetails:
                 )
             ]
         )
-        result = fetch_dependabot_details(
+        result, incomplete = fetch_dependabot_details(
             [_make_audit("my-repo")], token="tok", session=session
         )
-        assert "my-repo" in result
+        assert "my-repo" in result and not incomplete
         details = result["my-repo"]
         assert len(details) == 1
         d = details[0]
@@ -114,7 +117,7 @@ class TestFetchDependabotDetails:
     def test_missing_fields_return_none_not_keyerror(self) -> None:
         """Completely bare alert dict — no KeyError, all detail fields are None."""
         session = _mock_session_dep([{}])
-        result = fetch_dependabot_details(
+        result, incomplete = fetch_dependabot_details(
             [_make_audit("bare-repo")], token="tok", session=session
         )
         d = result["bare-repo"][0]
@@ -130,7 +133,7 @@ class TestFetchDependabotDetails:
         alert = _make_dep_alert()
         del alert["security_vulnerability"]["first_patched_version"]
         session = _mock_session_dep([alert])
-        result = fetch_dependabot_details(
+        result, incomplete = fetch_dependabot_details(
             [_make_audit("repo")], token="tok", session=session
         )
         assert result["repo"][0]["first_patched_version"] is None
@@ -149,47 +152,47 @@ class TestFetchDependabotDetails:
             },
         }
         session = _mock_session_dep([alert])
-        result = fetch_dependabot_details(
+        result, incomplete = fetch_dependabot_details(
             [_make_audit("repo")], token="tok", session=session
         )
         assert result["repo"][0]["severity"] == "medium"
 
     def test_http_error_expected_status_leaves_the_repo_unread(self) -> None:
-        """403/404/410 → repo is unread (None), no exception raised."""
+        """403/404/410 → repo is incomplete, no exception raised."""
         session = MagicMock(spec=requests.Session)
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 403
         exc = requests.HTTPError(response=resp)
         session.get.side_effect = exc
-        result = fetch_dependabot_details(
+        result, incomplete = fetch_dependabot_details(
             [_make_audit("private")], token="tok", session=session
         )
-        assert result["private"] is None
+        assert (result["private"], incomplete) == ([], {"private"})
 
     def test_http_error_unexpected_status_leaves_the_repo_unread(self) -> None:
-        """500 → repo is unread (None), no exception raised."""
+        """500 → repo is incomplete, no exception raised."""
         session = MagicMock(spec=requests.Session)
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 500
         exc = requests.HTTPError(response=resp)
         session.get.side_effect = exc
-        result = fetch_dependabot_details(
+        result, incomplete = fetch_dependabot_details(
             [_make_audit("flaky")], token="tok", session=session
         )
-        assert result["flaky"] is None
+        assert (result["flaky"], incomplete) == ([], {"flaky"})
 
     def test_generic_exception_leaves_the_repo_unread(self) -> None:
-        """Any unexpected exception → repo is unread (None), no exception propagated."""
+        """Any unexpected exception → repo is incomplete, no exception propagated."""
         session = MagicMock(spec=requests.Session)
         session.get.side_effect = RuntimeError("network exploded")
-        result = fetch_dependabot_details(
+        result, incomplete = fetch_dependabot_details(
             [_make_audit("broken")], token="tok", session=session
         )
-        assert result["broken"] is None
+        assert (result["broken"], incomplete) == ([], {"broken"})
 
     def test_no_token_returns_empty_dict(self) -> None:
-        result = fetch_dependabot_details([_make_audit("repo")], token=None)
-        assert result == {}
+        result, incomplete = fetch_dependabot_details([_make_audit("repo")], token=None)
+        assert (result, incomplete) == ({}, set())
 
     def test_multiple_repos_partial_failure_continues(self) -> None:
         """A failure on one repo does not prevent other repos from being fetched."""
@@ -210,9 +213,11 @@ class TestFetchDependabotDetails:
         session = MagicMock(spec=requests.Session)
         session.get.side_effect = _get
         audits = [_make_audit("good-repo"), _make_audit("bad-repo")]
-        result = fetch_dependabot_details(audits, token="tok", session=session)
+        result, incomplete = fetch_dependabot_details(
+            audits, token="tok", session=session
+        )
         assert result["good-repo"][0]["package"] == "pkg"
-        assert result["bad-repo"] is None
+        assert (result["bad-repo"], incomplete) == ([], {"bad-repo"})
 
     def test_error_handlers_log_no_interpolated_values(self) -> None:
         """Verify the module source has no format args in the except-handler log calls."""
@@ -931,40 +936,66 @@ class TestRunSecurityBurndownMode:
 
 
 class TestUnreadRepos:
-    def _redirected(self) -> dict:
-        """Collect details for a renamed repo, whose alerts URL answers 301."""
-        resp = requests.Response()
-        resp.status_code = 301
-        resp.headers["Location"] = "https://api.github.com/repositories/1/x"
-        resp._content = b"[]"
+    def _saved(self, *statuses: int) -> dict:
+        """Read one alert per page, save and load the entry like an audit does."""
+        rows = iter(["axios", "lodash"])
+
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
+            page = int(params.get("page", 1))
+            resp = requests.Response()
+            resp.status_code = statuses[page - 1]
+            if page < len(statuses):
+                resp.headers["Link"] = f'<{url}?page={page + 1}>; rel="next"'
+            resp._content = json.dumps([_make_dep_alert(package=next(rows))]).encode()
+            return resp
+
         session = MagicMock(spec=requests.Session)
-        session.get.return_value = resp
-        return fetch_dependabot_details(
-            [_make_audit("renamed")], token="tok", session=session
+        session.get.side_effect = _get
+        entry = {"repo": {"dependabot": {}}}
+        attach_dependabot_details(
+            entry,
+            *fetch_dependabot_details(
+                [_make_audit("repo")], token="tok", session=session
+            ),
         )
+        return json.loads(json.dumps(entry))
 
-    def test_redirect_reaches_the_report_as_incomplete(self) -> None:
-        details = self._redirected()
-        assert details == {"renamed": None}
-        report = build_security_burndown(
-            {"renamed": {"dependabot_details": details["renamed"]}}
-        )
-        assert report.unread_repos == ("renamed",)
-        assert report.to_dict()["repos_checked"] == 0
-        md = render_burndown_markdown(report)
-        assert "Incomplete" in md and "renamed" in md
-        assert "clear" not in md
-
-    def test_only_unread_repos_still_write_a_report(self, tmp_path) -> None:
-        ghas = {"renamed": {"dependabot_details": self._redirected()["renamed"]}}
+    @pytest.mark.parametrize(
+        ("statuses", "found", "complete"),
+        [
+            ((301,), [], False),
+            ((200, 301), ["axios"], False),
+            ((200, 500), ["axios"], False),
+            ((200, 200), ["axios", "lodash"], True),
+        ],
+    )
+    def test_written_report_keeps_what_was_read_and_names_the_gap(
+        self, tmp_path, statuses: tuple[int, ...], found: list[str], complete: bool
+    ) -> None:
+        saved = self._saved(*statuses)
+        assert [d["package"] for d in saved["repo"]["dependabot_details"]] == found
         (tmp_path / "ghas-alerts-octocat-2026-01-01.json").write_text(
-            json.dumps(ghas), encoding="utf-8"
+            json.dumps(saved), encoding="utf-8"
         )
         _run_security_burndown_mode(
             SimpleNamespace(output_dir=str(tmp_path), username="octocat")
         )
         (written,) = tmp_path.glob("security-burndown-*.md")
-        assert "Incomplete" in written.read_text(encoding="utf-8")
+        text = written.read_text(encoding="utf-8")
+        assert ("Incomplete" not in text) is complete
+        assert ("GHSA" in text) is bool(found)
+        assert "clear" not in text
+
+    def test_repo_without_a_detail_read_is_incomplete(self) -> None:
+        entry: dict = {"repo": {}}
+        attach_dependabot_details(entry, {}, set())
+        assert entry["repo"]["dependabot_details_complete"] is False
+        assert build_security_burndown(entry).unread_repos == ("repo",)
+
+    def test_every_unread_repo_is_named(self) -> None:
+        names = [f"repo-{n}" for n in range(6)]
+        md = render_burndown_markdown(build_security_burndown(dict.fromkeys(names)))
+        assert all(name in md for name in names)
 
     @pytest.mark.parametrize(
         "entry",
@@ -974,11 +1005,22 @@ class TestUnreadRepos:
                 "dependabot": {"available": True, "critical": 3},
                 "dependabot_details": [],
             },
+            {
+                "dependabot": {"available": True, "critical": 1, "low": 1},
+                "dependabot_details": [{"scope": "runtime", "severity": "low"}],
+            },
             {"dependabot_details": [{"scope": "runtime", "severity": "severe"}]},
             {"dependabot": {"available": True, "critical": 3}},
             None,
         ],
-        ids=["no counts", "counted but not listed", "odd severity", "no list", "null"],
+        ids=[
+            "no counts",
+            "none listed",
+            "one missing",
+            "odd severity",
+            "no list",
+            "null",
+        ],
     )
     def test_a_gap_beside_a_clean_repo_is_never_clear(self, entry: object) -> None:
         clean = {"dependabot": {"available": True}, "dependabot_details": []}

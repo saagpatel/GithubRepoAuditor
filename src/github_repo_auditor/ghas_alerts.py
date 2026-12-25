@@ -71,19 +71,23 @@ def _paginate(
     session: requests.Session,
     url: str,
     params: dict | None = None,
+    results: list[dict] | None = None,
 ) -> list[dict]:
     """Follow Link-header pagination, collecting all results.
+
+    Pass ``results`` to keep the rows of the pages read before a failure.
 
     Respects Retry-After on 429 via the session's HTTPAdapter Retry config.
     Fails soft: on non-2xx (after retries) raises HTTPError to the caller.
 
     Every page is asked for at ``url`` with ``params``; a next link supplies only
     the page position. So it cannot lead to another host, repository or alert
-    list, or change the filters. A page that comes round again, a next link
-    without a position, and a redirect raise ValueError, and the caller reports
-    the count as unavailable instead of complete.
+    list, or change the filters. A page that comes round again, a numbered page
+    out of order, a next link without a position, and a redirect raise
+    ValueError, and the caller reports the count as unavailable instead of
+    complete.
     """
-    results: list[dict] = []
+    results = [] if results is None else results
     marker: dict[str, str] = {}
     seen: set[tuple[tuple[str, str], ...]] = set()
 
@@ -115,6 +119,9 @@ def _paginate(
             return results
         # An empty target is a next page nobody can find, not the last page.
         marker = _page_marker(next_url)
+        # Numbered pages come one by one; a cursor says nothing about its place.
+        if "after" not in marker and marker["page"] != str(len(seen) + 1):
+            raise ValueError("Next page is not the one after this page")
 
 
 def _make_session(

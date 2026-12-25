@@ -9,6 +9,7 @@ ecosystem+package+version key) so clone-repos collapse into one entry.
 from __future__ import annotations
 
 import dataclasses
+from collections import Counter
 from dataclasses import dataclass
 
 
@@ -73,18 +74,24 @@ def _read_in_full(repo_data: object) -> bool:
     """True when nothing says that some of the repo's alerts were missed.
 
     The counts come from a second read of the same alerts. So unavailable
-    counts, or counted alerts beside an empty list, mean the list is not the
-    whole picture. Older files stored every failed read as an empty list.
+    counts, or more counted than listed alerts of one severity, mean that the
+    list is not the whole picture. Older files have no completeness mark and
+    stored every failed read as an empty list.
     """
     if not isinstance(repo_data, dict):
         return False
     details = repo_data.get("dependabot_details")
     counts = repo_data.get("dependabot") or {}
-    if not isinstance(details, list) or counts.get("available") is False:
+    if (
+        not isinstance(details, list)
+        or repo_data.get("dependabot_details_complete") is False
+        or counts.get("available") is False
+    ):
         return False
-    if any((d.get("severity") or "").lower() not in _COUNT_KEYS for d in details):
-        return False
-    return bool(details) or not any(counts.get(key) for key in _COUNT_KEYS)
+    listed = Counter((detail.get("severity") or "").lower() for detail in details)
+    return set(listed) <= set(_COUNT_KEYS) and all(
+        listed[key] >= (counts.get(key) or 0) for key in _COUNT_KEYS
+    )
 
 
 def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
@@ -201,7 +208,7 @@ def render_burndown_markdown(report: BurndownReport) -> str:
     if report.unread_repos:
         lines.append(
             f"**Incomplete:** alerts of {len(report.unread_repos)} repo(s) could not "
-            f"be read in full: {_repos_label(report.unread_repos)}."
+            f"be read in full: {', '.join(report.unread_repos)}."
         )
         lines.append("")
         if not report.entries:
