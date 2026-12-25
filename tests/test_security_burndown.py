@@ -60,7 +60,7 @@ def _mock_session_dep(alerts: list) -> MagicMock:
     """Return a mock session that serves alerts from the dependabot endpoint."""
     session = MagicMock(spec=requests.Session)
 
-    def _get(url: str, params=None, timeout=None):
+    def _get(url: str, params=None, timeout=None, allow_redirects=True):
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 200
         resp.raise_for_status = MagicMock()
@@ -195,7 +195,7 @@ class TestFetchDependabotDetails:
         """A failure on one repo does not prevent other repos from being fetched."""
         call_count = {"n": 0}
 
-        def _get(url: str, params=None, timeout=None):
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
             call_count["n"] += 1
             if "bad-repo" in url:
                 raise RuntimeError("forced failure")
