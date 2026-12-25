@@ -75,16 +75,23 @@ def _fits_map(_key: str, row: object) -> bool:
 
 
 def _fits_overrides(key: str, value: object) -> bool:
+    if key == "sources":
+        # A source may be switched off with null.
+        return isinstance(value, dict) and _is_flat(value)
     if isinstance(value, dict):
-        # "sources" may switch one off with null; every other mapping holds text only.
-        kinds = (str, type(None)) if key == "sources" else str
-        return all(isinstance(item, kinds) for item in value.values())
+        return all(isinstance(item, str) for item in value.values())
     if isinstance(value, list):
         return all(
-            isinstance(row, dict) and isinstance(row.get("canonical_key"), str)
+            isinstance(row, dict)
+            and isinstance(row.get("canonical_key"), str)
+            and _is_flat(row)
             for row in value
         )
-    return isinstance(value, str) and key != "sources"
+    return isinstance(value, str)
+
+
+def _is_flat(values: dict[str, object]) -> bool:
+    return all(item is None or isinstance(item, str) for item in values.values())
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:

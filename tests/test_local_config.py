@@ -156,6 +156,8 @@ DAMAGED = [
             '"supplementary": [{"display_name": "quiet-repo"}]',
             '"sources": {"notion_snapshot": 1}',
             '"sources": "quiet-repo"',
+            '"sources": []',
+            '"supplementary": [{"canonical_key": "quiet-repo", "repo_full_name": 1}]',
             '"overrides": {"quiet-repo": null}',
             '"memory_meta": 1',
         )
