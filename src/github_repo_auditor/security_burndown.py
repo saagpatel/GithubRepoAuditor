@@ -78,10 +78,19 @@ def _is_known(detail: object) -> bool:
     """True when the row says enough to decide whether it belongs in the report."""
     if not isinstance(detail, dict):
         return False
-    severity = str(detail.get("severity") or "").lower()
-    if severity in _SEVERITY_RANK and detail.get("first_patched_version"):
-        return detail.get("scope") in ("runtime", "development")
-    return severity in _COUNT_KEYS
+    texts = ("severity", "package", "ecosystem", "ghsa_id", "first_patched_version")
+    if not all(isinstance(detail.get(key), str | None) for key in texts):
+        return False
+    severity = (detail.get("severity") or "").lower()
+    if severity not in _SEVERITY_RANK:
+        return severity in _COUNT_KEYS
+    if "first_patched_version" not in detail:
+        return False
+    # Without a fix the row stays out of the report, whatever its scope is.
+    return not detail["first_patched_version"] or detail.get("scope") in (
+        "runtime",
+        "development",
+    )
 
 
 def _checked_in_full(repo_data: object) -> bool:
@@ -114,7 +123,7 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
 
     Args:
         ghas_data: mapping of repo_name → GHAS entry dict, as produced by
-                   ``fetch_ghas_alerts``.  Each entry may carry a
+                   ``fetch_alerts_with_details``.  Each entry may carry a
                    ``dependabot_details`` list; repos that were not read in
                    full are named in ``unread_repos``.  A repo that is missing
                    from this mapping is unknown here.
@@ -137,10 +146,10 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
 
         # A partly read repo still lists what was found.
         for detail in details if isinstance(details, list) else []:
-            if not isinstance(detail, dict):
+            if not _is_known(detail):
                 continue
             scope = detail.get("scope")
-            severity = str(detail.get("severity") or "").lower()
+            severity = detail["severity"].lower()
             first_patched = detail.get("first_patched_version")
 
             # Filter: runtime scope only (exclude "development" and None)

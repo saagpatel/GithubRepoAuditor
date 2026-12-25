@@ -57,6 +57,17 @@ def _extract_detail(alert: dict) -> dict:
     }
 
 
+def _says_whether_fixed(alert: dict) -> bool:
+    """True when the alert names a fixed version, or says that there is none."""
+    vulnerability = alert.get("security_vulnerability")
+    if not isinstance(vulnerability, dict):
+        return False
+    fixed = vulnerability.get("first_patched_version", "missing")
+    if isinstance(fixed, dict):
+        return isinstance(fixed.get("identifier"), str) and bool(fixed["identifier"])
+    return fixed is None
+
+
 def fetch_dependabot_details(
     audits: list[dict],
     *,
@@ -115,6 +126,9 @@ def fetch_dependabot_details(
                 details.append(_extract_detail(alert))
             except (AttributeError, TypeError):
                 incomplete.add(repo_name)
+            else:
+                if not _says_whether_fixed(alert):
+                    incomplete.add(repo_name)
 
     return results, incomplete
 

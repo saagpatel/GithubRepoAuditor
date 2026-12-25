@@ -1054,7 +1054,33 @@ class TestUnreadRepos:
     @pytest.mark.parametrize(
         "entry",
         [
-            {"dependabot": {"available": False}, "dependabot_details": []},
+            {"dependabot": _counts(available=False), "dependabot_details": []},
+            {
+                "dependabot": _counts(critical=1),
+                "dependabot_details": [{"scope": "runtime", "severity": "critical"}],
+            },
+            {
+                "dependabot": _counts(high=1),
+                "dependabot_details": [
+                    {
+                        "scope": "runtime",
+                        "severity": "high",
+                        "first_patched_version": "2",
+                        "package": 5,
+                    }
+                ],
+            },
+            {
+                "dependabot": _counts(high=1),
+                "dependabot_details": [
+                    {
+                        "scope": "runtime",
+                        "severity": "high",
+                        "first_patched_version": "2",
+                        "ghsa_id": ["GHSA"],
+                    }
+                ],
+            },
             {
                 "dependabot": _counts(critical=3),
                 "dependabot_details": [],
@@ -1095,6 +1121,9 @@ class TestUnreadRepos:
         ],
         ids=[
             "counts unavailable",
+            "no word on a fix",
+            "odd package",
+            "odd advisory",
             "none listed",
             "one missing",
             "other severity listed",
@@ -1138,6 +1167,38 @@ class TestUnreadRepos:
             {"r": {"dependabot": _counts(), "dependabot_details": []}}
         )
         assert "clear (1 repo(s) checked)" in render_burndown_markdown(report)
+
+    @pytest.mark.parametrize(
+        ("vulnerability", "complete"),
+        [
+            ({"first_patched_version": None}, True),
+            ({"first_patched_version": {"identifier": "2"}}, True),
+            ({"first_patched_version": {}}, False),
+            ({"first_patched_version": "2"}, False),
+            ({}, False),
+            (None, False),
+        ],
+    )
+    def test_only_an_explicit_null_means_no_fix(
+        self, vulnerability: object, complete: bool
+    ) -> None:
+        alert = {**_make_dep_alert(), "security_vulnerability": vulnerability}
+        details, incomplete = fetch_dependabot_details(
+            [_make_audit("repo")], token="tok", session=_mock_session_dep([alert])
+        )
+        assert len(details["repo"]) == 1
+        assert ("repo" not in incomplete) is complete
+
+    def test_file_with_only_unread_repos_still_gets_a_report(self, tmp_path) -> None:
+        saved = {"repo": {"dependabot": _counts(), "dependabot_details": None}}
+        (tmp_path / "ghas-alerts-octocat-2026-01-01.json").write_text(
+            json.dumps(saved), encoding="utf-8"
+        )
+        _run_security_burndown_mode(
+            SimpleNamespace(output_dir=str(tmp_path), username="octocat")
+        )
+        (written,) = tmp_path.glob("security-burndown-*.md")
+        assert "Incomplete" in written.read_text(encoding="utf-8")
 
     def test_alert_row_of_the_wrong_shape_makes_the_repo_incomplete(self) -> None:
         for odd in ({"dependency": "axios"}, None, "text"):
