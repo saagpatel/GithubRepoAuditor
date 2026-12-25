@@ -19,7 +19,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,10 +34,11 @@ OUTCOMES = ("accept", "defer", "reject")
 DEFER_DAYS = 7
 
 _SHA256_ID = re.compile("sha256:[0-9a-f]{64}")
-_SEVERITIES = {
-    "dependabot": ("critical", "high"),
-    "code_scanning": ("critical", "high"),
-    "secret_scanning": ("open",),
+# Every severity that is listed, and which one is worse.
+RANK = {
+    "dependabot": {"high": 1, "critical": 2},
+    "code_scanning": {"high": 1, "critical": 2},
+    "secret_scanning": {"open": 1},
 }
 _ENTRY_FIELDS = {"decision_fingerprint", "outcome", "answered_at", "open_alerts"}
 
@@ -67,35 +68,48 @@ def _time(value: Any) -> datetime | None:
         return None
 
 
+def read_list(provider: str, listed: Any) -> dict[int, str] | None:
+    """Severity by alert number, or None when this is not a list of alerts."""
+    found: dict[int, str] = {}
+    for alert in listed if isinstance(listed, list) else [None]:
+        if (
+            not isinstance(alert, dict)
+            or set(alert) != {"number", "severity"}
+            or type(alert["number"]) is not int
+            or alert["number"] in found
+            or alert["severity"] not in list(RANK[provider])
+        ):
+            return None
+        found[alert["number"]] = alert["severity"]
+    return found
+
+
 def read_alerts(value: Any) -> Alerts | None:
-    """Severity by alert number for each check, or None unless all three are listed."""
+    """The alerts of each check, or None unless all three are listed."""
     if not isinstance(value, dict) or set(value) != set(SECURITY_PROVIDERS):
         return None
     alerts: Alerts = {}
-    for provider, listed in value.items():
-        found: dict[int, str] = {}
-        for alert in listed if isinstance(listed, list) else [None]:
-            if (
-                not isinstance(alert, dict)
-                or set(alert) != {"number", "severity"}
-                or type(alert["number"]) is not int
-                or alert["number"] in found
-                or alert["severity"] not in _SEVERITIES[provider]
-            ):
-                return None
-            found[alert["number"]] = alert["severity"]
+    for provider in SECURITY_PROVIDERS:
+        found = read_list(provider, value[provider])
+        if found is None:
+            return None
         alerts[provider] = found
     return alerts
 
 
-def write_alerts(alerts: Alerts) -> dict[str, list[dict[str, Any]]]:
-    return {
-        provider: [
-            {"number": number, "severity": alerts[provider][number]}
-            for number in sorted(alerts[provider])
+def write_alerts(
+    alerts: Mapping[str, dict[int, str] | None],
+) -> dict[str, list[dict[str, Any]]] | None:
+    """The lists for a file, or None unless all three are known."""
+    written = {}
+    for provider in SECURITY_PROVIDERS:
+        listed = alerts[provider]
+        if listed is None:
+            return None
+        written[provider] = [
+            {"number": number, "severity": listed[number]} for number in sorted(listed)
         ]
-        for provider in SECURITY_PROVIDERS
-    }
+    return written
 
 
 def _listed(row: dict[str, Any]) -> Alerts | None:
@@ -196,6 +210,7 @@ def record_answer(
     now: datetime,
 ) -> str:
     """Store or take back one answer, and give a sentence that says what happened."""
+    answers_path = Path(os.path.realpath(answers_path))
     with _only_writer(answers_path):
         asked, keys = _digest_rows(digest_path)
         item = next(
@@ -216,6 +231,8 @@ def record_answer(
         # Answers to questions that have ended say nothing any more.
         answers = {key: entry for key, entry in answers.items() if key in keys}
         key = item.get("decision_key")
+        if not isinstance(key, str):
+            raise AnswersError("The daily report is damaged. Nothing was saved.")
         if outcome == "undo":
             if answers.pop(key, None) is None:
                 return "There was no answer to take back."
