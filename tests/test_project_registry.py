@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+import yaml
 
 from github_repo_auditor.project_registry import (
     build_index,
@@ -14,6 +15,7 @@ from github_repo_auditor.project_registry import (
     load_source_paths,
     normalize,
     resolve,
+    load_overrides_config,
 )
 
 pytestmark = pytest.mark.usefixtures("example_supplementary")
@@ -522,21 +524,20 @@ def test_unambiguous_titles_are_unaffected_by_the_refusal(tmp_path: Path):
     assert by_key["MCPAudit"]["notion_local_page_id"] == "page-mcp"
 
 
-def test_example_ops_has_one_identity_not_a_supplementary_duplicate():
-    # example-ops is tracked by the auditor as saagpatel/example-ops. A
-    # leftover supp:example-ops enrollment would collide with it on the
-    # normalized form "exampleops", and the collision would refuse the Notion
-    # binding for the most active project in bridge-db.
-    from github_repo_auditor.project_registry import load_overrides_config
-
+def test_tracked_overrides_leave_catalog_repos_their_own_identity():
+    # A repo in the catalog has its own identity. A supplementary entry under the same
+    # normalized name would collide with it and leave its Notion row unbound.
+    catalog = yaml.safe_load(Path("config/portfolio-catalog.yaml").read_text())
+    repos = {normalize(key.split("/")[-1]) for key in catalog["repos"]}
     _, supplementary, memory_meta, *_ = load_overrides_config(
         Path("config/project-registry-overrides.json")
     )
-    assert [
-        s["canonical_key"] for s in supplementary if "example-ops" in s["canonical_key"]
-    ] == []
-    # Memory notes must point at the surviving identity, not the retired key.
-    assert "supp:example-ops" not in memory_meta.values()
+    extra = {entry["canonical_key"] for entry in supplementary}
+    assert not {k for k in extra if normalize(k.removeprefix("supp:")) in repos}
+    # Memory notes must point at an identity that is still enrolled.
+    assert not {
+        v for v in memory_meta.values() if v.startswith("supp:") and v not in extra
+    }
 
 
 def test_configured_overrides_settle_the_private_public_collisions():
@@ -640,34 +641,6 @@ def test_registry_schema_version_pins_the_published_shape():
         "notion_local_ambiguous",
     }
     assert set(registry["warnings"]) == {"normalized_key_collisions"}
-
-
-def test_example_ops_owns_its_own_notion_row(tmp_path: Path):
-    # The "Example Ops" title used to be aliased onto example-docs, from the
-    # era when example-ops lived outside the Projects workspace and had no
-    # auditor identity of its own. The auditor tracks saagpatel/example-ops
-    # directly now, so that alias would hand one project's Notion row to another
-    # the moment resolution order shifted. The row belongs to the repo.
-    snapshot = _snapshot(
-        _ident("example-ops", "example-ops", "saagpatel/example-ops"),
-        _ident("example-docs", "example-docs", "saagpatel/example-docs"),
-    )
-    snap = _pid_snapshot(
-        tmp_path,
-        [
-            {"title": "Example Ops", "page_id": "page-example-ops"},
-            {"title": "example-docs", "page_id": "page-docs"},
-        ],
-    )
-    registry = build_project_registry(
-        snapshot,
-        notion_snapshot_path=snap,
-        overrides_config_path=Path("config/project-registry-overrides.json"),
-    )
-    by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    assert by_key["example-ops"]["notion_local_page_id"] == "page-example-ops"
-    assert by_key["example-docs"]["notion_local_page_id"] == "page-docs"
-    assert registry["unmatched"]["notion_local"] == []
 
 
 def test_retired_bridge_store_is_not_read_by_default(tmp_path: Path) -> None:

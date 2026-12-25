@@ -545,7 +545,7 @@ catalog: config/portfolio-catalog.local.yaml
 
 Git ignores both files. The local catalog replaces the public one for every `audit` run in that folder, so it needs the public entries too, and commands that write to the catalog write to the local file. The path counts from the folder where you run `audit`. `--catalog` still wins. If the file is missing or `audit-config.yaml` cannot be read, the run stops; only `--doctor` still runs. `audit serve`, `audit security-gate`, `audit security-burndown`, `operator-os-seam-linter` and the cohort plan do not read `audit-config.yaml`; runs started from `audit serve` do.
 
-`config/notion-repo-map.json` and `config/project-registry-overrides.json` are public too. If `notion-repo-map.local.json` or `project-registry-overrides.local.json` lies beside them, it is used instead, without a setting. Git ignores both. Each needs at least the top-level keys of the public file; if one is missing or the file is not valid JSON, `audit` and `operator-os-seam-linter` stop.
+`config/notion-repo-map.json` and `config/project-registry-overrides.json` are public too. If `notion-repo-map.local.json` or `project-registry-overrides.local.json` lies beside them, it is used instead, without a setting. Git ignores both. Each needs at least the top-level keys of the public file with the same kind of value. If a file does not fit, `operator-os-seam-linter` and every `audit` run that reads `audit-config.yaml` stop at the start; `--doctor` skips this check.
 
 There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
 
