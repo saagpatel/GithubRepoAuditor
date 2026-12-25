@@ -127,8 +127,9 @@ def test_a_saved_list_that_ends_at_a_limit_is_not_ok(tmp_path: Path, count: int)
     listing = tmp_path / "repos.json"
     row = {"name": "alpha", "visibility": "PUBLIC", "isArchived": False}
     listing.write_text(json.dumps([row] * count), encoding="utf-8")
-    args = ["--gh-json", str(listing), "--owner", "o"]
-    assert main([*args, "--catalog", str(write(tmp_path))]) == 2
+    args = ["--gh-json", str(listing), "--owner", "o", "--catalog"]
+    code = main([*args, str(write(tmp_path))])
+    assert code == 2
 
 
 def test_entry_without_purpose_or_with_long_purpose_fails(tmp_path: Path):
