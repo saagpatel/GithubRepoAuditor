@@ -1152,7 +1152,7 @@ def _accumulate(
     listed: list[dict[str, Any]],
 ) -> bool:
     for alert in alerts:
-        bucket = None
+        bucket = severity = None
         if not isinstance(alert, dict):
             return False
         if provider == "dependabot":
@@ -1174,6 +1174,9 @@ def _accumulate(
             counts[bucket] += 1
         if bucket in _BLOCKING_SEVERITIES[provider]:
             listed.append({"number": alert.get("number"), "severity": bucket})
+        elif bucket is None and severity != "none":
+            # Nobody can tell whether this alert blocks, so the list is not known.
+            listed.append({"number": None, "severity": severity})
     return True
 
 
@@ -1485,6 +1488,7 @@ def _fetch_provider(
     counts = _empty_counts(provider)
     listed: list[dict[str, Any]] = []
     first_response = True
+    several_pages = False
     etag = last_modified = None
 
     while next_url:
@@ -1611,6 +1615,8 @@ def _fetch_provider(
                 False,
             )
         next_url = response.links.get("next", {}).get("url")
+        if next_url:
+            several_pages = True
         if reserve_reached:
             budget.stop_reason = "quota_reserve"
             if next_url:
@@ -1634,7 +1640,8 @@ def _fetch_provider(
         state="observed",
         observed_at=now_iso,
         http_status=200,
-        etag=etag,
+        # A tag speaks for one page, so "not modified" could hide a later one.
+        etag=None if several_pages else etag,
         last_modified=last_modified,
         pagination_complete=True,
         counts=counts,

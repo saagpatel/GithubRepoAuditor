@@ -1487,6 +1487,45 @@ def test_alert_without_a_number_of_its_own_counts_but_leaves_the_list_unknown(
     assert "open_alerts" not in dependabot
 
 
+@pytest.mark.parametrize(
+    ("provider", "alert", "known"),
+    [
+        ("dependabot", _dependabot(7, "severe"), False),
+        ("dependabot", {"number": 7}, False),
+        ("code_scanning", {"number": 7, "rule": {"severity": None}}, False),
+        ("code_scanning", {"number": 7, "rule": {"severity": "none"}}, True),
+        ("code_scanning", {"number": 7, "rule": {"severity": "note"}}, True),
+    ],
+)
+def test_alert_of_unreadable_severity_leaves_the_list_unknown(
+    provider: str, alert: dict, known: bool
+) -> None:
+    pages = {name: _Response() for name in ("dependabot", "code_scanning", "secrets")}
+    pages[provider] = _Response(200, [alert])
+    observed = _providers(_one_repository(*pages.values()))[provider]
+    assert observed["state"] == "observed"
+    assert observed.get("open_alerts") == ([] if known else None)
+
+
+def test_alerts_on_several_pages_are_read_in_full_every_time() -> None:
+    tagged = {"ETag": '"page"'}
+    receipt = _one_repository(
+        _Response(
+            200, [_dependabot(4, "high")], headers=tagged, next_url="https://x.test/2"
+        ),
+        _Response(200, [_dependabot(3, "high")]),
+        _Response(200, headers=tagged),
+        _Response(),
+    )
+    providers = _providers(receipt)
+    assert [alert["number"] for alert in providers["dependabot"]["open_alerts"]] == [
+        3,
+        4,
+    ]
+    assert providers["dependabot"]["etag"] is None
+    assert providers["code_scanning"]["etag"] == '"page"'
+
+
 def test_receipt_from_before_the_list_is_read_in_full_once() -> None:
     page = [_dependabot(4, "high")]
     tagged = {"ETag": '"stable"'}
