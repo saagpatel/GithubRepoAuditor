@@ -62,8 +62,9 @@ workbook-signoff:
 	$(SOURCE_ENV) $(PYTHON) -m github_repo_auditor.workbook_gate --record-signoff $(ARGS)
 
 # Read the last line that starts with catalog-check:. Make reports any failure as exit 2.
+# The recipe is silent, and uv is quiet, because ARGS and folder names can be private.
 catalog-check:
-	$(SOURCE_ENV) uv run --locked python -m github_repo_auditor.catalog_check $(ARGS)
+	@$(SOURCE_ENV) uv run --quiet --locked python -m github_repo_auditor.catalog_check $(ARGS)
 
 test:
 	$(SOURCE_ENV) $(PYTHON) -m pytest tests/ -v

@@ -361,10 +361,16 @@ for the focused fixture check and broader suites with their required extras.
 
 `make catalog-check` compares `config/portfolio-catalog.yaml` with your live GitHub
 repositories. Every public repository that is not archived needs exactly one complete
-entry, and no key or alias may be the name of a repository that is not public. The
-output names public repositories only and counts the rest. For another account, add
-`ARGS="--owner NAME"`. Read the last line that
-starts with `catalog-check:`. It says `ok`, `FAIL` or `cannot check`.
+entry, and no key, alias or group path may name a repository that is not public. The
+output names public repositories only and counts the rest.
+
+The check needs `gh` signed in as the owner, with the `read:user` or `user` scope.
+Without it GitHub does not report how many private repositories there are, and the
+check cannot prove that it saw them all. `gh auth refresh --scopes read:user` adds it.
+For another personal account, sign in as that account and add `ARGS="--owner NAME"`.
+
+Read the last line that starts with `catalog-check:`. It says `ok`, `FAIL` or
+`cannot check`.
 
 ## Status
 
