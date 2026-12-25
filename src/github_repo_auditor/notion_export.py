@@ -156,7 +156,9 @@ def _load_project_map(config_dir: Path) -> dict[str, dict]:
     if not path.is_file():
         return {}
     try:
-        return json.loads(path.read_text())
+        rows = json.loads(path.read_text())
+        # Keys that start with "_" are comments, not repositories.
+        return {name: row for name, row in rows.items() if not name.startswith("_")}
     except (json.JSONDecodeError, OSError):
         return {}
 

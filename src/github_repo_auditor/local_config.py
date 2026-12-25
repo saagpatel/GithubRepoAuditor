@@ -71,7 +71,7 @@ def local_or_tracked(tracked: Path) -> Path:
 
 
 def _fits_map(_key: str, row: object) -> bool:
-    return isinstance(row, dict) and isinstance(row.get("localProjectId", ""), str)
+    return isinstance(row, dict) and isinstance(row.get("localProjectId"), str)
 
 
 def _fits_overrides(key: str, value: object) -> bool:

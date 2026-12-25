@@ -27,7 +27,9 @@ SECRET = "quiet-repo"
 def config(tmp_path: Path) -> Path:
     folder = tmp_path / "config"
     folder.mkdir()
-    (folder / "notion-repo-map.json").write_text('{"open-repo": {}}')
+    (folder / "notion-repo-map.json").write_text(
+        '{"open-repo": {"localProjectId": "1"}}'
+    )
     (folder / "project-registry-overrides.json").write_text(
         '{"_comment": "made up", "notion_title_aliases": {"Open": "open-repo"}}'
     )
@@ -41,7 +43,9 @@ def test_without_a_local_file_the_tracked_one_is_used(config: Path) -> None:
 
 def test_both_readers_use_the_local_file(config: Path) -> None:
     (config / "notion-repo-map.local.json").write_text(
-        json.dumps({"open-repo": {}, SECRET: {}})
+        json.dumps(
+            {"open-repo": {"localProjectId": "1"}, SECRET: {"localProjectId": "2"}}
+        )
     )
     (config / "project-registry-overrides.local.json").write_text(
         json.dumps({"notion_title_aliases": {"Quiet": SECRET}})
@@ -56,9 +60,9 @@ def test_both_readers_use_the_local_file(config: Path) -> None:
         "",
         '{"quiet-repo": {',
         '["quiet-repo"]',
-        '{"quiet-repo": {}}',
-        '{"quiet-repo": {}, "open-repo": null}',
-        '{"open-repo": {}, "quiet-repo": {}, "quiet-repo": {}}',
+        '{"quiet-repo": {"localProjectId": "2"}}',
+        '{"quiet-repo": {"localProjectId": "2"}, "open-repo": null}',
+        '{"open-repo": {"localProjectId": "1"}, "quiet-repo": {"localProjectId": "2"}, "quiet-repo": {"localProjectId": "2"}}',
         "link",
         "folder",
     ],
@@ -145,10 +149,16 @@ def test_the_linter_stops(config: Path, monkeypatch, capsys) -> None:
     assert "overrides.local.json" in capsys.readouterr().err
 
 
+PUBLIC_ROW = '"open-repo": {"localProjectId": "1"}'
 DAMAGED = [
     ("notion-repo-map", "{"),
-    ("notion-repo-map", '{"open-repo": {}, "quiet-repo": []}'),
-    ("notion-repo-map", '{"open-repo": {}, "quiet-repo": {"localProjectId": 1}}'),
+    ("notion-repo-map", "{" + PUBLIC_ROW + ', "quiet-repo": {}}'),
+    ("notion-repo-map", "{" + PUBLIC_ROW + ', "quiet-repo": {"sourceId": "2"}}'),
+    ("notion-repo-map", '{"open-repo": {"localProjectId": "1"}, "quiet-repo": []}'),
+    (
+        "notion-repo-map",
+        '{"open-repo": {"localProjectId": "1"}, "quiet-repo": {"localProjectId": 1}}',
+    ),
     *(
         ("project-registry-overrides", '{"notion_title_aliases": {}, ' + more + "}")
         for more in (
@@ -267,3 +277,10 @@ def test_the_linter_uses_the_same_notion_rules_as_the_registry(
     text = str(findings)
     assert "app" in text
     assert "Quiet Title" not in text and "Quiet Row" not in text
+
+
+def test_a_comment_in_the_map_is_no_repository(config: Path) -> None:
+    (config / "notion-repo-map.local.json").write_text(
+        '{"_comment": "made up", ' + PUBLIC_ROW + "}"
+    )
+    assert _load_project_map(config) == {"open-repo": {"localProjectId": "1"}}
