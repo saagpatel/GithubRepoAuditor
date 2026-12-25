@@ -49,16 +49,16 @@ def test_local_catalog_replaces_the_tracked_one_as_a_whole(local: Path) -> None:
     assert default_catalog_path() == DEFAULT_CATALOG_PATH
     assert list(load_portfolio_catalog()["repos"]) == ["open-tool"]
 
-    local.write_text(ENTRY.format("made-up-secret"))
+    local.write_text(ENTRY.format("made-up-hidden"))
     assert default_catalog_path() == local
     loaded = load_portfolio_catalog()
     assert loaded["path"] == str(local)
-    assert list(loaded["repos"]) == ["made-up-secret"]
+    assert list(loaded["repos"]) == ["made-up-hidden"]
     explicit = load_portfolio_catalog(DEFAULT_CATALOG_PATH)
     assert list(explicit["repos"]) == ["open-tool"]
 
 
-SECRET = "made-up-secret"
+HIDDEN = "made-up-hidden"
 
 
 def _damage(text: str):
@@ -73,30 +73,30 @@ def _damage(text: str):
         (lambda path: path.symlink_to(DEFAULT_CATALOG_PATH.name), "tracked catalog"),
         (lambda path: path.hardlink_to(DEFAULT_CATALOG_PATH), "tracked catalog"),
         (_damage(""), "lists no repositories"),
-        (_damage(f"- {SECRET}"), "the root is not a mapping"),
+        (_damage(f"- {HIDDEN}"), "the root is not a mapping"),
         (lambda path: path.write_bytes(b"\xff\xfe"), "UnicodeDecodeError"),
-        (_damage(f"repos:\n  {SECRET}: made: up"), "line 2: ScannerError"),
+        (_damage(f"repos:\n  {HIDDEN}: made: up"), "line 2: ScannerError"),
         (
-            _damage(f"repos:\n  {SECRET}: {{}}\n  {SECRET}: {{}}"),
+            _damage(f"repos:\n  {HIDDEN}: {{}}\n  {HIDDEN}: {{}}"),
             "line 3: ConstructorError",
         ),
         (
-            _damage(f"repos:\n  {SECRET}:\n    owner: 2025-99-99"),
+            _damage(f"repos:\n  {HIDDEN}:\n    owner: 2025-99-99"),
             "line 3: ValueError",
         ),
-        (_damage(f"repos:\n  a: {{}}\n  ? [{SECRET}]\n  : {{}}"), "line 3: TypeError"),
+        (_damage(f"repos:\n  a: {{}}\n  ? [{HIDDEN}]\n  : {{}}"), "line 3: TypeError"),
         (_damage("repos: " + "[" * 3000), "RecursionError"),
         (os.mkfifo, "broken link or not a file"),
-        (_damage(f"repos:\n  a: &{SECRET} {{}}\n  b: *{SECRET}"), "line 3: YAML alias"),
+        (_damage(f"repos:\n  a: &{HIDDEN} {{}}\n  b: *{HIDDEN}"), "line 3: YAML alias"),
         (
             _damage(
-                f"repos:\n  {SECRET}:\n    owner: o\n    lifecycle_state: {SECRET}"
+                f"repos:\n  {HIDDEN}:\n    owner: o\n    lifecycle_state: {HIDDEN}"
             ),
             "line 4: lifecycle_state",
         ),
-        (_damage(f"repos:\n  {SECRET}: {SECRET}"), "line 2: entry"),
-        (_damage(f"groups:\n  {SECRET}: {{}}\nrepos: {{}}"), "line 2: entry"),
-        (_damage(f"defaults: {SECRET}\nrepos: {{}}"), "check defaults"),
+        (_damage(f"repos:\n  {HIDDEN}: {HIDDEN}"), "line 2: entry"),
+        (_damage(f"groups:\n  {HIDDEN}: {{}}\nrepos: {{}}"), "line 2: entry"),
+        (_damage(f"defaults: {HIDDEN}\nrepos: {{}}"), "check defaults"),
     ],
 )
 def test_unusable_local_catalog_stops_without_quoting_it(
@@ -113,7 +113,7 @@ def test_unusable_local_catalog_stops_without_quoting_it(
         with pytest.raises(SystemExit, match=message) as stopped:
             command()
         assert str(local) in str(stopped.value)
-        assert SECRET not in str(stopped.value)
+        assert HIDDEN not in str(stopped.value)
     assert load_portfolio_catalog(DEFAULT_CATALOG_PATH)["errors"] == []
 
 
@@ -121,7 +121,7 @@ def test_unusable_local_catalog_stops_without_quoting_it(
     sys.platform == "win32" or os.geteuid() == 0, reason="needs file permissions"
 )
 def test_local_catalog_without_permission_is_an_error(local: Path) -> None:
-    local.write_text(ENTRY.format(SECRET))
+    local.write_text(ENTRY.format(HIDDEN))
     local.chmod(0)
     with pytest.raises(LocalConfigError, match="PermissionError"):
         default_catalog_path()
@@ -129,7 +129,7 @@ def test_local_catalog_without_permission_is_an_error(local: Path) -> None:
     local.unlink()
     locked = Path("locked")
     locked.mkdir()
-    (locked / "catalog.yaml").write_text(ENTRY.format(SECRET))
+    (locked / "catalog.yaml").write_text(ENTRY.format(HIDDEN))
     local.symlink_to(Path("..") / locked / "catalog.yaml")
     locked.chmod(0)
     try:
@@ -141,8 +141,8 @@ def test_local_catalog_without_permission_is_an_error(local: Path) -> None:
 
 def test_warnings_of_the_local_catalog_name_no_entry(local: Path) -> None:
     local.write_text(
-        f"repos:\n  {SECRET}:\n    intended_disposition: maintain\n"
-        f"  {SECRET.upper()}:\n    owner: o\n"
+        f"repos:\n  {HIDDEN}:\n    intended_disposition: maintain\n"
+        f"  {HIDDEN.upper()}:\n    owner: o\n"
     )
     assert load_portfolio_catalog()["warnings"][0] == (
         "The local portfolio catalog has 2 warning(s): line 3: intended_disposition."
@@ -157,7 +157,7 @@ def _warnings(capsys: pytest.CaptureFixture) -> tuple[list[str], str]:
     shown = " ".join(printed.err.split())
     assert printed.out == ""
     assert all(warning in shown for warning in warnings)
-    assert SECRET not in shown and "open-tool" not in shown
+    assert HIDDEN not in shown and "open-tool" not in shown
     return warnings, shown
 
 
@@ -167,7 +167,7 @@ def test_a_local_catalog_cut_off_between_entries_is_told_by_counts(
     entry = "  {}:\n    owner: o\n    purpose: Made up.\n"
     whole = "repos:\n" + "".join(entry.format(f"tool-{n}") for n in range(10))
     DEFAULT_CATALOG_PATH.write_text(whole)
-    local.write_text(whole + entry.format(SECRET))
+    local.write_text(whole + entry.format(HIDDEN))
     local.chmod(0o600)
     assert _warnings(capsys) == ([], "")
 
@@ -195,7 +195,7 @@ def test_entries_that_differ_are_counted_without_a_warning(
         "repos:\n"
         + entry.format("open-tool", "p")
         + entry.format("other", "o")
-        + entry.format(SECRET, "o")
+        + entry.format(HIDDEN, "o")
     )
     local.chmod(0o600)
     assert _warnings(capsys) == ([], "")
@@ -220,9 +220,9 @@ def test_an_entry_under_another_name_is_not_missing(
 def test_a_tracked_catalog_that_cannot_be_compared_is_told(
     local: Path, capsys: pytest.CaptureFixture
 ) -> None:
-    local.write_text(ENTRY.format(SECRET))
+    local.write_text(ENTRY.format(HIDDEN))
     local.chmod(0o600)
-    for text in (f"repos: [{SECRET}", f"repos:\n  {SECRET}: {{a: 2025-99-99}}\n"):
+    for text in (f"repos: [{HIDDEN}", f"repos:\n  {HIDDEN}: {{a: 2025-99-99}}\n"):
         DEFAULT_CATALOG_PATH.write_text(text)
         assert "was not compared" in _warnings(capsys)[0][0]
     DEFAULT_CATALOG_PATH.unlink()
@@ -318,7 +318,7 @@ def test_every_caller_uses_the_catalog_in_use(
     with_local: bool,
 ) -> None:
     if with_local:
-        local.write_text(ENTRY.format(SECRET))
+        local.write_text(ENTRY.format(HIDDEN))
     other = Path("other.yaml")
     other.write_text(ENTRY.format("other"))
     Path("workspace").mkdir()
@@ -385,7 +385,7 @@ repos:
 def test_a_generated_local_file_is_copied_before_its_first_rewrite(
     local: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    text = f"repos:\n  {SECRET}:\n    purpose: Made up.\n"
+    text = f"repos:\n  {HIDDEN}:\n    purpose: Made up.\n"
     local.write_text(text)
     _merge_catalog_seeds(local, {"new": {"owner": "o"}})
     assert local.with_name(f"{local.name}.bak").read_text() == text
@@ -402,7 +402,7 @@ def test_a_generated_local_file_is_copied_before_its_first_rewrite(
 def test_the_copy_exists_before_the_local_file_is_replaced(
     local: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    local.write_text(ENTRY.format(SECRET))
+    local.write_text(ENTRY.format(HIDDEN))
     replaced: list[str] = []
     replace = os.replace
 
@@ -420,7 +420,7 @@ def test_recovery_stops_before_any_context_file_if_the_copy_fails(
 ) -> None:
     from github_repo_auditor import portfolio_context_recovery as recovery
 
-    local.write_text(ENTRY.format(SECRET))
+    local.write_text(ENTRY.format(HIDDEN))
     written = Mock()
     monkeypatch.setattr(recovery, "write_managed_context_block", written)
     monkeypatch.setattr(recovery, "_replace_file", Mock(side_effect=OSError))
@@ -438,7 +438,7 @@ def test_recovery_stops_before_any_context_file_if_the_copy_fails(
 @pytest.mark.parametrize(
     ("damage", "message"),
     [
-        (lambda path: path.write_text(f"repos:\n  {SECRET}: made: up"), "line 2: Sc"),
+        (lambda path: path.write_text(f"repos:\n  {HIDDEN}: made: up"), "line 2: Sc"),
         (lambda path: path.write_text(""), "lists no repositories"),
         (lambda path: path.unlink(), "missing"),
         (lambda path: (path.unlink(), os.mkfifo(path)), "not a file"),
@@ -449,7 +449,7 @@ def test_recovery_stops_if_the_local_catalog_turns_bad_on_the_way(
 ) -> None:
     from github_repo_auditor import portfolio_context_recovery as recovery
 
-    local.write_text(ENTRY.format(SECRET))
+    local.write_text(ENTRY.format(HIDDEN))
     monkeypatch.setattr(
         recovery, "write_managed_context_block", lambda *_: damage(local)
     )
@@ -470,7 +470,7 @@ def test_recovery_stops_if_the_local_catalog_turns_bad_on_the_way(
             workspace_root=Path("workspace"),
             catalog_path=local,
         )
-    assert SECRET not in "".join(traceback.format_exception(stopped.value))
+    assert HIDDEN not in "".join(traceback.format_exception(stopped.value))
     assert [call.args[0].name for call in replaced.call_args_list] == [
         f"{local.name}.bak"
     ]
@@ -514,7 +514,7 @@ def test_an_unusable_local_catalog_stops_a_run_before_any_work(
 
 
 def test_an_explicit_local_catalog_is_checked_too(local: Path) -> None:
-    local.write_text(f"repos: [{SECRET}")
+    local.write_text(f"repos: [{HIDDEN}")
     with pytest.raises(LocalConfigError):
         validate_catalog(local, [])
     local.unlink()
