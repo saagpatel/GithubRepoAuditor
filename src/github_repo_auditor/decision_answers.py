@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -21,7 +22,7 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,12 +33,17 @@ ANSWERS_SCHEMA_VERSION = "portfolio_decision_answers_v1"
 DIGEST_CONTRACT_VERSION = "portfolio_decision_digest_v2"
 OUTCOMES = ("accept", "defer", "reject")
 DEFER_DAYS = 7
+# Why an answered question is asked again.
+ALERTS_NOT_LISTED = "ALERTS_NOT_LISTED"
+NEW_OR_WORSE_ALERT = "NEW_OR_WORSE_ALERT"
+DEFERRAL_OVER = "DEFERRAL_OVER"
 
 _SHA256_ID = re.compile("sha256:[0-9a-f]{64}")
-_SEVERITIES = {
-    "dependabot": ("critical", "high"),
-    "code_scanning": ("critical", "high"),
-    "secret_scanning": ("open",),
+# Every severity that is listed, and which one is worse.
+_RANK = {
+    "dependabot": {"high": 1, "critical": 2},
+    "code_scanning": {"high": 1, "critical": 2},
+    "secret_scanning": {"open": 1},
 }
 _ENTRY_FIELDS = {"decision_fingerprint", "outcome", "answered_at", "open_alerts"}
 
@@ -80,7 +86,7 @@ def read_alerts(value: Any) -> Alerts | None:
                 or set(alert) != {"number", "severity"}
                 or type(alert["number"]) is not int
                 or alert["number"] in found
-                or alert["severity"] not in _SEVERITIES[provider]
+                or alert["severity"] not in list(_RANK[provider])
             ):
                 return None
             found[alert["number"]] = alert["severity"]
@@ -136,6 +142,77 @@ def load_answers(path: Path) -> tuple[dict[str, dict[str, Any]], str]:
     ):
         return {}, "damaged"
     return answers, "read"
+
+
+def _answer_id(entry: dict[str, Any]) -> str:
+    text = json.dumps(entry, separators=(",", ":"), sort_keys=True)
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def follow_answer(
+    entry: dict[str, Any] | None,
+    old: dict[str, Any] | None,
+    item: dict[str, Any] | None,
+    evaluated: datetime | None,
+) -> dict[str, Any] | None:
+    """What an answer still says today, or None when it says nothing.
+
+    ``old`` is the question's row in the digest before, ``item`` its actionable row
+    today, if there is one. An answer belongs to the question it was given to: it is
+    followed from digest to digest, and ends with that question. A question that
+    comes back later starts without it.
+
+    ``covers`` holds the alerts that were listed when the owner answered and have
+    been open in every complete check since.
+    """
+    answered = _time(entry["answered_at"]) if entry else None
+    if not entry or not old or not answered or not evaluated or answered > evaluated:
+        return None
+    answer_id = _answer_id(entry)
+    before = _mapping(old.get("answer"))
+    if before.get("answer_id") == answer_id:
+        covers = read_alerts(before.get("covers"))
+    elif entry["decision_fingerprint"] in (
+        old.get("decision_fingerprint"),
+        # The answer came while the digest before was being written.
+        _mapping(old.get("supersedes")).get("decision_fingerprint"),
+    ):
+        covers = read_alerts(entry["open_alerts"])
+    else:
+        covers = None
+    if covers is None:
+        return None
+
+    again = answered + timedelta(days=DEFER_DAYS)
+    because, new = None, 0
+    if item is not None:
+        today = _listed(item)
+        if today is None:
+            because = ALERTS_NOT_LISTED
+        else:
+            covers = {
+                provider: {n: s for n, s in seen.items() if n in today[provider]}
+                for provider, seen in covers.items()
+            }
+            new = sum(
+                _RANK[provider][severity]
+                > _RANK[provider].get(covers[provider].get(number, ""), 0)
+                for provider, listed in today.items()
+                for number, severity in listed.items()
+            )
+            if new:
+                because = NEW_OR_WORSE_ALERT
+            elif entry["outcome"] == "defer" and evaluated >= again:
+                because = DEFERRAL_OVER
+    return {
+        "answer_id": answer_id,
+        "outcome": entry["outcome"],
+        "answered_at": answered.isoformat(),
+        "asks_again_at": again.isoformat() if entry["outcome"] == "defer" else None,
+        "covers": write_alerts(covers),
+        "asked_again_because": because,
+        "new_or_worse_alerts": new,
+    }
 
 
 @contextmanager
