@@ -111,8 +111,10 @@ def _paginate(
         results.extend(page)
 
         # Parse Link header for rel="next"
-        if "next" in resp.links:
-            next_url = resp.links["next"].get("url") or ""
+        # A link may carry several relations, such as rel="next last".
+        links = [v for rel, v in resp.links.items() if "next" in rel.lower().split()]
+        if links:
+            next_url = links[0].get("url") or ""
         else:
             next_url = next_link_from_header(resp.headers.get("Link", ""))
         if next_url is None:

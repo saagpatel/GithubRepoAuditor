@@ -311,6 +311,24 @@ class TestPageLinks:
         assert dep["available"] is False
         assert len(calls) == 2
 
+    @pytest.mark.parametrize("rel", ['rel="next last"', "Rel=Next"])
+    def test_every_form_of_a_next_link_leads_on(self, rel: str) -> None:
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b"[]"
+            if "dependabot" in url and "page" not in params:
+                resp.headers["Link"] = f"<{url}?page=2>; {rel}"
+            elif "dependabot" in url:
+                row = {"security_advisory": {"severity": "critical"}}
+                resp._content = json.dumps([row]).encode()
+            return resp
+
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = _get
+        data = fetch_ghas_alerts([_make_audit("r")], token="tok", session=session)
+        assert data["r"]["dependabot"]["critical"] == 1
+
     @pytest.mark.parametrize("link", ['<>; rel="next"', "<>; Rel=Next"])
     def test_a_next_link_without_an_address_is_not_the_last_page(
         self, link: str
@@ -558,7 +576,8 @@ class TestFormatGhasSummary:
         msg = format_ghas_summary(
             {"a": dict.fromkeys(kinds, unread), "b": dict.fromkeys(kinds, read)}
         )
-        assert "Not read: Dependabot in 1 repos" in msg
+        for label in ("Dependabot", "Code Scanning", "Secret Scanning"):
+            assert f"{label} in 1 repos" in msg.split("Not read:")[1]
         msg = format_ghas_summary({"a": dict.fromkeys(kinds, unread)})
         assert "0 open" not in msg
         msg = format_ghas_summary({"b": dict.fromkeys(kinds, read)})

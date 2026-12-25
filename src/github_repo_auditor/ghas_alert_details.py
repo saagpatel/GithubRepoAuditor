@@ -18,11 +18,13 @@ import logging
 
 import requests
 
+from github_repo_auditor.cache import ResponseCache
 from github_repo_auditor.ghas_alerts import (
     _EXPECTED_UNAVAILABLE_STATUSES,
     GITHUB_API_BASE_URL,
     _make_session,
     _paginate,
+    fetch_ghas_alerts,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,7 +61,6 @@ def fetch_dependabot_details(
     audits: list[dict],
     *,
     token: str | None = None,
-    cache: object = None,
     session: requests.Session | None = None,
 ) -> tuple[dict[str, list[dict]], set[str]]:
     """Fetch per-alert Dependabot detail for each repo.
@@ -127,3 +128,17 @@ def attach_dependabot_details(
         entry["dependabot_details_complete"] = (
             repo_name in details and repo_name not in incomplete
         )
+
+
+def fetch_alerts_with_details(
+    audits: list[dict],
+    *,
+    token: str | None = None,
+    cache: ResponseCache | None = None,
+    session: requests.Session | None = None,
+) -> dict[str, dict]:
+    """Alert counts per repo plus the detail rows that the burndown needs."""
+    ghas_data = fetch_ghas_alerts(audits, token=token, cache=cache, session=session)
+    details, incomplete = fetch_dependabot_details(audits, token=token, session=session)
+    attach_dependabot_details(ghas_data, details, incomplete)
+    return ghas_data

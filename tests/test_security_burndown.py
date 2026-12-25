@@ -13,6 +13,7 @@ import requests
 from github_repo_auditor.cli import _run_security_burndown_mode
 from github_repo_auditor.ghas_alert_details import (
     attach_dependabot_details,
+    fetch_alerts_with_details,
     fetch_dependabot_details,
 )
 from github_repo_auditor.security_burndown import (
@@ -938,27 +939,26 @@ class TestRunSecurityBurndownMode:
 class TestUnreadRepos:
     def _saved(self, *statuses: int) -> dict:
         """Read one alert per page, save and load the entry like an audit does."""
-        rows = iter(["axios", "lodash"])
+        rows = {1: "axios", 2: "lodash"}
 
         def _get(url: str, params=None, timeout=None, allow_redirects=True):
             page = int(params.get("page", 1))
             resp = requests.Response()
+            if "dependabot" not in url:
+                resp.status_code, resp._content = 200, b"[]"
+                return resp
             resp.status_code = statuses[page - 1]
             if page < len(statuses):
                 resp.headers["Link"] = f'<{url}?page={page + 1}>; rel="next"'
-            resp._content = json.dumps([_make_dep_alert(package=next(rows))]).encode()
+            resp._content = json.dumps([_make_dep_alert(package=rows[page])]).encode()
             return resp
 
         session = MagicMock(spec=requests.Session)
         session.get.side_effect = _get
-        entry = {"repo": {"dependabot": {}}}
-        attach_dependabot_details(
-            entry,
-            *fetch_dependabot_details(
-                [_make_audit("repo")], token="tok", session=session
-            ),
+        data = fetch_alerts_with_details(
+            [_make_audit("repo")], token="tok", session=session
         )
-        return json.loads(json.dumps(entry))
+        return json.loads(json.dumps(data))
 
     @pytest.mark.parametrize(
         ("statuses", "found", "complete"),
@@ -1009,23 +1009,53 @@ class TestUnreadRepos:
                 "dependabot": {"available": True, "critical": 1, "low": 1},
                 "dependabot_details": [{"scope": "runtime", "severity": "low"}],
             },
-            {"dependabot_details": [{"scope": "runtime", "severity": "severe"}]},
+            {
+                "dependabot": {"available": True, "critical": 1},
+                "dependabot_details": [{"scope": "runtime", "severity": "low"}],
+            },
+            {
+                "dependabot": {"available": True},
+                "dependabot_details": [{"scope": "runtime", "severity": "severe"}],
+            },
+            {
+                "dependabot": {"available": True},
+                "dependabot_details": [
+                    {"scope": None, "severity": "high", "first_patched_version": "2"}
+                ],
+            },
+            {"dependabot": {"available": True}, "dependabot_details": [None]},
+            {"dependabot": {"available": True, "low": "1"}, "dependabot_details": []},
             {"dependabot": {"available": True, "critical": 3}},
+            {"dependabot": {}, "dependabot_details": []},
+            {"dependabot": None, "dependabot_details": []},
+            {
+                "dependabot": {"available": True},
+                "dependabot_details": [],
+                "dependabot_details_complete": False,
+            },
             None,
         ],
         ids=[
-            "no counts",
+            "counts unavailable",
             "none listed",
             "one missing",
+            "other severity listed",
             "odd severity",
+            "no scope",
+            "null row",
+            "odd count",
             "no list",
+            "no counts",
+            "null counts",
+            "marked incomplete",
             "null",
         ],
     )
     def test_a_gap_beside_a_clean_repo_is_never_clear(self, entry: object) -> None:
         clean = {"dependabot": {"available": True}, "dependabot_details": []}
         report = build_security_burndown({"gap": entry, "clean": clean})
-        assert (report.unread_repos, report.repos_checked) == (("gap",), 1)
+        saved = report.to_dict()
+        assert (saved["unread_repos"], saved["repos_checked"]) == (["gap"], 1)
         assert "clear" not in render_burndown_markdown(report)
 
     def test_a_partly_read_repo_still_lists_what_was_found(self) -> None:
@@ -1042,5 +1072,14 @@ class TestUnreadRepos:
         assert "Incomplete" in md and "axios" in md
 
     def test_all_repos_read_and_empty_is_clear(self) -> None:
-        report = build_security_burndown({"r": {"dependabot_details": []}})
+        report = build_security_burndown(
+            {"r": {"dependabot": {"available": True}, "dependabot_details": []}}
+        )
         assert "clear (1 repo(s) checked)" in render_burndown_markdown(report)
+
+    def test_alert_row_of_the_wrong_shape_makes_the_repo_incomplete(self) -> None:
+        session = _mock_session_dep([{"dependency": "axios"}, _make_dep_alert()])
+        details, incomplete = fetch_dependabot_details(
+            [_make_audit("repo")], token="tok", session=session
+        )
+        assert (len(details["repo"]), incomplete) == (1, {"repo"})

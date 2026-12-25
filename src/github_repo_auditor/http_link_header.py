@@ -22,7 +22,7 @@ def next_link_from_header(link_header: str) -> str | None:
             if (
                 separator
                 and name.strip().lower() == "rel"
-                and value.strip().strip("\"'").lower() == "next"
+                and "next" in value.strip().strip("\"'").lower().split()
             ):
                 return target
     return None
