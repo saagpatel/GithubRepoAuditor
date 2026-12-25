@@ -2200,13 +2200,18 @@ def main() -> None:
     from github_repo_auditor.config import inspect_config, merge_config_with_args
 
     config_inspection = inspect_config(Path(args.config) if args.config else None)
+    catalog_given = getattr(args, "catalog", None) is not None
     if config_inspection.data:
-        given = getattr(args, "catalog", None)
         merge_config_with_args(args, config_inspection.data)
-        if given is None and getattr(args, "catalog", None) is not None:
-            args.catalog = Path(args.catalog).expanduser()
-            if not args.catalog.is_file():
-                # Going on would describe every repository as undeclared.
+    if not catalog_given and not getattr(args, "doctor", False):
+        # Without the catalog the config file names, repositories would be described from
+        # the wrong one, or as undeclared. `--doctor` still runs and reports such a file.
+        if getattr(config_inspection, "errors", None):
+            parser.error("the config file cannot be read; fix it or pass --catalog")
+        named = getattr(args, "catalog", None)
+        if named is not None:
+            args.catalog = Path(str(named)).expanduser()
+            if not isinstance(named, str) or not args.catalog.is_file():
                 parser.error("the catalog named in the config file is not a file")
     setattr(args, "_preflight_summary", {})
     if not getattr(args, "approval_reviewer", None):

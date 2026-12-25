@@ -543,7 +543,7 @@ Common fixes:
 catalog: config/portfolio-catalog.local.yaml
 ```
 
-Git ignores both files. The local catalog replaces the public one for every `audit` run in that folder, so it needs the public entries too, and commands that write to the catalog write to the local file. `--catalog` still wins. If the file is missing, the run stops. `operator-os-seam-linter` and the cohort plan do not read `audit-config.yaml`; give them `--catalog`.
+Git ignores both files. The local catalog replaces the public one for every `audit` run in that folder, so it needs the public entries too, and commands that write to the catalog write to the local file. The path counts from the folder where you run `audit`. `--catalog` still wins. If the file is missing or `audit-config.yaml` cannot be read, the run stops; `--doctor` says why. `audit serve`, `audit security-gate`, `audit security-burndown`, `operator-os-seam-linter` and the cohort plan do not read `audit-config.yaml`; runs started from `audit serve` do.
 
 There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
 

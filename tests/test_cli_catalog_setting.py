@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -59,6 +60,34 @@ def test_a_named_catalog_that_is_no_file_stops_the_run(
     assert (
         "the catalog named in the config file is not a file" in capsys.readouterr().err
     )
+
+
+@pytest.mark.parametrize("text", ["catalog: [unclosed", "- a list", "catalog: 5\n"])
+def test_a_config_file_that_cannot_be_used_stops_the_run(
+    folder: Path, monkeypatch, capsys, text: str
+) -> None:
+    (folder / "audit-config.yaml").write_text(text)
+    with pytest.raises(SystemExit) as stopped:
+        _run(monkeypatch, folder)
+    assert stopped.value.code == 2
+    assert "config file" in capsys.readouterr().err
+    if not text.startswith("catalog: 5"):
+        assert _run(monkeypatch, folder, "--catalog", LOCAL) == [Path(LOCAL)]
+
+
+def test_reports_read_the_named_catalog(folder: Path, monkeypatch) -> None:
+    from github_repo_auditor import report_portfolio_catalog as module
+
+    class Stop(Exception):
+        pass
+
+    def load(path: Path) -> None:
+        raise Stop(str(path))
+
+    monkeypatch.setattr(module, "load_portfolio_catalog", load)
+    args = _run(monkeypatch, folder)
+    with pytest.raises(Stop, match="portfolio-catalog.local.yaml"):
+        module.apply_portfolio_catalog(None, SimpleNamespace(catalog=args[0]))
 
 
 def test_git_ignores_both_local_files() -> None:
