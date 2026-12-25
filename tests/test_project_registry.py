@@ -6,6 +6,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from github_repo_auditor.project_registry import (
     build_index,
     build_project_registry,
@@ -13,6 +15,8 @@ from github_repo_auditor.project_registry import (
     normalize,
     resolve,
 )
+
+pytestmark = pytest.mark.usefixtures("example_supplementary")
 
 
 def _snapshot(*identities: dict) -> dict:
@@ -85,23 +89,23 @@ def test_normalize_strips_case_separators_and_taxonomy_path():
 def test_build_includes_supplementary_projects_from_defaults():
     registry = build_project_registry(SNAPSHOT, overrides_config_path=None)
     keys = {e["canonical_key"] for e in registry["entries"]}
-    assert "supp:personal-ops" in keys
-    assert "supp:SecondBrain" in keys
+    assert "supp:example-ops" in keys
+    assert "supp:ExampleVault" in keys
     assert registry["entry_count"] == len(SNAPSHOT["projects"]) + 2
 
 
 def test_build_does_not_duplicate_supplementary_project_promoted_into_truth():
-    snapshot = _snapshot(_ident("supp:personal-ops", "personal-ops", None))
+    snapshot = _snapshot(_ident("supp:example-ops", "example-ops", None))
 
     registry = build_project_registry(snapshot, overrides_config_path=None)
-    personal_ops = [
+    example_ops = [
         entry
         for entry in registry["entries"]
-        if entry["canonical_key"] == "supp:personal-ops"
+        if entry["canonical_key"] == "supp:example-ops"
     ]
 
-    assert len(personal_ops) == 1
-    assert personal_ops[0]["source"] == "auditor"
+    assert len(example_ops) == 1
+    assert example_ops[0]["source"] == "auditor"
 
 
 def test_supp_key_is_emitted_for_repo_less_entries_only():
@@ -119,9 +123,9 @@ def test_supp_key_is_emitted_for_repo_less_entries_only():
     # Repo-less auditor entry: gets a stable supp:<slug> key.
     assert by_key["fable-os-divergence"]["supp_key"] == "supp:fable-os-divergence"
 
-    # Hardcoded supplementary entry already carries a supp: canonical_key and
-    # passes through unchanged (not double-prefixed).
-    assert by_key["supp:personal-ops"]["supp_key"] == "supp:personal-ops"
+    # A supplementary entry already carries a supp: canonical_key and passes
+    # through unchanged (not double-prefixed).
+    assert by_key["supp:example-ops"]["supp_key"] == "supp:example-ops"
 
 
 def test_supp_key_preserves_full_canonical_key_no_leaf_collision():
@@ -210,10 +214,10 @@ def test_resolve_collision_guard_screenshotselect():
 def test_resolve_supplementary_from_each_spelling():
     registry = build_project_registry(SNAPSHOT, overrides_config_path=None)
     index = build_index(registry)
-    assert resolve("personal-ops", index)["canonical_key"] == "supp:personal-ops"
-    assert resolve("personal_ops", index)["canonical_key"] == "supp:personal-ops"
-    assert resolve("Personal Ops", index)["canonical_key"] == "supp:personal-ops"
-    assert resolve("SecondBrain", index)["canonical_key"] == "supp:SecondBrain"
+    assert resolve("example-ops", index)["canonical_key"] == "supp:example-ops"
+    assert resolve("example_ops", index)["canonical_key"] == "supp:example-ops"
+    assert resolve("Example Ops", index)["canonical_key"] == "supp:example-ops"
+    assert resolve("ExampleVault", index)["canonical_key"] == "supp:ExampleVault"
 
 
 def test_projection_policy_is_published_from_defaults():
@@ -221,7 +225,7 @@ def test_projection_policy_is_published_from_defaults():
     policy = registry["projection_policy"]
     assert policy["schema_version"] == "notion_projection_policy.v2"
     assert policy["notion_title_aliases"]["DesktopPEt-ready"] == "DesktopPEt"
-    assert "SecondBrain" in policy["notion_projection_only_rows"]
+    assert "Sandbox Local Portfolio Project" in policy["notion_projection_only_rows"]
     assert policy["notion_truth_shadow_rows"]["agent-bridge-launch"] == "agent-bridge"
 
 

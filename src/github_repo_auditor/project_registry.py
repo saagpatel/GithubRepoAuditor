@@ -11,7 +11,7 @@ secondary natural key. A normalization function bridges the majority of
 spelling differences; a small curated override table (see
 ``config/project-registry-overrides.json``) handles the cases where even
 normalization diverges, plus supplementary entries for operator-OS projects
-the auditor does not track (e.g. ``personal-ops``).
+the auditor does not track.
 
 Every external source is optional: a missing bridge-db / Notion snapshot /
 memory dir degrades to reduced coverage rather than failing the run.
@@ -40,16 +40,11 @@ IDENTITY_ALIAS_MAP: dict[str, str] = {
     "OPERANT": "saagpatel/operant",
     "CryptForge": "saagpatel/CryptForge",
     "Fun:GamePrjs/ CryptForge": "saagpatel/CryptForge",
-    "Devil-s-Advocate": "saagpatel/devils-advocate",
-    "devils-advocate": "saagpatel/devils-advocate",
     "GithubRepoAuditor": "saagpatel/GithubRepoAuditor",
     "github-repo-auditor": "saagpatel/GithubRepoAuditor",
     "MCPAudit": "saagpatel/MCPAudit",
-    "mcpaudit-web": "saagpatel/MCPAudit",
     "Notion": "saagpatel/Notion",
     "notion_os": "saagpatel/Notion",
-    "fable-outputs": "saagpatel/fable-outputs",
-    "fable-second-sprint": "saagpatel/fable-second-sprint",
     "portfolio-mcp": "saagpatel/portfolio-mcp",
     "mcp-trust": "saagpatel/mcp-trust",
     "agent-bridge": "saagpatel/agent-bridge",
@@ -57,21 +52,16 @@ IDENTITY_ALIAS_MAP: dict[str, str] = {
     "cost-tracker": "saagpatel/cost-tracker",
     "notification-hub": "saagpatel/notification-hub",
     "portfolio-code-health": "saagpatel/portfolio-code-health",
-    "portfolio-index": "saagpatel/portfolio-index",
     "AIWorkFlow": "saagpatel/AIWorkFlow",
-    "ApplyKit": "saagpatel/ApplyKit",
     "Signal & Noise": "saagpatel/SignalAndNoise",
     "Signal---Noise": "saagpatel/SignalAndNoise",
     # 2026-07-07 Lane C identity-migration drift: genuine project dialects
-    # (operant lab/run activity, a session-scoped portfolio-index variant, the
-    # public-repo alias, an evals sub-run, and the repo-style spelling of the
-    # repo-less personal-ops). Noise (tmp dirs, prompt fragments, ephemeral run
-    # ids) is deliberately excluded and tracked as emitter hygiene.
+    # (operant lab/run activity, the public-repo alias, and the repo-style
+    # spelling of a repo-less project). Noise (tmp dirs, prompt fragments,
+    # ephemeral run ids) is deliberately excluded and tracked as emitter hygiene.
     "o2-fable-runpack": "saagpatel/operant",
     "operant-public-lab-runs": "saagpatel/operant",
-    "portfolio-index-session24": "saagpatel/portfolio-index",
     "GithubRepoAuditor-public": "saagpatel/GithubRepoAuditor",
-    "evals-agent-eval": "saagpatel/evals",
     "saagpatel/personal-ops": "supp:personal-ops",
 }
 
