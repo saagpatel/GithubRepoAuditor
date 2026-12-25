@@ -90,6 +90,7 @@ never copy local `.env` files or tokens into a Cloud build.
 - `output/portfolio-truth-latest.json` is generated state, but it is also the current truth surface for other local workflows. Regenerate it deliberately after catalog or context changes.
 - Do not let generated reports, old dashboards, or historical registry files override the latest portfolio truth snapshot.
 - Do not read or emit secrets, `.env` values, keychains, OAuth stores, raw private transcripts, raw logs, browser profiles, or credential-bearing configs while auditing repos.
+- Proof pictures and recordings use made-up data, never a real desktop, account or portfolio.
 
 ### Review guidelines
 

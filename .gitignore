@@ -57,3 +57,13 @@ build/
 
 # Clone-local uv toolchain (see README Prerequisites)
 .uv-tool/
+
+# Keys and signing files never belong in Git
+.env.*
+!.env.example
+*.pem
+*.p12
+*.p8
+*.key
+id_ed25519
+*.mobileprovision
