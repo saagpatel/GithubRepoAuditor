@@ -372,6 +372,173 @@ def test_newer_authoritative_absence_closes_prior_fingerprint() -> None:
     assert historical["superseding_fingerprint"] is None
 
 
+def _open_then(change, *, risk: bool = False, owner: str = "d", **counts: int):
+    """An open question, then the digest of a newer receipt changed by ``change``."""
+    first_truth = _truth(
+        [
+            _project(
+                "demo-repo",
+                attention_state="active-product",
+                security_risk=True,
+                code_scanning_high=1,
+            )
+        ]
+    )
+    first = build_decision_digest(first_truth)
+    project = _project(
+        "demo-repo",
+        attention_state="active-product",
+        security_risk=risk,
+        owner=owner,
+        **counts,
+    )
+    truth = _next_truth(first_truth, project=project)
+    change(truth)
+    return first, truth, build_decision_digest(truth, previous_digest=first)
+
+
+def _security(truth: dict) -> dict:
+    return truth["projects"][0]["security"]
+
+
+def _uncovered(truth: dict) -> None:
+    _security(truth).clear()
+    _security(truth).update({"coverage_state": "unknown", "receipt_state": "unknown"})
+
+
+def _incomplete(provider: str):
+    def change(truth: dict) -> None:
+        _security(truth)["coverage_state"] = "partial"
+        _security(truth)["alerts_available"] = False
+        _security(truth)["providers"][provider].update(
+            {"state": "unknown", "observed_at": "", "counts": {}, "completed": False}
+        )
+
+    return change
+
+
+def _absent(provider: str):
+    return lambda truth: _security(truth)["providers"].pop(provider)
+
+
+def _bad_counts(provider: str):
+    return lambda truth: _security(truth)["providers"][provider].update({"counts": {}})
+
+
+def _old_generation(truth: dict) -> None:
+    _security(truth)["source_produced_at"] = "2026-08-06T01:03:20+00:00"
+
+
+PROVIDERS = ("dependabot", "code_scanning", "secret_scanning")
+
+
+@pytest.mark.parametrize(
+    ("change", "kwargs", "readback_code", "withheld_code"),
+    [
+        (
+            lambda truth: None,
+            {"risk": True, "owner": "", "code_scanning_high": 1},
+            "READBACK_STILL_OPEN",
+            "DECISION_OWNER_MISSING",
+        ),
+        (_uncovered, {}, "READBACK_MISSING", "SECURITY_SOURCE_MISMATCH"),
+        (_old_generation, {}, "READBACK_SOURCE_MISMATCH", "SECURITY_SOURCE_MISMATCH"),
+        *[
+            (_incomplete(name), {}, "READBACK_MISSING", "SECURITY_COVERAGE_PARTIAL")
+            for name in PROVIDERS
+        ],
+        *[
+            (_absent(name), {}, "READBACK_MISSING", "SECURITY_PROVIDER_SET_INCOMPLETE")
+            for name in PROVIDERS
+        ],
+        *[
+            (
+                _bad_counts(name),
+                {},
+                "READBACK_MISSING",
+                f"SECURITY_PROVIDER_{name.upper()}_COUNTS_INVALID",
+            )
+            for name in PROVIDERS
+        ],
+    ],
+)
+def test_question_is_withheld_not_closed_without_a_complete_clean_receipt(
+    change, kwargs: dict, readback_code: str, withheld_code: str
+) -> None:
+    first, truth, second = _open_then(change, **kwargs)
+    [old] = first["decision_queue"]
+
+    assert second["decision_queue"] == []
+    [row] = second["superseded_decisions"]
+    assert row["decision_key"] == old["decision_key"]
+    assert row["closure_eligible"] is False
+    assert row["readback_state"] == "unverified-absence"
+    assert row["reason_code"] == readback_code
+    assert row["superseding_fingerprint"] is None
+    [held] = second["withheld_decisions"]
+    assert held["decision_key"] == old["decision_key"]
+    assert held["withheld_reason_code"] == withheld_code
+    assert second["summary"]["withheld_decision_count"] == 1
+
+    # It is still held back when the same receipt is read again.
+    again = build_decision_digest(truth, previous_digest=second)
+    assert again["withheld_decisions"] == [held]
+
+
+def test_withheld_question_leaves_once_a_complete_clean_receipt_arrives() -> None:
+    _, truth, second = _open_then(_incomplete("code_scanning"))
+    clean = _project("demo-repo", attention_state="active-product")
+    third_truth = _next_truth(
+        truth,
+        project=clean,
+        produced_at="2026-08-07T01:03:27+00:00",
+        generated_at="2026-08-07T01:06:22+00:00",
+    )
+    third = build_decision_digest(third_truth, previous_digest=second)
+    assert third["withheld_decisions"] == []
+    assert third["decision_queue"] == []
+
+
+def test_complete_zero_receipt_closes_even_without_an_owner() -> None:
+    _, _, second = _open_then(lambda truth: None, owner="")
+    [row] = second["superseded_decisions"]
+    assert row["closure_eligible"] is True
+    assert row["reason_code"] == "AUTHORITATIVE_READBACK_CLOSED"
+    assert second["withheld_decisions"] == []
+
+
+def test_project_gone_from_the_truth_is_never_reported_as_closed() -> None:
+    _, _, second = _open_then(lambda truth: truth.update({"projects": []}))
+    [row] = second["superseded_decisions"]
+    assert row["closure_eligible"] is False
+    assert row["reason_code"] == "READBACK_MISSING"
+
+
+def test_open_question_beyond_the_queue_limit_is_not_closed() -> None:
+    def risky(name: str) -> dict:
+        return _project(
+            name,
+            attention_state="active-product",
+            security_risk=True,
+            dependabot_high=1,
+        )
+
+    first_truth = _truth([risky("zz-last")])
+    first = build_decision_digest(first_truth)
+    truth = _next_truth(first_truth, project=risky("zz-last"))
+    for name in ("a", "b", "c", "d", "e"):
+        project = risky(name)
+        project["security"] = copy.deepcopy(_security(truth))
+        truth["projects"].append(project)
+
+    second = build_decision_digest(truth, previous_digest=first)
+    assert second["summary"]["truncated_decision_count"] == 1
+    [row] = second["superseded_decisions"]
+    assert row["closure_eligible"] is False
+    assert row["reason_code"] == "READBACK_STILL_OPEN"
+    assert second["withheld_decisions"] == []
+
+
 def test_newer_nonzero_receipt_reopens_with_superseding_fingerprint() -> None:
     first_truth = _truth(
         [

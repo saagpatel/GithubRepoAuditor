@@ -30,6 +30,14 @@ decision closes only when a newer complete GitHub security receipt establishes
 authoritative absence across all three providers. Bridge `SHIPPED` is supporting
 evidence only and is explicitly barred from satisfying the readback contract.
 
+A receipt settles a question only when it is newer, covers this repository with all
+three checks complete, and reports zero for every blocking count. Otherwise the
+question is not closed. Its superseded row then says `unverified-absence`, with
+`READBACK_STILL_OPEN`, `READBACK_MISSING`, `READBACK_SOURCE_MISMATCH` or
+`READBACK_SOURCE_NOT_NEWER`, and `closure_eligible` is false. The question itself
+moves to `withheld_decisions` until a receipt settles it or it can be asked again.
+Archived projects and projects that left PortfolioTruth are not withheld.
+
 The producer-owned machine-readable shape is
 `config/portfolio-decision-digest-v2.schema.json`. Generate the rich local
 artifact only through an explicit custody path:

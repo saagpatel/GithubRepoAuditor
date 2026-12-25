@@ -56,6 +56,7 @@ SECURITY_DECISION_VALIDITY_HOURS = 36
 NON_DEFAULT_STATES = frozenset(
     {"parked", "archived", "experiment", "evidence-history", "manual-only"}
 )
+CLOSED_STATES = frozenset({"archived", "evidence-history"})
 SHA256_ID_PREFIX = "sha256:"
 
 
@@ -468,7 +469,7 @@ def _build_candidates(
         if not isinstance(project, dict):
             continue
         basics = _project_basics(project)
-        if basics["attention_state"] in {"archived", "evidence-history"}:
+        if basics["attention_state"] in CLOSED_STATES:
             continue
         risk = _mapping(project.get("risk"))
         admission = derive_security_admission(project.get("security"))
@@ -597,10 +598,88 @@ def _generation_time(generation: dict[str, Any]) -> datetime | None:
     )
 
 
+def _projects_of(
+    portfolio_truth: dict[str, Any], old: dict[str, Any]
+) -> list[dict[str, Any]]:
+    return [
+        project
+        for project in portfolio_truth.get("projects") or []
+        if isinstance(project, dict)
+        and _canonical_project_identity(project) == old.get("project_identity")
+    ]
+
+
+def _readback_failure(
+    portfolio_truth: dict[str, Any], old: dict[str, Any]
+) -> str | None:
+    """Why the current receipt does not settle ``old``, or None when it does.
+
+    Only a newer, fresh receipt settles a question, and only when it covers this
+    repository with all three checks complete and every blocking count at zero.
+    """
+    source = _source_generation(portfolio_truth)
+    old_time = _generation_time(_mapping(old.get("source_generation")))
+    current_time = _generation_time(source)
+    if not current_time or not old_time or current_time <= old_time:
+        return "READBACK_SOURCE_NOT_NEWER"
+    projects = _projects_of(portfolio_truth, old)
+    if not projects or source["github_security"]["state"] != "fresh":
+        return "READBACK_MISSING"
+    for project in projects:
+        security = _mapping(project.get("security"))
+        admission = derive_security_admission(security)
+        if admission.has_findings:
+            return "READBACK_STILL_OPEN"
+        if not admission.evidence_complete:
+            return "READBACK_MISSING"
+        if _parse_datetime(security.get("source_produced_at")) != current_time:
+            return "READBACK_SOURCE_MISMATCH"
+    return None
+
+
+def _unsettled_withheld(
+    portfolio_truth: dict[str, Any],
+    previous_digest: dict[str, Any] | None,
+    *,
+    listed_keys: set[str],
+    source_generation: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Keep earlier questions that left the queue without being settled."""
+    previous = previous_digest or {}
+    rows: dict[str, dict[str, Any]] = {}
+    for field in ("decision_queue", "withheld_decisions"):
+        for old in map(_mapping, previous.get(field) or []):
+            key, decision_type = old.get("decision_key"), old.get("decision_type")
+            projects = _projects_of(portfolio_truth, old)
+            if decision_type != "security follow-up" or not projects:
+                continue
+            state = _project_basics(projects[0])["attention_state"]
+            reason = _readback_failure(portfolio_truth, old)
+            if key in listed_keys or not reason or state in CLOSED_STATES:
+                continue
+            _, refused = _security_decision(
+                projects[0],
+                portfolio_truth=portfolio_truth,
+                source_generation=source_generation,
+            )
+            code = _mapping(refused).get("withheld_reason_code")
+            if code in {None, "SECURITY_RISK_COUNT_MISMATCH"}:
+                refused = _withheld(
+                    projects[0],
+                    decision_type=decision_type,
+                    reason_code=reason,
+                    why_now="No newer security check settles the earlier question.",
+                    source_generation=source_generation,
+                )
+            rows[key] = refused
+    return list(rows.values())
+
+
 def _apply_supersession(
     current: list[dict[str, Any]],
     previous_digest: dict[str, Any] | None,
     *,
+    portfolio_truth: dict[str, Any],
     current_generation: dict[str, Any],
 ) -> list[dict[str, Any]]:
     if previous_digest is None:
@@ -646,12 +725,9 @@ def _apply_supersession(
                 else "CONTRACT_FINGERPRINT_CHANGED"
             )
         else:
-            state = "authoritative-absence" if source_is_newer else "unverified-absence"
-            reason_code = (
-                "AUTHORITATIVE_READBACK_CLOSED"
-                if source_is_newer
-                else "READBACK_SOURCE_NOT_NEWER"
-            )
+            failure = _readback_failure(portfolio_truth, old)
+            state = "unverified-absence" if failure else "authoritative-absence"
+            reason_code = failure or "AUTHORITATIVE_READBACK_CLOSED"
         superseded.append(
             {
                 "decision_key": key,
@@ -685,8 +761,16 @@ def build_decision_digest(
     superseded = _apply_supersession(
         presented,
         previous_digest,
+        portfolio_truth=portfolio_truth,
         current_generation=generation,
     )
+    withheld += _unsettled_withheld(
+        portfolio_truth,
+        previous_digest,
+        listed_keys={item["decision_key"] for item in actionable + withheld},
+        source_generation=generation,
+    )
+    withheld.sort(key=lambda item: (item["decision_type"], item["project"].casefold()))
     summary = summarize_decision_queue(
         presented,
         withheld=withheld,
