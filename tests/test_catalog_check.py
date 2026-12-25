@@ -65,19 +65,22 @@ def cli(tmp_path: Path, path: Path, rows, *extra: str) -> int:
 
 
 def test_complete_catalog_passes_and_archived_repos_need_no_entry(tmp_path: Path):
-    assert run(write(tmp_path)) == []
+    got = run(write(tmp_path))
+    assert got == []
 
 
 def test_removing_one_entry_fails(tmp_path: Path):
     path = write(tmp_path, MAIN.replace("  beta:", "  zzz-not-a-repo:"))
-    assert run(path) == ["missing: beta has no catalog entry"]
+    got = run(path)
+    assert got == ["missing: beta has no catalog entry"]
 
 
 def test_private_repositories_are_skipped_by_default_and_never_named(
     tmp_path: Path, capsys
 ):
     path = write(tmp_path)
-    assert main_ok(tmp_path, path) == 0
+    got = main_ok(tmp_path, path)
+    assert got == 0
     out = capsys.readouterr().out
     assert "gamma" not in out
     assert "2 public repositories checked" in out
@@ -86,10 +89,12 @@ def test_private_repositories_are_skipped_by_default_and_never_named(
 
 def test_include_private_checks_private_repositories(tmp_path: Path, capsys):
     path = write(tmp_path)
-    assert cli(tmp_path, path, REPOS, "--include-private") == 1
+    got = cli(tmp_path, path, REPOS, "--include-private")
+    assert got == 1
     assert "missing: gamma" in capsys.readouterr().out
     path = write(tmp_path, MAIN + GAMMA)
-    assert cli(tmp_path, path, REPOS, "--include-private") == 0
+    got = cli(tmp_path, path, REPOS, "--include-private")
+    assert got == 0
 
 
 def main_ok(tmp_path: Path, path: Path) -> int:
@@ -107,16 +112,16 @@ def test_repo_listed_under_two_keys_fails(tmp_path: Path):
 
 def test_path_key_with_unique_basename_is_found(tmp_path: Path):
     text = MAIN.replace("  beta:", "  Tools/beta:")
-    assert run(write(tmp_path, text)) == []
+    got = run(write(tmp_path, text))
+    assert got == []
 
 
 def test_ambiguous_basename_is_reported_as_ambiguous(tmp_path: Path):
     text = MAIN.replace("  beta:", "  Tools/beta:") + (
         "  Other/beta:\n    owner: o\n    purpose: Twin.\n    lifecycle_state: active\n"
     )
-    assert run(write(tmp_path, text)) == [
-        "ambiguous: beta could be Other/beta or Tools/beta"
-    ]
+    got = run(write(tmp_path, text))
+    assert got == ["ambiguous: beta could be Other/beta or Tools/beta"]
 
 
 def test_one_entry_claimed_by_two_live_repositories_fails(tmp_path: Path):
@@ -131,7 +136,8 @@ def test_an_alias_still_works_when_one_repository_claims_it(tmp_path: Path):
     text = MAIN.replace("  alpha:\n", "  alpha:\n    aliases: [beta]\n").replace(
         "  beta:", "  zzz:"
     )
-    assert run(write(tmp_path, text), REPOS[1:2]) == []
+    got = run(write(tmp_path, text), REPOS[1:2])
+    assert got == []
 
 
 @pytest.mark.parametrize("visibility", ["", "pubic", "   "])
@@ -139,27 +145,33 @@ def test_a_row_with_unknown_visibility_cannot_hide_behind_a_good_one(
     tmp_path: Path, visibility: str, capsys
 ):
     rows = [REPOS[0], {"name": "beta", "visibility": visibility, "isArchived": False}]
-    assert cli(tmp_path, write(tmp_path), rows) == 2
+    got = cli(tmp_path, write(tmp_path), rows)
+    assert got == 2
     assert "cannot check" in capsys.readouterr().out
 
 
 def test_a_blank_name_is_refused(tmp_path: Path):
     rows = [REPOS[0], {"name": "  ", "visibility": "PUBLIC", "isArchived": False}]
-    assert cli(tmp_path, write(tmp_path), rows) == 2
+    got = cli(tmp_path, write(tmp_path), rows)
+    assert got == 2
 
 
 def test_catalog_that_cannot_be_read_in_full_is_exit_2(tmp_path: Path, capsys):
     rows = REPOS[:2]
     path = tmp_path / "portfolio-catalog.yaml"
     path.write_bytes(b"repos:\n  alpha: \xff\xfe\n")
-    assert cli(tmp_path, path, rows) == 2
+    got = cli(tmp_path, path, rows)
+    assert got == 2
     path.write_text("repos: [unclosed\n", encoding="utf-8")
-    assert cli(tmp_path, path, rows) == 2
+    got = cli(tmp_path, path, rows)
+    assert got == 2
     path.write_text("- just\n- a list\n", encoding="utf-8")
-    assert cli(tmp_path, path, rows) == 2
+    got = cli(tmp_path, path, rows)
+    assert got == 2
     path.unlink()
     path.mkdir()
-    assert cli(tmp_path, path, rows) == 2
+    got = cli(tmp_path, path, rows)
+    assert got == 2
     assert "Traceback" not in capsys.readouterr().out
 
 
@@ -178,7 +190,8 @@ def test_catalog_without_read_permission_is_exit_2_without_traceback(
 
 def test_an_exact_repeated_key_is_a_catalog_problem_not_a_pass(tmp_path: Path):
     path = write(tmp_path, MAIN + MAIN.split("repos:\n", 1)[1].split("  beta:")[0])
-    assert cli(tmp_path, path, REPOS[:2]) == 1
+    got = cli(tmp_path, path, REPOS[:2])
+    assert got == 1
 
 
 @pytest.mark.parametrize("count", [30, 1000])
@@ -265,7 +278,8 @@ ENTRY = "    owner: o\n    purpose: Again.\n    lifecycle_state: {}\n    review_
 @pytest.mark.parametrize("second", ["  ALPHA:", "  Tools/alpha:", "  o/alpha:"])
 def test_a_second_entry_for_one_repository_exits_1(tmp_path: Path, second: str):
     text = MAIN + second + "\n" + ENTRY.format("dormant")
-    assert cli(tmp_path, write(tmp_path, text), REPOS[:2]) == 1
+    got = cli(tmp_path, write(tmp_path, text), REPOS[:2])
+    assert got == 1
 
 
 @pytest.mark.parametrize("second", ["  Tools/alpha:", "  o/alpha:"])
@@ -277,13 +291,15 @@ def test_a_path_or_owner_twin_is_listed_twice(tmp_path: Path, second: str):
 
 def test_a_repeated_spelling_is_reported_as_a_problem(tmp_path: Path, capsys):
     text = MAIN + "  ALPHA:\n" + ENTRY.format("dormant")
-    assert cli(tmp_path, write(tmp_path, text), REPOS[:2]) == 1
+    got = cli(tmp_path, write(tmp_path, text), REPOS[:2])
+    assert got == 1
     assert "catalog-check: catalog:" in capsys.readouterr().out
 
 
 def test_loader_errors_are_problems(tmp_path: Path, capsys):
     text = MAIN + "  unrelated: 5\n"
-    assert cli(tmp_path, write(tmp_path, text), REPOS[:2]) == 1
+    got = cli(tmp_path, write(tmp_path, text), REPOS[:2])
+    assert got == 1
     assert "catalog: " in capsys.readouterr().out
 
 
@@ -291,7 +307,8 @@ def test_loader_errors_are_problems(tmp_path: Path, capsys):
     "extra", ["  gamma:\n    notes: 2026-13-45\n", "  ? [a, b]\n  : 1\n"]
 )
 def test_a_catalog_that_cannot_be_built_exits_2(tmp_path: Path, extra: str, capsys):
-    assert cli(tmp_path, write(tmp_path, MAIN + extra), REPOS[:2]) == 2
+    got = cli(tmp_path, write(tmp_path, MAIN + extra), REPOS[:2])
+    assert got == 2
     assert "Traceback" not in capsys.readouterr().out
 
 
@@ -301,12 +318,14 @@ def test_internal_repositories_are_not_public(tmp_path: Path, capsys):
         {"name": "inner", "visibility": "INTERNAL", "isArchived": False},
     ]
     path = write(tmp_path)
-    assert cli(tmp_path, path, rows) == 0
+    got = cli(tmp_path, path, rows)
+    assert got == 0
     out = capsys.readouterr().out
     assert "inner" not in out
     assert "2 public repositories checked" in out
     assert "1 not public, not checked" in out
-    assert cli(tmp_path, path, rows, "--include-private") == 1
+    got = cli(tmp_path, path, rows, "--include-private")
+    assert got == 1
     assert "missing: inner" in capsys.readouterr().out
 
 
