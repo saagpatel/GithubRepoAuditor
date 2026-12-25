@@ -123,7 +123,14 @@ def build_by_collection_rows(
         rows.append(
             [
                 collection_name,
-                len(collection_data.get("repos", [])),
+                next(
+                    (
+                        item["count"]
+                        for item in context["collection_summary"]
+                        if item["name"] == collection_name
+                    ),
+                    0,
+                ),
                 collection_data.get("description", ""),
                 leaders[0]["name"] if leaders else "",
                 leaders[0]["profile_score"] if leaders else 0.0,
@@ -187,6 +194,16 @@ def build_by_collection_sheet(
         add_table=add_table,
         auto_width=auto_width,
     )
+    # Collection leaders are repository labels, even when they start with "=".
+    for row in ws.iter_rows(
+        min_row=start_row + 1,
+        max_row=start_row + len(collection_rows),
+        min_col=4,
+        max_col=4,
+    ):
+        for cell in row:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
 
 
 def build_trend_summary_content(
@@ -246,10 +263,10 @@ def write_trend_summary_sections(
     style_header_row(ws, summary_row + 1, len(TREND_SUMMARY_TOP_REPO_HEADERS))
     for offset, values in enumerate(content["top_repo_rows"], 2):
         for col, value in enumerate(values, 1):
-            style_data_cell(
-                ws.cell(row=summary_row + offset, column=col, value=value),
-                "center" if col == 3 else "left",
-            )
+            cell = ws.cell(row=summary_row + offset, column=col, value=value)
+            if col == 1 and isinstance(value, str):
+                cell.data_type = "s"
+            style_data_cell(cell, "center" if col == 3 else "left")
 
     return summary_row + len(content["top_repo_rows"]) + 1
 

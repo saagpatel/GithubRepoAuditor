@@ -678,9 +678,24 @@ def build_repo_briefing(
     audit: Any,
     report_data: Any,
     diff_data: dict | None = None,
+    *,
+    repo_identity: str | None = None,
 ) -> dict[str, Any]:
     metadata = _metadata(audit)
-    repo_name = _repo_name(audit)
+    repo_name = repo_identity or _repo_name(audit)
+    if repo_identity is None and diff_data:
+        # Direct consumers need the same lookup as the weekly and HTML views.
+        source = _mapping(report_data)
+        if not source.get("audits"):
+            source = {**source, "audits": [audit]}
+        identities, aliases, _, changes = briefing_evidence(source, diff_data)
+        ref = metadata.get("full_name") or repo_name
+        indices = aliases.get(str(ref).casefold(), [])
+        if len(indices) == 1:
+            repo_name = identities[indices[0]]
+            diff_data = changes
+        else:
+            diff_data = None
     explanation = _mapping(
         (
             _mapping(audit).get("score_explanation")
@@ -1024,6 +1039,70 @@ def build_repo_briefing(
     }
 
 
+def briefing_evidence(data: dict, diff_data: dict | None = None) -> tuple:
+    """Resolve report evidence against all audits before choosing a briefing."""
+    audits = list(data.get("audits") or [])
+    aliases: dict[str, list[int]] = {}
+    identities: list[str] = []
+    from github_repo_auditor.analyst_views import (
+        audit_collection_identity,
+        collection_aliases,
+    )
+
+    rows = [{"metadata": _metadata(audit)} for audit in audits]
+    resolved = collection_aliases({"audits": rows})
+    for index, audit in enumerate(rows):
+        short, full = audit_collection_identity(audit)
+        preferred = short if short and resolved.get(short.casefold()) is audit else full
+        identities.append(preferred or "")
+        for ref in (short, full):
+            if ref and resolved.get(ref.casefold()) is audit:
+                aliases[ref.casefold()] = [index]
+
+    def canonical_ref(item: Any, primary: str, fallback: str) -> dict:
+        row = _mapping(item)
+        raw = row.get("repo_full_name") or row.get(primary) or row.get(fallback) or ""
+        matches = aliases.get(str(raw).strip().casefold(), [])
+        if len(matches) != 1:
+            return {}
+        return {**row, primary: identities[matches[0]]}
+
+    # Align the references consumed by briefing helpers with the identity
+    # used for selection. Keep the original report and its queues intact.
+    briefing_data = {
+        **data,
+        "operator_queue": [
+            canonical_ref(row, "repo", "repo_name")
+            for row in data.get("operator_queue") or []
+        ],
+        "review_targets": [
+            canonical_ref(row, "repo", "repo_name")
+            for row in data.get("review_targets") or []
+        ],
+    }
+    briefing_diff = dict(diff_data or {})
+    for section in ("repo_changes", "tier_changes", "score_changes"):
+        if section in briefing_diff:
+            briefing_diff[section] = [
+                canonical_ref(row, "name", "repo")
+                for row in briefing_diff[section] or []
+            ]
+
+    history = data.get("score_history") or {}
+    if isinstance(history, dict):
+        grouped = {}
+        for alias, scores in history.items():
+            matches = aliases.get(str(alias).strip().casefold(), [])
+            if len(matches) == 1:
+                grouped.setdefault(matches[0], []).append(scores)
+        briefing_data["score_history"] = {
+            identities[index]: values[0]
+            for index, values in grouped.items()
+            if len(values) == 1
+        }
+    return identities, aliases, briefing_data, briefing_diff
+
+
 def build_weekly_review_pack(
     report_data: Any,
     diff_data: dict | None = None,
@@ -1039,24 +1118,40 @@ def build_weekly_review_pack(
     portfolio_headline = operator_summary.get("headline") or (
         f"Portfolio grade {data.get('portfolio_grade', 'F')} across {data.get('repos_audited', 0)} audited repos."
     )
-    repo_names: list[str] = []
+    identities, aliases, briefing_data, briefing_diff = briefing_evidence(
+        data, diff_data
+    )
+    selected: list[int] = []
     for item in operator_queue:
         repo = (
-            _mapping(item).get("repo") or _mapping(item).get("repo_name") or ""
-        ).strip()
-        if repo and repo not in repo_names:
-            repo_names.append(repo)
-    for audit in sorted(audits, key=_overall_score, reverse=True):
-        name = _repo_name(audit)
-        if name and name not in repo_names:
-            repo_names.append(name)
-        if len(repo_names) >= repo_limit:
+            _mapping(item).get("repo_full_name")
+            or _mapping(item).get("repo")
+            or _mapping(item).get("repo_name")
+            or ""
+        )
+        matches = aliases.get(str(repo).strip().casefold(), [])
+        if len(matches) == 1 and matches[0] not in selected:
+            selected.append(matches[0])
+    for index in sorted(
+        range(len(audits)), key=lambda i: _overall_score(audits[i]), reverse=True
+    ):
+        if len(selected) >= repo_limit:
             break
-    audit_by_name = {_repo_name(audit): audit for audit in audits}
+        if (
+            index not in selected
+            and identities[index]
+            and len(aliases.get(identities[index].casefold(), [])) == 1
+        ):
+            selected.append(index)
     repo_briefings = [
-        build_repo_briefing(audit_by_name[name], data, diff_data)
-        for name in repo_names[:repo_limit]
-        if name in audit_by_name
+        build_repo_briefing(
+            audits[index],
+            briefing_data,
+            briefing_diff or None,
+            repo_identity=identities[index],
+        )
+        for index in selected[:repo_limit]
+        if identities[index] and len(aliases.get(identities[index].casefold(), [])) == 1
     ]
     top_attention = []
     review_summary = _mapping(data.get("review_summary"))

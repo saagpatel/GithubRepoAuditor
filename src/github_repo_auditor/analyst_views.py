@@ -25,13 +25,134 @@ def _normalize_profile_name(report_data: dict, profile_name: str | None) -> str:
 
 
 def collection_membership_map(report_data: dict) -> dict[str, list[str]]:
-    memberships: dict[str, list[str]] = {}
-    for collection_name, collection_data in report_data.get("collections", {}).items():
-        for repo_data in collection_data.get("repos", []):
-            repo_name = (
-                repo_data["name"] if isinstance(repo_data, dict) else str(repo_data)
+    """Map only unambiguous short names for the legacy report diff."""
+    memberships = audit_memberships(report_data)
+    aliases = collection_aliases(report_data)
+    result = {}
+    for audit in report_data.get("audits", []):
+        name, _ = audit_collection_identity(audit)
+        if (
+            isinstance(name, str)
+            and aliases.get(name.casefold()) is audit
+            and id(audit) in memberships
+        ):
+            result[name] = memberships[id(audit)]
+    return result
+
+
+def collection_member_identity(member: object) -> str | None:
+    """Return the declared identity without discarding an explicit owner."""
+
+    def valid(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and bool(value)
+            and not any(
+                char.isspace()
+                or ord(char) < 32
+                or 0xD800 <= ord(char) <= 0xDFFF
+                or ord(char) in (0xFFFE, 0xFFFF)
+                for char in value
             )
-            memberships.setdefault(repo_name, []).append(collection_name)
+        )
+
+    if isinstance(member, dict):
+        full = member.get("full_name")
+        short = member.get("name")
+        if full is not None and full != "":
+            if not valid(full) or full.count("/") != 1:
+                return None
+            owner, name = full.split("/")
+            if not owner or not name:
+                return None
+            if (
+                short is not None
+                and short != ""
+                and (
+                    not valid(short)
+                    or short.casefold() not in (full.casefold(), name.casefold())
+                )
+            ):
+                return None
+            return full
+        member = short
+    if not valid(member):
+        return None
+    if "/" in member and (member.count("/") != 1 or not all(member.split("/"))):
+        return None
+    return member
+
+
+def audit_collection_identity(audit: dict) -> tuple[str | None, str | None]:
+    """Return consistent short and qualified identities, or no identity."""
+    metadata = audit.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        return None, None
+    name, full = metadata.get("name"), metadata.get("full_name")
+    if name is not None and (not isinstance(name, str) or name != name.strip()):
+        return None, None
+    if full is not None and (not isinstance(full, str) or full != full.strip()):
+        return None, None
+    if any(
+        char.isspace()
+        or ord(char) < 32
+        or 0xD800 <= ord(char) <= 0xDFFF
+        or ord(char) in (0xFFFE, 0xFFFF)
+        for value in (name, full)
+        if value
+        for char in value
+    ):
+        return None, None
+    if full:
+        if full.count("/") != 1 or not all(full.split("/")):
+            return None, None
+        short = full.split("/")[1]
+        if name and name.casefold() not in (short.casefold(), full.casefold()):
+            return None, None
+        return short, full
+    if name and "/" in name:
+        if name.count("/") != 1 or not all(name.split("/")):
+            return None, None
+        return name.split("/")[1], name
+    return name or None, None
+
+
+def collection_aliases(report_data: dict) -> dict[str, dict | None]:
+    """Index unique short and qualified audit identities."""
+    aliases: dict[str, dict | None] = {}
+    for audit in report_data.get("audits", []):
+        short, full = audit_collection_identity(audit)
+        if short is None:
+            # Conflicting metadata must not make another audit's alias look unique.
+            metadata = audit.get("metadata") or {}
+            if isinstance(metadata, dict):
+                for value in (metadata.get("name"), metadata.get("full_name")):
+                    if isinstance(value, str) and value:
+                        aliases[value.casefold()] = None
+                        if value.count("/") == 1:
+                            aliases[value.split("/")[1].casefold()] = None
+            continue
+        for name in {n.casefold() for n in (short, full) if n}:
+            aliases[name] = None if name in aliases else audit
+    return aliases
+
+
+def resolve_collection_member(
+    aliases: dict[str, dict | None], member: object
+) -> dict | None:
+    name = collection_member_identity(member)
+    return aliases.get(name.casefold()) if name else None
+
+
+def audit_memberships(report_data: dict) -> dict[int, list[str]]:
+    """Resolve collection members only when a single audit owns the alias."""
+    aliases = collection_aliases(report_data)
+    memberships: dict[int, list[str]] = defaultdict(list)
+    for collection, data in report_data.get("collections", {}).items():
+        for member in data.get("repos", []):
+            audit = resolve_collection_member(aliases, member)
+            if audit is not None and collection not in memberships[id(audit)]:
+                memberships[id(audit)].append(collection)
     return memberships
 
 
@@ -41,12 +162,9 @@ def filter_audits_by_collection(
     audits = list(report_data.get("audits", []))
     if not collection_name:
         return audits
-    memberships = collection_membership_map(report_data)
+    memberships = audit_memberships(report_data)
     return [
-        audit
-        for audit in audits
-        if collection_name
-        in memberships.get(audit.get("metadata", {}).get("name", ""), [])
+        audit for audit in audits if collection_name in memberships.get(id(audit), [])
     ]
 
 
@@ -72,11 +190,13 @@ def rank_audits_for_profile(
 ) -> list[dict]:
     normalized_profile = _normalize_profile_name(report_data, profile_name)
     profiles = report_data.get("profiles", {})
-    memberships = collection_membership_map(report_data)
+    memberships = audit_memberships(report_data)
+    aliases = collection_aliases(report_data)
     ranked: list[dict] = []
 
     for audit in filter_audits_by_collection(report_data, collection_name):
-        name = audit.get("metadata", {}).get("name", "")
+        short, full = audit_collection_identity(audit)
+        name = short if short and aliases.get(short.casefold()) is audit else full or ""
         ranked.append(
             {
                 "name": name,
@@ -87,7 +207,7 @@ def rank_audits_for_profile(
                 "interest_score": round(audit.get("interest_score", 0), 3),
                 "tier": audit.get("completeness_tier", ""),
                 "grade": audit.get("grade", ""),
-                "collections": memberships.get(name, []),
+                "collections": memberships.get(id(audit), []),
                 "hotspot_count": len(audit.get("hotspots", [])),
                 "security_label": audit.get("security_posture", {}).get(
                     "label", "unknown"
@@ -135,18 +255,26 @@ def build_profile_leaderboard(
 
 
 def summarize_collection_views(report_data: dict) -> list[dict]:
+    aliases = collection_aliases(report_data)
     summary = []
     for collection_name, collection_data in report_data.get("collections", {}).items():
-        repos = collection_data.get("repos", [])
+        repos: dict[int, str] = {}
+        for member in collection_data.get("repos", []):
+            audit = resolve_collection_member(aliases, member)
+            if audit is None:
+                continue
+            short, full = audit_collection_identity(audit)
+            if short and aliases.get(short.casefold()) is audit:
+                label = short
+            else:
+                label = full or short or ""
+            repos[id(audit)] = label
         summary.append(
             {
                 "name": collection_name,
                 "count": len(repos),
                 "description": collection_data.get("description", ""),
-                "repos": [
-                    repo_data["name"] if isinstance(repo_data, dict) else str(repo_data)
-                    for repo_data in repos[:5]
-                ],
+                "repos": list(repos.values())[:5],
             }
         )
     return summary

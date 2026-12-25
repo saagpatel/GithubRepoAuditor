@@ -51,6 +51,26 @@ def fixture_report():
 def test_ambiguous_workbook_does_not_stop_other_formats(
     tmp_path, monkeypatch, caller, mode
 ):
+    _exercise_caller(tmp_path, monkeypatch, caller, mode)
+
+
+@pytest.mark.parametrize("caller", ["audit", "shared"])
+def test_non_selector_workbook_errors_propagate(tmp_path, monkeypatch, caller):
+    failure = ValueError("unrelated workbook failure")
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    if caller == "shared":
+        monkeypatch.setattr(shared, "export_excel", fail)
+    else:
+        monkeypatch.setattr("github_repo_auditor.excel_export.export_excel", fail)
+    with pytest.raises(ValueError) as caught:
+        _exercise_caller(tmp_path, monkeypatch, caller, "standard")
+    assert caught.value is failure
+
+
+def _exercise_caller(tmp_path, monkeypatch, caller, mode):
     report = fixture_report()
     report.generated_at = datetime(2026, 3, 29, tzinfo=timezone.utc)
     source = tmp_path / "source.json"

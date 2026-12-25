@@ -4,7 +4,12 @@ import hashlib
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from github_repo_auditor.analyst_views import build_analyst_context
+from github_repo_auditor.analyst_views import (
+    audit_collection_identity,
+    build_analyst_context,
+    collection_aliases,
+    resolve_collection_member,
+)
 from github_repo_auditor.github_projects import (
     build_project_field_values,
     build_project_preview_summary,
@@ -66,18 +71,27 @@ def _build_audit_maps(
         profile_name=report_data.get("selected_portfolio_profile", "default"),
         collection_name=report_data.get("selected_collection"),
     )
-    audit_by_name = {
-        audit["metadata"]["name"]: audit for audit in report_data.get("audits", [])
+    aliases = collection_aliases(report_data)
+    audit_by_name = {key: audit for key, audit in aliases.items() if audit is not None}
+    entries = {
+        id(entry["audit"]): entry for entry in analyst_context.get("ranked_audits", [])
     }
     collections_by_name = {
-        entry["name"]: entry["collections"]
-        for entry in analyst_context.get("ranked_audits", [])
+        key: entries[id(audit)]["collections"]
+        for key, audit in audit_by_name.items()
+        if id(audit) in entries
     }
     profile_score_by_name = {
-        entry["name"]: entry["profile_score"]
-        for entry in analyst_context.get("ranked_audits", [])
+        key: entries[id(audit)]["profile_score"]
+        for key, audit in audit_by_name.items()
+        if id(audit) in entries
     }
     return audit_by_name, collections_by_name, profile_score_by_name
+
+
+def _audit_key(audit: dict) -> str | None:
+    short, full = audit_collection_identity(audit)
+    return (full or short).casefold() if full or short else None
 
 
 def _selected_repo_names(
@@ -85,12 +99,28 @@ def _selected_repo_names(
 ) -> set[str] | None:
     if not collection_name:
         return None
+    aliases = collection_aliases(report_data)
     collection = report_data.get("collections", {}).get(collection_name, {})
-    names = {
-        repo_data["name"] if isinstance(repo_data, dict) else str(repo_data)
-        for repo_data in collection.get("repos", [])
+    return {
+        key
+        for member in collection.get("repos", [])
+        if (audit := resolve_collection_member(aliases, member)) is not None
+        and (key := _audit_key(audit)) is not None
     }
-    return names
+
+
+def _resolve_action_audit(
+    audit_by_name: dict, member: object, selected_names: set | None
+):
+    # The map contains only uniquely resolved aliases.
+    from github_repo_auditor.analyst_views import collection_member_identity
+
+    name = collection_member_identity(member)
+    audit = audit_by_name.get(name.casefold()) if name else None
+    key = _audit_key(audit) if audit is not None else None
+    if key is None or (selected_names is not None and key not in selected_names):
+        return None, None
+    return audit, key
 
 
 def _priority_sort_key(action: dict) -> tuple[int, float, float]:
@@ -154,11 +184,11 @@ def _build_security_actions(
     actions: list[dict] = []
     for item in report_data.get("security_governance_preview", []):
         repo_name = item.get("repo")
-        if not repo_name or repo_name not in audit_by_name:
+        audit, repo_name = _resolve_action_audit(
+            audit_by_name, repo_name, selected_names
+        )
+        if audit is None:
             continue
-        if selected_names is not None and repo_name not in selected_names:
-            continue
-        audit = audit_by_name[repo_name]
         actions.append(
             _make_base_action(
                 audit=audit,
@@ -192,11 +222,11 @@ def _build_backlog_actions(
     actions: list[dict] = []
     for item in report_data.get("action_backlog", []):
         repo_name = item.get("repo")
-        if not repo_name or repo_name not in audit_by_name:
+        audit, repo_name = _resolve_action_audit(
+            audit_by_name, repo_name, selected_names
+        )
+        if audit is None:
             continue
-        if selected_names is not None and repo_name not in selected_names:
-            continue
-        audit = audit_by_name[repo_name]
         actions.append(
             _make_base_action(
                 audit=audit,
@@ -230,12 +260,11 @@ def _build_archive_actions(
     repos = report_data.get("collections", {}).get("archive-soon", {}).get("repos", [])
     actions: list[dict] = []
     for repo_data in repos:
-        repo_name = repo_data["name"] if isinstance(repo_data, dict) else str(repo_data)
-        if repo_name not in audit_by_name:
+        audit, repo_name = _resolve_action_audit(
+            audit_by_name, repo_data, selected_names
+        )
+        if audit is None:
             continue
-        if selected_names is not None and repo_name not in selected_names:
-            continue
-        audit = audit_by_name[repo_name]
         reason = (
             repo_data.get("reason", "Low momentum and low showcase value.")
             if isinstance(repo_data, dict)
@@ -271,12 +300,11 @@ def _build_showcase_actions(
     repos = report_data.get("collections", {}).get("showcase", {}).get("repos", [])
     actions: list[dict] = []
     for repo_data in repos:
-        repo_name = repo_data["name"] if isinstance(repo_data, dict) else str(repo_data)
-        if repo_name not in audit_by_name:
+        audit, repo_name = _resolve_action_audit(
+            audit_by_name, repo_data, selected_names
+        )
+        if audit is None:
             continue
-        if selected_names is not None and repo_name not in selected_names:
-            continue
-        audit = audit_by_name[repo_name]
         top_action = next(iter(audit.get("action_candidates", [])), {})
         actions.append(
             _make_base_action(
@@ -312,11 +340,11 @@ def _build_maintenance_actions(
     actions: list[dict] = []
     for hotspot in report_data.get("hotspots", []):
         repo_name = hotspot.get("repo")
-        if not repo_name or repo_name not in audit_by_name:
+        audit, repo_name = _resolve_action_audit(
+            audit_by_name, repo_name, selected_names
+        )
+        if audit is None:
             continue
-        if selected_names is not None and repo_name not in selected_names:
-            continue
-        audit = audit_by_name[repo_name]
         actions.append(
             _make_base_action(
                 audit=audit,
