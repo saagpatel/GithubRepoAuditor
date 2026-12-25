@@ -4,11 +4,15 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 import textwrap
 
 import pytest
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX")
+# Isolated children do not inherit the pytest process's GIL setting.
+_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+_GIL_ARGS = ("-X", "gil=1") if _FREE_THREADED else ()
 requires_supported_worker = pytest.mark.skipif(
     sys.implementation.name != "cpython"
     or sys.version_info[:2] not in {(3, 12), (3, 13), (3, 14)}
@@ -17,10 +21,18 @@ requires_supported_worker = pytest.mark.skipif(
 )
 
 
-def _run(tmp_path, script, *args, timeout=15):
+def _run(tmp_path, script, *args, timeout=15, gil_args=_GIL_ARGS):
     env = {"PATH": os.defpath, "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}
     return subprocess.run(
-        [sys.executable, "-I", "-B", "-c", textwrap.dedent(script), *map(str, args)],
+        [
+            sys.executable,
+            *gil_args,
+            "-I",
+            "-B",
+            "-c",
+            textwrap.dedent(script),
+            *map(str, args),
+        ],
         env=env,
         capture_output=True,
         text=True,
@@ -77,7 +89,7 @@ def test_preloaded_adapters_cannot_enter_service(tmp_path, adapter):
             assert "preloaded" in str(exc)
         else:
             raise AssertionError("preloaded launch adapter admitted")
-        assert not worker._active and worker._admission.locked()
+        assert not worker.session._active and worker._admission.locked()
         """,
         adapter,
     )
@@ -282,7 +294,8 @@ def test_worker_exits_when_original_parent_dies(tmp_path):
         import os, subprocess, sys, time
         from pathlib import Path
         root = Path(sys.argv[1])
-        subprocess.Popen([sys.executable, "-I", "-B", "-c", sys.argv[2], str(root)],
+        gil = ["-X", "gil=1"] if sys._xoptions.get("gil") == "1" else []
+        subprocess.Popen([sys.executable, *gil, "-I", "-B", "-c", sys.argv[2], str(root)],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, close_fds=True)
         deadline = time.monotonic() + 5
@@ -350,7 +363,7 @@ def test_worker_is_spent_after_one_session(fail):
                 raise AssertionError("worker session remained usable")
     """)
     subprocess.run(
-        [sys.executable, "-I", "-B", "-c", script, str(fail)],
+        [sys.executable, *_GIL_ARGS, "-I", "-B", "-c", script, str(fail)],
         timeout=10,
         check=True,
     )
@@ -407,6 +420,7 @@ def test_join_cannot_accept_an_already_exited_late_monitor(tmp_path):
         # Model a delayed monitor exit and an interrupted main thread.
         # Use the real monitor, stop signal and join, with a synthetic clock.
         now = [0.0]
+        entered_join = threading.Event()
         worker.time = SimpleNamespace(monotonic=lambda: now[0])
         wait = worker._Signal.wait
         signal = worker._Signal.signal
@@ -414,6 +428,7 @@ def test_join_cannot_accept_an_already_exited_late_monitor(tmp_path):
         def delayed_exit(self, timeout):
             stopped = wait(self, timeout)
             if stopped and threading.current_thread() is not threading.main_thread():
+                assert entered_join.wait(timeout=2)
                 now[0] = 1.125
             return stopped
         worker._Signal.wait = delayed_exit
@@ -422,6 +437,7 @@ def test_join_cannot_accept_an_already_exited_late_monitor(tmp_path):
                 now[0] = 0.25
                 signal(self)
             def interrupted_join(self, timeout=None):
+                entered_join.set()
                 join(self, timeout=3)
                 assert not self.is_alive() and now[0] == 1.125
                 os.write(1, f"joined {timeout}".encode())
@@ -520,7 +536,9 @@ def test_stalled_stop_wait_reaches_real_bounded_join(tmp_path):
     assert (tmp_path / "stop-signaled").read_text() == "yes"
 
 
-@pytest.mark.parametrize("assignment", ["_parent_pid = None", "_active = False"])
+@pytest.mark.parametrize(
+    "assignment", ["session._parent_pid = None", "session._active = False"]
+)
 @requires_supported_worker
 def test_interrupted_revocation_exits_74(tmp_path, assignment):
     result = _run(
@@ -665,7 +683,7 @@ def test_preloaded_forbidden_module_rejects_admission(tmp_path, module):
             assert "preloaded" in str(exc)
         else:
             raise AssertionError("preloaded module admitted")
-        assert worker._worker_pid == os.getpid()
+        assert worker.session._worker_pid == os.getpid()
     """,
         module,
     )
@@ -696,7 +714,7 @@ def test_import_during_guard_installation_cannot_escape_admission(tmp_path):
             assert "preloaded" in str(exc)
         else:
             raise AssertionError("worker accepted an import during admission")
-        assert attempts == [sys.modules["pty"].fork] and not worker._active
+        assert attempts == [sys.modules["pty"].fork] and not worker.session._active
         """,
     )
     assert result.returncode == 0, result.stderr
@@ -767,7 +785,9 @@ def test_worker_rejects_no_site_before_service(tmp_path):
     )
     script = textwrap.dedent("""
         import importlib.util, os, sys
+        from pathlib import Path
         assert sys.flags.isolated and sys.flags.no_site
+        sys.path.insert(0, str(Path(sys.argv[1]).parents[1]))
         spec = importlib.util.spec_from_file_location("reviewed_worker", sys.argv[1])
         worker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(worker)
@@ -938,7 +958,7 @@ def test_unsupported_interpreter_rejects_admission(tmp_path):
         try:
             worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
         except OSError:
-            assert worker._worker_pid is None
+            assert worker.session._worker_pid is None
         else:
             raise AssertionError("unsupported interpreter admitted")
     """,
@@ -965,9 +985,10 @@ def test_worker_rejects_disabled_gil_before_admission(tmp_path):
         try:
             worker._run_checkpoint_worker(lambda: os._exit(99), parent_pid=os.getppid())
         except OSError:
-            assert worker._worker_pid is None
+            assert worker.session._worker_pid is None
         else:
             raise AssertionError("free-threaded runtime admitted")
     """,
+        gil_args=("-X", "gil=0") if _FREE_THREADED else (),
     )
     assert result.returncode == 0, result.stderr
