@@ -2,9 +2,14 @@
 
 `portfolio_decision_digest_v2` is the producer-owned admission and readback
 contract for the existing portfolio decision surfaces. It does not add a queue
-or approval system. GithubRepoAuditor classifies from PortfolioTruth; Personal
-Ops records the operator outcome in its existing coordination outcome log; PCC
-renders the same question and clocks read-only.
+or approval system. GithubRepoAuditor classifies from PortfolioTruth; PCC renders
+the same question and clocks read-only. No tool records the owner's answer today:
+the log that once took it is retired. Accepting means that the owner starts the
+follow-up; deferring or rejecting needs no step. The queue never reads an answer
+back, so a question stays listed and is asked again, under a new fingerprint, with
+each new security receipt while any such alert is open. The alerts are resolved only
+when a newer complete security check finds no critical or high alerts and no leaked
+secrets.
 
 An actionable decision always carries a stable `decision_key`, an evidence-
 generation `decision_fingerprint`, the exact question and accountable owner,
@@ -16,6 +21,12 @@ admitted Dependabot, CodeQL, or secret-scanning observation, reflecting the
 verified daily producer cadence plus one bounded grace window. Regenerating
 PortfolioTruth never moves that clock.
 
+The fingerprint covers the question and the outcome texts, so a wording change
+gives each open decision a new fingerprint once, while its `decision_key` stays.
+With `--previous-digest` the old fingerprint is then listed as `reopened`
+(`CONTRACT_FINGERPRINT_CHANGED` on the same receipt, `READBACK_STILL_OPEN` on a
+newer one) and is never eligible for closure.
+
 Security decisions carry the shared `SecurityAdmissionV1` identity and the
 provider-specific blocking counts. A CodeQL high/critical finding or an open
 secret-scanning finding enters the same repository-scoped decision contract as
@@ -25,10 +36,48 @@ retained under `withheld_decisions` with the canonical `SECURITY_*` reason code.
 Incomplete owner decisions are emitted under `withheld_decisions` with stable
 reason codes. They are not actionable and consumers must not invent a question
 or options. A prior digest may be supplied with `--previous-digest`; the next
-generation then records the superseding generation and fingerprint. A missing
-decision closes only when a newer complete GitHub security receipt establishes
-authoritative absence across all three providers. Bridge `SHIPPED` is supporting
+generation then records the superseding generation and fingerprint. When a
+question closes is described below. Bridge `SHIPPED` is supporting
 evidence only and is explicitly barred from satisfying the readback contract.
+
+## When a question ends
+
+Every security question that was ever listed, withheld or cut off by the limit of
+five stays in each following digest, listed or withheld, until one complete, fresh
+check that is newer than the last alert seen shows zero in every blocking count.
+Then it gets exactly one closing row and leaves. Nothing else closes it, and nothing
+drops it: not a missing owner, an incomplete check, a missing receipt, the limit,
+archiving, a rename, or a repository that left PortfolioTruth.
+
+This holds as long as each digest is built with the one before as
+`--previous-digest`. In detail:
+
+- A check that closes a question passes the same source and clock tests as a check
+  that asks one. Its receipt, and each of its three observations, must be later than
+  the times stored with the question.
+- A question that cannot be listed is a row in `withheld_decisions`. Questions beyond
+  the limit are there with `READBACK_STILL_OPEN`, and `truncated_decision_count`
+  still counts them.
+- Such a row carries `unsettled`: the fingerprint, source and dates its closing row
+  will report, and `newer_than`, the times a closing check must beat. A listed row
+  carries it only when an earlier digest saw an alert at a later time.
+- A listed question that is no longer listed also gets a row in
+  `superseded_decisions` with `unverified-absence`, `closure_eligible: false` and
+  `READBACK_STILL_OPEN`, `READBACK_MISSING`, `READBACK_SOURCE_MISMATCH` or
+  `READBACK_SOURCE_NOT_NEWER`. That row is history. It closes nothing.
+- A closing row must name a complete source. A question first seen without one takes
+  the next complete source as its start, and can close with the check after that.
+- The key belongs to the repository name. After a rename the new name asks its own
+  question, and the old name stays withheld because no check covers it any more.
+- If a repository is listed twice in PortfolioTruth, all its entries must be clear.
+- `SECURITY_RISK_COUNT_MISMATCH` is not a question. It reports a risk flag that
+  contradicts a complete check with zero alerts.
+- A damaged row in an edited digest keeps its question as long as it still names the
+  repository. The question then starts again at the next complete source.
+- Digests written before this rule still load. Their listed and withheld security rows
+  are carried on; a withheld row without observation times uses the time of its
+  receipt. Questions they had cut off were stored only as a number. They come back
+  when a check next sees the alert, not before.
 
 The producer-owned machine-readable shape is
 `config/portfolio-decision-digest-v2.schema.json`. Generate the rich local

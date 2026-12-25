@@ -62,7 +62,8 @@ uv run operator-os-seam-linter --identity-resolution --identity-since 2026-07-03
 Use `--identity-since` for regression-gate checks after producer fixes. It
 filters timestamped local stores only: bridge-db activity, session-costs, and
 notification-hub durable events. Untimestamped Notion snapshot rows are skipped
-in since-window mode.
+in since-window mode. bridge-db and notification-hub are retired: without
+`--bridge-db` or `--notification-db` pointing at an old copy, neither is read.
 
 ### Cursor Cloud specific instructions
 
@@ -90,6 +91,7 @@ never copy local `.env` files or tokens into a Cloud build.
 - `output/portfolio-truth-latest.json` is generated state, but it is also the current truth surface for other local workflows. Regenerate it deliberately after catalog or context changes.
 - Do not let generated reports, old dashboards, or historical registry files override the latest portfolio truth snapshot.
 - Do not read or emit secrets, `.env` values, keychains, OAuth stores, raw private transcripts, raw logs, browser profiles, or credential-bearing configs while auditing repos.
+- Proof pictures and recordings use made-up data, never a real desktop, account or portfolio.
 
 ### Review guidelines
 
