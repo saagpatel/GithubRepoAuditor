@@ -36,12 +36,15 @@ class BurndownReport:
     distinct_advisories: int
     total_repo_instances: int  # sum of affected_repo_count across entries
     repos_touched: int  # distinct repos that appear in at least one entry
+    unread_repos: tuple[str, ...] = ()  # sorted repos whose alerts were not read
 
     def to_dict(self) -> dict:
         return {
             "distinct_advisories": self.distinct_advisories,
             "total_repo_instances": self.total_repo_instances,
             "repos_touched": self.repos_touched,
+            "complete": not self.unread_repos,
+            "unread_repos": list(self.unread_repos),
             "entries": [e.to_dict() for e in self.entries],
         }
 
@@ -62,13 +65,27 @@ def _advisory_key(detail: dict) -> str | tuple:
     )
 
 
+def _was_read(repo_data: dict) -> bool:
+    """True when the repo's alert details were really read.
+
+    Older files stored a failed read as an empty list, so an empty list next to
+    unavailable counts is not taken as "no alerts".
+    """
+    details = repo_data.get("dependabot_details")
+    counts = repo_data.get("dependabot") or {}
+    return isinstance(details, list) and (
+        bool(details) or counts.get("available") is not False
+    )
+
+
 def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
     """Build a ranked burndown report from per-repo GHAS alert detail.
 
     Args:
         ghas_data: mapping of repo_name → GHAS entry dict, as produced by
                    ``fetch_ghas_alerts``.  Each entry may carry a
-                   ``dependabot_details`` list; entries without it are skipped.
+                   ``dependabot_details`` list; repos without a read list are
+                   named in ``unread_repos``.
 
     Returns:
         BurndownReport with entries ranked: critical before high,
@@ -77,12 +94,14 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
     # advisory_key → {severity_set, repos_set, representative_detail}
     groups: dict[str | tuple, dict] = {}
 
+    unread: set[str] = set()
+
     for repo_name, repo_data in ghas_data.items():
-        details = repo_data.get("dependabot_details")
-        if not isinstance(details, list):
+        if not _was_read(repo_data):
+            unread.add(repo_name)
             continue
 
-        for detail in details:
+        for detail in repo_data["dependabot_details"]:
             scope = detail.get("scope")
             severity = (detail.get("severity") or "").lower()
             first_patched = detail.get("first_patched_version")
@@ -146,16 +165,37 @@ def build_security_burndown(ghas_data: dict[str, dict]) -> BurndownReport:
         distinct_advisories=len(entries),
         total_repo_instances=total_instances,
         repos_touched=len(all_repos_touched),
+        unread_repos=tuple(sorted(unread)),
     )
+
+
+def _repos_label(repos: tuple[str, ...]) -> str:
+    """Name up to four repos, then count the rest."""
+    label = ", ".join(repos[:4])
+    return f"{label} (+{len(repos) - 4} more)" if len(repos) > 4 else label
 
 
 def render_burndown_markdown(report: BurndownReport) -> str:
     """Render the burndown report as a Markdown document.
 
     Produces a ``# Security Burndown`` heading, a summary line, and a ranked
-    table of advisories.  When the report is empty, emits a clean-bill line.
+    table of advisories.  An empty report is "clear" only when every repo was
+    read; unread repos are named first.
     """
     lines: list[str] = ["# Security Burndown", ""]
+
+    if report.unread_repos:
+        lines.append(
+            f"**Incomplete:** alerts of {len(report.unread_repos)} repo(s) could not "
+            f"be read: {_repos_label(report.unread_repos)}."
+        )
+        lines.append("")
+        if not report.entries:
+            lines.append(
+                "No fixable prod-reachable high/critical advisories "
+                "in the repos that were read."
+            )
+            return "\n".join(lines)
 
     if not report.entries:
         lines.append("No fixable prod-reachable high/critical advisories — clear.")
@@ -175,16 +215,9 @@ def render_burndown_markdown(report: BurndownReport) -> str:
         severity_label = entry.severity.upper()
         fix_version = entry.first_patched_version
 
-        if entry.affected_repo_count <= 4:
-            repos_label = ", ".join(entry.affected_repos)
-        else:
-            # Inline first 4, then note the remainder
-            shown = ", ".join(entry.affected_repos[:4])
-            extra = entry.affected_repo_count - 4
-            repos_label = f"{shown} (+{extra} more)"
-
         lines.append(
-            f"| {advisory_label} | {severity_label} | {fix_version} | {repos_label} |"
+            f"| {advisory_label} | {severity_label} | {fix_version} "
+            f"| {_repos_label(entry.affected_repos)} |"
         )
 
     return "\n".join(lines)

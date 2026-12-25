@@ -154,8 +154,8 @@ class TestFetchDependabotDetails:
         )
         assert result["repo"][0]["severity"] == "medium"
 
-    def test_http_error_expected_status_returns_empty_list_no_crash(self) -> None:
-        """403/404/410 → repo gets empty list, no exception raised."""
+    def test_http_error_expected_status_leaves_the_repo_unread(self) -> None:
+        """403/404/410 → repo is unread (None), no exception raised."""
         session = MagicMock(spec=requests.Session)
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 403
@@ -164,10 +164,10 @@ class TestFetchDependabotDetails:
         result = fetch_dependabot_details(
             [_make_audit("private")], token="tok", session=session
         )
-        assert result["private"] == []
+        assert result["private"] is None
 
-    def test_http_error_unexpected_status_returns_empty_list_no_crash(self) -> None:
-        """500 → repo gets empty list, no exception raised."""
+    def test_http_error_unexpected_status_leaves_the_repo_unread(self) -> None:
+        """500 → repo is unread (None), no exception raised."""
         session = MagicMock(spec=requests.Session)
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 500
@@ -176,16 +176,16 @@ class TestFetchDependabotDetails:
         result = fetch_dependabot_details(
             [_make_audit("flaky")], token="tok", session=session
         )
-        assert result["flaky"] == []
+        assert result["flaky"] is None
 
-    def test_generic_exception_returns_empty_list_no_crash(self) -> None:
-        """Any unexpected exception → repo gets empty list, no exception propagated."""
+    def test_generic_exception_leaves_the_repo_unread(self) -> None:
+        """Any unexpected exception → repo is unread (None), no exception propagated."""
         session = MagicMock(spec=requests.Session)
         session.get.side_effect = RuntimeError("network exploded")
         result = fetch_dependabot_details(
             [_make_audit("broken")], token="tok", session=session
         )
-        assert result["broken"] == []
+        assert result["broken"] is None
 
     def test_no_token_returns_empty_dict(self) -> None:
         result = fetch_dependabot_details([_make_audit("repo")], token=None)
@@ -212,7 +212,7 @@ class TestFetchDependabotDetails:
         audits = [_make_audit("good-repo"), _make_audit("bad-repo")]
         result = fetch_dependabot_details(audits, token="tok", session=session)
         assert result["good-repo"][0]["package"] == "pkg"
-        assert result["bad-repo"] == []
+        assert result["bad-repo"] is None
 
     def test_error_handlers_log_no_interpolated_values(self) -> None:
         """Verify the module source has no format args in the except-handler log calls."""
@@ -923,3 +923,56 @@ class TestRunSecurityBurndownMode:
             _run_security_burndown_mode(args)
         assert exc.value.code == 0
         assert not list(tmp_path.glob("security-burndown-*"))
+
+
+# ---------------------------------------------------------------------------
+# Unread repos: a failed read must never look like "no alerts"
+# ---------------------------------------------------------------------------
+
+
+class TestUnreadRepos:
+    def _redirected(self) -> dict:
+        """Collect details for a renamed repo, whose alerts URL answers 301."""
+        resp = requests.Response()
+        resp.status_code = 301
+        resp.headers["Location"] = "https://api.github.com/repositories/1/x"
+        resp._content = b"[]"
+        session = MagicMock(spec=requests.Session)
+        session.get.return_value = resp
+        return fetch_dependabot_details(
+            [_make_audit("renamed")], token="tok", session=session
+        )
+
+    def test_redirect_reaches_the_report_as_incomplete(self) -> None:
+        details = self._redirected()
+        assert details == {"renamed": None}
+        report = build_security_burndown(
+            {"renamed": {"dependabot_details": details["renamed"]}}
+        )
+        assert report.unread_repos == ("renamed",)
+        assert report.to_dict()["complete"] is False
+        md = render_burndown_markdown(report)
+        assert "Incomplete" in md and "renamed" in md
+        assert "clear" not in md
+
+    def test_only_unread_repos_still_write_a_report(self, tmp_path) -> None:
+        ghas = {"renamed": {"dependabot_details": self._redirected()["renamed"]}}
+        (tmp_path / "ghas-alerts-octocat-2026-01-01.json").write_text(
+            json.dumps(ghas), encoding="utf-8"
+        )
+        _run_security_burndown_mode(
+            SimpleNamespace(output_dir=str(tmp_path), username="octocat")
+        )
+        (written,) = tmp_path.glob("security-burndown-*.md")
+        assert "Incomplete" in written.read_text(encoding="utf-8")
+
+    def test_empty_list_beside_unavailable_counts_is_unread(self) -> None:
+        old = {"dependabot": {"available": False}, "dependabot_details": []}
+        read = {"dependabot": {"available": True}, "dependabot_details": []}
+        report = build_security_burndown({"old": old, "read": read})
+        assert report.unread_repos == ("old",)
+
+    def test_all_repos_read_and_empty_is_clear(self) -> None:
+        report = build_security_burndown({"r": {"dependabot_details": []}})
+        assert report.to_dict()["complete"] is True
+        assert "clear" in render_burndown_markdown(report)

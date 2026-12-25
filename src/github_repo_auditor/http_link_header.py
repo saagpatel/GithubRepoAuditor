@@ -6,14 +6,15 @@ def next_link_from_header(link_header: str) -> str | None:
 
     ``requests.Response.links`` remains the primary parser. This bounded,
     linear fallback accepts GitHub's standard Link shape and fails closed for
-    malformed entries.
+    malformed entries. ``<>; rel=next`` returns an empty string: there is a next
+    page, but no address for it.
     """
     for raw_entry in link_header.split(","):
         entry = raw_entry.strip()
         if not entry.startswith("<"):
             continue
         target_end = entry.find(">")
-        if target_end <= 1:
+        if target_end < 1:
             continue
         target = entry[1:target_end]
         for raw_parameter in entry[target_end + 1 :].split(";"):

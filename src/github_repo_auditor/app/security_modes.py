@@ -197,7 +197,7 @@ def run_security_burndown_mode(args: Any) -> None:
         print_info(f"{ghas_path} is not a name-keyed object — cannot build burndown.")
         raise SystemExit(1)
     has_details = any(
-        isinstance(entry.get("dependabot_details"), list)
+        "dependabot_details" in entry
         for entry in ghas_data.values()
         if isinstance(entry, dict)
     )

@@ -9,7 +9,7 @@ CodeQL-avoidance contract (enforced in every except handler):
   - No interpolated values in log calls — no owner, repo, exc, status, or
     any response-derived data.
   - Only static-string log messages (zero format args).
-  - On any error: set that repo's details to [] and continue (best-effort).
+  - On any error: set that repo's details to None (unread) and continue.
 """
 
 from __future__ import annotations
@@ -61,15 +61,16 @@ def fetch_dependabot_details(
     token: str | None = None,
     cache: object = None,
     session: requests.Session | None = None,
-) -> dict[str, list[dict]]:
+) -> dict[str, list[dict] | None]:
     """Fetch per-alert Dependabot detail for each repo, keyed by repo name.
 
     Returns {repo_name: [detail_dict, ...]} where each detail_dict has keys:
         package, ecosystem, scope, severity, ghsa_id,
         first_patched_version, manifest_path.
 
-    Errors are best-effort: any repo that fails gets an empty list; no
-    exception is propagated.  Returns {} immediately when no token is provided.
+    An empty list means the repo was read and has no open alerts.  A repo that
+    could not be read gets None, so the burndown can say so; no exception is
+    propagated.  Returns {} immediately when no token is provided.
 
     CodeQL contract: exception handlers log only static strings (zero args).
     """
@@ -77,7 +78,7 @@ def fetch_dependabot_details(
         return {}
 
     s = _make_session(token, session)
-    results: dict[str, list[dict]] = {}
+    results: dict[str, list[dict] | None] = {}
 
     for audit in audits:
         metadata = audit.get("metadata") or {}
@@ -100,10 +101,10 @@ def fetch_dependabot_details(
                 logger.debug(
                     "Dependabot detail fetch unavailable for a repo (best-effort)"
                 )
-            results[repo_name] = []
+            results[repo_name] = None
         except Exception:
             # Static message only — no interpolated values (CodeQL contract)
             logger.debug("Dependabot detail fetch failed for a repo (best-effort)")
-            results[repo_name] = []
+            results[repo_name] = None
 
     return results

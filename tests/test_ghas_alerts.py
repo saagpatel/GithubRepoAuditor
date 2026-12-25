@@ -296,6 +296,20 @@ class TestPageLinks:
         assert dep["available"] is False
         assert len(calls) == 2
 
+    @pytest.mark.parametrize("link", ['<>; rel="next"', "<>; Rel=Next"])
+    def test_a_next_link_without_an_address_is_not_the_last_page(
+        self, link: str
+    ) -> None:
+        resp = requests.Response()
+        resp.status_code = 200
+        resp.headers["Link"] = link
+        resp._content = b"[]"
+        session = MagicMock(spec=requests.Session)
+        session.get.return_value = resp
+        data = fetch_ghas_alerts([_make_audit("r")], token="tok", session=session)
+        assert data["r"]["dependabot"]["available"] is False
+        assert session.get.call_count == 3  # one request for each alert category
+
 
 # ---------------------------------------------------------------------------
 # Cache hit path

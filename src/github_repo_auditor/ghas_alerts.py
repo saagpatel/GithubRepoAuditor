@@ -107,11 +107,13 @@ def _paginate(
         results.extend(page)
 
         # Parse Link header for rel="next"
-        next_url = resp.links.get("next", {}).get("url") or next_link_from_header(
-            resp.headers.get("Link", "")
-        )
-        if not next_url:
+        if "next" in resp.links:
+            next_url = resp.links["next"].get("url") or ""
+        else:
+            next_url = next_link_from_header(resp.headers.get("Link", ""))
+        if next_url is None:
             return results
+        # An empty target is a next page nobody can find, not the last page.
         marker = _page_marker(next_url)
 
 

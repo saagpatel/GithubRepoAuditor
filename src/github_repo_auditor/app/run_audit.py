@@ -1344,7 +1344,7 @@ def _write_report_outputs(
             cache=cache,
         )
         for repo_name in ghas_data:
-            ghas_data[repo_name]["dependabot_details"] = dep_details.get(repo_name, [])
+            ghas_data[repo_name]["dependabot_details"] = dep_details.get(repo_name)
         print_info(format_ghas_summary(ghas_data))
         if ghas_data:
             ghas_path = (
