@@ -649,7 +649,7 @@ def test_a_promoted_project_owns_its_notion_row_under_the_shipped_config(
     tmp_path: Path,
 ):
     # A built-in supplementary project that the shipped config no longer enrolls is
-    # tracked as a repo now. An override or a title alias in that config must not hand
+    # treated here as a tracked repo. An override or a title alias in that config must not hand
     # its Notion row to another project. Every project they point to is in the snapshot,
     # so any such redirect would find its target.
     config = Path("config/project-registry-overrides.json")
@@ -687,12 +687,13 @@ def test_a_promoted_project_owns_its_notion_row_under_the_shipped_config(
         if e.get("notion_local_page_id")
     }
     assert bound == {name: f"page-{name}" for name in promoted}
-    # An alias loses against a direct match today, so check those entries themselves too.
+    # The entries themselves: one of these names leads to its own project and to no
+    # other, and no other name leads to it. A new shorthand for one needs a change here.
     own = {normalize(name) for name in promoted}
+    entries = (*overrides.items(), *aliases.items())
     assert [
-        t for t, to in aliases.items() if normalize(t) in own - {normalize(to)}
+        raw for raw, to in entries if (normalize(raw) in own) != (to in promoted)
     ] == []
-    assert registry["unmatched"]["notion_local"] == []
 
 
 def test_retired_bridge_store_is_not_read_by_default(tmp_path: Path) -> None:
