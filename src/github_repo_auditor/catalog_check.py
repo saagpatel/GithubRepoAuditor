@@ -9,9 +9,10 @@ auditor's loader made of it. One that the loader changed or dropped is a problem
 apart from letter case and outer spaces.
 
 No repository key, alias, group key or group path may hold the name of one of the
-owner's repositories that is not public. Letter case does not matter, and ``-``,
-``_`` and spaces are equal. Free text such as a purpose, and comments, are not
-searched for names.
+owner's repositories that is not public. The words of that name, which are its runs
+of letters and digits, must not follow each other there, whatever stands between or
+around them. A name whose words are written together is not found. Free text such as
+a purpose or a group label, and comments, are not searched for names.
 
 The project list counts only when it is proven to be whole: ``gh`` must be signed
 in as the owner, a personal account, and the numbers of public and private
@@ -58,7 +59,7 @@ MAX_CATALOG_BYTES = 1_000_000
 REPO_LIMIT = 1000
 GH_TIMEOUT_SECONDS = 120
 VISIBILITIES = {"PUBLIC", "PRIVATE", "INTERNAL"}
-REPO_NAME = re.compile(r"[A-Za-z0-9._-]+")
+REPO_NAME = re.compile(r"[._-]*[A-Za-z0-9][A-Za-z0-9._-]*")
 
 GITHUB_HOST = "github.com"
 ROOT_FIELDS = {"defaults", "groups", "repos"}
@@ -210,11 +211,12 @@ def _is_text(node: yaml.Node | None) -> bool:
 
 def _is_kept(node: yaml.Node, fields: dict[str, Any], name: str) -> bool:
     """Tell whether the loader made of a written value just what it says."""
-    return (
-        isinstance(node, yaml.ScalarNode)
-        and name in fields
-        and node.value.strip().lower() == str(fields[name]).strip().lower()
-    )
+    if not isinstance(node, yaml.ScalarNode) or name not in fields:
+        return False
+    written = node.value.strip().lower()
+    if isinstance(fields[name], bool) and node.tag.endswith(":bool"):
+        return yaml.SafeLoader.bool_values[written] is fields[name]
+    return written == str(fields[name]).strip().lower()
 
 
 def _read_entries(
@@ -254,7 +256,7 @@ def _read_entries(
             elif field not in own or field in LOADER_FIELDS:
                 faults.append("a field the auditor does not know")
             elif not _is_kept(content, own, field):
-                faults.append(f"a {field} the auditor does not keep as written")
+                faults.append(f"a value of {field} the auditor does not keep")
         entries.append(
             WrittenEntry(
                 key,
@@ -320,23 +322,29 @@ def _claims(entry: WrittenEntry) -> set[str]:
     return keys | {key.rsplit("/", 1)[-1] for key in keys}
 
 
-def _fold(name: str) -> str:
-    """Make spellings equal that differ in letter case or in ``-``, ``_``, space."""
-    lowered = name.strip().lower()
-    return re.sub(r"[-_\s]+", "-", lowered).strip("-") or lowered
+def _words(text: str) -> str:
+    """Return the runs of letters and digits, in lower case, with one space between."""
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
-def _mentions(entry: WrittenEntry, owner: str, public: set[str]) -> set[str]:
-    """Return every part of a key, alias or path that could be a hidden name."""
-    found: set[str] = set()
+def _names_hidden(
+    entry: WrittenEntry, owner: str, public: set[str], hidden: set[str]
+) -> bool:
+    """Tell whether the words of a hidden name follow each other in a written name.
+
+    A path part that is a public name counts as that public repository.
+    """
+    clear = {_words(name) for name in public} - hidden
     for name in entry.names:
         text = name.strip().lower().removeprefix(f"{owner.lower()}/")
-        parts = re.split(r"[^a-z0-9._\-\s]+", text) + REPO_NAME.findall(text)
-        for part in parts:
-            part = part.strip().removesuffix(".git")
-            if part not in public:
-                found.add(_fold(part))
-    return found
+        parts = [
+            "|" if part.strip() in public or _words(part) in clear else _words(part)
+            for part in re.split(r"[/\\]", text)
+        ]
+        line = f" {' '.join(filter(None, parts))} "
+        if any(f" {words} " in line for words in hidden):
+            return True
+    return False
 
 
 def check_catalog(
@@ -360,8 +368,8 @@ def check_catalog(
 
     everything = [*written.repos, *written.groups]
     public = {r["name"].lower() for r in repos if r["visibility"] == "PUBLIC"}
-    hidden = {_fold(r["name"]) for r in repos if r["visibility"] != "PUBLIC"}
-    leaks = sum(1 for entry in everything if _mentions(entry, owner, public) & hidden)
+    hidden = {_words(r["name"]) for r in repos if r["visibility"] != "PUBLIC"}
+    leaks = sum(_names_hidden(entry, owner, public, hidden) for entry in everything)
     if leaks:
         problems.append(f"{leaks} entries name a repository that is not public")
     foreign = sum(1 for entry in everything if not "".join(entry.names).isascii())

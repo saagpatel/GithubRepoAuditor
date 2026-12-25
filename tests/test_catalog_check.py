@@ -229,6 +229,12 @@ def test_a_catalog_problem_exits_1(check, text: str, line: str):
         MAIN + "  Tools/Secret_Thing:\n" + MORE,
         MAIN + "  Secret Thing:\n" + MORE,
         MAIN + "  secret-thing old:\n" + MORE,
+        MAIN + "  Secret Thing old:\n" + MORE,
+        MAIN + "  My Secret Thing:\n" + MORE,
+        MAIN + "groups:\n  g:\n    path_prefixes: [A/Secret Thing backup]\n",
+        MAIN + "  secret.thing:\n" + MORE,
+        MAIN + "  Tools/secret/thing:\n" + MORE,
+        MAIN + "  secret//-- thing:\n" + MORE,
         MAIN + "groups:\n  g:\n    path_prefixes: ['A/secret - thing/b']\n",
     ],
 )
@@ -280,7 +286,7 @@ def test_a_wrong_value_is_not_hidden_by_the_default(check, field: str, value: st
     code, out = check(base.replace("  beta:\n", f"  beta:\n    {field}: {value}\n"))
     assert code == 1
     assert (
-        f"catalog-check: invalid: beta has a {field} the auditor does not keep as written\n"
+        f"catalog-check: invalid: beta has a value of {field} the auditor does not keep\n"
         in out
     )
     for rest in (
@@ -364,6 +370,8 @@ def test_every_field_of_the_loader_is_compared(check, place: str, field: str):
         assert check(with_field(place, field, good)) == check()
     # YAML reads the first as 16, the second as false and the third as nothing.
     for value in ("0x10", "off", "~", "{a: b}", "[[a]]"):
+        if (field, value) == ("automation_eligible", "off"):
+            continue  # the loader reads it as false, which is right
         code, out = check(with_field(place, field, value))
         assert code == 1
         assert {
@@ -393,6 +401,13 @@ def test_a_value_the_loader_drops_is_a_problem(check, field: str, value: str):
     code, out = check(with_field("repos", field, value))
     assert code == 1
     assert "catalog-check: invalid: beta has a" in out
+
+
+def test_a_yes_or_no_the_loader_understands_is_no_problem(check):
+    for value in ("yes", "On", "no", "off", "TRUE", "false"):
+        assert check(with_field("repos", "automation_eligible", value))[0] == 0
+    for value in ("'yes'", "1", "''"):
+        assert check(with_field("repos", "automation_eligible", value))[0] == 1
 
 
 def test_an_alias_the_loader_drops_is_a_problem(check):
@@ -441,6 +456,29 @@ def test_a_public_name_may_look_like_a_hidden_one(check):
     rows = [REPOS[0], row("be_ta"), *REPOS[2:], row("be-ta", "PRIVATE")]
     assert check(MAIN.replace("  beta:", "  Tools/be_ta:"), rows)[0] == 0
     assert LEAK in check(MAIN.replace("  beta:", "  Tools/be ta:"), rows)[1]
+
+
+def test_a_hidden_name_of_one_word_matches_whole_words_only(check):
+    rows = [*REPOS, row("pod", "PRIVATE")]
+    for name in ("podium", "mypod", "pod2", "Tools/pods"):
+        assert check(MAIN + f"  {name}:\n" + MORE, rows)[0] == 0
+    for name in ("Pod", "my-pod", "pod_2", "x/pod/y"):
+        code, out = check(MAIN + f"  {name}:\n" + MORE, rows)
+        assert code == 1
+        assert LEAK in out
+
+
+def test_a_public_name_may_hold_the_words_of_a_hidden_one(check):
+    rows = [REPOS[0], row("my-pod"), *REPOS[2:], row("pod", "PRIVATE")]
+    for name in ("my-pod", "o/my-pod", "Tools/my-pod"):
+        assert check(MAIN.replace("  beta:", f"  {name}:"), rows)[0] == 0
+    text = MAIN.replace("  beta:", "  Tools/my-pod:\n    aliases: [My Pod]")
+    assert check(text, rows)[0] == 0
+    assert LEAK in check(text.replace("My Pod", "My Pod two"), rows)[1]
+
+
+def test_words_written_together_are_a_known_limit(check):
+    assert check(MAIN + "  SecretThings:\n" + MORE)[0] == 0
 
 
 @pytest.mark.parametrize("host", ["", "github.com", "GitHub.com"])
@@ -641,6 +679,7 @@ def test_an_unexpected_stop_prints_no_traceback(check, monkeypatch, error):
         [REPOS[0], {"name": "beta"}],
         [REPOS[0], row(" ")],
         [REPOS[0], row("beta ")],
+        [*REPOS, row("-", "PRIVATE")],
         [REPOS[0], row("beta\nsecret-thing")],
         [REPOS[0], row("bеta")],
         [REPOS[0], row("beta", "")],
@@ -774,9 +813,53 @@ def test_a_gh_program_that_misbehaves_exits_2(
     assert expected in out
 
 
-@pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
+COMMAND = "run --quiet --locked python -m github_repo_auditor.catalog_check"
+
+
+@pytest.fixture
+def make(tmp_path: Path):
+    """Run the real target with a fake uv; return the output and uv's arguments."""
+    if shutil.which("make") is None:
+        pytest.skip("needs make")
+    got = tmp_path / "got"
+    program(
+        tmp_path / "tools",
+        "uv",
+        'case " $* " in *" --quiet "*) ;; *) echo "Building in $PWD" >&2 ;; esac\n'
+        f"printf '%s\\n' \"$@\" > '{got}'\n"
+        "echo 'catalog-check: got it'; exit 2\n",
+    )
+
+    def _make(*after: str, **before: str) -> tuple[str, list[str]]:
+        got.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["make", "catalog-check", *after],
+            cwd=ROOT,
+            env={"PATH": f"{tmp_path / 'tools'}:{os.environ['PATH']}", **before},
+            capture_output=True,
+            text=True,
+        )
+        printed = result.stdout + result.stderr
+        assert result.returncode == 2
+        assert "secret-thing" not in printed and str(ROOT) not in printed
+        return printed, got.read_text().splitlines() if got.exists() else []
+
+    return _make
+
+
+def test_plain_make_checks_the_tracked_catalog(make, monkeypatch, capsys):
+    printed, arguments = make()
+    assert "catalog-check: got it" in printed
+    assert arguments == COMMAND.split()
+    read: list[Path] = []
+    monkeypatch.setattr(catalog_check, "fetch_whole_repo_list", lambda owner: REPOS)
+    monkeypatch.setattr(catalog_check, "read_catalog", read.append)
+    assert main([]) == 2
+    assert read == [Path("config/portfolio-catalog.yaml")]
+
+
 @pytest.mark.parametrize(
-    "path",
+    "value",
     [
         "/x/secret-thing/c.yaml",
         "/x/(secret-thing)/c.yaml",
@@ -785,34 +868,20 @@ def test_a_gh_program_that_misbehaves_exits_2(
         "/x/'secret-thing",
         "/x/secret-thing two  spaces/`c`.yaml",
         "-secret-thing",
+        "/x/$name/secret-thing",
+        "/x/$(name)/secret-thing",
+        "/x/$$/secret-thing",
+        "/x/$(secret-thing",
+        "",
     ],
 )
-def test_make_prints_no_path_and_passes_it_whole(tmp_path: Path, path: str):
-    tools = tmp_path / "tools"
-    got = tmp_path / "got"
-    program(
-        tools,
-        "uv",
-        'case " $* " in *" --quiet "*) ;; *) echo "Building in $PWD" >&2 ;; esac\n'
-        f"for last; do :; done; printf %s \"$last\" > '{got}'\n"
-        "echo 'catalog-check: got it'; exit 2\n",
-    )
-
-    def make(argument: str) -> str:
-        result = subprocess.run(
-            ["make", "catalog-check", argument],
-            cwd=ROOT,
-            env={"PATH": f"{tools}:{os.environ['PATH']}"},
-            capture_output=True,
-            text=True,
-        )
-        printed = result.stdout + result.stderr
-        assert result.returncode == 2
-        assert "secret-thing" not in printed and str(ROOT) not in printed
-        return printed
-
-    assert "catalog-check: got it" in make(f"CATALOG={path}")
-    assert got.read_text() == f"--catalog={path}"
-    got.unlink()
-    assert "catalog-check: cannot check: use CATALOG= or OWNER=" in make(f"ARGS={path}")
-    assert not got.exists()
+def test_make_takes_a_value_only_from_the_environment(make, value: str):
+    printed, arguments = make(CATALOG=value, OWNER=value)
+    assert "catalog-check: got it" in printed
+    assert arguments == [*COMMAND.split(), f"--owner={value}", f"--catalog={value}"]
+    for name in ("CATALOG", "OWNER", "ARGS", "catalog"):
+        printed, arguments = make(f"{name}={value}")
+        assert arguments == []
+        if "$(secret-thing" not in value:
+            assert "catalog-check: cannot check: write CATALOG=" in printed
+    assert make(ARGS="secret-thing")[1] == []

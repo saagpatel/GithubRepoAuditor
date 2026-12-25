@@ -362,11 +362,13 @@ for the focused fixture check and broader suites with their required extras.
 `make catalog-check` compares `config/portfolio-catalog.yaml` with your live GitHub
 repositories. Every public repository that is not archived needs exactly one complete
 entry. No repository key, alias, group key or group path may name one of your
-repositories that is not public. Letter case does not matter there, and `-`, `_` and
-spaces are equal. The output names public repositories only and counts the rest.
+repositories that is not public. Names are compared word by word: `my-tool`, `My_Tool`
+and `Old my tool` all name `my-tool`. The output names public repositories only and
+counts the rest.
 
-The check knows only the owner's own repositories. It does not search free text, such
-as a purpose, or comments for names. It refuses YAML anchors, aliases and explicit tags.
+The check knows only the owner's own repositories. It does not find a name whose words
+are written together, such as `MyTool`. It does not search free text, such as a purpose
+or a group label, or comments. It refuses YAML anchors, aliases and explicit tags.
 
 The check needs `gh` signed in to github.com as the owner, with the `read:user` or
 `user` scope. Without it GitHub does not report how many private repositories there
@@ -374,8 +376,9 @@ are, and the answer is `cannot check`. `gh auth refresh --scopes read:user` adds
 scope. It does not help when `GH_TOKEN` or `GITHUB_TOKEN` is set, because `gh` then
 uses that token. If `GH_HOST` names another host, the answer is `cannot check`.
 
-For another catalog add `CATALOG="PATH"`. For another personal account, sign in as that
-account and add `OWNER=NAME`. The target takes no `ARGS`.
+For another catalog run `CATALOG="PATH" make catalog-check`. For another personal
+account, sign in as that account and run `OWNER=NAME make catalog-check`. If one of the
+two is already set in your environment, it is used. Variables after `make` are refused.
 
 Read the last line that starts with `catalog-check:`. It says `ok`, `FAIL` or
 `cannot check`.

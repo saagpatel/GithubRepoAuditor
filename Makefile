@@ -7,8 +7,6 @@ SOURCE_ENV := PYTHONPATH=src
 CLI := $(SOURCE_ENV) uv run python -m github_repo_auditor.cli
 USERNAME ?= saagpatel
 ARGS ?=
-CATALOG ?= config/portfolio-catalog.yaml
-OWNER ?= saagpatel
 
 # Setup hints are checked before any tools run. Checks do not regenerate outputs.
 require-tools:
@@ -64,14 +62,12 @@ workbook-signoff:
 	$(SOURCE_ENV) $(PYTHON) -m github_repo_auditor.workbook_gate --record-signoff $(ARGS)
 
 # Read the last line that starts with catalog-check:. Make reports any failure as exit 2.
-# CATALOG=PATH and OWNER=NAME reach the shell only as quoted variables, the recipe is
-# silent and uv is quiet, because a path can hold a private name.
-catalog-check: export CATALOG := $(value CATALOG)
-catalog-check: export OWNER := $(value OWNER)
-catalog-check: export ARGS := $(value ARGS)
+# Another catalog or owner comes from the environment: CATALOG=PATH make catalog-check.
+# After "make", a value would be expanded by make, so any variable there is refused.
+# The recipe is silent and uv is quiet, because a path can hold a private name.
 catalog-check:
-	@if [ -n "$$ARGS" ]; then echo "catalog-check: cannot check: use CATALOG= or OWNER=, not ARGS"; exit 2; fi
-	@$(SOURCE_ENV) uv run --quiet --locked python -m github_repo_auditor.catalog_check --owner="$$OWNER" --catalog="$$CATALOG"
+	@if [ -n "$(if $(MAKEOVERRIDES),x)$$ARGS" ]; then echo "catalog-check: cannot check: write CATALOG= or OWNER= before make and nothing after the target"; exit 2; fi
+	@$(SOURCE_ENV) uv run --quiet --locked python -m github_repo_auditor.catalog_check $${OWNER+"--owner=$$OWNER"} $${CATALOG+"--catalog=$$CATALOG"}
 
 test:
 	$(SOURCE_ENV) $(PYTHON) -m pytest tests/ -v
