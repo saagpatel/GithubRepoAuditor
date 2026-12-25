@@ -1,10 +1,44 @@
 from __future__ import annotations
 
+import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 import github_repo_auditor.portfolio_truth_publish as publish_mod
+
+
+def test_directory_handles_close_if_later_lock_fails(tmp_path, monkeypatch):
+    directories = [tmp_path / name for name in ("a", "b")]
+    for directory in directories:
+        directory.mkdir()
+    opened = []
+    original_open = publish_mod._open_publication_directory
+    original_flock = publish_mod.fcntl.flock
+
+    @contextmanager
+    def observe_open(path):
+        with original_open(path) as descriptor:
+            opened.append(descriptor)
+            yield descriptor
+
+    def fail_second_lock(descriptor, operation):
+        if operation == publish_mod.fcntl.LOCK_EX and len(opened) == 2:
+            raise OSError("simulated lock failure")
+        return original_flock(descriptor, operation)
+
+    monkeypatch.setattr(publish_mod, "_open_publication_directory", observe_open)
+    monkeypatch.setattr(publish_mod.fcntl, "flock", fail_second_lock)
+    with pytest.raises(OSError, match="simulated lock failure"):
+        with publish_mod._publication_directories(
+            directories, recovery_directory=directories[0]
+        ):
+            pytest.fail("both locks should not be acquired")
+    assert len(opened) == 2
+    for descriptor in opened:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
 
 
 @pytest.mark.parametrize("replaced_count", [1, 2, 3, 4, 5])

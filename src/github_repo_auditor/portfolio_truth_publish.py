@@ -284,10 +284,80 @@ def _verify_prior_security_evidence_current(
 
 
 @contextmanager
-def _portfolio_truth_publication_lock(latest_path: Path) -> Iterator[None]:
+def _open_publication_directory(path: Path) -> Iterator[int]:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _publication_directories(
+    paths: Iterable[Path], *, recovery_directory: Path
+) -> Iterator[None]:
+    """Lock every target directory before checking for desktop transactions."""
+    from github_repo_auditor.desktop_output import PENDING_DESKTOP_PREFIX
+
+    directories = sorted({path.resolve(strict=True) for path in paths}, key=os.fspath)
+    identities = set()
+    locked = []
+
+    @contextmanager
+    def lock_next_directory(index: int) -> Iterator[None]:
+        if index == len(directories):
+            yield
+            return
+        path = directories[index]
+        with _open_publication_directory(path) as descriptor:
+            info = os.fstat(descriptor)
+            identity = (info.st_dev, info.st_ino)
+            if identity in identities:
+                with lock_next_directory(index + 1):
+                    yield
+                return
+            identities.add(identity)
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                locked.append((path, descriptor, identity))
+                with lock_next_directory(index + 1):
+                    yield
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+    with lock_next_directory(0):
+        # Scan only after acquiring all locks, in the same order used by
+        # desktop publication. Recovery is a write and needs the same guard.
+        recovery_directory = recovery_directory.resolve(strict=True)
+        for path, descriptor, identity in locked:
+            named = path.stat()
+            if (named.st_dev, named.st_ino) != identity:
+                raise PortfolioTruthPublishError("Publication directory changed.")
+            names = set(os.listdir(descriptor))
+            if any(name.startswith(PENDING_DESKTOP_PREFIX) for name in names):
+                raise PortfolioTruthPublishError(
+                    "An unresolved desktop publication requires manual reconciliation."
+                )
+            if path != recovery_directory and _PUBLISH_JOURNAL_NAME in names:
+                raise PortfolioTruthPublishError(
+                    "An unresolved publication in another directory requires reconciliation."
+                )
+        yield
+
+
+@contextmanager
+def _portfolio_truth_publication_lock(
+    latest_path: Path, *, target_directories: Iterable[Path] = ()
+) -> Iterator[None]:
     """Serialize complete truth builds and replacement across local publishers."""
     lock_path = latest_path.with_name(f".{latest_path.name}.lock")
-    with _PORTFOLIO_TRUTH_IN_PROCESS_LOCK:
+    with (
+        _PORTFOLIO_TRUTH_IN_PROCESS_LOCK,
+        _publication_directories(
+            (latest_path.parent, *target_directories),
+            recovery_directory=latest_path.parent,
+        ),
+    ):
         try:
             descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as exc:
@@ -585,7 +655,10 @@ def publish_portfolio_truth(
         portfolio_report_output=portfolio_report_output,
     )
     latest_path = truth_latest_path(output_dir)
-    with _portfolio_truth_publication_lock(latest_path):
+    with _portfolio_truth_publication_lock(
+        latest_path,
+        target_directories=(registry_output.parent, portfolio_report_output.parent),
+    ):
         return _publish_portfolio_truth_locked(
             workspace_root=workspace_root,
             output_dir=output_dir,
