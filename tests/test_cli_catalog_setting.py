@@ -62,7 +62,10 @@ def test_a_named_catalog_that_is_no_file_stops_the_run(
     )
 
 
-@pytest.mark.parametrize("text", ["catalog: [unclosed", "- a list", "catalog: 5\n"])
+@pytest.mark.parametrize(
+    "text",
+    ["catalog: [unclosed", "- a list", "catalog: 5\n", "catalog:\n", "catalog: ' '\n"],
+)
 def test_a_config_file_that_cannot_be_used_stops_the_run(
     folder: Path, monkeypatch, capsys, text: str
 ) -> None:
@@ -71,7 +74,7 @@ def test_a_config_file_that_cannot_be_used_stops_the_run(
         _run(monkeypatch, folder)
     assert stopped.value.code == 2
     assert "config file" in capsys.readouterr().err
-    if not text.startswith("catalog: 5"):
+    if text.startswith(("catalog: [", "-")):
         assert _run(monkeypatch, folder, "--catalog", LOCAL) == [Path(LOCAL)]
 
 
@@ -88,7 +91,63 @@ def test_a_config_path_with_a_typo_stops_the_run(
     with pytest.raises(SystemExit) as stopped:
         _run(monkeypatch, folder, "--config", "typo.yaml")
     assert stopped.value.code == 2
-    assert "--config is not a file" in capsys.readouterr().err
+    assert "the config file is not a file" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "text", ["", "repos: [", "repos: {}\n", "- a\n", "repos:\n  a: 1\n"]
+)
+def test_a_named_catalog_with_errors_stops_the_run(
+    folder: Path, monkeypatch, capsys, text: str
+) -> None:
+    (folder / LOCAL).write_text(text)
+    with pytest.raises(SystemExit) as stopped:
+        _run(monkeypatch, folder)
+    assert stopped.value.code == 2
+    assert "has errors or no repositories" in capsys.readouterr().err
+
+
+def test_a_broken_link_as_config_file_stops_the_run(
+    folder: Path, monkeypatch, capsys
+) -> None:
+    (folder / "audit-config.yaml").unlink()
+    (folder / "audit-config.yaml").symlink_to("gone.yaml")
+    with pytest.raises(SystemExit) as stopped:
+        _run(monkeypatch, folder)
+    assert stopped.value.code == 2
+    assert "the config file is not a file" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("usable", [True, False])
+def test_doctor_beside_an_action_runs_only_the_diagnosis_if_the_catalog_is_unusable(
+    folder: Path, monkeypatch, capsys, usable: bool
+) -> None:
+    if not usable:
+        (folder / LOCAL).unlink()
+    ran: list[str] = []
+    monkeypatch.setattr(cli, "_run_doctor_mode", lambda *_: ran.append("doctor"))
+    monkeypatch.setattr(
+        cli, "run_automation_proposals_mode", lambda *_: ran.append("proposals")
+    )
+    _run(monkeypatch, folder, "--doctor", "--execute-proposals", "--apply")
+    assert ran == (["proposals"] if usable else ["doctor"])
+    named = "the catalog named in the config file is not a file"
+    assert (named in "".join(capsys.readouterr())) is not usable
+
+
+def test_a_default_run_checks_the_setting_before_preflight(
+    folder: Path, monkeypatch, capsys
+) -> None:
+    (folder / "audit-config.yaml").write_text("catalog:\n")
+    with pytest.raises(SystemExit) as stopped:
+        _run(monkeypatch, folder, "--preflight-mode", "auto")
+    assert stopped.value.code == 2
+    assert "is not a file" in capsys.readouterr().err
+
+
+def test_docker_builds_leave_the_local_files_out() -> None:
+    lines = (Path(__file__).parents[1] / ".dockerignore").read_text().splitlines()
+    assert {"audit-config.yaml", "config/*.local.*"} <= set(lines)
 
 
 def test_reports_read_the_named_catalog(folder: Path, monkeypatch) -> None:

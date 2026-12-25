@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from github_repo_auditor.cli_mode_validation import validate_cli_mode_args
-from github_repo_auditor.cli_output import print_info
+from github_repo_auditor.cli_output import print_info, print_warning
 from github_repo_auditor.app.run_audit import (
     _run_main_audit_cycle,
     _run_watch_mode,
@@ -2135,6 +2135,37 @@ def _run_pr_head_evidence_mode(args) -> None:
 
 
 # ── Main entry point ──────────────────────────────────────────────────
+def _use_named_catalog(args: argparse.Namespace, inspection) -> str:
+    """Use the catalog that the config file names, or say why that is not possible.
+
+    Going on without it would describe repositories from the wrong catalog, or as
+    undeclared, and could write to the public one.
+    """
+    from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
+
+    path = Path(args.config or "audit-config.yaml")
+    if not path.is_file() and (args.config or os.path.lexists(path)):
+        return "the config file is not a file"
+    if getattr(inspection, "errors", None):
+        return (
+            "the config file cannot be read; fix it, or pass --catalog "
+            "(a run with preflight needs a readable config file anyway)"
+        )
+    if "catalog" not in inspection.data:
+        return ""
+    named = inspection.data["catalog"]
+    if isinstance(named, str) and named.strip():
+        args.catalog = Path(named).expanduser()
+        if args.catalog.is_file():
+            loaded = load_portfolio_catalog(args.catalog)
+            if loaded["errors"] or not loaded["repos"]:
+                return (
+                    "the catalog named in the config file has errors or no repositories"
+                )
+            return ""
+    return "the catalog named in the config file is not a file"
+
+
 def main() -> None:
     raw_argv = sys.argv[1:]
 
@@ -2203,18 +2234,9 @@ def main() -> None:
     catalog_given = getattr(args, "catalog", None) is not None
     if config_inspection.data:
         merge_config_with_args(args, config_inspection.data)
-    if not catalog_given and not getattr(args, "doctor", False):
-        # Without the catalog the config file names, repositories would be described from
-        # the wrong one, or as undeclared. `--doctor` still runs.
-        if args.config and not Path(args.config).is_file():
-            parser.error("the file given with --config is not a file")
-        if getattr(config_inspection, "errors", None):
-            parser.error("the config file cannot be read; fix it or pass --catalog")
-        named = getattr(args, "catalog", None)
-        if named is not None:
-            args.catalog = Path(str(named)).expanduser()
-            if not isinstance(named, str) or not args.catalog.is_file():
-                parser.error("the catalog named in the config file is not a file")
+    problem = "" if catalog_given else _use_named_catalog(args, config_inspection)
+    if problem and not getattr(args, "doctor", False):
+        parser.error(problem)
     setattr(args, "_preflight_summary", {})
     if not getattr(args, "approval_reviewer", None):
         args.approval_reviewer = default_approval_reviewer()
@@ -2233,6 +2255,12 @@ def main() -> None:
     mode_state = validate_cli_mode_args(args, parser.error)
     portfolio_truth_mode = mode_state.portfolio_truth_mode
     portfolio_context_recovery_mode = mode_state.portfolio_context_recovery_mode
+
+    if problem:
+        # Only the diagnosis may go on, also beside a flag that would run another mode.
+        print_warning(problem)
+        _run_doctor_mode(args, config_inspection)
+        return
 
     if getattr(args, "reset_prefs", False):
         from github_repo_auditor.operator_prefs import prefs_path, reset_prefs

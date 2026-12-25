@@ -15,3 +15,6 @@ docs
 web
 node_modules
 *.md
+# Local settings and catalogs can name private repositories
+audit-config.yaml
+config/*.local.*
