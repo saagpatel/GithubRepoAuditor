@@ -121,11 +121,12 @@ def test_ranking_ignores_unavailable_cached_counts():
     assert "100 critical" not in summary
 
 
-def test_old_cache_namespace_is_not_reused():
+@pytest.mark.parametrize("contract", [{}, {"__count_contract": "2"}])
+def test_old_cache_namespace_is_not_reused(contract):
     cache = ResponseCache()
     cache.put(
         "ghas-alerts-owner/repo",
-        {"__source": "ghas-alerts"},
+        {"__source": "ghas-alerts", **contract},
         json.dumps({"dependabot": {"critical": 99, "available": True}}),
     )
     session = session_for(*(response(200, []) for _ in range(3)))

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 import requests
 
 from github_repo_auditor.ghas_alerts import (
@@ -33,7 +34,7 @@ def _mock_session_get(responses: dict[str, object]) -> MagicMock:
     """Return a mock session whose .get() dispatches by URL prefix."""
     session = MagicMock(spec=requests.Session)
 
-    def _get(url: str, params=None, timeout=None):
+    def _get(url: str, params=None, timeout=None, allow_redirects=True):
         for key, body in responses.items():
             if key in url:
                 resp = MagicMock(spec=requests.Response)
@@ -182,17 +183,17 @@ class TestPagination:
 
         call_count = {"n": 0}
 
-        # Use a non-path token ("page2token") in the next URL so it won't
-        # accidentally match "dependabot" again on the second call.
-        page2_url = "https://api.github.com/repos/octocat/paged-repo/dependabot/alerts?cursor=page2token"
+        page2_url = (
+            "https://api.github.com/repositories/42/dependabot/alerts?after=page2token"
+        )
 
-        def _get(url: str, params=None, timeout=None):
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
             resp = MagicMock(spec=requests.Response)
             resp.status_code = 200
             resp.raise_for_status = MagicMock()
             call_count["n"] += 1
 
-            if "page2token" in url:
+            if (params or {}).get("after") == "page2token":
                 # Second page of dependabot alerts (followed from Link header)
                 resp.json.return_value = page2_alerts
                 resp.links = {}
@@ -219,6 +220,159 @@ class TestPagination:
         dep = result["paged-repo"]["dependabot"]
         assert dep["critical"] == 3
         assert dep["high"] == 2
+
+
+class TestPageLinks:
+    """A next link supplies the page position and nothing else."""
+
+    URL = "https://api.github.com/repos/octocat/one-repo/dependabot/alerts"
+
+    def _read(
+        self, *next_urls: str, statuses: tuple[int, ...] = ()
+    ) -> tuple[dict, list[tuple[str, dict]]]:
+        """Serve one high alert per page; page N points at the Nth link."""
+        calls: list[tuple[str, dict]] = []
+
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
+            resp = MagicMock(spec=requests.Response)
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.headers = {}
+            resp.links = {}
+            resp.json.return_value = []
+            if "dependabot" in url:
+                assert allow_redirects is False
+                calls.append((url, dict(params or {})))
+                n = len(calls)
+                resp.json.return_value = [{"security_advisory": {"severity": "high"}}]
+                if n <= len(statuses):
+                    resp.status_code = statuses[n - 1]
+                if n <= len(next_urls):
+                    resp.links = {"next": {"url": next_urls[n - 1]}}
+            return resp
+
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = _get
+        result = fetch_ghas_alerts(
+            [_make_audit("one-repo")], token="tok", session=session
+        )
+        return result["one-repo"]["dependabot"], calls
+
+    def test_pages_are_read_at_the_original_address_with_the_original_filters(
+        self,
+    ) -> None:
+        dep, calls = self._read(
+            "https://api.github.com/repositories/42/dependabot/alerts?after=a",
+            "https://example.com/repos/other/repo/code-scanning/alerts?state=closed&per_page=1&after=b#x",
+        )
+        filters = {"state": "open", "per_page": "100"}
+        assert calls == [
+            (self.URL, filters),
+            (self.URL, {**filters, "after": "a"}),
+            (self.URL, {**filters, "after": "b"}),
+        ]
+        assert dep["available"] is True
+        assert dep["high"] == 3
+
+    def test_numbered_pages_in_order_are_complete(self) -> None:
+        dep, calls = self._read(*[f"{self.URL}?page={n}" for n in (2, 3)])
+        assert (dep["available"], dep["high"], len(calls)) == (True, 3, 3)
+
+    @pytest.mark.parametrize(
+        ("next_urls", "requests_made"),
+        [
+            (["?page=1"], 1),
+            (["?page=2"] * 5, 2),
+            (["?after=a", "?after=b", "?after=a#again"], 3),
+            (["?state=open&per_page=100"], 1),
+            (["?page=3"], 1),
+            (["?page=2", "?page=4"], 2),
+            (["?page=two"], 1),
+            (["?page=3&after=a"], 1),
+            (["?after=a&page=2"], 1),
+            (["?page=2&page=3"], 1),
+            (["?after="], 1),
+            (["?page=2", "?after=a"], 2),
+            (["?after=a", "?page=3"], 2),
+        ],
+        ids=[
+            "back to the first page",
+            "same page",
+            "earlier cursor",
+            "no position",
+            "skipped page",
+            "later skipped page",
+            "no number",
+            "skipped page beside a cursor",
+            "next page beside a cursor",
+            "two pages",
+            "empty cursor",
+            "pages turn into cursors",
+            "cursors turn into pages",
+        ],
+    )
+    def test_pages_out_of_order_are_not_a_complete_count(
+        self, next_urls: list[str], requests_made: int
+    ) -> None:
+        dep, calls = self._read(*[self.URL + u for u in next_urls])
+        assert dep["available"] is False
+        assert len(calls) == requests_made
+
+    def test_a_next_link_in_other_letters_leads_on(self) -> None:
+        def _get(url: str, params=None, timeout=None, allow_redirects=True):
+            resp = requests.Response()
+            resp.status_code, resp._content = 200, b"[]"
+            if "dependabot" in url and "page" not in params:
+                resp.headers["Link"] = f"<{url}?page=2>; Rel=Next"
+            elif "dependabot" in url:
+                row = {"security_advisory": {"severity": "critical"}}
+                resp._content = json.dumps([row]).encode()
+            return resp
+
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = _get
+        data = fetch_ghas_alerts([_make_audit("r")], token="tok", session=session)
+        assert data["r"]["dependabot"]["critical"] == 1
+
+    def test_a_link_header_without_a_next_page_ends_the_read(self) -> None:
+        resp = requests.Response()
+        resp.status_code, resp._content = 200, b"[]"
+        resp.headers["Link"] = '<https://api.github.com/next?page=1>; rel="prev"'
+        session = MagicMock(spec=requests.Session)
+        session.get.return_value = resp
+        data = fetch_ghas_alerts([_make_audit("r")], token="tok", session=session)
+        assert data["r"]["dependabot"]["available"] is True
+
+    def test_a_redirect_is_not_followed(self) -> None:
+        dep, calls = self._read(self.URL + "?page=2", statuses=(200, 302))
+        assert dep["available"] is False
+        assert len(calls) == 2
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            '<>; rel="next"',
+            "<>; Rel=Next",
+            '<https://api.github.com/x?page=2>; rel="next last"',
+            '<https://api.github.com/x?page=2>; rel="last next"',
+            "<https://api.github.com/x?page=2>; title=a; REL = 'last next'",
+            '<https://api.github.com/x?page=2>; rel="last,next"',
+            '<https://api.github.com/x?page=2>; rel="x;next"',
+            "<https://api.github.com/x?page=2>; rel*=UTF-8''next",
+        ],
+    )
+    def test_a_next_link_that_cannot_be_read_is_not_the_last_page(
+        self, link: str
+    ) -> None:
+        resp = requests.Response()
+        resp.status_code = 200
+        resp.headers["Link"] = link
+        resp._content = b"[]"
+        session = MagicMock(spec=requests.Session)
+        session.get.return_value = resp
+        data = fetch_ghas_alerts([_make_audit("r")], token="tok", session=session)
+        assert data["r"]["dependabot"]["available"] is False
+        assert session.get.call_count == 3  # one request for each alert category
 
 
 # ---------------------------------------------------------------------------
