@@ -571,6 +571,120 @@ def test_newer_nonzero_receipt_reopens_with_superseding_fingerprint() -> None:
     assert historical["superseding_fingerprint"] == current["decision_fingerprint"]
 
 
+def test_decision_texts_say_what_a_person_can_do() -> None:
+    project = _project(
+        "demo-repo",
+        attention_state="active-product",
+        security_risk=True,
+        dependabot_critical=1,
+        code_scanning_high=2,
+        secret_scanning_open=3,
+        owner="demo-owner",
+    )
+    digest = build_decision_digest(_truth([project]))
+    [item] = digest["decision_queue"]
+
+    assert item["decision_question"] == (
+        "Should demo-owner allow one security follow-up in demo-repo before "
+        "2026-08-06T13:03:15+00:00? Open GitHub alerts: 1 critical, 2 high, "
+        "3 for leaked secrets."
+    )
+    assert item["why_now"] == (
+        "The latest complete GitHub security check found open critical or high "
+        "alerts, or leaked secrets, in this repository."
+    )
+    assert item["allowed_outcomes"] == [
+        {
+            "id": "accept",
+            "label": "Accept",
+            "effect": "You allow one security follow-up in demo-repo. "
+            "Nothing starts by itself: the work is a separate step.",
+        },
+        {
+            "id": "defer",
+            "label": "Defer",
+            "effect": "You leave this for later. Nothing stores that, so the "
+            "question stays listed and is asked again with each new security check "
+            "while any such alert is open.",
+        },
+        {
+            "id": "reject",
+            "label": "Reject",
+            "effect": "You decline this for now. Nothing stores that, so the "
+            "question stays listed and is asked again with each new security check "
+            "while any such alert is open.",
+        },
+    ]
+    assert item["recommended_action"] == (
+        "No tool records your answer today. To accept, start the work yourself: open "
+        "the repository's Security tab on GitHub, or ask an agent for this one "
+        "follow-up. To defer or reject, you do not need to do anything. The alerts are "
+        "resolved only when a newer complete security check finds no critical or high "
+        "alerts and no leaked secrets."
+    )
+    assert item["recommended_action"] in render_decision_digest_markdown(digest)
+
+
+def test_wording_change_gives_one_new_fingerprint_and_closes_nothing() -> None:
+    fixture = json.loads(
+        (
+            Path(__file__).parent
+            / "fixtures"
+            / "portfolio_decision_current_security_v2.json"
+        ).read_text(encoding="utf-8")
+    )
+    # Published for this same receipt under the wording before 2026-12-25.
+    old = {
+        "payments-api": "sha256:569284e465a9b29993e8b7cf34fc562731054ec53b968f28b367335aa8387c8d",
+        "audit-engine": "sha256:df7441a6ba99aafb25eb9d8d877cdb634983194bda4b3ee2b6bcf37d55b1a810",
+        "trust-store": "sha256:786c1dbd1709ebd6051ad5d359948b80055bc5798c2205955741183b688066cc",
+        "security-console": "sha256:c646394805520758fb2616a00071b72524f0deaa4227ac111c481126d9fdeaed",
+    }
+    current = build_decision_digest(fixture["portfolio_truth"])
+    previous = copy.deepcopy(current)
+    for item in previous["decision_queue"]:
+        item["decision_fingerprint"] = old[item["project"]]
+
+    after = build_decision_digest(fixture["portfolio_truth"], previous_digest=previous)
+
+    assert {item["project"] for item in after["decision_queue"]} == set(old)
+    for item, before in zip(
+        after["decision_queue"], previous["decision_queue"], strict=True
+    ):
+        assert item["decision_key"] == before["decision_key"]
+        assert item["decision_fingerprint"] != before["decision_fingerprint"]
+        assert (
+            item["supersedes"]["decision_fingerprint"] == before["decision_fingerprint"]
+        )
+    assert len(after["superseded_decisions"]) == len(old)
+    for row in after["superseded_decisions"]:
+        assert row["readback_state"] == "reopened"
+        assert row["reason_code"] == "CONTRACT_FINGERPRINT_CHANGED"
+        assert row["closure_eligible"] is False
+        assert row["superseding_fingerprint"]
+
+    # The next run with the same wording and receipt changes nothing more.
+    settled = build_decision_digest(fixture["portfolio_truth"], previous_digest=after)
+    assert settled["superseded_decisions"] == []
+
+
+def test_each_new_receipt_already_changes_the_fingerprint_but_not_the_key() -> None:
+    def risky() -> dict:
+        return _project(
+            "demo-repo",
+            attention_state="active-product",
+            security_risk=True,
+            dependabot_high=1,
+        )
+
+    first_truth = _truth([risky()])
+    [first] = build_decision_queue(first_truth)
+    [second] = build_decision_queue(_next_truth(first_truth, project=risky()))
+    assert second["decision_key"] == first["decision_key"]
+    assert second["valid_until"] != first["valid_until"]
+    assert second["decision_fingerprint"] != first["decision_fingerprint"]
+
+
 def test_digest_renders_actionable_and_withheld_contracts() -> None:
     truth = _truth(
         [

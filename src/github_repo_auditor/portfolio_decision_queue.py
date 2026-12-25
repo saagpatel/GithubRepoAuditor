@@ -150,29 +150,32 @@ def _project_basics(project: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _allowed_security_outcomes(
-    project_name: str, valid_until: str
-) -> list[dict[str, str]]:
+def _allowed_security_outcomes(project_name: str) -> list[dict[str, str]]:
     return [
         {
             "id": "accept",
             "label": "Accept",
             "effect": (
-                f"Approve one repository-scoped security follow-up for {project_name}; "
-                "execution remains a separate operator-gated action."
+                f"You allow one security follow-up in {project_name}. "
+                "Nothing starts by itself: the work is a separate step."
             ),
         },
         {
             "id": "defer",
             "label": "Defer",
-            "effect": f"Defer this exact evidence fingerprint until {valid_until}.",
+            "effect": (
+                "You leave this for later. Nothing stores that, so the question stays "
+                "listed and is asked again with each new security check while any such "
+                "alert is open."
+            ),
         },
         {
             "id": "reject",
             "label": "Reject",
             "effect": (
-                "Reject this exact evidence fingerprint; a newer authoritative "
-                "fingerprint reopens review."
+                "You decline this for now. Nothing stores that, so the question stays "
+                "listed and is asked again with each new security check while any such "
+                "alert is open."
             ),
         },
     ]
@@ -380,13 +383,13 @@ def _security_decision(
     valid_until = _iso(valid_until_dt)
     evidence_observed_at = _iso(evidence_observed)
     evaluated_at = _iso(evaluated)
-    allowed_outcomes = _allowed_security_outcomes(basics["project"], valid_until)
+    allowed_outcomes = _allowed_security_outcomes(basics["project"])
     approval_boundary = _approval_boundary()
     readback_contract = _readback_contract(basics["project_identity"])
     question = (
-        f"Should {owner} approve one repository-scoped security follow-up for "
-        f"{basics['project']} against {critical} critical and {high} high "
-        f"alerts plus {secrets} open secret-scanning findings before {valid_until}?"
+        f"Should {owner} allow one security follow-up in {basics['project']} "
+        f"before {valid_until}? Open GitHub alerts: {critical} critical, "
+        f"{high} high, {secrets} for leaked secrets."
     )
     evidence_reference = {
         "source_id": _text(github_source.get("source_id")),
@@ -430,7 +433,10 @@ def _security_decision(
         "owner": owner,
         "allowed_outcomes": allowed_outcomes,
         "approval_boundary": approval_boundary,
-        "why_now": "Current authoritative GitHub security evidence reports admitted blocking findings.",
+        "why_now": (
+            "The latest complete GitHub security check found open critical or high "
+            "alerts, or leaked secrets, in this repository."
+        ),
         "evidence": [
             "security_risk=true; "
             f"critical={critical}, high={high}, open_secrets={secrets}; "
@@ -446,9 +452,11 @@ def _security_decision(
         "readback_contract": readback_contract,
         "source_freshness": evaluated_at,
         "recommended_action": (
-            "Record accept, defer, or reject in the existing Personal Ops outcome log. "
-            "After accept, execute the repository-owned security lane separately and wait "
-            "for a newer authoritative security receipt."
+            "No tool records your answer today. To accept, start the work yourself: "
+            "open the repository's Security tab on GitHub, or ask an agent for this one "
+            "follow-up. To defer or reject, you do not need to do anything. The alerts "
+            "are resolved only when a newer complete security check finds no critical or "
+            "high alerts and no leaked secrets."
         ),
         "do_not_refresh_docs_unless": (
             "Do not refresh context, roadmap, handoff, AGENTS, or docs unless "

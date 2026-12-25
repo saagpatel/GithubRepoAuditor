@@ -9,6 +9,7 @@ from pathlib import Path
 from github_repo_auditor.project_registry import (
     build_index,
     build_project_registry,
+    load_source_paths,
     normalize,
     resolve,
 )
@@ -667,3 +668,11 @@ def test_personal_ops_owns_its_own_notion_row(tmp_path: Path):
     assert by_key["personal-ops"]["notion_local_page_id"] == "page-personal-ops"
     assert by_key["operator-os-docs"]["notion_local_page_id"] == "page-docs"
     assert registry["unmatched"]["notion_local"] == []
+
+
+def test_retired_bridge_store_is_not_read_by_default(tmp_path: Path) -> None:
+    assert load_source_paths(None)["bridge_db"] is None
+
+    config = tmp_path / "overrides.json"
+    config.write_text(json.dumps({"sources": {"bridge_db": str(tmp_path / "old.db")}}))
+    assert load_source_paths(config)["bridge_db"] == tmp_path / "old.db"
