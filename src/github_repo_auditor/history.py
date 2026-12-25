@@ -5,6 +5,8 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor.strict_json import load_unique_json
+
 HISTORY_DIR = Path("output/history")
 
 
@@ -68,7 +70,7 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
     trends: list[dict] = []
     for report_path in reversed(reports):  # chronological order
         try:
-            data = json.loads(report_path.read_text())
+            data = load_unique_json(report_path.read_text())
             # Extract per-repo scores for top 20
             top_repos: dict[str, float] = {}
             for audit in sorted(
@@ -87,7 +89,7 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
                     "top_repos": top_repos,
                 }
             )
-        except (json.JSONDecodeError, OSError, KeyError):
+        except (ValueError, OSError, KeyError):
             continue
 
     return trends
@@ -113,12 +115,12 @@ def load_repo_score_history(
     history: dict[str, list[float]] = {}
     for report_path in reversed(reports):  # chronological order
         try:
-            data = json.loads(report_path.read_text())
+            data = load_unique_json(report_path.read_text())
             for audit in data.get("audits", []):
                 name = audit.get("metadata", {}).get("name", "")
                 if name:
                     history.setdefault(name, []).append(audit.get("overall_score", 0))
-        except (json.JSONDecodeError, OSError, KeyError):
+        except (ValueError, OSError, KeyError):
             continue
 
     return history
@@ -148,7 +150,7 @@ def load_language_trends(
     runs: list[dict[str, int]] = []
     for report_path in reversed(reports):
         try:
-            data = json.loads(report_path.read_text())
+            data = load_unique_json(report_path.read_text())
             lang_counts: dict[str, int] = {}
             for audit in data.get("audits", []):
                 lang = audit.get("metadata", {}).get("language")
@@ -156,7 +158,7 @@ def load_language_trends(
                     lang_counts[lang] = lang_counts.get(lang, 0) + 1
                     all_languages.add(lang)
             runs.append(lang_counts)
-        except (json.JSONDecodeError, OSError, KeyError):
+        except (ValueError, OSError, KeyError):
             continue
 
     if not runs:
@@ -215,8 +217,8 @@ def load_complexity_trends(output_dir: Path) -> dict[str, list[dict]]:
         if not report_path.is_file():
             continue
         try:
-            data = json.loads(report_path.read_text())
-        except (json.JSONDecodeError, OSError):
+            data = load_unique_json(report_path.read_text())
+        except (ValueError, OSError):
             continue
 
         for audit in data.get("audits", []):
@@ -246,7 +248,7 @@ def _update_index(report_path: Path, history_dir: Path) -> None:
     index = load_history_index(history_dir)
 
     try:
-        data = json.loads(report_path.read_text())
+        data = load_unique_json(report_path.read_text())
         entry = {
             "filename": report_path.name,
             "generated_at": data.get("generated_at", ""),
@@ -254,7 +256,7 @@ def _update_index(report_path: Path, history_dir: Path) -> None:
             "average_score": data.get("average_score", 0),
             "tier_distribution": data.get("tier_distribution", {}),
         }
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         entry = {
             "filename": report_path.name,
             "archived_at": datetime.now(timezone.utc).isoformat(),

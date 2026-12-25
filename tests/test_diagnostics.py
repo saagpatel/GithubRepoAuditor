@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from argparse import Namespace
 
+import pytest
+
 from github_repo_auditor.baseline_context import build_baseline_context
 from github_repo_auditor.config import inspect_config
 from github_repo_auditor.diagnostics import run_diagnostics
@@ -164,4 +166,38 @@ def test_incremental_run_with_mismatched_baseline_context_is_error(tmp_path):
     assert any(
         check.key == "baseline-context" and check.status == "error"
         for check in result.checks
+    )
+
+
+@pytest.mark.parametrize("mode", ["targeted", "incremental"])
+def test_partial_preflight_rejects_duplicate_keys_in_compatible_report(tmp_path, mode):
+    output = tmp_path / "output"
+    output.mkdir()
+    context = build_baseline_context(
+        username="testuser",
+        scoring_profile="default",
+        skip_forks=False,
+        skip_archived=False,
+        scorecard=False,
+        security_offline=False,
+        portfolio_baseline_size=4,
+    )
+    report = output / "audit-report-testuser-2026-03-29.json"
+    payload = json.dumps({"username": "testuser", "baseline_context": context})
+    report.write_text(payload)
+    (output / ".audit-fingerprints.json").write_text("{}")
+    args = _make_args(
+        tmp_path,
+        repos=["repo-a"] if mode == "targeted" else None,
+        incremental=mode == "incremental",
+    )
+    valid = run_diagnostics(args, full=False)
+    assert not any(check.key == "baseline-context" for check in valid.checks)
+    report.write_text(payload[:-1] + ', "score": 0.8, "score": 0.2}')
+    invalid = run_diagnostics(args, full=False)
+    assert any(
+        check.key == "baseline-context"
+        and check.status == "error"
+        and "duplicate" in check.details
+        for check in invalid.checks
     )

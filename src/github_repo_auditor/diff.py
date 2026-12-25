@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -9,6 +8,7 @@ from github_repo_auditor.analyst_views import (
     collection_membership_map,
     summarize_scenario_preview,
 )
+from github_repo_auditor.strict_json import load_unique_json
 
 
 @dataclass
@@ -69,8 +69,8 @@ def diff_reports(
     collection_name: str | None = None,
 ) -> AuditDiff:
     """Compare two audit-report JSON files and produce a diff."""
-    prev = json.loads(previous_path.read_text())
-    curr = json.loads(current_path.read_text())
+    prev = load_unique_json(previous_path.read_text())
+    curr = load_unique_json(current_path.read_text())
 
     prev_map = {a["metadata"]["name"]: a for a in prev["audits"]}
     curr_map = {a["metadata"]["name"]: a for a in curr["audits"]}

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from github_repo_auditor.models import AuditReport
+from github_repo_auditor.strict_json import load_unique_json
 from github_repo_auditor.warehouse import (
     load_audit_report_path,
     load_governance_approval,
@@ -711,7 +712,7 @@ def load_report_data_for_run(output_dir: Path, run_id: str) -> dict | None:
     report_path = load_audit_report_path(output_dir, run_id)
     if not report_path or not report_path.is_file():
         return None
-    return json.loads(report_path.read_text())
+    return load_unique_json(report_path.read_text())
 
 
 def populate_report_with_governance_context(

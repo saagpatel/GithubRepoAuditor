@@ -26,6 +26,7 @@ from github_repo_auditor.excel_template import (
     TEMPLATE_SHEETS,
 )
 from github_repo_auditor.portfolio_intelligence import DEFAULT_PROFILES
+from github_repo_auditor.strict_json import load_unique_json
 
 NOTION_CONFIG_PATH = Path("config") / "notion-config.json"
 FINGERPRINT_FILENAME = ".audit-fingerprints.json"
@@ -611,7 +612,9 @@ def _add_filesystem_checks(
             )
         )
         if getattr(args, "repos", None) or getattr(args, "incremental", False):
-            latest_report_inspection = _inspect_json_file(latest_report)
+            latest_report_inspection = _inspect_json_file(
+                latest_report, saved_report=True
+            )
             if not latest_report_inspection["ok"]:
                 checks.append(
                     DiagnosticCheck(
@@ -748,7 +751,7 @@ def _add_governance_checks(
         )
 
 
-def _inspect_json_file(path: Path) -> dict:
+def _inspect_json_file(path: Path, *, saved_report: bool = False) -> dict:
     if not path.is_file():
         return {
             "ok": False,
@@ -760,10 +763,12 @@ def _inspect_json_file(path: Path) -> dict:
         return {
             "ok": True,
             "exists": True,
-            "data": json.loads(path.read_text()),
+            "data": (load_unique_json if saved_report else json.loads)(
+                path.read_text()
+            ),
             "message": "",
         }
-    except (json.JSONDecodeError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         return {"ok": False, "exists": True, "data": {}, "message": str(exc)}
 
 
