@@ -2453,6 +2453,7 @@ def test_a_project_enrolled_in_the_overrides_file_enters_truth(
                     | row,
                     {"canonical_key": "supp:Unlisted", "display_name": "Unlisted"}
                     | row,
+                    {"canonical_key": "No Prefix", "display_name": "No Prefix"} | row,
                 ]
             }
         )
@@ -2462,7 +2463,11 @@ def test_a_project_enrolled_in_the_overrides_file_enters_truth(
     declared = {"owner": "o", "lifecycle_state": "active", "operating_path": "maintain"}
     catalog.write_text(
         yaml.safe_dump(
-            {"repos": {"Quiet Vault": declared, "example-scripts": declared}}
+            {
+                "repos": dict.fromkeys(
+                    ("Quiet Vault", "example-scripts", "No Prefix"), declared
+                )
+            }
         )
     )
     workspace = tmp_path / "workspace"
@@ -2477,9 +2482,10 @@ def test_a_project_enrolled_in_the_overrides_file_enters_truth(
         now=datetime(2026, 7, 18, 12, tzinfo=timezone.utc),
     )
 
-    assert [p.identity.project_key for p in result.snapshot.projects] == [
-        "supp:Quiet Vault"
-    ]
+    (project,) = result.snapshot.projects
+    assert project.identity.project_key == "supp:Quiet Vault"
+    assert project.identity.group_key == "example-group"
+    assert project.identity.group_label == "example-group"
 
 
 def test_discovered_example_ops_replaces_supplementary_registry_identity(
