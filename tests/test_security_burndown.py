@@ -105,8 +105,6 @@ def _graphql_response(alerts: list) -> requests.Response:
     payload = {
         "data": {
             "repository": {
-                "isArchived": False,
-                "hasVulnerabilityAlertsEnabled": True,
                 "vulnerabilityAlerts": {
                     "totalCount": len([n for n in nodes if isinstance(n, dict)]),
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
@@ -122,11 +120,18 @@ def _graphql_response(alerts: list) -> requests.Response:
     return resp
 
 
+def _empty_list() -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = 200
+    resp._content = b"[]"
+    return resp
+
+
 def _mock_session_dep(alerts: list) -> MagicMock:
     """Return a mock session that serves Dependabot alerts through GraphQL."""
     session = MagicMock(spec=requests.Session)
     session.post.return_value = _graphql_response(alerts)
-    session.get.return_value = _graphql_response([])
+    session.get.return_value = _empty_list()
     return session
 
 
@@ -211,6 +216,7 @@ class TestFetchDependabotDetails:
     def test_http_error_expected_status_returns_empty_list_no_crash(self) -> None:
         """403/404/410 → repo gets empty list, no exception raised."""
         session = MagicMock(spec=requests.Session)
+        session.get.return_value = _empty_list()
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 403
         exc = requests.HTTPError(response=resp)
@@ -223,6 +229,7 @@ class TestFetchDependabotDetails:
     def test_http_error_unexpected_status_returns_empty_list_no_crash(self) -> None:
         """500 → repo gets empty list, no exception raised."""
         session = MagicMock(spec=requests.Session)
+        session.get.return_value = _empty_list()
         resp = MagicMock(spec=requests.Response)
         resp.status_code = 500
         exc = requests.HTTPError(response=resp)
@@ -235,6 +242,7 @@ class TestFetchDependabotDetails:
     def test_generic_exception_returns_empty_list_no_crash(self) -> None:
         """Any unexpected exception → repo gets empty list, no exception propagated."""
         session = MagicMock(spec=requests.Session)
+        session.get.return_value = _empty_list()
         session.post.side_effect = RuntimeError("network exploded")
         result = fetch_dependabot_details(
             [_make_audit("broken")], token="tok", session=session
@@ -257,6 +265,7 @@ class TestFetchDependabotDetails:
             return _graphql_response([_make_dep_alert(package="pkg")])
 
         session = MagicMock(spec=requests.Session)
+        session.get.return_value = _empty_list()
         session.post.side_effect = _post
         audits = [_make_audit("good-repo"), _make_audit("bad-repo")]
         result = fetch_dependabot_details(audits, token="tok", session=session)

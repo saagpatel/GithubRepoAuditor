@@ -1,6 +1,7 @@
 """GitHub Advanced Security (GHAS) alert fetcher.
 
-Surfaces open alert counts from three GitHub endpoints per repo:
+Surfaces open alert counts per repo, code and secret scanning from REST lists and
+Dependabot from GraphQL:
   - Dependabot alerts   (severities: critical / high / medium / low)
   - Code-scanning alerts (bucketed: critical / high / warning / note)
   - Secret-scanning alerts (count of open alerts only)
@@ -60,7 +61,7 @@ _ALERT_PAGE_LIMIT = 100
 _DEPENDABOT_QUERY = (
     "query($owner:String!,$name:String!,$after:String,"
     "$states:[RepositoryVulnerabilityAlertState!]){"
-    "repository(owner:$owner,name:$name){isArchived hasVulnerabilityAlertsEnabled "
+    "repository(owner:$owner,name:$name){"
     "vulnerabilityAlerts(first:100,after:$after,states:$states){"
     "totalCount pageInfo{hasNextPage endCursor} nodes{"
     "number state createdAt fixedAt dismissedAt dependencyScope "
@@ -108,8 +109,7 @@ def _paginate(
     """Read numbered REST pages until a page is empty. A short page is not the end.
 
     Gap: if an alert closes while a numbered list is being read, later alerts
-    move up and one can be missed. Dependabot is protected by the total count
-    only if the total does not change back.
+    move up and one can be missed.
     """
     query, rows, seen, filled, page = dict(params or {}), [], set(), 0, 1
     query["per_page"] = 100
@@ -196,12 +196,6 @@ def _graphql_connection(payload: object) -> tuple[list[dict], int, bool, object]
         raise ValueError("GraphQL errors")
     if not isinstance(repository, dict):
         raise ValueError("Expected a repository")
-    # GitHub answers "0 alerts" here where the REST list says 403, so ask why it is zero.
-    if (
-        repository.get("isArchived") is not False
-        or repository.get("hasVulnerabilityAlertsEnabled") is not True
-    ):
-        raise _http_status_error(403)
     connection = repository.get("vulnerabilityAlerts")
     if not isinstance(connection, dict):
         raise ValueError("Expected vulnerabilityAlerts")
@@ -220,7 +214,24 @@ def _graphql_connection(payload: object) -> tuple[list[dict], int, bool, object]
 def _fetch_dependabot_alerts(
     session: requests.Session, owner: str, repo: str, states: list[str] | None = None
 ) -> list[dict]:
-    """Read Dependabot alerts through GraphQL cursors and map nodes to REST shape."""
+    """Read Dependabot alerts through GraphQL cursors and map nodes to REST shape.
+
+    GraphQL answers "0 alerts" where the caller may not read them, where alerts are off and
+    for an archived repository. REST says 403 there, so it is asked first.
+    Gap: alerts that close and open during the read, so that the total stays the same.
+    """
+    wanted = list(states or ["OPEN"])
+    first = _object_rows(
+        _ok_json(
+            session.get(
+                f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/dependabot/alerts",
+                params={"state": ",".join(wanted).lower(), "per_page": 1},
+                timeout=30,
+                allow_redirects=False,
+            )
+        ),
+        "Expected a list of alert objects",
+    )
     after, seen_cursors, seen_numbers, alerts, total = None, set(), set(), [], None
     for _page in range(_ALERT_PAGE_LIMIT):
         payload = _ok_json(
@@ -232,7 +243,7 @@ def _fetch_dependabot_alerts(
                         "owner": owner,
                         "name": repo,
                         "after": after,
-                        "states": list(states or ["OPEN"]),
+                        "states": wanted,
                     },
                 },
                 timeout=30,
@@ -253,6 +264,8 @@ def _fetch_dependabot_alerts(
         if not has_next:
             if len(alerts) != total:
                 raise ValueError("Dependabot rows do not match totalCount")
+            if any(_alert_number(row) not in seen_numbers for row in first):
+                raise ValueError("REST has a Dependabot alert that GraphQL lacks")
             return alerts
         if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
             raise ValueError("Invalid GraphQL cursor")

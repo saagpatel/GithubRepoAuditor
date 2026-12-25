@@ -109,8 +109,6 @@ def _graphql_payload(
 ) -> dict:
     repo = (
         {
-            "isArchived": False,
-            "hasVulnerabilityAlertsEnabled": True,
             "vulnerabilityAlerts": {
                 "totalCount": len(nodes) if total is None else total,
                 "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
@@ -664,7 +662,9 @@ def _rest_pages_session(pages: dict[int, object], status: int = 200) -> MagicMoc
     return session
 
 
-def _graphql_session(payloads: list[object], status: int = 200) -> MagicMock:
+def _graphql_session(
+    payloads: list[object], status: int = 200, first: list | None = None
+) -> MagicMock:
     session = MagicMock(spec=requests.Session)
     remaining = list(payloads)
 
@@ -672,6 +672,7 @@ def _graphql_session(payloads: list[object], status: int = 200) -> MagicMock:
         body = remaining.pop(0) if remaining else _graphql_payload([])
         return _json_response(status, body)
 
+    session.get.side_effect = lambda *_args, **_kw: _json_response(200, first or [])
     session.post.side_effect = _post
     session.post_payloads = payloads
     return session
@@ -770,14 +771,24 @@ class TestNumberedRestReader:
         with pytest.raises(ValueError, match="list of alert objects"):
             _paginate(session, "https://example.invalid/code-scanning/alerts")
 
-    def test_source_does_not_read_link_headers(self) -> None:
-        source = (
-            Path(__file__).resolve().parents[1]
-            / "src/github_repo_auditor/ghas_alerts.py"
-        )
-        text = source.read_text()
-        assert "Link" not in text
-        assert "next_link" not in text
+    def test_link_headers_change_nothing(self) -> None:
+        def answer(rows: list) -> requests.Response:
+            response = _json_response(200, rows)
+            response.headers["Link"] = '<https://example.invalid/x?page=9>; rel="next"'
+            return response
+
+        pages = {1: [_cs_row(1)], 2: [_cs_row(2)]}
+        asked = []
+
+        def _get(_url: str, params: dict, **_kw: object) -> requests.Response:
+            asked.append(params["page"])
+            return answer(pages.get(params["page"], []))
+
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = _get
+        rows = _paginate(session, "https://example.invalid/code-scanning/alerts")
+        assert [row["number"] for row in rows] == [1, 2]
+        assert asked == [1, 2, 3]
         assert _GHAS_CACHE_PARAMS["__count_contract"] == "3"
 
 
@@ -859,17 +870,30 @@ class TestDependabotGraphqlReader:
         with pytest.raises(ValueError, match="GraphQL errors"):
             _fetch_dependabot_alerts(_graphql_session([payload]), "o", "r")
 
-    @pytest.mark.parametrize("field", ["isArchived", "hasVulnerabilityAlertsEnabled"])
-    @pytest.mark.parametrize("unknown", [False, True])
-    def test_zero_alerts_need_a_live_repository_with_alerts_on(
-        self, field: str, unknown: bool
-    ) -> None:
-        payload = _graphql_payload([])
-        repository = payload["data"]["repository"]
-        repository[field] = None if unknown else not repository[field]
+    @pytest.mark.parametrize("status", [403, 404])
+    def test_zero_from_graphql_does_not_hide_a_refused_read(self, status: int) -> None:
+        session = _graphql_session([_graphql_payload([])])
+        session.get.side_effect = lambda *_args, **_kw: _json_response(status, {})
         with pytest.raises(requests.HTTPError) as caught:
-            _fetch_dependabot_alerts(_graphql_session([payload]), "o", "r")
-        assert caught.value.response.status_code == 403
+            _fetch_dependabot_alerts(session, "o", "r")
+        assert caught.value.response.status_code == status
+        session.post.assert_not_called()
+
+    def test_an_alert_that_only_rest_shows_stops_the_read(self) -> None:
+        node = _dependabot_node({"security_advisory": {"severity": "low"}}, 1)
+        for number, payload in (
+            (1, _graphql_payload([])),
+            (2, _graphql_payload([node])),
+        ):
+            session = _graphql_session([payload], first=[{"number": number}])
+            with pytest.raises(ValueError, match="GraphQL lacks"):
+                _fetch_dependabot_alerts(session, "o", "r")
+        session = _graphql_session([_graphql_payload([node])], first=[{"number": 1}])
+        assert len(_fetch_dependabot_alerts(session, "o", "r")) == 1
+        asked = session.get.call_args
+        assert asked.args[0].endswith("/repos/o/r/dependabot/alerts")
+        assert asked.kwargs["params"] == {"state": "open", "per_page": 1}
+        assert asked.kwargs["allow_redirects"] is False
 
     @pytest.mark.parametrize(
         ("kind", "error"),

@@ -66,8 +66,6 @@ def _graphql_from_rest(status, body):
         payload = {
             "data": {
                 "repository": {
-                    "isArchived": False,
-                    "hasVulnerabilityAlertsEnabled": True,
                     "vulnerabilityAlerts": {
                         "totalCount": len(nodes),
                         "pageInfo": {"hasNextPage": False, "endCursor": None},
@@ -88,7 +86,10 @@ def session_for(*responses):
 
     def _get(url, params=None, timeout=None, allow_redirects=False):
         page = (params or {}).get("page", 1)
-        if page > 1:
+        probe = url.endswith("/dependabot/alerts")
+        if probe and remaining[0].status_code != 200:
+            return remaining.pop(0)
+        if probe or page > 1:
             empty = requests.Response()
             empty.status_code = 200
             empty.url = url
@@ -215,6 +216,6 @@ def test_old_cache_namespace_is_not_reused(old):
         cache=cache,
         session=session,
     )
-    assert session.get.call_count == 2
+    assert session.get.call_count == 3
     assert session.post.call_count == 1
     assert result["repo"]["dependabot"]["critical"] == 0
