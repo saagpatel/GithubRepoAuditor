@@ -5,21 +5,11 @@ This is the operating plan for reducing portfolio-scale attention drag across
 
 ## Current Packet
 
-Run this first in new Codex sessions:
+Start a new session with your own record of recent work, then check live git state in
+the repos you plan to touch. The restart packet helper that used to do this has been
+removed.
 
-```sh
-cd ~/Projects/GithubRepoAuditor
-python -m github_repo_auditor.codex_restart_packet --workspace-root "$HOME/Projects"
-```
-
-The packet combines:
-
-- latest `output/portfolio-truth-latest.json`
-- live git state for `~/Projects`
-- live git state for adjacent operating repos such as `personal-ops` and
-  `.codex/codexkit`
-- archive/dependency/temp exclusions so old cleanup waves do not reappear as
-  live work
+The canonical source for portfolio state is the latest `output/portfolio-truth-latest.json`.
 
 For current portfolio truth counts, query the canonical generated snapshot
 instead of copying counts into continuation notes:
@@ -30,20 +20,16 @@ jq '{generated_at,total:(.projects|length),counts:.source_summary.attention_stat
 
 ## Consolidation Policy
 
-1. Start from the packet, not from a raw filesystem scan.
+1. Start from the truth snapshot, not from a raw filesystem scan.
 2. Treat `.portfolio-noise-archive`, `.claude`, `.codex-maintenance`,
    `.cowork`, `.serena`, dependency directories, build outputs, and
    `evals/fixtures` as excluded unless the task explicitly says archive
    forensics or fixture maintenance.
 3. Resolve dirty operating repos before lower-signal product drift. The usual
    operating set is:
-   - `~/.local/share/personal-ops`
-   - `~/.codex/codexkit`
    - `~/Projects/GithubRepoAuditor`
    - `~/Projects/PortfolioCommandCenter`
    - `~/Projects/Notion`
-   - `~/Projects/bridge-db`
-   - `~/Projects/notification-hub`
    - `~/Projects/mcpforge`
 4. Convert broad repo drift into decisions:
    - active now
@@ -51,12 +37,12 @@ jq '{generated_at,total:(.projects|length),counts:.source_summary.attention_stat
    - park with handoff
    - archive/noise
    - external or remote verification needed
-5. Keep restart prompts short. Tell the next session to rerun the packet and
-   inspect the live repo state, not to inherit stale chat counts.
+5. Keep restart prompts short. Tell the next session to inspect the live repo
+   state, not to inherit stale chat counts.
 
 ## 2026-06-07 Historical Baseline
 
-The first verified packet run after adding the restart surface reported:
+The first verified run of the since-removed restart packet reported:
 
 - portfolio truth generated at `2026-06-07T08:32:03.303071+00:00`
 - portfolio truth projects: `129`
@@ -82,9 +68,9 @@ The top active working set was:
 11. `Notion`
 12. `PortfolioCommandCenter`
 
-These counts are evidence from one run, not a permanent registry. Rerun the
-packet and re-query `output/portfolio-truth-latest.json` before making a new
-decision.
+These counts are evidence from one run, not a permanent registry. Several of these
+repos are retired since. Re-query `output/portfolio-truth-latest.json` before making
+a new decision.
 
 ## Next Strong Lane
 

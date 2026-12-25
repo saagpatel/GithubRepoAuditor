@@ -447,7 +447,9 @@ uv run operator-os-seam-linter --identity-resolution --identity-since 2026-07-03
 
 The since window applies only to timestamped local stores: bridge-db activity,
 session-costs, and notification-hub durable events. Untimestamped Notion
-snapshot rows are skipped in since-window mode.
+snapshot rows are skipped in since-window mode. bridge-db and notification-hub
+are retired: without `--bridge-db` or `--notification-db` pointing at an old copy,
+neither is read.
 
 Phase 104 added a second standalone workspace mode: `--portfolio-context-recovery`. That mode freezes the active/recent weak-context cohort from the live truth snapshot, writes dry-run recovery plan artifacts into `output/`, skips dirty or temporary repos automatically, and can apply bounded minimum-context upgrades plus repo-level catalog seeds before regenerating the truth snapshot and compatibility outputs.
 
