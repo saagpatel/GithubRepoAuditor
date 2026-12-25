@@ -1,30 +1,16 @@
-"""Per-alert Dependabot detail fetcher — decoupled from ghas_alerts.py.
+"""Per-alert Dependabot detail for the security burndown.
 
-Fetches the same open-alert stream that fetch_ghas_alerts uses for counts, but
-extracts per-alert detail fields needed by the security burndown.  Lives in a
-separate module so that ghas_alerts.py, which holds the token session, has no code
-that handles alert text next to log calls (CodeQL clear-text-logging checks).
-
-CodeQL-avoidance contract (enforced in every except handler):
-  - No interpolated values in log calls — no owner, repo, exc, status, or
-    any response-derived data.
-  - Only static-string log messages (zero format args).
-  - On any error: set that repo's details to [] and continue (best-effort).
+``fetch_ghas_alerts`` reads the alerts and counts them; this module turns the
+same rows into the fields that the burndown needs.  It lives apart from the
+session and its log calls, and it logs nothing itself.
 """
 
 from __future__ import annotations
 
-import logging
-
 import requests
 
-from github_repo_auditor.ghas_alerts import (
-    _EXPECTED_UNAVAILABLE_STATUSES,
-    _fetch_dependabot_alerts,
-    _make_session,
-)
-
-logger = logging.getLogger(__name__)
+from github_repo_auditor.ghas_alerts import fetch_ghas_alerts
+from github_repo_auditor.security_burndown import rows_are_complete
 
 
 def _extract_detail(alert: dict) -> dict:
@@ -54,54 +40,48 @@ def _extract_detail(alert: dict) -> dict:
     }
 
 
-def fetch_dependabot_details(
+def _says_whether_fixed(alert: dict) -> bool:
+    """True when the alert names a fixed version, or says that there is none."""
+    vulnerability = alert.get("security_vulnerability")
+    if not isinstance(vulnerability, dict):
+        return False
+    fixed = vulnerability.get("first_patched_version", "missing")
+    if isinstance(fixed, dict):
+        return isinstance(fixed.get("identifier"), str) and bool(fixed["identifier"])
+    return fixed is None
+
+
+def _details(alerts: list[dict]) -> list[dict]:
+    """Return a detail row for each alert."""
+    details: list[dict] = []
+    for alert in alerts:
+        detail = _extract_detail(alert)
+        if not _says_whether_fixed(alert):
+            del detail["first_patched_version"]  # unknown is not the same as none
+        details.append(detail)
+    return details
+
+
+def fetch_alerts_with_details(
     audits: list[dict],
     *,
     token: str | None = None,
-    cache: object = None,
     session: requests.Session | None = None,
-) -> dict[str, list[dict]]:
-    """Fetch per-alert Dependabot detail for each repo, keyed by repo name.
+) -> dict[str, dict]:
+    """Alert counts per repo plus the Dependabot rows that the burndown needs.
 
-    Returns {repo_name: [detail_dict, ...]} where each detail_dict has keys:
-        package, ecosystem, scope, severity, ghsa_id,
-        first_patched_version, manifest_path.
-
-    Errors are best-effort: any repo that fails gets an empty list; no
-    exception is propagated.  Returns {} immediately when no token is provided.
-
-    CodeQL contract: exception handlers log only static strings (zero args).
+    Each entry of ``fetch_ghas_alerts`` gains ``dependabot_details``, a list of
+    dicts with the keys package, ecosystem, scope, severity, ghsa_id,
+    first_patched_version and manifest_path, and ``dependabot_details_complete``.
+    That flag is the answer of the check that the burndown itself uses.
+    Counts and rows come from the same read, so nothing is taken from the cache.
+    After a failed read the list holds what was read before it, possibly nothing.
     """
-    if not token:
-        return {}
-
-    s = _make_session(token, session)
-    results: dict[str, list[dict]] = {}
-
-    for audit in audits:
-        metadata = audit.get("metadata") or {}
-        repo_name = metadata.get("name", "")
-        full_name = metadata.get("full_name", "")
-
-        if not repo_name or not full_name or "/" not in full_name:
-            continue
-
-        owner, repo = full_name.split("/", 1)
-
-        try:
-            alerts = _fetch_dependabot_alerts(s, owner, repo)
-            results[repo_name] = [_extract_detail(a) for a in alerts]
-        except requests.HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else None
-            if status not in _EXPECTED_UNAVAILABLE_STATUSES:
-                # Static message only — no interpolated values (CodeQL contract)
-                logger.debug(
-                    "Dependabot detail fetch unavailable for a repo (best-effort)"
-                )
-            results[repo_name] = []
-        except Exception:
-            # Static message only — no interpolated values (CodeQL contract)
-            logger.debug("Dependabot detail fetch failed for a repo (best-effort)")
-            results[repo_name] = []
-
-    return results
+    alerts: dict[str, list[dict]] = {}
+    ghas_data = fetch_ghas_alerts(
+        audits, token=token, session=session, dependabot_rows=alerts
+    )
+    for repo_name, entry in ghas_data.items():
+        entry["dependabot_details"] = _details(alerts.get(repo_name, []))
+        entry["dependabot_details_complete"] = rows_are_complete(entry)
+    return ghas_data

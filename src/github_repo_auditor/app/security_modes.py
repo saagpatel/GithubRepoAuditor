@@ -197,7 +197,7 @@ def run_security_burndown_mode(args: Any) -> None:
         print_info(f"{ghas_path} is not a name-keyed object — cannot build burndown.")
         raise SystemExit(1)
     has_details = any(
-        isinstance(entry.get("dependabot_details"), list)
+        "dependabot_details" in entry
         for entry in ghas_data.values()
         if isinstance(entry, dict)
     )
@@ -209,14 +209,17 @@ def run_security_burndown_mode(args: Any) -> None:
         )
         raise SystemExit(0)
     report = build_security_burndown(ghas_data)
-    markdown = render_burndown_markdown(report)
+    markdown = render_burndown_markdown(report, source=ghas_path.name)
     print(markdown)
     today = datetime.date.today().isoformat()
     out_path = output_dir / f"security-burndown-{username}-{today}.md"
     out_path.write_text(markdown, encoding="utf-8")
     print_info(f"Burndown written to {out_path}")
     json_path = output_dir / f"security-burndown-{username}-{today}.json"
-    json_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+    json_path.write_text(
+        json.dumps({"alerts_file": ghas_path.name, **report.to_dict()}, indent=2),
+        encoding="utf-8",
+    )
     print_info(f"Burndown JSON written to {json_path}")
 
 

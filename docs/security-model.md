@@ -57,6 +57,10 @@ Required scope: `repo` for private repos; alerts are read-only and no mutation o
 
 Failure behavior: a 403 or 404 on any endpoint records `available: false` for that alert type and continues without raising an exception. This handles repos where GHAS is not enabled or the token lacks the right scope.
 
+A count is complete only when every page was read. Every link in a page header must be the same request plus exactly one page or cursor, and must fit the page that was asked for. The read must reach the highest last page that any page named. Anything else, an alert that comes twice, a redirect (for example after a rename) or more than 100 pages also records `available: false`. An alert that closes while a numbered list is read can still hide another one; run the audit again when that matters.
+
+`security-burndown` reads the saved file. It names every repository that was not checked in full, and critical or high runtime alerts that have no fix yet. It says "clear" only when there is neither. Files saved before `dependabot_details_complete` existed never count as checked in full, so run the audit again first.
+
 Output lands in `output/ghas-alerts-<user>-<date>.json`. Excel and control-center surfacing is wired via S2.4.
 
 ## Portfolio Security Gate
