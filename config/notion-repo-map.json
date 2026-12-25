@@ -5,12 +5,6 @@
 	"Notion Operating System": {
 		"localProjectId": "332c21f1-caf0-81c5-85fb-d7451163ab6b"
 	},
-	"portfolio-index": {
-		"localProjectId": "378c21f1-caf0-814e-b127-ddbfe578e1e5"
-	},
-	"operator-scripts": {
-		"localProjectId": "3a3c21f1-caf0-810e-b671-d7cba2618f41"
-	},
 	"portfolio-mcp": {
 		"localProjectId": "38dc21f1-caf0-8157-9f5c-d6425a4b32b9"
 	},
@@ -22,21 +16,6 @@
 	},
 	"harness-scorecard": {
 		"localProjectId": "393c21f1-caf0-8195-9642-d3e8ef0036ee"
-	},
-	"personal-ops": {
-		"localProjectId": "332c21f1-caf0-810d-bf15-e5486454ff81"
-	},
-	"cross-system-smoke": {
-		"localProjectId": "378c21f1-caf0-81ec-b2db-f8a73ab0fb28"
-	},
-	"evals": {
-		"localProjectId": "378c21f1-caf0-8160-886b-cdace674000e"
-	},
-	"fable-second-sprint": {
-		"localProjectId": "393c21f1-caf0-8139-b728-ff2829299920"
-	},
-	"PortfolioCommandCenter": {
-		"localProjectId": "378c21f1-caf0-819a-86c3-c0c41d12eef3"
 	},
 	"GithubRepoAuditor": {
 		"localProjectId": "332c21f1-caf0-8125-b553-f75377da8fed"
@@ -92,17 +71,11 @@
 	"Relay": {
 		"localProjectId": "326c21f1-caf0-81b2-88d8-e277519da94a"
 	},
-	"SynthWave": {
-		"localProjectId": "326c21f1-caf0-81ff-919e-c5ab3d27af2c"
-	},
 	"Nexus": {
 		"localProjectId": "326c21f1-caf0-81ed-8456-c8c886f0ae7b"
 	},
 	"OPscinema": {
 		"localProjectId": "326c21f1-caf0-81cd-94bf-e038328b6cc0"
-	},
-	"app": {
-		"localProjectId": "326c21f1-caf0-81b2-bd12-f75f33e4b0eb"
 	},
 	"WorkdayDebrief": {
 		"localProjectId": "326c21f1-caf0-818a-b131-c9868164ab9c"
