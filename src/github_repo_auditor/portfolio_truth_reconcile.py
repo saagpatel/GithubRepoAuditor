@@ -55,15 +55,11 @@ from github_repo_auditor.portfolio_truth_types import (
     SecurityFields,
     display_activity_status,
 )
-from github_repo_auditor.project_registry import load_overrides_config
+from github_repo_auditor.project_registry import DEFAULT_SUPPLEMENTARY
 from github_repo_auditor.registry_parser import _normalize
 from github_repo_auditor.security_admission import derive_security_admission
 
 logger = logging.getLogger(__name__)
-
-REGISTRY_OVERRIDES_PATH = (
-    Path(__file__).resolve().parents[2] / "config" / "project-registry-overrides.json"
-)
 
 # ── Strict signal constants (mirror src/github_repo_auditor/analyzers/testing.py and cicd.py) ──
 _TEST_DIRS = frozenset(("test", "tests", "__tests__", "spec", "test_suite"))
@@ -1209,27 +1205,14 @@ def build_portfolio_truth_snapshot(
 def _cataloged_supplementary_projects(
     *, catalog_data: dict[str, Any], now: datetime
 ) -> list[dict[str, Any]]:
-    """Promote explicitly cataloged repo-less Operator OS identities into truth.
-
-    They come from the overrides file that the project registry reads too, so an
-    operator enrolls one there and in the catalog.
-    """
+    """Promote explicitly cataloged repo-less Operator OS identities into truth."""
 
     projects: list[dict[str, Any]] = []
-    _, enrolled, *_ = load_overrides_config(REGISTRY_OVERRIDES_PATH)
-    for supplementary in enrolled:
-        if supplementary.get("repo_full_name"):
-            # Discovery finds these; a "supp:" key never has a repository.
-            continue
+    for supplementary in DEFAULT_SUPPLEMENTARY:
         name = str(supplementary.get("display_name") or "").strip()
         canonical_key = str(supplementary.get("canonical_key") or "").strip()
-        if not name or not canonical_key.startswith("supp:"):
-            # Publication and the security cohort tell these projects by the prefix.
+        if not name or not canonical_key:
             continue
-        group_key = str(supplementary.get("group_key") or "operator_infra")
-        default_label = (
-            "Operator Infrastructure" if group_key == "operator_infra" else group_key
-        )
         catalog_entry = catalog_entry_for_repo(
             {"name": name, "full_name": name, "path": canonical_key},
             catalog_data,
@@ -1243,9 +1226,11 @@ def _cataloged_supplementary_projects(
                 "path": canonical_key,
                 "top_level_dir": "supplementary",
                 "group_entry": {
-                    "group_key": group_key,
+                    "group_key": str(
+                        supplementary.get("group_key") or "operator_infra"
+                    ),
                     "group_label": str(
-                        supplementary.get("group_label") or default_label
+                        supplementary.get("group_label") or "Operator Infrastructure"
                     ),
                     "section_marker": str(
                         supplementary.get("section_marker") or "Supplementary Projects"

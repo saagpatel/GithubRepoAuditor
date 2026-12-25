@@ -3,8 +3,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
-import json
-
 import pytest
 
 from github_repo_auditor.models import RepoMetadata
@@ -21,10 +19,8 @@ def clear_reckoning_overlay_env(
 
 
 @pytest.fixture
-def example_supplementary(
-    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
-) -> None:
-    """Enroll made-up supplementary projects, in the overrides file and built in."""
+def example_supplementary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the built-in supplementary projects with made-up ones."""
     from github_repo_auditor import portfolio_truth_reconcile, project_registry
 
     examples = [
@@ -41,10 +37,8 @@ def example_supplementary(
         }
         for name in ("example-ops", "ExampleVault")
     ]
-    overrides = tmp_path_factory.mktemp("registry") / "project-registry-overrides.json"
-    overrides.write_text(json.dumps({"supplementary": examples}))
-    monkeypatch.setattr(portfolio_truth_reconcile, "REGISTRY_OVERRIDES_PATH", overrides)
-    monkeypatch.setattr(project_registry, "DEFAULT_SUPPLEMENTARY", examples)
+    for module in (portfolio_truth_reconcile, project_registry):
+        monkeypatch.setattr(module, "DEFAULT_SUPPLEMENTARY", examples)
 
 
 @pytest.fixture

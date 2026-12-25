@@ -2431,63 +2431,6 @@ def test_live_catalog_resolves_current_cohort_and_renamed_folder(
     ) == tuple(sorted(expected_repositories.values(), key=str.lower))
 
 
-@pytest.mark.parametrize("with_folder", [False, True])
-def test_a_project_enrolled_in_the_overrides_file_enters_truth(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_folder: bool
-) -> None:
-    from github_repo_auditor import portfolio_truth_reconcile
-
-    row = {"group_key": "example-group", "lifecycle_state": "active"}
-    overrides = tmp_path / "overrides.json"
-    overrides.write_text(
-        json.dumps(
-            {
-                "supplementary": [
-                    {"canonical_key": "supp:Quiet Vault", "display_name": "Quiet Vault"}
-                    | row,
-                    {
-                        "canonical_key": "supp:example-scripts",
-                        "display_name": "example-scripts",
-                        "repo_full_name": "example-owner/example-scripts",
-                    }
-                    | row,
-                    {"canonical_key": "supp:Unlisted", "display_name": "Unlisted"}
-                    | row,
-                    {"canonical_key": "No Prefix", "display_name": "No Prefix"} | row,
-                ]
-            }
-        )
-    )
-    monkeypatch.setattr(portfolio_truth_reconcile, "REGISTRY_OVERRIDES_PATH", overrides)
-    catalog = tmp_path / "catalog.yaml"
-    declared = {"owner": "o", "lifecycle_state": "active", "operating_path": "maintain"}
-    catalog.write_text(
-        yaml.safe_dump(
-            {
-                "repos": dict.fromkeys(
-                    ("Quiet Vault", "example-scripts", "No Prefix"), declared
-                )
-            }
-        )
-    )
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    if with_folder:
-        _write(workspace / "Quiet Vault" / "README.md", "# Quiet Vault\n")
-
-    result = build_portfolio_truth_snapshot(
-        workspace_root=workspace,
-        catalog_path=catalog,
-        include_notion=False,
-        now=datetime(2026, 7, 18, 12, tzinfo=timezone.utc),
-    )
-
-    (project,) = result.snapshot.projects
-    assert project.identity.project_key == "supp:Quiet Vault"
-    assert project.identity.group_key == "example-group"
-    assert project.identity.group_label == "example-group"
-
-
 def test_discovered_example_ops_replaces_supplementary_registry_identity(
     tmp_path: Path,
 ) -> None:

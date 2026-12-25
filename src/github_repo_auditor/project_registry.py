@@ -84,9 +84,37 @@ DEFAULT_OVERRIDES: dict[str, str] = {
     "interruptionresume": "Interruption Resume Studio",
 }
 
-# Real operator-OS projects absent from the auditor's repo registry. None ship
-# built in.
-DEFAULT_SUPPLEMENTARY: list[dict] = []
+# Real operator-OS projects absent from the auditor's repo registry.
+DEFAULT_SUPPLEMENTARY: list[dict] = [
+    {
+        "canonical_key": "supp:personal-ops",
+        "display_name": "personal-ops",
+        "repo_full_name": None,
+        "group_key": "operator_infra",
+        "group_label": "Operator Infrastructure",
+        "section_marker": "Supplementary Projects",
+        "section_label": "Operator OS",
+        "lifecycle_state": "active",
+        "note": (
+            "Local operator control plane (127.0.0.1:46210). Most active "
+            "project in bridge-db yet absent from auditor portfolio-truth."
+        ),
+    },
+    {
+        "canonical_key": "supp:SecondBrain",
+        "display_name": "SecondBrain",
+        "repo_full_name": None,
+        "group_key": "operator_infra",
+        "group_label": "Operator Infrastructure",
+        "section_marker": "Supplementary Projects",
+        "section_label": "Operator OS",
+        "lifecycle_state": "active",
+        "note": (
+            "4-layer knowledge vault at ~/Documents/SecondBrain "
+            "(engraph-indexed). Not a git repo; absent from auditor."
+        ),
+    },
+]
 
 # Memory slugs that are notes about a project, not their own project.
 # slug -> parent canonical_key (empty string = pure meta, attach to nothing).
