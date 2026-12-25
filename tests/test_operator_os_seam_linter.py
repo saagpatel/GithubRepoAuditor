@@ -629,7 +629,9 @@ def test_identity_resolution_notion_projection_only_rows_pass(tmp_path: Path) ->
     truth, markdown = _passing_paths(tmp_path)
     _write_identity_truth(truth)
     notion_snapshot = tmp_path / "notion.json"
-    _write_notion_snapshot(notion_snapshot, ["app", "RAG Knowledge Base"])
+    _write_notion_snapshot(
+        notion_snapshot, ["Sandbox Local Portfolio Project", "RAG Knowledge Base"]
+    )
     result = lint_operator_os_seams(
         truth_path=truth,
         markdown_paths=markdown,

@@ -141,19 +141,29 @@ def test_the_linter_stops(config: Path, monkeypatch, capsys) -> None:
     assert "overrides.local.json" in capsys.readouterr().err
 
 
-def test_a_damaged_map_stops_a_campaign_before_github_is_changed(
-    config: Path, monkeypatch
+@pytest.mark.parametrize("target", ["all", "notion", "github"])
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("notion-repo-map", "{"),
+        ("notion-repo-map", '{"open-repo": {}, "quiet-repo": []}'),
+        ("notion-repo-map", '{"open-repo": {}, "quiet-repo": {"localProjectId": 1}}'),
+        ("project-registry-overrides", "{"),
+    ],
+)
+def test_a_damaged_file_stops_a_campaign_before_github_is_changed(
+    config: Path, monkeypatch, target: str, name: str, text: str
 ) -> None:
     from github_repo_auditor import ops_writeback
     from github_repo_auditor.app import run_audit
 
-    (config / "notion-repo-map.local.json").write_text("{")
+    (config / f"{name}.local.json").write_text(text)
     monkeypatch.chdir(config.parent)
     monkeypatch.setattr(
         ops_writeback, "apply_github_writeback", lambda *_, **__: pytest.fail("sent")
     )
-    args = SimpleNamespace(campaign="x", writeback_apply=True, writeback_target="all")
-    with pytest.raises(LocalConfigError, match="notion-repo-map.local.json"):
+    args = SimpleNamespace(campaign="x", writeback_apply=True, writeback_target=target)
+    with pytest.raises(LocalConfigError, match=f"{name}.local.json"):
         run_audit._apply_ops_writeback(None, args, object(), config.parent)
 
 
@@ -166,3 +176,54 @@ def test_the_watch_loop_does_not_go_on_with_a_damaged_file(monkeypatch) -> None:
     monkeypatch.setattr(watch.time, "sleep", lambda _: pytest.fail("went on"))
     with pytest.raises(LocalConfigError):
         watch.run_watch_loop(audit, interval=1)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs pipes")
+def test_a_pipe_is_an_error_and_not_waited_for(config: Path) -> None:
+    os.mkfifo(config / "notion-repo-map.local.json")
+    with pytest.raises(LocalConfigError, match="is not a file"):
+        local_or_tracked(config / "notion-repo-map.json")
+
+
+def test_the_linter_uses_the_same_notion_rules_as_the_registry(
+    config: Path, monkeypatch
+) -> None:
+    linter = operator_os_seam_linter
+    monkeypatch.setattr(
+        linter,
+        "DEFAULT_PROJECT_REGISTRY_OVERRIDES_PATH",
+        config / "project-registry-overrides.json",
+    )
+    (config / "project-registry-overrides.local.json").write_text(
+        json.dumps(
+            {
+                "notion_title_aliases": {"Quiet Title": "open-repo"},
+                "notion_projection_only_rows": {"Quiet Row": "made up"},
+                "supplementary": [],
+            }
+        )
+    )
+    seen = ["Quiet Title", "Quiet Row", "app"]
+    monkeypatch.setattr(
+        linter,
+        "_read_emitted_identities",
+        lambda **_: [
+            {"value": v, "source": "notion", "field": "title", "artifact": "made-up"}
+            for v in seen
+        ],
+    )
+    truth = {
+        "projects": [
+            {"identity": {"display_name": "open-repo", "project_key": "open-repo"}}
+        ]
+    }
+    findings = linter._check_identity_resolution(
+        truth,
+        bridge_db_path=None,
+        notification_db_path=None,
+        notion_snapshot_path=None,
+        identity_since=None,
+    )
+    text = str(findings)
+    assert "app" in text
+    assert "Quiet Title" not in text and "Quiet Row" not in text

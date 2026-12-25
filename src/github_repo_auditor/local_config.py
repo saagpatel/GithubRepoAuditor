@@ -7,6 +7,10 @@ import os
 from pathlib import Path
 
 
+PROJECT_MAP_NAME = "notion-repo-map.json"
+OVERRIDES_NAME = "project-registry-overrides.json"
+
+
 class LocalConfigError(SystemExit):
     """A local config file is there but cannot be used. Never quotes the file.
 
@@ -30,6 +34,9 @@ def local_or_tracked(tracked: Path) -> Path:
         return tracked
     except OSError:
         raise LocalConfigError(f"{local} cannot be read") from None
+    if not local.is_file():
+        # Also a pipe: reading it would wait for ever.
+        raise LocalConfigError(f"{local} is not a file")
     try:
         public = local.samefile(tracked)
         data = json.loads(
@@ -51,11 +58,22 @@ def local_or_tracked(tracked: Path) -> Path:
     ]
     if not isinstance(data.get("sources", {}), dict):
         unfit.append("sources")
+    if tracked.name == PROJECT_MAP_NAME:
+        unfit += [
+            key
+            for key, row in data.items()
+            if not key.startswith("_")
+            and not (isinstance(row, dict) and _is_text(row.get("localProjectId", "")))
+        ]
     if unfit:
         raise LocalConfigError(
-            f"{local}: {len(unfit)} key(s) of {tracked.name} are missing or of another type"
+            f"{local}: {len(unfit)} key(s) are missing or of another type"
         )
     return local
+
+
+def _is_text(value: object) -> bool:
+    return isinstance(value, str)
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:

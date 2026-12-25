@@ -218,6 +218,7 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
     tier_zero = {
         "MCPAudit": "infrastructure",
         "mcp-trust": "infrastructure",
+        "bridge-db": "infrastructure",
         "GithubRepoAuditor": "infrastructure",
         "saagpatel/operant": "infrastructure",
         "AIGCCore": "infrastructure",
@@ -255,7 +256,6 @@ def test_live_catalog_matches_operator_attention_reconciliation() -> None:
 
     # These were archived on GitHub, so each row carries the archive contract.
     for repo_name in (
-        "bridge-db",
         "portfolio-health",
         "knowledgecore",
         "AIWorkFlow",
