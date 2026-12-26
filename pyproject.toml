@@ -44,6 +44,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-xdist>=3.8",
     # Ruff 0.16 enables a materially wider ruleset under the repository's
     # implicit selection; keep CI on the reviewed 0.15 line until that migration
     # is handled as its own cleanup change.

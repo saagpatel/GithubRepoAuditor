@@ -24,7 +24,7 @@ check-python: require-tools
 	uv run --locked --extra dev ruff format --check src/ tests/
 	uv run --locked --extra dev mypy $(MYPY_MODULES)
 	uv run --locked python scripts/generate_portfolio_truth_contract_fixture.py --check
-	uv run --locked --extra dev --extra serve --extra config --extra build pytest -q -k 'not semantic_index'
+	uv run --locked --extra dev --extra serve --extra config --extra build pytest -q -n 4 --dist loadfile -k 'not semantic_index'
 
 check-web:
 	@command -v pnpm >/dev/null 2>&1 || { echo "Missing pnpm. Install the Node and pnpm pins in web/, then run make setup."; exit 1; }
