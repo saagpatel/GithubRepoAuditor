@@ -192,10 +192,11 @@ class TestNarrowCandidates:
     def test_target_tier_too_far_skipped(self):
         """A Bronze repo with max_missing=1 should be skipped if it needs >1 requirement."""
         repo = _bronze_repo("BronzeB")
-        result = narrow_candidates([repo], max_missing=1)
-        # Bronze repos typically need multiple requirements for Silver; at max_missing=1 many skip
-        # At least verify no crash; may or may not return entries depending on actual gap
-        assert isinstance(result, list)
+        [(_, _, gap)] = narrow_candidates([repo], max_missing=10)
+        missing = len(gap.missing_requirements)
+        assert missing > 1
+        assert narrow_candidates([repo], max_missing=1) == []
+        assert len(narrow_candidates([repo], max_missing=missing)) == 1
 
     def test_already_qualifying_repo_skipped(self):
         """If a repo already qualifies for target, missing_requirements is empty → skip."""
@@ -258,9 +259,10 @@ class TestBuildSuggestPrompt:
         assert "rationale" in prompt
 
     def test_empty_candidates_produces_prompt(self):
-        """build_suggest_prompt with empty list should not crash."""
+        """Without candidates the prompt still carries the instructions."""
         prompt = build_suggest_prompt([])
-        assert isinstance(prompt, str)
+        assert "Return ONLY the JSON array" in prompt
+        assert "repo_name:" not in prompt
 
 
 # ── parse_suggest_response ────────────────────────────────────────────────────
@@ -1863,10 +1865,10 @@ class TestGenerateSuggestionsDismissIntegration:
     def test_no_output_dir_no_dismissed_filtering(self):
         """Without output_dir, dismissed file is not consulted."""
         repos = [self._bronze_repo("AnyRepo")]
-        # Should not raise even if no output_dir
-        suggestions, _ = generate_suggestions(repos, force_deterministic=True)
-        # No assertion on names — just ensure it runs cleanly
-        assert isinstance(suggestions, list)
+        with patch.object(_si_mod, "load_dismissed") as mock_load:
+            suggestions, _ = generate_suggestions(repos, force_deterministic=True)
+        mock_load.assert_not_called()
+        assert [s.repo_name for s in suggestions] == ["AnyRepo"]
 
 
 # ── Arc G Sprint 11.4 — CLI dismiss tests ────────────────────────────────────

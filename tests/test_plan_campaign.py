@@ -529,39 +529,22 @@ class TestCLIDispatch:
                     pass
         mock_dispatch.assert_called_once()
 
-    def test_boot_no_truth_file_exits_cleanly(self) -> None:
+    def test_boot_no_truth_file_exits_cleanly(self, tmp_path: Path) -> None:
         """--plan-campaign with no portfolio-truth-latest.json exits with meaningful message."""
-        with tempfile.TemporaryDirectory() as tmp:
-            output_dir = Path(tmp)
-            # No truth file
+        from github_repo_auditor.cli import main
 
-            captured_output: list[str] = []
-            with patch(
-                "github_repo_auditor.cli.print_info",
-                side_effect=lambda msg: captured_output.append(msg),
-            ):
-                with patch(
-                    "sys.argv",
-                    [
-                        "audit",
-                        "report",
-                        "someuser",
-                        "--plan-campaign",
-                        "test goal",
-                        "--output-dir",
-                        str(output_dir),
-                    ],
-                ):
-                    try:
-                        from github_repo_auditor.cli import main
-
-                        main()
-                    except SystemExit:
-                        # The test only verifies clean handling; CLI exits are expected here.
-                        pass
-                    except Exception:  # noqa: BLE001
-                        # The test captures output rather than failing on setup noise.
-                        pass
+        argv = ["audit", "report", "someuser", "--plan-campaign", "test goal"]
+        with (
+            patch(
+                "github_repo_auditor.app.campaign_workflow.print_info"
+            ) as mock_print_info,
+            patch("sys.argv", [*argv, "--output-dir", str(tmp_path)]),
+        ):
+            main()
+        mock_print_info.assert_called_once()
+        message = mock_print_info.call_args.args[0]
+        assert f"portfolio-truth-latest.json not found in {tmp_path}" in message
+        assert list(tmp_path.iterdir()) == []
 
 
 # ── load_approved_campaign_plans ──────────────────────────────────────────────

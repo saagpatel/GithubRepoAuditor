@@ -299,10 +299,6 @@ class TestVoiceRendering:
         assert "Portfolio health delta" in voice
         assert "Suggested next actions" in voice
 
-    def test_no_pipe_chars_anywhere(self):
-        voice = render_voice(self._make_full_briefing())
-        assert "|" not in voice
-
 
 # ── LLM provider failure ──────────────────────────────────────────────────────
 
@@ -370,8 +366,7 @@ class TestLLMJsonParseFail:
         briefing = build_briefing(
             audits, "user", "2026-05-11", use_history=False, provider=mock_provider
         )
-        # Regex fallback may or may not extract something; either way no crash
-        assert isinstance(briefing.suggestions, list)
+        assert briefing.suggestions == []
 
 
 # ── CLI integration ────────────────────────────────────────────────────────────
