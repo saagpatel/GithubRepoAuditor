@@ -247,14 +247,16 @@ def sync_notion_events(
     errors = 0
     updated_projects = 0
 
-    # Create new events
+    # Only a confirmed create can supply a subsequent project update.
+    created_events: list[dict] = []
     for event in events:
         if event["eventKey"] in existing_keys:
             deduped += 1
             continue
 
         page_id = _create_event_page(event, events_db_id, token, version)
-        if page_id:
+        if isinstance(page_id, str) and page_id.strip():
+            created_events.append(event)
             created += 1
         else:
             errors += 1
@@ -263,9 +265,9 @@ def sync_notion_events(
     # Update project derived fields
     # Group events by project ID for field updates
     project_audits: dict[str, dict] = {}
-    for event in events:
+    for event in created_events:
         pid = event.get("localProjectId")
-        if pid and event["eventKey"] not in existing_keys:
+        if pid:
             project_audits[pid] = _extract_audit_data(event)
 
     for project_id, audit_data in project_audits.items():
