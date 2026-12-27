@@ -197,7 +197,7 @@ def sync_notion_events(
     events_path: Path,
     config_dir: Path = Path("config"),
 ) -> dict:
-    """Push audit events to Notion. Returns {created, deduped, updated_projects, errors}."""
+    """Push audit events. Errors count failed creates and failed project updates."""
     token = get_notion_token()
     if not token:
         print("  NOTION_TOKEN not set. Skipping Notion sync.", file=sys.stderr)
@@ -273,6 +273,8 @@ def sync_notion_events(
     for project_id, audit_data in project_audits.items():
         if _update_project_fields(project_id, audit_data, token, version):
             updated_projects += 1
+        else:
+            errors += 1
         time.sleep(REQUEST_DELAY)
 
     print(

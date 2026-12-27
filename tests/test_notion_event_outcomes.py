@@ -52,3 +52,23 @@ def test_only_created_events_supply_project_updates(
         )
         for pid, index in [("first", 1), ("last", 4)]
     ]
+
+
+def test_project_failures_add_to_creation_errors(
+    tmp_path: Path, transport: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]
+) -> None:
+    create, update = transport
+    events = [
+        {"eventKey": key, "localProjectId": key}
+        for key in ("missing", "rejected", "denied", "ok")
+    ]
+    path = tmp_path / "events.json"
+    path.write_text(json.dumps({"events": events}))
+    create.side_effect = [None, "page-one", "page-two", "page-three"]
+    update.side_effect = [False, False, True]
+
+    result = sync.sync_notion_events(path)
+
+    assert [c.args[0] for c in update.call_args_list] == ["rejected", "denied", "ok"]
+    assert result == {"created": 3, "deduped": 0, "updated_projects": 1, "errors": 3}
+    assert "1 projects updated, 3 errors" in capsys.readouterr().err
