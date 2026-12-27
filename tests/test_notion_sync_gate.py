@@ -1,0 +1,163 @@
+"""Exercise the report writer with real event export and no provider access."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from github_repo_auditor import (
+    notion_client,
+    notion_dashboard,
+    notion_export,
+    notion_sync,
+)
+from github_repo_auditor.app import run_audit
+from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
+
+OK = {"created": 1, "deduped": 0, "updated_projects": 1, "errors": 0}
+
+
+@pytest.mark.parametrize(
+    "outcome,expected",
+    [
+        ({"skipped": True, "reason": "private detail"}, "failed"),
+        ({**OK, "skipped": True}, "failed"),
+        ({**OK, "partial": True}, "failed"),
+        ({**OK, "errors": 1}, "failed"),
+        ({**OK, "errors": False}, "failed"),
+        ({**OK, "created": -1, "deduped": 2}, "failed"),
+        ({**OK, "created": 0, "updated_projects": 0}, "failed"),
+        ({**OK, "updated_projects": 2}, "failed"),
+        (None, "failed"),
+        (RuntimeError("private detail"), "failed"),
+        ({}, "failed"),
+        (OK, "success"),
+        ({**OK, "created": 0, "deduped": 1, "updated_projects": 0}, "success"),
+        ({**OK, "created": 0, "updated_projects": 0}, "empty"),
+        (None, "export"),
+        (None, "watch"),
+        (OK, "missing_credentials"),
+    ],
+)
+def test_sync_gate_preserves_local_reports(
+    outcome: object,
+    expected: str,
+    tmp_path: Path,
+    sample_metadata: RepoMetadata,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    report = AuditReport.from_audits(
+        "example",
+        [
+            RepoAudit(
+                metadata=sample_metadata,
+                analyzer_results=[],
+                overall_score=0.7,
+                completeness_tier="functional",
+            )
+        ],
+        [],
+        1,
+    )
+    args = SimpleNamespace(
+        portfolio_profile="default",
+        collection=None,
+        excel_mode="standard",
+        html=True,
+        badges=False,
+        notion=True,
+        notion_sync=expected != "export",
+        portfolio_readme=False,
+        readme_suggestions=False,
+        pdf=False,
+        review_pack=False,
+        auto_archive=False,
+        narrative=False,
+        governance_view="all",
+        watch=expected == "watch",
+    )
+    for name in ("_apply_ops_writeback", "_apply_governance_view_filter"):
+        monkeypatch.setattr(run_audit, name, Mock())
+    for name in (
+        "_apply_portfolio_catalog",
+        "_enrich_report_with_operator_state",
+        "_apply_scorecards",
+        "_apply_operating_paths",
+    ):
+        monkeypatch.setattr(run_audit, name, Mock(return_value=report))
+    for name in (
+        "history.load_trend_data",
+        "history.load_repo_score_history",
+        "history.find_previous",
+        "warehouse.write_warehouse_snapshot",
+        "excel_export.export_excel",
+    ):
+        monkeypatch.setattr("github_repo_auditor." + name, Mock(return_value=None))
+    html = Mock(return_value={"html_path": "local.html"})
+    monkeypatch.setattr("github_repo_auditor.web_export.export_html_dashboard", html)
+    mapping = (
+        {}
+        if expected == "empty"
+        else {sample_metadata.name: {"localProjectId": "project"}}
+    )
+    monkeypatch.setattr(notion_export, "_load_project_map", Mock(return_value=mapping))
+    sync = Mock(return_value=outcome)
+    if isinstance(outcome, Exception):
+        sync.side_effect = outcome
+    monkeypatch.setattr(notion_sync, "sync_notion_events", sync)
+    monkeypatch.setattr(
+        notion_client,
+        "get_notion_token",
+        lambda: "" if expected == "missing_credentials" else "fixture",
+    )
+    monkeypatch.setattr(
+        notion_client, "load_notion_config", lambda _: {"events_database_id": "db"}
+    )
+    followups = []
+    for name in (
+        "create_recommendation_run",
+        "create_audit_action_requests",
+        "patch_weekly_review",
+        "create_audit_history_entry",
+        "patch_project_completeness_cards",
+        "check_recommendation_followup",
+        "create_notion_dashboard",
+    ):
+        fn = Mock()
+        monkeypatch.setattr(
+            notion_dashboard if name == "create_notion_dashboard" else notion_sync,
+            name,
+            fn,
+        )
+        followups.append(fn)
+
+    def run() -> None:
+        run_audit._write_report_outputs(
+            report, args, tmp_path, archive=False, save_fingerprint_data=False
+        )
+
+    if expected in ("failed", "missing_credentials"):
+        with pytest.raises(SystemExit) as exit_status:
+            run()
+        assert exit_status.value.code == 1
+        err = capsys.readouterr().err
+        assert "Notion sync incomplete" in err
+        assert "private detail" not in err
+    elif expected == "watch":
+        with pytest.raises(RuntimeError, match="Notion sync incomplete"):
+            run()
+    else:
+        run()
+    assert sync.call_count == int(expected != "export")
+    assert [fn.call_count for fn in followups] == [
+        int(expected in ("success", "empty"))
+    ] * 7
+    html.assert_called_once()
+    events = next(tmp_path.glob("notion-audit-events-*.json"))
+    assert len(json.loads(events.read_text())["events"]) == int(expected != "empty")

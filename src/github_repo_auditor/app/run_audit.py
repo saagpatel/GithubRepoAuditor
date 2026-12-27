@@ -1070,6 +1070,22 @@ def _write_ghas_report(
         print_info(f"GHAS alerts report: {ghas_path}")
 
 
+def _notion_events_complete(result: object, expected: int) -> bool:
+    """Require an explicit, consistent success before dependent Notion writes."""
+    if not isinstance(result, dict) or result.get("skipped", False) is not False:
+        return False
+    counts = ("created", "deduped", "updated_projects", "errors")
+    if result.keys() - {*counts, "skipped"}:
+        return False
+    if any(type(result.get(key)) is not int or result[key] < 0 for key in counts):
+        return False
+    return (
+        result["errors"] == 0
+        and result["created"] + result["deduped"] == expected
+        and result["updated_projects"] <= result["created"]
+    )
+
+
 def _write_report_outputs(
     report: AuditReport,
     args,
@@ -1205,6 +1221,7 @@ def _write_report_outputs(
             if gist_urls:
                 _write_badges_markdown(report_data, output_dir / "badges", gist_urls)
 
+    notion_incomplete = False
     notion_info = ""
     if args.notion:
         from github_repo_auditor.notion_client import (
@@ -1231,10 +1248,22 @@ def _write_report_outputs(
             f"({notion_result['event_count']} events, {len(notion_result['unmapped'])} unmapped)"
         )
         if args.notion_sync:
-            sync_notion_events(notion_result["events_path"], Path("config"))
-            sync_token = get_notion_token()
-            sync_config = load_notion_config(Path("config"))
-            if sync_token and sync_config:
+            sync_token = None
+            sync_config = None
+            try:
+                result = sync_notion_events(
+                    notion_result["events_path"], Path("config")
+                )
+                if _notion_events_complete(result, notion_result["event_count"]):
+                    sync_token = get_notion_token()
+                    sync_config = load_notion_config(Path("config"))
+            except Exception:
+                # A provider exception may contain private request details.
+                # Keep unrelated local outputs and report failure below.
+                sync_config = None
+            if not sync_token or not sync_config:
+                notion_incomplete = True
+            else:
                 from github_repo_auditor.notion_dashboard import create_notion_dashboard
                 from github_repo_auditor.quick_wins import find_quick_wins
 
@@ -1426,6 +1455,14 @@ def _write_report_outputs(
 
     if _cost_tracker is not None:
         _cost_tracker.write_telemetry()
+
+    if notion_incomplete:
+        message = "Notion sync incomplete. Follow-ups skipped. Check event and project state before retrying."
+        if getattr(args, "watch", False):
+            # The watch loop reports per-cycle exceptions and continues.
+            raise RuntimeError(message)
+        print(message, file=sys.stderr)
+        raise SystemExit(1)
 
     cache_info = ""
     if cache:
