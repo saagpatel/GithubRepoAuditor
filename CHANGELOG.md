@@ -13,6 +13,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+- Only use newly created audit events to update Notion project fields. Failed and deduplicated events no longer supply updates.
+
 - Preserve missing workspace project keys as explicit inventory gaps across
   portfolio truth generations so consumers can surface incomplete scans.
 
