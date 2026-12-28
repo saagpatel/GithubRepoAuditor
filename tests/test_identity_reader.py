@@ -521,3 +521,23 @@ def test_unpacked_source_defaults(select, tmp_path, monkeypatch):
     (config / "notion-repo-map.json").write_bytes(b"{}")
     with pytest.raises(identity.IdentityError):
         identity.private_identity()
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_unverified_mount(select, monkeypatch, directory):
+    import stat
+
+    select(sample())
+    calls = []
+
+    def check(fd, *, writable):
+        assert writable is False
+        parent = stat.S_ISDIR(identity.os.fstat(fd).st_mode)
+        calls.append(parent)
+        if parent == directory:
+            raise OSError("Unverified mount")
+
+    monkeypatch.setattr(identity, "require_linux_mount", check)
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()
+    assert calls == ([True] if directory else [True, False])

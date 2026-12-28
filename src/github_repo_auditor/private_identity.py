@@ -8,10 +8,13 @@ import os
 import re
 import stat
 import sys
-from github_repo_auditor.replacement_metadata import require_private_access
+from importlib.metadata import distributions
 from importlib.resources import files
 from pathlib import Path
 from uuid import UUID
+
+from github_repo_auditor.replacement_metadata import require_private_access
+from github_repo_auditor.linux_publication_mount import require_linux_mount
 
 _LIMIT = 1024 * 1024
 
@@ -33,6 +36,19 @@ def _unique(pairs: list[tuple]) -> dict:
     return data
 
 
+def _wheel_owns(path: Path) -> bool:
+    for dist in distributions(name="github-repo-auditor", path=[str(path.parents[1])]):
+        if dist.read_text("WHEEL") is None:
+            continue
+        for item in dist.files or ():
+            if (
+                str(item) == "github_repo_auditor/private_identity.py"
+                and Path(dist.locate_file(item)).resolve() == path
+            ):
+                return True
+    return False
+
+
 def public_digest() -> str:
     """Bind the complete local replacement to the reviewed public defaults."""
     # Only public fingerprints belong in a distribution. Verify checkout
@@ -43,13 +59,14 @@ def public_digest() -> str:
     names = ("notion-repo-map.json", "project-registry-overrides.json")
     _require(isinstance(baseline, dict) and set(baseline) == set(names))
     path = Path(__file__).resolve()
+    source_layout = path.parents[1].name == "src" and not _wheel_owns(path)
     digests = []
     for name in names:
         fingerprint = baseline[name]
         _require(
             isinstance(fingerprint, str) and re.fullmatch("[a-f0-9]{64}", fingerprint)
         )
-        if path.parents[1].name == "src":
+        if source_layout:
             _require(
                 hashlib.sha256(
                     (path.parents[2] / "config" / name).read_bytes()
@@ -219,6 +236,7 @@ def _read_pinned(path: Path) -> bytes:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     parent_fd = os.open(path.parent, flags | os.O_DIRECTORY)
     try:
+        require_linux_mount(parent_fd, writable=False)
         parent = os.fstat(parent_fd)
         _require(
             stat.S_ISDIR(parent.st_mode)
@@ -229,6 +247,7 @@ def _read_pinned(path: Path) -> bytes:
             require_private_access(parent_fd, directory=True)
         fd = os.open(path.name, flags, dir_fd=parent_fd)
         try:
+            require_linux_mount(fd, writable=False)
             info = os.fstat(fd)
             _require(
                 stat.S_ISREG(info.st_mode)

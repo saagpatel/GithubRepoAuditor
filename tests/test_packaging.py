@@ -235,12 +235,13 @@ def test_workflows_install_package_and_use_audit_console_script():
     assert "Audit Regression:" not in contents
 
 
-def test_private_preflight_installed_wheel(distributions, tmp_path):
+@pytest.mark.parametrize("dirname", ["installed", "src"])
+def test_private_preflight_installed_wheel(distributions, tmp_path, dirname):
     import hashlib
     from tests.test_identity_reader import sample
 
     wheel, _ = distributions
-    target = tmp_path / "installed"
+    target = tmp_path / dirname
     subprocess.run(
         [
             "uv",
