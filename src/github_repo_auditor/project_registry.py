@@ -20,11 +20,14 @@ memory dir degrades to reduced coverage rather than failing the run.
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor.identity_names import (
+    NOTION_PROJECTION_POLICY_SCHEMA_VERSION as NOTION_PROJECTION_POLICY_SCHEMA_VERSION,
+    normalize as normalize,
+)
 from github_repo_auditor.private_identity import private_identity
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
@@ -32,7 +35,6 @@ from github_repo_auditor.private_identity import private_identity
 # 1.0 would otherwise accept the new document as the old contract and then fail
 # reaching for keys that are no longer emitted.
 SCHEMA_VERSION = "1.1"
-NOTION_PROJECTION_POLICY_SCHEMA_VERSION = "notion_projection_policy.v2"
 IDENTITY_ALIAS_MAP_DEPRECATES_AFTER = "2026-09-30"
 
 # Migration-only alias map for Operator-OS identity dialects found by the
@@ -159,18 +161,6 @@ DEFAULT_SOURCES: dict[str, str] = {
     "memory_dir": "~/.claude/projects/-Users-d/memory",
     "scoring_data_source_id": "35e04e4d-bcd8-45c0-b783-238edef210f7",
 }
-
-_NON_ALNUM = re.compile(r"[^a-z0-9]")
-
-
-def normalize(value: str | None) -> str:
-    """Lowercase, drop any taxonomy path prefix, strip non-alphanumerics."""
-    if not value:
-        return ""
-    text = str(value)
-    if "/" in text:
-        text = text.rsplit("/", 1)[-1]
-    return _NON_ALNUM.sub("", text.lower())
 
 
 def _repo_base(repo_full_name: str | None) -> str:

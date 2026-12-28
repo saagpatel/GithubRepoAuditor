@@ -37,14 +37,12 @@ def _unique(pairs: list[tuple]) -> dict:
 
 def public_digest() -> str:
     """Bind the complete local replacement to the reviewed public defaults."""
-    from github_repo_auditor.project_registry import IDENTITY_ALIAS_MAP
-
     config = Path(__file__).resolve().parents[2] / "config"
     blobs = [
         (config / name).read_bytes()
         for name in ("notion-repo-map.json", "project-registry-overrides.json")
     ]
-    blobs.append(json.dumps(IDENTITY_ALIAS_MAP, sort_keys=True).encode())
+    blobs.append(Path(__file__).with_name("project_registry.py").read_bytes())
     return hashlib.sha256(
         b"".join(hashlib.sha256(b).digest() for b in blobs)
     ).hexdigest()
@@ -64,7 +62,7 @@ def _strings(values: dict, normalize, *, allow_empty=False) -> None:
 
 
 def _validate(data: dict) -> None:
-    from github_repo_auditor.project_registry import (
+    from github_repo_auditor.identity_names import (
         NOTION_PROJECTION_POLICY_SCHEMA_VERSION,
         normalize,
     )

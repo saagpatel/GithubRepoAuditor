@@ -25,7 +25,7 @@ Do not store the private document, its digest or real examples in the repository
 - `schema` is `private_identity.v1`.
 - `public_sha256` comes from `github_repo_auditor.private_identity.public_digest()`
   in the reviewed source checkout. This covers both public JSON files and
-  the migration alias table. Review drift before repinning.
+  the entire project_registry.py source including its migration alias table. Review drift before repinning.
 - `projects` maps repository names to canonical lowercase hyphenated page
   UUIDs. Spellings differing only in case match. Punctuation and suffix
   variants require explicit enrollment. Conflicting normalized entries fail.
