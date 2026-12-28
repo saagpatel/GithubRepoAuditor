@@ -33,6 +33,8 @@ OK = {"created": 1, "deduped": 0, "updated_projects": 1, "errors": 0}
         ({**OK, "created": 0, "updated_projects": 0}, "failed"),
         ({**OK, "updated_projects": 2}, "failed"),
         (None, "failed"),
+        (None, "targeted"),
+        (None, "unchanged"),
         (RuntimeError("private detail"), "failed"),
         ({}, "failed"),
         (OK, "success"),
@@ -73,8 +75,10 @@ def test_sync_gate_preserves_local_reports(
         output_dir=str(tmp_path),
         skip_forks=False,
         skip_archived=False,
-        repos=None,
-        incremental=False,
+        repos=[sample_metadata.name] if expected == "targeted" else None,
+        diff=None,
+        campaign=None,
+        incremental=expected == "unchanged",
         username="example",
         create_issues=True,
         portfolio_profile="default",
@@ -93,6 +97,29 @@ def test_sync_gate_preserves_local_reports(
         governance_view="all",
         watch=expected == "watch",
     )
+    if expected in ("targeted", "unchanged"):
+        report.baseline_context = run_audit.build_baseline_context_from_args(
+            args, scoring_profile="default", portfolio_baseline_size=1
+        )
+        report.baseline_signature = report.baseline_context["baseline_signature"]
+        prior = tmp_path / "baseline.json"
+        prior.write_text(json.dumps(report.to_dict()))
+        monkeypatch.setattr(
+            run_audit,
+            "_load_latest_report",
+            Mock(return_value=(prior, report.to_dict())),
+        )
+        pushed = sample_metadata.pushed_at
+        monkeypatch.setattr(
+            "github_repo_auditor.history.load_fingerprints",
+            Mock(
+                return_value={
+                    sample_metadata.name: {
+                        "pushed_at": pushed.isoformat() if pushed else None
+                    }
+                }
+            ),
+        )
     monkeypatch.setattr(run_audit, "GitHubClient", Mock())
     monkeypatch.setattr(
         run_audit, "_fetch_repo_metadata", Mock(return_value=([sample_metadata], []))
@@ -161,11 +188,15 @@ def test_sync_gate_preserves_local_reports(
     def run() -> None:
         run_audit._run_main_audit_cycle(args, None)
 
-    if expected in ("failed", "missing_credentials"):
+    if expected in ("failed", "missing_credentials", "targeted", "unchanged"):
         with pytest.raises(SystemExit) as exit_status:
             run()
         assert exit_status.value.code == 1
         err = capsys.readouterr().err
+        if expected == "unchanged":
+            assert "No changes. Regenerating" in err
+        if expected == "targeted":
+            assert "Targeted audit:" in err
         assert "Notion sync incomplete" in err
         assert "private detail" not in err
     elif expected == "watch":
@@ -177,7 +208,10 @@ def test_sync_gate_preserves_local_reports(
     assert [fn.call_count for fn in followups] == [
         int(expected in ("success", "empty"))
     ] * 7
-    issues.assert_called_once()
+    if expected in ("targeted", "unchanged"):
+        issues.assert_not_called()
+    else:
+        issues.assert_called_once()
     html.assert_called_once()
     events = next(tmp_path.glob("notion-audit-events-*.json"))
     assert len(json.loads(events.read_text())["events"]) == int(expected != "empty")
