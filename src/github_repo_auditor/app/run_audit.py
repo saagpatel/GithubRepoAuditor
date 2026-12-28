@@ -266,6 +266,8 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         )
         return
 
+    # Keep the entire filtered cohort for scoring, coverage and watch state.
+    pending = repos
     resumed_names: set[str] = set()
     resumed_audits: list[RepoAudit] = []
     if getattr(args, "resume", False):
@@ -274,10 +276,24 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         saved = load_progress(output_dir)
         if saved:
             completed_dicts, _run_meta = saved
-            for audit_dict in completed_dicts:
+            selected = {repo.full_name: repo for repo in repos}
+            for audit_dict in (
+                completed_dicts if isinstance(completed_dicts, list) else []
+            ):
                 try:
-                    resumed_audits.append(_audit_from_dict(audit_dict))
-                    resumed_names.add(audit_dict.get("metadata", {}).get("name", ""))
+                    metadata = audit_dict["metadata"]
+                    key = metadata["full_name"]
+                    if (
+                        key not in selected
+                        or key in resumed_names
+                        or metadata != selected[key].to_dict()
+                    ):
+                        continue
+                    audit = _audit_from_dict(audit_dict)
+                    if audit.to_dict() != audit_dict:
+                        continue
+                    resumed_audits.append(audit)
+                    resumed_names.add(key)
                 except Exception:
                     # Skip corrupt resume entries and continue with the rest.
                     pass
@@ -285,11 +301,11 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
                 print_info(
                     f"Resumed {len(resumed_audits)} previously completed repo(s)"
                 )
-                repos = [r for r in repos if r.name not in resumed_names]
+                pending = [r for r in repos if r.full_name not in resumed_names]
 
     runtime_stats: dict[str, float] = {}
     audits = _analyze_repos(
-        repos,
+        pending,
         args=args,
         client=client,
         portfolio_lang_freq=_portfolio_lang_freq_for_filtered_baseline(repos),

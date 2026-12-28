@@ -481,3 +481,55 @@ def test_managed_owner(select):
         select(dict(doc, owner=bad))
         with pytest.raises(identity.IdentityError):
             identity.private_identity()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_resumed_producer_coverage(
+    select, tmp_path, monkeypatch, sample_metadata, missing
+):
+    from dataclasses import replace
+    from github_repo_auditor.app import run_audit
+    from github_repo_auditor.models import RepoAudit
+    from github_repo_auditor.progress import save_progress
+    from tests.test_cli_hardening import _make_args
+
+    select(sample())
+    repos = [
+        replace(sample_metadata, name=n, full_name="sample/" + n)
+        for n in ("widget", "second", "third")
+    ]
+
+    def audit(repo):
+        return RepoAudit(repo, [], 80, "functional")
+
+    saved = audit(repos[0]).to_dict()
+    foreign = audit(replace(repos[1], full_name="another/second")).to_dict()
+    stale = audit(replace(repos[2], archived=True)).to_dict()
+    save_progress(tmp_path, [foreign, saved, saved, {}, stale], {})
+    monkeypatch.setattr(run_audit, "_fetch_repo_metadata", lambda *_: (repos, []))
+
+    def analyze(pending, **kwargs):
+        assert pending == repos[1:]
+        return [audit(r) for r in (pending[:1] if missing else pending)]
+
+    monkeypatch.setattr(run_audit, "_analyze_repos", analyze)
+    captured = {}
+
+    def capture(report, *args, **kwargs):
+        captured.update(report.to_dict())
+        return {}
+
+    monkeypatch.setattr(run_audit, "_write_report_outputs", capture)
+    monkeypatch.setattr(run_audit, "_print_output_summary", lambda *a: None)
+    args = _make_args(
+        username="sample", resume=True, output_dir=str(tmp_path), preflight_mode="off"
+    )
+    run_audit._run_main_audit_cycle(args, None)
+    assert captured["portfolio_baseline_size"] == 3
+    assert captured["repos_audited"] == (2 if missing else 3)
+    assert captured["errors"] == []
+    if missing:
+        with pytest.raises(identity.IdentityError):
+            identity.check_audit_coverage(captured, reconcile=True)
+    else:
+        assert identity.check_audit_coverage(captured, reconcile=True) == sample()
