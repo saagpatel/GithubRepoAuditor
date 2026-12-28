@@ -288,3 +288,69 @@ def test_no_unicode_identity_collisions(select, component):
     select(doc)
     with pytest.raises(identity.IdentityError):
         identity.check_audit_coverage({"audits": [{"metadata": row}]})
+
+
+@pytest.mark.parametrize("mode", ["incremental", "ful", "targeted", None, ""])
+def test_reconcile_demands_full(select, mode):
+    select(sample())
+    report = dict(
+        audits=[dict(metadata=dict(name="widget", full_name="sample/widget"))]
+    )
+    if mode is not None:
+        report["run_mode"] = mode
+    with pytest.raises(identity.IdentityError):
+        identity.check_audit_coverage(report, reconcile=True)
+    identity.check_audit_coverage(dict(report, run_mode="full"), reconcile=True)
+
+
+@pytest.mark.parametrize("remote", ["maß/widget", "sample/maß"])
+def test_remote_before_casefold(select, remote):
+    doc = sample()
+    doc["registry"]["supplementary"][0]["repo_full_name"] = remote
+    select(doc)
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "supp:",
+        "supp: ",
+        "sample/widget/x",
+        "bare",
+        "-/widget",
+        "sample/..",
+        "maß/widget",
+    ],
+)
+def test_bad_alias(select, target):
+    doc = sample()
+    doc["aliases"]["legacy"] = target
+    select(doc)
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()
+    doc["aliases"].update(legacy="supp:widget", second="sample/widget")
+    select(doc)
+    assert identity.private_identity() == doc
+
+
+def test_directory_fd_closed(select, monkeypatch):
+    path = select(sample())
+    path.unlink()
+    path.mkdir()
+    opened = []
+    real = identity.os.open
+
+    def track(*args, **kwargs):
+        fd = real(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    with monkeypatch.context() as context:
+        context.setattr(identity.os, "open", track)
+        with pytest.raises(identity.IdentityError):
+            identity.private_identity()
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        identity.os.fstat(opened[0])

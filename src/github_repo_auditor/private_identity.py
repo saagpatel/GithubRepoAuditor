@@ -120,6 +120,12 @@ def _validate(data: dict) -> None:
     for name, page in required.items():
         _require(name in projects and projects[name] == page)
     _strings(data["aliases"], normalize)
+    for target in data["aliases"].values():
+        if target.startswith("supp:"):
+            _require(_text(target[5:]))
+        else:
+            parts = target.split("/")
+            _require(len(parts) == 2 and _owner(parts[0]) and _repo(parts[1]))
     policy = data["registry"]
     fields = {
         "overrides",
@@ -166,15 +172,15 @@ def _validate(data: dict) -> None:
             )
         )
         if row["repo_full_name"]:
-            remote = row["repo_full_name"].casefold()
+            remote = row["repo_full_name"]
             parts = remote.split("/")
             _require(
                 len(parts) == 2
                 and _owner(parts[0])
                 and _repo(parts[1])
-                and remote not in remotes
+                and remote.casefold() not in remotes
             )
-            remotes.add(remote)
+            remotes.add(remote.casefold())
         name = _normalize(row["display_name"])
         _require(name and name not in names)
         names.add(name)
@@ -210,15 +216,19 @@ def _read() -> dict | None:
             and not parent.st_mode & 0o077
         )
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            info = os.fstat(stream.fileno())
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
             _require(
                 stat.S_ISREG(info.st_mode)
                 and info.st_uid == os.getuid()
                 and info.st_nlink == 1
                 and not info.st_mode & 0o077
             )
-            raw = stream.read(_LIMIT + 1)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(_LIMIT + 1)
+        finally:
+            os.close(fd)
         _require(len(raw) <= _LIMIT and hashlib.sha256(raw).hexdigest() == expected)
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
         _validate(data)
@@ -311,11 +321,9 @@ def check_audit_coverage(report_data: dict, *, reconcile: bool = False) -> None:
         key = meta["name"].casefold()
         _require(key not in present)
         present.add(key)
+    if reconcile and report_data.get("run_mode") != "full":
+        raise IdentityError("Only full audits can reconcile a private Notion campaign.")
     if report_data.get("run_mode") == "targeted":
-        if reconcile:
-            raise IdentityError(
-                "Targeted audits cannot reconcile a private Notion campaign."
-            )
         return
     if any(name.casefold() not in present for name in private["required_projects"]):
         raise IdentityError("Required Notion audit missing from full export.")
