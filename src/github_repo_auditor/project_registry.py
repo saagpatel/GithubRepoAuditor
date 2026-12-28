@@ -494,6 +494,8 @@ def build_project_registry(
                 raise IdentityError("Ambiguous private registry binding.")
             if matches:
                 retained[supp["canonical_key"]] = matches[0].canonical_key
+                matches[0].add_alias("supplementary:" + supp["display_name"])
+                matches[0].matchset.add(normalize(supp["display_name"]))
                 continue
         if supp["canonical_key"] in existing_keys:
             continue
@@ -700,9 +702,16 @@ def build_project_registry(
 def build_index(registry: dict) -> dict:
     """Precompute lookup structures from a built registry for resolve()."""
     norm2entry: dict[str, dict] = {}
+    ambiguous = set()
+    remotes = {}
+    duplicate_remotes = set()
     for entry in registry["entries"]:
         forms = {normalize(entry["display_name"])}
         if entry.get("repo_full_name"):
+            full = entry["repo_full_name"].casefold()
+            if full in remotes:
+                duplicate_remotes.add(full)
+            remotes[full] = entry
             forms.add(normalize(_repo_base(entry["repo_full_name"])))
         if "/" in (entry.get("canonical_key") or ""):
             forms.add(normalize(entry["canonical_key"]))
@@ -710,17 +719,36 @@ def build_index(registry: dict) -> dict:
             forms.add(normalize(_strip_alias_prefix(alias)))
         for form in forms:
             if form:
-                norm2entry.setdefault(form, entry)
+                if norm2entry.setdefault(form, entry) is not entry:
+                    ambiguous.add(form)
+    for form in ambiguous:
+        norm2entry.pop(form, None)
+    for full in duplicate_remotes:
+        remotes.pop(full, None)
     override_norm = {
         normalize(raw): key
         for raw, key in registry.get("resolution_overrides", {}).items()
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    return {"norm2entry": norm2entry, "override_norm": override_norm, "by_key": by_key}
+    return {
+        "remotes": remotes,
+        "norm2entry": norm2entry,
+        "override_norm": override_norm,
+        "by_key": by_key,
+    }
 
 
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
+    if name and "/" in name:
+        entry = index["remotes"].get(name.casefold())
+        if entry is None:
+            return None
+        return {
+            "canonical_key": entry["canonical_key"],
+            "display_name": entry["display_name"],
+            "matched_via": "remote",
+        }
     norm = normalize(name)
     if not norm:
         return None

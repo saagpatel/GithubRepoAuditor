@@ -842,3 +842,161 @@ def test_existing_private_action(select, tmp_path, monkeypatch, case):
         )
     query.assert_called_once()
     provider.assert_not_called()
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_qualified_registry_lookup(select, reverse):
+    doc = sample()
+    doc["registry"]["supplementary"][0]["repo_full_name"] = "sample/widget"
+    select(doc)
+    snap = {
+        "projects": [
+            {
+                "identity": dict(
+                    project_key="checkout",
+                    display_name="Widget",
+                    repo_full_name="other/widget",
+                )
+            }
+        ]
+    }
+    result = registry.build_project_registry(snap)
+    if reverse:
+        result["entries"].reverse()
+    index = registry.build_index(result)
+    assert registry.resolve("SAMPLE/widget", index)["canonical_key"] == "supp:widget"
+    assert registry.resolve("other/widget", index)["canonical_key"] == "checkout"
+    assert registry.resolve("absent/widget", index) is None
+    assert registry.resolve("widget", index) is None
+    result["resolution_overrides"]["widget"] = "checkout"
+    assert (
+        registry.resolve("widget", registry.build_index(result))["canonical_key"]
+        == "checkout"
+    )
+
+
+def test_merged_display_binding(select, tmp_path, monkeypatch):
+    doc = sample()
+    doc["registry"]["supplementary"][0].update(
+        display_name="Widget Dashboard", repo_full_name="sample/widget"
+    )
+    select(doc)
+    path = tmp_path / "snapshot.json"
+    path.write_text("{}")
+    monkeypatch.setattr(
+        sources,
+        "verified_notion_snapshot",
+        lambda *a, **kw: ([{"title": "Widget Dashboard", "page_id": PAGE}], None),
+    )
+    snap = {
+        "projects": [
+            {
+                "identity": dict(
+                    project_key="checkout",
+                    display_name="Widget",
+                    repo_full_name="sample/widget",
+                )
+            }
+        ]
+    }
+    result = registry.build_project_registry(snap, notion_snapshot_path=path)
+    assert result["entries"][0]["notion_local_page_id"] == PAGE
+    assert (
+        registry.resolve("Widget Dashboard", registry.build_index(result))[
+            "canonical_key"
+        ]
+        == "checkout"
+    )
+
+
+@pytest.mark.parametrize("evidence", ["snapshot", "ref"])
+def test_warehouse_reapply(select, tmp_path, monkeypatch, sample_metadata, evidence):
+    from datetime import timedelta
+    from tests.test_cli_hardening import _make_report_dict
+    from github_repo_auditor import warehouse
+    from github_repo_auditor.report_state import report_from_dict
+
+    select(sample())
+    action = dict(
+        repo="widget",
+        repo_full_name="sample/widget",
+        action_id="one",
+        title="sample",
+        body="sample",
+        campaign_type="demo",
+    )
+    data = {
+        "run_mode": "full",
+        "audits": [{"metadata": {"name": "widget", "full_name": "sample/widget"}}],
+    }
+    pages = []
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync,
+        "_load_notion_config",
+        lambda _: {"action_requests_db_id": "fixture"},
+    )
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        notion_sync,
+        "_query_notion_collection",
+        lambda *a, **kw: Mock(
+            status_code=200, json=lambda: {"results": pages, "has_more": False}
+        ),
+    )
+    mutations = Mock(
+        return_value=Mock(
+            status_code=200, json=lambda: {"id": "original", "url": "fixture"}
+        )
+    )
+    monkeypatch.setattr(notion_sync, "_notion_request", mutations)
+
+    def state():
+        return warehouse.private_campaign_state(
+            tmp_path, "demo", warehouse.load_latest_campaign_state(tmp_path, "demo")
+        )
+
+    def apply():
+        return notion_sync.sync_campaign_actions(
+            [action], {}, apply=True, audit_report=data, previous_state=state()
+        )
+
+    results, refs, _ = apply()
+    report = report_from_dict(_make_report_dict(sample_metadata))
+    report.campaign_summary = {"campaign_type": "demo"}
+    report.writeback_results = {
+        "mode": "apply",
+        "results": results if evidence == "snapshot" else results[1:],
+    }
+    report.action_runs = [dict(action, target="notion", status="created")]
+    report.campaign_history = list(report.action_runs)
+    report.external_refs = refs if evidence == "ref" else {}
+    warehouse.write_warehouse_snapshot(report, tmp_path)
+    assert set(state()["actions"]) == {"one"}
+    page = {
+        "id": "original",
+        "properties": {
+            "Local Project": {"relation": [{"id": PAGE}]},
+            "Action ID": {"rich_text": [{"plain_text": "one"}]},
+        },
+    }
+    pages.append(page)
+    apply()
+    assert mutations.call_count == 2
+    mutations.reset_mock()
+    for mode in ("preview", "apply"):
+        report.generated_at += timedelta(minutes=1)
+        report.writeback_results = {"mode": mode, "results": []}
+        report.action_runs = []
+        report.campaign_history = []
+        report.external_refs = {}
+        warehouse.write_warehouse_snapshot(report, tmp_path)
+        assert state()["actions"]["one"]["notion_action_page_id"] == "original"
+        for pages in ([dict(page, id="replacement")], []):
+            with pytest.raises(identity.IdentityError, match="history"):
+                apply()
+        with pytest.raises(identity.IdentityError, match="closures"):
+            notion_sync.sync_campaign_actions(
+                [], {}, apply=True, audit_report=data, previous_state=state()
+            )
+    mutations.assert_not_called()

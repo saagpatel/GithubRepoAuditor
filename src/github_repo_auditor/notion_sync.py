@@ -481,6 +481,8 @@ def _existing_private_actions(actions, previous_state, token, config):
         prior = previous.get("notion_action_page_id") or (
             previous.get("external_refs") or {}
         ).get("notion_action_page_id")
+        snapshot = (previous.get("snapshots") or {}).get("notion-action", {})
+        prior = prior or (snapshot.get("details") or {}).get("page_id")
         page = rows[0] if rows else None
         if rows:
             props = page["properties"]

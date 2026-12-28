@@ -68,3 +68,9 @@ Private action queries must be complete and unique. The existing page must
 match the selected relation and any previously recorded page ID. Existing
 actions are never reparented. Combined runs read before GitHub and recheck at
 Notion. Independent service failures cannot be rolled back atomically.
+
+Private report writeback uses successful action receipts and recorded page
+references across prior applies of that campaign. Previews cannot authorize
+a replacement page. Direct callers should supply private_campaign_state with
+the latest state and the same warehouse. Qualified registry lookups require
+the exact remote, ignoring case. Ambiguous bare names require an override.

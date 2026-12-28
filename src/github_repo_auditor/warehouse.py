@@ -2298,6 +2298,64 @@ def load_latest_campaign_state(output_dir: Path, campaign_type: str) -> dict:
     return {"campaign_type": campaign_type, "actions": actions, "run_id": run_id}
 
 
+def private_campaign_state(output_dir: Path, campaign_type: str, state: dict) -> dict:
+    """Retain provider identities across preview and partial runs without changing stored receipts."""
+    actions = {
+        key: dict(value)
+        for key, value in state.get("actions", {}).items()
+        if not key.startswith("unattributed::notion-campaign:")
+    }
+    conn = _connect(output_dir)
+    if conn is None:
+        return {**state, "actions": actions}
+    try:
+        rows = conn.execute(
+            """
+            SELECT c.run_id,k.action_id,s.repo_id,s.status,s.details_json,
+                   r.ref_value,h.repo_id AS history_repo
+            FROM campaign_runs c
+            JOIN audit_runs a ON a.run_id=c.run_id
+            JOIN (
+                SELECT run_id,action_id FROM campaign_target_snapshots WHERE target='notion-action'
+                UNION SELECT run_id,action_id FROM external_refs WHERE ref_key='notion_action_page_id'
+            ) k ON k.run_id=c.run_id
+            LEFT JOIN campaign_target_snapshots s ON s.run_id=k.run_id AND s.action_id=k.action_id AND s.target='notion-action'
+            LEFT JOIN campaign_history h ON h.run_id=k.run_id AND h.action_id=k.action_id
+            LEFT JOIN external_refs r ON r.run_id=k.run_id AND r.action_id=k.action_id AND r.ref_key='notion_action_page_id'
+            WHERE c.campaign_type=? AND c.mode='apply'
+            ORDER BY a.generated_at DESC,c.run_id DESC
+        """,
+            (campaign_type,),
+        ).fetchall()
+    finally:
+        conn.close()
+    seen = set()
+    for row in rows:
+        key = row["action_id"]
+        if key in seen or row["status"] in {"failed", "skipped"}:
+            continue
+        details = json.loads(row["details_json"] or "{}")
+        page = details.get("page_id") or row["ref_value"]
+        if not page:
+            continue
+        if row["ref_value"] and row["ref_value"] != page:
+            raise ValueError("Conflicting action page evidence.")
+        seen.add(key)
+        full = row["repo_id"] or row["history_repo"] or ""
+        item = actions.setdefault(
+            key, {"action_id": key, "snapshots": {}, "external_refs": {}}
+        )
+        if (
+            full
+            and item.get("repo_full_name")
+            and item["repo_full_name"].casefold() != full.casefold()
+        ):
+            raise ValueError("Campaign history conflicts with previous owner.")
+        item["repo_full_name"] = full or item.get("repo_full_name", "")
+        item["notion_action_page_id"] = page
+    return {**state, "actions": actions}
+
+
 def _coerce_action_sync_snapshot_field(operator_summary: dict, key: str, default):
     value = operator_summary.get(key, default)
     if value is None:

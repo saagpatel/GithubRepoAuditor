@@ -986,6 +986,16 @@ def _apply_ops_writeback(
     )
 
     previous_state = load_latest_campaign_state(output_dir, args.campaign)
+    if (
+        args.writeback_apply
+        and args.writeback_target in {"notion", "all"}
+        and private_enabled()
+    ):
+        from github_repo_auditor.warehouse import private_campaign_state
+
+        previous_state = private_campaign_state(
+            output_dir, args.campaign, previous_state
+        )
     audit_report = report.to_dict()
     campaign_summary, actions = build_campaign_bundle(
         audit_report,
