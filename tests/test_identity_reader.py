@@ -172,3 +172,47 @@ def test_unconfigured(monkeypatch):
     assert identity.private_identity() is None
     assert not identity.private_enabled()
     identity.check_audit_coverage({})
+
+
+@pytest.mark.parametrize("mode", ["targeted", "full"])
+def test_wrong_owner_under_legacy_normalization(select, mode):
+    select(sample())
+    rows = [{"metadata": {"name": "wid-get", "full_name": "other/wid-get"}}]
+    if mode == "full":
+        rows.append({"metadata": {"name": "widget", "full_name": "sample/widget"}})
+    with pytest.raises(identity.IdentityError):
+        identity.check_audit_coverage({"run_mode": mode, "audits": rows})
+
+
+@pytest.mark.parametrize("field", ["overrides", "notion_title_aliases"])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_legacy_registry_conflict(select, field, reverse):
+    doc = sample()
+    pairs = [("team/widget", "one"), ("widget", "two")]
+    doc["registry"][field] = dict(reversed(pairs) if reverse else pairs)
+    select(doc)
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "registry_parser.py",
+        "identity_names.py",
+        "project_registry.py",
+        "private_identity.py",
+    ],
+)
+def test_matching_source_drift(select, monkeypatch, source):
+    from pathlib import Path
+
+    select(sample())
+    original = Path.read_bytes
+
+    def change(path):
+        return original(path) + (b"\n# drift" if path.name == source else b"")
+
+    monkeypatch.setattr(Path, "read_bytes", change)
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()

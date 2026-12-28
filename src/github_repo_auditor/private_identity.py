@@ -42,7 +42,13 @@ def public_digest() -> str:
         (config / name).read_bytes()
         for name in ("notion-repo-map.json", "project-registry-overrides.json")
     ]
-    blobs.append(Path(__file__).with_name("project_registry.py").read_bytes())
+    for source in (
+        "project_registry.py",
+        "registry_parser.py",
+        "identity_names.py",
+        "private_identity.py",
+    ):
+        blobs.append(Path(__file__).with_name(source).read_bytes())
     return hashlib.sha256(
         b"".join(hashlib.sha256(b).digest() for b in blobs)
     ).hexdigest()
@@ -57,7 +63,7 @@ def _strings(values: dict, normalize, *, allow_empty=False) -> None:
     targets: dict[str, str] = {}
     for key, value in values.items():
         _require(_text(key) and (_text(value) or (allow_empty and value == "")))
-        form = key.casefold() if "/" in key else normalize(key)
+        form = normalize(key)
         _require(form and targets.setdefault(form, value) == value)
 
 
@@ -217,9 +223,15 @@ def identity_generation() -> str | None:
 
 
 def validate_repository(name: str, full_name: str, *, campaign: bool = False) -> None:
+    from github_repo_auditor.registry_parser import _normalize
+
     private = private_identity()
-    if private and (
-        campaign or name.casefold() in {key.casefold() for key in private["projects"]}
+    if private is None:
+        return
+    _require(isinstance(name, str))
+    if campaign or any(
+        name.casefold() == key.casefold() or _normalize(name) == _normalize(key)
+        for key in private["projects"]
     ):
         _require(
             _text(name)
