@@ -273,6 +273,9 @@ from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from github_repo_auditor import private_identity as api
 assert Path(api.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
+# Packaging test only. Native storage verification has its own integration test.
+api.require_linux_mount=lambda fd,*,writable: None
+api.require_private_access=lambda fd,*,directory: None
 row=dict(metadata=dict(name="widget",full_name="sample/widget"))
 result=api.check_audit_coverage([row],expected_repositories=frozenset({"sample/widget"}))
 assert result["owner"]=="sample"

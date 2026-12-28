@@ -46,7 +46,7 @@ def sample():
 
 
 @pytest.fixture
-def select(tmp_path, monkeypatch):
+def native_selection(tmp_path, monkeypatch):
     private = tmp_path / "private"
     private.mkdir(mode=0o700)
     path = private / "input.json"
@@ -60,6 +60,16 @@ def select(tmp_path, monkeypatch):
         return path
 
     return write
+
+
+@pytest.fixture
+def select(native_selection, monkeypatch):
+    # Exercise document and identity checks even on unverified test mounts.
+    monkeypatch.setattr(identity, "require_linux_mount", lambda fd, *, writable: None)
+    monkeypatch.setattr(
+        identity, "require_private_access", lambda fd, *, directory: None
+    )
+    return native_selection
 
 
 @pytest.mark.parametrize(
@@ -428,11 +438,13 @@ def test_copied_context_has_no_selection(select, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin ACL")
 @pytest.mark.parametrize("directory", [True, False])
-def test_private_acl(select, directory):
+def test_private_acl(native_selection, directory):
     import subprocess
 
-    path = select(sample())
+    path = native_selection(sample())
     target = path.parent if directory else path
+    if not verified_storage(path):
+        pytest.skip("ACL test requires a verified native filesystem")
     before = target.stat().st_mode
     grant = "group:everyone allow " + ("search" if directory else "read")
     subprocess.run(["/bin/chmod", "+a", grant, target], check=True)
@@ -541,3 +553,45 @@ def test_unverified_mount(select, monkeypatch, directory):
     with pytest.raises(identity.IdentityError):
         identity.private_identity()
     assert calls == ([True] if directory else [True, False])
+
+
+def verified_storage(path):
+    import os
+
+    if sys.platform not in {"linux", "darwin"}:
+        return False
+    for entry in (path.parent, path):
+        fd = os.open(entry, os.O_RDONLY)
+        try:
+            if sys.platform == "linux":
+                identity.require_linux_mount(fd, writable=False)
+            else:
+                identity.require_private_access(fd, directory=entry == path.parent)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    return True
+
+
+def test_native_storage(native_selection):
+    doc = sample()
+    path = native_selection(doc)
+    if verified_storage(path):
+        assert identity.private_identity() == doc
+    else:
+        with pytest.raises(identity.IdentityError):
+            identity.private_identity()
+
+
+def test_unsupported_platform(native_selection, monkeypatch):
+    from unittest.mock import Mock
+
+    native_selection(sample())
+    opening = Mock(side_effect=AssertionError("unexpected open"))
+    with monkeypatch.context() as context:
+        context.setattr(sys, "platform", "freebsd14")
+        context.setattr(identity.os, "open", opening)
+        with pytest.raises(identity.IdentityError):
+            identity.private_identity()
+    opening.assert_not_called()

@@ -233,6 +233,7 @@ def _validate(data: dict) -> None:
 
 
 def _read_pinned(path: Path) -> bytes:
+    _require(sys.platform in {"linux", "darwin"})
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     parent_fd = os.open(path.parent, flags | os.O_DIRECTORY)
     try:
