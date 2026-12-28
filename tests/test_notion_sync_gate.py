@@ -43,6 +43,8 @@ OK = {"created": 1, "deduped": 0, "updated_projects": 1, "errors": 0}
         (None, "export"),
         (None, "watch"),
         (OK, "missing_credentials"),
+        (OK, "config_error"),
+        (None, "project_rejected"),
     ],
 )
 def test_sync_gate_preserves_local_reports(
@@ -156,6 +158,19 @@ def test_sync_gate_preserves_local_reports(
     )
     monkeypatch.setattr(notion_export, "_load_project_map", Mock(return_value=mapping))
     sync = Mock(return_value=outcome)
+    if expected == "project_rejected":
+        sync = Mock(wraps=notion_sync.sync_notion_events)
+        monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+        monkeypatch.setattr(
+            notion_sync, "_load_notion_config", lambda _: {"events_database_id": "db"}
+        )
+        monkeypatch.setattr(notion_sync, "_query_existing_event_keys", lambda *_: set())
+        monkeypatch.setattr(notion_sync, "_create_event_page", lambda *_: "page")
+        monkeypatch.setattr(notion_sync, "_update_project_fields", lambda *_: False)
+        monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+        monkeypatch.setattr(
+            notion_sync, "_notion_request", Mock(side_effect=AssertionError)
+        )
     if isinstance(outcome, Exception):
         sync.side_effect = outcome
     monkeypatch.setattr(notion_sync, "sync_notion_events", sync)
@@ -167,6 +182,12 @@ def test_sync_gate_preserves_local_reports(
     monkeypatch.setattr(
         notion_client, "load_notion_config", lambda _: {"events_database_id": "db"}
     )
+    if expected == "config_error":
+        monkeypatch.setattr(
+            notion_client,
+            "load_notion_config",
+            Mock(side_effect=RuntimeError("private detail")),
+        )
     followups = []
     for name in (
         "create_recommendation_run",
@@ -188,7 +209,14 @@ def test_sync_gate_preserves_local_reports(
     def run() -> None:
         run_audit._run_main_audit_cycle(args, None)
 
-    if expected in ("failed", "missing_credentials", "targeted", "unchanged"):
+    if expected in (
+        "failed",
+        "missing_credentials",
+        "config_error",
+        "project_rejected",
+        "targeted",
+        "unchanged",
+    ):
         with pytest.raises(SystemExit) as exit_status:
             run()
         assert exit_status.value.code == 1
@@ -197,7 +225,14 @@ def test_sync_gate_preserves_local_reports(
             assert "No changes. Regenerating" in err
         if expected == "targeted":
             assert "Targeted audit:" in err
-        assert "Notion sync incomplete" in err
+        if expected == "project_rejected":
+            assert "1 created, 0 deduped, 0 projects updated, 1 errors" in err
+        if expected in ("missing_credentials", "config_error"):
+            assert "Notion event sync completed" in err
+            assert "credentials or configuration unavailable" in err
+            assert "Notion sync incomplete" not in err
+        else:
+            assert "Notion sync incomplete" in err
         assert "private detail" not in err
     elif expected == "watch":
         with pytest.raises(RuntimeError, match="Notion sync incomplete"):

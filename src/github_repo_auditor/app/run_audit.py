@@ -1073,7 +1073,10 @@ def _write_ghas_report(
 
 def _finish_notion_sync(outputs: dict, args: argparse.Namespace) -> None:
     if outputs.get("notion_incomplete"):
-        message = "Notion sync incomplete. Follow-ups skipped. Check event and project state before retrying."
+        if outputs.get("notion_events_synced"):
+            message = "Notion event sync completed. Follow-ups skipped: credentials or configuration unavailable."
+        else:
+            message = "Notion sync incomplete. Follow-ups skipped. Check event and project state before retrying."
         if getattr(args, "watch", False):
             # The watch loop reports per-cycle exceptions and continues.
             raise RuntimeError(message)
@@ -1233,6 +1236,7 @@ def _write_report_outputs(
                 _write_badges_markdown(report_data, output_dir / "badges", gist_urls)
 
     notion_incomplete = False
+    notion_events_synced = False
     notion_info = ""
     if args.notion:
         from github_repo_auditor.notion_client import (
@@ -1266,6 +1270,7 @@ def _write_report_outputs(
                     notion_result["events_path"], Path("config")
                 )
                 if _notion_events_complete(result, notion_result["event_count"]):
+                    notion_events_synced = True
                     sync_token = get_notion_token()
                     sync_config = load_notion_config(Path("config"))
             except Exception:
@@ -1481,6 +1486,7 @@ def _write_report_outputs(
         "badge_info": badge_info,
         "notion_info": notion_info,
         "notion_incomplete": notion_incomplete,
+        "notion_events_synced": notion_events_synced,
         "readme_info": readme_info,
         "suggestions_info": suggestions_info,
         "html_info": html_info,

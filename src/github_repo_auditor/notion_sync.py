@@ -197,7 +197,11 @@ def sync_notion_events(
     events_path: Path,
     config_dir: Path = Path("config"),
 ) -> dict:
-    """Push audit events. Errors count failed creates and failed project updates."""
+    """Push audit events. Errors count failed creates and failed project updates.
+
+    A created event still counts as created when its project update fails.
+    Callers must check errors even when created plus deduped covers the export.
+    """
     token = get_notion_token()
     if not token:
         print("  NOTION_TOKEN not set. Skipping Notion sync.", file=sys.stderr)
