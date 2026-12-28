@@ -13,6 +13,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+- Add an offline private identity document reader and cohort validator. No application entry point selects it yet.
+
 - An incomplete Notion event sync skips dependent Notion operations. The audit retains local reports and exits unsuccessfully. Watch mode reports the failed cycle and continues.
 
 - Count failed Notion project updates alongside event creation errors.

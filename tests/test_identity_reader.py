@@ -1,0 +1,174 @@
+"""Credential-free cross-reader checks for the opt-in identity selection."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+
+from github_repo_auditor import (
+    private_identity as identity,
+)
+
+PAGE = "11111111-1111-4111-8111-111111111111"
+OTHER = "22222222-2222-4222-8222-222222222222"
+
+
+def sample():
+    return {
+        "schema": "private_identity.v1",
+        "owner": "sample",
+        "public_sha256": identity.public_digest(),
+        "projects": {"widget": PAGE},
+        "required_projects": {"widget": PAGE},
+        "aliases": {"legacy": "sample/widget"},
+        "registry": {
+            "overrides": {"renamed": "supp:widget"},
+            "memory_meta": {},
+            "notion_projection_policy_schema_version": "notion_projection_policy.v2",
+            "notion_title_aliases": {"Previous": "Widget"},
+            "notion_projection_only_rows": {},
+            "notion_truth_shadow_rows": {},
+            "supplementary": [
+                dict(
+                    canonical_key="supp:widget",
+                    display_name="Widget",
+                    repo_full_name=None,
+                    group_key="group",
+                    lifecycle_state="active",
+                    note="fixture",
+                )
+            ],
+        },
+    }
+
+
+@pytest.fixture
+def select(tmp_path, monkeypatch):
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    path = private / "input.json"
+
+    def write(data):
+        raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        monkeypatch.setenv("GHRA_IDENTITY_FILE", str(path))
+        monkeypatch.setenv("GHRA_IDENTITY_SHA256", hashlib.sha256(raw).hexdigest())
+        return path
+
+    return write
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "file_only",
+        "pin_only",
+        "empty",
+        "bad_digest",
+        "missing",
+        "symlink",
+        "hardlink",
+        "directory",
+        "permissions",
+        "parent_mode",
+        "duplicate",
+        "oversize",
+        "changed_base",
+        "wrong_page",
+        "lost_name",
+        "unknown_field",
+        "conflict",
+        "ambiguous_alias",
+        "invalid_page",
+        "missing_policy",
+        "duplicate_row",
+    ],
+)
+def test_rejected_document(select, monkeypatch, tmp_path, fault):
+    doc = sample()
+    if fault == "changed_base":
+        doc["public_sha256"] = "0" * 64
+    if fault == "wrong_page":
+        doc["projects"]["widget"] = OTHER
+    if fault == "lost_name":
+        doc["projects"].clear()
+    if fault == "unknown_field":
+        doc["registry"]["sources"] = {}
+    if fault == "conflict":
+        doc["projects"]["wid-get"] = OTHER
+    if fault == "ambiguous_alias":
+        doc["aliases"]["leg-acy"] = "sample/other"
+    if fault == "invalid_page":
+        doc["projects"]["widget"] = doc["required_projects"]["widget"] = "bad"
+    if fault == "missing_policy":
+        del doc["registry"]["memory_meta"]
+    if fault == "duplicate_row":
+        doc["registry"]["supplementary"] *= 2
+    path = select(doc)
+    if fault == "file_only":
+        monkeypatch.delenv("GHRA_IDENTITY_SHA256")
+    if fault == "pin_only":
+        monkeypatch.delenv("GHRA_IDENTITY_FILE")
+    if fault == "empty":
+        monkeypatch.setenv("GHRA_IDENTITY_FILE", "")
+    if fault == "bad_digest":
+        path.write_bytes(b"{}")
+    if fault == "missing":
+        path.unlink()
+    if fault == "symlink":
+        moved = path.rename(path.with_suffix(".other"))
+        path.symlink_to(moved)
+    if fault == "hardlink":
+        path.with_suffix(".other").hardlink_to(path)
+    if fault == "directory":
+        path.unlink()
+        path.mkdir()
+    if fault == "permissions":
+        path.chmod(0o644)
+    if fault == "parent_mode":
+        path.parent.chmod(0o755)
+    if fault == "duplicate":
+        select(b'{"schema":"first",' + json.dumps(doc).encode()[1:])
+    if fault == "oversize":
+        select(b" " * (1024 * 1024) + json.dumps(doc).encode())
+    with pytest.raises(identity.IdentityError) as err:
+        identity.private_identity()
+    assert str(path) not in str(err.value) and PAGE not in str(err.value)
+
+
+def test_frozen_coverage(select):
+    path = select(sample())
+    data = {
+        "run_mode": "full",
+        "audits": [{"metadata": {"name": "Widget", "full_name": "sample/Widget"}}],
+    }
+    with identity.identity_run():
+        digest = identity.identity_generation()
+        path.unlink()
+        identity.private_identity()["projects"].clear()
+        identity.check_audit_coverage(data)
+        assert identity.identity_generation() == digest
+        for full in ("another/Widget", "sample/other", ""):
+            data["audits"][0]["metadata"]["full_name"] = full
+            with pytest.raises(identity.IdentityError):
+                identity.check_audit_coverage(data)
+        data["audits"] = []
+        with pytest.raises(identity.IdentityError):
+            identity.check_audit_coverage(data)
+        data["run_mode"] = "targeted"
+        identity.check_audit_coverage(data)
+        with pytest.raises(identity.IdentityError):
+            identity.check_audit_coverage(data, reconcile=True)
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()
+
+
+def test_unconfigured(monkeypatch):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    assert identity.private_identity() is None
+    assert not identity.private_enabled()
+    identity.check_audit_coverage({})
