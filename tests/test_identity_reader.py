@@ -462,3 +462,20 @@ def test_managed_owner(select):
         select(dict(doc, owner=bad))
         with pytest.raises(identity.IdentityError):
             identity.private_identity()
+
+
+def test_unmapped_shared_short_names(select):
+    select(sample())
+    rows = [row("sample/widget"), row("alpha/docs"), row("beta/docs")]
+    expected = SCOPE | {"alpha/docs", "beta/docs"}
+    assert (
+        identity.check_audit_coverage(rows, expected_repositories=expected) == sample()
+    )
+    with pytest.raises(identity.IdentityError):
+        identity.check_audit_coverage(
+            rows, expected_repositories=expected, owner_only=True
+        )
+    with pytest.raises(identity.IdentityError):
+        identity.check_audit_coverage(
+            rows[:2] + [row("ALPHA/Docs")], expected_repositories=expected
+        )

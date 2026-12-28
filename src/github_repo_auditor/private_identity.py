@@ -331,7 +331,6 @@ def check_audit_coverage(
         _require(full in expected)
         expected.remove(full)
         key = meta["name"].casefold()
-        _require(key not in present)
         present.add(key)
         if key in targets:
             _require(targets[key] not in destinations)
