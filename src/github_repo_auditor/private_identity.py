@@ -49,10 +49,7 @@ def public_digest() -> str:
         _require(
             isinstance(fingerprint, str) and re.fullmatch("[a-f0-9]{64}", fingerprint)
         )
-        if (
-            path.parents[1].name == "src"
-            and (path.parents[2] / "pyproject.toml").is_file()
-        ):
+        if path.parents[1].name == "src":
             _require(
                 hashlib.sha256(
                     (path.parents[2] / "config" / name).read_bytes()
@@ -335,6 +332,7 @@ def check_audit_coverage(
         if key in targets:
             _require(targets[key] not in destinations)
             destinations.add(targets[key])
+    _require(not expected)
     if targeted:
         return private
     if any(name.casefold() not in present for name in private["required_projects"]):

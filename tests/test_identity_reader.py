@@ -479,3 +479,45 @@ def test_unmapped_shared_short_names(select):
         identity.check_audit_coverage(
             rows[:2] + [row("ALPHA/Docs")], expected_repositories=expected
         )
+
+
+@pytest.mark.parametrize("targeted", [True, False])
+def test_incomplete_iteration(select, targeted):
+    class Short(list):
+        def __iter__(self):
+            yield self[0]
+
+    select(sample())
+    rows = Short([row("sample/widget"), row("sample/extra")])
+    with pytest.raises(identity.IdentityError):
+        identity.check_audit_coverage(
+            rows, expected_repositories=SCOPE | {"sample/extra"}, targeted=targeted
+        )
+
+
+def test_unpacked_source_defaults(select, tmp_path, monkeypatch):
+    import shutil
+    from pathlib import Path
+
+    select(sample())
+    base = tmp_path / "tree"
+    package = base / "src" / "github_repo_auditor"
+    package.mkdir(parents=True)
+    original = Path(identity.__file__).resolve().parent
+    for name in (
+        "project_registry.py",
+        "registry_parser.py",
+        "identity_names.py",
+        "private_identity.py",
+    ):
+        shutil.copyfile(original / name, package / name)
+    config = base / "config"
+    config.mkdir()
+    for name in ("notion-repo-map.json", "project-registry-overrides.json"):
+        shutil.copyfile(original.parents[1] / "config" / name, config / name)
+    monkeypatch.setattr(identity, "__file__", str(package / "private_identity.py"))
+    assert not (base / "pyproject.toml").exists()
+    assert identity.private_identity() == sample()
+    (config / "notion-repo-map.json").write_bytes(b"{}")
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()
