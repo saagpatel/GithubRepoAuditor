@@ -250,3 +250,41 @@ def test_supplementary_forms(select, variant):
     select(doc)
     with pytest.raises(identity.IdentityError):
         identity.private_identity()
+
+
+def test_full_campaign_scope_and_single_preparation(select, monkeypatch):
+    select(sample())
+    rows = [
+        {"metadata": {"name": "Widget", "full_name": "SAMPLE/Widget"}},
+        {"metadata": {"name": "other", "full_name": "second/other"}},
+    ]
+    report = {"audits": rows}
+    from unittest.mock import Mock
+
+    validator = Mock(wraps=identity._repository_validator)
+    monkeypatch.setattr(identity, "_repository_validator", validator)
+    identity.check_audit_coverage(report)
+    validator.assert_called_once()
+    with pytest.raises(identity.IdentityError):
+        identity.check_audit_coverage(report, reconcile=True)
+
+
+@pytest.mark.parametrize("component", ["owner", "project", "name", "full_name"])
+def test_no_unicode_identity_collisions(select, component):
+    doc = sample()
+    doc["owner"] = "mass"
+    doc["projects"] = {"mass": PAGE}
+    doc["required_projects"] = {"mass": PAGE}
+    row = {"name": "mass", "full_name": "mass/mass"}
+    if component == "owner":
+        doc["owner"] = "maß"
+    elif component == "project":
+        doc["projects"] = {"maß": PAGE}
+        doc["required_projects"] = {"maß": PAGE}
+    elif component == "name":
+        row = {"name": "maß", "full_name": "mass/maß"}
+    else:
+        row["full_name"] = "maß/mass"
+    select(doc)
+    with pytest.raises(identity.IdentityError):
+        identity.check_audit_coverage({"audits": [{"metadata": row}]})

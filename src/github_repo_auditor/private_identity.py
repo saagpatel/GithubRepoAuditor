@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -67,6 +68,22 @@ def _strings(values: dict, normalize, *, allow_empty=False) -> None:
         _require(form and targets.setdefault(form, value) == value)
 
 
+def _owner(value):
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?", value)
+        and "--" not in value
+    )
+
+
+def _repo(value):
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", value)
+        and value not in {".", ".."}
+    )
+
+
 def _validate(data: dict) -> None:
     from github_repo_auditor.identity_names import (
         NOTION_PROJECTION_POLICY_SCHEMA_VERSION,
@@ -91,9 +108,9 @@ def _validate(data: dict) -> None:
         data["schema"] == "private_identity.v1"
         and data["public_sha256"] == public_digest()
     )
-    _require(_text(data["owner"]) and "/" not in data["owner"])
+    _require(_owner(data["owner"]))
     projects = data["projects"]
-    _require(isinstance(projects, dict) and all("/" not in k for k in projects))
+    _require(isinstance(projects, dict) and all(_repo(k) for k in projects))
     _strings(projects, _normalize)
     _strings(projects, str.casefold)
     for page in projects.values():
@@ -153,7 +170,8 @@ def _validate(data: dict) -> None:
             parts = remote.split("/")
             _require(
                 len(parts) == 2
-                and all(_text(part) for part in parts)
+                and _owner(parts[0])
+                and _repo(parts[1])
                 and remote not in remotes
             )
             remotes.add(remote)
@@ -236,25 +254,38 @@ def identity_generation() -> str | None:
     return hashlib.sha256(json.dumps(private, sort_keys=True).encode()).hexdigest()
 
 
-def validate_repository(name: str, full_name: str, *, campaign: bool = False) -> None:
+def _selection():
+    state = _selected.get()
+    return _read() if state is None else state[0]
+
+
+def _repository_validator(private):
     from github_repo_auditor.registry_parser import _normalize
 
-    private = private_identity()
-    if private is None:
-        return
-    _require(isinstance(name, str))
     enrolled = {key.casefold() for key in private["projects"]}
-    if name.casefold() not in enrolled:
+    normalized = {_normalize(key) for key in private["projects"]}
+
+    def validate(name, full_name, *, campaign):
+        _require(_repo(name) and isinstance(full_name, str))
+        parts = full_name.split("/")
         _require(
-            not any(_normalize(name) == _normalize(key) for key in private["projects"])
+            len(parts) == 2
+            and _owner(parts[0])
+            and _repo(parts[1])
+            and parts[1].casefold() == name.casefold()
         )
-    if campaign or name.casefold() in enrolled:
-        _require(
-            _text(name)
-            and "/" not in name
-            and _text(full_name)
-            and full_name.casefold() == f"{private['owner']}/{name}".casefold()
-        )
+        exact = name.casefold() in enrolled
+        _require(exact or _normalize(name) not in normalized)
+        if campaign or exact:
+            _require(parts[0].casefold() == private["owner"].casefold())
+
+    return validate
+
+
+def validate_repository(name: str, full_name: str, *, campaign: bool = False) -> None:
+    private = _selection()
+    if private is not None:
+        _repository_validator(private)(name, full_name, campaign=campaign)
 
 
 def private_enabled() -> bool:
@@ -265,21 +296,26 @@ def private_enabled() -> bool:
 @identity_run()
 def check_audit_coverage(report_data: dict, *, reconcile: bool = False) -> None:
     """Full exports owe the independently enrolled cohort. Targeted exports may be subsets."""
-    private = private_identity()
+    private = _selection()
     if private is None:
         return
-    for audit in report_data.get("audits", []):
-        meta = audit.get("metadata", {})
-        validate_repository(meta.get("name", ""), meta.get("full_name", ""))
+    _require(
+        isinstance(report_data, dict) and isinstance(report_data.get("audits"), list)
+    )
+    validate = _repository_validator(private)
+    present = set()
+    for audit in report_data["audits"]:
+        _require(isinstance(audit, dict) and isinstance(audit.get("metadata"), dict))
+        meta = audit["metadata"]
+        validate(meta.get("name"), meta.get("full_name"), campaign=reconcile)
+        key = meta["name"].casefold()
+        _require(key not in present)
+        present.add(key)
     if report_data.get("run_mode") == "targeted":
         if reconcile:
             raise IdentityError(
                 "Targeted audits cannot reconcile a private Notion campaign."
             )
         return
-    present = {
-        row.get("metadata", {}).get("name", "").casefold()
-        for row in report_data.get("audits", [])
-    }
     if any(name.casefold() not in present for name in private["required_projects"]):
         raise IdentityError("Required Notion audit missing from full export.")
