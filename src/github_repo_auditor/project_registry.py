@@ -20,17 +20,25 @@ memory dir degrades to reduced coverage rather than failing the run.
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+
+from github_repo_auditor.identity_names import (
+    NOTION_PROJECTION_POLICY_SCHEMA_VERSION as NOTION_PROJECTION_POLICY_SCHEMA_VERSION,
+    normalize as normalize,
+)
+from github_repo_auditor.private_identity import (
+    IdentityError,
+    private_identity,
+    identity_run,
+)
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
 # 1.0 would otherwise accept the new document as the old contract and then fail
 # reaching for keys that are no longer emitted.
 SCHEMA_VERSION = "1.1"
-NOTION_PROJECTION_POLICY_SCHEMA_VERSION = "notion_projection_policy.v2"
 IDENTITY_ALIAS_MAP_DEPRECATES_AFTER = "2026-09-30"
 
 # Migration-only alias map for Operator-OS identity dialects found by the
@@ -158,18 +166,6 @@ DEFAULT_SOURCES: dict[str, str] = {
     "scoring_data_source_id": "35e04e4d-bcd8-45c0-b783-238edef210f7",
 }
 
-_NON_ALNUM = re.compile(r"[^a-z0-9]")
-
-
-def normalize(value: str | None) -> str:
-    """Lowercase, drop any taxonomy path prefix, strip non-alphanumerics."""
-    if not value:
-        return ""
-    text = str(value)
-    if "/" in text:
-        text = text.rsplit("/", 1)[-1]
-    return _NON_ALNUM.sub("", text.lower())
-
 
 def _repo_base(repo_full_name: str | None) -> str:
     return repo_full_name.rsplit("/", 1)[-1] if repo_full_name else ""
@@ -208,7 +204,8 @@ def load_overrides_config(
     dict[str, str],
 ]:
     """Load overrides + supplementary + memory-meta, falling back to defaults."""
-    if config_path is None or not config_path.exists():
+    private = private_identity()
+    if private is None and (config_path is None or not config_path.exists()):
         return (
             dict(DEFAULT_OVERRIDES),
             [dict(s) for s in DEFAULT_SUPPLEMENTARY],
@@ -218,7 +215,11 @@ def load_overrides_config(
             dict(DEFAULT_NOTION_PROJECTION_ONLY_ROWS),
             dict(DEFAULT_NOTION_TRUTH_SHADOW_ROWS),
         )
-    data = json.loads(config_path.read_text())
+    data = (
+        private["registry"]
+        if private is not None
+        else json.loads(config_path.read_text())
+    )
     overrides = data.get("overrides", DEFAULT_OVERRIDES)
     supplementary = data.get("supplementary", DEFAULT_SUPPLEMENTARY)
     memory_meta = data.get("memory_meta", DEFAULT_MEMORY_META)
@@ -439,6 +440,7 @@ class _Entry:
         return out
 
 
+@identity_run()
 def build_project_registry(
     snapshot: dict,
     *,
@@ -475,7 +477,26 @@ def build_project_registry(
         for p in snapshot.get("projects", [])
     ]
     existing_keys = {entry.canonical_key for entry in entries}
+    private = private_identity()
+    retained = {}
     for supp in supplementary:
+        if private and supp.get("repo_full_name"):
+            remote = supp["repo_full_name"].casefold()
+            matches = [
+                entry
+                for entry in entries
+                if (entry.repo_full_name or "").casefold() == remote
+            ]
+            if len(matches) > 1 or (
+                supp["canonical_key"] in existing_keys
+                and (not matches or matches[0].canonical_key != supp["canonical_key"])
+            ):
+                raise IdentityError("Ambiguous private registry binding.")
+            if matches:
+                retained[supp["canonical_key"]] = matches[0].canonical_key
+                matches[0].add_alias("supplementary:" + supp["display_name"])
+                matches[0].matchset.add(normalize(supp["display_name"]))
+                continue
         if supp["canonical_key"] in existing_keys:
             continue
         entries.append(
@@ -493,6 +514,11 @@ def build_project_registry(
         )
         existing_keys.add(supp["canonical_key"])
 
+    if retained:
+        overrides = {name: retained.get(key, key) for name, key in overrides.items()}
+        memory_meta = {
+            slug: retained.get(key, key) for slug, key in memory_meta.items()
+        }
     by_key = {e.canonical_key: e for e in entries}
     index: dict[str, _Entry] = {}
     collisions: list[dict] = []
@@ -676,9 +702,16 @@ def build_project_registry(
 def build_index(registry: dict) -> dict:
     """Precompute lookup structures from a built registry for resolve()."""
     norm2entry: dict[str, dict] = {}
+    ambiguous = set()
+    remotes = {}
+    duplicate_remotes = set()
     for entry in registry["entries"]:
         forms = {normalize(entry["display_name"])}
         if entry.get("repo_full_name"):
+            full = entry["repo_full_name"].casefold()
+            if full in remotes:
+                duplicate_remotes.add(full)
+            remotes[full] = entry
             forms.add(normalize(_repo_base(entry["repo_full_name"])))
         if "/" in (entry.get("canonical_key") or ""):
             forms.add(normalize(entry["canonical_key"]))
@@ -686,17 +719,36 @@ def build_index(registry: dict) -> dict:
             forms.add(normalize(_strip_alias_prefix(alias)))
         for form in forms:
             if form:
-                norm2entry.setdefault(form, entry)
+                if norm2entry.setdefault(form, entry) is not entry:
+                    ambiguous.add(form)
+    for form in ambiguous:
+        norm2entry.pop(form, None)
+    for full in duplicate_remotes:
+        remotes.pop(full, None)
     override_norm = {
         normalize(raw): key
         for raw, key in registry.get("resolution_overrides", {}).items()
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
-    return {"norm2entry": norm2entry, "override_norm": override_norm, "by_key": by_key}
+    return {
+        "remotes": remotes,
+        "norm2entry": norm2entry,
+        "override_norm": override_norm,
+        "by_key": by_key,
+    }
 
 
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
+    if name and "/" in name:
+        entry = index["remotes"].get(name.casefold())
+        if entry is None:
+            return None
+        return {
+            "canonical_key": entry["canonical_key"],
+            "display_name": entry["display_name"],
+            "matched_via": "remote",
+        }
     norm = normalize(name)
     if not norm:
         return None

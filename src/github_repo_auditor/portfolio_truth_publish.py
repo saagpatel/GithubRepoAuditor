@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 from uuid import uuid4
 
+from github_repo_auditor.private_identity import identity_run
 from github_repo_auditor.github_security_coverage import (
     DEFAULT_ATTENTION_STATES,
     SecurityCoverageError,
@@ -307,6 +308,7 @@ _CONFIG_DIR = _REPO_ROOT / "config"
 _PUBLISH_JOURNAL_NAME = ".portfolio-truth-publish-journal.json"
 
 
+@identity_run()
 def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
     """Render the canonical cross-store project registry from a snapshot.
 
@@ -523,6 +525,7 @@ def _workspace_path_is_excluded(workspace_root: Path, relative_path: str) -> boo
         return False
 
 
+@identity_run()
 def publish_portfolio_truth(
     *,
     workspace_root: Path,

@@ -1,0 +1,44 @@
+# Private identity inputs
+
+Source checkouts can supply a reviewed local replacement for public identity
+data. Leave both environment variables unset to retain public behavior.
+Do not store the private document, its digest or real examples in the repository.
+
+1. Build a UTF-8 JSON document outside the checkout in an owner-only directory.
+   Use mode 0700 for the directory and 0600 for the regular file. The limit
+   is 1 MiB. Do not use links. See the synthetic fixture in
+   [test_private_identity.py](../tests/test_private_identity.py).
+2. Review every binding and the expected full-audit cohort independently.
+   The input is a complete selection. An omitted entry does not fall through
+   to public defaults. Verify destinations before authorizing any writes.
+3. Set `GHRA_IDENTITY_FILE` to its absolute path and `GHRA_IDENTITY_SHA256`
+   to the separately trusted lowercase SHA-256 of its exact bytes. Pin both
+   in the invoking environment. Do not compute the expected digest from
+   the file on every invocation. Remove both to opt out. Setting only one,
+   a changed public base or invalid inputs stops the operation.
+4. Keep the previous generation and its pins for rollback. Switch both
+   settings together between runs. Existing selections are held through a
+   report operation. A subsequent operation revalidates the file.
+
+## Required fields
+
+- `schema` is `private_identity.v1`.
+- `public_sha256` comes from `github_repo_auditor.private_identity.public_digest()`
+  in the reviewed source checkout. This covers both public JSON files and
+  the entire project_registry.py source including its migration alias table. Review drift before repinning.
+- `owner` is the GitHub owner for mapped repositories. Mapped audits must carry
+  matching full names. Private campaign actions must belong to this owner.
+- `projects` maps repository names to canonical lowercase hyphenated page
+  UUIDs. Spellings differing only in case match. Punctuation and suffix
+  variants require explicit enrollment. Conflicting normalized entries fail.
+- `required_projects` is a nonempty, independently chosen subset of those
+  name and destination pairs. This revision validates those rows but only
+  connects the registry and read-only identity consumers. Do not configure
+  writeback with this revision. Existing event writers use public defaults.
+- `registry` contains the complete data fields of
+  `config/project-registry-overrides.json` without comments or source
+  locations. Each supplementary row needs its canonical key, display name,
+  repository full name (or null), group key, lifecycle state and note.
+  Registry page IDs still require a verified snapshot.
+- `aliases` supplies the optional identity linter's migration alias table.
+  Its built-in title and projection rules remain separate from registry policy.

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.private_identity import identity_run, private_identity
 from github_repo_auditor.github_security_coverage import (
     DEFAULT_ATTENTION_STATES,
     SecurityCoverageError,
@@ -1003,6 +1004,7 @@ def derive_candidate_cohort(
     )
 
 
+@identity_run()
 def build_portfolio_truth_snapshot(
     *,
     workspace_root: Path,
@@ -1208,13 +1210,16 @@ def _cataloged_supplementary_projects(
     """Promote explicitly cataloged repo-less Operator OS identities into truth."""
 
     projects: list[dict[str, Any]] = []
-    for supplementary in DEFAULT_SUPPLEMENTARY:
+    private = private_identity()
+    rows = private["registry"]["supplementary"] if private else DEFAULT_SUPPLEMENTARY
+    for supplementary in rows:
         name = str(supplementary.get("display_name") or "").strip()
         canonical_key = str(supplementary.get("canonical_key") or "").strip()
         if not name or not canonical_key:
             continue
+        declared = (supplementary.get("repo_full_name") or "") if private else ""
         catalog_entry = catalog_entry_for_repo(
-            {"name": name, "full_name": name, "path": canonical_key},
+            {"name": name, "full_name": declared or name, "path": canonical_key},
             catalog_data,
         )
         if not catalog_entry.get("has_explicit_entry"):
@@ -1240,7 +1245,7 @@ def _cataloged_supplementary_projects(
                     ),
                 },
                 "has_git": False,
-                "repo_full_name": "",
+                "repo_full_name": declared,
                 "default_branch": "",
                 "context_files": [],
                 "context_quality": "none",
@@ -1269,8 +1274,17 @@ def _merge_supplementary_discoveries(
     supplementary: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Keep one canonical identity while retaining local checkout observations."""
+    # Repository-bound rows only coalesce with a discovered matching remote.
+    remotes = {(row.get("repo_full_name") or "").casefold() for row in discovered}
+    bound = [
+        row
+        for row in supplementary
+        if row.get("repo_full_name") and row["repo_full_name"].casefold() not in remotes
+    ]
     supplementary_by_name = {
-        _normalize(str(project.get("name") or "")): project for project in supplementary
+        _normalize(str(project.get("name") or "")): project
+        for project in supplementary
+        if not project.get("repo_full_name")
     }
     used: set[str] = set()
     merged: list[dict[str, Any]] = []
@@ -1298,7 +1312,7 @@ def _merge_supplementary_discoveries(
         for normalized_name, project in supplementary_by_name.items()
         if normalized_name not in used
     )
-    return merged
+    return merged + bound
 
 
 def load_prior_notion_context(latest_path: Path) -> dict[str, dict[str, str]]:

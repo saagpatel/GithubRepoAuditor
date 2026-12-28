@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.private_identity import identity_run, private_identity
 from github_repo_auditor.portfolio_truth_render import (
     GENERATED_MARKDOWN_PROVENANCE_MARKER,
 )
@@ -103,6 +104,7 @@ class SeamLintResult:
         }
 
 
+@identity_run()
 def lint_operator_os_seams(
     *,
     truth_path: Path,
@@ -836,7 +838,9 @@ def _identity_finding(*, artifact: str, violation: str, detail: str) -> SeamLint
 
 def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
     resolver: dict[str, str] = {}
-    for alias, canonical in IDENTITY_ALIAS_MAP.items():
+    private = private_identity()
+    aliases = private["aliases"] if private else IDENTITY_ALIAS_MAP
+    for alias, canonical in aliases.items():
         _add_identity_alias(resolver, alias, canonical)
     for project in truth.get("projects", []):
         if not isinstance(project, dict):
