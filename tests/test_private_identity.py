@@ -172,7 +172,7 @@ def test_refuse_before_provider_or_export(select, monkeypatch, tmp_path, fault):
     assert str(path) not in str(err.value) and PAGE not in str(err.value)
 
 
-@pytest.mark.parametrize("qualified", [True, False])
+@pytest.mark.parametrize("qualified", [True, False, "canonical"])
 def test_private_supplementary_repository(select, tmp_path, qualified, monkeypatch):
     from tests.test_portfolio_truth import _live_catalog_with_examples
     from github_repo_auditor.portfolio_truth_reconcile import (
@@ -195,7 +195,9 @@ def test_private_supplementary_repository(select, tmp_path, qualified, monkeypat
 
         data = yaml.safe_load(catalog.read_text())
         repos = data["repos"]
-        repos["sample/example-ops"] = repos.pop("example-ops")
+        repos[
+            "supp:example-ops" if qualified == "canonical" else "sample/example-ops"
+        ] = repos.pop("example-ops")
         catalog.write_text(yaml.safe_dump(data))
     built = build_portfolio_truth_snapshot(
         workspace_root=workspace,
@@ -205,6 +207,7 @@ def test_private_supplementary_repository(select, tmp_path, qualified, monkeypat
     from github_repo_auditor.portfolio_truth_validate import validate_truth_snapshot
 
     validate_truth_snapshot(built.snapshot)
+    assert built.snapshot.projects[0].declared.lifecycle_state == "active"
     snap = built.snapshot.to_dict()
     assert snap["projects"][0]["identity"]["repo_full_name"] == "sample/example-ops"
     entries = registry.build_project_registry(snap)["entries"]
@@ -581,3 +584,111 @@ def test_retained_title_target(select, monkeypatch, tmp_path):
             {"projects": projects}, notion_snapshot_path=path
         )
         assert result["entries"][0]["notion_local_page_id"] == PAGE
+
+
+def test_unresolved_private_override(select, tmp_path, monkeypatch):
+    doc = sample()
+    doc["registry"]["supplementary"] = []
+    doc["registry"]["overrides"] = {"Widget": "missing"}
+    select(doc)
+    path = tmp_path / "snapshot.json"
+    path.write_text("{}")
+    monkeypatch.setattr(
+        sources,
+        "verified_notion_snapshot",
+        lambda *a, **kw: ([{"title": "Widget", "page_id": PAGE}], None),
+    )
+    snap = {
+        "projects": [
+            {
+                "identity": dict(
+                    project_key="checkout",
+                    display_name="Widget",
+                    repo_full_name="other/widget",
+                )
+            }
+        ]
+    }
+    result = registry.build_project_registry(snap, notion_snapshot_path=path)
+    assert result["entries"][0]["notion_local_page_id"] is None
+    assert registry.resolve("Widget", registry.build_index(result)) is None
+    select(sample())
+    snap["projects"][0]["identity"]["project_key"] = "supp:widget"
+    with pytest.raises(identity.IdentityError):
+        registry.build_project_registry(snap)
+
+
+@pytest.mark.parametrize("order", [(PAGE, OTHER), (OTHER, PAGE)])
+def test_scoring_pagination(monkeypatch, order):
+    from github_repo_auditor import notion_client
+
+    def page(i):
+        data = {
+            "results": [
+                {
+                    "id": order[i],
+                    "properties": {
+                        "Project Name": {"title": [{"plain_text": "Widget"}]}
+                    },
+                }
+            ],
+            "has_more": i == 0,
+            "next_cursor": "next",
+        }
+        return Mock(status_code=200, json=lambda: data)
+
+    monkeypatch.setattr(
+        notion_client, "query_notion_collection", Mock(side_effect=[page(0), page(1)])
+    )
+    with pytest.raises(identity.IdentityError):
+        registry.fetch_scoring_pageids("fixture", "fixture")
+
+
+def test_private_context_owner(select, monkeypatch):
+    doc = sample()
+    doc["registry"]["supplementary"] = []
+    doc["registry"]["notion_title_aliases"] = {"Previous": "sample/widget"}
+    select(doc)
+    projects = [
+        dict(name="Widget", path=owner, repo_full_name=owner + "/widget")
+        for owner in ["sample", "other"]
+    ]
+    monkeypatch.setattr(
+        sources,
+        "load_notion_project_context",
+        lambda _: {"Previous": {"portfolio_call": "hold", "current_state": "ready"}},
+    )
+    bound = registry.bind_registry_context(
+        projects, sources.load_safe_notion_project_context()
+    )
+    assert list(bound) == ["sample"]
+    assert (
+        bound["sample"]["portfolio_call"] == "hold"
+        and bound["sample"]["current_state"] == "ready"
+    )
+
+
+def test_exact_override_roundtrip(select, tmp_path, monkeypatch):
+    doc = sample()
+    doc["registry"]["supplementary"] = []
+    doc["registry"]["overrides"] = {"old-a/widget": "a", "old-b/widget": "b"}
+    select(doc)
+    path = tmp_path / "snapshot.json"
+    path.write_text("{}")
+    monkeypatch.setattr(
+        sources,
+        "verified_notion_snapshot",
+        lambda *a, **kw: ([{"title": "old-a/widget", "page_id": PAGE}], None),
+    )
+    rows = [
+        dict(project_key=key, display_name=name, repo_full_name="sample/" + name)
+        for key, name in [("a", "Current"), ("b", "Another"), ("c", "Widget")]
+    ]
+    result = registry.build_project_registry(
+        {"projects": [{"identity": x} for x in rows]}, notion_snapshot_path=path
+    )
+    index = registry.build_index(json.loads(json.dumps(result)))
+    assert [
+        registry.resolve(k, index)["canonical_key"]
+        for k in ["old-a/widget", "old-b/widget", "widget"]
+    ] == ["a", "b", "c"]

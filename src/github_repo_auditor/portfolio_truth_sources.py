@@ -857,12 +857,15 @@ def load_safe_notion_project_context(
         source_mode=source_mode,
         observed_at=observed_at,
     )
+    private = private_identity()
     for name, context in raw_context.items():
-        sanitized[_normalize(name)] = {
+        sanitized[name if private else _normalize(name)] = {
             "portfolio_call": str(context.get("portfolio_call", "") or "").strip(),
             "momentum": str(context.get("momentum", "") or "").strip(),
             "current_state": str(context.get("current_state", "") or "").strip(),
         }
+    if private:
+        return sanitized
     for raw_alias, target in _load_notion_title_aliases(config_dir).items():
         alias_context = sanitized.get(_normalize(raw_alias))
         if alias_context:

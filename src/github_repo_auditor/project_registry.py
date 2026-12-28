@@ -452,6 +452,31 @@ def _qualified_index(rows):
     return qualified
 
 
+def bind_registry_context(projects, context):
+    """Apply the same title, override and collision rules as registry publication."""
+    from github_repo_auditor.private_identity import IdentityError
+
+    snap = {
+        "projects": [
+            {
+                "identity": {
+                    "project_key": p["path"],
+                    "repo_full_name": p.get("repo_full_name"),
+                    "display_name": p["name"],
+                }
+            }
+            for p in projects
+        ]
+    }
+    targets = dict.fromkeys(context)
+    build_project_registry(snap, _context_targets=targets)
+    bound = {}
+    for title, key in targets.items():
+        if key and bound.setdefault(key, context[title]) != context[title]:
+            raise IdentityError("Conflicting private project context.")
+    return bound
+
+
 @identity_run()
 def build_project_registry(
     snapshot: dict,
@@ -462,6 +487,7 @@ def build_project_registry(
     scoring_pageids: dict[str, str] | None = None,
     overrides_config_path: Path | None = None,
     generated_at: datetime | None = None,
+    _context_targets: dict | None = None,
 ) -> dict:
     """Build the canonical registry from a portfolio-truth snapshot dict.
 
@@ -510,6 +536,11 @@ def build_project_registry(
                 matches[0].matchset.add(normalize(supp["display_name"]))
                 continue
         if supp["canonical_key"] in existing_keys:
+            if private and any(
+                e.canonical_key == supp["canonical_key"] and e.repo_full_name
+                for e in entries
+            ):
+                raise IdentityError("Incompatible private supplementary identity.")
             continue
         entries.append(
             _Entry(
@@ -585,7 +616,7 @@ def build_project_registry(
             return None
         if norm in override_norm:
             target = by_key.get(override_norm[norm])
-            if target is not None:
+            if target is not None or private:
                 return target
         if refuse_ambiguous and norm in collision_norms:
             # An explicit operator override above still binds; only the implicit
@@ -599,6 +630,8 @@ def build_project_registry(
         if entry is not None:
             return entry
         if "/" in raw:
+            return None
+        if private and normalize(raw) in override_norm:
             return None
         alias_target = title_alias_norm.get(normalize(raw))
         if alias_target:
@@ -625,6 +658,10 @@ def build_project_registry(
             overrides[raw] = chosen.canonical_key
     qualified.update(explicit)
 
+    if _context_targets is not None:
+        for raw in _context_targets:
+            match = resolve_entry(raw, refuse_ambiguous=True)
+            _context_targets[raw] = match.canonical_key if match else None
     notion_orphans: list[str] = []
     notion_ambiguous: list[dict[str, object]] = []
     notion_projection_only: list[dict[str, str]] = []
@@ -768,7 +805,13 @@ def build_index(registry: dict) -> dict:
         if "/" in (entry.get("canonical_key") or ""):
             forms.add(normalize(entry["canonical_key"]))
         for alias in entry.get("aliases", []):
-            forms.add(normalize(_strip_alias_prefix(alias)))
+            spelling = _strip_alias_prefix(alias)
+            if "/" in spelling:
+                folded = spelling.casefold()
+                if qualified.setdefault(folded, entry) is not entry:
+                    qualified[folded] = None
+            else:
+                forms.add(normalize(spelling))
         for form in forms:
             if form:
                 if norm2entry.setdefault(form, entry) is not entry:
@@ -817,6 +860,7 @@ def resolve(name: str, index: dict) -> dict | None:
                 "display_name": entry["display_name"],
                 "matched_via": "override",
             }
+        return None
     entry = index["norm2entry"].get(norm)
     if entry is not None:
         return {
@@ -837,6 +881,7 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
 
     result: dict[str, str] = {}
     cursor: str | None = None
+    seen = set()
     try:
         while True:
             body = {"page_size": 100}
@@ -844,7 +889,7 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 body["start_cursor"] = cursor
             response = query_notion_collection(data_source_id, token, body=body)
             if response is None or response.status_code != 200:
-                break
+                return {}
             payload = response.json()
             for page in payload.get("results", []):
                 title_prop = page.get("properties", {}).get("Project Name", {})
@@ -853,12 +898,16 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 )
                 name = "".join(seg.get("plain_text", "") for seg in segments).strip()
                 if name and page.get("id"):
-                    result[name] = page["id"]
+                    if result.setdefault(name, page["id"]) != page["id"]:
+                        raise IdentityError("Conflicting scoring page identifiers.")
             if not payload.get("has_more"):
                 break
             cursor = payload.get("next_cursor")
-            if not cursor:
-                break
+            if not cursor or cursor in seen:
+                return {}
+            seen.add(cursor)
+    except IdentityError:
+        raise
     except Exception:
-        return result
+        return {}
     return result

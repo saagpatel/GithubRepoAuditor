@@ -57,7 +57,7 @@ def _strings(values: dict, normalize, *, allow_empty=False) -> None:
     targets: dict[str, str] = {}
     for key, value in values.items():
         _require(_text(key) and (_text(value) or (allow_empty and value == "")))
-        form = normalize(key)
+        form = key.casefold() if "/" in key else normalize(key)
         _require(form and targets.setdefault(form, value) == value)
 
 

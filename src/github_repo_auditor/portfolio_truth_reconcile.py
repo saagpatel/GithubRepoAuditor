@@ -948,6 +948,12 @@ def build_materialization_context(
             now=now,
         ),
     )
+    if private_identity() and notion_context:
+        from github_repo_auditor.project_registry import bind_registry_context
+
+        notion_context = bind_registry_context(workspace_projects, notion_context)
+        for project in workspace_projects:
+            project["context_key"] = project["path"]
     return MaterializationContext(
         workspace_root=workspace_root,
         now=now,
@@ -1229,6 +1235,7 @@ def _cataloged_supplementary_projects(
                 "name": name,
                 "project_path": None,
                 "path": declared or canonical_key,
+                "catalog_key": canonical_key,
                 "top_level_dir": "supplementary",
                 "group_entry": {
                     "group_key": str(
@@ -1482,12 +1489,14 @@ def _build_truth_project(
         {
             "name": raw_project["name"],
             "full_name": raw_project.get("repo_full_name") or raw_project["name"],
-            "path": relative_path,
+            "path": raw_project.get("catalog_key", relative_path),
         },
         catalog_data,
     )
     legacy = legacy_rows.get(_normalize(raw_project["name"]), {})
-    notion = notion_context.get(_normalize(raw_project["name"]), {})
+    notion = notion_context.get(
+        raw_project.get("context_key", _normalize(raw_project["name"])), {}
+    )
 
     warnings: list[str] = []
     provenance: dict[str, dict[str, str]] = {}
