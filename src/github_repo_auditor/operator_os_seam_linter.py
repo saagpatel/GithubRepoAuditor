@@ -853,6 +853,7 @@ def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
             for value in (
                 identity.get("display_name"),
                 identity.get("repo_full_name"),
+                identity.get("project_key"),
                 _repo_name(canonical),
             ):
                 _add_identity_alias(resolver, value, canonical)
@@ -890,7 +891,7 @@ def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
     # the alias target to its canonical, then map the drifted title onto it so
     # the identity check honors the projection policy the registry already uses.
     for raw_title, target in DEFAULT_NOTION_TITLE_ALIASES.items():
-        canonical = resolver.get(normalize(target))
+        canonical = resolver.get(_identity_norm(target))
         if canonical:
             _add_identity_alias(resolver, raw_title, canonical)
     return resolver
@@ -1069,7 +1070,7 @@ def _sqlite_table_exists(path: Path, table: str) -> bool:
 def _identity_norm(value: object) -> str:
     if value is None:
         return ""
-    return normalize(str(value))
+    return str(value).casefold() if "/" in str(value) else normalize(str(value))
 
 
 def _is_silent_unresolved_identity(value: object) -> bool:

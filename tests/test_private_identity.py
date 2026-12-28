@@ -173,7 +173,7 @@ def test_refuse_before_provider_or_export(select, monkeypatch, tmp_path, fault):
 
 
 @pytest.mark.parametrize("qualified", [True, False])
-def test_private_supplementary_repository(select, tmp_path, qualified):
+def test_private_supplementary_repository(select, tmp_path, qualified, monkeypatch):
     from tests.test_portfolio_truth import _live_catalog_with_examples
     from github_repo_auditor.portfolio_truth_reconcile import (
         build_portfolio_truth_snapshot,
@@ -197,14 +197,90 @@ def test_private_supplementary_repository(select, tmp_path, qualified):
         repos = data["repos"]
         repos["sample/example-ops"] = repos.pop("example-ops")
         catalog.write_text(yaml.safe_dump(data))
-    snap = build_portfolio_truth_snapshot(
+    built = build_portfolio_truth_snapshot(
         workspace_root=workspace,
         catalog_path=catalog,
         include_notion=False,
-    ).snapshot.to_dict()
+    )
+    from github_repo_auditor.portfolio_truth_validate import validate_truth_snapshot
+
+    validate_truth_snapshot(built.snapshot)
+    snap = built.snapshot.to_dict()
     assert snap["projects"][0]["identity"]["repo_full_name"] == "sample/example-ops"
     entries = registry.build_project_registry(snap)["entries"]
     assert len(entries) == 1 and entries[0]["repo_full_name"] == "sample/example-ops"
+    from datetime import datetime, timezone
+    from tests.test_portfolio_truth import (
+        _remote_repository_result,
+        _provider_result,
+        GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+    )
+
+    now = datetime(2026, 8, 4, 12, tzinfo=timezone.utc)
+    observed_at = now.isoformat()
+    zero_counts = {
+        "dependabot": {"critical": 0, "high": 0, "medium": 0, "low": 0},
+        "code_scanning": {"critical": 0, "high": 0, "warning": 0, "note": 0},
+        "secret_scanning": {"open": 0},
+    }
+    security = {
+        "sample/example-ops": {
+            "repo_full_name": "sample/example-ops",
+            "cohort_member": True,
+            "cohort_policy": "portfolio-default-attention-v1",
+            "receipt_schema_version": GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+            "receipt_state": "fresh",
+            "source_produced_at": observed_at,
+            "repository": _remote_repository_result(
+                state="observed",
+                observed_at=observed_at,
+                default_branch="main",
+                head_sha="b" * 40,
+                archived=False,
+            ),
+            "providers": {
+                provider: _provider_result(
+                    provider,
+                    state="observed",
+                    observed_at=observed_at,
+                    http_status=200,
+                    pagination_complete=True,
+                    counts=counts,
+                )
+                for provider, counts in zero_counts.items()
+            },
+        }
+    }
+    metadata = {
+        "source_id": "github-security-coverage-receipt",
+        "schema_version": GITHUB_SECURITY_RECEIPT_SCHEMA_VERSION,
+        "produced_at": observed_at,
+        "state": "fresh",
+        "age_hours": 0.0,
+        "producer_commit": "a" * 40,
+        "cohort_policy": "portfolio-default-attention-v1",
+        "cohort_repository_count": 1,
+        "path": "fixture.json",
+    }
+
+    monkeypatch.setattr(
+        publish,
+        "load_source_paths",
+        lambda _: dict(bridge_db=None, notion_snapshot=None, memory_dir=None),
+    )
+    output = tmp_path / "output"
+    publish.publish_portfolio_truth(
+        workspace_root=workspace,
+        output_dir=output,
+        registry_output=workspace / "registry.md",
+        portfolio_report_output=workspace / "report.md",
+        catalog_path=catalog,
+        include_notion=False,
+        now=now,
+        security_alerts_by_name=security,
+        security_coverage_metadata=metadata,
+    )
+    assert (output / "portfolio-truth-latest.json").is_file()
 
 
 def test_unrelated_checkout_stays_separate():
@@ -406,3 +482,102 @@ def test_checkout_does_not_consume_unbound_row():
     assert _merge_supplementary_discoveries(
         discovered=[checkout], supplementary=[pinned]
     ) == [checkout, pinned]
+
+
+def test_qualified_alias_and_supp_key(select):
+    doc = sample()
+    doc["registry"]["overrides"] = {"old/widget": "checkout"}
+    doc["registry"]["notion_title_aliases"] = {"legacy/widget": "checkout"}
+    select(doc)
+    rows = [
+        dict(
+            project_key="checkout",
+            display_name="Current",
+            repo_full_name="sample/current",
+        )
+    ] + [dict(project_key=key, display_name=key) for key in ("a/leaf", "b/leaf")]
+    result = registry.build_project_registry(
+        {"projects": [{"identity": v} for v in rows]},
+        scoring_pageids={"old/widget": PAGE},
+    )
+    index = registry.build_index(json.loads(json.dumps(result)))
+    assert result["entries"][0]["notion_scoring_page_id"] == PAGE
+    for raw in ("old/widget", "legacy/widget"):
+        assert registry.resolve(raw, index)["canonical_key"] == "checkout"
+    for key in ("a/leaf", "b/leaf"):
+        assert registry.resolve("supp:" + key, index)["canonical_key"] == key
+    assert registry.resolve("unknown/widget", index) is None
+
+
+def test_private_linter_owner(select, monkeypatch):
+    doc = sample()
+    doc["aliases"] = {"sample/widget": "sample/widget"}
+    select(doc)
+    rows = [
+        dict(
+            source="fixture", field="name", artifact="fixture", value=owner + "/widget"
+        )
+        for owner in ["sample", "other"]
+    ]
+    monkeypatch.setattr(linter, "_read_emitted_identities", lambda **kw: rows)
+    findings = linter._check_identity_resolution(
+        {"projects": []},
+        bridge_db_path=None,
+        notification_db_path=None,
+        notion_snapshot_path=None,
+        identity_since=None,
+    )
+    assert len(findings) == 1 and "other/widget" in str(findings[0])
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_scoring_collision(select, reverse):
+    doc = sample()
+    doc["registry"]["supplementary"] = []
+    rows = [
+        dict(project_key=name, display_name="Widget", repo_full_name=name + "/widget")
+        for name in ["sample", "other"]
+    ]
+    if reverse:
+        rows.reverse()
+    for explicit in [False, True]:
+        if explicit:
+            doc["registry"]["overrides"]["Widget"] = "sample"
+        select(doc)
+        result = registry.build_project_registry(
+            {"projects": [{"identity": row} for row in rows]},
+            scoring_pageids={"Widget": PAGE},
+        )
+        assert [
+            e["canonical_key"] for e in result["entries"] if e["notion_scoring_page_id"]
+        ] == (["sample"] if explicit else [])
+
+
+def test_retained_title_target(select, monkeypatch, tmp_path):
+    doc = sample()
+    doc["registry"]["supplementary"][0]["repo_full_name"] = "sample/widget"
+    doc["registry"]["notion_title_aliases"] = {"Old": "supp:widget"}
+    select(doc)
+    path = tmp_path / "snapshot.json"
+    path.write_text("{}")
+    monkeypatch.setattr(
+        sources,
+        "verified_notion_snapshot",
+        lambda *a, **kw: ([{"title": "Old", "page_id": PAGE}], None),
+    )
+    for projects in [
+        [],
+        [
+            {
+                "identity": dict(
+                    project_key="checkout",
+                    display_name="Widget",
+                    repo_full_name="sample/widget",
+                )
+            }
+        ],
+    ]:
+        result = registry.build_project_registry(
+            {"projects": projects}, notion_snapshot_path=path
+        )
+        assert result["entries"][0]["notion_local_page_id"] == PAGE

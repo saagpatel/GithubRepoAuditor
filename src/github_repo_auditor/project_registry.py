@@ -444,7 +444,7 @@ def _qualified_index(rows):
     """Never discard a path or owner, or prefer one identity on collision."""
     qualified = {}
     for entry, key, remote in rows:
-        for spelling in (key, remote):
+        for spelling in (key, remote, supp_key_for(key) if not remote else None):
             if spelling and "/" in spelling:
                 folded = spelling.casefold()
                 if qualified.setdefault(folded, entry) is not entry:
@@ -556,6 +556,10 @@ def build_project_registry(
     override_norm = {
         normalize(raw): key for raw, key in overrides.items() if "/" not in raw
     }
+    notion_title_aliases = {
+        name: retained.get(target, target)
+        for name, target in notion_title_aliases.items()
+    }
     title_alias_norm = {
         normalize(raw): target
         for raw, target in notion_title_aliases.items()
@@ -600,6 +604,26 @@ def build_project_registry(
         if alias_target:
             return resolve_entry_direct(alias_target, refuse_ambiguous=refuse_ambiguous)
         return None
+
+    # Resolve explicit qualified spellings against the original index, then
+    # publish their exact targets so rebuilt indexes use the same decisions.
+    explicit = {}
+    for table in (overrides, notion_title_aliases):
+        for raw, target in table.items():
+            if "/" not in raw:
+                continue
+            chosen = by_key.get(target) or resolve_entry_direct(
+                target, refuse_ambiguous=True
+            )
+            folded = raw.casefold()
+            if (
+                chosen is None
+                or qualified.get(folded, chosen) is not chosen
+                or explicit.setdefault(folded, chosen) is not chosen
+            ):
+                raise IdentityError("Ambiguous qualified registry alias.")
+            overrides[raw] = chosen.canonical_key
+    qualified.update(explicit)
 
     notion_orphans: list[str] = []
     notion_ambiguous: list[dict[str, object]] = []
@@ -652,8 +676,10 @@ def build_project_registry(
             notion_orphans.append(title)
 
     for project_name, page_id in (scoring_pageids or {}).items():
-        entry = resolve_entry(project_name)
+        entry = resolve_entry(project_name, refuse_ambiguous=True)
         if entry is not None:
+            if entry.notion_scoring_page_id not in (None, page_id):
+                raise IdentityError("Conflicting scoring bindings.")
             entry.notion_scoring_page_id = page_id
 
     memory_orphans: list[dict] = []
@@ -755,6 +781,12 @@ def build_index(registry: dict) -> dict:
         if "/" not in raw
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
+    for raw, key in registry.get("resolution_overrides", {}).items():
+        if "/" in raw:
+            folded = raw.casefold()
+            target = by_key.get(key)
+            if qualified.setdefault(folded, target) is not target:
+                qualified[folded] = None
     return {
         "qualified": qualified,
         "norm2entry": norm2entry,

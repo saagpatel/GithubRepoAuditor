@@ -1228,7 +1228,7 @@ def _cataloged_supplementary_projects(
             {
                 "name": name,
                 "project_path": None,
-                "path": canonical_key,
+                "path": declared or canonical_key,
                 "top_level_dir": "supplementary",
                 "group_entry": {
                     "group_key": str(
