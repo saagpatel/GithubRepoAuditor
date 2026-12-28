@@ -319,3 +319,90 @@ def test_merged_display_binding(select, tmp_path, monkeypatch):
         ]
         == "checkout"
     )
+
+
+def test_path_key_and_remote_collision(monkeypatch):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    row = dict(
+        canonical_key="team/tools/widget",
+        display_name="Widget",
+        repo_full_name="sample/widget",
+    )
+    assert (
+        registry.resolve("team/tools/widget", registry.build_index({"entries": [row]}))[
+            "canonical_key"
+        ]
+        == row["canonical_key"]
+    )
+    conflict = dict(row, canonical_key="sample/widget", repo_full_name="other/widget")
+    assert (
+        registry.resolve(
+            "sample/widget", registry.build_index({"entries": [row, conflict]})
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "titles",
+    [
+        ["other/widget"],
+        ["Old"],
+        ["Widget", "Widget Dashboard"],
+        ["Widget Dashboard", "Widget"],
+    ],
+)
+def test_verified_bindings(select, tmp_path, monkeypatch, titles):
+    doc = sample()
+    doc["registry"]["supplementary"][0].update(
+        display_name="Widget Dashboard", repo_full_name="sample/widget"
+    )
+    doc["registry"]["notion_title_aliases"] = {"Old": "other/widget"}
+    select(doc)
+    path = tmp_path / "snapshot.json"
+    path.write_text("{}")
+    projects = [
+        {"title": title, "page_id": PAGE if title == "Widget" else OTHER}
+        for title in titles
+    ]
+    monkeypatch.setattr(
+        sources, "verified_notion_snapshot", lambda *a, **kw: (projects, None)
+    )
+    snap = {
+        "projects": [
+            {
+                "identity": dict(
+                    project_key="checkout",
+                    display_name="Widget",
+                    repo_full_name="sample/widget",
+                )
+            }
+        ]
+    }
+
+    def build():
+        return registry.build_project_registry(snap, notion_snapshot_path=path)[
+            "entries"
+        ][0]
+
+    if len(titles) == 1:
+        assert build()["notion_local_page_id"] is None
+    else:
+        with pytest.raises(identity.IdentityError, match="Conflicting"):
+            build()
+        for row in projects:
+            row["page_id"] = PAGE
+        assert build()["notion_local_page_id"] == PAGE
+
+
+def test_checkout_does_not_consume_unbound_row():
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        _merge_supplementary_discoveries,
+    )
+
+    checkout = {"name": "Widget", "repo_full_name": "other/widget", "path": "local"}
+    pinned = {"name": "Widget", "repo_full_name": "", "path": "supp:widget"}
+    assert _merge_supplementary_discoveries(
+        discovered=[checkout], supplementary=[pinned]
+    ) == [checkout, pinned]

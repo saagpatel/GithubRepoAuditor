@@ -440,6 +440,18 @@ class _Entry:
         return out
 
 
+def _qualified_index(rows):
+    """Never discard a path or owner, or prefer one identity on collision."""
+    qualified = {}
+    for entry, key, remote in rows:
+        for spelling in (key, remote):
+            if spelling and "/" in spelling:
+                folded = spelling.casefold()
+                if qualified.setdefault(folded, entry) is not entry:
+                    qualified[folded] = None
+    return qualified
+
+
 @identity_run()
 def build_project_registry(
     snapshot: dict,
@@ -538,9 +550,16 @@ def build_project_registry(
                         "shadowed": entry.canonical_key,
                     }
                 )
-    override_norm = {normalize(raw): key for raw, key in overrides.items()}
+    qualified = _qualified_index(
+        (e, e.canonical_key, e.repo_full_name) for e in entries
+    )
+    override_norm = {
+        normalize(raw): key for raw, key in overrides.items() if "/" not in raw
+    }
     title_alias_norm = {
-        normalize(raw): target for raw, target in notion_title_aliases.items()
+        normalize(raw): target
+        for raw, target in notion_title_aliases.items()
+        if "/" not in raw
     }
     projection_only_norm = {normalize(raw): raw for raw in notion_projection_only_rows}
 
@@ -555,6 +574,8 @@ def build_project_registry(
     def resolve_entry_direct(
         raw: str, *, refuse_ambiguous: bool = False
     ) -> _Entry | None:
+        if "/" in raw:
+            return qualified.get(raw.casefold())
         norm = normalize(raw)
         if not norm:
             return None
@@ -573,6 +594,8 @@ def build_project_registry(
         entry = resolve_entry_direct(raw, refuse_ambiguous=refuse_ambiguous)
         if entry is not None:
             return entry
+        if "/" in raw:
+            return None
         alias_target = title_alias_norm.get(normalize(raw))
         if alias_target:
             return resolve_entry_direct(alias_target, refuse_ambiguous=refuse_ambiguous)
@@ -584,11 +607,17 @@ def build_project_registry(
     # The verified live snapshot is the only source of a row's page id. The
     # hand-maintained static map that used to fill the gaps now serves only
     # notion_export's repo-name keyspace and is not read here.
+    owners = {}
     for title, page_id in _read_notion_projects(notion_snapshot_path, now=generated_at):
         entry = resolve_entry(title, refuse_ambiguous=True)
         if entry is not None:
             entry.notion_local_title = title
             if page_id:
+                if (
+                    entry.notion_local_page_id not in (None, page_id)
+                    or owners.setdefault(page_id, entry) is not entry
+                ):
+                    raise IdentityError("Conflicting verified registry page bindings.")
                 entry.notion_local_page_id = page_id
             entry.add_alias(f"notion:{title}")
         elif normalize(title) in collision_norms:
@@ -703,15 +732,12 @@ def build_index(registry: dict) -> dict:
     """Precompute lookup structures from a built registry for resolve()."""
     norm2entry: dict[str, dict] = {}
     ambiguous = set()
-    remotes = {}
-    duplicate_remotes = set()
+    qualified = _qualified_index(
+        (e, e["canonical_key"], e.get("repo_full_name")) for e in registry["entries"]
+    )
     for entry in registry["entries"]:
         forms = {normalize(entry["display_name"])}
         if entry.get("repo_full_name"):
-            full = entry["repo_full_name"].casefold()
-            if full in remotes:
-                duplicate_remotes.add(full)
-            remotes[full] = entry
             forms.add(normalize(_repo_base(entry["repo_full_name"])))
         if "/" in (entry.get("canonical_key") or ""):
             forms.add(normalize(entry["canonical_key"]))
@@ -723,15 +749,14 @@ def build_index(registry: dict) -> dict:
                     ambiguous.add(form)
     for form in ambiguous:
         norm2entry.pop(form, None)
-    for full in duplicate_remotes:
-        remotes.pop(full, None)
     override_norm = {
         normalize(raw): key
         for raw, key in registry.get("resolution_overrides", {}).items()
+        if "/" not in raw
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
     return {
-        "remotes": remotes,
+        "qualified": qualified,
         "norm2entry": norm2entry,
         "override_norm": override_norm,
         "by_key": by_key,
@@ -741,13 +766,13 @@ def build_index(registry: dict) -> dict:
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
     if name and "/" in name:
-        entry = index["remotes"].get(name.casefold())
+        entry = index["qualified"].get(name.casefold())
         if entry is None:
             return None
         return {
             "canonical_key": entry["canonical_key"],
             "display_name": entry["display_name"],
-            "matched_via": "remote",
+            "matched_via": "qualified",
         }
     norm = normalize(name)
     if not norm:
