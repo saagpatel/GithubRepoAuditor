@@ -389,7 +389,13 @@ def _action_mapping(name: str, mapping: dict) -> dict:
 
 @identity_run()
 def validate_campaign_selection(
-    actions: list[dict], previous_state: dict | None, sync_mode: str
+    actions: list[dict],
+    previous_state: dict | None,
+    sync_mode: str,
+    *,
+    audit_report: dict | None = None,
+    collection: str | None = None,
+    combined: bool = False,
 ) -> None:
     """Fail before either provider. A missing action is not evidence of resolution."""
     if not private_enabled():
@@ -407,7 +413,7 @@ def validate_campaign_selection(
             raise IdentityError("Duplicate private campaign action.")
         current[key] = full.casefold()
     for key, previous in (previous_state or {}).get("actions", {}).items():
-        if key not in current and sync_mode == "append-only":
+        if key not in current and sync_mode == "append-only" and not combined:
             continue
         full = previous.get("repo_full_name") or ""
         validate_repository(full.rsplit("/", 1)[-1], full, campaign=True)
@@ -415,6 +421,27 @@ def validate_campaign_selection(
             raise IdentityError(
                 "Private campaign cannot infer closures or reassign actions. Review separately."
             )
+
+    from github_repo_auditor.notion_export import check_audit_coverage
+
+    if not audit_report or audit_report.get("run_mode") not in {
+        "full",
+        "targeted",
+        "incremental",
+    }:
+        raise IdentityError("Private campaign requires its audit report and run mode.")
+    if collection and sync_mode != "append-only":
+        raise IdentityError("Cannot reconcile a private collection.")
+    check_audit_coverage(audit_report, reconcile=sync_mode != "append-only")
+    audited = set()
+    for row in audit_report.get("audits", []):
+        meta = row.get("metadata") or {}
+        full = meta.get("full_name") or ""
+        if full.casefold() in current.values():
+            validate_repository(meta.get("name", ""), full, campaign=True)
+            audited.add(full.casefold())
+    if not set(current.values()) <= audited:
+        raise IdentityError("Private campaign action is outside the audit.")
 
 
 @identity_run()
@@ -426,11 +453,18 @@ def sync_campaign_actions(
     apply: bool = False,
     previous_state: dict | None = None,
     sync_mode: str = "reconcile",
+    audit_report: dict | None = None,
 ) -> tuple[list[dict], dict[str, dict], list[dict]]:
     """Create or update managed Notion action and campaign records."""
     if not apply:
         return [], {}, []
-    validate_campaign_selection(actions, previous_state, sync_mode)
+    validate_campaign_selection(
+        actions,
+        previous_state,
+        sync_mode,
+        audit_report=audit_report,
+        collection=campaign_summary.get("collection_name"),
+    )
 
     token = get_notion_token()
     if not token:
@@ -756,6 +790,19 @@ def create_recommendation_run(
 # ── Action Requests ─────────────────────────────────────────────────
 
 
+def _mapped_audits(audits: list[dict], project_map: dict) -> list[tuple]:
+    """Resolve the whole batch before starting provider mutations."""
+    resolved = []
+    for audit in audits:
+        meta = audit.get("metadata") or {}
+        name = meta.get("name", "")
+        validate_repository(name, meta.get("full_name", ""))
+        mapping = _action_mapping(name, project_map)
+        if mapping.get("localProjectId"):
+            resolved.append((audit, name, mapping))
+    return resolved
+
+
 @identity_run()
 def create_audit_action_requests(
     audits: list[dict],
@@ -772,18 +819,12 @@ def create_audit_action_requests(
     version = config.get("notion_version", DEFAULT_NOTION_VERSION)
     created = 0
 
-    for audit in audits:
-        tier = audit.get("completeness_tier", "")
-        if tier not in ELIGIBLE_TIERS:
-            continue
-
-        meta = audit.get("metadata") or {}
-        name = meta.get("name", "")
-        validate_repository(name, meta.get("full_name", ""))
-        mapping = _action_mapping(name, project_map)
-        if not mapping:
-            continue
-
+    eligible = [
+        audit
+        for audit in audits
+        if audit.get("completeness_tier", "") in ELIGIBLE_TIERS
+    ]
+    for audit, name, mapping in _mapped_audits(eligible, project_map):
         flags = set(audit.get("flags", []))
         for flag, (action_desc, dimension) in FLAG_TO_ACTION.items():
             if flag not in flags:
@@ -1167,14 +1208,7 @@ def patch_project_completeness_cards(
     version = config.get("notion_version", DEFAULT_NOTION_VERSION)
     updated = 0
 
-    for audit in audits:
-        meta = audit.get("metadata") or {}
-        name = meta.get("name", "")
-        validate_repository(name, meta.get("full_name", ""))
-        mapping = _action_mapping(name, project_map)
-        if not mapping or not mapping.get("localProjectId"):
-            continue
-
+    for audit, name, mapping in _mapped_audits(audits, project_map):
         page_id = mapping["localProjectId"]
         grade = audit.get("grade", "F")
         score = audit.get("overall_score", 0)

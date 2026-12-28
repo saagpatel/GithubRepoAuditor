@@ -986,8 +986,9 @@ def _apply_ops_writeback(
     )
 
     previous_state = load_latest_campaign_state(output_dir, args.campaign)
+    audit_report = report.to_dict()
     campaign_summary, actions = build_campaign_bundle(
-        report.to_dict(),
+        audit_report,
         campaign_type=args.campaign,
         portfolio_profile=args.portfolio_profile,
         collection_name=args.collection,
@@ -997,7 +998,14 @@ def _apply_ops_writeback(
     if args.writeback_apply and args.writeback_target in {"notion", "all"}:
         from github_repo_auditor.notion_sync import validate_campaign_selection
 
-        validate_campaign_selection(actions, previous_state, args.campaign_sync_mode)
+        validate_campaign_selection(
+            actions,
+            previous_state,
+            args.campaign_sync_mode,
+            audit_report=audit_report,
+            collection=args.collection,
+            combined=args.writeback_target == "all",
+        )
     campaign_summary["sync_mode"] = args.campaign_sync_mode
     report.campaign_summary = campaign_summary
     report.writeback_preview = build_writeback_preview(
@@ -1038,6 +1046,7 @@ def _apply_ops_writeback(
                 apply=True,
                 previous_state=previous_state,
                 sync_mode=args.campaign_sync_mode,
+                audit_report=audit_report,
             )
             results.extend(notion_results)
             external_refs.update(notion_refs)

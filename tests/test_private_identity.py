@@ -309,7 +309,12 @@ def test_private_variant_agrees_across_actions(select, monkeypatch, tmp_path):
     )
     with identity.identity_run():
         mapping = notion_export._load_project_map(tmp_path)
-        notion_sync.sync_campaign_actions([action], {}, apply=True)
+        notion_sync.sync_campaign_actions(
+            [action],
+            {},
+            apply=True,
+            audit_report={"run_mode": "full", "audits": [audit]},
+        )
         notion_sync.create_audit_action_requests([audit], mapping, "fixture", cfg)
         notion_sync.patch_project_completeness_cards([audit], mapping, "fixture", cfg)
     assert calls == [PAGE] * 3
@@ -429,7 +434,8 @@ def test_collection_closure_refused(select, tmp_path, monkeypatch):
     assert outside["status"] == "Open"
 
 
-def test_private_supplementary_repository(select, tmp_path):
+@pytest.mark.parametrize("qualified", [True, False])
+def test_private_supplementary_repository(select, tmp_path, qualified):
     from tests.test_portfolio_truth import _live_catalog_with_examples
     from github_repo_auditor.portfolio_truth_reconcile import (
         build_portfolio_truth_snapshot,
@@ -445,9 +451,17 @@ def test_private_supplementary_repository(select, tmp_path):
     select(doc)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    catalog = _live_catalog_with_examples(tmp_path)
+    if qualified:
+        import yaml
+
+        data = yaml.safe_load(catalog.read_text())
+        repos = data["repos"]
+        repos["sample/example-ops"] = repos.pop("example-ops")
+        catalog.write_text(yaml.safe_dump(data))
     snap = build_portfolio_truth_snapshot(
         workspace_root=workspace,
-        catalog_path=_live_catalog_with_examples(tmp_path),
+        catalog_path=catalog,
         include_notion=False,
     ).snapshot.to_dict()
     assert snap["projects"][0]["identity"]["repo_full_name"] == "sample/example-ops"
@@ -463,7 +477,15 @@ def test_no_private_closure_by_absence(select, monkeypatch):
     with pytest.raises(identity.IdentityError, match="closures"):
         notion_sync.sync_campaign_actions([], {}, previous_state=previous, apply=True)
     token.assert_not_called()
-    notion_sync.validate_campaign_selection([], previous, "append-only")
+    notion_sync.validate_campaign_selection(
+        [],
+        previous,
+        "append-only",
+        audit_report={
+            "run_mode": "full",
+            "audits": [{"metadata": {"name": "widget", "full_name": "sample/widget"}}],
+        },
+    )
 
 
 @pytest.mark.parametrize("owner", ["other", "sample"])
@@ -585,3 +607,105 @@ def test_public_missing_metadata(monkeypatch):
             == 1
         )
     assert request.call_count == 2
+
+
+def test_no_partial_combined_append(select, tmp_path, monkeypatch):
+    from github_repo_auditor.app import run_audit
+    from github_repo_auditor import ops_writeback, warehouse
+    from tests.test_cli_hardening import _make_args
+
+    select(sample())
+    provider = Mock()
+    monkeypatch.setattr(ops_writeback, "apply_github_writeback", provider)
+    monkeypatch.setattr(notion_sync, "sync_campaign_actions", provider)
+    prior = {key: {"repo_full_name": "sample/widget"} for key in ["one", "two"]}
+    monkeypatch.setattr(
+        warehouse, "load_latest_campaign_state", lambda *_: {"actions": prior}
+    )
+    action = dict(action_id="one", repo="widget", repo_full_name="sample/widget")
+    monkeypatch.setattr(
+        ops_writeback, "build_campaign_bundle", lambda *a, **kw: ({}, [action])
+    )
+    args = _make_args(
+        campaign="demo",
+        campaign_sync_mode="append-only",
+        max_actions=1,
+        writeback_target="all",
+        writeback_apply=True,
+    )
+    report = Mock(
+        to_dict=lambda: {
+            "run_mode": "full",
+            "audits": [{"metadata": {"name": "widget", "full_name": "sample/widget"}}],
+        }
+    )
+    with pytest.raises(identity.IdentityError, match="closures"):
+        run_audit._write_report_outputs(report, args, tmp_path, client=Mock())
+    provider.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["full", "targeted", "missing", "collection"])
+def test_direct_campaign_scope(select, monkeypatch, mode):
+    doc = sample()
+    doc["projects"]["other"] = doc["required_projects"]["other"] = OTHER
+    select(doc)
+    token = Mock()
+    monkeypatch.setattr(notion_sync, "get_notion_token", token)
+    action = dict(action_id="one", repo="widget", repo_full_name="sample/widget")
+    report = {
+        "run_mode": mode if mode != "collection" else "full",
+        "audits": [{"metadata": {"name": "widget", "full_name": "sample/widget"}}],
+    }
+    summary = {}
+    if mode == "collection":
+        report["audits"].append(
+            {"metadata": {"name": "other", "full_name": "sample/other"}}
+        )
+        summary["collection_name"] = "subset"
+    with pytest.raises(identity.IdentityError):
+        notion_sync.sync_campaign_actions(
+            [action],
+            summary,
+            apply=True,
+            audit_report=None if mode == "missing" else report,
+        )
+    token.assert_not_called()
+
+
+def test_unrelated_checkout_stays_separate():
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        _merge_supplementary_discoveries,
+    )
+
+    checkout = {"name": "wid-get", "repo_full_name": "", "path": "local"}
+    pinned = {
+        "name": "Widget",
+        "repo_full_name": "sample/widget",
+        "path": "supp:widget",
+    }
+    rows = _merge_supplementary_discoveries(
+        discovered=[checkout], supplementary=[pinned]
+    )
+    assert rows == [checkout, pinned]
+    assert rows[0]["repo_full_name"] == ""
+
+
+def test_preflight_whole_batch(select, monkeypatch):
+    select(sample())
+    request = Mock()
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    audits = [
+        dict(
+            metadata={"name": "widget", "full_name": owner + "/widget"},
+            completeness_tier="functional",
+            flags=[next(iter(notion_sync.FLAG_TO_ACTION))],
+        )
+        for owner in ["sample", "other"]
+    ]
+    for fn in (
+        notion_sync.create_audit_action_requests,
+        notion_sync.patch_project_completeness_cards,
+    ):
+        with pytest.raises(identity.IdentityError):
+            fn(audits, {}, "fixture", {"action_requests_db_id": "fixture"})
+    request.assert_not_called()

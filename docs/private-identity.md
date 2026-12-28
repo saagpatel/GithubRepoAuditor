@@ -56,3 +56,10 @@ combined run starts if an action would lose its mapping, change repositories,
 or infer closure from absence. Resolve closures separately or choose append-only
 to leave absent actions alone. A duplicate event requires one verified matching
 project relation. A stale or missing relation stops the batch before creation.
+
+Direct private campaign applies must pass the audit_report with explicit run_mode
+and the campaign summary with collection_name when filtered. Generated actions
+must be in the audit. Combined writes refuse missing previous actions even in
+append-only mode because they can share a GitHub issue. Only Notion-only append
+mode can leave those entries untouched. Repository-bound supplementary records
+merge only by matching remote identity.
