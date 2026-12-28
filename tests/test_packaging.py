@@ -273,7 +273,7 @@ sys.path.insert(0,sys.argv[1])
 from github_repo_auditor import private_identity as api
 assert Path(api.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
 row=dict(metadata=dict(name="widget",full_name="sample/widget"))
-result=api.check_audit_coverage(dict(run_mode="full",audits=[row]),reconcile=True)
+result=api.check_audit_coverage(dict(run_mode="full",audits=[row],errors=[],total_repos=1,portfolio_baseline_size=1,repos_audited=1),reconcile=True)
 assert result["owner"]=="sample"
 """,
             str(target),

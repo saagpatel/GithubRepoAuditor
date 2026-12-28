@@ -231,7 +231,50 @@ def test_unenrolled_similar_repository(select, mode):
         identity.check_audit_coverage({"run_mode": mode, "audits": rows})
     doc["projects"]["wid-get"] = PAGE
     select(doc)
-    identity.check_audit_coverage({"run_mode": mode, "audits": rows})
+    original = {"metadata": {"name": "widget", "full_name": "sample/widget"}}
+    for row in (original, rows[0]):
+        identity.check_audit_coverage(dict(run_mode="targeted", audits=[row]))
+    for pair in ([rows[0], original], [original, rows[0]]):
+        with pytest.raises(identity.IdentityError):
+            identity.check_audit_coverage(dict(run_mode=mode, audits=pair))
+
+
+def full(rows):
+    return dict(
+        run_mode="full",
+        errors=[],
+        total_repos=len(rows) + 1,
+        portfolio_baseline_size=len(rows),
+        repos_audited=len(rows),
+        audits=rows,
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"errors": [{"repo": "other"}], "portfolio_baseline_size": 2},
+        {"errors": [{"repo": "other"}]},
+        {"portfolio_baseline_size": 2},
+        {"baseline_context": {"portfolio_baseline_size": 2}},
+        {"repos_audited": 2},
+        {"total_repos": 0},
+        {"repos_audited": True},
+        {"errors": None},
+    ],
+)
+def test_reconciliation_filtered_scope(select, changes):
+    select(sample())
+    report = full([dict(metadata=dict(name="widget", full_name="sample/widget"))])
+    assert identity.check_audit_coverage(report, reconcile=True) == sample()
+    with pytest.raises(identity.IdentityError):
+        identity.check_audit_coverage(dict(report, **changes), reconcile=True)
+    for field in changes:
+        if field in report:
+            with pytest.raises(identity.IdentityError):
+                identity.check_audit_coverage(
+                    {k: v for k, v in report.items() if k != field}, reconcile=True
+                )
 
 
 @pytest.mark.parametrize("variant", ["display", "key", "remote", "effective"])
@@ -260,7 +303,7 @@ def test_full_campaign_scope_and_single_preparation(select, monkeypatch):
         {"metadata": {"name": "Widget", "full_name": "SAMPLE/Widget"}},
         {"metadata": {"name": "other", "full_name": "second/other"}},
     ]
-    report = {"run_mode": "full", "audits": rows}
+    report = full(rows)
     from unittest.mock import Mock
 
     validator = Mock(wraps=identity._repository_validator)
@@ -300,11 +343,13 @@ def test_reconcile_demands_full(select, mode):
     report = dict(
         audits=[dict(metadata=dict(name="widget", full_name="sample/widget"))]
     )
+    report = full(report["audits"])
+    report.pop("run_mode")
     if mode is not None:
         report["run_mode"] = mode
     with pytest.raises(identity.IdentityError):
         identity.check_audit_coverage(report, reconcile=True)
-    identity.check_audit_coverage(dict(report, run_mode="full"), reconcile=True)
+    identity.check_audit_coverage(full(report["audits"]), reconcile=True)
 
 
 @pytest.mark.parametrize("remote", ["maß/widget", "sample/maß"])
@@ -431,12 +476,7 @@ def test_managed_owner(select):
     doc["owner"] = "alice_acme"
     select(doc)
     row = dict(metadata=dict(name="widget", full_name="alice_acme/widget"))
-    assert (
-        identity.check_audit_coverage(
-            dict(run_mode="full", audits=[row]), reconcile=True
-        )
-        == doc
-    )
+    assert identity.check_audit_coverage(full([row]), reconcile=True) == doc
     for bad in ["_acme", "a_", "a__b", "a--b", "-a", "a-", "a_-", "maß"]:
         select(dict(doc, owner=bad))
         with pytest.raises(identity.IdentityError):

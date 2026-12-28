@@ -300,6 +300,26 @@ def check_audit_coverage(report_data: dict, *, reconcile: bool = False) -> dict 
         isinstance(report_data, dict) and isinstance(report_data.get("audits"), list)
     )
     validate = _repository_validator(private)
+    if reconcile:
+        if report_data.get("run_mode") != "full":
+            raise IdentityError(
+                "Only full audits can reconcile a private Notion campaign."
+            )
+        # total_repos precedes filtering. The full producer records the
+        # selected scope in portfolio_baseline_size before collecting audits.
+        size = len(report_data["audits"])
+        _require(report_data.get("errors") == [])
+        for field in ("portfolio_baseline_size", "repos_audited"):
+            count = report_data.get(field)
+            _require(type(count) is int and count == size)
+        total = report_data.get("total_repos")
+        _require(type(total) is int and total >= size)
+        context = report_data.get("baseline_context", {})
+        _require(isinstance(context, dict))
+        expected = context.get("portfolio_baseline_size", size)
+        _require(type(expected) is int and expected == size)
+    targets = {name.casefold(): page for name, page in private["projects"].items()}
+    destinations = set()
     present = set()
     for audit in report_data["audits"]:
         _require(isinstance(audit, dict) and isinstance(audit.get("metadata"), dict))
@@ -308,8 +328,9 @@ def check_audit_coverage(report_data: dict, *, reconcile: bool = False) -> dict 
         key = meta["name"].casefold()
         _require(key not in present)
         present.add(key)
-    if reconcile and report_data.get("run_mode") != "full":
-        raise IdentityError("Only full audits can reconcile a private Notion campaign.")
+        if key in targets:
+            _require(targets[key] not in destinations)
+            destinations.add(targets[key])
     if report_data.get("run_mode") == "targeted":
         return private
     if any(name.casefold() not in present for name in private["required_projects"]):
