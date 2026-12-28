@@ -119,6 +119,7 @@ def _validate(data: dict) -> None:
     _strings(policy["notion_title_aliases"], _normalize)
     seen: set[str] = set()
     remotes: set[str] = set()
+    names: set[str] = set()
     _require(isinstance(policy["supplementary"], list))
     for row in policy["supplementary"]:
         _require(
@@ -148,6 +149,9 @@ def _validate(data: dict) -> None:
                 and remote not in remotes
             )
             remotes.add(remote)
+        name = _normalize(row["display_name"])
+        _require(name and name not in names)
+        names.add(name)
         key = row["canonical_key"]
         _require(key not in seen)
         seen.add(key)

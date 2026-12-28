@@ -63,3 +63,8 @@ must be in the audit. Combined writes refuse missing previous actions even in
 append-only mode because they can share a GitHub issue. Only Notion-only append
 mode can leave those entries untouched. Repository-bound supplementary records
 merge only by matching remote identity.
+
+Private action queries must be complete and unique. The existing page must
+match the selected relation and any previously recorded page ID. Existing
+actions are never reparented. Combined runs read before GitHub and recheck at
+Notion. Independent service failures cannot be rolled back atomically.

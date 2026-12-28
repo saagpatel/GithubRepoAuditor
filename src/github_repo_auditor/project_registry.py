@@ -478,6 +478,7 @@ def build_project_registry(
     ]
     existing_keys = {entry.canonical_key for entry in entries}
     private = private_identity()
+    retained = {}
     for supp in supplementary:
         if private and supp.get("repo_full_name"):
             remote = supp["repo_full_name"].casefold()
@@ -492,6 +493,7 @@ def build_project_registry(
             ):
                 raise IdentityError("Ambiguous private registry binding.")
             if matches:
+                retained[supp["canonical_key"]] = matches[0].canonical_key
                 continue
         if supp["canonical_key"] in existing_keys:
             continue
@@ -510,6 +512,11 @@ def build_project_registry(
         )
         existing_keys.add(supp["canonical_key"])
 
+    if retained:
+        overrides = {name: retained.get(key, key) for name, key in overrides.items()}
+        memory_meta = {
+            slug: retained.get(key, key) for slug, key in memory_meta.items()
+        }
     by_key = {e.canonical_key: e for e in entries}
     index: dict[str, _Entry] = {}
     collisions: list[dict] = []

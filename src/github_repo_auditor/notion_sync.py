@@ -442,6 +442,68 @@ def validate_campaign_selection(
             audited.add(full.casefold())
     if not set(current.values()) <= audited:
         raise IdentityError("Private campaign action is outside the audit.")
+    if combined and actions:
+        _existing_private_actions(
+            actions,
+            previous_state,
+            get_notion_token(),
+            _load_notion_config(Path("config")) or {},
+        )
+
+
+def _existing_private_actions(actions, previous_state, token, config):
+    """Resolve every action before any write. Never reparent an existing page."""
+    collection, _ = _resolve_collection_config(config, "action_requests")
+    if not token or not collection:
+        raise IdentityError("Private campaign requires a configured action collection.")
+    version = config.get("notion_version", DEFAULT_NOTION_VERSION)
+    pages = {}
+    seen = set()
+    for action in actions:
+        key = action["action_id"]
+        expected = _action_mapping(action["repo"], {})["localProjectId"]
+        body = {
+            "filter": {"property": "Action ID", "rich_text": {"equals": key}},
+            "page_size": 2,
+        }
+        response = _query_notion_collection(collection, token, version, body)
+        if not response or response.status_code != 200:
+            raise IdentityError("Private action lookup failed.")
+        data = response.json()
+        rows = data.get("results")
+        if (
+            data.get("has_more") is not False
+            or not isinstance(rows, list)
+            or len(rows) > 1
+        ):
+            raise IdentityError("Private action lookup incomplete or ambiguous.")
+        previous = (previous_state or {}).get("actions", {}).get(key, {})
+        prior = previous.get("notion_action_page_id") or (
+            previous.get("external_refs") or {}
+        ).get("notion_action_page_id")
+        page = rows[0] if rows else None
+        if rows:
+            props = page["properties"]
+            relation = props.get("Local Project") or {}
+            links = relation.get("relation") or []
+            actual = "".join(
+                part.get("plain_text", part.get("text", {}).get("content", ""))
+                for part in props.get("Action ID", {}).get("rich_text", [])
+            )
+            if (
+                not page.get("id")
+                or page["id"] in seen
+                or actual != key
+                or relation.get("has_more")
+                or len(links) != 1
+                or links[0].get("id") != expected
+            ):
+                raise IdentityError("Private action binding is unverified.")
+            seen.add(page["id"])
+        if prior and (not page or prior != page["id"]):
+            raise IdentityError("Private action history disagrees with provider.")
+        pages[key] = page
+    return pages
 
 
 @identity_run()
@@ -467,6 +529,8 @@ def sync_campaign_actions(
     )
 
     token = get_notion_token()
+    if private_enabled() and not token:
+        raise IdentityError("Private campaign credentials unavailable.")
     if not token:
         return (
             [{"target": "notion-actions", "status": "skipped", "reason": "no token"}],
@@ -475,6 +539,11 @@ def sync_campaign_actions(
         )
 
     config = _load_notion_config(config_dir)
+    checked = (
+        _existing_private_actions(actions, previous_state, token, config or {})
+        if private_enabled()
+        else None
+    )
     if not config:
         return (
             [{"target": "notion-actions", "status": "skipped", "reason": "no config"}],
@@ -509,13 +578,17 @@ def sync_campaign_actions(
 
     if action_collection_id:
         for action in actions:
-            existing = _query_page_by_rich_text_id(
-                action_collection_id,
-                use_data_source=action_is_data_source,
-                property_name="Action ID",
-                property_value=action["action_id"],
-                token=token,
-                version=version,
+            existing = (
+                checked[action["action_id"]]
+                if checked is not None
+                else _query_page_by_rich_text_id(
+                    action_collection_id,
+                    use_data_source=action_is_data_source,
+                    property_name="Action ID",
+                    property_value=action["action_id"],
+                    token=token,
+                    version=version,
+                )
             )
             desired_status = "Open"
             properties = {
@@ -526,7 +599,7 @@ def sync_campaign_actions(
                 "Campaign": _select_value(action["campaign_type"]),
             }
             mapping = _action_mapping(action["repo"], project_map)
-            if mapping.get("localProjectId"):
+            if mapping.get("localProjectId") and not (existing and checked is not None):
                 properties["Local Project"] = {
                     "relation": [{"id": mapping["localProjectId"]}]
                 }
@@ -790,7 +863,9 @@ def create_recommendation_run(
 # ── Action Requests ─────────────────────────────────────────────────
 
 
-def _mapped_audits(audits: list[dict], project_map: dict) -> list[tuple]:
+def _mapped_audits(
+    audits: list[dict], project_map: dict, *, draft: bool = False
+) -> list[tuple]:
     """Resolve the whole batch before starting provider mutations."""
     resolved = []
     for audit in audits:
@@ -798,7 +873,9 @@ def _mapped_audits(audits: list[dict], project_map: dict) -> list[tuple]:
         name = meta.get("name", "")
         validate_repository(name, meta.get("full_name", ""))
         mapping = _action_mapping(name, project_map)
-        if mapping.get("localProjectId"):
+        if mapping and (
+            mapping.get("localProjectId") or (draft and not private_enabled())
+        ):
             resolved.append((audit, name, mapping))
     return resolved
 
@@ -824,7 +901,7 @@ def create_audit_action_requests(
         for audit in audits
         if audit.get("completeness_tier", "") in ELIGIBLE_TIERS
     ]
-    for audit, name, mapping in _mapped_audits(eligible, project_map):
+    for audit, name, mapping in _mapped_audits(eligible, project_map, draft=True):
         flags = set(audit.get("flags", []))
         for flag, (action_desc, dimension) in FLAG_TO_ACTION.items():
             if flag not in flags:

@@ -294,6 +294,15 @@ def test_private_variant_agrees_across_actions(select, monkeypatch, tmp_path):
         return Mock(status_code=200, json=lambda: {"id": "fixture"})
 
     monkeypatch.setattr(notion_sync, "_notion_request", provider)
+    monkeypatch.setattr(
+        notion_sync,
+        "_query_notion_collection",
+        Mock(
+            return_value=Mock(
+                status_code=200, json=lambda: {"results": [], "has_more": False}
+            )
+        ),
+    )
     audit = dict(
         metadata={"name": "Widget", "full_name": "sample/" + "Widget"},
         completeness_tier="functional",
@@ -711,16 +720,125 @@ def test_preflight_whole_batch(select, monkeypatch):
     request.assert_not_called()
 
 
-def test_registry_same_remote_one_binding(select):
+def test_registry_same_remote_one_binding(select, tmp_path):
     doc = sample()
     doc["registry"]["supplementary"][0]["repo_full_name"] = "sample/widget"
+    doc["registry"]["memory_meta"]["note"] = "supp:widget"
+    (tmp_path / "project_note.md").touch()
     select(doc)
     identity_row = dict(
         project_key="checkout", repo_full_name="Sample/Widget", display_name="Widget"
     )
     snap = {"projects": [{"identity": identity_row}]}
-    result = registry.build_project_registry(snap)
+    result = registry.build_project_registry(snap, memory_dir=tmp_path)
+    assert (
+        registry.resolve("renamed", registry.build_index(result))["canonical_key"]
+        == "checkout"
+    )
+    assert "project_note" in result["entries"][0]["memory_meta_notes"]
     assert [x["canonical_key"] for x in result["entries"]] == ["checkout"]
     identity_row.update(project_key="supp:widget", repo_full_name="other/widget")
     with pytest.raises(identity.IdentityError):
         registry.build_project_registry(snap)
+
+
+def test_colliding_supplements(select):
+    doc = sample()
+    rows = doc["registry"]["supplementary"]
+    rows.append(dict(rows[0], canonical_key="supp:second", display_name="Wid-get"))
+    select(doc)
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()
+
+
+def test_public_unlinked_draft(monkeypatch):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    request = Mock(return_value=Mock(status_code=200))
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    rows = [
+        dict(
+            metadata={"name": "widget"},
+            completeness_tier="functional",
+            flags=[next(iter(notion_sync.FLAG_TO_ACTION))],
+        )
+    ]
+    mapping = {"widget": {"source": "fixture"}}
+    assert (
+        notion_sync.create_audit_action_requests(
+            rows, mapping, "fixture", {"action_requests_db_id": "fixture"}
+        )
+        == 1
+    )
+    assert "Local Project" not in request.call_args.args[-1]["properties"]
+    assert (
+        notion_sync.patch_project_completeness_cards(rows, mapping, "fixture", {}) == 0
+    )
+
+
+@pytest.mark.parametrize("case", ["wrong", "multiple", "partial", "failed", "matched"])
+def test_existing_private_action(select, tmp_path, monkeypatch, case):
+    from github_repo_auditor.app import run_audit
+    from github_repo_auditor import ops_writeback, warehouse
+    from tests.test_cli_hardening import _make_args
+
+    doc = sample()
+    doc["projects"]["other"] = OTHER
+    select(doc)
+    action = dict(
+        repo="widget",
+        repo_full_name="sample/widget",
+        action_id="one",
+        title="sample",
+        body="sample",
+        campaign_type="demo",
+    )
+    data = {
+        "run_mode": "full",
+        "audits": [{"metadata": {"name": "widget", "full_name": "sample/widget"}}],
+    }
+    provider = Mock(return_value=Mock(status_code=200))
+    monkeypatch.setattr(ops_writeback, "apply_github_writeback", provider)
+    monkeypatch.setattr(notion_sync, "_notion_request", provider)
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    monkeypatch.setattr(warehouse, "load_latest_campaign_state", lambda *_: {})
+    monkeypatch.setattr(
+        ops_writeback, "build_campaign_bundle", lambda *a, **kw: ({}, [action])
+    )
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync,
+        "_load_notion_config",
+        lambda _: {"action_requests_db_id": "fixture"},
+    )
+    page = {
+        "id": "page",
+        "properties": {
+            "Local Project": {"relation": [{"id": OTHER if case == "wrong" else PAGE}]},
+            "Action ID": {"rich_text": [{"plain_text": "one"}]},
+        },
+    }
+    query = Mock(
+        return_value=Mock(
+            status_code=500 if case == "failed" else 200,
+            json=lambda: {
+                "results": [page] * (2 if case == "multiple" else 1),
+                "has_more": case == "partial",
+            },
+        )
+    )
+    monkeypatch.setattr(notion_sync, "_query_notion_collection", query)
+    if case == "matched":
+        notion_sync.sync_campaign_actions([action], {}, apply=True, audit_report=data)
+        provider.assert_called_once()
+        assert provider.call_args.args[:2] == ("PATCH", "/pages/page")
+        assert "Local Project" not in provider.call_args.args[-1]["properties"]
+        return
+    args = _make_args(campaign="demo", writeback_target="all", writeback_apply=True)
+    with pytest.raises(identity.IdentityError):
+        run_audit._write_report_outputs(
+            Mock(to_dict=lambda: data), args, tmp_path, client=Mock()
+        )
+    query.assert_called_once()
+    provider.assert_not_called()
