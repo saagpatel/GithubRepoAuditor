@@ -78,6 +78,8 @@ def _query_existing_event_keys(
     events_db_id: str,
     token: str,
     version: str,
+    *,
+    destinations: dict[str, str] | None = None,
 ) -> set[str]:
     """Query every existing audit event key or fail closed."""
     keys: set[str] = set()
@@ -116,7 +118,19 @@ def _query_existing_event_keys(
             ek = props.get("Event Key", {})
             rt = ek.get("rich_text", [])
             if rt:
-                keys.add(rt[0].get("text", {}).get("content", ""))
+                key = "".join(part.get("text", {}).get("content", "") for part in rt)
+                if destinations is not None and key in destinations:
+                    project = props.get("Local Project") or {}
+                    relations = project.get("relation") or []
+                    if (
+                        project.get("has_more")
+                        or len(relations) != 1
+                        or relations[0].get("id") != destinations[key]
+                    ):
+                        raise RuntimeError(
+                            "Existing audit event has a different or unverified destination."
+                        )
+                keys.add(key)
 
         if not data.get("has_more"):
             break
@@ -254,7 +268,21 @@ def sync_notion_events(
     # Query existing event keys for dedup
     print("  Querying existing audit events...", file=sys.stderr)
     try:
-        existing_keys = _query_existing_event_keys(events_db_id, token, version)
+        if private_enabled():
+            destinations = {}
+            for event in events:
+                key = event["eventKey"]
+                destination = event.get("localProjectId")
+                if (
+                    not destination
+                    or destinations.setdefault(key, destination) != destination
+                ):
+                    raise RuntimeError("Ambiguous private event destination.")
+            existing_keys = _query_existing_event_keys(
+                events_db_id, token, version, destinations=destinations
+            )
+        else:
+            existing_keys = _query_existing_event_keys(events_db_id, token, version)
     except RuntimeError as exc:
         print(f"  Refusing Notion creates: {exc}", file=sys.stderr)
         return {
@@ -360,6 +388,36 @@ def _action_mapping(name: str, mapping: dict) -> dict:
 
 
 @identity_run()
+def validate_campaign_selection(
+    actions: list[dict], previous_state: dict | None, sync_mode: str
+) -> None:
+    """Fail before either provider. A missing action is not evidence of resolution."""
+    if not private_enabled():
+        return
+    current = {}
+    for action in actions:
+        full = action.get("repo_full_name", "")
+        validate_repository(action["repo"], full, campaign=True)
+        if not _action_mapping(action["repo"], {}).get("localProjectId"):
+            raise IdentityError(
+                "Private campaign action requires an enrolled destination."
+            )
+        key = action["action_id"]
+        if key in current:
+            raise IdentityError("Duplicate private campaign action.")
+        current[key] = full.casefold()
+    for key, previous in (previous_state or {}).get("actions", {}).items():
+        if key not in current and sync_mode == "append-only":
+            continue
+        full = previous.get("repo_full_name") or ""
+        validate_repository(full.rsplit("/", 1)[-1], full, campaign=True)
+        if current.get(key) != full.casefold():
+            raise IdentityError(
+                "Private campaign cannot infer closures or reassign actions. Review separately."
+            )
+
+
+@identity_run()
 def sync_campaign_actions(
     actions: list[dict],
     campaign_summary: dict,
@@ -372,15 +430,7 @@ def sync_campaign_actions(
     """Create or update managed Notion action and campaign records."""
     if not apply:
         return [], {}, []
-    if private_enabled():
-        for action in actions:
-            validate_repository(
-                action["repo"], action.get("repo_full_name", ""), campaign=True
-            )
-        if sync_mode != "append-only":
-            for previous in (previous_state or {}).get("actions", {}).values():
-                full = previous.get("repo_full_name") or ""
-                validate_repository(full.rsplit("/", 1)[-1], full, campaign=True)
+    validate_campaign_selection(actions, previous_state, sync_mode)
 
     token = get_notion_token()
     if not token:
@@ -727,8 +777,9 @@ def create_audit_action_requests(
         if tier not in ELIGIBLE_TIERS:
             continue
 
-        name = audit.get("metadata", {}).get("name", "")
-        validate_repository(name, audit["metadata"].get("full_name", ""))
+        meta = audit.get("metadata") or {}
+        name = meta.get("name", "")
+        validate_repository(name, meta.get("full_name", ""))
         mapping = _action_mapping(name, project_map)
         if not mapping:
             continue
@@ -1117,8 +1168,9 @@ def patch_project_completeness_cards(
     updated = 0
 
     for audit in audits:
-        name = audit.get("metadata", {}).get("name", "")
-        validate_repository(name, audit["metadata"].get("full_name", ""))
+        meta = audit.get("metadata") or {}
+        name = meta.get("name", "")
+        validate_repository(name, meta.get("full_name", ""))
         mapping = _action_mapping(name, project_map)
         if not mapping or not mapping.get("localProjectId"):
             continue

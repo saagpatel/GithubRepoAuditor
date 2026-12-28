@@ -453,3 +453,135 @@ def test_private_supplementary_repository(select, tmp_path):
     assert snap["projects"][0]["identity"]["repo_full_name"] == "sample/example-ops"
     entries = registry.build_project_registry(snap)["entries"]
     assert len(entries) == 1 and entries[0]["repo_full_name"] == "sample/example-ops"
+
+
+def test_no_private_closure_by_absence(select, monkeypatch):
+    select(sample())
+    token = Mock()
+    monkeypatch.setattr(notion_sync, "get_notion_token", token)
+    previous = {"actions": {"outside": {"repo_full_name": "sample/outside"}}}
+    with pytest.raises(identity.IdentityError, match="closures"):
+        notion_sync.sync_campaign_actions([], {}, previous_state=previous, apply=True)
+    token.assert_not_called()
+    notion_sync.validate_campaign_selection([], previous, "append-only")
+
+
+@pytest.mark.parametrize("owner", ["other", "sample"])
+def test_combined_preflight(select, tmp_path, monkeypatch, owner):
+    from github_repo_auditor.app import run_audit
+    from github_repo_auditor import ops_writeback, warehouse
+    from tests.test_cli_hardening import _make_args
+
+    select(sample())
+    github = Mock()
+    notion = Mock()
+    monkeypatch.setattr(ops_writeback, "apply_github_writeback", github)
+    monkeypatch.setattr(notion_sync, "sync_campaign_actions", notion)
+    monkeypatch.setattr(
+        warehouse,
+        "load_latest_campaign_state",
+        lambda *_: {"actions": {"outside": {"repo_full_name": owner + "/outside"}}},
+    )
+    monkeypatch.setattr(
+        ops_writeback, "build_campaign_bundle", lambda *a, **kw: ({}, [])
+    )
+    args = _make_args(campaign="demo", writeback_target="all", writeback_apply=True)
+    report = Mock(
+        to_dict=lambda: {
+            "audits": [{"metadata": {"name": "widget", "full_name": "sample/widget"}}]
+        }
+    )
+    with pytest.raises(identity.IdentityError):
+        run_audit._write_report_outputs(report, args, tmp_path, client=Mock())
+    github.assert_not_called()
+    notion.assert_not_called()
+
+
+def test_removed_mapping_refuses_patch(select, monkeypatch):
+    doc = sample()
+    doc["projects"] = {"other": OTHER}
+    doc["required_projects"] = {"other": OTHER}
+    select(doc)
+    request = Mock()
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    with pytest.raises(identity.IdentityError, match="enrolled"):
+        notion_sync.sync_campaign_actions(
+            [dict(repo="widget", repo_full_name="sample/widget", action_id="one")],
+            {},
+            apply=True,
+            previous_state={
+                "actions": {
+                    "one": {
+                        "repo_full_name": "sample/widget",
+                        "notion_action_page_id": "existing",
+                    }
+                }
+            },
+        )
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize("relation", [PAGE, OTHER, None])
+def test_duplicate_after_rotation(select, tmp_path, monkeypatch, relation):
+    doc = sample()
+    select(doc)
+    report = {
+        "generated_at": "2026-01-01",
+        "audits": [{"metadata": {"name": "widget", "full_name": "sample/widget"}}],
+    }
+    old = notion_export.export_notion_events(report, tmp_path)
+    key = json.loads(old["events_path"].read_bytes())["events"][0]["eventKey"]
+    doc["required_projects"]["widget"] = doc["projects"]["widget"] = OTHER
+    select(doc)
+    new = notion_export.export_notion_events(report, tmp_path)
+    props = {
+        "Event Key": {"rich_text": [{"text": {"content": key}}]},
+        "Local Project": {"relation": [{"id": relation}] if relation else []},
+    }
+    request = Mock(
+        return_value=Mock(
+            status_code=200,
+            json=lambda: {"results": [{"properties": props}], "has_more": False},
+        )
+    )
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync, "_load_notion_config", lambda _: {"events_database_id": "fixture"}
+    )
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    result = notion_sync.sync_notion_events(
+        new["events_path"], expected_sha256=new["events_sha256"]
+    )
+    assert result["deduped"] == int(relation == OTHER)
+    assert result["errors"] == int(relation != OTHER)
+    request.assert_called_once()
+
+
+def test_public_missing_metadata(monkeypatch):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    request = Mock(return_value=Mock(status_code=200))
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    rows = [
+        {"completeness_tier": "functional"},
+        {
+            "metadata": {"name": "widget"},
+            "completeness_tier": "functional",
+            "flags": [next(iter(notion_sync.FLAG_TO_ACTION))],
+        },
+    ]
+    for fn in (
+        notion_sync.create_audit_action_requests,
+        notion_sync.patch_project_completeness_cards,
+    ):
+        assert (
+            fn(
+                rows,
+                {"widget": {"localProjectId": PAGE}},
+                "fixture",
+                {"action_requests_db_id": "fixture"},
+            )
+            == 1
+        )
+    assert request.call_count == 2

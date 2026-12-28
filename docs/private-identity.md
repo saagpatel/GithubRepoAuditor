@@ -50,3 +50,9 @@ calling `sync_notion_events` directly. The report caller does this automatically
 Private exports bind the selected document. Regenerate after rotation.
 The digest applies to the bytes parsed before sync. It does not certify a
 provider operation or guarantee the destination still belongs to the project.
+
+Private campaign actions require enrolled destinations. Neither provider in a
+combined run starts if an action would lose its mapping, change repositories,
+or infer closure from absence. Resolve closures separately or choose append-only
+to leave absent actions alone. A duplicate event requires one verified matching
+project relation. A stale or missing relation stops the batch before creation.
