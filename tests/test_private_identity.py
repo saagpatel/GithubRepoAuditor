@@ -25,6 +25,7 @@ OTHER = "22222222-2222-4222-8222-222222222222"
 def sample():
     return {
         "schema": "private_identity.v1",
+        "owner": "sample",
         "public_sha256": identity.public_digest(),
         "projects": {"widget": PAGE},
         "required_projects": {"widget": PAGE},
@@ -188,7 +189,10 @@ def test_export_checks_destination_before_writing(select, tmp_path, monkeypatch)
     doc["projects"]["wid-get"] = PAGE
     select(doc)
     report = {
-        "audits": [{"metadata": {"name": "widget"}}, {"metadata": {"name": "other"}}]
+        "audits": [
+            {"metadata": {"name": "widget", "full_name": "sample/" + "widget"}},
+            {"metadata": {"name": "other", "full_name": "sample/" + "other"}},
+        ]
     }
     result = notion_export.export_notion_events(report, tmp_path / "good")
     assert result["event_count"] == 1 and result["unmapped"] == ["other"]
@@ -224,13 +228,19 @@ def test_full_cohort_checked_before_campaign(
     select(sample())
     writeback = Mock()
     monkeypatch.setattr(run_audit, "_apply_ops_writeback", writeback)
-    partial = {"run_mode": mode, "audits": [{"metadata": {"name": "wid-get"}}]}
+    partial = {
+        "run_mode": mode,
+        "audits": [
+            {"metadata": {"name": "wid-get", "full_name": "sample/" + "wid-get"}}
+        ],
+    }
     with pytest.raises(identity.IdentityError):
         run_audit._write_report_outputs(
             Mock(to_dict=lambda: partial),
             Mock(
                 notion=target is None,
                 campaign=target,
+                collection=None,
                 writeback_apply=True,
                 writeback_target=target,
                 campaign_sync_mode="reconcile",
@@ -251,7 +261,9 @@ def test_swapped_export_refused_before_transport(select, monkeypatch, tmp_path):
     )
     request = Mock()
     monkeypatch.setattr(notion_sync, "_notion_request", request)
-    report = {"audits": [{"metadata": {"name": "Widget"}}]}
+    report = {
+        "audits": [{"metadata": {"name": "Widget", "full_name": "sample/" + "Widget"}}]
+    }
     result = notion_export.export_notion_events(report, tmp_path)
     path = result["events_path"]
     path.write_text(path.read_text().replace(PAGE, OTHER))
@@ -283,7 +295,7 @@ def test_private_variant_agrees_across_actions(select, monkeypatch, tmp_path):
 
     monkeypatch.setattr(notion_sync, "_notion_request", provider)
     audit = dict(
-        metadata={"name": "Widget"},
+        metadata={"name": "Widget", "full_name": "sample/" + "Widget"},
         completeness_tier="functional",
         flags=[next(iter(notion_sync.FLAG_TO_ACTION))],
     )
@@ -306,7 +318,10 @@ def test_private_variant_agrees_across_actions(select, monkeypatch, tmp_path):
 def test_distinct_slug_does_not_inherit_private_destination(select, tmp_path):
     select(sample())
     report = {
-        "audits": [{"metadata": {"name": name}} for name in ["Widget", "wid-get"]]
+        "audits": [
+            {"metadata": {"name": name, "full_name": "sample/" + name}}
+            for name in ["Widget", "wid-get"]
+        ]
     }
     result = notion_export.export_notion_events(report, tmp_path)
     assert result["event_count"] == 1 and result["unmapped"] == ["wid-get"]
@@ -316,3 +331,125 @@ def test_distinct_slug_does_not_inherit_private_destination(select, tmp_path):
         )
         == {}
     )
+
+
+@pytest.mark.parametrize("mode", ["full", "targeted"])
+def test_owner_is_required(select, tmp_path, monkeypatch, mode):
+    select(sample())
+    audit = {
+        "metadata": {"name": "widget", "full_name": "other/widget"},
+        "completeness_tier": "functional",
+    }
+    with pytest.raises(identity.IdentityError):
+        notion_export.export_notion_events(
+            {"audits": [audit], "run_mode": mode}, tmp_path
+        )
+    request = Mock()
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    with pytest.raises(identity.IdentityError):
+        notion_sync.sync_campaign_actions(
+            [dict(repo="widget", repo_full_name="other/widget")], {}, apply=True
+        )
+    for fn in (
+        notion_sync.create_audit_action_requests,
+        notion_sync.patch_project_completeness_cards,
+    ):
+        with pytest.raises(identity.IdentityError):
+            fn([audit], {}, "fixture", {"action_requests_db_id": "fixture"})
+    request.assert_not_called()
+
+
+def test_generation_rotation(select, tmp_path, monkeypatch):
+    doc = sample()
+    select(doc)
+    out = notion_export.export_notion_events(
+        {"audits": [{"metadata": {"name": "widget", "full_name": "sample/widget"}}]},
+        tmp_path,
+    )
+    doc["required_projects"]["widget"] = doc["projects"]["widget"] = OTHER
+    select(doc)
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync, "_load_notion_config", lambda _: {"events_database_id": "fixture"}
+    )
+    request = Mock()
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    with pytest.raises(identity.IdentityError, match="selection changed"):
+        notion_sync.sync_notion_events(
+            out["events_path"], expected_sha256=out["events_sha256"]
+        )
+    request.assert_not_called()
+
+
+def test_empty_cycle(select, tmp_path, monkeypatch):
+    from tests.test_cli_hardening import _make_args
+    from github_repo_auditor.app import run_audit
+
+    select(sample())
+    monkeypatch.chdir(tmp_path)
+    args = _make_args(
+        notion=True, notion_sync=True, preflight_mode="off", no_cache=True
+    )
+    monkeypatch.setattr(run_audit, "_fetch_repo_metadata", lambda *a: ([], []))
+    monkeypatch.setattr(run_audit, "_analyze_repos", lambda *a, **kw: [])
+    writeback = Mock()
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", writeback)
+    with pytest.raises(identity.IdentityError, match="missing"):
+        run_audit._run_main_audit_cycle(args, None)
+    writeback.assert_not_called()
+
+
+def test_collection_closure_refused(select, tmp_path, monkeypatch):
+    from github_repo_auditor.app import run_audit
+
+    select(sample())
+    outside = {"status": "Open", "repo_full_name": "sample/outside"}
+
+    def close(*args):
+        outside["status"] = "Resolved"
+
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", close)
+    rows = [
+        {"metadata": {"name": name, "full_name": "sample/" + name}}
+        for name in ["widget", "outside"]
+    ]
+    with pytest.raises(identity.IdentityError, match="Collection"):
+        run_audit._write_report_outputs(
+            Mock(to_dict=lambda: {"audits": rows}),
+            Mock(
+                notion=False,
+                campaign="demo",
+                collection="subset",
+                writeback_apply=True,
+                writeback_target="all",
+                campaign_sync_mode="reconcile",
+            ),
+            tmp_path,
+        )
+    assert outside["status"] == "Open"
+
+
+def test_private_supplementary_repository(select, tmp_path):
+    from tests.test_portfolio_truth import _live_catalog_with_examples
+    from github_repo_auditor.portfolio_truth_reconcile import (
+        build_portfolio_truth_snapshot,
+    )
+
+    doc = sample()
+    row = doc["registry"]["supplementary"][0]
+    row.update(
+        display_name="example-ops",
+        canonical_key="supp:example-ops",
+        repo_full_name="sample/example-ops",
+    )
+    select(doc)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    snap = build_portfolio_truth_snapshot(
+        workspace_root=workspace,
+        catalog_path=_live_catalog_with_examples(tmp_path),
+        include_notion=False,
+    ).snapshot.to_dict()
+    assert snap["projects"][0]["identity"]["repo_full_name"] == "sample/example-ops"
+    entries = registry.build_project_registry(snap)["entries"]
+    assert len(entries) == 1 and entries[0]["repo_full_name"] == "sample/example-ops"

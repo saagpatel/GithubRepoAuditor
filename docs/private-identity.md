@@ -26,13 +26,15 @@ Do not store the private document, its digest or real examples in the repository
 - `public_sha256` comes from `github_repo_auditor.private_identity.public_digest()`
   in the reviewed source checkout. This covers both public JSON files and
   the entire project_registry.py source including its migration alias table. Review drift before repinning.
+- `owner` is the GitHub owner for mapped repositories. Mapped audits must carry
+  matching full names. Private campaign actions must belong to this owner.
 - `projects` maps repository names to canonical lowercase hyphenated page
   UUIDs. Spellings differing only in case match. Punctuation and suffix
   variants require explicit enrollment. Conflicting normalized entries fail.
 - `required_projects` is a nonempty, independently chosen subset of those
   name and destination pairs. Full runs that export events or apply Notion
   campaigns require those repositories. Use a cohort appropriate to each
-  audit population. Targeted exports allow subsets. Targeted reconciliation
+  audit population. Targeted exports allow subsets. Targeted or collection-filtered reconciliation
   is refused because missing actions could be closed. Append-only is allowed.
 - `registry` contains the complete data fields of
   `config/project-registry-overrides.json` without comments or source
@@ -45,5 +47,6 @@ Do not store the private document, its digest or real examples in the repository
 The file grants no provider access. Credentials and source locations remain
 separate. Export returns `events_sha256`. Pass it as `expected_sha256` when
 calling `sync_notion_events` directly. The report caller does this automatically.
+Private exports bind the selected document. Regenerate after rotation.
 The digest applies to the bytes parsed before sync. It does not certify a
 provider operation or guarantee the destination still belongs to the project.

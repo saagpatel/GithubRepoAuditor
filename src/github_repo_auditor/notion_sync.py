@@ -16,6 +16,8 @@ from urllib.parse import urlencode
 from github_repo_auditor.private_identity import (
     IdentityError,
     identity_run,
+    identity_generation,
+    validate_repository,
     private_enabled,
 )
 from github_repo_auditor.notion_client import (
@@ -199,6 +201,7 @@ def _update_project_fields(
     return False
 
 
+@identity_run()
 def sync_notion_events(
     events_path: Path,
     config_dir: Path = Path("config"),
@@ -237,6 +240,8 @@ def sync_notion_events(
         ):
             raise IdentityError("Notion export changed before sync.")
         data = json.loads(raw)
+        if data.get("identity_generation") != identity_generation():
+            raise IdentityError("Notion identity selection changed before sync.")
     except (json.JSONDecodeError, OSError) as exc:
         print(f"  Failed to read events file: {exc}", file=sys.stderr)
         return {"skipped": True, "reason": str(exc)}
@@ -349,7 +354,9 @@ def _action_mapping(name: str, mapping: dict) -> dict:
         return mapping.get(name, {})
     from github_repo_auditor.notion_export import _lookup_project_mapping
 
-    return _lookup_project_mapping(name, mapping) or {}
+    from github_repo_auditor.notion_export import _load_project_map
+
+    return _lookup_project_mapping(name, _load_project_map(Path("config"))) or {}
 
 
 @identity_run()
@@ -365,6 +372,15 @@ def sync_campaign_actions(
     """Create or update managed Notion action and campaign records."""
     if not apply:
         return [], {}, []
+    if private_enabled():
+        for action in actions:
+            validate_repository(
+                action["repo"], action.get("repo_full_name", ""), campaign=True
+            )
+        if sync_mode != "append-only":
+            for previous in (previous_state or {}).get("actions", {}).values():
+                full = previous.get("repo_full_name") or ""
+                validate_repository(full.rsplit("/", 1)[-1], full, campaign=True)
 
     token = get_notion_token()
     if not token:
@@ -690,6 +706,7 @@ def create_recommendation_run(
 # ── Action Requests ─────────────────────────────────────────────────
 
 
+@identity_run()
 def create_audit_action_requests(
     audits: list[dict],
     project_map: dict[str, dict],
@@ -711,6 +728,7 @@ def create_audit_action_requests(
             continue
 
         name = audit.get("metadata", {}).get("name", "")
+        validate_repository(name, audit["metadata"].get("full_name", ""))
         mapping = _action_mapping(name, project_map)
         if not mapping:
             continue
@@ -1087,6 +1105,7 @@ def create_audit_history_entry(
 # ── Project Completeness Cards ──────────────────────────────────────
 
 
+@identity_run()
 def patch_project_completeness_cards(
     audits: list[dict],
     project_map: dict[str, dict],
@@ -1099,6 +1118,7 @@ def patch_project_completeness_cards(
 
     for audit in audits:
         name = audit.get("metadata", {}).get("name", "")
+        validate_repository(name, audit["metadata"].get("full_name", ""))
         mapping = _action_mapping(name, project_map)
         if not mapping or not mapping.get("localProjectId"):
             continue

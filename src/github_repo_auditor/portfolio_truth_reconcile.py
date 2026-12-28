@@ -1244,7 +1244,9 @@ def _cataloged_supplementary_projects(
                     ),
                 },
                 "has_git": False,
-                "repo_full_name": "",
+                "repo_full_name": (supplementary.get("repo_full_name") or "")
+                if private
+                else "",
                 "default_branch": "",
                 "context_files": [],
                 "context_quality": "none",
@@ -1292,6 +1294,7 @@ def _merge_supplementary_discoveries(
             {
                 **project,
                 "path": supplement["path"],
+                "repo_full_name": supplement["repo_full_name"],
                 "top_level_dir": supplement["top_level_dir"],
                 "group_entry": supplement["group_entry"],
                 "source": "workspace+supplementary-registry",

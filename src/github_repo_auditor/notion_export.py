@@ -13,6 +13,8 @@ from pathlib import Path
 
 from github_repo_auditor.private_identity import (
     identity_run,
+    identity_generation,
+    validate_repository,
     private_identity,
     private_enabled,
     IdentityError,
@@ -197,6 +199,9 @@ def check_audit_coverage(report_data: dict, *, reconcile: bool = False) -> None:
     private = private_identity()
     if private is None:
         return
+    for audit in report_data.get("audits", []):
+        meta = audit.get("metadata", {})
+        validate_repository(meta.get("name", ""), meta.get("full_name", ""))
     if report_data.get("run_mode") == "targeted":
         if reconcile:
             raise IdentityError(
@@ -256,6 +261,8 @@ def export_notion_events(
         },
     }
 
+    if private:
+        output["identity_generation"] = identity_generation()
     output_dir.mkdir(parents=True, exist_ok=True)
     events_path = output_dir / f"notion-audit-events-{date}.json"
     raw = json.dumps(output, indent=2).encode()

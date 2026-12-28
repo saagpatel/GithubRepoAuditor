@@ -300,6 +300,21 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
     )
     all_audits = resumed_audits + audits
 
+    if (
+        not all_audits
+        and private_enabled()
+        and (
+            args.notion
+            or (
+                args.campaign
+                and args.writeback_apply
+                and args.writeback_target in {"notion", "all"}
+            )
+        )
+    ):
+        from github_repo_auditor.notion_export import check_audit_coverage
+
+        check_audit_coverage({"audits": []})
     if all_audits:
         audits = all_audits
         baseline_context = build_baseline_context_from_args(
@@ -1137,6 +1152,12 @@ def _write_report_outputs(
             and args.writeback_apply
             and args.writeback_target in {"notion", "all"}
         )
+        if campaign and args.collection and args.campaign_sync_mode != "append-only":
+            from github_repo_auditor.private_identity import IdentityError
+
+            raise IdentityError(
+                "Collection-filtered private reconciliation is refused."
+            )
         if args.notion or campaign:
             check_audit_coverage(
                 report.to_dict(),

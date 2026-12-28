@@ -73,6 +73,7 @@ def _validate(data: dict) -> None:
         and set(data)
         == {
             "schema",
+            "owner",
             "public_sha256",
             "projects",
             "required_projects",
@@ -84,7 +85,9 @@ def _validate(data: dict) -> None:
         data["schema"] == "private_identity.v1"
         and data["public_sha256"] == public_digest()
     )
+    _require(_text(data["owner"]) and "/" not in data["owner"])
     projects = data["projects"]
+    _require(isinstance(projects, dict) and all("/" not in k for k in projects))
     _strings(projects, _normalize)
     _strings(projects, str.casefold)
     for page in projects.values():
@@ -190,6 +193,26 @@ def identity_run():
 def private_identity() -> dict | None:
     state = _selected.get()
     return _read() if state is None else deepcopy(state[0])
+
+
+def identity_generation() -> str | None:
+    private = private_identity()
+    if private is None:
+        return None
+    return hashlib.sha256(json.dumps(private, sort_keys=True).encode()).hexdigest()
+
+
+def validate_repository(name: str, full_name: str, *, campaign: bool = False) -> None:
+    private = private_identity()
+    if private and (
+        campaign or name.casefold() in {key.casefold() for key in private["projects"]}
+    ):
+        _require(
+            _text(name)
+            and "/" not in name
+            and _text(full_name)
+            and full_name.casefold() == f"{private['owner']}/{name}".casefold()
+        )
 
 
 def private_enabled() -> bool:
