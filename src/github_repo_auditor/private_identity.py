@@ -118,6 +118,7 @@ def _validate(data: dict) -> None:
         _strings(policy[key], normalize, allow_empty=key == "memory_meta")
     _strings(policy["notion_title_aliases"], _normalize)
     seen: set[str] = set()
+    remotes: set[str] = set()
     _require(isinstance(policy["supplementary"], list))
     for row in policy["supplementary"]:
         _require(
@@ -138,6 +139,15 @@ def _validate(data: dict) -> None:
                 for k, v in row.items()
             )
         )
+        if row["repo_full_name"]:
+            remote = row["repo_full_name"].casefold()
+            parts = remote.split("/")
+            _require(
+                len(parts) == 2
+                and all(_text(part) for part in parts)
+                and remote not in remotes
+            )
+            remotes.add(remote)
         key = row["canonical_key"]
         _require(key not in seen)
         seen.add(key)

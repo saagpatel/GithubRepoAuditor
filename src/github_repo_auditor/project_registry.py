@@ -28,7 +28,11 @@ from github_repo_auditor.identity_names import (
     NOTION_PROJECTION_POLICY_SCHEMA_VERSION as NOTION_PROJECTION_POLICY_SCHEMA_VERSION,
     normalize as normalize,
 )
-from github_repo_auditor.private_identity import private_identity
+from github_repo_auditor.private_identity import (
+    IdentityError,
+    private_identity,
+    identity_run,
+)
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
@@ -436,6 +440,7 @@ class _Entry:
         return out
 
 
+@identity_run()
 def build_project_registry(
     snapshot: dict,
     *,
@@ -472,7 +477,22 @@ def build_project_registry(
         for p in snapshot.get("projects", [])
     ]
     existing_keys = {entry.canonical_key for entry in entries}
+    private = private_identity()
     for supp in supplementary:
+        if private and supp.get("repo_full_name"):
+            remote = supp["repo_full_name"].casefold()
+            matches = [
+                entry
+                for entry in entries
+                if (entry.repo_full_name or "").casefold() == remote
+            ]
+            if len(matches) > 1 or (
+                supp["canonical_key"] in existing_keys
+                and (not matches or matches[0].canonical_key != supp["canonical_key"])
+            ):
+                raise IdentityError("Ambiguous private registry binding.")
+            if matches:
+                continue
         if supp["canonical_key"] in existing_keys:
             continue
         entries.append(

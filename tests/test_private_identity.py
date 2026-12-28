@@ -709,3 +709,18 @@ def test_preflight_whole_batch(select, monkeypatch):
         with pytest.raises(identity.IdentityError):
             fn(audits, {}, "fixture", {"action_requests_db_id": "fixture"})
     request.assert_not_called()
+
+
+def test_registry_same_remote_one_binding(select):
+    doc = sample()
+    doc["registry"]["supplementary"][0]["repo_full_name"] = "sample/widget"
+    select(doc)
+    identity_row = dict(
+        project_key="checkout", repo_full_name="Sample/Widget", display_name="Widget"
+    )
+    snap = {"projects": [{"identity": identity_row}]}
+    result = registry.build_project_registry(snap)
+    assert [x["canonical_key"] for x in result["entries"]] == ["checkout"]
+    identity_row.update(project_key="supp:widget", repo_full_name="other/widget")
+    with pytest.raises(identity.IdentityError):
+        registry.build_project_registry(snap)
