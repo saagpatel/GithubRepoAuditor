@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+from importlib.resources import files
 from pathlib import Path
 from uuid import UUID
 
@@ -32,21 +33,39 @@ def _unique(pairs: list[tuple]) -> dict:
 
 def public_digest() -> str:
     """Bind the complete local replacement to the reviewed public defaults."""
-    config = Path(__file__).resolve().parents[2] / "config"
-    blobs = [
-        (config / name).read_bytes()
-        for name in ("notion-repo-map.json", "project-registry-overrides.json")
-    ]
+    # Only public fingerprints belong in a distribution. Verify checkout
+    # inputs as well so a local edit cannot silently reuse a release pin.
+    baseline = json.loads(
+        files("github_repo_auditor").joinpath("identity_baseline.json").read_bytes()
+    )
+    names = ("notion-repo-map.json", "project-registry-overrides.json")
+    _require(isinstance(baseline, dict) and set(baseline) == set(names))
+    path = Path(__file__).resolve()
+    digests = []
+    for name in names:
+        fingerprint = baseline[name]
+        _require(
+            isinstance(fingerprint, str) and re.fullmatch("[a-f0-9]{64}", fingerprint)
+        )
+        if (
+            path.parents[1].name == "src"
+            and (path.parents[2] / "pyproject.toml").is_file()
+        ):
+            _require(
+                hashlib.sha256(
+                    (path.parents[2] / "config" / name).read_bytes()
+                ).hexdigest()
+                == fingerprint
+            )
+        digests.append(bytes.fromhex(fingerprint))
     for source in (
         "project_registry.py",
         "registry_parser.py",
         "identity_names.py",
         "private_identity.py",
     ):
-        blobs.append(Path(__file__).with_name(source).read_bytes())
-    return hashlib.sha256(
-        b"".join(hashlib.sha256(b).digest() for b in blobs)
-    ).hexdigest()
+        digests.append(hashlib.sha256(path.with_name(source).read_bytes()).digest())
+    return hashlib.sha256(b"".join(digests)).hexdigest()
 
 
 def _text(value: object) -> bool:

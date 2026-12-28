@@ -196,6 +196,9 @@ def test_legacy_registry_conflict(select, field, reverse):
 @pytest.mark.parametrize(
     "source",
     [
+        "notion-repo-map.json",
+        "project-registry-overrides.json",
+        "identity_baseline.json",
         "registry_parser.py",
         "identity_names.py",
         "project_registry.py",
@@ -256,7 +259,7 @@ def test_full_campaign_scope_and_single_preparation(select, monkeypatch):
         {"metadata": {"name": "Widget", "full_name": "SAMPLE/Widget"}},
         {"metadata": {"name": "other", "full_name": "second/other"}},
     ]
-    report = {"audits": rows}
+    report = {"run_mode": "full", "audits": rows}
     from unittest.mock import Mock
 
     validator = Mock(wraps=identity._repository_validator)
@@ -265,6 +268,8 @@ def test_full_campaign_scope_and_single_preparation(select, monkeypatch):
     validator.assert_called_once()
     with pytest.raises(identity.IdentityError):
         identity.check_audit_coverage(report, reconcile=True)
+    rows[1]["metadata"]["full_name"] = "sample/other"
+    assert identity.check_audit_coverage(report, reconcile=True) == sample()
 
 
 @pytest.mark.parametrize("component", ["owner", "project", "name", "full_name"])
