@@ -32,7 +32,10 @@ def _private_reckoning_signatures(contents: bytes) -> list[str]:
     return signatures
 
 
-def test_built_distributions_exclude_private_reckoning_data(tmp_path):
+@pytest.fixture(scope="module")
+def distributions(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("built")
+
     private = tmp_path / "reckoning-verdicts.yaml"
     private.write_text("schema: reckoning-verdicts/1\nfamilies: {}\n")
     result = subprocess.run(
@@ -50,6 +53,11 @@ def test_built_distributions_exclude_private_reckoning_data(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     (wheel,) = (tmp_path / "dist").glob("*.whl")
     (sdist,) = (tmp_path / "dist").glob("*.tar.gz")
+    return wheel, sdist
+
+
+def test_built_distributions_exclude_private_reckoning_data(distributions):
+    wheel, sdist = distributions
     with zipfile.ZipFile(wheel) as archive:
         wheel_files = [
             (item.filename, archive.read(item))
@@ -225,3 +233,56 @@ def test_workflows_install_package_and_use_audit_console_script():
     assert "USERNAME=\"${{ github.event.inputs.username || 'saagpatel' }}\"" in contents
     assert "git add output/" not in contents
     assert "Audit Regression:" not in contents
+
+
+def test_private_preflight_installed_wheel(distributions, tmp_path):
+    import hashlib
+    from tests.test_identity_reader import sample
+
+    wheel, _ = distributions
+    target = tmp_path / "installed"
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--no-index",
+            "--no-deps",
+            "--target",
+            str(target),
+            str(wheel),
+        ],
+        check=True,
+        cwd=tmp_path,
+    )
+    home = tmp_path / "private"
+    home.mkdir(mode=0o700)
+    path = home / "identity.json"
+    raw = json.dumps(sample()).encode()
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            """
+import sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from github_repo_auditor import private_identity as api
+assert Path(api.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
+row=dict(metadata=dict(name="widget",full_name="sample/widget"))
+result=api.check_audit_coverage([row],expected_repositories=frozenset({"sample/widget"}))
+assert result["owner"]=="sample"
+""",
+            str(target),
+        ],
+        env={
+            **os.environ,
+            "GHRA_IDENTITY_FILE": str(path),
+            "GHRA_IDENTITY_SHA256": hashlib.sha256(raw).hexdigest(),
+        },
+        check=True,
+        cwd=tmp_path,
+    )
