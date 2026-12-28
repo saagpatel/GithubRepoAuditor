@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 
 import pytest
 
@@ -360,9 +361,12 @@ def test_directory_fd_closed(select, monkeypatch):
             identity.os.fstat(fd)
 
 
-def test_empty_supplementary_key(select):
+@pytest.mark.parametrize("remote", [None, "sample/widget"])
+def test_empty_supplementary_key(select, remote):
     doc = sample()
-    doc["registry"]["supplementary"][0]["canonical_key"] = "supp:"
+    doc["registry"]["supplementary"][0].update(
+        canonical_key="supp:", repo_full_name=remote
+    )
     select(doc)
     with pytest.raises(identity.IdentityError):
         identity.private_identity()
@@ -401,3 +405,39 @@ def test_copied_context_has_no_selection(select, monkeypatch):
     select(sample())
     with pytest.raises(identity.IdentityError):
         ctx.run(identity.check_audit_coverage, report)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin ACL")
+@pytest.mark.parametrize("directory", [True, False])
+def test_private_acl(select, directory):
+    import subprocess
+
+    path = select(sample())
+    target = path.parent if directory else path
+    before = target.stat().st_mode
+    grant = "group:everyone allow " + ("search" if directory else "read")
+    subprocess.run(["/bin/chmod", "+a", grant, target], check=True)
+    try:
+        assert target.stat().st_mode == before
+        with pytest.raises(identity.IdentityError):
+            identity.private_identity()
+    finally:
+        subprocess.run(["/bin/chmod", "-a", grant, target], check=True)
+    assert identity.private_identity() == sample()
+
+
+def test_managed_owner(select):
+    doc = sample()
+    doc["owner"] = "alice_acme"
+    select(doc)
+    row = dict(metadata=dict(name="widget", full_name="alice_acme/widget"))
+    assert (
+        identity.check_audit_coverage(
+            dict(run_mode="full", audits=[row]), reconcile=True
+        )
+        == doc
+    )
+    for bad in ["_acme", "a_", "a__b", "a--b", "-a", "a-", "a_-", "maß"]:
+        select(dict(doc, owner=bad))
+        with pytest.raises(identity.IdentityError):
+            identity.private_identity()

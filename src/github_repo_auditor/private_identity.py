@@ -7,6 +7,8 @@ import json
 import os
 import re
 import stat
+import sys
+from github_repo_auditor.replacement_metadata import require_private_access
 from importlib.resources import files
 from pathlib import Path
 from uuid import UUID
@@ -84,8 +86,8 @@ def _strings(values: dict, normalize, *, allow_empty=False) -> None:
 def _owner(value):
     return (
         isinstance(value, str)
-        and re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?", value)
-        and "--" not in value
+        and len(value) <= 39
+        and re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:_[A-Za-z0-9]+)?", value)
     )
 
 
@@ -201,8 +203,8 @@ def _validate(data: dict) -> None:
         effective = row["repo_full_name"] or (
             key if key.startswith("supp:") else "supp:" + key
         )
-        if effective.startswith("supp:"):
-            _require(_text(effective[5:]))
+        if key.startswith("supp:"):
+            _require(_text(key[5:]))
         _require(effective.casefold() not in identities)
         identities.add(effective.casefold())
         current = {
@@ -226,6 +228,8 @@ def _read_pinned(path: Path) -> bytes:
             and parent.st_uid == os.getuid()
             and not parent.st_mode & 0o077
         )
+        if sys.platform == "darwin":
+            require_private_access(parent_fd, directory=True)
         fd = os.open(path.name, flags, dir_fd=parent_fd)
         try:
             info = os.fstat(fd)
@@ -235,6 +239,8 @@ def _read_pinned(path: Path) -> bytes:
                 and info.st_nlink == 1
                 and not info.st_mode & 0o077
             )
+            if sys.platform == "darwin":
+                require_private_access(fd, directory=False)
             with os.fdopen(fd, "rb", closefd=False) as stream:
                 return stream.read(_LIMIT + 1)
         finally:
