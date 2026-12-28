@@ -6,12 +6,18 @@ Requires NOTION_TOKEN environment variable and config/notion-config.json.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import time
 from pathlib import Path
 from urllib.parse import urlencode
 
+from github_repo_auditor.private_identity import (
+    IdentityError,
+    identity_run,
+    private_enabled,
+)
 from github_repo_auditor.notion_client import (
     DEFAULT_NOTION_VERSION,
     NotionOutcomeUnknownError,
@@ -196,12 +202,16 @@ def _update_project_fields(
 def sync_notion_events(
     events_path: Path,
     config_dir: Path = Path("config"),
+    *,
+    expected_sha256: str | None = None,
 ) -> dict:
     """Push audit events. Errors count failed creates and failed project updates.
 
     A created event still counts as created when its project update fails.
     Callers must check errors even when created plus deduped covers the export.
     """
+    if private_enabled() and not expected_sha256:
+        raise IdentityError("Private sync requires a verified export digest.")
     token = get_notion_token()
     if not token:
         print("  NOTION_TOKEN not set. Skipping Notion sync.", file=sys.stderr)
@@ -220,7 +230,13 @@ def sync_notion_events(
 
     # Load events
     try:
-        data = json.loads(events_path.read_text())
+        raw = events_path.read_bytes()
+        if (
+            expected_sha256 is not None
+            and hashlib.sha256(raw).hexdigest() != expected_sha256
+        ):
+            raise IdentityError("Notion export changed before sync.")
+        data = json.loads(raw)
     except (json.JSONDecodeError, OSError) as exc:
         print(f"  Failed to read events file: {exc}", file=sys.stderr)
         return {"skipped": True, "reason": str(exc)}
@@ -328,6 +344,15 @@ def _query_page_by_rich_text_id(
     return results[0] if results else None
 
 
+def _action_mapping(name: str, mapping: dict) -> dict:
+    if not private_enabled():
+        return mapping.get(name, {})
+    from github_repo_auditor.notion_export import _lookup_project_mapping
+
+    return _lookup_project_mapping(name, mapping) or {}
+
+
+@identity_run()
 def sync_campaign_actions(
     actions: list[dict],
     campaign_summary: dict,
@@ -373,12 +398,13 @@ def sync_campaign_actions(
     external_refs: dict[str, dict] = {}
     managed_state_drift: list[dict] = []
     previous_actions = (previous_state or {}).get("actions", {})
-    project_map = {}
-    try:
-        from github_repo_auditor.notion_export import _load_project_map
+    from github_repo_auditor.notion_export import _load_project_map
 
+    try:
         project_map = _load_project_map(config_dir)
     except Exception:
+        if private_enabled():
+            raise
         project_map = {}
 
     if action_collection_id:
@@ -399,7 +425,7 @@ def sync_campaign_actions(
                 "Action ID": _rich_text_value(action["action_id"]),
                 "Campaign": _select_value(action["campaign_type"]),
             }
-            mapping = project_map.get(action["repo"], {})
+            mapping = _action_mapping(action["repo"], project_map)
             if mapping.get("localProjectId"):
                 properties["Local Project"] = {
                     "relation": [{"id": mapping["localProjectId"]}]
@@ -685,7 +711,7 @@ def create_audit_action_requests(
             continue
 
         name = audit.get("metadata", {}).get("name", "")
-        mapping = project_map.get(name)
+        mapping = _action_mapping(name, project_map)
         if not mapping:
             continue
 
@@ -1073,7 +1099,7 @@ def patch_project_completeness_cards(
 
     for audit in audits:
         name = audit.get("metadata", {}).get("name", "")
-        mapping = project_map.get(name)
+        mapping = _action_mapping(name, project_map)
         if not mapping or not mapping.get("localProjectId"):
             continue
 

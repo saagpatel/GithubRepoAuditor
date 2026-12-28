@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from github_repo_auditor.private_identity import identity_run, private_identity
 from github_repo_auditor.notion_registry import load_notion_project_context
 from github_repo_auditor.portfolio_catalog import group_entry_for_path
 from github_repo_auditor.portfolio_context_contract import analyze_project_context
@@ -833,6 +834,7 @@ def load_legacy_registry_rows(path: Path | None) -> dict[str, dict[str, str]]:
     return rows
 
 
+@identity_run()
 def load_safe_notion_project_context(
     config_dir: Path = Path("config"),
     snapshot_path: Path | None = None,
@@ -980,6 +982,9 @@ def _load_verified_notion_snapshot_context(
 
 
 def _load_notion_title_aliases(config_dir: Path) -> dict[str, str]:
+    private = private_identity()
+    if private is not None:
+        return private["registry"]["notion_title_aliases"]
     path = config_dir / "project-registry-overrides.json"
     if not path.is_file():
         return {}

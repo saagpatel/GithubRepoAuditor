@@ -14,6 +14,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
+
+from github_repo_auditor.private_identity import identity_run, private_enabled
 from github_repo_auditor.analyzers import run_all_analyzers
 from github_repo_auditor.baseline_context import (
     build_baseline_context_from_args,
@@ -1100,6 +1102,7 @@ def _notion_events_complete(result: object, expected: int) -> bool:
     )
 
 
+@identity_run()
 def _write_report_outputs(
     report: AuditReport,
     args,
@@ -1126,6 +1129,19 @@ def _write_report_outputs(
     from github_repo_auditor.warehouse import write_warehouse_snapshot
 
     output_start = perf_counter()
+    if private_enabled():
+        from github_repo_auditor.notion_export import check_audit_coverage
+
+        campaign = (
+            args.campaign
+            and args.writeback_apply
+            and args.writeback_target in {"notion", "all"}
+        )
+        if args.notion or campaign:
+            check_audit_coverage(
+                report.to_dict(),
+                reconcile=bool(campaign and args.campaign_sync_mode != "append-only"),
+            )
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
@@ -1267,7 +1283,9 @@ def _write_report_outputs(
             sync_config = None
             try:
                 result = sync_notion_events(
-                    notion_result["events_path"], Path("config")
+                    notion_result["events_path"],
+                    Path("config"),
+                    expected_sha256=notion_result["events_sha256"],
                 )
                 if _notion_events_complete(result, notion_result["event_count"]):
                     notion_events_synced = True

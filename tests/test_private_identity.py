@@ -1,0 +1,318 @@
+"""Credential-free cross-reader checks for the opt-in identity selection."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from github_repo_auditor import (
+    notion_export,
+    notion_sync,
+    operator_os_seam_linter as linter,
+    portfolio_truth_publish as publish,
+    portfolio_truth_sources as sources,
+    private_identity as identity,
+    project_registry as registry,
+)
+
+PAGE = "11111111-1111-4111-8111-111111111111"
+OTHER = "22222222-2222-4222-8222-222222222222"
+
+
+def sample():
+    return {
+        "schema": "private_identity.v1",
+        "public_sha256": identity.public_digest(),
+        "projects": {"widget": PAGE},
+        "required_projects": {"widget": PAGE},
+        "aliases": {"legacy": "sample/widget"},
+        "registry": {
+            "overrides": {"renamed": "supp:widget"},
+            "memory_meta": {},
+            "notion_projection_policy_schema_version": "notion_projection_policy.v2",
+            "notion_title_aliases": {"Previous": "Widget"},
+            "notion_projection_only_rows": {},
+            "notion_truth_shadow_rows": {},
+            "supplementary": [
+                dict(
+                    canonical_key="supp:widget",
+                    display_name="Widget",
+                    repo_full_name=None,
+                    group_key="group",
+                    lifecycle_state="active",
+                    note="fixture",
+                )
+            ],
+        },
+    }
+
+
+@pytest.fixture
+def select(tmp_path, monkeypatch):
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    path = private / "input.json"
+
+    def write(data):
+        raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        monkeypatch.setenv("GHRA_IDENTITY_FILE", str(path))
+        monkeypatch.setenv("GHRA_IDENTITY_SHA256", hashlib.sha256(raw).hexdigest())
+        return path
+
+    return write
+
+
+def test_selected_once_per_run(select, monkeypatch, tmp_path):
+    path = select(sample())
+    monkeypatch.chdir(tmp_path)
+    with identity.identity_run():
+        path.unlink()
+        mapping = notion_export._load_project_map(tmp_path)
+        assert mapping["widget"]["localProjectId"] == PAGE
+        mapping.clear()
+        assert (
+            notion_export._load_project_map(tmp_path)["widget"]["localProjectId"]
+            == PAGE
+        )
+        assert sources._load_notion_title_aliases(tmp_path) == {"Previous": "Widget"}
+        assert registry.load_overrides_config(None)[0] == {"renamed": "supp:widget"}
+        resolver = linter._build_identity_resolver({"projects": []})
+        assert resolver["legacy"] == "sample/widget"
+        assert resolver["widget"] == "supp:widget"
+        snapshot = Mock(to_dict=lambda: {"projects": []}, generated_at=None)
+        monkeypatch.setattr(
+            publish,
+            "load_source_paths",
+            lambda _: dict(bridge_db=None, notion_snapshot=None, memory_dir=None),
+        )
+        result = json.loads(
+            publish._build_project_registry_json(snapshot, include_notion=False)
+        )
+        assert [row["canonical_key"] for row in result["entries"]] == ["supp:widget"]
+        assert result["entries"][0]["notion_local_page_id"] is None
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "file_only",
+        "pin_only",
+        "empty",
+        "bad_digest",
+        "missing",
+        "symlink",
+        "hardlink",
+        "directory",
+        "permissions",
+        "parent_mode",
+        "duplicate",
+        "oversize",
+        "changed_base",
+        "wrong_page",
+        "lost_name",
+        "unknown_field",
+        "conflict",
+        "ambiguous_alias",
+        "invalid_page",
+        "missing_policy",
+        "duplicate_row",
+    ],
+)
+def test_refuse_before_provider_or_export(select, monkeypatch, tmp_path, fault):
+    doc = sample()
+    if fault == "changed_base":
+        doc["public_sha256"] = "0" * 64
+    if fault == "wrong_page":
+        doc["projects"]["widget"] = OTHER
+    if fault == "lost_name":
+        doc["projects"].clear()
+    if fault == "unknown_field":
+        doc["registry"]["sources"] = {}
+    if fault == "conflict":
+        doc["projects"]["wid-get"] = OTHER
+    if fault == "ambiguous_alias":
+        doc["aliases"]["leg-acy"] = "sample/other"
+    if fault == "invalid_page":
+        doc["projects"]["widget"] = doc["required_projects"]["widget"] = "bad"
+    if fault == "missing_policy":
+        del doc["registry"]["memory_meta"]
+    if fault == "duplicate_row":
+        doc["registry"]["supplementary"] *= 2
+    path = select(doc)
+    if fault == "file_only":
+        monkeypatch.delenv("GHRA_IDENTITY_SHA256")
+    if fault == "pin_only":
+        monkeypatch.delenv("GHRA_IDENTITY_FILE")
+    if fault == "empty":
+        monkeypatch.setenv("GHRA_IDENTITY_FILE", "")
+    if fault == "bad_digest":
+        path.write_bytes(b"{}")
+    if fault == "missing":
+        path.unlink()
+    if fault == "symlink":
+        moved = path.rename(path.with_suffix(".other"))
+        path.symlink_to(moved)
+    if fault == "hardlink":
+        path.with_suffix(".other").hardlink_to(path)
+    if fault == "directory":
+        path.unlink()
+        path.mkdir()
+    if fault == "permissions":
+        path.chmod(0o644)
+    if fault == "parent_mode":
+        path.parent.chmod(0o755)
+    if fault == "duplicate":
+        select(b'{"schema":"first",' + json.dumps(doc).encode()[1:])
+    if fault == "oversize":
+        select(b" " * (1024 * 1024) + json.dumps(doc).encode())
+    token = Mock()
+    monkeypatch.setattr(notion_sync, "get_notion_token", token)
+    with pytest.raises(identity.IdentityError) as err:
+        notion_sync.sync_campaign_actions([], {}, apply=True)
+    assert str(path) not in str(err.value) and PAGE not in str(err.value)
+    token.assert_not_called()
+    with pytest.raises(identity.IdentityError):
+        notion_export.export_notion_events({}, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_export_checks_destination_before_writing(select, tmp_path, monkeypatch):
+    doc = sample()
+    doc["projects"]["wid-get"] = PAGE
+    select(doc)
+    report = {
+        "audits": [{"metadata": {"name": "widget"}}, {"metadata": {"name": "other"}}]
+    }
+    result = notion_export.export_notion_events(report, tmp_path / "good")
+    assert result["event_count"] == 1 and result["unmapped"] == ["other"]
+    for event in [None, {"localProjectId": OTHER}]:
+        monkeypatch.setattr(notion_export, "_normalize_audit_event", lambda *_: event)
+        with pytest.raises(identity.IdentityError):
+            notion_export.export_notion_events(report, tmp_path / "bad")
+        assert not (tmp_path / "bad").exists()
+
+
+def test_default_remains_local_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    assert identity.private_identity() is None
+    assert notion_export._load_project_map(tmp_path) == {}
+
+
+@pytest.mark.parametrize(
+    "target,mode",
+    [
+        (None, "full"),
+        ("notion", "full"),
+        ("all", "full"),
+        ("notion", "targeted"),
+        ("all", "targeted"),
+    ],
+)
+def test_full_cohort_checked_before_campaign(
+    select, monkeypatch, tmp_path, target, mode
+):
+    from github_repo_auditor.app import run_audit
+
+    select(sample())
+    writeback = Mock()
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", writeback)
+    partial = {"run_mode": mode, "audits": [{"metadata": {"name": "wid-get"}}]}
+    with pytest.raises(identity.IdentityError):
+        run_audit._write_report_outputs(
+            Mock(to_dict=lambda: partial),
+            Mock(
+                notion=target is None,
+                campaign=target,
+                writeback_apply=True,
+                writeback_target=target,
+                campaign_sync_mode="reconcile",
+            ),
+            tmp_path,
+        )
+    writeback.assert_not_called()
+    partial["run_mode"] = "targeted"
+    result = notion_export.export_notion_events(partial, tmp_path)
+    assert result["event_count"] == 0
+
+
+def test_swapped_export_refused_before_transport(select, monkeypatch, tmp_path):
+    select(sample())
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync, "_load_notion_config", lambda _: {"events_database_id": "fixture"}
+    )
+    request = Mock()
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    report = {"audits": [{"metadata": {"name": "Widget"}}]}
+    result = notion_export.export_notion_events(report, tmp_path)
+    path = result["events_path"]
+    path.write_text(path.read_text().replace(PAGE, OTHER))
+    with pytest.raises(identity.IdentityError):
+        notion_sync.sync_notion_events(path, expected_sha256=result["events_sha256"])
+    with pytest.raises(identity.IdentityError):
+        notion_sync.sync_notion_events(path)
+    request.assert_not_called()
+
+
+def test_private_variant_agrees_across_actions(select, monkeypatch, tmp_path):
+    select(sample())
+    cfg = {"action_requests_db_id": "fixture"}
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(notion_sync, "_load_notion_config", lambda _: cfg)
+    monkeypatch.setattr(
+        notion_sync, "_query_page_by_rich_text_id", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    calls = []
+
+    def provider(method, path, token, version, body):
+        if method == "POST":
+            calls.append(body["properties"]["Local Project"]["relation"][0]["id"])
+        else:
+            assert path == f"/blocks/{PAGE}/children"
+            calls.append(PAGE)
+        return Mock(status_code=200, json=lambda: {"id": "fixture"})
+
+    monkeypatch.setattr(notion_sync, "_notion_request", provider)
+    audit = dict(
+        metadata={"name": "Widget"},
+        completeness_tier="functional",
+        flags=[next(iter(notion_sync.FLAG_TO_ACTION))],
+    )
+    action = dict(
+        repo="Widget",
+        repo_full_name="sample/Widget",
+        action_id="one",
+        title="sample",
+        body="sample",
+        campaign_type="sample",
+    )
+    with identity.identity_run():
+        mapping = notion_export._load_project_map(tmp_path)
+        notion_sync.sync_campaign_actions([action], {}, apply=True)
+        notion_sync.create_audit_action_requests([audit], mapping, "fixture", cfg)
+        notion_sync.patch_project_completeness_cards([audit], mapping, "fixture", cfg)
+    assert calls == [PAGE] * 3
+
+
+def test_distinct_slug_does_not_inherit_private_destination(select, tmp_path):
+    select(sample())
+    report = {
+        "audits": [{"metadata": {"name": name}} for name in ["Widget", "wid-get"]]
+    }
+    result = notion_export.export_notion_events(report, tmp_path)
+    assert result["event_count"] == 1 and result["unmapped"] == ["wid-get"]
+    assert (
+        notion_sync._action_mapping(
+            "wid-get", notion_export._load_project_map(tmp_path)
+        )
+        == {}
+    )

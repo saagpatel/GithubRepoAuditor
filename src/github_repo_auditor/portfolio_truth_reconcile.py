@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from github_repo_auditor.private_identity import identity_run, private_identity
 from github_repo_auditor.github_security_coverage import (
     DEFAULT_ATTENTION_STATES,
     SecurityCoverageError,
@@ -1003,6 +1004,7 @@ def derive_candidate_cohort(
     )
 
 
+@identity_run()
 def build_portfolio_truth_snapshot(
     *,
     workspace_root: Path,
@@ -1208,7 +1210,9 @@ def _cataloged_supplementary_projects(
     """Promote explicitly cataloged repo-less Operator OS identities into truth."""
 
     projects: list[dict[str, Any]] = []
-    for supplementary in DEFAULT_SUPPLEMENTARY:
+    private = private_identity()
+    rows = private["registry"]["supplementary"] if private else DEFAULT_SUPPLEMENTARY
+    for supplementary in rows:
         name = str(supplementary.get("display_name") or "").strip()
         canonical_key = str(supplementary.get("canonical_key") or "").strip()
         if not name or not canonical_key:

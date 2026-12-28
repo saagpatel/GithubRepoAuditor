@@ -25,6 +25,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor.private_identity import private_identity
+
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
 # 1.0 would otherwise accept the new document as the old contract and then fail
@@ -208,7 +210,8 @@ def load_overrides_config(
     dict[str, str],
 ]:
     """Load overrides + supplementary + memory-meta, falling back to defaults."""
-    if config_path is None or not config_path.exists():
+    private = private_identity()
+    if private is None and (config_path is None or not config_path.exists()):
         return (
             dict(DEFAULT_OVERRIDES),
             [dict(s) for s in DEFAULT_SUPPLEMENTARY],
@@ -218,7 +221,11 @@ def load_overrides_config(
             dict(DEFAULT_NOTION_PROJECTION_ONLY_ROWS),
             dict(DEFAULT_NOTION_TRUTH_SHADOW_ROWS),
         )
-    data = json.loads(config_path.read_text())
+    data = (
+        private["registry"]
+        if private is not None
+        else json.loads(config_path.read_text())
+    )
     overrides = data.get("overrides", DEFAULT_OVERRIDES)
     supplementary = data.get("supplementary", DEFAULT_SUPPLEMENTARY)
     memory_meta = data.get("memory_meta", DEFAULT_MEMORY_META)

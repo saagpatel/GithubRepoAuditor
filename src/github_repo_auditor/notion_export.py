@@ -6,10 +6,17 @@ Notion Operating System's external-signal-sync.ts.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor.private_identity import (
+    identity_run,
+    private_identity,
+    private_enabled,
+    IdentityError,
+)
 from github_repo_auditor.registry_parser import _normalize
 
 RAW_EXCERPT_LIMIT = 2000
@@ -107,6 +114,12 @@ def _lookup_project_mapping(name: str, mapping: dict[str, dict]) -> dict | None:
     project = mapping.get(name)
     if project:
         return project
+    if private_enabled():
+        # Punctuation and suffixes distinguish real repositories. Other
+        # spellings require explicit enrollment in the pinned file.
+        return next(
+            (v for k, v in mapping.items() if k.casefold() == name.casefold()), None
+        )
     normalized = _normalize(name)
     if not normalized:
         return None
@@ -151,6 +164,11 @@ def _load_project_map(config_dir: Path) -> dict[str, dict]:
     The project registry takes page ids from the live Notion snapshot instead,
     so nothing else reads this file.
     """
+    private = private_identity()
+    if private is not None:
+        return {
+            name: {"localProjectId": page} for name, page in private["projects"].items()
+        }
     path = config_dir / "notion-repo-map.json"
     if not path.is_file():
         return {}
@@ -174,17 +192,42 @@ def generate_project_map(notion_sources_path: Path, output_path: Path) -> int:
     return len(mapping)
 
 
+def check_audit_coverage(report_data: dict, *, reconcile: bool = False) -> None:
+    """Full exports owe the independently enrolled cohort. Targeted exports may be subsets."""
+    private = private_identity()
+    if private is None:
+        return
+    if report_data.get("run_mode") == "targeted":
+        if reconcile:
+            raise IdentityError(
+                "Targeted audits cannot reconcile a private Notion campaign."
+            )
+        return
+    present = {
+        row.get("metadata", {}).get("name", "").casefold()
+        for row in report_data.get("audits", [])
+    }
+    if any(name.casefold() not in present for name in private["required_projects"]):
+        raise IdentityError("Required Notion audit missing from full export.")
+
+
+@identity_run()
 def export_notion_events(
     report_data: dict,
     output_dir: Path,
     config_dir: Path = Path("config"),
 ) -> dict:
     """Generate Notion audit event JSON. Returns {events_path, event_count, unmapped}."""
+    check_audit_coverage(report_data)
     mapping = _load_project_map(config_dir)
     date = report_data.get("generated_at", "")[:10]
     if not date:
         date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    private = private_identity()
+    expected = (
+        {k.casefold(): v for k, v in private["projects"].items()} if private else {}
+    )
     events = []
     unmapped = []
 
@@ -193,6 +236,9 @@ def export_notion_events(
         if not name:
             continue
         event = _normalize_audit_event(audit, date, mapping)
+        target = expected.get(name.casefold()) if private else None
+        if target and (not event or event.get("localProjectId") != target):
+            raise IdentityError("Required Notion event coverage failed before export.")
         if event:
             events.append(event)
         else:
@@ -212,10 +258,12 @@ def export_notion_events(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     events_path = output_dir / f"notion-audit-events-{date}.json"
-    events_path.write_text(json.dumps(output, indent=2))
+    raw = json.dumps(output, indent=2).encode()
+    events_path.write_bytes(raw)
 
     return {
         "events_path": events_path,
+        "events_sha256": hashlib.sha256(raw).hexdigest(),
         "event_count": len(events),
         "unmapped": unmapped,
     }

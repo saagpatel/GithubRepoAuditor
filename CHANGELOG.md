@@ -13,6 +13,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+- Add [opt-in private identity inputs](docs/private-identity.md), full-audit coverage checks and an export digest check before Notion writes.
+
 - An incomplete Notion event sync skips dependent Notion operations. The audit retains local reports and exits unsuccessfully. Watch mode reports the failed cycle and continues.
 
 - Count failed Notion project updates alongside event creation errors.
