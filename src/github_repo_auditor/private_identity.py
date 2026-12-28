@@ -126,6 +126,8 @@ def _validate(data: dict) -> None:
     seen: set[str] = set()
     remotes: set[str] = set()
     names: set[str] = set()
+    forms = set()
+    identities = set()
     _require(isinstance(policy["supplementary"], list))
     for row in policy["supplementary"]:
         _require(
@@ -159,6 +161,18 @@ def _validate(data: dict) -> None:
         _require(name and name not in names)
         names.add(name)
         key = row["canonical_key"]
+        effective = row["repo_full_name"] or (
+            key if key.startswith("supp:") else "supp:" + key
+        )
+        _require(effective.casefold() not in identities)
+        identities.add(effective.casefold())
+        current = {
+            normalize(item)
+            for item in (row["display_name"], key, row["repo_full_name"])
+            if item
+        }
+        _require("" not in current and forms.isdisjoint(current))
+        forms.update(current)
         _require(key not in seen)
         seen.add(key)
 
@@ -229,10 +243,12 @@ def validate_repository(name: str, full_name: str, *, campaign: bool = False) ->
     if private is None:
         return
     _require(isinstance(name, str))
-    if campaign or any(
-        name.casefold() == key.casefold() or _normalize(name) == _normalize(key)
-        for key in private["projects"]
-    ):
+    enrolled = {key.casefold() for key in private["projects"]}
+    if name.casefold() not in enrolled:
+        _require(
+            not any(_normalize(name) == _normalize(key) for key in private["projects"])
+        )
+    if campaign or name.casefold() in enrolled:
         _require(
             _text(name)
             and "/" not in name

@@ -216,3 +216,37 @@ def test_matching_source_drift(select, monkeypatch, source):
     monkeypatch.setattr(Path, "read_bytes", change)
     with pytest.raises(identity.IdentityError):
         identity.private_identity()
+
+
+@pytest.mark.parametrize("mode", ["targeted", "full"])
+def test_unenrolled_similar_repository(select, mode):
+    doc = sample()
+    select(doc)
+    rows = [{"metadata": {"name": "wid-get", "full_name": "sample/wid-get"}}]
+    if mode == "full":
+        rows.append({"metadata": {"name": "widget", "full_name": "sample/widget"}})
+    with pytest.raises(identity.IdentityError):
+        identity.check_audit_coverage({"run_mode": mode, "audits": rows})
+    doc["projects"]["wid-get"] = PAGE
+    select(doc)
+    identity.check_audit_coverage({"run_mode": mode, "audits": rows})
+
+
+@pytest.mark.parametrize("variant", ["display", "key", "remote", "effective"])
+def test_supplementary_forms(select, variant):
+    doc = sample()
+    rows = doc["registry"]["supplementary"]
+    rows[0]["display_name"] = "Widget.IO"
+    row = dict(rows[0], canonical_key="supp:second", display_name="Independent")
+    if variant == "display":
+        row["display_name"] = "WidgetIO"
+    elif variant == "key":
+        row["canonical_key"] = "widgetio"
+    elif variant == "remote":
+        row["repo_full_name"] = "sample/widgetio"
+    else:
+        row["canonical_key"] = "widget"
+    rows.append(row)
+    select(doc)
+    with pytest.raises(identity.IdentityError):
+        identity.private_identity()
