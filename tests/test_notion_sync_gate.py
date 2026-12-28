@@ -66,6 +66,17 @@ def test_sync_gate_preserves_local_reports(
         1,
     )
     args = SimpleNamespace(
+        preflight_mode="off",
+        scoring_profile=None,
+        token=None,
+        no_cache=True,
+        output_dir=str(tmp_path),
+        skip_forks=False,
+        skip_archived=False,
+        repos=None,
+        incremental=False,
+        username="example",
+        create_issues=True,
         portfolio_profile="default",
         collection=None,
         excel_mode="standard",
@@ -82,6 +93,16 @@ def test_sync_gate_preserves_local_reports(
         governance_view="all",
         watch=expected == "watch",
     )
+    monkeypatch.setattr(run_audit, "GitHubClient", Mock())
+    monkeypatch.setattr(
+        run_audit, "_fetch_repo_metadata", Mock(return_value=([sample_metadata], []))
+    )
+    monkeypatch.setattr(run_audit, "_analyze_repos", Mock(return_value=report.audits))
+    monkeypatch.setattr(run_audit, "_apply_requested_reconciliation", Mock())
+    for name in ("archive_report", "save_fingerprints"):
+        monkeypatch.setattr("github_repo_auditor.history." + name, Mock())
+    issues = Mock(return_value={"created": [], "skipped": []})
+    monkeypatch.setattr("github_repo_auditor.issue_creator.create_audit_issues", issues)
     for name in ("_apply_ops_writeback", "_apply_governance_view_filter"):
         monkeypatch.setattr(run_audit, name, Mock())
     for name in (
@@ -138,9 +159,7 @@ def test_sync_gate_preserves_local_reports(
         followups.append(fn)
 
     def run() -> None:
-        run_audit._write_report_outputs(
-            report, args, tmp_path, archive=False, save_fingerprint_data=False
-        )
+        run_audit._run_main_audit_cycle(args, None)
 
     if expected in ("failed", "missing_credentials"):
         with pytest.raises(SystemExit) as exit_status:
@@ -158,6 +177,7 @@ def test_sync_gate_preserves_local_reports(
     assert [fn.call_count for fn in followups] == [
         int(expected in ("success", "empty"))
     ] * 7
+    issues.assert_called_once()
     html.assert_called_once()
     events = next(tmp_path.glob("notion-audit-events-*.json"))
     assert len(json.loads(events.read_text())["events"]) == int(expected != "empty")

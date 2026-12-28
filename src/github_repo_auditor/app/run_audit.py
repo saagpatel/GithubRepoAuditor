@@ -369,6 +369,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
                 )
                 print_diff_summary(diff)
 
+        _finish_notion_sync(outputs, args)
         return
 
     raw_path = _write_json(
@@ -1070,6 +1071,16 @@ def _write_ghas_report(
         print_info(f"GHAS alerts report: {ghas_path}")
 
 
+def _finish_notion_sync(outputs: dict, args: argparse.Namespace) -> None:
+    if outputs.get("notion_incomplete"):
+        message = "Notion sync incomplete. Follow-ups skipped. Check event and project state before retrying."
+        if getattr(args, "watch", False):
+            # The watch loop reports per-cycle exceptions and continues.
+            raise RuntimeError(message)
+        print(message, file=sys.stderr)
+        raise SystemExit(1)
+
+
 def _notion_events_complete(result: object, expected: int) -> bool:
     """Require an explicit, consistent success before dependent Notion writes."""
     if not isinstance(result, dict) or result.get("skipped", False) is not False:
@@ -1456,14 +1467,6 @@ def _write_report_outputs(
     if _cost_tracker is not None:
         _cost_tracker.write_telemetry()
 
-    if notion_incomplete:
-        message = "Notion sync incomplete. Follow-ups skipped. Check event and project state before retrying."
-        if getattr(args, "watch", False):
-            # The watch loop reports per-cycle exceptions and continues.
-            raise RuntimeError(message)
-        print(message, file=sys.stderr)
-        raise SystemExit(1)
-
     cache_info = ""
     if cache:
         cache_info = f"\n  Cache: {cache.hits} hits, {cache.misses} misses"
@@ -1477,6 +1480,7 @@ def _write_report_outputs(
         "warehouse_path": warehouse_path,
         "badge_info": badge_info,
         "notion_info": notion_info,
+        "notion_incomplete": notion_incomplete,
         "readme_info": readme_info,
         "suggestions_info": suggestions_info,
         "html_info": html_info,
@@ -1699,6 +1703,7 @@ def _run_targeted_audit(
         report,
         outputs,
     )
+    _finish_notion_sync(outputs, args)
 
 
 def _regenerate_outputs_from_latest_report(
@@ -1742,6 +1747,7 @@ def _regenerate_outputs_from_latest_report(
         f"{outputs['html_info']}"
         f"{outputs['review_pack_info']}",
     )
+    _finish_notion_sync(outputs, args)
 
 
 def _run_incremental_audit(
