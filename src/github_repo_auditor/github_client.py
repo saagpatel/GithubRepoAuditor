@@ -1561,6 +1561,8 @@ class GitHubClient:
                         type(row.get(flag)) is not bool
                         for flag in ("private", "fork", "archived")
                     )
+                    or row.get("visibility")
+                    != ("private" if row["private"] else "public")
                     or not _repo(row.get("name"))
                     or row["full_name"].lower() != f"{owner}/{row['name']}".lower()
                     or not isinstance(row.get("owner"), dict)

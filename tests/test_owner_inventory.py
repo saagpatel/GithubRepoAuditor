@@ -24,6 +24,7 @@ def _owner_row():
         description=None,
         language=None,
         private=True,
+        visibility="private",
         fork=False,
         archived=False,
         created_at="2025-01-01T00:00:00Z",
@@ -395,7 +396,15 @@ def test_partial_visibility(monkeypatch, public, private, visible):
     request = Mock(return_value=_reply(status_code=200, history=[], json=lambda: info))
     monkeypatch.setattr(client, "_request", request)
     monkeypatch.setattr(
-        client, "_private_inventory", lambda: [{**_owner_row(), "private": visible}]
+        client,
+        "_private_inventory",
+        lambda: [
+            {
+                **_owner_row(),
+                "private": visible,
+                "visibility": "private" if visible else "public",
+            }
+        ],
     )
     with pytest.raises(ValueError, match="owner inventory"):
         client.get_repo_metadata("sample", fresh_owner_inventory=True)
@@ -463,3 +472,56 @@ def test_repository_ids_across_pages(monkeypatch, bad_id):
     with pytest.raises(ValueError, match="inventory identity"):
         client.get_repo_metadata("sample", fresh_owner_inventory=True)
     assert request.call_count == 2
+
+
+@pytest.mark.parametrize("fault", ["swapped", "missing", "internal", None])
+def test_visibility_pair(monkeypatch, fault):
+    client = GitHubClient(token="fixture")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: ("sample", 1, 1))
+    private = _owner_row()
+    public = {
+        **_owner_row(),
+        "private": False,
+        "visibility": "public",
+        "id": 2,
+        "name": "other",
+        "full_name": "sample/other",
+        "html_url": "https://github.com/sample/other",
+        "clone_url": "https://github.com/sample/other.git",
+    }
+    if fault == "swapped":
+        public["private"], private["private"] = True, False
+    elif fault == "missing":
+        del public["visibility"]
+    elif fault:
+        private["visibility"] = fault
+    monkeypatch.setattr(client, "_private_inventory", lambda: [private, public])
+    request = Mock(return_value=_reply(status_code=200, history=[], json=lambda: {}))
+    monkeypatch.setattr(client, "_request", request)
+    if fault:
+        with pytest.raises(ValueError, match="inventory row"):
+            client.get_repo_metadata("sample", fresh_owner_inventory=True)
+        request.assert_not_called()
+    else:
+        rows, errors = client.get_repo_metadata("sample", fresh_owner_inventory=True)
+        assert not errors and [row.private for row in rows] == [True, False]
+
+
+@pytest.mark.parametrize("languages", [{"Python": 1}, {"C": 1}, {}])
+def test_primary_membership(monkeypatch, languages):
+    client = GitHubClient(token="fixture")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: ("sample", 0, 1))
+    monkeypatch.setattr(
+        client, "_private_inventory", lambda: [{**_owner_row(), "language": "Python"}]
+    )
+    monkeypatch.setattr(
+        client,
+        "_request",
+        lambda *a, **kw: _reply(status_code=200, history=[], json=lambda: languages),
+    )
+    if "Python" in languages:
+        rows, errors = client.get_repo_metadata("sample", fresh_owner_inventory=True)
+        assert not errors and rows[0].languages == languages
+    else:
+        with pytest.raises(ValueError, match="Incomplete private owner metadata"):
+            client.get_repo_metadata("sample", fresh_owner_inventory=True)
