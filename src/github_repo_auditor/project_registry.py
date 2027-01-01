@@ -315,7 +315,7 @@ def _read_notion_projects(
     *,
     now: datetime | None = None,
 ) -> list[tuple[str, str | None]]:
-    """Read ``(title, page_id)`` for every row of the live Notion snapshot.
+    """Read ``(title, page_id)`` for every row of a Notion snapshot that is not expired.
 
     ``page_id`` is ``None`` for a snapshot written before the producer emitted
     the field (schema 2.0.0 is additive, so both shapes are valid) and for any
@@ -328,12 +328,16 @@ def _read_notion_projects(
     attention-authority receipts, freshness, and content digest. A page id is a
     Notion *write* target, so a stale or hand-edited snapshot must not be able to
     redirect one; when verification fails the ids are dropped and the static map
-    stays the only source. Titles keep the unverified read they have always had,
-    because a wrong title costs enrichment rather than a misdirected write.
+    stays the only source. Titles keep an unverified read, because a wrong title
+    costs enrichment rather than a misdirected write, but a snapshot dated past the
+    freshness window gives no row at all.
     """
     if notion_snapshot_path is None or not notion_snapshot_path.exists():
         return []
-    from github_repo_auditor.portfolio_truth_sources import verified_notion_snapshot
+    from github_repo_auditor.portfolio_truth_sources import (
+        notion_snapshot_expired,
+        verified_notion_snapshot,
+    )
 
     verified = verified_notion_snapshot(notion_snapshot_path, now=now)
     if verified is not None:
@@ -344,6 +348,8 @@ def _read_notion_projects(
         except (ValueError, OSError):
             return []
         if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
+            return []
+        if notion_snapshot_expired(data, now=now):
             return []
         projects = data["projects"]
     rows: list[tuple[str, str | None]] = []
@@ -805,9 +811,11 @@ def _build_registry(
             entry.notion_scoring_page_id = page_id
 
     memory_orphans: list[dict] = []
+    memory_bindings = _bindings(memory_meta) if selected is not None else memory_meta
     for slug in _read_memory_slugs(memory_dir):
-        if slug in memory_meta:
-            parent = memory_meta[slug]
+        memory_key = binding_form(slug) if selected is not None else slug
+        if memory_key in memory_bindings:
+            parent = memory_bindings[memory_key]
             if parent and parent in by_key:
                 by_key[parent].memory_meta.append(f"project_{slug}")
                 continue

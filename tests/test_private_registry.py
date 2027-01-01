@@ -777,3 +777,15 @@ def test_historical_aliases_not_owners(source):
     assert reg.resolve("Widget", index) is None
     assert reg.resolve("supp:widget", index)["canonical_key"] == "supp:widget"
     assert reg.resolve("alpha/widget", index)["canonical_key"] == "local"
+
+
+def test_private_metadata_only_spelling(select, monkeypatch):
+    d = sample()
+    d["registry"]["memory_meta"] = {"supp:widget": ""}
+    select(d)
+    monkeypatch.setattr(reg, "_read_memory_slugs", lambda *a: ["SUPP:Widget"])
+    data = reg.build_project_registry({})
+    assert not data["entries"][0]["coverage"]["memory"]
+    assert data["unmatched"]["memory"] == [
+        {"slug": "SUPP:Widget", "kind": "meta-epic-note"}
+    ]

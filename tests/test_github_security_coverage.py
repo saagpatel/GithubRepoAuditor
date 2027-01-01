@@ -2287,3 +2287,24 @@ def test_partial_full_page_row_needs_only_an_incomplete_result(
     entry["conditional"] = {"requested": False, "result": "not_used"}
     with pytest.raises(ValueError, match="HTTP evidence"):
         validate_security_provider("dependabot", entry)
+
+
+def test_receipt_accepts_sha256_producer_commit() -> None:
+    receipt = collect_security_coverage(
+        _truth(16),
+        token="opaque-test-token",
+        expected_cohort_count=16,
+        session=_Session(),
+        prior_receipt=None,
+        now=NOW,
+        producer_commit="a" * 64,
+        api_base_url="https://api.example.test",
+    )
+
+    loaded = validate_security_coverage_receipt(
+        receipt,
+        expected_cohort_count=16,
+        now=NOW,
+    )
+
+    assert loaded.producer_commit == "a" * 64

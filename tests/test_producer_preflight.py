@@ -171,13 +171,16 @@ def test_currentness_rejects_invalid_in_memory_evidence_before_git_reads(
         verify_evidence_still_current(repo, evidence)
 
 
-def test_load_producer_evidence_accepts_passing_receipt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("commit", ["a" * 40, "a" * 64])
+def test_load_producer_evidence_accepts_passing_receipt(
+    tmp_path: Path, commit: str
+) -> None:
     path = tmp_path / "producer.json"
     verified_at = "2026-07-10T12:00:00Z"
     receipt_id = producer_evidence_receipt_id(
         repository="saagpatel/GithubRepoAuditor",
         expected_repository="saagpatel/GithubRepoAuditor",
-        commit="a" * 40,
+        commit=commit,
         ref="refs/remotes/origin/main",
         checkout_role="canonical-automation",
         checkout_path=str(tmp_path / "producer-repo"),
@@ -190,7 +193,7 @@ def test_load_producer_evidence_accepts_passing_receipt(tmp_path: Path) -> None:
                 "state": "pass",
                 "repository": "saagpatel/GithubRepoAuditor",
                 "expected_repository": "saagpatel/GithubRepoAuditor",
-                "commit": "a" * 40,
+                "commit": commit,
                 "ref": "refs/remotes/origin/main",
                 "checkout_role": "canonical-automation",
                 "checkout_path": str(tmp_path / "producer-repo"),
@@ -205,7 +208,7 @@ def test_load_producer_evidence_accepts_passing_receipt(tmp_path: Path) -> None:
 
     evidence = load_producer_evidence(path)
 
-    assert evidence.commit == "a" * 40
+    assert evidence.commit == commit
     assert evidence.verified_at.tzinfo is not None
     assert evidence.to_dict()["verified_at"] == verified_at
     assert evidence.to_dict()["receipt_id"] == receipt_id
