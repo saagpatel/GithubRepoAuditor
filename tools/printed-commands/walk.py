@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Iterator, Optional
@@ -27,17 +28,32 @@ SKIP_NAMES = {
     "Cargo.lock", "Gemfile.lock", "bun.lockb", "composer.lock",
 }
 
+SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "secrets", ".secrets"}
+SECRET_SUFFIXES = {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".asc", ".gpg", ".kdbx", ".age"}
+_SECRET_NAME = re.compile(
+    r"\.env|\.env\.(?!(?:example|sample|template|dist)$).*|.*\.env|\.envrc|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:_.*)?|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account)(?:[._-].*)?\.(?:json|ya?ml|toml|ini|txt|env|cfg|conf)|credentials|secrets?",
+    re.IGNORECASE,
+)
+
+
+def may_hold_secrets(path: Path) -> bool:
+    """By its name alone, since such a file is not opened. An example such as .env.example is an ordinary page."""
+    return path.suffix.lower() in SECRET_SUFFIXES or _SECRET_NAME.fullmatch(path.name) is not None
+
 
 def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Iterator[Path]:
-    """Files under root. Folders that cannot be listed are added to `unread` as (path, reason)."""
+    """Files under root, without those that may hold secrets. Folders that cannot be listed are added to `unread` as (path, reason)."""
     if not root.is_dir():
-        yield root
+        if not may_hold_secrets(root):
+            yield root
+        elif unread is not None:
+            unread.append((str(root), "may hold secrets, so it is not opened"))
         return
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda exc: unread.append((exc.filename, exc.strerror)) if unread is not None else None):
-        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and d not in SECRET_DIRS)
         for name in sorted(filenames):
             p = Path(dirpath) / name
-            if name in SKIP_NAMES or p.suffix.lower() in SKIP_SUFFIXES or name.endswith(".min.js"):
+            if name in SKIP_NAMES or p.suffix.lower() in SKIP_SUFFIXES or name.endswith(".min.js") or may_hold_secrets(p):
                 continue
             if p.is_symlink():
                 continue

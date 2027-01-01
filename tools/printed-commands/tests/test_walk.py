@@ -12,6 +12,20 @@ from walk import SKIP_DIRS, iter_files, read_text
 
 
 class WalkTests(ToolTestCase):
+    def test_files_that_may_hold_secrets_are_never_opened(self):
+        root = new_folder()
+        secret = (
+            ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", ".ssh/config", ".aws/x.txt", "secrets/a.md",
+        )
+        plain = (".env.example", ".env.sample", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md")
+        for name in (*secret, *plain):
+            (root / name).parent.mkdir(exist_ok=True)
+            (root / name).write_text("uvx a")
+        self.assertEqual({p.relative_to(root).as_posix() for p in iter_files(root, SKIP_DIRS)}, set(plain))
+        unread: list = []
+        self.assertEqual(list(iter_files(root / ".env", SKIP_DIRS, unread)), [])
+        self.assertEqual([(Path(p).name, why) for p, why in unread], [(".env", "may hold secrets, so it is not opened")])
+
     def test_wide_encodings(self):
         path = new_folder() / "a.md"
         for codec in ("utf-16", "utf-16-le", "utf-16-be", "utf-32"):
