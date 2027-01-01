@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from github_repo_auditor.github_security_coverage import (
     DEFAULT_BASE_REQUEST_LIMIT,
@@ -1560,6 +1561,44 @@ def test_a_full_page_without_any_link_is_followed_by_page_number(
     }
     assert len(observed["open_alerts"]) == 100 + beyond
     assert observed["etag"] is None
+
+
+@pytest.mark.parametrize("provider", ["code_scanning", "secret_scanning"])
+@pytest.mark.parametrize(
+    ("answer", "state"),
+    [
+        (_Response(404), "not_found"),
+        (_Response(500), "transient_error"),
+        (_Response(200, {"message": "not a list"}), "malformed"),
+        (requests.ConnectionError("made up"), "transient_error"),
+    ],
+)
+def test_a_failed_next_page_request_never_completes_the_check(
+    provider: str, answer: _Response | Exception, state: str
+) -> None:
+    full = _Response(200, _numbered_alerts(provider, range(1, 101)))
+    pages: list[Any] = [_Response(), _Response(), _Response()]
+    position = ("dependabot", "code_scanning", "secret_scanning").index(provider)
+    pages[position : position + 1] = [full, answer]
+
+    class _FailingSession(_Session):
+        def get(self, url: str, **kwargs: Any) -> _Response:
+            response = super().get(url, **kwargs)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    session = _FailingSession([*pages, _remote_graphql_response(1)])
+
+    checked = _providers(_collect(session=session, cohort_count=1))[provider]
+
+    assert session.calls[position + 1][1]["params"]["page"] == "2"
+    assert checked["state"] == state
+    assert checked["completed"] is False
+    assert checked["pagination_complete"] is False
+    assert checked["counts"] is None
+    assert checked["zero_findings"] is None
+    assert "open_alerts" not in checked
 
 
 @pytest.mark.parametrize(
