@@ -40,22 +40,29 @@ class _Download:
         if self.late.is_set():
             raise Odd(f"{self.url} took longer than {MAX_SECONDS} seconds")
 
-    def hold(self, sock: socket.socket) -> None:
-        self.sockets.append(sock)  # first this and then the check, as cut() does it the other way round
+    def connect(self, *args, **kwargs) -> socket.socket:
+        """A new connection, known from its first moment: a proxy and the encryption can keep it waiting as well."""
         self.check()
+        sock = socket.create_connection(*args, **kwargs)
+        self.sockets.append(sock.dup())  # the encryption takes `sock` over, and this one stays
+        self.check()  # after the line above, as cut() does it the other way round
+        return sock
 
     def cut(self) -> None:
         """Whoever waits for one of these connections gets its end at once, and no new one is opened."""
         self.late.set()
         for sock in self.sockets:
             with contextlib.suppress(OSError):
-                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                sock.shutdown(socket.SHUT_RDWR)
 
     def work(self) -> None:
         try:
             self.result.append(_read(self))
         except Exception as exc:  # handed to the one who waits
             self.result.append(exc)
+        finally:
+            for sock in self.sockets:
+                sock.close()
 
     def run(self) -> bytes:
         worker = Thread(target=self.work, daemon=True)
@@ -69,18 +76,7 @@ class _Download:
         return self.result[0]
 
 
-class _Held:
-    """A connection that its download knows."""
-    download: _Download
-
-    def connect(self) -> None:
-        self.download.check()
-        super().connect()
-        self.download.hold(self.sock)
-
-
-class _Connection(_Held, http.client.HTTPSConnection):
-    pass
+_Connection = http.client.HTTPSConnection
 
 
 class _Connect(urllib.request.HTTPSHandler):
@@ -91,7 +87,7 @@ class _Connect(urllib.request.HTTPSHandler):
     def https_open(self, req):
         def connection(*args, **kwargs):
             made = _Connection(*args, **kwargs)
-            made.download = self.download
+            made._create_connection = self.download.connect
             return made
 
         return self.do_open(connection, req)
@@ -116,6 +112,16 @@ def _opener(download: _Download) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_SameHost, _Connect(download))
 
 
+def _announced(url: str, headers) -> int | None:
+    """How long the answer says it is; None when it comes in pieces that say so themselves, or ends with the connection."""
+    lengths = {part.strip() for value in headers.get_all("Content-Length", []) for part in value.split(",")}
+    if not lengths:
+        return None
+    if len(lengths) > 1 or headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,15}", *lengths):
+        raise Odd(f"{url} does not say clearly how long its answer is")
+    return int(*lengths)
+
+
 def _read(download: _Download) -> bytes:
     url = download.url
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, */*"})
@@ -123,14 +129,14 @@ def _read(download: _Download) -> bytes:
         with _opener(download).open(req, timeout=TIMEOUT) as resp:
             if resp.status != 200:  # 206 is a part of the answer, and 203 somebody else's version of it
                 raise Odd(f"{url} answered with status {resp.status}")
+            announced = _announced(url, resp.headers)
             data = resp.read(MAX_DOWNLOAD + 1)
-            missing = resp.length  # what the answer announced and did not send
     except (OSError, http.client.HTTPException, ValueError) as exc:  # ValueError: an address that is none, as in a redirect
         raise Odd(f"{url}: {exc or type(exc).__name__}") from exc  # a 404 for a manifest: it moved, so `repo` or `manifest` needs an edit
     if len(data) > MAX_DOWNLOAD:
         raise Odd(f"{url} is larger than {MAX_DOWNLOAD // 1_000_000} MB")
-    if missing:
-        raise Odd(f"{url} ended too early: {missing} bytes are missing")
+    if announced not in (None, len(data)):
+        raise Odd(f"{url} announced {announced} bytes and sent {len(data)}")
     return data
 
 

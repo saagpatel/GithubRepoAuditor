@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import email.message
 import io
 import socket
 import threading
@@ -18,8 +19,11 @@ def opens(**patch):
     return unittest.mock.patch.object(answers, "_opener", return_value=unittest.mock.Mock(open=unittest.mock.Mock(**patch)))
 
 
-class Plain(answers._Held, answers.http.client.HTTPConnection):
-    """To the server of a test, which has no certificate."""
+@contextlib.contextmanager
+def plain(connection=answers.http.client.HTTPConnection, proxy: str = ""):
+    """Reach the server of a test without encryption, and never through a proxy of this computer."""
+    with unittest.mock.patch.object(answers, "_Connection", connection), unittest.mock.patch.object(answers.urllib.request, "getproxies", return_value={"https": proxy} if proxy else {}):
+        yield
 
 
 class Server:
@@ -104,7 +108,7 @@ class FetchTests(ToolTestCase):
             ("before the headers", (None, moved)), ("in the headers", (b"HTTP/1.1 302 Found\r\nLoca", None, b"tion: /b\r\n\r\n")), ("in the body", (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{}", None, b"  ")),
             ("with no length", (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", None)),
         ):
-            with self.subTest(name), Server(*pieces) as server, unittest.mock.patch.object(answers, "_Connection", Plain), unittest.mock.patch.object(answers, "MAX_SECONDS", 0.2):
+            with self.subTest(name), Server(*pieces) as server, plain(), unittest.mock.patch.object(answers, "MAX_SECONDS", 0.2):
                 before = set(threading.enumerate())
                 with self.assertRaisesRegex(answers.Odd, "took longer than"):
                     answers.http_json(server.url)
@@ -116,19 +120,48 @@ class FetchTests(ToolTestCase):
                 time.sleep(0.05)
                 self.assertEqual(server.asked, [b"/a"])
 
+    def test_a_connection_that_is_never_ready(self):
+        for name, proxied in (("encryption", False), ("proxy", True)):
+            with self.subTest(name), Server(None) as server:
+                with plain(answers.http.client.HTTPSConnection, server.url.replace("https", "http")[:-2] if proxied else ""), unittest.mock.patch.object(answers, "MAX_SECONDS", 0.2):
+                    before = set(threading.enumerate())
+                    with self.assertRaisesRegex(answers.Odd, "took longer than"):
+                        answers.http_bytes("https://a.invalid/a" if proxied else server.url)
+                    for worker in set(threading.enumerate()) - before:
+                        worker.join(2)
+                        self.assertFalse(worker.is_alive())
+
     def test_no_connection_after_the_end(self):
         late = answers._Download("https://a.invalid")
         late.cut()
-        self.assertRaisesRegex(answers.Odd, "took longer than", answers._read, late)
-        with unittest.mock.patch.object(answers.http.client.HTTPSConnection, "connect", side_effect=AssertionError("connects")):
+        with plain(), unittest.mock.patch.object(answers.socket, "create_connection", side_effect=AssertionError("connects")):
             self.assertRaisesRegex(answers.Odd, "took longer than", answers._read, late)
         ours, theirs = socket.socketpair()
-        with ours, theirs:
-            self.assertRaises(answers.Odd, late.hold, ours)
+        late.late.clear()
+
+        def connects(*_, **__):
+            late.late.set()  # the time is up just now
+            return ours
+
+        with ours, theirs, unittest.mock.patch.object(answers.socket, "create_connection", side_effect=connects):
+            self.assertRaises(answers.Odd, late.connect, ("a.invalid", 443))
+            self.assertEqual(len(late.sockets), 1)
+            late.sockets[0].close()
+
+    def test_how_long_an_answer_is(self):
+        for headers, good in (
+            ("Content-Length: 2", True), ("Content-Length: 2, 2", True), ("Content-Length: 2\r\nContent-Length: 2", True), ("Transfer-Encoding: x", True), ("Content-Length: 2\r\nContent-Length: 9", False), ("Content-Length: 9, 9", False),
+            ("Content-Length: 2, 9", False), ("Content-Length: 1", False), ("Content-Length: +2", False), ("Content-Length: two", False), ("Content-Length:", False), ("Content-Length: 2\r\nTransfer-Encoding: chunked", False),
+        ):
+            with self.subTest(headers), Server(f"HTTP/1.1 200 OK\r\nConnection: close\r\n{headers}\r\n\r\n{{}}".encode()) as server, plain():
+                if good:
+                    self.assertEqual(answers.http_json(server.url), {})
+                else:
+                    self.assertRaises(answers.Odd, answers.http_json, server.url)
 
     def test_a_good_answer(self):
         for body in (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}"):
-            with Server(body) as server, unittest.mock.patch.object(answers, "_Connection", Plain):
+            with Server(body) as server, plain():
                 self.assertEqual(answers.http_json(server.url), {})
         with self.assertRaisesRegex(answers.Odd, "not an https address"):
             answers.http_bytes("http://a.invalid")
@@ -142,7 +175,7 @@ class FetchTests(ToolTestCase):
 
     def test_size_and_errors(self):
         class Body(io.BytesIO):
-            status, length = 200, 0
+            status, headers = 200, email.message.Message()
 
         def fetch(**patch):
             with opens(**patch):
