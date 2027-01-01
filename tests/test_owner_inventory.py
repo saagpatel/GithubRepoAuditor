@@ -18,13 +18,19 @@ def _page(name, more, cursor):
             "nodes": [],
         },
         "isPrivate": True,
+        "issues": {"totalCount": 0},
+        "defaultBranchRef": {"name": "trunk"},
+        "diskUsage": 0,
+        "description": None,
+        "pushedAt": None,
+        "primaryLanguage": None,
         "isFork": False,
         "isArchived": False,
         "createdAt": "2025-01-01T00:00:00Z",
         "updatedAt": "2025-01-01T00:00:00Z",
         "stargazerCount": 0,
         "forkCount": 0,
-        "url": f"https://example.invalid/sample/{name}",
+        "url": f"https://github.com/sample/{name}",
     }
     repos = {
         "totalCount": 2,
@@ -126,7 +132,10 @@ def test_complete_graphql(monkeypatch, fault):
     )
     monkeypatch.setattr(graphql_client.requests.Session, "post", post)
     if fault:
-        with pytest.raises(ValueError):
+        with pytest.raises(
+            ValueError,
+            match="repository identity" if fault == "wrong" else "Incomplete GraphQL",
+        ):
             graphql_client.bulk_fetch_repos("sample", "fixture", require_complete=True)
     else:
         assert (
@@ -144,11 +153,7 @@ def test_no_fallback(monkeypatch, login):
     client = GitHubClient()
     monkeypatch.setattr(client, "get_authenticated_user", lambda: login)
     monkeypatch.setattr(client, "list_repos", Mock(side_effect=AssertionError))
-    fetch = Mock(
-        return_value=[
-            {"full_name": "other/widget", "name": "widget", "owner": {"login": "other"}}
-        ]
-    )
+    fetch = Mock(return_value=[{**_owner_row(), "owner": {"login": "other"}}])
     monkeypatch.setattr(client, "_private_inventory", fetch)
     with pytest.raises(ValueError):
         client.get_repo_metadata("sample", fresh_owner_inventory=True)
@@ -345,3 +350,96 @@ def test_language_inventory(monkeypatch, fault):
     assert "languages(first: 100," in query
     assert query.count("totalCount pageInfo { hasNextPage }") == 2
     assert "languages(first: 10," in graphql_client.REPOS_QUERY
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("owner", {"login": "other"}),
+        ("full_name", "other/widget"),
+        ("topics", "cli"),
+        ("topics", ["a", 1]),
+        ("created_at", None),
+        ("updated_at", "2020-01-01"),
+        ("updated_at", "2020-01-01T20:00:00+12:60"),
+        ("created_at", "2020-01-01T20:00:00+00:99"),
+        ("pushed_at", "bad"),
+        ("stargazers_count", "12"),
+        ("forks_count", -1),
+        ("open_issues_count", True),
+        ("size", None),
+        ("default_branch", " "),
+        ("description", 1),
+        ("language", 7),
+        ("clone_url", "https://github.com/foreign/repo.git"),
+    ],
+)
+def test_rest_schema(monkeypatch, key, value):
+    client = GitHubClient()
+    row = {**_owner_row(), key: value}
+    monkeypatch.setattr(client, "get_authenticated_user", lambda: "sample")
+    monkeypatch.setattr(client, "_private_inventory", lambda: [row])
+    request = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(client, "_request", request)
+    with pytest.raises(
+        ValueError,
+        match="inventory row" if key in ("owner", "full_name") else "audit metadata",
+    ):
+        client.get_repo_metadata("sample", fresh_owner_inventory=True)
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("issues", {}),
+        ("issues", {"totalCount": -1}),
+        ("diskUsage", None),
+        ("defaultBranchRef", None),
+        ("defaultBranchRef", {"name": ""}),
+        ("createdAt", None),
+        ("updatedAt", "2025-01-01T00:00:00"),
+        ("pushedAt", "2025-02-30T00:00:00Z"),
+        ("stargazerCount", "12"),
+        ("forkCount", True),
+        ("description", False),
+        ("primaryLanguage", {}),
+        ("url", "https://github.com/other/widget"),
+    ],
+)
+def test_graphql_schema(monkeypatch, key, value):
+    page = _page("widget", False, None)
+    repos = page["data"]["user"]["repositories"]
+    repos["totalCount"] = 1
+    node = repos["nodes"][0]
+    post = Mock(return_value=Mock(status_code=200, json=lambda: page))
+    monkeypatch.setattr(graphql_client.requests.Session, "post", post)
+    node[key] = value
+    with pytest.raises(ValueError):
+        graphql_client.bulk_fetch_repos("sample", "fixture", require_complete=True)
+    del node[key]
+    with pytest.raises(ValueError):
+        graphql_client.bulk_fetch_repos("sample", "fixture", require_complete=True)
+
+
+def test_missing_rest_fields():
+    from github_repo_auditor.inventory_metadata import validate_audit_row
+
+    row = _owner_row()
+    for key in (
+        "created_at",
+        "updated_at",
+        "pushed_at",
+        "topics",
+        "description",
+        "language",
+        "default_branch",
+        "stargazers_count",
+        "forks_count",
+        "open_issues_count",
+        "size",
+        "html_url",
+        "clone_url",
+    ):
+        with pytest.raises(ValueError):
+            validate_audit_row({k: v for k, v in row.items() if k != key})

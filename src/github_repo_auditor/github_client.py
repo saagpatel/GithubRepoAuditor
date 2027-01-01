@@ -1516,6 +1516,8 @@ class GitHubClient:
 
             if not _owner(owner):
                 raise ValueError("Invalid private owner inventory.")
+            from github_repo_auditor.inventory_metadata import validate_audit_row
+
             raw_repos = self._private_inventory()
             for row in raw_repos:
                 if (
@@ -1529,6 +1531,7 @@ class GitHubClient:
                     or row["owner"].get("login") != owner
                 ):
                     raise ValueError("Invalid private owner inventory row.")
+                validate_audit_row(row)
             if not raw_repos:
                 raise ValueError("Empty private owner inventory.")
         else:

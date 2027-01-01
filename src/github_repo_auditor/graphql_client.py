@@ -47,6 +47,9 @@ query($login: String!, $cursor: String) {
 # Keep the public query unchanged. A strict export may not use a top-ten sample.
 STRICT_REPOS_QUERY = (
     REPOS_QUERY.replace("  user(login:", "  viewer { login }\n  user(login:")
+    .replace(
+        "        releases(last: 5) { totalCount nodes { tagName publishedAt } }", ""
+    )
     .replace("      pageInfo", "      totalCount\n      pageInfo")
     .replace("languages(first: 10,", "languages(first: 100,")
     .replace(
@@ -168,6 +171,10 @@ def bulk_fetch_repos(
             ):
                 raise ValueError("Incomplete GraphQL repository page.")
             from github_repo_auditor.private_identity import _owner, _repo
+            from github_repo_auditor.inventory_metadata import (
+                validate_audit_row,
+                validate_graphql_fields,
+            )
 
             viewer = data["data"].get("viewer")
             login = viewer.get("login") if isinstance(viewer, dict) else None
@@ -200,6 +207,7 @@ def bulk_fetch_repos(
                     or name.lower() in identities
                 ):
                     raise ValueError("Incomplete GraphQL repository identity.")
+                validate_graphql_fields(node)
                 _validate_breakdowns(node)
                 identities.add(name.lower())
             if (
@@ -222,7 +230,10 @@ def bulk_fetch_repos(
             print(f"  GraphQL page {page}: {len(nodes)} repos", file=sys.stderr)
 
         for node in nodes:
-            all_repos.append(_map_to_rest_format(node))
+            row = _map_to_rest_format(node)
+            if require_complete:
+                validate_audit_row(row)
+            all_repos.append(row)
 
         if not page_info["hasNextPage"]:
             break
