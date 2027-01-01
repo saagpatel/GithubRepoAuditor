@@ -6502,6 +6502,11 @@ def test_report_subcommand_parses_allow_empty_notion_flag() -> None:
     assert enabled.portfolio_truth_allow_empty_notion is True
     default = parser.parse_args(["report", "testuser", "--portfolio-truth"])
     assert default.portfolio_truth_allow_empty_notion is False
+    assert default.portfolio_truth_no_notion is False
+    without = parser.parse_args(
+        ["report", "testuser", "--portfolio-truth", "--portfolio-truth-no-notion"]
+    )
+    assert without.portfolio_truth_no_notion is True
 
 
 def test_report_subcommand_parses_security_cohort_count() -> None:
@@ -6890,6 +6895,86 @@ def test_cli_portfolio_truth_allow_empty_notion_carries_forward(
     published = json.loads((output_dir / "portfolio-truth-latest.json").read_text())
     assert published["source_summary"]["notion_context_rows"] == 1
     assert published["source_summary"]["notion_context_carried_forward"] is True
+
+
+@pytest.mark.usefixtures("isolated_cli_providers")
+def test_cli_portfolio_truth_no_notion_drops_previously_published_rows(
+    portfolio_workspace: Path,
+    portfolio_catalog: Path,
+    legacy_registry: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_dir = tmp_path / "output"
+    monkeypatch.setenv("GHRA_REQUIRE_PRODUCER_EVIDENCE", "0")
+    output_dir.mkdir()
+
+    discovered = build_portfolio_truth_snapshot(
+        workspace_root=portfolio_workspace,
+        catalog_path=portfolio_catalog,
+        legacy_registry_path=legacy_registry,
+        include_notion=False,
+    )
+    target_name = discovered.snapshot.projects[0].identity.display_name
+
+    (output_dir / "portfolio-truth-latest.json").write_text(
+        json.dumps(
+            {
+                "source_summary": {"notion_context_rows": 1},
+                "projects": [
+                    {
+                        "identity": {"display_name": target_name},
+                        "advisory": {
+                            "notion_portfolio_call": "Ship",
+                            "notion_momentum": "Active",
+                            "notion_current_state": "Building",
+                        },
+                    }
+                ],
+            }
+        )
+        + "\n"
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_sources.load_notion_project_context",
+        lambda _config_dir: None,
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.portfolio_truth_publish._notion_project_context_configured",
+        lambda: True,
+    )
+    argv = [
+        "audit",
+        "testuser",
+        "--portfolio-truth",
+        "--portfolio-truth-no-notion",
+        "--workspace-root",
+        str(portfolio_workspace),
+        "--output-dir",
+        str(output_dir),
+        "--catalog",
+        str(portfolio_catalog),
+        "--registry",
+        str(legacy_registry),
+    ]
+    monkeypatch.setattr("sys.argv", argv)
+
+    # The guard against losing Notion rows must not stop a run that asked for none.
+    main()
+
+    published = json.loads((output_dir / "portfolio-truth-latest.json").read_text())
+    assert published["source_summary"]["notion_context_rows"] == 0
+    assert published["source_summary"]["notion_context_carried_forward"] is False
+    assert published["inputs"]["notion"]["mode"] == "unavailable"
+    assert not any(
+        project["advisory"][field]
+        for project in published["projects"]
+        for field in (
+            "notion_portfolio_call",
+            "notion_momentum",
+            "notion_current_state",
+        )
+    )
 
 
 def test_publish_allow_empty_notion_without_prior_context_publishes_zero(

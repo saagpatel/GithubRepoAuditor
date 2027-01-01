@@ -338,7 +338,7 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
         snapshot.to_dict(),
         selected,
         bridge_db_path=sources["bridge_db"],
-        notion_snapshot_path=sources["notion_snapshot"],
+        notion_snapshot_path=sources["notion_snapshot"] if include_notion else None,
         memory_dir=sources["memory_dir"],
         scoring_pageids=scoring_pageids,
         overrides_config_path=overrides_config_path,

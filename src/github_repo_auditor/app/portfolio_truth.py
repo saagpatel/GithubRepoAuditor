@@ -179,6 +179,7 @@ def run_portfolio_truth_mode(args: Any) -> None:
             output_dir=output_dir,
             username=args.username,
         )
+    include_notion = not getattr(args, "portfolio_truth_no_notion", False)
     try:
         result = publish_portfolio_truth(
             workspace_root=workspace_root,
@@ -187,10 +188,9 @@ def run_portfolio_truth_mode(args: Any) -> None:
             portfolio_report_output=portfolio_report_output,
             catalog_path=Path(args.catalog) if args.catalog else None,
             legacy_registry_path=legacy_registry_path,
-            include_notion=True,
-            allow_empty_notion=getattr(
-                args, "portfolio_truth_allow_empty_notion", False
-            ),
+            include_notion=include_notion,
+            allow_empty_notion=include_notion
+            and getattr(args, "portfolio_truth_allow_empty_notion", False),
             release_count_by_name=release_count_by_name,
             degraded_dimensions_by_name=degraded_dimensions_by_name,
             security_alerts_by_name=security_alerts_by_name,

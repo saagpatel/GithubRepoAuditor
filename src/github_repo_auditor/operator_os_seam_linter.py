@@ -23,6 +23,7 @@ from github_repo_auditor.portfolio_truth_types import (
 from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
 from github_repo_auditor.portfolio_truth_sources import (
     WORKSPACE_DISCOVERY_POLICY_VERSION,
+    notion_snapshot_expired,
     workspace_exclusion_reason,
 )
 from github_repo_auditor.private_identity import IdentityError, private_identity
@@ -1123,6 +1124,8 @@ def _read_notion_title_identities(
         )
     ):
         raise ValueError("Invalid identity snapshot.")
+    if notion_snapshot_expired(payload):
+        return []
     projects = payload.get("projects", []) if isinstance(payload, dict) else []
     return [
         {
