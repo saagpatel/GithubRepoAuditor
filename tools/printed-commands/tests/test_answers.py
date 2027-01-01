@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import threading
+import time
 import unittest
 import unittest.mock
 
@@ -56,6 +57,25 @@ class FetchTests(ToolTestCase):
         with unittest.mock.patch.object(answers, "_download", return_value=b"[" * 200_000), self.assertRaisesRegex(answers.Odd, "JSON that can be read"):
             answers.http_json("https://a.invalid")
 
+    def test_a_late_download_stops(self):
+        class Endless(io.BytesIO):
+            status, length, pieces = 200, None, 0
+
+            def read1(self, *_):
+                self.pieces += 1
+                time.sleep(0.01)
+                return b"x"
+
+        endless = Endless()
+        with unittest.mock.patch.object(answers._OPENER, "open", return_value=endless), unittest.mock.patch.object(answers, "MAX_SECONDS", 0.05):
+            with self.assertRaisesRegex(answers.Odd, "took longer than"):
+                answers.http_bytes("https://a.invalid")
+            for worker in threading.enumerate():
+                if worker.daemon:
+                    worker.join(5)
+        self.assertTrue(endless.closed)
+        self.assertLess(endless.pieces, 100)
+
     def test_size_and_errors(self):
         class Body(io.BytesIO):
             status, length = 200, 0
@@ -66,7 +86,7 @@ class FetchTests(ToolTestCase):
 
         self.assertEqual(fetch(side_effect=lambda *_, **__: Body(b"1234")), b"1234")
         class Slow(Body):
-            def read(self, *_):
+            def read1(self, *_):
                 wait.wait(5)
                 return b""
 

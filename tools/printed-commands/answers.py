@@ -49,16 +49,18 @@ def http_bytes(url: str) -> bytes:
 def _download(url: str) -> bytes:
     """All of it within MAX_SECONDS. TIMEOUT is for each wait, and a slow answer has many: redirects, headers, pieces."""
     done: list = []
+    late = threading.Event()
 
     def work() -> None:
         try:
-            done.append(_read(url))
+            done.append(_read(url, late))
         except Exception as exc:  # handed to the one who waits
             done.append(exc)
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
     worker.join(MAX_SECONDS)
+    late.set()
     if not done:
         raise Odd(f"{url} took longer than {MAX_SECONDS} seconds")
     if isinstance(done[0], Exception):
@@ -66,13 +68,17 @@ def _download(url: str) -> bytes:
     return done[0]
 
 
-def _read(url: str) -> bytes:
+def _read(url: str, late: threading.Event) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, */*"})
     try:
         with _OPENER.open(req, timeout=TIMEOUT) as resp:
             if resp.status != 200:  # 206 is a part of the answer, and 203 somebody else's version of it
                 raise Odd(f"{url} answered with status {resp.status}")
-            data = resp.read(MAX_DOWNLOAD + 1)
+            pieces, size = [], 0
+            while size <= MAX_DOWNLOAD and not late.is_set() and (piece := resp.read1(65_536)):
+                pieces.append(piece)
+                size += len(piece)
+            data = b"".join(pieces)
             missing = resp.length  # what the answer announced and did not send
     except (OSError, http.client.HTTPException) as exc:
         raise Odd(f"{url}: {exc or type(exc).__name__}") from exc  # a 404 for a manifest: it moved, so `repo` or `manifest` needs an edit
