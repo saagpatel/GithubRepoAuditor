@@ -1,6 +1,7 @@
 """Allowlist entries: what they match, what they refuse to match, and when a pending entry expires."""
 from __future__ import annotations
 
+import fnmatch
 import json
 import traceback
 import unittest
@@ -65,6 +66,23 @@ class MatchTests(unittest.TestCase):
         table.lookup.return_value = None
         self.assertEqual(load_allowlist(path)[0].expired(table), "entry 0 of allowlist.private.json no longer applies")
 
+    def test_git_and_docker_leave_private_files_out(self):
+        repo = TOOL.parent.parent
+        rule = f"tools/{TOOL.name}/*.[pP][rR][iI][vV][aA][tT][eE]*"
+        for ignore in (".gitignore", ".dockerignore"):
+            self.assertIn(rule, [line.lstrip("/") for line in (repo / ignore).read_text().splitlines()], ignore)
+        for name, private in (("allowlist.private.json", True), ("allowlist.PRIVATE.json", True), ("allowlist.Private.JSON", True), ("allowlist.private copy.json", True), ("allowlist.private.json~", True), ("allowlist.json", False), ("private.py", False)):
+            self.assertEqual(fnmatch.fnmatchcase(f"tools/{TOOL.name}/{name}", rule), private, name)
+
+    def test_names_of_npm_keep_their_capitals(self):
+        doc = json.loads(PACKAGES.read_text())
+        npm = next(one for one in doc["packages"] if one["store"] == "npm")
+        pypi = next(one for one in doc["packages"] if one["store"] == "pypi")
+        table = PackageTable.load(PACKAGES)
+        self.assertIsNotNone(table.lookup("npm", npm["name"]))
+        self.assertIsNone(table.lookup("npm", npm["name"].upper()))
+        self.assertIsNotNone(table.lookup("pypi", pypi["name"].upper()))
+
     def test_a_private_file_is_not_quoted(self):
         for name, private in (("allowlist.private.json", True), ("allowlist.PRIVATE.json", True), ("allowlist.json", False)):
             path = new_folder() / name
@@ -97,6 +115,7 @@ class MatchTests(unittest.TestCase):
     def test_command_is_exact(self):
         want = "mcp-audit scan --json report.json"
         self.assertTrue(command_matches(want, want))
+        self.assertFalse(command_matches('mcp-audit scan --json "a b"', 'mcp-audit scan --json "a  b"'))
         for other in (want + " --ssrf-check", want + " ./server.json", want + "  Generate this receipt.", "uvx --from mcp-audits " + want, "mcp-audit scan --skip-connect --json report.json", "mcp-audit scan"):
             self.assertFalse(command_matches(want, other), other)
 
@@ -197,6 +216,8 @@ class PendingTests(unittest.TestCase):
             for live, expired in (("bad", True), ("", True), ("3", store == "npm"), ("3.0.0", False), (None, False)):
                 table.lookup.return_value = {"store": store, "name": name, "live_version": live}
                 self.assertEqual("no readable live version" in (e.expired(table) or ""), expired, (store, live))
+            table.lookup.return_value = {"store": store, "name": name}
+            self.assertIn("no readable live version", e.expired(table))
 
     def test_an_entry_without_a_pending_release_never_expires(self):
         self.assertIsNone(entry().expired(self.table("9.0.0")))

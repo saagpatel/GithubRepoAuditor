@@ -34,7 +34,7 @@ def contains_words(want: str, command: str) -> bool:
 
 
 def command_matches(entry: str, found: str) -> bool:
-    return found.split() == entry.split()
+    return found.strip() == entry.strip()
 
 
 def _order(store: str, version: str):
@@ -75,9 +75,9 @@ class AllowEntry:
         if row is None:
             return f"{self.pending['package']} is not in the package table, so its release cannot be awaited"
         store = self.pending.get("store", "pypi")
-        if row.get("live_version") is None:
+        if row.get("live_version", "") is None:
             return None  # nothing of it is published yet
-        live, due = _order(store, row["live_version"]), _order(store, self.pending["version"])
+        live, due = _order(store, row.get("live_version", "")), _order(store, self.pending["version"])
         if live is None or due is None:
             return f"the package table gives no readable live version of {self.pending['package']}, so its release cannot be awaited"
         if live >= due:
