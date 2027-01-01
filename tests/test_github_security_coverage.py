@@ -494,6 +494,33 @@ def test_normalized_provider_state_machine_rejects_impossible_envelopes(
         validate_normalized_security_provider("dependabot", tampered)
 
 
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    (
+        (lambda value: value.update(observed_at=None), "observed_at is required"),
+        (
+            lambda value: value["conditional"].update(result="not_used"),
+            "conditional metadata",
+        ),
+    ),
+)
+def test_full_page_reason_requires_an_answered_request(
+    mutation: Any, message: str
+) -> None:
+    provider = _provider_result(
+        "dependabot",
+        state="not_requested",
+        observed_at=NOW.isoformat(),
+        reason="full_page_without_pagination_link",
+        conditional_result="incomplete",
+    )
+    assert validate_normalized_security_provider("dependabot", provider) == provider
+    mutation(provider)
+
+    with pytest.raises(SecurityCoverageError, match=message):
+        validate_normalized_security_provider("dependabot", provider)
+
+
 def test_normalized_provider_freshness_honors_configured_window() -> None:
     observed_at = NOW - timedelta(hours=30)
     observed = _provider_result(
@@ -2156,3 +2183,20 @@ def test_canonical_receipt_join_does_not_fall_back_to_repo_basename() -> None:
         )
         is entry
     )
+
+
+@pytest.mark.parametrize("timestamp", [{}, {"observed_at": None}])
+def test_partial_full_page_row_needs_only_an_incomplete_result(
+    timestamp: dict[str, None],
+) -> None:
+    entry = {
+        "state": "not_requested",
+        "reason": "full_page_without_pagination_link",
+        "conditional": {"requested": False, "result": "incomplete"},
+        **timestamp,
+    }
+    validate_security_provider("dependabot", entry)
+
+    entry["conditional"] = {"requested": False, "result": "not_used"}
+    with pytest.raises(ValueError, match="HTTP evidence"):
+        validate_security_provider("dependabot", entry)
