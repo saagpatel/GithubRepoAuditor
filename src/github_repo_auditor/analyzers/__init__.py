@@ -49,10 +49,14 @@ ALL_ANALYZERS = [
 ]
 
 
-def load_custom_analyzers(directory: Path) -> list[BaseAnalyzer]:
+def load_custom_analyzers(
+    directory: Path, *, strict: bool = False
+) -> list[BaseAnalyzer]:
     """Discover BaseAnalyzer subclasses in .py files under directory."""
     analyzers: list[BaseAnalyzer] = []
     if not directory.is_dir():
+        if strict:
+            raise ValueError("Missing custom analyzer directory.")
         return analyzers
 
     for py_file in sorted(directory.glob("*.py")):
@@ -61,6 +65,8 @@ def load_custom_analyzers(directory: Path) -> list[BaseAnalyzer]:
         try:
             spec = importlib.util.spec_from_file_location(py_file.stem, py_file)
             if spec is None or spec.loader is None:
+                if strict:
+                    raise ValueError("Missing loader.")
                 continue
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)  # type: ignore[union-attr]
@@ -68,10 +74,14 @@ def load_custom_analyzers(directory: Path) -> list[BaseAnalyzer]:
                 if issubclass(cls, BaseAnalyzer) and cls is not BaseAnalyzer:
                     analyzers.append(cls())
         except Exception as e:
+            if strict:
+                raise ValueError("Custom analyzer failed to load.") from None
             print(
                 f"  Warning: failed to load custom analyzer from {py_file.name}: {e}",
                 file=sys.stderr,
             )
+    if strict and not analyzers:
+        raise ValueError("No custom analyzers loaded.")
     return analyzers
 
 

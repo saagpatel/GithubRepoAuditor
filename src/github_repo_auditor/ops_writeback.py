@@ -778,6 +778,11 @@ def apply_github_writeback(
     github_projects_config: dict | None = None,
     operator_context: dict[str, dict] | None = None,
 ) -> tuple[list[dict], dict[str, dict], list[dict], list[dict]]:
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    if private_export_requested():
+        raise IdentityError("Private campaigns require destination preflight.")
     results: list[dict] = []
     external_refs: dict[str, dict] = {}
     managed_state_drift: list[dict] = []

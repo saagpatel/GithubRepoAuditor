@@ -159,6 +159,16 @@ def load_improvements(path: Path) -> dict[str, dict[str, Any]]:
     return data
 
 
+def check_improvement_mode(dry_run: bool) -> None:
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    if not dry_run and private_export_requested():
+        raise IdentityError(
+            "Private improvement campaigns require destination preflight."
+        )
+
+
 def apply_metadata_updates(
     client: "GitHubClient",
     owner: str,
@@ -171,6 +181,7 @@ def apply_metadata_updates(
     Each update dict should have: repo (name), description (str), topics (list[str]).
     Returns a list of result dicts with ok/error status per repo.
     """
+    check_improvement_mode(dry_run)
     results: list[dict[str, Any]] = []
     for update in updates:
         repo_name = update.get("name") or update.get("repo", "").split("/")[-1]
@@ -219,6 +230,7 @@ def apply_readme_updates(
     Each update dict should have: repo (name), readme (str content).
     Returns a list of result dicts with ok/error status per repo.
     """
+    check_improvement_mode(dry_run)
     results: list[dict[str, Any]] = []
     for update in updates:
         repo_name = update.get("name") or update.get("repo", "").split("/")[-1]
@@ -268,6 +280,7 @@ def apply_file_updates(
     Each update dict should have: name (repo name), path (file path), content (str), message (commit msg).
     Returns a list of result dicts with ok/error status per repo.
     """
+    check_improvement_mode(dry_run)
     results: list[dict[str, Any]] = []
     for update in updates:
         repo_name = update.get("name") or update.get("repo", "").split("/")[-1]

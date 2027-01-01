@@ -71,3 +71,6 @@ id_ed25519
 # Local settings and a local catalog can name private repositories
 /audit-config.yaml
 /config/portfolio-catalog.local.yaml
+
+# Private batches and pending atomic writes under any output root.
+.private-audit/

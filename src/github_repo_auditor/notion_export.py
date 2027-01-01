@@ -7,10 +7,13 @@ Notion Operating System's external-signal-sync.ts.
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from github_repo_auditor.registry_parser import _normalize
+from github_repo_auditor.private_identity import IdentityError, check_audit_coverage
 
 RAW_EXCERPT_LIMIT = 2000
 
@@ -174,13 +177,150 @@ def generate_project_map(notion_sources_path: Path, output_path: Path) -> int:
     return len(mapping)
 
 
+def private_export_requested() -> bool:
+    return "GHRA_IDENTITY_FILE" in os.environ or "GHRA_IDENTITY_SHA256" in os.environ
+
+
+@dataclass(frozen=True)
+class ExportSelection:
+    """Validated report spellings and exact destinations for one run."""
+
+    identities: tuple[tuple[str, str], ...]
+    bindings: tuple[tuple[str, str], ...]
+
+    owner: str
+    approved_payload: str | None = field(default=None, repr=False)
+
+    def checked_events(self, payload: str) -> list[dict]:
+        if not isinstance(payload, str) or self.approved_payload != payload:
+            raise IdentityError("Event batch differs from approved export.")
+        events = json.loads(payload)["events"]
+        if not isinstance(events, list) or len(events) != len(self.bindings):
+            raise IdentityError("Incomplete private event batch.")
+        for event, (name, page) in zip(events, self.bindings, strict=True):
+            if event["localProjectId"] != page or event["eventKey"] != _build_event_key(
+                name, event["occurredAt"], event["status"]
+            ):
+                raise IdentityError("Event does not match its approved destination.")
+        return events
+
+    def project_map(self) -> dict[str, dict]:
+        return {name: {"localProjectId": page} for name, page in self.bindings}
+
+
+def _identities(audits: list) -> tuple[tuple[str, str], ...]:
+    for row in audits:
+        results = row.get("analyzer_results", [])
+        if (
+            row.get("degraded_dimensions")
+            or "analyzer-degraded" in row.get("flags", [])
+            or not results
+            or not isinstance(results, list)
+            or any(
+                not isinstance(result, dict)
+                or not isinstance(result.get("details", {}), dict)
+                or "error" in result.get("details", {})
+                for result in results
+            )
+        ):
+            raise IdentityError("Private export requires successful analysis.")
+    return tuple(
+        (row["metadata"]["name"], row["metadata"]["full_name"]) for row in audits
+    )
+
+
+def select_export(
+    audits: list, expected: frozenset[str], *, targeted: bool, campaign: bool
+) -> ExportSelection:
+    private = check_audit_coverage(
+        audits, expected_repositories=expected, targeted=targeted, owner_only=True
+    )
+    if private is None:
+        raise IdentityError("Missing private export selection.")
+    pages = {key.casefold(): value for key, value in private["projects"].items()}
+    identities = _identities(audits)
+    return ExportSelection(
+        identities,
+        tuple(
+            (name, pages[name.casefold()])
+            for name, _ in identities
+            if name.casefold() in pages
+        ),
+        private["owner"].casefold(),
+    )
+
+
+def _check_batch_access(fd: int, *, directory: bool) -> None:
+    import stat
+    import sys
+    from github_repo_auditor.linux_publication_mount import require_linux_mount
+    from github_repo_auditor.replacement_metadata import require_private_access
+
+    if sys.platform not in ("linux", "darwin"):
+        raise IdentityError("Unsupported private export platform.")
+    info = os.fstat(fd)
+    if (
+        info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != (0o700 if directory else 0o600)
+        or (not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))
+    ):
+        raise IdentityError("Unsafe private export permissions.")
+    if sys.platform == "darwin":
+        require_private_access(fd, directory=directory)
+    else:
+        require_linux_mount(fd, writable=True)
+
+
+def _publish_private_batch(directory: Path, date: str, payload: str) -> Path:
+    """Atomically publish under an owner-only directory, without following links."""
+    import secrets
+
+    if datetime.strptime(date, "%Y-%m-%d").date().isoformat() != date:
+        raise IdentityError("Invalid private export date.")
+    folder = directory / ".private-audit"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    target = f"events-{date}.json"
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _check_batch_access(fd, directory=True)
+        temporary = ".pending-" + secrets.token_hex(16)
+        out = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=fd,
+        )
+        try:
+            with os.fdopen(out, "w", encoding="utf-8") as stream:
+                _check_batch_access(stream.fileno(), directory=False)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            os.unlink(temporary, dir_fd=fd)
+            raise
+    finally:
+        os.close(fd)
+    return folder / target
+
+
 def export_notion_events(
     report_data: dict,
     output_dir: Path,
     config_dir: Path = Path("config"),
+    *,
+    selection: ExportSelection | None = None,
 ) -> dict:
     """Generate Notion audit event JSON. Returns {events_path, event_count, unmapped}."""
-    mapping = _load_project_map(config_dir)
+    if selection is not None:
+        if selection.identities != _identities(report_data["audits"]):
+            raise IdentityError("Notion export identities changed after validation.")
+        mapping = selection.project_map()
+    elif private_export_requested():
+        raise IdentityError("Private export requires independent audit coverage.")
+    else:
+        mapping = _load_project_map(config_dir)
     date = report_data.get("generated_at", "")[:10]
     if not date:
         date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -194,6 +334,10 @@ def export_notion_events(
             continue
         event = _normalize_audit_event(audit, date, mapping)
         if event:
+            if selection is not None:
+                event["sourceUrl"] = (
+                    "https://github.com/" + audit["metadata"]["full_name"]
+                )
             events.append(event)
         else:
             unmapped.append(name)
@@ -201,6 +345,7 @@ def export_notion_events(
     output = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "version": 1,
+        **({"private_selection": True} if selection else {}),
         "events": events,
         "unmapped_repos": unmapped,
         "stats": {
@@ -212,9 +357,17 @@ def export_notion_events(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     events_path = output_dir / f"notion-audit-events-{date}.json"
-    events_path.write_text(json.dumps(output, indent=2))
+    payload = json.dumps(output, indent=2)
+    if selection is not None:
+        events_path = _publish_private_batch(output_dir, date, payload)
+    else:
+        events_path.write_text(payload)
 
     return {
+        "event_payload": payload,
+        "batch_selection": replace(selection, approved_payload=payload)
+        if selection
+        else None,
         "events_path": events_path,
         "event_count": len(events),
         "unmapped": unmapped,

@@ -30,6 +30,12 @@ def _run_campaign_from_ledger_mode(args) -> None:
 
     output_dir = Path(args.output_dir)
     dry_run = getattr(args, "dry_run", False)
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    if not dry_run and private_export_requested():
+        raise IdentityError("Private ledger campaigns require destination preflight.")
+
     username = getattr(args, "username", "") or ""
 
     cache = None if args.no_cache else ResponseCache()
