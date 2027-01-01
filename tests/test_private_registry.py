@@ -566,3 +566,32 @@ def test_malformed_uuid(select, monkeypatch):
         monkeypatch.setattr(reg, "_read_notion_projects", lambda *a, **kw: [])
         with pytest.raises(IdentityError):
             reg.build_project_registry({}, scoring_pageids={"Widget": bad})
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_shared_page_ownership(select, monkeypatch, private):
+    if private:
+        select(sample())
+    else:
+        monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+        monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    truth = dict(
+        projects=[
+            project("first", "sample/first", "First"),
+            project("second", "sample/second", "Second"),
+        ]
+    )
+    page = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("First", page)]
+    )
+    with pytest.raises(IdentityError):
+        reg.build_project_registry(
+            truth, scoring_pageids={"Second": page.replace("-", "").upper()}
+        )
+    data = reg.build_project_registry(truth, scoring_pageids={"First": OTHER})
+    first = next(e for e in data["entries"] if e["canonical_key"] == "first")
+    assert (first["notion_local_page_id"], first["notion_scoring_page_id"]) == (
+        page,
+        OTHER,
+    )

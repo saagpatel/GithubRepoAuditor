@@ -770,12 +770,11 @@ def _build_registry(
         else:
             notion_orphans.append(title)
 
-    scoring_owners = {}
     for project_name, page_id in (scoring_pageids or {}).items():
         entry = resolve_entry(project_name, refuse_ambiguous=True)
         if entry is not None:
             page_id = _page_identity(page_id, strict=selected is not None)
-            if scoring_owners.setdefault(
+            if page_owners.setdefault(
                 page_id, entry
             ) is not entry or entry.notion_scoring_page_id not in (
                 None,
