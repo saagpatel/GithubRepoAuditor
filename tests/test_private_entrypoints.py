@@ -152,7 +152,7 @@ def test_private_resume_reanalyzes_full_inventory(
     monkeypatch, tmp_path, sample_metadata, change
 ):
     from copy import deepcopy
-    from github_repo_auditor.models import RepoAudit
+    from github_repo_auditor.models import RepoAudit, AnalyzerResult
 
     monkeypatch.setenv("GHRA_IDENTITY_FILE", "fixture")
     args = SimpleNamespace(
@@ -179,7 +179,7 @@ def test_private_resume_reanalyzes_full_inventory(
     fresh = [
         RepoAudit(
             metadata=item,
-            analyzer_results=[],
+            analyzer_results=[AnalyzerResult("quality", 0.7, 1, [])],
             overall_score=0.7,
             completeness_tier="functional",
         )
@@ -237,7 +237,22 @@ def test_private_resume_reanalyzes_full_inventory(
 
 
 @pytest.mark.parametrize(
-    "field", ["pushed_at", "full_name", "archived", "fork", "stars"]
+    "field",
+    [
+        "pushed_at",
+        "full_name",
+        "archived",
+        "fork",
+        "stars",
+        "generated_at",
+        "findings",
+        "max_score",
+        "grade",
+        "overall_score",
+        "interest_score",
+        "analyzer_results",
+        "language",
+    ],
 )
 @pytest.mark.parametrize("also_changed", [False, True])
 def test_fingerprint_cannot_mask_stale_audit(
@@ -253,23 +268,61 @@ def test_fingerprint_cannot_mask_stale_audit(
     pushed = (
         sample_metadata.pushed_at.isoformat() if sample_metadata.pushed_at else None
     )
+    if field == "language":
+        sample_metadata.language = "Rust"
+        other.language = "Python"
+        for name in ("third", "fourth"):
+            extra = deepcopy(other)
+            extra.name = name
+            extra.full_name = f"user/{name}"
+            inventory.append(extra)
     meta = [r.to_dict() for r in inventory]
     if field in ("archived", "fork"):
         setattr(sample_metadata, field, not getattr(sample_metadata, field))
     elif field == "stars":
         sample_metadata.stars += 1
-    else:
+    elif field == "language":
+        other.language = "Rust"
+    elif field in ("pushed_at", "full_name"):
         meta[0][field] = (
             "other/widget" if field == "full_name" else "1999-01-01T00:00:00Z"
         )
-    baseline = {"audits": [{"metadata": m} for m in meta]}
+    baseline = {
+        "generated_at": "2026-01-01T12:00:00Z",
+        "audits": [
+            dict(
+                metadata=m,
+                grade="B",
+                completeness_tier="functional",
+                overall_score=0.7,
+                interest_score=0.4,
+                badges=[],
+                flags=[],
+                analyzer_results=[
+                    {
+                        "dimension": "quality",
+                        "score": 0.7,
+                        "max_score": 1,
+                        "findings": [],
+                    }
+                ],
+            )
+            for m in meta
+        ],
+    }
+    if field in ("grade", "overall_score", "interest_score", "analyzer_results"):
+        del baseline["audits"][0][field]
+    if field in ("findings", "max_score"):
+        del baseline["audits"][0]["analyzer_results"][0][field]
+    if field == "generated_at":
+        del baseline["generated_at"]
     monkeypatch.setattr(
         run_audit, "_load_latest_report", lambda _: (tmp_path / "report.json", baseline)
     )
     monkeypatch.setattr(
         "github_repo_auditor.history.load_fingerprints",
         lambda _: {
-            sample_metadata.name: {"pushed_at": pushed},
+            **{repo.name: {"pushed_at": pushed} for repo in inventory},
             other.name: {"pushed_at": "outdated" if also_changed else pushed},
         },
     )
@@ -281,15 +334,27 @@ def test_fingerprint_cannot_mask_stale_audit(
         Mock(side_effect=AssertionError),
     )
     args = SimpleNamespace(notion=True, skip_forks=False, skip_archived=False)
-    run_audit._run_incremental_audit(
-        args,
-        Mock(),
-        tmp_path,
-        all_repos=inventory,
-        errors=[],
-        custom_weights=None,
-        scoring_profile_name="default",
-    )
+
+    def refresh():
+        run_audit._run_incremental_audit(
+            args,
+            Mock(),
+            tmp_path,
+            all_repos=inventory,
+            errors=[],
+            custom_weights=None,
+            scoring_profile_name="default",
+        )
+
+    if field == "generated_at":
+        with pytest.raises(ValueError, match="dated baseline"):
+            refresh()
+        analyze.assert_not_called()
+        return
+    refresh()
+    if field == "language":
+        assert analyze.call_args.args[0].repos == [repo.name for repo in inventory]
+        return
     assert analyze.call_args.args[0].repos == [sample_metadata.name] + (
         ["another"] if also_changed else []
     )

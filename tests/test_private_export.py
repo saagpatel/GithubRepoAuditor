@@ -11,6 +11,7 @@ from github_repo_auditor.app import run_audit
 
 PAGE = "11111111-1111-4111-8111-111111111111"
 ROW = {"metadata": {"name": "Widget", "full_name": "sample/Widget"}}
+SOURCE = "33333333-3333-4333-8333-333333333333"
 SCOPE = frozenset({"sample/widget"})
 
 
@@ -154,7 +155,9 @@ def test_concurrent_export_does_not_redirect_sync(private, monkeypatch, tmp_path
     )
     monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
     monkeypatch.setattr(
-        notion_sync, "_load_notion_config", lambda _: {"events_database_id": "db"}
+        notion_sync,
+        "_load_notion_config",
+        lambda _: {"events_database_id": SOURCE, "notion_version": "2022-06-28"},
     )
     monkeypatch.setattr(notion_sync, "_query_existing_event_keys", lambda *_: set())
     create = Mock(return_value="event")
@@ -225,6 +228,7 @@ def test_existing_destination(private, monkeypatch, tmp_path, ids):
     )
     event = json.loads(batch["event_payload"])["events"][0]
     props = {
+        "Source URL": {"url": event["sourceUrl"]},
         "Event Key": {"rich_text": [{"plain_text": event["eventKey"]}]},
         "Local Project": {"relation": [{"id": i} for i in ids]},
     }
@@ -250,7 +254,9 @@ def test_existing_destination(private, monkeypatch, tmp_path, ids):
     monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
     monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
     monkeypatch.setattr(
-        notion_sync, "_load_notion_config", lambda _: {"events_database_id": "db"}
+        notion_sync,
+        "_load_notion_config",
+        lambda _: {"events_database_id": SOURCE, "notion_version": "2022-06-28"},
     )
     monkeypatch.setattr(notion_sync, "_notion_request", request)
     result = notion_sync.sync_notion_events(
@@ -401,6 +407,7 @@ def test_private_retry_checks_project(private, tmp_path, monkeypatch):
     event = json.loads(batch["event_payload"])["events"][0]
     assert event["sourceUrl"] == "https://github.com/sample/Widget"
     props = {
+        "Source URL": {"url": event["sourceUrl"]},
         "Event Key": {"rich_text": [{"plain_text": event["eventKey"]}]},
         "Local Project": {"relation": [{"id": PAGE}]},
     }
@@ -434,7 +441,10 @@ def test_private_retry_checks_project(private, tmp_path, monkeypatch):
             batch["events_path"],
             event_payload=batch["event_payload"],
             selection=batch["batch_selection"],
-            connection=("fixture", {"events_database_id": "db"}),
+            connection=(
+                "fixture",
+                {"events_database_id": SOURCE, "notion_version": "2022-06-28"},
+            ),
         )
         assert receipt["created"] == created
         assert receipt["errors"] == 1
@@ -548,5 +558,132 @@ def test_active_event_required(monkeypatch, state):
     monkeypatch.setattr(notion_sync, "_notion_request", query)
     with pytest.raises(RuntimeError, match="Unverifiable existing event"):
         notion_sync._query_existing_event_keys(
-            "db", "fixture", "2026-03-11", {"key": PAGE}
+            "db",
+            "fixture",
+            "2026-03-11",
+            {"key": (PAGE, "https://github.com/sample/Widget")},
         )
+
+
+@pytest.mark.parametrize("mode", ["current", "legacy", "explicit", "ambiguous"])
+def test_event_transport(private, tmp_path, monkeypatch, mode):
+    from github_repo_auditor import notion_client
+
+    db = "44444444-4444-4444-8444-444444444444"
+    version = "2022-06-28" if mode == "legacy" else "2026-03-11"
+    config = {"notion_version": version, "events_database_id": db}
+    if mode == "explicit":
+        config["events_data_source_id"] = SOURCE
+    batch = notion_export.export_notion_events(
+        {"audits": [ROW]},
+        tmp_path,
+        selection=notion_export.select_export(
+            [ROW], SCOPE, targeted=True, campaign=False
+        ),
+    )
+    seen = []
+
+    def send(method, url, **kwargs):
+        path = url.removeprefix(notion_client.NOTION_API_BASE)
+        assert kwargs["headers"]["Notion-Version"] == version
+        seen.append((method, path))
+        if method == "GET":
+            assert path == f"/databases/{db}"
+            choices = [{"id": SOURCE}]
+            if mode in ("ambiguous", "explicit"):
+                choices.append({"id": PAGE})
+            body = {"id": db, "in_trash": False, "data_sources": choices}
+        elif path.endswith("/query"):
+            assert path == (
+                f"/databases/{db}/query"
+                if mode == "legacy"
+                else f"/data_sources/{SOURCE}/query"
+            )
+            body = {"results": [], "has_more": False}
+        elif path == "/pages":
+            parent = kwargs["json"]["parent"]
+            assert parent == (
+                {"database_id": db} if mode == "legacy" else {"data_source_id": SOURCE}
+            )
+            body = {"id": PAGE}
+        else:
+            assert method == "PATCH" and path == f"/pages/{PAGE}"
+            body = {"id": PAGE}
+        return Mock(status_code=200, json=lambda: body)
+
+    monkeypatch.setattr(notion_client.requests, "request", send)
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    result = notion_sync.sync_notion_events(
+        batch["events_path"],
+        selection=batch["batch_selection"],
+        event_payload=batch["event_payload"],
+        connection=("fixture", config),
+    )
+    if mode == "ambiguous":
+        assert result["errors"] and len(seen) == 1
+    else:
+        assert (
+            result["created"] == result["updated_projects"] == 1
+            and not result["errors"]
+        )
+        assert len(seen) == (3 if mode == "legacy" else 4)
+
+
+@pytest.mark.parametrize("url", [None, "https://github.com/foreign/Widget"])
+def test_existing_source_required(monkeypatch, url):
+    props = {
+        "Event Key": {"rich_text": [{"plain_text": "key"}]},
+        "Local Project": {"relation": [{"id": PAGE}]},
+    }
+    if url:
+        props["Source URL"] = {"url": url}
+    query = Mock(
+        return_value=Mock(
+            status_code=200,
+            json=lambda: {
+                "results": [{"in_trash": False, "properties": props}],
+                "has_more": False,
+            },
+        )
+    )
+    monkeypatch.setattr(notion_sync, "_notion_request", query)
+    with pytest.raises(RuntimeError, match="repository"):
+        notion_sync._query_existing_event_keys(
+            "db",
+            "fixture",
+            "2026-03-11",
+            {"key": (PAGE, "https://github.com/sample/Widget")},
+        )
+
+
+def test_retry_transport_redacted(monkeypatch, caplog, capsys):
+    from github_repo_auditor import notion_client
+
+    request = Mock(side_effect=notion_client.requests.ConnectionError(f"/pages/{PAGE}"))
+    monkeypatch.setattr(notion_client.requests, "request", request)
+    monkeypatch.setattr(notion_client.time, "sleep", lambda _: None)
+    assert not notion_sync._confirmed_project(
+        {"localProjectId": PAGE}, "fixture", "2026-03-11"
+    )
+    assert request.call_count == notion_client.MAX_RETRIES
+    assert PAGE not in capsys.readouterr().err and PAGE not in caplog.text
+
+
+def test_bound_notion_transport(monkeypatch):
+    import requests
+    from github_repo_auditor import notion_client
+
+    monkeypatch.setattr(
+        requests.sessions, "get_netrc_auth", lambda *_: ("ambient", "fixture")
+    )
+
+    def send(self, request, **kwargs):
+        assert request.headers["Authorization"] == "Bearer fixture"
+        assert kwargs["allow_redirects"] is False
+        return Mock(status_code=302)
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    assert (
+        notion_client.notion_request("GET", "/pages/example", "fixture").status_code
+        == 302
+    )

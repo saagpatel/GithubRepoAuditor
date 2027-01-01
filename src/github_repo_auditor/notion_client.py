@@ -57,6 +57,8 @@ def notion_request(
     Such failures raise :class:`NotionOutcomeUnknownError` instead of retrying
     and potentially creating duplicate pages or appended blocks.
     """
+    from github_repo_auditor.inventory_metadata import token_auth
+
     headers = {
         "Authorization": f"Bearer {token}",
         "Notion-Version": version,
@@ -71,6 +73,8 @@ def notion_request(
                 method,
                 url,
                 headers=headers,
+                auth=token_auth(token, "Bearer"),
+                allow_redirects=False,
                 json=body,
                 timeout=30,
             )
@@ -84,18 +88,18 @@ def notion_request(
             if response.status_code >= 500:
                 if not retryable:
                     raise NotionOutcomeUnknownError(
-                        f"Notion write outcome unknown for {method} {path}: HTTP {response.status_code}"
+                        f"Notion write outcome unknown for {method}: HTTP {response.status_code}"
                     )
                 time.sleep(2**attempt)
                 continue
             return response
-        except requests.RequestException as exc:
+        except requests.RequestException:
             if not retryable:
                 raise NotionOutcomeUnknownError(
-                    f"Notion write outcome unknown for {method} {path}: {exc}"
-                ) from exc
+                    f"Notion write outcome unknown for {method}"
+                ) from None
             if attempt == MAX_RETRIES - 1:
-                print(f"  Notion API error: {exc}", file=sys.stderr)
+                print("  Notion request failed.", file=sys.stderr)
                 return None
             time.sleep(2**attempt)
     return None

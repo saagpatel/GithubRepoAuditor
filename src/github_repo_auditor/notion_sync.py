@@ -10,6 +10,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from dataclasses import dataclass
 from uuid import UUID
 from urllib.parse import urlencode
 
@@ -67,6 +68,53 @@ def _extract_audit_data(event: dict) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class _EventCollection:
+    identifier: str
+    data_source: bool
+
+
+def _private_collection(config: dict, token: str, version: str) -> _EventCollection:
+    """Resolve the destination once. Never fall back from a failed query."""
+    from datetime import date
+
+    def identifier(value):
+        if not isinstance(value, str) or not UUID(value).int:
+            raise ValueError
+        return str(UUID(value))
+
+    try:
+        if date.fromisoformat(version).isoformat() != version:
+            raise ValueError
+        source = config.get("events_data_source_id")
+        database = config.get("events_database_id")
+        if version < "2025-09-03":
+            if source:
+                raise ValueError
+            return _EventCollection(identifier(database), False)
+        if source is not None:
+            source = identifier(source)
+        database = identifier(database)
+        response = _notion_request("GET", f"/databases/{database}", token, version)
+        if response is None or response.status_code != 200:
+            raise ValueError
+        data = response.json()
+        if (
+            identifier(data["id"]) != database
+            or not _active_page(data, version)
+            or not isinstance(data["data_sources"], list)
+        ):
+            raise ValueError
+        choices = [identifier(item["id"]) for item in data["data_sources"]]
+        if source is None and len(choices) == 1:
+            source = choices[0]
+        if choices.count(source) != 1:
+            raise ValueError
+        return _EventCollection(identifier(source), True)
+    except (AttributeError, KeyError, ValueError, TypeError):
+        raise RuntimeError("Unverified private events collection.") from None
+
+
 def _active_page(page: dict, version: str) -> bool:
     return (
         page.get("archived", False) is False
@@ -76,10 +124,10 @@ def _active_page(page: dict, version: str) -> bool:
 
 
 def _query_existing_event_keys(
-    events_db_id: str,
+    events_db_id: str | _EventCollection,
     token: str,
     version: str,
-    destinations: dict[str, str] | None = None,
+    destinations: dict[str, tuple[str, str]] | None = None,
 ) -> set[str]:
     """Query every existing audit event key or fail closed."""
     keys: set[str] = set()
@@ -97,8 +145,14 @@ def _query_existing_event_keys(
         if start_cursor:
             body["start_cursor"] = start_cursor
 
+        collection = (
+            events_db_id
+            if isinstance(events_db_id, _EventCollection)
+            else _EventCollection(events_db_id, False)
+        )
+        kind = "data_sources" if collection.data_source else "databases"
         resp = _notion_request(
-            "POST", f"/databases/{events_db_id}/query", token, version, body
+            "POST", f"/{kind}/{collection.identifier}/query", token, version, body
         )
         if not resp or resp.status_code != 200:
             status = getattr(resp, "status_code", "no-response")
@@ -130,6 +184,10 @@ def _query_existing_event_keys(
                 if destinations is not None and key in destinations:
                     if key in keys:
                         raise RuntimeError("Duplicate existing event")
+                    project, source_url = destinations[key]
+                    source = props.get("Source URL")
+                    if not isinstance(source, dict) or source.get("url") != source_url:
+                        raise RuntimeError("Existing event repository changed")
                     link = props.get("Local Project") or {}
                     relation = link.get("relation")
                     if (
@@ -139,7 +197,7 @@ def _query_existing_event_keys(
                     ):
                         raise RuntimeError("Existing event destination is ambiguous")
                     try:
-                        if UUID(relation[0]["id"]) != UUID(destinations[key]):
+                        if UUID(relation[0]["id"]) != UUID(project):
                             raise RuntimeError("Existing event destination changed")
                     except (KeyError, ValueError, TypeError, AttributeError) as exc:
                         raise RuntimeError("Unverifiable event destination") from exc
@@ -168,7 +226,7 @@ def _query_existing_event_keys(
 
 def _create_event_page(
     event: dict,
-    events_db_id: str,
+    events_db_id: str | _EventCollection,
     token: str,
     version: str,
 ) -> str | None:
@@ -193,8 +251,15 @@ def _create_event_page(
     if event.get("localProjectId"):
         properties["Local Project"] = {"relation": [{"id": event["localProjectId"]}]}
 
+    collection = (
+        events_db_id
+        if isinstance(events_db_id, _EventCollection)
+        else _EventCollection(events_db_id, False)
+    )
     body = {
-        "parent": {"database_id": events_db_id},
+        "parent": _notion_parent_for_collection(
+            collection.identifier, use_data_source=collection.data_source
+        ),
         "properties": properties,
     }
 
@@ -203,7 +268,7 @@ def _create_event_page(
         return resp.json().get("id")
     if resp:
         print(
-            f"  Failed to create event: {resp.status_code} {resp.text[:200]}",
+            f"  Failed to create event: {resp.status_code}",
             file=sys.stderr,
         )
     return None
@@ -259,7 +324,7 @@ def _update_project_fields(
         return True
     if resp:
         print(
-            f"  Failed to update project {project_id}: {resp.status_code}",
+            f"  Failed to update project: {resp.status_code}",
             file=sys.stderr,
         )
     return False
@@ -322,8 +387,12 @@ def sync_notion_events(
     # Query existing event keys for dedup
     print("  Querying existing audit events...", file=sys.stderr)
     try:
+        if selection is not None:
+            events_db_id = _private_collection(config, token, version)
         destinations = (
-            {e["eventKey"]: e["localProjectId"] for e in events} if selection else None
+            {e["eventKey"]: (e["localProjectId"], e["sourceUrl"]) for e in events}
+            if selection
+            else None
         )
         existing_keys = _query_existing_event_keys(
             events_db_id, token, version, destinations

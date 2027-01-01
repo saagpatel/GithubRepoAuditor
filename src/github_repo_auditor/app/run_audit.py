@@ -1709,6 +1709,35 @@ def _print_output_summary(
     print_info(_normal_audit_next_step_hint(report.username))
 
 
+def _reusable_event_audit(row: dict) -> bool:
+    """Check source values before deserialization can substitute defaults."""
+
+    def score(value):
+        return type(value) in (float, int) and 0 <= value <= 1
+
+    results = row.get("analyzer_results")
+    return (
+        all(
+            isinstance(row.get(k), str) and row[k].strip()
+            for k in ("grade", "completeness_tier")
+        )
+        and all(score(row.get(k)) for k in ("overall_score", "interest_score"))
+        and all(isinstance(row.get(k), list) for k in ("badges", "flags"))
+        and isinstance(results, list)
+        and bool(results)
+        and all(
+            isinstance(r, dict)
+            and isinstance(r.get("dimension"), str)
+            and r["dimension"].strip()
+            and score(r.get("score"))
+            and type(r.get("max_score")) in (float, int)
+            and r["max_score"] > 0
+            and isinstance(r.get("findings"), list)
+            for r in results
+        )
+    )
+
+
 def _run_targeted_audit(
     args,
     client: GitHubClient,
@@ -1937,13 +1966,24 @@ def _run_incremental_audit(
     # A report and its fingerprint file can come from different runs.
     retained = None
     if _private_notion_run(args):
+        from github_repo_auditor.inventory_metadata import _timestamp
+
+        if not _timestamp(existing_report_data.get("generated_at")):
+            raise ValueError("Private incremental export needs a dated baseline.")
         retained = {}
+        old_languages = Counter()
         for row in existing_report_data["audits"]:
             meta = row["metadata"]
             key = meta["name"]
             if key in retained:
                 raise ValueError("Ambiguous private incremental baseline.")
-            retained[key] = json.dumps(meta, sort_keys=True)
+            old_languages[meta.get("language")] += 1
+            retained[key] = (
+                json.dumps(meta, sort_keys=True) if _reusable_event_audit(row) else None
+            )
+        if old_languages != Counter(repo.language for repo in repos):
+            # Novelty depends on the entire filtered cohort.
+            retained.clear()
 
     # Compare current pushed_at timestamps against stored fingerprints
     changed: list[str] = []

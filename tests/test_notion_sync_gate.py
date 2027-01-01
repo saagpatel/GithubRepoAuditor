@@ -16,7 +16,12 @@ from github_repo_auditor import (
     notion_sync,
 )
 from github_repo_auditor.app import run_audit
-from github_repo_auditor.models import AuditReport, RepoAudit, RepoMetadata
+from github_repo_auditor.models import (
+    AuditReport,
+    RepoAudit,
+    RepoMetadata,
+    AnalyzerResult,
+)
 
 OK = {"created": 1, "deduped": 0, "updated_projects": 1, "errors": 0}
 
@@ -71,7 +76,11 @@ def test_sync_gate_preserves_local_reports(
         [
             RepoAudit(
                 metadata=sample_metadata,
-                analyzer_results=[],
+                analyzer_results=[
+                    AnalyzerResult(
+                        dimension="quality", score=0.7, max_score=1, findings=[]
+                    )
+                ],
                 overall_score=0.7,
                 completeness_tier="functional",
             )
