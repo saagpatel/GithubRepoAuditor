@@ -76,6 +76,38 @@ class FetchTests(ToolTestCase):
         self.assertTrue(endless.closed)
         self.assertLess(endless.pieces, 100)
 
+    def test_a_late_download_is_never_taken(self):
+        """Also when it ends between the moment it is late and the look at what it brought."""
+        class Waits(threading.Event):
+            def set(self):
+                super().set()
+                free.set()
+                for worker in threading.enumerate():
+                    if worker.daemon:
+                        worker.join(5)
+
+        class Partial(io.BytesIO):
+            status, length, first = 200, None, True
+
+            def read1(self, *_):
+                if self.first:
+                    self.first = False
+                    return b"{}"
+                free.wait(5)
+                return b""
+
+        free = threading.Event()
+        with unittest.mock.patch.object(answers._OPENER, "open", return_value=Partial()), unittest.mock.patch.object(answers, "MAX_SECONDS", 0.05), unittest.mock.patch.object(answers, "Event", Waits):
+            with self.assertRaisesRegex(answers.Odd, "took longer than"):
+                answers.http_json("https://a.invalid")
+
+    def test_a_redirect_to_no_address(self):
+        def moved(request, **_):
+            return answers._SameHost().http_error_302(request, io.BytesIO(), 302, "", {"location": "https://[a"})
+
+        with unittest.mock.patch.object(answers._OPENER, "open", side_effect=moved), self.assertRaisesRegex(answers.Odd, "https://a.invalid: "):
+            answers.http_bytes("https://a.invalid")
+
     def test_size_and_errors(self):
         class Body(io.BytesIO):
             status, length = 200, 0

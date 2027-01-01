@@ -45,10 +45,18 @@ class NpmTests(ToolTestCase):
             *((("versions", v), ({"name": "demo", "version": v},)) for v in ("v2.0.0", "1.0.0+x", "1.x", "1.2", "junk")),
         ))
 
+    def test_an_old_spelling_of_a_file(self):
+        answer = Npm()
+        answer.npm["versions"]["0.9.0-rc.1"] = {"name": "demo", "version": "0.9.0-rc.1", "_id": "demo@0.9.0-rc.1", "dist": {"tarball": "https://registry.npmjs.org/demo/-/demo-0.9.0rc.1.tgz"}}
+        answer.npm["versions"]["0.9.0"]["dist"] = {"shasum": "x"}
+        answer.npm["_id"] = "demo"
+        self.assertEqual(answer.read()["published_versions"], ["0.9.0-rc.1", "0.9.0", "0.10.0", "1.0.0"])
+
     def test_why(self):
         """The reason matters where another check could be what stops the answer."""
         self.assert_refused(
             ("neither a path nor a list", lambda w: w.npm["versions"]["1.0.0"].update(bin=5)), ("a folder of commands", lambda w: w.npm["versions"]["1.0.0"].update(bin=None, directories={"bin": "x"})),
+            ("answered for the id", lambda w: w.npm.update(_id="other")), *(("has the id|is not where npm keeps|no usable", lambda w, m=more: w.npm["versions"]["0.9.0"].update(m)) for more in ({"_id": "other@0.9.0"}, {"_id": None}, {"dist": 5}, {"dist": {"tarball": None}}, *({"dist": {"tarball": f"https://{u}"}} for u in ("registry.npmjs.org/other/-/other-0.9.0.tgz", "registry.npmjs.org/demo/-/demo-0.10.0.tgz", "evil.invalid/demo/-/demo-0.9.0.tgz")))),
             ("two different licenses", lambda w: w.npm["versions"]["1.0.0"].update(licenses=[{"type": "GPL-3.0"}])), ("one license for demo and another", lambda w: w.npm.update(license="GPL-3.0")), *(("one license for demo and another|no usable", lambda w, v=value: w.npm.update(licenses=v)) for value in ([{"type": "GPL-3.0"}], "GPL-3.0", [{}], [])), ("is not where npm keeps", lambda w: (w.npm["versions"].update({"1.0.0-RC": {**w.npm["versions"]["1.0.0"], "version": "1.0.0-RC", "dist": {"tarball": "https://registry.npmjs.org/demo/-/demo-1.0.0-rc.tgz"}}}), w.npm["dist-tags"].update(latest="1.0.0-RC"))), ("has the id 'other@9", lambda w: w.npm["versions"]["1.0.0"].update(_id="other@9.0.0")),
             *(("is not where npm keeps|no usable", lambda w, d=dist: w.npm["versions"]["1.0.0"].update(dist=d)) for dist in (None, {}, {"tarball": "https://registry.npmjs.org/other/-/other-9.0.0.tgz"}, {"tarball": "https://evil.invalid/demo/-/demo-1.0.0.tgz"})),
             ("cannot be a command name", lambda w: w.npm["versions"]["1.0.0"].update(bin={"-x": "cli.js"})), *(("names 2.0.0-beta.1, which it does not list", lambda w, d=dated: (w.npm["dist-tags"].update(next="2.0.0-beta.1"), w.npm["time"].update(d))) for dated in ({}, {"2.0.0-beta.1": "2026-01-02T00:00:00.000Z"})),
@@ -62,7 +70,7 @@ class NpmTests(ToolTestCase):
         self.assertEqual(npm_license({"licenses": [{"type": "MIT"}, {"type": "ISC"}]}), "MIT OR ISC")
         self.assertEqual(npm_license({"license": None, "licenses": [{"type": "GPL-3.0"}]}), "GPL-3.0")
         self.assertEqual(npm_license({"license": long * 2}), long * 2)
-        for part in ("x" * 301, None, ""):
+        for part in ("x" * 301, None, "", " ", "\t"):
             self.assertIsNone(npm_license({"license": ["MIT", part]}))
 
     def test_npm_commands(self):
