@@ -444,6 +444,9 @@ def _run_watch_mode(args, config_inspection) -> None:
     from github_repo_auditor.recurring_review import choose_watch_plan
     from github_repo_auditor.watch import run_watch_loop
 
+    if _private_notion_run(args) and getattr(args, "repos", None):
+        raise ValueError("Private watch cannot discard repository targets.")
+
     def _run_watch_once() -> None:
         watch_plan = choose_watch_plan(
             Path(args.output_dir),
@@ -1740,6 +1743,8 @@ def _run_targeted_audit(
     if not _ensure_partial_run_baseline_compatible(
         existing_report_data, baseline_context
     ):
+        if selected_scope:
+            raise ValueError("Private export requires a compatible baseline.")
         return
 
     portfolio_lang_freq = _portfolio_lang_freq_for_filtered_baseline(filtered_repos)

@@ -27,7 +27,11 @@ def _page(name, more, cursor):
         "forkCount": 0,
         "url": f"https://example.invalid/sample/{name}",
     }
-    repos = {"nodes": [node], "pageInfo": {"hasNextPage": more, "endCursor": cursor}}
+    repos = {
+        "totalCount": 2,
+        "nodes": [node] if name else [],
+        "pageInfo": {"hasNextPage": more, "endCursor": cursor},
+    }
     return {"data": {"user": {"repositories": repos}}}
 
 
@@ -76,6 +80,8 @@ def metadata(monkeypatch, tmp_path):
         _page("other", True, None),
         _page("other", True, "next"),
         _page("other", None, None),
+        _page("", False, None),
+        _page("widget", False, None),
     ],
 )
 def test_partial_graphql_blocks_both_providers(metadata, monkeypatch, second, caplog):

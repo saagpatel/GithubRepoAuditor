@@ -14,6 +14,7 @@ REPOS_QUERY = """
 query($login: String!, $cursor: String) {
   user(login: $login) {
     repositories(first: 100, after: $cursor, ownerAffiliations: OWNER) {
+      totalCount
       pageInfo { hasNextPage endCursor }
       nodes {
         name
@@ -67,6 +68,8 @@ def bulk_fetch_repos(
 
     all_repos: list[dict] = []
     cursor: str | None = None
+    total = None
+    identities = set()
     seen_cursors: set[str] = set()
     page = 0
 
@@ -95,6 +98,28 @@ def bulk_fetch_repos(
                 page_info.get("hasNextPage"), bool
             ):
                 raise ValueError("Incomplete GraphQL repository page.")
+            count = repos_data.get("totalCount")
+            if (
+                not nodes
+                or type(count) is not int
+                or (total is not None and count != total)
+            ):
+                raise ValueError("Incomplete GraphQL repository count.")
+            total = count
+            for node in nodes:
+                name = node.get("nameWithOwner") if isinstance(node, dict) else None
+                if (
+                    not isinstance(name, str)
+                    or not name.isascii()
+                    or name.lower() in identities
+                ):
+                    raise ValueError("Incomplete GraphQL repository identity.")
+                identities.add(name.lower())
+            if (
+                len(identities) > count
+                or (len(identities) < count) != page_info["hasNextPage"]
+            ):
+                raise ValueError("Incomplete GraphQL repository inventory.")
             if page_info["hasNextPage"]:
                 following = page_info.get("endCursor")
                 if (
