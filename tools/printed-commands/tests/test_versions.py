@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import unittest
 
-import support  # noqa: F401  (puts the tool folder on sys.path)
+from support import ToolTestCase
 import versions
 
 
-class VersionTests(unittest.TestCase):
+class VersionTests(ToolTestCase):
     def test_order(self):
         v = versions.parse_version
         self.assertLess(v("1.0.0rc1"), v("1.0.0"))

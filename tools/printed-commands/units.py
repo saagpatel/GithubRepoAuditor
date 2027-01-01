@@ -62,12 +62,13 @@ def _unquote_list(body: str) -> List[str]:
     out = []
     for m in _QUOTED.finditer(body):
         raw = m.group(1)
-        inner = raw[1:-1]
-        if raw[0] == '"':
+        if raw[0] != '"':
+            inner = raw[1:-1]
+        else:
             try:
                 inner = json.loads(raw)
             except ValueError:
-                pass
+                inner = raw[1:-1]  # not a JSON string: keep the text as written
         out.append(inner)
     return out
 

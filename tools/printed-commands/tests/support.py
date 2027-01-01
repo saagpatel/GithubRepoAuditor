@@ -4,6 +4,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
@@ -37,3 +38,7 @@ def run_cli(*args: str, packages: Path = PACKAGES):
         capture_output=True, text=True, timeout=60,
     )
     return proc.returncode, proc.stdout, proc.stderr
+
+
+class ToolTestCase(unittest.TestCase):
+    """Test case for the sibling modules: importing it also puts the tool folder on the import path."""

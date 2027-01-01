@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import support  # noqa: F401
+from support import ToolTestCase
 from units import extract_units, join_continuations, join_literals
 from walk import SKIP_DIRS, iter_files, read_text
 
@@ -14,7 +14,7 @@ def units(path: str, text: str):
     return [(u.line, " ".join(u.text.split()), u.floor) for u in extract_units(path, text)]
 
 
-class UnitTests(unittest.TestCase):
+class UnitTests(ToolTestCase):
     def test_markdown_lines_and_fences(self):
         got = units("a.md", "Use uvx foo here.\n```sh\nuvx --from mcp-audits mcp-audit check\n```\nnothing\n")
         self.assertEqual(got, [(1, "Use uvx foo here.", 1), (3, "uvx --from mcp-audits mcp-audit check", 2)])
@@ -49,7 +49,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(got, ["Run: uv tool install mcp-audits", "The mcp-audit that came before is old.", "mcp-audit check --redact"])
 
 
-class WalkTests(unittest.TestCase):
+class WalkTests(ToolTestCase):
     def test_skips_dependencies_locks_and_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
