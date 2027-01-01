@@ -856,7 +856,7 @@ def _validate_github_security_input(
     producer_commit = value.get("producer_commit")
     if producer_commit is not None and (
         not isinstance(producer_commit, str)
-        or re.fullmatch(r"[0-9a-f]{40}", producer_commit) is None
+        or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", producer_commit) is None
         or set(producer_commit) == {"0"}
     ):
         raise ValueError("PortfolioTruth GitHub security producer commit is invalid.")
@@ -2370,11 +2370,13 @@ def _validate_contract_envelope(payload: Mapping[str, Any]) -> None:
         commit = producer.get("commit")
         if (
             not isinstance(commit, str)
-            or len(commit) != 40
+            or len(commit) not in {40, 64}
             or any(char not in "0123456789abcdef" for char in commit)
             or set(commit) == {"0"}
         ):
-            raise ValueError("Producer commit must be a lowercase 40-character SHA.")
+            raise ValueError(
+                "Producer commit must be a lowercase 40 or 64 character SHA."
+            )
         for field_name in (
             "repository",
             "expected_repository",

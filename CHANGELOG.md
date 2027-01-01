@@ -13,6 +13,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+- Accept 64 character (SHA-256) Git object names where producer commits and branch heads are checked, beside the 40 character names used today.
+
 - Build private migration lookups from the selected registry and reserve unavailable alias targets. Match metadata-only notes using the same policy spelling rules.
 
 - Keep verified page IDs paired with their titles, enforce one owner across registry page sources, and discard incomplete scoring responses.

@@ -129,9 +129,11 @@ class ProducerEvidence:
             ) from exc
         if parsed_verified_at.tzinfo is None:
             raise ValueError("Producer evidence verified_at must include a timezone.")
-        if len(commit) != 40 or any(char not in "0123456789abcdef" for char in commit):
+        if len(commit) not in {40, 64} or any(
+            char not in "0123456789abcdef" for char in commit
+        ):
             raise ValueError(
-                "Producer evidence commit must be a lowercase 40-character SHA."
+                "Producer evidence commit must be a lowercase 40 or 64 character SHA."
             )
         if payload["worktree_clean"] is not True:
             raise ValueError("Producer evidence must declare a clean worktree.")
