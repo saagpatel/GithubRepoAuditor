@@ -5,7 +5,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterator, Optional, Tuple
 
 MAX_FILE_BYTES = 20_000_000
 
@@ -31,45 +31,51 @@ SKIP_NAMES = {
 SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "secrets", ".secrets"}
 SECRET_SUFFIXES = {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".asc", ".gpg", ".kdbx", ".age"}
 _SECRET_NAME = re.compile(
-    r"\.env|\.env\.(?!(?:example|sample|template|dist)$).*|.*\.env|\.envrc|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_.-].*)?|auth\.json|\.yarnrc(?:\.ya?ml)?|\.(?:dockercfg|boto|s3cfg|terraformrc|vault-token|my\.cnf)|.*\.tfvars(?:\.json)?|.*\.tfstate|rclone\.conf|kubeconfig|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account)(?:[._-].*)?\.(?:json|ya?ml|toml|ini|txt|env|cfg|conf)|credentials|secrets?",
+    r"\.env|\.env\.(?!(?:example|sample|template|dist)$).*|.*\.env|\.envrc|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_.-].*)?|auth\.json|\.yarnrc(?:\.ya?ml)?|\.(?:dockercfg|boto|s3cfg|terraformrc|vault-token|my\.cnf)|.*\.tfvars(?:\.json)?|.*\.tfstate|rclone\.conf|.*firebase-adminsdk.*\.json|.*\.ovpn|kubeconfig|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account|api[._-]?keys?|(?:access|auth)?[._-]?tokens?|passwords?|private[._-]?keys?)(?:[._-].*)?\.(?:json|ya?ml|toml|ini|txt|env|cfg|conf)|credentials|secrets?",
     re.IGNORECASE,
 )
 
 
+_COPY = re.compile(r"(?:\.(?:bak|old|orig|save|sw[a-p]|backup|tmp|copy|\d{1,3})\d*|\.?~\d*~?|[ _-]copy(?: ?\d+)?|\(\d+\)|#)$", re.IGNORECASE)
+
+
 def may_hold_secrets(path: Path) -> bool:
     """By its name alone, since such a file is not opened. An example such as .env.example is an ordinary page. A private
-    allowlist names private repos, which a finding in it would show."""
-    while path.suffix.lower() in (".bak", ".old", ".orig", ".save", ".swp", ".backup", ".tmp") and path.stem:
-        path = path.with_name(path.stem)  # a copy of a key is a key
-    return path.name.casefold().endswith(".private.json") or path.suffix.lower() in SECRET_SUFFIXES or _SECRET_NAME.fullmatch(path.name) is not None
+    allowlist names private repos, which a finding in it would show. A copy of such a file, as editors make them, is one too."""
+    names = [path.name]
+    while _COPY.search(names[-1]):
+        names.append(_COPY.sub("", names[-1]))
+    for name in [*names, *(name[1:] for name in names if name[:1] in (".", "#"))]:  # .id_rsa.swp and #id_rsa#
+        if name.casefold().endswith(".private.json") or any(name.casefold().endswith(suffix) for suffix in SECRET_SUFFIXES) or _SECRET_NAME.fullmatch(name):
+            return True
+    return False
 
 
-def why_not(root: Path) -> str:
-    """Why this is not to be read, or "" when it may be. Counts for its own name and for the place where it really is."""
-    inside = False  # of a repo, where a link may lead out again
-    place = root.absolute()
-    for part in reversed([place, *place.parents]):
-        if inside and part.is_symlink():
-            return "is reached by a link in a repo, which is not followed"
-        inside = inside or (part / ".git").exists()
-    for one in (place, root.resolve()):
-        if any(part.casefold() in SECRET_DIRS for part in one.parts) or (not one.is_dir() and may_hold_secrets(one)):
-            return "may hold secrets, so it is not opened"
-    return ""
+def admit(root: Path) -> Tuple[Optional[Path], str]:
+    """(where it really is, "") for a file or folder that a person names, or (None, why it is not to be read). The real
+    place is found once and then checked, so nothing can be swapped in between."""
+    place, real = root.absolute(), root.resolve()
+    repo = next((part for part in reversed(place.parents) if (part / ".git").exists()), None)
+    if repo and real != repo.resolve() / place.relative_to(repo):
+        return None, "is reached by a link in a repo, which is not followed"
+    for one in (place, real):
+        if any(part.casefold() in SECRET_DIRS for part in one.parts) or (may_hold_secrets(one) and not one.is_dir()):
+            return None, "may hold secrets, so it is not opened"
+    return real, ""
 
 
 def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Iterator[Path]:
-    """Files under root, each by its real path, without those that may hold secrets. Folders that cannot be listed are added to `unread` as (path, reason)."""
-    why = "is a link, which is not followed" if root.is_symlink() else why_not(root)
-    if why:
+    """Files under root, each by its real path, without those that may hold secrets. Folders that cannot be listed are added
+    to `unread` as (path, reason)."""
+    real, why = (None, "is a link, which is not followed") if root.is_symlink() else admit(root)
+    if real is None:
         if unread is not None:
             unread.append((str(root), why))
         return
-    root = root.resolve()
-    if not root.is_dir():
-        yield root
+    if not real.is_dir():
+        yield real
         return
-    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda exc: unread.append((exc.filename, exc.strerror)) if unread is not None else None):
+    for dirpath, dirnames, filenames in os.walk(real, onerror=lambda exc: unread.append((exc.filename, exc.strerror)) if unread is not None else None):
         dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and d.casefold() not in SECRET_DIRS)
         for name in sorted(filenames):
             p = Path(dirpath) / name

@@ -56,9 +56,16 @@ class SpecTests(ToolTestCase):
         for odd in (two.replace("  --other", "--other"), check.replace("  --json", "--json"), check + "note\n", two.replace("Input options:", "input options:"), two.replace("Input options:", "  Input options:"), two.replace("Input options:\n", "  Input:\n"), two.replace("Input options:\n", "")):
             self.assertEqual(self.generate(changed={("check", "--help"): odd}), (False, "old"), odd)
 
+    def test_help_for_another_command(self):
+        check, pin, top = HELP[("check", "--help")], HELP[("pin", "--help")], HELP[("--help",)]
+        for changed in ({("pin", "--help"): check}, {("check", "--help"): pin}, {("pin", "--help"): pin.replace("mcp-audit pin", "mcp-audit")}, {("pin", "--help"): pin.replace("mcp-audit pin", "other pin")}, {("--help",): top.replace("COMMAND [ARGS]...", "NAME")}):
+            self.assertEqual(self.generate(changed=changed), (False, "old"), changed)
+        done, text = self.generate(changed={("--help",): top.replace("COMMAND [ARGS]...", "TARGET COMMAND [ARGS]...")})
+        self.assertEqual((done, json.loads(text)["root"]["args"]), (True, [{"name": "target", "required": True, "variadic": False}]))
+
     def test_an_argument_named_command(self):
         for usage, args, group in (("COMMAND", ["command"], False), ("COMMAND [ARGS]...", [], True), ("[COMMAND]\n       [ARGS]...", [], True), ("NAME COMMAND\n                  [ARGS]...", ["name"], True), ("[ARGS]...", ["args"], False), ("COMMAND NAME", ["command", "name"], False)):
-            found, is_group = gen_cli_spec.parse_usage_args(f"Usage: mcp-audit pin [OPTIONS] {usage}\n\n  Text.\n")
+            found, is_group = gen_cli_spec.parse_usage_args(f"Usage: mcp-audit pin [OPTIONS] {usage}\n\n  Text.\n", ["pin"])
             self.assertEqual(([one["name"] for one in found], is_group), (args, group), usage)
 
     def test_a_line_out_of_place(self):

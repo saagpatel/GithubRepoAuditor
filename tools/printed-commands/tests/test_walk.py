@@ -8,16 +8,16 @@ import unittest.mock
 from pathlib import Path
 
 from support import ToolTestCase, new_folder
-from walk import SKIP_DIRS, iter_files, read_text, why_not
+from walk import SKIP_DIRS, admit, iter_files, may_hold_secrets, read_text
 
 
 class WalkTests(ToolTestCase):
     def test_files_that_may_hold_secrets_are_never_opened(self):
         root = new_folder()
         secret = (
-            ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "prod.tfvars", "terraform.tfvars.json", "prod.auto.tfvars.json", "a.tfvars.json.bak", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
+            ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "api_key.txt", "access-token.json", "passwords.txt", "x-firebase-adminsdk-1.json", "a.ovpn", "prod.tfvars", "terraform.tfvars.json", "prod.auto.tfvars.json", "a.tfvars.json.bak", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
         )
-        plain = (".env.example", ".env.sample", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md", "README.md.bak", "author.json", "id_card.md")
+        plain = (".env.example", ".env.sample", ".env.dist", "tokens.md", "api-keys.md", "tokenizer.json", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md", "README.md.bak", "author.json", "id_card.md")
         for name in (*secret, *plain):
             (root / name).parent.mkdir(exist_ok=True)
             (root / name).write_text("uvx a")
@@ -50,7 +50,7 @@ class WalkTests(ToolTestCase):
         for path in (repo / "alias/in/a.md", repo / "alias/in", home / "keys/a.md"):
             unread: list = []
             self.assertEqual((list(iter_files(path, SKIP_DIRS, unread)), len(unread)), ([], 1), path)
-        self.assertEqual(why_not(home / "link"), "")  # a repo may be named by a link to it
+        self.assertEqual(admit(home / "link"), (repo, ""))  # a repo may be named by a link to it
         self.assertEqual([p.name for p in iter_files(home / "link/b.md", SKIP_DIRS)], ["b.md"])
         self.assertIsNone(read_text(repo / "alias/in") or read_text(home / "link"))
 
@@ -70,6 +70,41 @@ class WalkTests(ToolTestCase):
         os.mkfifo(root / "a.md")
         self.assertEqual([read_text(p, unread) for p in iter_files(root, SKIP_DIRS)], [None])
         self.assertEqual([why for _, why in unread], ["not a regular file"])
+
+    def test_copies_of_secret_files(self):
+        for name in (".env", ".npmrc", "id_ed25519", "allowlist.private.json", "server.pem", "credentials.json"):
+            for copy in ("{}~", "{}.~1~", "{}.bak", "{}.bak~", "{}.old.bak", "{}.bak2", "{}.orig", ".{}.swp", ".{}.swo", "#{}#", "{}.1", "{} copy", "{} copy 2", "{}.save", "{}-copy", "{}.backup~"):
+                self.assertTrue(may_hold_secrets(Path(copy.format(name))), copy.format(name))
+        for name in ("README.md~", "notes.bak", "#a.md#", "page 2.md", "v1.2", "a~b.md", "~", "#", ".bak", "1"):
+            self.assertFalse(may_hold_secrets(Path(name)), name)
+
+    def test_what_is_swapped_during_the_check(self):
+        """Whenever the swap happens, a path outside is never given, or it is refused by its name."""
+        real = Path.resolve
+        for when in range(1, 5):
+            home = new_folder()
+            (home / "repo/.git").mkdir(parents=True)
+            (home / "out").mkdir()
+            for name in ("out/.env", "out/b.md", "repo/a.md", "plain.md"):
+                (home / name).write_text("x")
+            for start, target in (("repo/a.md", "out/.env"), ("repo/a.md", "out/b.md"), ("plain.md", "out/.env")):
+                place, calls = home / start, []
+
+                def resolve(path, *args, place=place, target=target, calls=calls, when=when, **more):
+                    calls.append(path)
+                    if len(calls) == when:
+                        place.unlink()
+                        place.symlink_to(home / target)
+                    return real(path, *args, **more)
+
+                with unittest.mock.patch.object(Path, "resolve", resolve):
+                    found = list(iter_files(place, SKIP_DIRS))
+                self.assertIn(found, ([], [home / start]), (when, start, target))
+                for one in found:
+                    self.assertIn(read_text(one), (None, "x"))
+                    self.assertTrue(one.is_symlink() is False or read_text(one) is None)
+                place.unlink()
+                place.write_text("x")
 
     def test_what_is_swapped_after_the_check(self):
         """A file or a folder on the way that turns into a link before it is opened."""

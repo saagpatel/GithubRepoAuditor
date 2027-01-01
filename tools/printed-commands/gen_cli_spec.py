@@ -123,12 +123,14 @@ def parse_options(help_text: str) -> Dict[str, dict]:
     return options
 
 
-def parse_usage_args(help_text: str) -> Tuple[List[dict], bool]:
-    """The arguments, and whether commands follow: then the line ends in COMMAND [ARGS]..."""
+def parse_usage_args(help_text: str, path: List[str]) -> Tuple[List[dict], bool]:
+    """The arguments of the command at `path`, and whether commands follow: then the line ends in COMMAND [ARGS]..."""
     usage = re.search(r"^Usage:.*(?:\n[ \t]+\S.*)*", help_text, re.M)
-    _, found, tail = " ".join(usage.group(0).split()).partition("[OPTIONS]") if usage else ("", "", "")
+    command, found, tail = " ".join(usage.group(0).split()).partition("[OPTIONS]") if usage else ("", "", "")
     if not found:
         raise NotUnderstood("a usage line without [OPTIONS]")
+    if command.split() != ["Usage:", "mcp-audit", *path]:
+        raise NotUnderstood(f"help for {command.strip()!r} where {' '.join(path)!r} was asked for")
     words = tail.split()
     is_group = len(words) > 1 and words[-1] == "[ARGS]..." and words[-2] in ("COMMAND", "[COMMAND]")
     args = []
@@ -164,7 +166,10 @@ def build(version: str) -> dict:
 
         paths = command_paths(must(run_mcp_audit(version, tmp, ["--help-all"]), "--help-all"))
         root_help = must(show_help([]), "--help")
-        root = {"options": parse_options(root_help), "commands": {}, "args": []}
+        arguments, is_group = parse_usage_args(root_help, [])
+        if not is_group:
+            raise NotUnderstood("a usage line of mcp-audit without commands")
+        root = {"options": parse_options(root_help), "commands": {}, "args": arguments}
         listed = {path[0] for path in command_paths(root_help)}  # both lists must name the same top commands
         if ["check"] not in paths or not listed or not listed <= {path[0] for path in paths}:
             raise SystemExit(f"error: the help text of mcp-audits {version} was not understood; nothing was written")
@@ -180,7 +185,7 @@ def build(version: str) -> dict:
                 if parent is None:
                     raise NotUnderstood(f"{' '.join(path)} is listed without the command it belongs to")
             parent.setdefault("commands", {})
-            arguments, is_group = parse_usage_args(text)
+            arguments, is_group = parse_usage_args(text, path)
             entry = {"options": parse_options(text), "args": arguments}
             below = {tuple([*path, *sub]) for sub in command_paths(text)}
             if tuple(path) not in PASSTHROUGH and not below <= set(map(tuple, paths)):
