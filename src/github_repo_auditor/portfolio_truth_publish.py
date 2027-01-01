@@ -334,6 +334,7 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
         generated_at=snapshot.generated_at,
         settings=sources.get("settings"),
         scoring=scoring,
+        include_notion=include_notion,
     )
     return json.dumps(registry, indent=2) + "\n"
 

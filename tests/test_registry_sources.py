@@ -319,12 +319,21 @@ def test_settings_that_fail_once_are_not_forgiven_by_a_later_read(
     assert len(calls) == 1, "one read decides; there is no second opinion"
 
 
-@pytest.mark.parametrize("text", ["[]", '{"sources": []}'])
-def test_settings_of_the_wrong_shape(world: World, text: str) -> None:
+def test_settings_of_the_wrong_shape(world: World) -> None:
     world.private_policy()
-    world.settings.write_text(text)
+    world.settings.write_text("[]")
 
     _assert_not_proven(world.publish(), "settings", EVERY)
+
+
+def test_source_locations_of_the_wrong_shape(world: World) -> None:
+    world.private_policy()
+    world.settings.write_text('{"sources": []}')
+
+    registry = world.publish()
+
+    assert registry["warnings"]["partial_counts"] == EVERY
+    assert _states(registry)["memory_dir"] == NOT_READ
 
 
 @pytest.mark.parametrize(
@@ -477,3 +486,51 @@ def test_scoring_pages_without_a_name(
 
     assert _states(registry)["notion_scoring"] == state
     assert any("scoring pages" in line for line in registry["warnings"]["cant_tell"])
+
+
+@pytest.mark.parametrize("sources", [None, [], "nowhere", {"notion_snapshot": 5}])
+def test_an_unusable_location_is_not_replaced_by_the_built_in_one(
+    world: World, sources: object
+) -> None:
+    # A readable list sits at the built-in location, with a page id to bind.
+    world.write_notion([{"title": "Widget", "page_id": "built-in-page"}])
+    world.monkeypatch.setitem(
+        registry_module.DEFAULT_SOURCES, "notion_snapshot", str(world.notion)
+    )
+    world.settings.write_text(json.dumps({"sources": sources}))
+    world.private_policy()
+
+    registry = world.publish()
+
+    assert _states(registry)["notion_snapshot"] == NOT_READ
+    assert "built-in-page" not in json.dumps(registry)
+    assert set(NOTION) <= set(registry["warnings"]["partial_counts"])
+
+
+def test_an_unusable_scoring_location_queries_nothing(world: World) -> None:
+    from github_repo_auditor import notion_client
+
+    query = Mock()
+    world.monkeypatch.setitem(
+        registry_module.DEFAULT_SOURCES, "scoring_data_source_id", "built-in"
+    )
+    world.monkeypatch.setattr(notion_client, "get_notion_token", lambda: "fixture")
+    world.monkeypatch.setattr(notion_client, "query_notion_collection", query)
+    configured = json.loads(world.settings.read_text())
+    configured["sources"]["scoring_data_source_id"] = 5
+    world.settings.write_text(json.dumps(configured))
+
+    registry = world.publish()
+
+    assert _states(registry)["notion_scoring"] == NOT_READ
+    query.assert_not_called()
+
+
+def test_malformed_locations_leave_a_read_policy_whole(world: World) -> None:
+    configured = {"sources": [], "supplementary": [{"canonical_key": "supp:made-up"}]}
+    world.settings.write_text(json.dumps(configured))
+
+    registry = world.publish()
+
+    assert registry["entry_count"] == 1
+    assert "entry_count" not in registry["warnings"]["partial_counts"]

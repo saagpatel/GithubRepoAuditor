@@ -28,7 +28,7 @@ import logging
 import os
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -65,6 +65,15 @@ _FEEDS: dict[str, tuple[str, ...]] = {
     "notion_snapshot": _NOTION_COUNTS,
     # Fills a field of each entry, not a bucket.
     "notion_scoring": (),
+}
+
+
+# The settings key of each source whose location the file can name.
+_LOCATED = {
+    "bridge_db": "bridge_db",
+    "memory_dir": "memory_dir",
+    "notion_snapshot": "notion_snapshot",
+    "scoring_data_source_id": "notion_scoring",
 }
 
 
@@ -269,16 +278,20 @@ def _read_settings(config_path: Path | None) -> SourceRead:
     except (ValueError, RecursionError) as exc:
         return not_read("not valid JSON", exc)
     if not isinstance(data, dict):
-        return not_read(
-            "not a settings object", ValueError("Settings are not a JSON object.")
+        return replace(
+            not_read(
+                "not a settings object", ValueError("Settings are not a JSON object.")
+            ),
+            unusable=tuple(_LOCATED),
         )
     sources = data.get("sources", {})
     if not isinstance(sources, dict):
-        return SourceRead(IN_PART, data, config_path, "source locations unusable")
+        # The policy in the file still holds; none of its locations do.
+        return SourceRead(COMPLETE, data, config_path, unusable=tuple(_LOCATED))
     unusable = tuple(
         name
-        for name, value in sources.items()
-        if value is not None and not _usable_location(value)
+        for name in _LOCATED
+        if sources.get(name) is not None and not _usable_location(sources[name])
     )
     return SourceRead(COMPLETE, data, config_path, unusable=unusable)
 
@@ -369,7 +382,9 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
     Returns a dict with ``bridge_db``/``notion_snapshot``/``memory_dir`` as
     expanded ``Path`` objects and ``scoring_data_source_id`` as a string.
     ``bridge_db`` is ``None`` unless the config names one. ``settings`` is how
-    the config file was read, for the registry to report.
+    the config file was read, for the registry to report. A location that is
+    written down but unusable is ``None``: the built-in one is a different place,
+    and reading it would bind pages nobody pointed at.
     """
     settings = _read_settings(config_path)
     sources = dict(DEFAULT_SOURCES)
@@ -378,11 +393,17 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
         sources.update(
             {k: v for k, v in configured.items() if v and _usable_location(v)}
         )
-    bridge_db = sources.get("bridge_db")
+    for name in settings.unusable:
+        sources.pop(name, None)
+
+    def location(name: str) -> Path | None:
+        value = sources.get(name)
+        return Path(value).expanduser() if value else None
+
     return {
-        "bridge_db": Path(bridge_db).expanduser() if bridge_db else None,
-        "notion_snapshot": Path(sources["notion_snapshot"]).expanduser(),
-        "memory_dir": Path(sources["memory_dir"]).expanduser(),
+        "bridge_db": location("bridge_db"),
+        "notion_snapshot": location("notion_snapshot"),
+        "memory_dir": location("memory_dir"),
         "scoring_data_source_id": sources.get("scoring_data_source_id"),
         "settings": settings,
     }
@@ -825,6 +846,7 @@ def _build_registry(
     generated_at,
     settings=None,
     scoring=None,
+    include_notion=False,
 ):
     # The publisher hands in the read its source locations came from, so there is
     # never a second opinion about the settings file.
@@ -1061,7 +1083,7 @@ def _build_registry(
             bridge_orphans.append(name)
 
     for name in settings.unusable:
-        _mark_unusable(reads, name, overrides_config_path)
+        _mark_unusable(reads, name, overrides_config_path, include_notion)
     coverage = _coverage(reads, public_policy=selected is None, now=generated_at)
 
     return {
@@ -1110,30 +1132,19 @@ def _build_registry(
     }
 
 
-# The settings key of each source whose location the file can name.
-_LOCATED = {
-    "bridge_db": "bridge_db",
-    "memory_dir": "memory_dir",
-    "notion_snapshot": "notion_snapshot",
-    "scoring_data_source_id": "notion_scoring",
-}
-
-
 def _mark_unusable(
-    reads: dict[str, SourceRead], key: str, settings_path: Path | None
+    reads: dict[str, SourceRead],
+    key: str,
+    settings_path: Path | None,
+    include_notion: bool,
 ) -> None:
-    """A source named in the settings by something unusable was not read as meant."""
-    source = _LOCATED.get(key)
-    if source is None:
-        return
-    state = reads[source].state
-    # Notion that was not wanted stays not wanted. A store is only read when named.
-    if state == NOT_ASKED and source != "bridge_db":
+    """A source named in the settings by something unusable was not read."""
+    source = _LOCATED[key]
+    # Notion that was not wanted stays not wanted.
+    if source.startswith("notion_") and not include_notion:
         return
     reads[source] = SourceRead(
-        IN_PART if state in (COMPLETE, IN_PART) else NOT_READ,
-        path=settings_path,
-        reason=f"{key} there cannot be used",
+        NOT_READ, path=settings_path, reason=f"{key} there cannot be used"
     )
 
 
