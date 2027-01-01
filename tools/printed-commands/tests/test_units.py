@@ -134,11 +134,37 @@ class ProbeTests(ToolTestCase):
         self.assertEqual(found("a.yml", "entrypoint: uvx\ncommand: '\"foo\" [a] #b c.'"), [(1, ["uvx", "foo", "[a]", "#b", "c."])])
         for text, line in (('FROM a\nENTRYPOINT ["uvx"]\nCMD ["foo", \\\n  "x"]', 2), ('CMD [ \\\n "foo", "x"]\nENTRYPOINT ["uvx" \\\n ]', 3)):
             self.assertIn((line, ["uvx", "foo", "x"]), found("Dockerfile", text))
+        for block in (">-\n  --from foo==9.0\n  x", "|\n  --from foo==9.0\n\n  x\n", "&a >\n  --from\n  foo==9.0 x", "--from foo==9.0 x"):
+            self.assertEqual(found("a.yml", f"entrypoint: uvx\ncommand: {block}\nz: 1"), [(1, ["uvx", "--from", "foo==9.0", "x"])], block)
+        self.assertEqual(found("a.yml", "entrypoint: uvx foo\ncommand: {a: b}"), [(1, "entrypoint: uvx foo")])
+        for last in ('CMD echo done', 'ENTRYPOINT ["x"]', "ENTRYPOINT x"):
+            self.assertNotIn(["uvx", "foo"], [w for _, w in found("Dockerfile", f'ENTRYPOINT ["uvx"]\nCMD ["foo"]\n{last}')], last)
         for table in ('[servers."@scope/other"]', "[servers.'a/b']", '[[servers."a\\"]b"]]', "[servers.two]"):
             self.assertEqual([w for _, w in found("a.toml", f'[servers.one]\ncommand = "uvx"\n{table}\nargs = ["foo"]') if "foo" in w], [], table)
         cell = json.dumps({"cells": [{"cell_type": "code", "source": ["!uvx ", "foo", "==9.0\n", "\n", "!pip ", "install x"]}]}, indent=1)
         at = {n: next(i for i, ln in enumerate(cell.split("\n"), 1) if n in ln) for n in ("uvx", "pip")}
         self.assertEqual(found("a.ipynb", cell), [(at["uvx"], "uvx foo==9.0"), (at["pip"], "pip install x")])
+
+    def test_keys_named_inside_a_text(self):
+        for text in (
+            """{"command":"uvx","description":"args: ['ccq']","args":["foo"]}""", """{"command":"uvx","d":"command: npx, x","args":["foo"]}""", """{"args":["foo"],"d":"command: npx, x","command":"uvx"}""",
+            """{"d":"set command: npx, first","command":"uvx","args":["foo"]}""",
+        ):
+            for path in ("a.json", "a.js"):
+                self.assertEqual([u.words for u in extract_units(path, text) if u.words], [["uvx", "foo"]], text)
+        self.assertEqual([u.words for u in extract_units("a.js", """x = "{command: 'uvx', args: ['foo']}" """) if u.words], [["uvx", "foo"]])
+
+    def test_a_line_break_written_as_an_entity(self):
+        text = 'line&#10;break\n\n{"command":"uvx","args":["foo"]}'
+        for path in ("a.html", "a.md"):
+            self.assertEqual([(u.line, u.text) for u in extract_units(path, "<pre>uvx a&#10;uvx b\nuvx c</pre>")], [(1, "uvx a"), (1, "uvx b"), (2, "uvx c")])
+        for more in ("", "\n\nend"):
+            self.assertEqual([(u.line, u.words) for u in extract_units("a.md", text + more) if u.words], [(3, ["uvx", "foo"])])
+
+    def test_a_quote_mark_inside_a_fence_is_code(self):
+        for text in ("```sh\nuvx foo \\\n> log.txt\n```", "> ```sh\n> uvx foo \\\n> > log.txt\n> ```"):
+            self.assertEqual([" ".join(u.text.split()) for u in extract_units("a.md", text)], ["uvx foo > log.txt"])
+        self.assertEqual([(u.text, u.floor) for u in extract_units("a.md", "> > ```\n> > uvx a\n> uvx b\nuvx c")], [("uvx a", 2), ("uvx b", 1), ("uvx c", 1)])
 
     def test_table_headers_and_documents_end_an_entry(self):
         self.assert_found("a.toml", '[a]\ncommand = "uvx"\n[c] # other\nargs = ["checkseal==9.0"]')

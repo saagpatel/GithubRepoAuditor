@@ -85,8 +85,8 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                     stop_after = True
                     break
                 depth -= 1
-            elif ch == "\\" and j + 1 < n and s[j + 1] == " ":
-                buf.append(" ")
+            elif ch == "\\" and j + 1 < n and s[j + 1] in " <>&|;()#$*!":  # escaped, so it is a letter like any other
+                buf.append(s[j + 1])
                 j += 2
                 continue
             buf.append(ch)

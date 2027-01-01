@@ -65,7 +65,7 @@ _COMMENT = r"(?<=[\s,\[])(?:\#|//)[^\n]*+"
 # The inside of [ ... ]: a bracket in a string or comment does not count. No nesting, and never endless.
 _LIST_BODY = rf"(?:{_STR}|{_COMMENT}|[^\[\]\"']){{0,4000}}+"
 _KEY = re.compile(
-    rf"""(?<![\w.-])["']?(?:command["']?\s*[:=]\s*(?:\[(?P<cmds>{_LIST_BODY})\]|(?P<cmd>{_STR}|[\w./@-]++(?=[ \t]*(?:[,}}\n]|$|\#|//))))|args["']?\s*[:=]\s*\[(?P<args>{_LIST_BODY})\])"""
+    rf"""(?<![\w.-])(?P<q>["']?)(?:command(?P=q)\s*[:=]\s*(?:\[(?P<cmds>{_LIST_BODY})\]|(?P<cmd>{_STR}|[\w./@-]++(?=[ \t]*(?:[,}}\n]|$|\#|//))))|args(?P=q)\s*[:=]\s*\[(?P<args>{_LIST_BODY})\])"""
 )
 # What the walk from one key to its partner steps over: strings, comments, brackets, and where an entry ends.
 _STEP = re.compile(
@@ -157,11 +157,15 @@ def is_shell(words: Sequence[str]) -> bool:
 
 def _object_pairs(text: str, plain: bool, json_text: bool, used: set) -> Iterator[Tuple[int, List[str]]]:
     """(position, words) of each object that holds `command` and `args`. `used` collects where its lists start."""
+    strings = [m.span() for m in _STRING_RE.finditer(text)]
     for first in _KEY.finditer(text):
         is_args = first.group("args") is not None
         second = _partner(text, first.end(), not is_args)
         if second is None or (not json_text and (_commented(text, first) or _commented(text, second) or _leaves_mapping(text, first, second))):
             continue
+        around = strings[bisect.bisect_left(strings, first.span()) - 1] if strings else (0, 0)
+        if around[0] < first.start() < around[1] <= second.start():
+            continue  # a word inside a text, not a key
         cmd, args = (second, first) if is_args else (first, second)
         if cmd.group("cmds") is not None:
             words = read_list(cmd.group("cmds"), plain)
@@ -207,12 +211,22 @@ def _scalar(value: str) -> Optional[str]:
     return value if value and value[0] not in "#[]{},&*|>!%@`" and value[-1] != "," else None
 
 
+def _yaml_end(lines: List[str], at: int, col: int) -> int:
+    """The line after the value of the key on line `at`."""
+    end = at + 1
+    while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > col):
+        end += 1
+    return end
+
+
 def _yaml_value(lines: List[str], at: int, col: int) -> Optional[List[str]]:
     """The words of the key on line `at`: a scalar, [a, b] (also over several lines), or one item per line."""
     value = _YAML_MARK.sub("", (_YAML_KEY.match(lines[at]).group("value") or "").strip())
     if value.startswith("["):
         m = re.match(rf"\[({_LIST_BODY})\]", "\n".join([value, *lines[at + 1 : at + 60]]))
         return read_list(m.group(1), True) if m else None
+    if re.match(r"[|>][-+\d]*(?:\s|$)", value):
+        return [" ".join(ln.strip() for ln in lines[at + 1 : _yaml_end(lines, at, col)])]
     if value and not value.startswith("#"):
         one = _scalar(value)
         return None if one is None else [one]
@@ -276,15 +290,14 @@ def _yaml_pairs(text: str, used: set, spent: set) -> Iterator[Tuple[int, List[st
         args = _yaml_value(lines, found, col) if found is not None else None
         texts: list = []
         if m.group("key") == "entrypoint":  # here a plain text is split into words, as a shell does
-            texts = [k for k in (at, found) if k is not None and re.match(r"[^\s\[#&!*|>]", _YAML_KEY.match(lines[k]).group("value") or "")]
+            texts = [k for k in (at, found) if k is not None and re.match(r"[^\[#*]", _YAML_MARK.sub("", _YAML_KEY.match(lines[k]).group("value") or ""))]
             if found is None and texts:
                 continue
             if args is not None:
-                words = split_words(words[0]) if at in texts else words
-                args = split_words(args[0]) if found in texts else args
+                words = split_words(" ".join(words)) if at in texts else words
+                args = split_words(" ".join(args)) if found in texts else args
         if is_shell([*words, *(args or [])]) or not (words or args):
             continue  # the text after -c is read where it stands
-        spent.update(k + 1 for k in texts)
         if args is None and (len(words) < 2 or found is not None):
             continue  # one word without arguments, or arguments that cannot be read
         if args and len(words) == 1 and re.search(r"\s", words[0]):
@@ -294,6 +307,8 @@ def _yaml_pairs(text: str, used: set, spent: set) -> Iterator[Tuple[int, List[st
             used.add(starts[k] + bracket if bracket >= 0 else -1)
         if found is not None:
             taken.add(found)
+        for k in texts:
+            spent.update(range(k + 1, _yaml_end(lines, k, col) + 1))
         first = at if found is None else min(at, found)
         out[at] = (starts[first] + len(_YAML_KEY.match(lines[first]).group("lead")), words + (args or []))
     yield from (pair for at, pair in out.items() if at not in taken)
@@ -459,9 +474,9 @@ def docker_lists(lines: Sequence[Line]) -> List[Line]:
     out = list(lines)
     seen: dict = {}
     for i, ln in enumerate([*lines, Line(0, "FROM")]):
-        m = re.match(r"\s*(FROM|ENTRYPOINT|CMD)\b\s*(\[.*\])?\s*$", ln.text, re.I) or re.match(r"\s*(FROM)\s", ln.text, re.I)
-        if m and m.group(1).upper() != "FROM":
-            seen[m.group(1).upper()] = (i, read_list(m.group(2)[1:-1], False) if m.group(2) else None)
+        m = re.match(r"\s*(FROM|ENTRYPOINT|CMD)(?:\s+(\[.*\]\s*$)?|$)", ln.text, re.I)
+        if m and m.group(1).upper() != "FROM":  # the last one counts, also when it is a plain text
+            seen[m.group(1).upper()] = (i, read_list(m.group(2).strip()[1:-1], False) if m.group(2) else None)
         elif m:
             (at, first), (k, rest) = seen.get("ENTRYPOINT", (0, None)), seen.get("CMD", (0, None))
             if first and rest and not is_shell(first):
@@ -533,13 +548,15 @@ _QUOTE = re.compile(r"^ {0,3}(?:>[ \t]?)+")
 def fenced(lines: Sequence[str], floor: int = 1, markdown: bool = False) -> Iterator[Tuple[str, int]]:
     """(text, floor) of each line: 2 inside a fenced block. In Markdown the > marks of a quote are removed."""
     mark = ""
-    in_quote = False
+    depth = 0  # of the quote the fence stands in; a further > belongs to the code
     for ln in lines:
-        quote = _QUOTE.match(ln) if markdown else None
+        quote = (re.match(rf" {{0,3}}(?:>[ \t]?){{{depth}}}", ln) if mark and depth else None if mark else _QUOTE.match(ln)) if markdown else None
+        if mark and depth and not quote:
+            mark = ""  # the quote ended, and its fence with it
+            quote = _QUOTE.match(ln)
+        marks = ln[: quote.end()].count(">") if quote else 0
         if quote:
             ln = ln[quote.end() :]
-        if mark and in_quote and not quote:
-            mark = ""  # the quote ended, and its fence with it
         if mark:
             closing = ln.strip()
             if len(closing) >= len(mark) and set(closing) == {mark[0]}:
@@ -550,7 +567,7 @@ def fenced(lines: Sequence[str], floor: int = 1, markdown: bool = False) -> Iter
             continue
         m = _FENCE.match(ln, _LIST_MARKS.match(ln).end())
         if m and not (m.group("mark")[0] == "`" and "`" in m.group("info")):
-            mark, in_quote = m.group("mark"), quote is not None
+            mark, depth = m.group("mark"), marks
         yield ln, floor
 
 
@@ -647,6 +664,9 @@ class _Page(HTMLParser):
             self.add(piece, no + i)
 
 
+_BREAK = re.compile(r"&(?:#0*1[03]|#x0*[ad]|NewLine);", re.I)  # a line break that is not one in the file
+
+
 def html_lines(text: str) -> Tuple[List[Line], List[Line]]:
     """(what the page shows, its script lines)."""
     front: List[Line] = []
@@ -655,7 +675,7 @@ def html_lines(text: str) -> Tuple[List[Line], List[Line]]:
         front = [Line(i, ln) for i, ln in enumerate(m.group(0).split("\n"), start=1)]
         text = "\n" * m.group(0).count("\n") + text[m.end() :]
     page = _Page()
-    page.feed(text)
+    page.feed(_BREAK.sub("<br>", text))
     page.close()
     page.end_code()
     page.flush()
@@ -694,7 +714,7 @@ def markdown_lines(text: str) -> List[Line]:
                 pre = not tag.group("end")
                 here = True
             if here:
-                shown = re.split(r"<br(?:\s[^<>]*)?/?>", ln, flags=re.I)
+                shown = re.split(r"<br(?:\s[^<>]*)?/?>", _BREAK.sub("<br>", ln), flags=re.I)
                 out.extend(Line(no, html.unescape(re.sub(r"</?[A-Za-z][^<>]*>", "", part)).replace(_HIDDEN, "<"), 2) for part in shown)
                 continue
             ln = _CODE_TAG.sub("`", re.sub(r"(?<=</code>)(?=<code)", " ", ln, flags=re.I))
@@ -738,6 +758,7 @@ def _json_units(text: str) -> Iterator[Unit]:
 
 def _units(lines: List[Line], joined: List[Line], plain: bool = False) -> List[Unit]:
     """The joined lines that may hold a command, and the commands that the lines give as lists."""
+    lines, joined = ([ln._replace(text=ln.text.replace("\n", " ")) if "\n" in ln.text else ln for ln in part] for part in (lines, joined))  # from &#10;
     shown = "\n".join(ln.text for ln in lines)
     spent: set = set()
     given = [Unit(lines[unit.line - 1].no, unit.text, unit.floor, unit.words) for unit in args_array_units(shown, line_starts(shown), plain, spent=spent)]
