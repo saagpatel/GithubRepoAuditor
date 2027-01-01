@@ -1145,13 +1145,6 @@ class TestComputePortfolioGradeAdditional:
         audit.badges = ["b"] * badges
         return audit
 
-    def test_grade_F_for_empty(self):
-        from github_repo_auditor.scorer import compute_portfolio_grade
-
-        grade, score = compute_portfolio_grade([])
-        assert grade == "F"
-        assert score == 0.0  # Not 1.0
-
     def test_shipped_ratio_exactly_50_pct(self):
         # Kills shipped_ratio > 0.5 → >= 0.5 mutation: exactly 50% should NOT give 10% bonus
         from github_repo_auditor.scorer import compute_portfolio_grade

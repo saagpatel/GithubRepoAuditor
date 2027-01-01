@@ -318,6 +318,7 @@ class TestSearchRanking:
     def test_search_returns_search_result_objects(self, tmp_path: Path) -> None:
         idx = self._build_index_with_repos(tmp_path)
         results = idx.search("python machine learning", k=5)
+        assert results
         for r in results:
             assert isinstance(r, SearchResult)
             assert isinstance(r.repo_name, str)

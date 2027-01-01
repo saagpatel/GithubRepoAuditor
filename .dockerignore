@@ -15,3 +15,5 @@ docs
 web
 node_modules
 *.md
+audit-config.yaml
+config/portfolio-catalog.local.yaml

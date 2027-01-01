@@ -21,8 +21,9 @@ make check
 The `serve` extra is needed by web-route tests. `semantic` adds heavyweight ML
 and SQLite vector dependencies and remains opt-in for routine local checks.
 `make setup` provisions `dev,serve,config,build` and the frozen frontend dependencies.
-Use the pins in `.python-version`, `web/.node-version`, and `web/package.json`;
-uv is pinned by `[tool.uv] required-version`. `make install-dev` provisions the
+Use the pins in `.python-version`, `web/.node-version`, and `web/package.json`,
+and uv 0.13.9 or newer. `[tool.uv] required-version` sets only the lowest accepted
+version; CI runs exactly 0.13.9. `make install-dev` provisions the
 Python extras only. `requirements.txt` is a compatibility mirror of the runtime
 requirements, not the reproducible development environment; keep its declared
 ranges aligned with `pyproject.toml`. Existing packaging tests check coverage,
