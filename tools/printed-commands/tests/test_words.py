@@ -1,0 +1,41 @@
+"""Words: where a command ends, and which words are filled in later."""
+from __future__ import annotations
+
+import unittest
+
+from support import ToolTestCase
+from words import is_placeholder, split_words, strip_trailing_punct, tokenize
+
+
+class WordTests(ToolTestCase):
+    def test_a_command_ends_at_an_operator_comment_or_sentence(self):
+        self.assertEqual(tokenize("uvx foo --bar && echo hi")[0], ["uvx", "foo", "--bar"])
+        self.assertEqual(tokenize("pip install foo  # why")[0], ["pip", "install", "foo"])
+        self.assertEqual(tokenize("run pip install foo, then rest")[0][-1], "foo")
+        self.assertEqual(tokenize('x "two words" y')[0], ["x", "two words", "y"])
+
+    def test_placeholders(self):
+        for word in ("$CFG", "<PATH>", "${HOME}", "REPORT", "{{x}}", "..."):
+            self.assertTrue(is_placeholder(word), word)
+        for word in ("check", "./mcp.json", "mcp-audits", "<0.2.0"):
+            self.assertFalse(is_placeholder(word), word)
+
+    def test_quotes_and_marks(self):
+        for text, want in (
+            ("a '' b", ["a", "", "b"]), ('a "C:\\new" b', ["a", "C:\\new", "b"]), ('a "x \\"y\\"" b', ["a", 'x "y"', "b"]), ("foo==4.2.0. Then b", ["foo==4.2.0"]), ('a "x." b', ["a", "x.", "b"]),
+            ("a b\\<4 c\\&d e", ["a", "b<4", "c&d", "e"]), ("a C:\\x\\y b", ["a", "C:\\x\\y", "b"]), ('a b">=9.0" c', ["a", "b>=9.0", "c"]), ("a @x/y@'1.2' c", ["a", "@x/y@1.2", "c"]), ('a b" c "d"', ["a", "b"]), ('a b"+"c', ["a", "b"]), ('a b"]', ["a", "b"]), ("a 'it'\\''s b' c", ["a", "it's b", "c"]), ("a }", ["a"]), ("a */", ["a"]), ("a ..", ["a", ".."]), ("a 2>x", ["a"]), ("a <NAME> b", ["a", "<NAME>", "b"]), ("a (b)", ["a"]), ("a `", ["a"]),
+        ):
+            with self.subTest(text):
+                self.assertEqual(tokenize(text)[0], want)
+        for word, want in (("foo.", "foo"), ("foo**", "foo"), ("foo*", "foo"), ("==1.*", "==1.*"), ("..", ".."), ("foo”", "foo")):
+            self.assertEqual(strip_trailing_punct(word), want)
+
+    def test_split_words(self):
+        for text, want in (
+            ("@a/b@1.0 x", ["@a/b@1.0", "x"]), ('"a b" c.', ["a b", "c."]), ("a 'b c'd \\'e\\' ''", ["a", "b cd", "'e'", ""]), ('a="x \\"y\\"" [z] #1', ['a=x "y"', "[z]", "#1"]), ("", []), ("  ", []),
+        ):
+            self.assertEqual(split_words(text), want)
+
+
+if __name__ == "__main__":
+    unittest.main()
