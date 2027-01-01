@@ -1247,3 +1247,64 @@ def test_an_empty_username_stops_planning_before_any_provider_or_ledger_use(
     ledger.assert_not_called()
     assert "needs a GitHub username" in printed.call_args.args[0]
     assert [p.name for p in tmp_path.iterdir()] == ["portfolio-truth-latest.json"]
+
+
+@pytest.mark.parametrize("key", ["repos", "results"])
+@pytest.mark.parametrize(
+    "foreign",
+    [
+        {"repo_name": "shared", "repo_full_name": "beta/shared"},
+        {"repo_name": "shared", "fullName": "beta/shared"},
+        {"repo_name": "shared", "nameWithOwner": "beta/shared"},
+        {"repo_name": "shared", "name_with_owner": "beta/shared"},
+        {"repo_name": "shared", "owner": "beta"},
+        {"repo_name": "shared", "owner": {"login": "beta"}},
+        {"repo_name": "shared", "owner_login": "Beta"},
+        {"repo_name": "shared", "html_url": "https://github.com/beta/shared"},
+        {"repo_name": "shared", "metadata": {"full_name": "beta/shared"}},
+        {"repo_name": "beta/shared"},
+        {
+            "repo_name": "shared",
+            "full_name": "alpha/shared",
+            "repo_full_name": "beta/x",
+        },
+    ],
+)
+def test_a_flat_row_that_names_another_owner_in_any_field_is_dropped(key, foreign):
+    from github_repo_auditor.plan_campaign import candidates_from_truth
+
+    own = {"repo_name": "shared", "repo_full_name": "alpha/shared"}
+    short = {"repo_name": "plain"}
+    kept = candidates_from_truth({key: [foreign, own, short]}, owner="alpha")
+    assert kept == [own, short]
+
+
+def test_a_zero_readme_and_an_unrecorded_license_are_unknown_not_false(tmp_path):
+    from github_repo_auditor.plan_campaign import (
+        _build_action_prompt,
+        candidates_from_truth,
+    )
+
+    project = TestPlanCampaignReadsSnapshotProjects._project("a", "someuser/a")
+    project["derived"].update(readme_char_count=0, has_license=False)
+    del project["derived"]["archived"]
+    (candidate,) = candidates_from_truth({"projects": [project]}, owner="someuser")
+    assert "has_readme" not in candidate
+    assert "has_license" not in candidate
+    assert "lifecycle_archived" not in candidate
+    prompt = _build_action_prompt(candidate, goal="g")
+    assert "Has README: unknown" in prompt
+    assert "Has license: unknown" in prompt
+    assert "Portfolio lifecycle archived" not in prompt
+
+
+def test_observed_readme_and_license_values_are_kept():
+    from github_repo_auditor.plan_campaign import _build_action_prompt
+
+    assert "Has README: False" in _build_action_prompt(
+        {"repo_name": "a", "has_readme": False}, goal="g"
+    )
+    prompt = _build_action_prompt(
+        {"repo_name": "a", "has_readme": True, "has_license": True}, goal="g"
+    )
+    assert "Has README: True" in prompt and "Has license: True" in prompt

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,6 +78,42 @@ class CampaignPlanPacket:
 # ---------------------------------------------------------------------------
 
 
+_IDENTITY_KEYS = (
+    "full_name",
+    "repo_full_name",
+    "fullName",
+    "nameWithOwner",
+    "name_with_owner",
+    "repo_name",
+    "name",
+)
+_URL_KEYS = ("html_url", "url", "clone_url")
+_GITHUB_URL_OWNER = re.compile(r"github\.com[/:]([^/\s]+)/")
+
+
+def _row_owners(row: dict) -> set[str]:
+    """Every owner a flat row names, whichever field carries it."""
+    owners: set[str] = set()
+    for source in (row, row.get("metadata")):
+        if not isinstance(source, dict):
+            continue
+        for key in _IDENTITY_KEYS:
+            value = source.get(key)
+            if isinstance(value, str) and "/" in value:
+                owners.add(value.strip().split("/", 1)[0].casefold())
+        named = source.get("owner")
+        if isinstance(named, dict):
+            named = named.get("login")
+        for value in (named, source.get("owner_login")):
+            if isinstance(value, str) and value.strip():
+                owners.add(value.strip().casefold())
+        for key in _URL_KEYS:
+            match = _GITHUB_URL_OWNER.search(str(source.get(key) or ""))
+            if match:
+                owners.add(match.group(1).casefold())
+    return owners
+
+
 def candidates_from_truth(truth: dict, *, owner: str | None = None) -> list[dict]:
     """Return campaign candidates from a portfolio truth snapshot.
 
@@ -93,12 +130,13 @@ def candidates_from_truth(truth: dict, *, owner: str | None = None) -> list[dict
     if flat is not None:
         rows = list(flat)
         if owner:
-            # Rows that name their owner must match it; short-name rows stay.
+            # A row that names an owner, in any field, must name only this one.
+            # Rows that name none are short-name rows and stay.
+            wanted = owner.casefold()
             rows = [
                 row
                 for row in rows
-                if "/" not in str(row.get("full_name") or "")
-                or str(row["full_name"]).split("/", 1)[0].casefold() == owner.casefold()
+                if isinstance(row, dict) and _row_owners(row) <= {wanted}
             ]
         return rows
     candidates: list[dict] = []
@@ -122,10 +160,20 @@ def candidates_from_truth(truth: dict, *, owner: str | None = None) -> list[dict
                 "portfolio_purpose": (project.get("declared") or {}).get("purpose")
                 or "",
                 "stack": [str(item) for item in stack],
-                "has_readme": int(derived.get("readme_char_count") or 0) > 0,
-                "has_license": bool(derived.get("has_license")),
-                "lifecycle_archived": bool(derived.get("archived")),
             }
+            # Only an observed positive is passed on: a zero count or a false flag
+            # cannot tell a missing file from an unrecorded one.
+            | (
+                {"has_readme": True}
+                if int(derived.get("readme_char_count") or 0) > 0
+                else {}
+            )
+            | ({"has_license": True} if derived.get("has_license") is True else {})
+            | (
+                {"lifecycle_archived": bool(derived["archived"])}
+                if "archived" in derived
+                else {}
+            )
         )
     return candidates
 
@@ -243,8 +291,10 @@ def _build_action_prompt(repo: dict, *, goal: str) -> str:
         topics_str = ", ".join(str(t) for t in topics) if topics else "none"
     else:
         topics_str = str(topics)
-    has_readme = bool(repo.get("has_readme") or repo.get("readme_exists"))
-    has_license = bool(repo.get("has_license") or repo.get("license"))
+    readme = _first_present(repo, "has_readme", "readme_exists")
+    license_ = _first_present(repo, "has_license", "license")
+    has_readme = "unknown" if readme is None else str(bool(readme))
+    has_license = "unknown" if license_ is None else str(bool(license_))
     stars = _first_present(repo, "stars", "stargazers_count")
     try:
         stars_str = "unknown" if stars is None else str(int(stars))
