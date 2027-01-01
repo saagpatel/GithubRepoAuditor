@@ -131,7 +131,9 @@ class ObjectTests(ToolTestCase):
     def test_plain_words_of_yaml(self):
         for text, want in (
             ("{command: uvx, args: [hello\n  world]}", ["uvx", "hello world"]), ("{command: uvx, args: [hello\n\n  world]}", ["uvx", "hello\nworld"]), ("{command: uvx, args: [a\n\n \n  b\n  c]}", ["uvx", "a\n\nb c"]),
-            ("{entrypoint: uvx, command: None}", ["uvx", "None"]), ("{entrypoint: uvx, command: undefined}", ["uvx", "undefined"]), ("{entrypoint: [uvx, foo], command: null}", ["uvx", "foo"]), ("{entrypoint: [uvx, foo], command: ~}", ["uvx", "foo"]), ("{command: uvx, args: [foo, null]}", None), ("{command: !t uvx, args: &a [!!str foo]}", ["uvx", "foo"]), ("{command: uvx, args: [foo\n !t ]}", None), ("{command: uvx, args: [foo\n !t bar]}", None),
+            ("{entrypoint: uvx, command: None}", ["uvx", "None"]), ("{entrypoint: uvx, command: undefined}", ["uvx", "undefined"]), ("{entrypoint: [uvx, foo], command: null}", ["uvx", "foo"]), ("{entrypoint: [uvx, foo], command: ~}", ["uvx", "foo"]), ("{command: uvx, args: [foo, null]}", None), ("{command: !t uvx, args: &a [!!str foo]}", ["uvx", "foo"]), ("{command: uvx, args: [foo\n !t ]}", ["uvx", "foo !t"]), ("{command: uvx, args: [foo\n !t bar]}", ["uvx", "foo !t bar"]),
+            ("{command: uvx, args: [foo\n \"a\" b]}", ["uvx", 'foo "a" b']), ("{command: uvx, args: [foo\n 'a'\n &b\n *c]}", ["uvx", "foo 'a' &b *c"]), ("{command: uvx, args: [foo\n # no\n , b]}", ["uvx", "foo", "b"]), ("{command: uvx, args: [foo\r\n  b]}", ["uvx", "foo b"]),
+            ("{command: uvx, args: [!!str null]}", ["uvx", "null"]), ("{command: uvx, args: [! ~, &a !!str null]}", ["uvx", "~", "null"]), ("{command: uvx, args: [!!null null]}", None), ("{command: uvx, args: [a, !!str ]}", ["uvx", "a", ""]), ("{command: uvx, args: [a, !x , b]}", None),
         ):
             finds = Finds(lambda *_: None)
             read_flow(text, 0, finds, 0, lambda _: True)
@@ -161,6 +163,12 @@ class ObjectTests(ToolTestCase):
         ):
             self.assertEqual(unquote(raw, "yaml"), want, raw)
 
+    def test_the_time_to_read_yaml(self):
+        for text in ("[uvx, a" + "\n  !b" * 60_000 + "]", "[uvx, " + "!b " * 60_000 + "c]", '["a"' + " !b" * 60_000 + "]", "[a" + " " * 200_000 + "#", "[a" + "\n" * 200_000 + "#", "[a" + " \n b" * 60_000, "[" + "a: " * 60_000, "[a" + " :" * 60_000, "[!<" * 60_000):
+            start = time.process_time()
+            read_flow(text, 0, Finds(lambda *_: None), 0, lambda _: True)
+            self.assertLess(time.process_time() - start, 3, text[:12])
+
     def test_the_time_to_fold_a_text(self):
         for text in (" " * 300_000 + "a\n b", "a\n" + " " * 300_000 + "b", "a\n" * 100_000, " \n" * 100_000, "\\\n " * 100_000, "a \t" * 100_000 + "\n"):
             for mark in "'\"":
@@ -189,7 +197,7 @@ class ObjectTests(ToolTestCase):
         for path, text in (
             ("a.json", '{"command":"uvx",' + '"k":"v",' * 60_000 + '"args":["a"]}'), ("a.json", '{"command":"a","x":' * 20_000 + "1" + "}" * 20_000), 
             ("a.toml", '"""' * 20_001 + 'command="uvx"\n' * 3000), ("a.toml", "command = [\n" * 20_000), ("a.toml", "".join(f'a{i}.command=["uvx","x"]\n' for i in range(30_000))), ("a.json", '{"command": [' * 20_000),
-            ("a.json", '{"command": "uvx", "args": [' + '{% if a %}"x", ' * 30_000 + "]}"), ("a.json", "{% " * 60_000), ("a.json", "{# " * 60_000), ("a.json", "{%'" * 60_000), ("a.json", '{% "' * 60_000 + "\n" + "%}{" * 20_000), ("a.json", "{" + '{% if a %}"command": "x", ' * 30_000 + "}"),
+            ("a.json", '{"command": "uvx", "args": [' + '{% if a %}"x", ' * 30_000 + "]}"), ("a.json", "{% " * 60_000), ("a.json", "{# " * 60_000), ("a.json", "{ " * 60_000), ("a.json", "{%'" * 60_000), ("a.json", '{% "' * 60_000 + "\n" + "%}{" * 20_000), ("a.json", "{" + '{% if a %}"command": "x", ' * 30_000 + "}"),
         ):
             start = time.process_time()
             self.words(path, text)

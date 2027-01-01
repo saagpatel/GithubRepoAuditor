@@ -124,9 +124,9 @@ _TOKENS = {
         _MARK, _OTHER, _SEP, r"(?P<word>[\w./@+-]+)",
     ),
     "yaml": (
-        r"(?P<skip>\s+)", r"(?P<tie>[&!][^\s,\[\]{}]*)", r"(?P<note>(?<=\s)\#[^\n]*)", r"""(?P<text>"(?:[^"\\]|\\[\s\S])*+"|'(?:''|[^'])*+')""", r"(?P<mark>[\[\]{},])",
+        r"(?P<skip>\s+)", r"(?P<tie>!<[^>\s]{0,200}>|[&!][^\s,\[\]{}]*)", r"(?P<note>(?<=\s)\#[^\n]*)", r"""(?P<text>"(?:[^"\\]|\\[\s\S])*+"|'(?:''|[^'])*+')""", r"(?P<mark>[\[\]{},])",
         r"""(?P<sep>:(?=[\s,\[\]{}]|$)|(?<=["']):)""", r"(?P<other>\*[^\s,\[\]{}]*)",
-        r"""(?P<word>(?:[^\s,\[\]{}:\#"']|:(?=[^\s,\[\]{}])|(?<=\S)\#)(?:[^\s,\[\]{}:\#]|:(?=[^\s,\[\]{}])|(?<=\S)\#|[ \t]+(?![\s\#]))*+)""",
+        r"""(?P<word>(?:[^\s,\[\]{}:\#"']|:(?=[^\s,\[\]{}])|(?<=\S)\#)(?:[^\s,\[\]{}:\#]|:(?=[^\s,\[\]{}])|(?<=\S)\#|\s++(?=[^\s,\[\]{}:\#]|:(?=[^\s,\[\]{}])))*+)""",  # with the lines on which it goes on,
     ),
 }
 _TOKEN = {kind: re.compile("|".join((*parts, r"(?P<odd>[\s\S])")), re.M) for kind, parts in _TOKENS.items()}
@@ -156,6 +156,16 @@ def _unescape(body: str, kind: str) -> str:
     return _ESCAPE.sub(one, body).encode("utf-16", "surrogatepass").decode("utf-16", "replace")  # JSON writes an emoji as two halves
 
 
+def _fold(body: str, escapes: bool = False) -> str:
+    """A text of YAML on several lines. One line break is a space, and each empty line is a break. `escapes`: a backslash
+    takes the next letter with it, and a line break after it is nothing."""
+    def one(m: re.Match) -> str:
+        part = m.group(0)
+        return part if "\n" not in part else "\n" * (part.count("\n") - 1) or ("" if part[0] == "\\" else " ")
+
+    return re.sub(r"[ \t\r]++(?:\n\s*+)?|\n\s*+" + (r"|\\\n\s*+|\\[\s\S]" if escapes else ""), one, body)
+
+
 def _inside(raw: str, kind: str) -> Tuple[int, int]:
     """Where the text between the quotes begins and ends."""
     return (3, len(raw) - 3) if kind == "toml" and len(raw) > 5 and raw[:3] == raw[0] * 3 else (1, len(raw) - 1)
@@ -166,14 +176,7 @@ def unquote(raw: str, kind: str = "json") -> str:
     start, end = _inside(raw, kind)
     body, mark = raw[start:end].replace("\r\n", "\n"), raw[0]
     if kind == "yaml":
-        def fold(m: re.Match) -> str:
-            """One line break is a space, and each empty line is a break. After a backslash the first one is nothing."""
-            part = m.group(0)
-            return part if "\n" not in part else "\n" * (part.count("\n") - 1) or ("" if part[0] == "\\" else " ")
-
-        if "\n" in body:
-            escaped = r"|\\\n\s*+|\\[\s\S]" if mark == '"' else ""  # in double quotes a backslash takes the next letter with it
-            body = re.sub(rf"[ \t]++(?:\n\s*+)?|\n\s*+{escaped}", fold, body)
+        body = _fold(body, mark == '"') if "\n" in body else body
         return body.replace("''", "'") if mark == "'" else _unescape(body, kind)
     if kind == "toml":
         body = body[1:] if body[:1] == "\n" and start == 3 else body
@@ -201,7 +204,7 @@ def _tokens(text: str, kind: str, finds: Finds, depth: int, start: int = 0) -> I
         elif group in ("mark", "sep"):
             yield Token(raw, pos, raw)
         else:
-            yield Token("other" if group == "odd" else group, pos, raw.strip() if group == "word" else raw)
+            yield Token("other" if group == "odd" else group, pos, _fold(raw) if group == "word" and "\n" in raw else raw)
 
 
 def _matched(found: Sequence[Token]) -> Set[int]:
@@ -298,8 +301,8 @@ def launched(items: Sequence[Optional[Token]], plain: bool = False) -> Optional[
 class _Reader:
     """Puts tokens together. An entry ends at a comma, and where the format allows it at the end of a line."""
 
-    def __init__(self, kind: str, finds: Finds, text: str):
-        self.kind, self.finds, self.text = kind, finds, text
+    def __init__(self, kind: str, finds: Finds):
+        self.kind, self.finds = kind, finds
         self.groups = [_Group("", -1)]
 
     def settle(self, group: _Group) -> None:
@@ -316,17 +319,6 @@ class _Reader:
         """The entry is complete."""
         group = self.groups[-1]
         parts, group.parts = group.parts, []
-        if self.kind == "yaml":  # a text without quotes may go on in the next line
-            kinds = _kinds(parts)
-            at = len(kinds)
-            while at and kinds[at - 1] == "word":
-                at -= 1
-            if len(kinds) - at > 1:
-                whole = parts[at].value
-                for last, part in zip(parts[at:], parts[at + 1 :]):  # one line break is a space, and each empty line is a break
-                    whole += "\n" * (self.text.count("\n", last.pos + len(last.value), part.pos) - 1) or " "
-                    whole += part.value
-                parts[at:] = [Token("word", parts[at].pos, whole)]
         if not parts:
             return
         kinds = _kinds(parts)
@@ -389,7 +381,7 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> None:
     """Read a whole text of JSON or TOML."""
     found = list(_tokens(text, kind, finds, depth))
     good = _matched(found)
-    reader = _Reader(kind, finds, text)
+    reader = _Reader(kind, finds)
     fresh = True  # in TOML: a line starts here
     skip = 0  # where a table header ends
     for token in found:
@@ -424,10 +416,22 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> None:
 def read_flow(text: str, start: int, finds: Finds, depth: int, inside: Callable[[int], bool]) -> Tuple[Value, int]:
     """The YAML value that begins with [ or { at `start`, and where it ends; an end of -1 when it is not complete.
     `inside` tells whether a place still belongs to it, by the indentation."""
-    reader = _Reader("yaml", finds, text)
+    reader = _Reader("yaml", finds)
+    tie: Optional[Token] = None  # !tag or &name, which stands before a value
     for token in _tokens(text, "yaml", finds, depth, start):
         if not inside(token.pos):
             break
+        parts = reader.groups[-1].parts
+        if token.kind == "tie" and not (parts and (isinstance(parts[-1], _Group) or parts[-1].kind not in _SEPARATORS)):
+            tie = token if tie is None or token.value[0] == "!" else tie
+            continue
+        if tie:
+            a_text = tie.value in ("!", "!!str", "!<tag:yaml.org,2002:str>")  # then null is a text too
+            if token.kind in (",", "]", "}"):
+                parts.append(Token("text" if a_text else "other", tie.pos))
+            elif token.kind == "word" and a_text:
+                token = token._replace(kind="text")
+            tie = None
         if token.kind in ("[", "{"):
             reader.groups.append(_Group(token.kind, token.pos))
         elif token.kind in ("]", "}"):
@@ -438,10 +442,6 @@ def read_flow(text: str, start: int, finds: Finds, depth: int, inside: Callable[
                 return _value(reader.groups[0].parts, "yaml"), token.pos + 1
         elif token.kind == ",":
             reader.finish(",")
-        elif token.kind == "tie":  # !tag or &name stands before a value; after one it is something else
-            parts = reader.groups[-1].parts
-            if parts and _kinds(parts)[-1] not in _SEPARATORS:
-                parts.append(Token("other", token.pos, token.value))
         else:
-            reader.groups[-1].parts.append(token)
+            parts.append(token)
     return Value("odd", pos=start), -1

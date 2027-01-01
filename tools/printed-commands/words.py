@@ -99,7 +99,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                     opener = close > 0 and s[close + 1 : close + 2] in ("", " ", "\t", ";", "&", "|", ")", "\r", "\n") and ch != _open_quote(s[max(0, start_of_all - 4000) : start_of_all])
                 if not opener and j > i and _GLUED.match(s, j):
                     opener = True
-                if opener and s.find(ch, j + 1, j + 4000) != -1:
+                if opener and _closing(s, j) != -1:
                     q = ch
                     quoted = True
                     j += 1

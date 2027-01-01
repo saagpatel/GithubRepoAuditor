@@ -11,7 +11,7 @@ from words import is_placeholder, split_words, strip_trailing_punct, tokenize
 class WordTests(ToolTestCase):
     def test_a_quoted_text_with_quotes_of_its_own(self):
         for text, want in (
-            (r'uvx foo --message=" say \"hi\"" --ok', ["uvx", "foo", '--message= say "hi"', "--ok"]), (r'uvx foo ", \"a\"" b', ["uvx", "foo", ', "a"', "b"]), (r'uvx foo " a\\" b', ["uvx", "foo", " a\\", "b"]), ("uvx foo --m=' a' b", ["uvx", "foo", "--m= a", "b"]),
+            (r'uvx foo --message=" say \"hi\"" --ok', ["uvx", "foo", '--message= say "hi"', "--ok"]), (r'uvx foo ", \"a\"" b', ["uvx", "foo", ', "a"', "b"]), (r'uvx foo " a\\" b', ["uvx", "foo", " a\\", "b"]), ('uvx foo --msg="abc\\"\nnext line', ["uvx", "foo", "--msg="]), (r'uvx foo "a \"b\" c" d', ["uvx", "foo", 'a "b" c', "d"]), ("uvx foo --m=' a' b", ["uvx", "foo", "--m= a", "b"]),
         ):
             self.assertEqual(tokenize(text)[0], want, text)
 
