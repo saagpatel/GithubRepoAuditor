@@ -149,7 +149,7 @@ def run_automation_proposals_mode(args) -> None:
             workspace_root=workspace_root,
             catalog_path=catalog_path if catalog_path.exists() else None,
             legacy_registry_path=legacy_registry_path,
-            include_notion=True,
+            include_notion=not getattr(args, "portfolio_truth_no_notion", False),
         )
         apply = bool(getattr(args, "apply", False))
         try:
