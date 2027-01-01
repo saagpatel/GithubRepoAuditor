@@ -88,6 +88,8 @@ class SourceRead:
     error: Exception | None = None
     # Settings only: the source locations that are written down but cannot be used.
     unusable: tuple[str, ...] = ()
+    # Stores only: when what was read last changed.
+    changed: float | None = None
 
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
@@ -423,9 +425,10 @@ def _note(
     state: str,
     path: Path | None,
     reason: str = "",
+    changed: float | None = None,
 ) -> None:
     if reads is not None:
-        reads[source] = SourceRead(state, path=path, reason=reason)
+        reads[source] = SourceRead(state, path=path, reason=reason, changed=changed)
 
 
 def _why(error: Exception) -> str:
@@ -434,19 +437,12 @@ def _why(error: Exception) -> str:
     return "cannot be opened" if isinstance(error, OSError) else "not valid JSON"
 
 
-def _dated_line(path: Path | None, now: datetime, pattern: str = "") -> str | None:
+def _dated_line(path: Path, changed: float, now: datetime) -> str | None:
     """``<file> last changed <date>`` when a source that was read is old."""
-    if path is None:
+    if now.timestamp() - changed <= DATED_AFTER_DAYS * 86400:
         return None
-    try:
-        files = list(path.glob(pattern)) if pattern else [path]
-        newest = max((f.stat().st_mtime for f in files), default=None)
-    except OSError:
-        return None
-    if newest is None or now.timestamp() - newest <= DATED_AFTER_DAYS * 86400:
-        return None
-    changed = datetime.fromtimestamp(newest, timezone.utc).date().isoformat()
-    return f"{_shown(path)} last changed {changed}"
+    day = datetime.fromtimestamp(changed, timezone.utc).date().isoformat()
+    return f"{_shown(path)} last changed {day}"
 
 
 def _read_bridge_names(
@@ -456,8 +452,9 @@ def _read_bridge_names(
     if bridge_db_path is None:
         return []
     try:
-        bridge_db_path.stat()
-        uri = f"file:{bridge_db_path}?mode=ro"
+        changed = bridge_db_path.stat().st_mtime
+        # as_uri() escapes #, ? and %, which SQLite would read as URI syntax.
+        uri = f"{bridge_db_path.absolute().as_uri()}?mode=ro"
         with sqlite3.connect(uri, uri=True) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT project_name FROM activity_log "
@@ -468,10 +465,9 @@ def _read_bridge_names(
         _note(reads, "bridge_db", NOT_READ, bridge_db_path, why)
         return []
     names = [r[0] for r in rows if isinstance(r[0], str) and r[0].strip()]
-    if len(names) == len(rows):
-        _note(reads, "bridge_db", COMPLETE, bridge_db_path)
-    else:
-        _note(reads, "bridge_db", IN_PART, bridge_db_path, "rows without a name")
+    short = "" if len(names) == len(rows) else "rows without a name"
+    state = IN_PART if short else COMPLETE
+    _note(reads, "bridge_db", state, bridge_db_path, short, changed)
     return names
 
 
@@ -569,12 +565,21 @@ def _read_memory_slugs(
     except OSError as exc:
         _note(reads, "memory_dir", NOT_READ, memory_dir, _why(exc))
         return []
-    _note(reads, "memory_dir", COMPLETE, memory_dir)
-    return sorted(
-        name[len("project_") : -len(".md")]
-        for name in names
-        if name.startswith("project_") and name.endswith(".md")
-    )
+    notes = [n for n in names if n.startswith("project_") and n.endswith(".md")]
+    slugs, times = [], []
+    for name in notes:
+        slug = name[len("project_") : -len(".md")]
+        if not slug.strip():
+            continue
+        slugs.append(slug)
+        try:
+            times.append((memory_dir / name).stat().st_mtime)
+        except OSError:
+            pass  # the name was read; only its age is unknown
+    short = "" if len(slugs) == len(notes) else "notes without a name"
+    state = IN_PART if short else COMPLETE
+    _note(reads, "memory_dir", state, memory_dir, short, max(times, default=None))
+    return sorted(slugs)
 
 
 def read_scoring_source(data_source_id: object) -> SourceRead:
@@ -1179,16 +1184,16 @@ def _coverage(
             what = row.get("file", "the Notion scoring pages")
             part = "all of " if read.state == IN_PART else ""
             cant_tell.append(f"can't tell: could not read {part}{what} ({read.reason})")
-            if name != "settings" or located:
+            # The settings also hold the public matching rules, which every
+            # bucket depends on, however the places were named.
+            if name != "settings" or located or public_policy:
                 partial.update(_FEEDS[name])
             # Without its settings the public policy fell back to built-in entries.
             if name == "settings" and public_policy:
                 partial.add("entry_count")
         # Only what was read has an age worth telling.
-        if read.state in (COMPLETE, IN_PART) and name in ("bridge_db", "memory_dir"):
-            line = _dated_line(
-                read.path, now, "project_*.md" if name == "memory_dir" else ""
-            )
+        if read.path is not None and read.changed is not None:
+            line = _dated_line(read.path, read.changed, now)
             if line:
                 old.append(line)
     for line in cant_tell + old:

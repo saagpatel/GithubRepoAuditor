@@ -609,3 +609,60 @@ def test_places_the_caller_named_are_not_overruled_by_the_settings(
     assert _states(registry)["memory_dir"] == COMPLETE
     assert _states(registry)["notion_scoring"] == COMPLETE
     assert registry["warnings"]["partial_counts"] == []
+
+
+def test_a_store_name_with_uri_characters_reads_that_file(world: World) -> None:
+    named = world.bridge.with_name("bridge%41#1?.db")
+    named.write_bytes(world.bridge.read_bytes())
+    with sqlite3.connect(named.absolute().as_uri(), uri=True) as db:
+        db.execute("DELETE FROM activity_log")
+        db.execute("INSERT INTO activity_log VALUES('only-here')")
+    configured = json.loads(world.settings.read_text())
+    configured["sources"]["bridge_db"] = str(named)
+    world.settings.write_text(json.dumps(configured))
+
+    registry = world.publish()
+
+    assert registry["unmatched"]["bridge"] == ["only-here"]
+    assert _states(registry)["bridge_db"] == COMPLETE
+
+
+def test_a_missing_public_policy_leaves_the_matching_unproven(world: World) -> None:
+    registry = registry_module.build_project_registry(
+        {"projects": []},
+        memory_dir=world.memory,
+        overrides_config_path=world.settings.with_name("gone.json"),
+    )
+
+    assert registry["warnings"]["partial_counts"] == sorted([*EVERY, "entry_count"])
+
+
+@pytest.mark.parametrize("name", ["project_.md", "project_  .md"])
+def test_a_memory_note_without_a_name_is_not_a_project(world: World, name: str) -> None:
+    (world.memory / name).write_text("made up\n")
+
+    registry = world.publish()
+
+    assert [row["slug"] for row in registry["unmatched"]["memory"]] == ["nobody"]
+    assert _states(registry)["memory_dir"] == IN_PART
+    _assert_not_proven(registry, "memory_dir", ["unmatched.memory"])
+
+
+def test_the_age_comes_from_the_listing_that_was_read(world: World) -> None:
+    _age(world.memory / "project_nobody.md")
+    real, calls = os.listdir, []
+
+    def then_one_more(path):
+        names = real(path)
+        if Path(path) == world.memory and not calls:
+            calls.append(path)
+            (world.memory / "project_fresh.md").write_text("made up\n")
+        return names
+
+    world.monkeypatch.setattr(os, "listdir", then_one_more)
+
+    registry = world.publish()
+
+    assert registry["warnings"]["old_sources"][0].endswith(
+        "memory last changed 2026-10-13"
+    )
