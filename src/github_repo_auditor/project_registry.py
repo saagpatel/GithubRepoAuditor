@@ -805,9 +805,11 @@ def _build_registry(
             entry.notion_scoring_page_id = page_id
 
     memory_orphans: list[dict] = []
+    memory_bindings = _bindings(memory_meta) if selected is not None else memory_meta
     for slug in _read_memory_slugs(memory_dir):
-        if slug in memory_meta:
-            parent = memory_meta[slug]
+        memory_key = binding_form(slug) if selected is not None else slug
+        if memory_key in memory_bindings:
+            parent = memory_bindings[memory_key]
             if parent and parent in by_key:
                 by_key[parent].memory_meta.append(f"project_{slug}")
                 continue

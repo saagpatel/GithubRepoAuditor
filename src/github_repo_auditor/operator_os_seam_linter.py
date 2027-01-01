@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import hashlib
 import json
 import re
@@ -24,13 +25,18 @@ from github_repo_auditor.portfolio_truth_sources import (
     WORKSPACE_DISCOVERY_POLICY_VERSION,
     workspace_exclusion_reason,
 )
+from github_repo_auditor.private_identity import private_identity
 from github_repo_auditor.project_registry import (
     BRIDGE_CANONICAL_KEY_DISAGREEMENTS,
     DEFAULT_NOTION_PROJECTION_ONLY_ROWS,
     DEFAULT_NOTION_TITLE_ALIASES,
     IDENTITY_ALIAS_MAP,
     IDENTITY_ALIAS_MAP_DEPRECATES_AFTER,
+    _build_registry,
+    build_index,
     load_overrides_config,
+    is_qualified,
+    identity_key,
     normalize,
     supp_key_for,
 )
@@ -738,8 +744,21 @@ def _check_identity_resolution(
     notion_snapshot_path: Path | None,
     identity_since: datetime | None,
 ) -> list[SeamLintFinding]:
-    resolver = _build_identity_resolver(truth)
-    projection_only = {normalize(row) for row in DEFAULT_NOTION_PROJECTION_ONLY_ROWS}
+    if all(
+        path is None
+        for path in (bridge_db_path, notification_db_path, notion_snapshot_path)
+    ):
+        return []
+    selected = private_identity()
+    resolver = _resolver(truth, selected)
+    projection = (
+        selected["registry"]["notion_projection_only_rows"]
+        if selected
+        else DEFAULT_NOTION_PROJECTION_ONLY_ROWS
+    )
+    projection_only = {
+        _identity_norm(row, qualified=bool(selected)) for row in projection
+    }
     findings: list[SeamLintFinding] = []
     checked = resolved = explicit_unresolved = 0
 
@@ -754,7 +773,7 @@ def _check_identity_resolution(
         source = identity["source"]
         field = identity["field"]
         artifact = identity["artifact"]
-        normalized = _identity_norm(raw)
+        normalized = _identity_norm(raw, qualified=bool(selected))
 
         if normalized in EXPLICIT_UNRESOLVED_IDENTITIES:
             explicit_unresolved += 1
@@ -816,9 +835,9 @@ def _check_identity_resolution(
         return [
             SeamLintFinding(
                 check=finding.check,
-                artifact=finding.artifact,
+                artifact="identity-store" if selected else finding.artifact,
                 violation=finding.violation,
-                detail=f"{finding.detail};{summary}",
+                detail=summary.strip() if selected else f"{finding.detail};{summary}",
             )
             for finding in findings
         ]
@@ -835,6 +854,67 @@ def _identity_finding(*, artifact: str, violation: str, detail: str) -> SeamLint
 
 
 def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
+    return _resolver(truth, private_identity())
+
+
+def _resolver(truth, selected):
+    if selected is None:
+        return _public_resolver(truth)
+    # Delegate direct identities, overrides and title resolution to the renderer.
+    # Skip external stores and give coalescing its own copy of the policy.
+    registry = _build_registry(
+        truth,
+        deepcopy(selected),
+        bridge_db_path=None,
+        notion_snapshot_path=None,
+        memory_dir=None,
+        scoring_pageids=None,
+        overrides_config_path=None,
+        generated_at=None,
+    )
+    index = build_index(registry)
+    owners = dict(index["norm2entry"])
+    owners.update(index["qualified"])
+    for form, target in index["override_norm"].items():
+        owners[form] = index["by_key"].get(target)
+    result = {
+        form: entry["repo_full_name"] or entry["supp_key"]
+        for form, entry in owners.items()
+        if entry
+    }
+    # Retain unambiguous historical flattened project slugs for lint only.
+    reserved = set(owners)
+    reserved.update(
+        c["normalized_form"] for c in registry["warnings"]["normalized_key_collisions"]
+    )
+    slugs = {}
+    for entry in registry["entries"]:
+        key = entry["canonical_key"]
+        if entry["source"] == "auditor" and entry["repo_full_name"] and "/" in key:
+            form = normalize(_flatten_project_key(key))
+            if (
+                form
+                and form not in reserved
+                and slugs.setdefault(form, entry["repo_full_name"])
+                != entry["repo_full_name"]
+            ):
+                slugs[form] = None
+    result.update({k: v for k, v in slugs.items() if v})
+    # Explicit migration aliases may bind a bare label, but never redirect a
+    # qualified identity or restore an explicitly unresolved override.
+    for alias, canonical in selected["aliases"].items():
+        form = _identity_norm(alias, qualified=True)
+        if form in owners and not owners[form]:
+            continue
+        if is_qualified(form) and form in result:
+            if identity_key(result[form]) != identity_key(canonical):
+                del result[form]
+        else:
+            result[form] = canonical
+    return result
+
+
+def _public_resolver(truth: dict[str, Any]) -> dict[str, str]:
     resolver: dict[str, str] = {}
     for alias, canonical in IDENTITY_ALIAS_MAP.items():
         _add_identity_alias(resolver, alias, canonical)
@@ -1062,10 +1142,14 @@ def _sqlite_table_exists(path: Path, table: str) -> bool:
     return any(row[0] == table for row in rows)
 
 
-def _identity_norm(value: object) -> str:
+def _identity_norm(value: object, *, qualified=False) -> str:
     if value is None:
         return ""
-    return normalize(str(value))
+    return (
+        identity_key(str(value))
+        if qualified and is_qualified(str(value))
+        else normalize(str(value))
+    )
 
 
 def _is_silent_unresolved_identity(value: object) -> bool:
