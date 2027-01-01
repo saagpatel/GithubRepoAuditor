@@ -30,6 +30,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
     closing quote or parenthesis, a comment, or the end of the line."""
     toks: List[str] = []
     start_of_all = i
+    before = s[max(0, start_of_all - 4000) : start_of_all].rpartition("\n")[2]  # on this line
     n = len(s)
     first = True
     while i < n:
@@ -117,7 +118,10 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 buf.append(ch)
                 j += 2
                 continue
-            elif ch == "\\" and j + 1 < n and s[j + 1] in " <>&|;()#$*!":  # escaped, so it is a letter like any other
+            elif ch == "\\" and s[j + 1 : j + 2] in ("'", '"') and before.count(s[j : j + 2]) % 2:
+                stop_after = True  # \"uvx foo\" in a text that has quotes of its own
+                break
+            elif ch == "\\" and j + 1 < n and s[j + 1] in " <>&|;()#$*!\"'":  # escaped, so it is a letter like any other
                 buf.append(s[j + 1])
                 j += 2
                 continue

@@ -215,11 +215,19 @@ _REGEX = re.compile(r"/(?![/*])(?:[^\\/\n\[]|\\.|\[(?:[^\]\\\n]|\\.){0,200}+\]){
 _BEFORE_REGEX = ("return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "await", "yield", "else", "do", "instanceof")
 
 
+_OPERATORS = ("!", "&", "|", "?", "~", "^", "+", "-", "*", "%", "=>", "==", "===", "!=", "!==", ">=", "<=")  # but not < and >, which are often a tag
+
+
 def _regex(text: str, pos: int, before: Optional[Tuple[str, str]]) -> Optional[re.Match]:
     """The regular expression that the / at `pos` begins. After a value it divides. `before`: group and text of the last token."""
     group, raw = before or ("mark", "")
-    opens = raw not in (")", "]", "}") if group in ("mark", "sep") else raw in _BEFORE_REGEX if group == "word" else raw in ("!", "&", "|", "?", "~", "^", "=>", "==", "===", "!=", "!==")
+    opens = raw not in (")", "]", "}") if group in ("mark", "sep") else raw in _BEFORE_REGEX if group == "word" else raw in _OPERATORS
     return _REGEX.match(text, pos) if opens else None
+
+
+def _last(before: Optional[Tuple[str, str]], group: str, raw: str, touches: str) -> Tuple[str, str]:
+    """What the next / has before it. i++ is a value again, and so is i--."""
+    return ("text", "") if before and raw in ("+", "-") and raw == before[1] == touches else (group, raw)
 
 
 def _template_end(text: str, start: int) -> int:
@@ -246,7 +254,7 @@ def _template_end(text: str, start: int) -> int:
         elif group == "slash" and (regex := _regex(text, m.start(), before)):
             pos, group = regex.end(), "text"
         if group not in ("skip", "note"):
-            before = (group or "odd", part)
+            before = _last(before, group or "odd", part, text[m.start() - 1])
     return pos
 
 
@@ -265,7 +273,7 @@ def _pieces(text: str, kind: str, start: int) -> Iterator[Tuple[str, int, str]]:
                 regex = _regex(text, pos, before)
                 end, group = (regex.end(), "regex") if regex else (-1, "odd")
             if group not in ("skip", "note"):
-                before = (group, m.group(0))
+                before = _last(before, group, m.group(0), text[pos - 1 : pos])
             yield group, pos, text[pos:end] if end >= 0 else m.group(0)
             if end >= 0:
                 start = end
@@ -376,6 +384,21 @@ def _is_call(parts: list, pos: int, kind: str) -> bool:
     return kind != "code" or last.value == ">" or (last.value in ("!", "?") and name)  # f<T>(...), and NAME!(...) in Rust
 
 
+def _plain_key(parts: list) -> list:
+    """An entry of an object in JavaScript as KEY: VALUE. {args} takes a variable of that name, {args() {...}} is a function,
+    and {["args"]: ...} is the same as {args: ...}."""
+    first = parts[0]
+    if isinstance(first, _Group):
+        known = first.mark == "[" and len(first.items) == 1 and first.items[0] is not None and first.items[0].kind == "text" and len(parts) > 1
+        return [first.items[0]._replace(pos=first.pos), *parts[1:]] if known else parts
+    words = [part.value for part in parts if isinstance(part, Token) and part.kind == "word"]
+    alone = len(parts) == 1 or (isinstance(parts[-1], _Group) and len(words) + 2 == len(parts) and all(isinstance(part, _Group) for part in parts[-2:]))
+    if alone and words and words[-1] in KEYS and len(words) < 4:
+        key = next(part for part in parts if isinstance(part, Token) and part.value == words[-1])
+        return [key, Token(":", key.pos, ":"), Token("other", key.pos, "")]
+    return parts
+
+
 def _carries_on(part) -> bool:
     """Whether this changes the value before it: [1:], .concat(more), + more. The next statement does not."""
     return isinstance(part, _Group) or part.kind == "other" or part.value[:1] in (".", "-", "/") or part.value in ("if", "or", "and", "in", "is", "instanceof")
@@ -463,7 +486,8 @@ class _Reader:
             self.finds.settle({name: (pos, value.taken(turned)) for name, (pos, value) in entries if turned.issuperset(value.branch)}, self.kind == "yaml")
         for found in group.tables.values():
             self.finds.settle(found)
-        self.finds.sure[seen:] = [one for i, one in enumerate(self.finds.sure[seen:], seen) if one not in self.finds.sure[seen:i]]
+        once = {(pos, tuple(words)): (pos, words) for pos, words in self.finds.sure[seen:]}
+        self.finds.sure[seen:] = once.values()
         group.found, group.tables, group.others = {}, {}, []
 
     def finish(self, by: str = "") -> None:
@@ -482,6 +506,8 @@ class _Reader:
                 group.items.append(None)  # a hole: ["a", , "b"]
                 group.arms.append(tuple(self.branch))
             return
+        if group.mark == "{" and self.kind in ("code", "any"):
+            parts = _plain_key(parts)
         kinds = _kinds(parts)
         at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), -1) if group.mark != "[" else -1
         if not (self.kind == "code" and _typed(parts[at + 1 :])):  # more follows the list, such as [::-1]

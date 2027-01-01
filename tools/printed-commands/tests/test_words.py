@@ -15,6 +15,12 @@ class WordTests(ToolTestCase):
         self.assertEqual(tokenize("run pip install foo, then rest")[0][-1], "foo")
         self.assertEqual(tokenize('x "two words" y')[0], ["x", "two words", "y"])
         self.assertEqual(tokenize('uvx foo KEY:"a b" --flag')[0], ["uvx", "foo", "KEY:a b", "--flag"])
+        line = 'say "run \\"uvx foo\\" now"'
+        self.assertEqual(tokenize(line, line.index("uvx"))[0], ["uvx", "foo"])
+        for quote in "\"'":
+            line = f"uvx foo \\{quote}a\\{quote} && echo ok"
+            words, end = tokenize(line)[:2]
+            self.assertEqual((words, line[end:].strip()[:2]), (["uvx", "foo", f"{quote}a{quote}"], "&&"))
         self.assertEqual(tokenize("uvx foo \\\\ b")[0], ["uvx", "foo", "\\", "b"])
 
     def test_placeholders(self):

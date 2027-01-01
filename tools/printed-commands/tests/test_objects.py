@@ -180,14 +180,22 @@ class ObjectTests(ToolTestCase):
             self.assertEqual(self.words("a.js", text), want, text)
 
         for space in ("", " ", "  ", "\n", " \n\t ", " /* x */ ", " // x\n"):
-            for start in (":", ": !", ": a ||", ": [1,", ": x =>", ": f(", ": typeof"):
+            for start in (":", ": !", ": a ||", ': "^" +', ": 2 *", ": a >=", ": i++ +", ": [1,", ": x =>", ": f(", ": typeof"):
                 close = {"[": "]", "(": ")"}.get(next((c for c in start if c in "[("), ""), "")
                 text = f'const x = {{command: "uvx", nested: {{re{start}{space or " "}/[}}]/g{close}, args: ["inner"]}}, args: ["outer"]}}'
                 self.assertEqual(self.words("a.js", text), [["uvx", "outer"]], text)
                 self.assertEqual(self.words("a.js", f'{{command: "uvx", d: `${{ {{re{start}{space or " "}/[}}`]/g{close}}} }}, args: ["inner"],`, args: ["outer"]}}'), [["uvx", "outer"]], text)
-        for before in ("a", "1", "a)", "a]", '"b"', "`b`", "i++"):  # here it divides
+        for before in ("a", "1", "a)", "a]", '"b"', "`b`", "i++", "i--"):  # here it divides
             opened = {")": "(", "]": "["}.get(before[-1], "")
             self.assertEqual(self.words("a.js", f'x = {{command: "uvx", n: {opened}{before} / 2, b: {{c: d / 3}}, args: ["foo"]}}'), [["uvx", "foo"]], before)
+
+    def test_other_ways_to_write_a_key(self):
+        for last in ("args", "args() { return [] }", "get args() { return [] }", "async args(x) { }", '["args"]: new', '["args"]: f()', "args: args"):
+            finds = read("a.js", f'x = {{command: "uvx", args: ["old", "b"], {last}}}')
+            self.assertEqual(finds.sure, [], last)
+        for text in ('{command: "uvx", ["args"]: ["foo"]}', '{args, command: "uvx", args: ["foo"]}', '{["command"]: "uvx", args: ["foo"]}', '{command: "uvx", args: ["foo"], [args]: ["x"]}', '{command: "uvx", args: ["foo"], b, c() { }}'):
+            self.assertEqual(self.words("a.js", "x = " + text), [["uvx", "foo"]], text)
+        self.assertEqual(self.words("a.js", "function f({command, args}) { run({command, args}) }"), [])
 
     def test_what_is_a_call(self):
         pair = 'command = "uvx", args = ["foo"]'
@@ -253,7 +261,7 @@ class ObjectTests(ToolTestCase):
     def test_the_time_grows_with_the_text(self):
         for path, text in (
             ("a.js", "x=[" + '{command:"uvx",args:["a"]},' * 20_000 + "]"), ("a.json", '{"command":"uvx",' + '"k":"v",' * 60_000 + '"args":["a"]}'), ("a.json", '{"command":"a","x":' * 20_000 + "1" + "}" * 20_000), ("a.js", '{command:"a",x:' * 2000 + '"' + '\\"' * 20_000),
-            ("a.js", "command /*" * 20_000), ("a.js", "command /* `\n" * 20_000), ("a.toml", '"""' * 20_001 + 'command="uvx"\n' * 3000), ("a.toml", "command = [\n" * 20_000), ("a.js", "command = `${" * 20_000), ("a.js", "`command" * 20_001), ("a.js", "x = /[" * 30_000), ("a.js", "(/[/" * 30_000), ("a.md", "command " + "[command''" * 8000), ("a.md", "{a: `b " * 10_000), ("a.json", '{"command": [' * 20_000),
+            ("a.js", "command /*" * 20_000), ("a.js", "command /* `\n" * 20_000), ("a.toml", '"""' * 20_001 + 'command="uvx"\n' * 3000), ("a.toml", "command = [\n" * 20_000), ("a.js", "command = `${" * 20_000), ("a.js", "`command" * 20_001), ("a.js", "x = /[" * 30_000), ("a.js", "(/[/" * 30_000), ("a.md", "command " + "[command''" * 8000), ("a.md", "{a: `b " * 10_000), ("a.toml", "".join(f'a{i}.command=["uvx","x"]\n' for i in range(30_000))), ("a.json", '{"command": [' * 20_000),
         ):
             start = time.process_time()
             self.words(path, text)
