@@ -1930,6 +1930,17 @@ def _run_incremental_audit(
         all_repos, skip_forks=args.skip_forks, skip_archived=args.skip_archived
     )
 
+    # A report and its fingerprint file can come from different runs.
+    retained = None
+    if _private_notion_run(args):
+        retained = {}
+        for row in existing_report_data["audits"]:
+            meta = row["metadata"]
+            key = meta["name"]
+            if key in retained:
+                raise ValueError("Ambiguous private incremental baseline.")
+            retained[key] = (meta["full_name"], meta["pushed_at"])
+
     # Compare current pushed_at timestamps against stored fingerprints
     changed: list[str] = []
     new: list[str] = []
@@ -1939,6 +1950,11 @@ def _run_incremental_audit(
         if prev is None:
             # Repo not seen before — add to audit queue
             new.append(repo.name)
+        elif retained is not None and retained.get(repo.name) != (
+            repo.full_name,
+            curr_pushed,
+        ):
+            changed.append(repo.name)
         elif prev.get("pushed_at") != curr_pushed:
             # pushed_at changed — new commits since last run
             changed.append(repo.name)

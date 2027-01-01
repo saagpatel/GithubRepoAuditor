@@ -234,3 +234,55 @@ def test_private_resume_reanalyzes_full_inventory(
         r.full_name for r in inventory
     }
     analyze.assert_called_once()
+
+
+@pytest.mark.parametrize("field", ["pushed_at", "full_name"])
+@pytest.mark.parametrize("also_changed", [False, True])
+def test_fingerprint_cannot_mask_stale_audit(
+    monkeypatch, tmp_path, sample_metadata, field, also_changed
+):
+    from copy import deepcopy
+
+    monkeypatch.setenv("GHRA_IDENTITY_FILE", "fixture")
+    other = deepcopy(sample_metadata)
+    other.name = "another"
+    other.full_name = "user/another"
+    inventory = [sample_metadata, other]
+    pushed = (
+        sample_metadata.pushed_at.isoformat() if sample_metadata.pushed_at else None
+    )
+    meta = [
+        dict(name=r.name, full_name=r.full_name, pushed_at=pushed) for r in inventory
+    ]
+    meta[0][field] = "other/widget" if field == "full_name" else "1999-01-01T00:00:00Z"
+    baseline = {"audits": [{"metadata": m} for m in meta]}
+    monkeypatch.setattr(
+        run_audit, "_load_latest_report", lambda _: (tmp_path / "report.json", baseline)
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_fingerprints",
+        lambda _: {
+            sample_metadata.name: {"pushed_at": pushed},
+            other.name: {"pushed_at": "outdated" if also_changed else pushed},
+        },
+    )
+    analyze = Mock()
+    monkeypatch.setattr(run_audit, "_run_targeted_audit", analyze)
+    monkeypatch.setattr(
+        run_audit,
+        "_regenerate_outputs_from_latest_report",
+        Mock(side_effect=AssertionError),
+    )
+    args = SimpleNamespace(notion=True, skip_forks=False, skip_archived=False)
+    run_audit._run_incremental_audit(
+        args,
+        Mock(),
+        tmp_path,
+        all_repos=inventory,
+        errors=[],
+        custom_weights=None,
+        scoring_profile_name="default",
+    )
+    assert analyze.call_args.args[0].repos == [sample_metadata.name] + (
+        ["another"] if also_changed else []
+    )
