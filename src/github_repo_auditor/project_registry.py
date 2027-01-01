@@ -43,6 +43,13 @@ logger = logging.getLogger(__name__)
 # A source that was read but last changed longer ago than this is shown with its date.
 DATED_AFTER_DAYS = 14
 
+# What one Notion read fills: a failed read leaves every one of these incomplete.
+NOTION_COUNTS = (
+    "unmatched.notion_local",
+    "unmatched.notion_local_ambiguous",
+    "projection_only.notion_local",
+)
+
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
 # 1.0 would otherwise accept the new document as the old contract and then fail
@@ -314,14 +321,15 @@ def _shown(path: Path) -> str:
 
 def _cannot(
     problems: list[tuple[str, str]] | None,
-    count: str,
+    counts: tuple[str, ...],
     path: Path,
     detail: str = "",
 ) -> None:
-    """Record that ``count`` is incomplete because ``path`` could not be used."""
+    """Record that ``counts`` are incomplete because ``path`` could not be used."""
     if problems is not None:
         line = f"can't tell: could not read {_shown(path)}"
-        problems.append((count, f"{line} ({detail})" if detail else line))
+        line = f"{line} ({detail})" if detail else line
+        problems.extend((count, line) for count in counts)
 
 
 def _settings_unreadable(config_path: Path | None) -> bool:
@@ -366,7 +374,7 @@ def _read_bridge_names(
             ).fetchall()
         return [r[0] for r in rows if r[0]]
     except (OSError, sqlite3.Error):
-        _cannot(problems, "unmatched.bridge", bridge_db_path)
+        _cannot(problems, ("unmatched.bridge",), bridge_db_path)
         return []
 
 
@@ -395,11 +403,10 @@ def _read_notion_projects(
     """
     if notion_snapshot_path is None:
         return []
-    count = "unmatched.notion_local"
     try:
         notion_snapshot_path.stat()
     except OSError:
-        _cannot(problems, count, notion_snapshot_path)
+        _cannot(problems, NOTION_COUNTS, notion_snapshot_path)
         return []
     from github_repo_auditor.portfolio_truth_sources import (
         notion_snapshot_expired,
@@ -413,14 +420,16 @@ def _read_notion_projects(
         try:
             data = json.loads(notion_snapshot_path.read_text())
         except (ValueError, OSError):
-            _cannot(problems, count, notion_snapshot_path)
+            _cannot(problems, NOTION_COUNTS, notion_snapshot_path)
             return []
         if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
-            _cannot(problems, count, notion_snapshot_path, "no project list")
+            _cannot(problems, NOTION_COUNTS, notion_snapshot_path, "no project list")
             return []
         if notion_snapshot_expired(data, now=now):
             dated = str(data.get("generated_at"))[:10]
-            _cannot(problems, count, notion_snapshot_path, f"dated {dated}, too old")
+            _cannot(
+                problems, NOTION_COUNTS, notion_snapshot_path, f"dated {dated}, too old"
+            )
             return []
         projects = data["projects"]
     rows: list[tuple[str, str | None]] = []
@@ -448,7 +457,7 @@ def _read_memory_slugs(
         # listdir, not glob: glob returns nothing for a folder it may not open.
         names = os.listdir(memory_dir)
     except OSError:
-        _cannot(problems, "unmatched.memory", memory_dir)
+        _cannot(problems, ("unmatched.memory",), memory_dir)
         return []
     return sorted(
         name[len("project_") : -len(".md")]
@@ -718,10 +727,10 @@ def _build_registry(
     if _settings_unreadable(overrides_config_path):
         # The source locations fell back to the built-in ones, so any of them
         # may be the wrong file.
-        for count in ("bridge", "memory", "notion_local"):
-            _cannot(problems, f"unmatched.{count}", overrides_config_path)
+        counts = ("unmatched.bridge", "unmatched.memory", *NOTION_COUNTS)
         if selected is None:
-            _cannot(problems, "entry_count", overrides_config_path)
+            counts += ("entry_count",)
+        _cannot(problems, counts, overrides_config_path)
 
     entries: list[_Entry] = [
         _Entry(

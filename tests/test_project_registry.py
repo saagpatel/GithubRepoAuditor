@@ -737,6 +737,14 @@ def test_retired_bridge_store_is_not_read_by_default(tmp_path: Path) -> None:
     assert load_source_paths(config)["bridge_db"] == tmp_path / "old.db"
 
 
+# One Notion read fills all three, so one failed read leaves all three incomplete.
+NOTION_COUNTS = [
+    "projection_only.notion_local",
+    "unmatched.notion_local",
+    "unmatched.notion_local_ambiguous",
+]
+
+
 def _sources(tmp_path: Path) -> dict[str, Path]:
     """One readable copy of every source the registry counts from."""
     bridge = tmp_path / "bridge.db"
@@ -769,15 +777,15 @@ def test_readable_sources_say_nothing_is_missing(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "count"),
+    ("source", "counts"),
     [
-        ("bridge_db_path", "unmatched.bridge"),
-        ("memory_dir", "unmatched.memory"),
-        ("notion_snapshot_path", "unmatched.notion_local"),
+        ("bridge_db_path", ["unmatched.bridge"]),
+        ("memory_dir", ["unmatched.memory"]),
+        ("notion_snapshot_path", NOTION_COUNTS),
     ],
 )
 def test_missing_source_is_not_a_plain_zero(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, source: str, count: str
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, source: str, counts: list[str]
 ) -> None:
     sources = _sources(tmp_path)
     sources[source] = tmp_path / "gone"
@@ -787,19 +795,19 @@ def test_missing_source_is_not_a_plain_zero(
     assert registry["warnings"]["cant_tell"] == [
         f"can't tell: could not read {tmp_path / 'gone'}"
     ]
-    assert registry["warnings"]["partial_counts"] == [count]
+    assert registry["warnings"]["partial_counts"] == counts
     assert f"could not read {tmp_path / 'gone'}" in caplog.text
 
 
 @pytest.mark.parametrize(
-    ("source", "count"),
+    ("source", "counts"),
     [
-        ("bridge_db_path", "unmatched.bridge"),
-        ("notion_snapshot_path", "unmatched.notion_local"),
+        ("bridge_db_path", ["unmatched.bridge"]),
+        ("notion_snapshot_path", NOTION_COUNTS),
     ],
 )
 def test_half_a_source_is_not_a_plain_zero(
-    tmp_path: Path, source: str, count: str
+    tmp_path: Path, source: str, counts: list[str]
 ) -> None:
     sources = _sources(tmp_path)
     raw = sources[source].read_bytes()
@@ -807,7 +815,7 @@ def test_half_a_source_is_not_a_plain_zero(
 
     registry = build_project_registry(SNAPSHOT, **sources)
 
-    assert registry["warnings"]["partial_counts"] == [count]
+    assert registry["warnings"]["partial_counts"] == counts
     assert str(sources[source]) in registry["warnings"]["cant_tell"][0]
 
 
@@ -836,7 +844,7 @@ def test_expired_notion_snapshot_shows_its_date(tmp_path: Path) -> None:
     registry = build_project_registry(SNAPSHOT, **sources)
 
     assert "dated 2026-10-13" in registry["warnings"]["cant_tell"][0]
-    assert registry["warnings"]["partial_counts"] == ["unmatched.notion_local"]
+    assert registry["warnings"]["partial_counts"] == NOTION_COUNTS
 
 
 def test_old_source_that_still_reads_shows_its_date(tmp_path: Path) -> None:
@@ -886,8 +894,6 @@ def test_unreadable_settings_mark_the_counts_partial(
     assert registry["warnings"]["cant_tell"] == [
         f"can't tell: could not read {settings}"
     ]
-    assert registry["warnings"]["partial_counts"] == [
-        "unmatched.bridge",
-        "unmatched.memory",
-        "unmatched.notion_local",
-    ]
+    assert registry["warnings"]["partial_counts"] == sorted(
+        ["unmatched.bridge", "unmatched.memory", *NOTION_COUNTS]
+    )
