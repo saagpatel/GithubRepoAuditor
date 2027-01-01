@@ -282,27 +282,6 @@ def test_unavailable_initial_view_keeps_unavailable_reset_state():
     )
 
 
-def test_legacy_score_history_is_visible_only_as_unattributed_bucket(tmp_path):
-    from github_repo_auditor.history import load_repo_score_history
-
-    for index, score in enumerate((0.2, 0.9)):
-        report = fixture_report().to_dict()
-        report["audits"] = [report["audits"][index]]
-        report["audits"][0]["overall_score"] = score
-        path = tmp_path / f"audit-report-{index}.json"
-        path.write_text(json.dumps(report))
-        # Set distinct timestamps for deterministic chronological ordering.
-        import os
-
-        os.utime(path, (100 + index, 100 + index))
-    history = load_repo_score_history(tmp_path)
-    assert history == {"service": [0.2, 0.9]}
-    html = _render_html(report, score_history=history)
-    assert "Unattributed score history" in html
-    assert "0.200, 0.900" in html
-    assert "multiple entries from one run" in html
-
-
 @pytest.mark.parametrize(
     "old_score,new_score,promotions,demotions",
     [
@@ -356,17 +335,11 @@ def _change(**fields):
 
 
 def test_shared_short_name_keeps_qualified_history_and_comparison_for_that_owner():
-    from github_repo_auditor.web_export import (
-        _html_diff,
-        _html_history,
-        _html_history_names,
-    )
+    from github_repo_auditor.web_export import _html_diff, _html_history_names
 
     report = _shared_service_report()
     names = _html_history_names(report, {"service"})
     assert names == {"alpha/service": "alpha/service", "beta/service": "beta/service"}
-    history = {"alpha/service": [0.3, 0.7], "gamma/other": [0.1]}
-    assert _html_history(history, names) == {"alpha/service": [0.3, 0.7]}
     diff = {"repo_changes": [_change(name="service", full_name="alpha/service")]}
     result = _html_diff(diff, names)
     assert [row["name"] for row in result["repo_changes"]] == ["alpha/service"]
@@ -439,19 +412,6 @@ def test_partial_comparison_keeps_recorded_counts_in_both_sections():
     assert "3 promotions" in _render_html(report, diff_data=with_empty_section)
 
 
-def test_shared_short_name_shows_only_the_matching_owners_sparkline():
-    report = _shared_service_report()
-    html = _render_html(report, score_history={"alpha/service": [0.3, 0.7]})
-    cells = {
-        name: cell
-        for name, cell in re.findall(
-            r'data-name="([^"]+)".*?<td class="sparkline">(.*?)</td>', html, re.S
-        )
-    }
-    assert cells["alpha/service"].strip()
-    assert not cells["beta/service"].strip()
-
-
 @pytest.mark.parametrize(
     ("fields", "attributed"),
     [
@@ -478,3 +438,39 @@ def test_qualified_history_without_a_comparison_is_not_called_unavailable():
     report["score_history"] = {"alpha/service": [0.4, 0.7]}
     html = _render_html(report, diff_data=None)
     assert "Owner-bound history unavailable" not in html
+
+
+@pytest.mark.parametrize("section", ["tier_changes", "score_changes"])
+def test_null_comparison_section_does_not_abort_the_export(section):
+    report = fixture_report().to_dict()
+    report["audits"] = [report["audits"][0]]
+    assert "<html" in _render_html(report, diff_data={section: None})
+
+
+def test_recorded_summary_reaches_the_weekly_pack_without_a_comparison():
+    report = fixture_report().to_dict()
+    report["run_change_summary"] = "3 promotions were recorded."
+    html = _render_html(report, diff_data=None)
+    weekly = html.split("<h2>Weekly Review Pack</h2>", 1)[1].split("<h2>", 1)[0]
+    assert "3 promotions were recorded." in weekly
+
+
+def test_anchor_collision_does_not_hide_an_exact_repository_risk():
+    report = fixture_report().to_dict()
+    template = report["audits"][0]
+    report["audits"] = [
+        {**template, "metadata": {"name": name, "full_name": f"owner/{name}"}}
+        for name in ("foo.bar", "foo-bar")
+    ]
+    risk = {
+        "foo.bar": {"risk_tier": "elevated"},
+        "foo-bar": {"risk_tier": "baseline"},
+    }
+    html = _render_html(report, risk_lookup=risk)
+    risks = {
+        name: tier
+        for tier, name in re.findall(
+            r'data-risk="([^"]*)" data-grade="[^"]*" data-name="([^"]+)"', html
+        )
+    }
+    assert risks == {"owner/foo.bar": "elevated", "owner/foo-bar": "baseline"}

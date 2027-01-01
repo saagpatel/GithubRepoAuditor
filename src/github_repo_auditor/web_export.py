@@ -170,12 +170,8 @@ def _render_html(
     collection_names = sorted(report_data.get("collections", {}).keys())
     history_names = _html_history_names(report_data, unsafe_anchors)
     html_diff = _html_diff(diff_data, history_names)
-    html_history = _html_history(score_history, history_names)
-    html_report = {
-        **report_data,
-        "score_history": _html_history(report_data.get("score_history"), history_names)
-        or {},
-    }
+    html_report = {**report_data}
+    duplicate_names = _duplicate_short_names(report_data)
     if diff_data:
         # Aggregates describe the supplied report, not the owner-filtered rows. A
         # recorded count stays, and a comparison that omits a section never turns
@@ -239,7 +235,7 @@ def _render_html(
         _header_section(username, date, repos_audited, grade),
         "<p>Portfolio sections describe the full report. The collection selector filters the repository table only. Leaders, scenarios and chart reflect the generated view. Repository history requires a verified owner identity.</p>",
         _kpi_section(report_data),
-        _risk_posture_section(_html_risk_posture(risk_posture or {}, unsafe_anchors)),
+        _risk_posture_section(_html_risk_posture(risk_posture or {}, duplicate_names)),
         _preflight_section(report_data),
         _operator_section(report_data),
         _weekly_review_pack_section(html_report, html_diff, unsafe_anchors),
@@ -254,8 +250,9 @@ def _render_html(
         "<p>Some repository details and history are unavailable because repository names are ambiguous.</p>"
         if unsafe_anchors
         else "",
-        _repo_table(analyst_context, html_history, risk_lookup, unsafe_anchors),
-        _unattributed_score_history(report_data, score_history),
+        _repo_table(
+            analyst_context, score_history, risk_lookup, unsafe_anchors, duplicate_names
+        ),
         _repo_drilldown_section(html_report, html_diff, unsafe_anchors),
         _portfolio_trends_section(trend_data or []),
         _run_changes_section(html_report, html_diff),
@@ -326,14 +323,24 @@ def _html_display_name(entry: dict, unsafe_anchors: set[str]) -> str:
     return html_identity_label(entry["audit"].get("metadata") or {})
 
 
-def _html_risk_posture(posture: dict, unsafe_anchors: set[str]) -> dict:
+def _duplicate_short_names(report: dict) -> set[str]:
+    """Short names held by more than one audit, whose risk rows cannot be told apart."""
+    counts: dict[str, int] = {}
+    for audit in report.get("audits", []):
+        name = (audit.get("metadata") or {}).get("name")
+        if isinstance(name, str):
+            counts[name.casefold()] = counts.get(name.casefold(), 0) + 1
+    return {name for name, count in counts.items() if count > 1}
+
+
+def _html_risk_posture(posture: dict, duplicate_names: set[str]) -> dict:
     return (
         {
             **posture,
             "top_elevated": [
                 item
                 for item in posture.get("top_elevated", [])
-                if not ambiguous_html_name(item.get("repo", ""), unsafe_anchors)
+                if item.get("repo") and item["repo"].casefold() not in duplicate_names
             ],
         }
         if posture
@@ -363,50 +370,13 @@ def _html_history_names(report: dict, unsafe_anchors: set[str]) -> dict[str, str
     return names
 
 
-def _html_history(history: dict | None, names: dict[str, str]) -> dict:
-    # The ordinary history loader supplies short names only. Those keys cannot
-    # establish that a previous run belongs to the current owner.
-    return {
-        names[key.casefold()]: values
-        for key, values in (history or {}).items()
-        if isinstance(key, str) and key.casefold() in names
-    }
-
-
-def _unattributed_score_history(report: dict, history: dict | None) -> str:
-    """Show legacy score buckets without assigning their values to an owner or run."""
-    current_names = {
-        (audit.get("metadata") or {}).get("name")
-        for audit in report.get("audits", [])
-        if isinstance((audit.get("metadata") or {}).get("name"), str)
-    }
-    rows = []
-    for key, values in (history or {}).items():
-        if key not in current_names or not isinstance(values, list):
-            continue
-        scores = [f"{value:.3f}" for value in values if isinstance(value, (int, float))]
-        if scores:
-            rows.append(
-                f"<tr><td>{escape(key)}</td><td>{escape(', '.join(scores))}</td></tr>"
-            )
-    if not rows:
-        return ""
-    return f"""
-    <div class="section">
-      <h2>Unattributed score history</h2>
-      <p>Values are in recorded order under the report's short-name key. A bucket may
-      combine owners or multiple entries from one run. Owner continuity is unavailable.</p>
-      <table class="compact-table"><thead><tr><th>Report key</th><th>Recorded values</th></tr></thead>
-      <tbody>{"".join(rows)}</tbody></table>
-    </div>"""
-
-
 def _html_diff(diff: dict | None, names: dict[str, str]) -> dict | None:
     if not diff:
         return diff
     result = {**diff}
     for section in ("repo_changes", "tier_changes", "score_changes"):
-        if section not in diff:
+        if not isinstance(diff.get(section), list):
+            # A missing or null section is unavailable, never an error.
             continue
         rows = []
         unattributed = []
@@ -481,7 +451,7 @@ def _verified_change_names(diff: dict | None) -> set[str]:
     return {
         item.get("name")
         for section in ("repo_changes", "tier_changes", "score_changes")
-        for item in (diff or {}).get(section, [])
+        for item in (diff or {}).get(section) or []
     }
 
 
@@ -926,7 +896,7 @@ def _weekly_review_pack_section(
     unsafe_anchors: set[str] | None = None,
 ) -> str:
     weekly_pack = build_weekly_review_pack(report_data, diff_data)
-    if diff_data and report_data.get("run_change_summary"):
+    if report_data.get("run_change_summary"):
         # Use the same resolved summary as the Run Changes section.
         weekly_pack["run_change_summary"] = report_data["run_change_summary"]
     story_blocks = _weekly_story_blocks(weekly_pack)
@@ -1156,8 +1126,10 @@ def _repo_table(
     score_history: dict[str, list[float]] | None = None,
     risk_lookup: dict[str, dict[str, str]] | None = None,
     unsafe_anchors: set[str] | None = None,
+    duplicate_names: set[str] | None = None,
 ) -> str:
     unsafe_anchors = unsafe_anchors or set()
+    duplicate_names = duplicate_names or set()
     rows = []
     for entry in analyst_context["ranked_audits"]:
         a = entry["audit"]
@@ -1179,8 +1151,8 @@ def _repo_table(
 
         unsafe = ambiguous_html_name(name, unsafe_anchors)
         spark = ""
-        if score_history:
-            scores = score_history.get(_html_display_name(entry, unsafe_anchors), [])
+        if score_history and not unsafe:
+            scores = score_history.get(name, [])
             spark = render_sparkline(scores)
 
         safe_name = escape(_html_display_name(entry, unsafe_anchors))
@@ -1209,7 +1181,9 @@ def _repo_table(
             else f'<a href="#{escape(repo_anchor, quote=True)}">{safe_name}</a>'
         )
         risk_tier = (
-            "" if unsafe else (risk_lookup or {}).get(name, {}).get("risk_tier", "")
+            ""
+            if name.casefold() in duplicate_names
+            else (risk_lookup or {}).get(name, {}).get("risk_tier", "")
         )
         risk_color = {
             "elevated": "#dc2626",
