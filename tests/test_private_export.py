@@ -11,6 +11,19 @@ from github_repo_auditor.app import run_audit
 
 from github_repo_auditor.analyzers import ALL_ANALYZERS
 
+PROFILE = {
+    "health_percentage": 0,
+    "files": dict.fromkeys(
+        [
+            "readme",
+            "license",
+            "code_of_conduct",
+            "contributing",
+            "issue_template",
+            "pull_request_template",
+        ]
+    ),
+}
 PAGE = "11111111-1111-4111-8111-111111111111"
 ROW = {
     "analyzer_results": [
@@ -260,7 +273,7 @@ def test_atomic_private_file(private, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("directory", [True, False])
-def test_access_before_private_bytes(monkeypatch, tmp_path, directory):
+def test_access_before_private_bytes(private, monkeypatch, tmp_path, directory):
     import os
 
     def refuse(fd, **kwargs):
@@ -482,7 +495,7 @@ def test_scoring_inputs(tmp_path, monkeypatch, sample_metadata, failure):
             if failure == "stats" and url.endswith("commit_activity")
             else 200
         )
-        r._content = b"{}" if url.endswith("profile") else b"[]"
+        r._content = json.dumps(PROFILE).encode() if url.endswith("profile") else b"[]"
         return r
 
     get = Mock(side_effect=reply)
@@ -594,46 +607,115 @@ def test_clean_private_cycles(
     assert "Widget" not in out.out + out.err + caplog.text + str(err.value)
 
 
-def test_private_complete_scorer(private, tmp_path, sample_metadata, monkeypatch):
+@pytest.mark.parametrize("invalid", [True, False])
+def test_private_complete_scorer(
+    private, tmp_path, sample_metadata, monkeypatch, invalid
+):
     import requests
     from contextlib import nullcontext
-    from github_repo_auditor.models import AnalyzerResult
 
+    sample_metadata.name = "Widget"
+    sample_metadata.full_name = "sample/Widget"
     monkeypatch.setattr(
         run_audit,
         "clone_workspace",
         lambda *a, **kw: nullcontext({sample_metadata.name: tmp_path}),
     )
-
-    def results(*args, **kwargs):
-        assert isinstance(args[2], run_audit._PrivateScoringClient)
-        return [AnalyzerResult(**row) for row in ROW["analyzer_results"]]
-
-    monkeypatch.setattr(run_audit, "run_all_analyzers", results)
     seen = []
+    monkeypatch.setattr(
+        "github_repo_auditor.github_client_async.fetch_enrichment_sync",
+        Mock(side_effect=AssertionError),
+    )
 
     def request(self, method, url, **kwargs):
         seen.append(url)
         r = requests.Response()
         r.status_code = 200
-        r._content = b"[]" if url.endswith("alerts") else b"{}"
+        payload = []
+        if url.endswith("/community/profile"):
+            payload = {} if invalid else PROFILE
+        if url.endswith("/stats/participation"):
+            payload = {"owner": [0] * 52, "all": [0] * 52}
+        if url.endswith("/repos/sample/Widget"):
+            payload = {}
+        r._content = json.dumps(payload).encode()
         return r
 
     monkeypatch.setattr(requests.Session, "request", request)
-    audits = run_audit._analyze_repos(
-        [sample_metadata],
-        args=SimpleNamespace(
-            notion=True,
-            token="fixture",
-            scorecard=False,
-            security_offline=False,
-            skip_clone=False,
-            verbose=False,
-        ),
-        client=run_audit.GitHubClient(token="fixture"),
-        portfolio_lang_freq={},
-        custom_weights=None,
+
+    def analyze():
+        return run_audit._analyze_repos(
+            [sample_metadata],
+            args=SimpleNamespace(
+                notion=True,
+                token="fixture",
+                scorecard=False,
+                security_offline=False,
+                fetch_mode="async",
+                skip_clone=False,
+                verbose=False,
+            ),
+            client=run_audit.GitHubClient(token="fixture"),
+            portfolio_lang_freq={},
+            custom_weights=None,
+        )
+
+    if invalid:
+        with pytest.raises(ValueError, match="Incomplete private analyzer set"):
+            analyze()
+        assert not (tmp_path / ".private-audit").exists()
+        return
+    audits = analyze()
+    notion_export.select_export(
+        [a.to_dict() for a in audits], SCOPE, targeted=False, campaign=False
     )
     assert len(audits) == 1 and any(
         u.endswith("/repos/" + sample_metadata.full_name) for u in seen
     )
+
+
+def test_no_private_registry(tmp_path, sample_metadata, monkeypatch):
+    from github_repo_auditor.analyzers.dependencies import DependenciesAnalyzer
+
+    (tmp_path / "requirements.txt").write_text("example-private-package==1.2.3")
+    get = Mock(side_effect=AssertionError)
+    monkeypatch.setattr("requests.get", get)
+    monkeypatch.setattr("github_repo_auditor.libyears.compute_libyears", get)
+    result = DependenciesAnalyzer().analyze(
+        tmp_path, sample_metadata, run_audit._PrivateScoringClient(token="fixture")
+    )
+    assert result.details["dep_count"] == 1
+    get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "data"),
+    [
+        ("community/profile", {}),
+        ("community/profile", {**PROFILE, "health_percentage": True}),
+        ("stats/participation", {}),
+        ("stats/participation", {"all": [1] * 52, "owner": [None] * 52}),
+        ("stats/contributors", [{"total": False}]),
+        ("stats/commit_activity", [{}]),
+        ("pulls", [{}]),
+        ("commits", [{"commit": {}}]),
+        ("releases", [{}]),
+        ("dependency-graph/sbom", {}),
+    ],
+)
+def test_malformed_scoring_response(monkeypatch, endpoint, data):
+    client = run_audit._PrivateScoringClient(token="fixture")
+    monkeypatch.setattr(
+        client,
+        "_request",
+        Mock(
+            return_value=Mock(
+                status_code=200, history=[], content=json.dumps(data).encode()
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="scoring input"):
+        client._checked(
+            "https://api.github.com/repos/sample/widget/" + endpoint, None, False
+        )
+    assert client.failed

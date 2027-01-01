@@ -163,7 +163,10 @@ class DependenciesAnalyzer(BaseAnalyzer):
             findings.append("Could not determine dependency count")
 
         # Libyears freshness (optional — requires network for registry queries)
-        if found_manifests:
+        if (
+            found_manifests
+            and getattr(github_client, "private_scoring", False) is not True
+        ):
             try:
                 from github_repo_auditor.cache import ResponseCache
                 from github_repo_auditor.libyears import compute_libyears

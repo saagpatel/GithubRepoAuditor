@@ -261,9 +261,78 @@ def _export_scope(args, repos, errors) -> dict:
     return {"expected_repositories": names}
 
 
+def _valid_score_input(url, data):
+    def count(value):
+        return type(value) is int and value >= 0
+
+    def series(value):
+        return (
+            isinstance(value, list)
+            and len(value) == 52
+            and all(count(n) for n in value)
+        )
+
+    def timestamp(value):
+        if not isinstance(value, str):
+            return False
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+
+    if url.endswith("/community/profile"):
+        files = data["files"]
+        required = {
+            "readme",
+            "license",
+            "code_of_conduct",
+            "contributing",
+            "issue_template",
+            "pull_request_template",
+        }
+        return (
+            count(data["health_percentage"])
+            and data["health_percentage"] <= 100
+            and isinstance(files, dict)
+            and required <= files.keys()
+            and all(
+                item is None or (isinstance(item, dict) and bool(item))
+                for item in files.values()
+            )
+        )
+    if url.endswith("/stats/participation"):
+        return (
+            series(data["all"])
+            and series(data["owner"])
+            and all(a >= b for a, b in zip(data["all"], data["owner"]))
+        )
+    if url.endswith("/dependency-graph/sbom"):
+        packages = data["sbom"]["packages"]
+        return isinstance(packages, list) and all(
+            isinstance(p.get("name"), str) and p["name"].strip() for p in packages
+        )
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        return False
+    if url.endswith("/stats/contributors"):
+        return all(count(row["total"]) for row in data)
+    if url.endswith("/stats/commit_activity"):
+        return not data or series([row["total"] for row in data])
+    if url.endswith("/commits"):
+        return all(isinstance(row["commit"]["message"], str) for row in data)
+    if url.endswith("/pulls"):
+        return all(
+            row["merged_at"] is None or timestamp(row["merged_at"]) for row in data
+        )
+    if url.endswith("/releases"):
+        return all(
+            type(row["prerelease"]) is bool
+            and timestamp(row["published_at"] or row["created_at"])
+            for row in data
+        )
+    return False
+
+
 class _PrivateScoringClient(GitHubClient):
     """Reject failed or unfinished scoring requests before best-effort fallbacks."""
 
+    private_scoring = True
     failed = False
 
     def _checked(self, url, params, retry):
@@ -280,15 +349,7 @@ class _PrivateScoringClient(GitHubClient):
             if response.status_code != 200 or response.history:
                 raise ValueError
             data = load_unique_json(response.content)
-            mapping = url.endswith(
-                (
-                    "/community/profile",
-                    "/stats/participation",
-                    "/dependency-graph/sbom",
-                    "/languages",
-                )
-            )
-            if not isinstance(data, dict if mapping else list):
+            if not _valid_score_input(url, data):
                 raise ValueError
             return data
         except Exception:
@@ -795,13 +856,13 @@ def _analyze_repos(
             custom_weights=custom_weights,
             scoring_profile=getattr(custom_weights, "overrides", None),
             github_client=worker_client,
-            scorecard_enabled=args.scorecard,
+            scorecard_enabled=args.scorecard and not _private_notion_run(args),
             security_offline=args.security_offline,
         )
 
     # ── Optional async enrichment prefetch ───────────────────────────────────
     _fetch_mode: str = getattr(args, "fetch_mode", "sync")
-    if _fetch_mode == "async" and repos:
+    if _fetch_mode == "async" and repos and not _private_notion_run(args):
         from github_repo_auditor.github_client_async import (
             fetch_enrichment_sync as _async_prefetch,
         )
