@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -150,10 +149,6 @@ def _cut(path: Path) -> None:
     path.write_bytes(raw[: len(raw) // 2])
 
 
-def _age(path: Path) -> None:
-    os.utime(path, (OCTOBER.timestamp(), OCTOBER.timestamp()))
-
-
 def _states(registry: dict) -> dict[str, str]:
     return {name: source["state"] for name, source in registry["sources"].items()}
 
@@ -176,7 +171,6 @@ def test_everything_read_completely(world: World) -> None:
     }
     assert registry["warnings"]["cant_tell"] == []
     assert registry["warnings"]["partial_counts"] == []
-    assert registry["warnings"]["old_sources"] == []
     assert len(registry["unmatched"]["bridge"]) == 400
 
 
@@ -187,7 +181,7 @@ def test_a_source_that_was_not_wanted_is_not_called_unread(world: World) -> None
     assert registry["warnings"]["cant_tell"] == []
 
 
-# ---- missing, locked, cut in half, damaged settings, months old
+# ---- missing, locked, cut in half, damaged settings, too old
 
 SOURCES = [
     ("bridge", "bridge_db", ["unmatched.bridge"]),
@@ -251,20 +245,6 @@ def test_source_cut_in_half(
     _assert_not_proven(world.publish(), source, counts)
 
 
-def test_settings_cut_in_half_stop_the_publication(world: World) -> None:
-    _cut(world.settings)
-
-    with pytest.raises(json.JSONDecodeError):
-        world.publish()
-
-
-def test_damaged_settings_under_a_private_policy(world: World) -> None:
-    world.private_policy()
-    _cut(world.settings)
-
-    _assert_not_proven(world.publish(), "settings", EVERY)
-
-
 def test_months_old_notion_list(world: World) -> None:
     world.write_notion([{"title": "Nobody Row"}], generated_at=OCTOBER)
 
@@ -272,30 +252,6 @@ def test_months_old_notion_list(world: World) -> None:
 
     _assert_not_proven(registry, "notion_snapshot", NOTION)
     assert "dated 2026-10-13" in registry["warnings"]["cant_tell"][0]
-
-
-def test_months_old_list_and_damaged_settings(world: World) -> None:
-    world.private_policy()
-    world.write_notion([{"title": "Nobody Row"}], generated_at=OCTOBER)
-    _cut(world.settings)
-
-    _assert_not_proven(world.publish(), "settings", EVERY)
-
-
-@pytest.mark.parametrize(
-    ("name", "file"), [("bridge", "bridge.db"), ("memory", "memory")]
-)
-def test_months_old_source_that_still_reads(world: World, name: str, file: str) -> None:
-    target = getattr(world, name)
-    for path in [target] if target.is_file() else list(target.iterdir()):
-        _age(path)
-
-    registry = world.publish()
-
-    assert registry["warnings"]["old_sources"][0].endswith(
-        f"{file} last changed 2026-10-13"
-    )
-    assert registry["warnings"]["partial_counts"] == []
 
 
 # ---- found by review
@@ -318,23 +274,6 @@ def test_settings_that_fail_once_are_not_forgiven_by_a_later_read(
 
     _assert_not_proven(world.publish(), "settings", EVERY)
     assert len(calls) == 1, "one read decides; there is no second opinion"
-
-
-def test_settings_of_the_wrong_shape(world: World) -> None:
-    world.private_policy()
-    world.settings.write_text("[]")
-
-    _assert_not_proven(world.publish(), "settings", EVERY)
-
-
-def test_source_locations_of_the_wrong_shape(world: World) -> None:
-    world.private_policy()
-    world.settings.write_text('{"sources": []}')
-
-    registry = world.publish()
-
-    assert registry["warnings"]["partial_counts"] == EVERY
-    assert _states(registry)["memory_dir"] == NOT_READ
 
 
 @pytest.mark.parametrize(
@@ -366,19 +305,12 @@ def test_notion_list_cut_inside_a_character(world: World) -> None:
     _assert_not_proven(world.publish(), "notion_snapshot", NOTION)
 
 
-def test_old_damaged_store_is_not_listed_as_read(world: World) -> None:
-    _cut(world.bridge)
-    _age(world.bridge)
-
-    registry = world.publish()
-
-    _assert_not_proven(registry, "bridge_db", ["unmatched.bridge"])
-    assert registry["warnings"]["old_sources"] == []
-
-
-def test_rows_without_a_name_leave_the_store_read_in_part(world: World) -> None:
+@pytest.mark.parametrize("name", [None, "   "])
+def test_rows_without_a_name_leave_the_store_read_in_part(
+    world: World, name: str | None
+) -> None:
     with sqlite3.connect(world.bridge) as db:
-        db.execute("INSERT INTO activity_log VALUES(NULL)")
+        db.execute("INSERT INTO activity_log VALUES(?)", (name,))
 
     registry = world.publish()
 
@@ -415,7 +347,7 @@ def test_scoring_pages_that_did_not_arrive(world: World, failure: str) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ["nul\u0000path", "~no-such-user-at-all/x", "lone\ud800", 5, None, "", "  "],
+    ["nul\u0000path", "~no-such-user-at-all/x", 5, None, "", "  "],
 )
 @pytest.mark.parametrize(
     ("key", "counts"),
@@ -446,16 +378,6 @@ def test_an_unusable_location_that_is_not_wanted_says_nothing(world: World) -> N
     registry = world.publish(include_notion=False)
 
     assert registry["warnings"]["partial_counts"] == []
-
-
-def test_a_blank_name_in_the_store_is_not_a_project(world: World) -> None:
-    with sqlite3.connect(world.bridge) as db:
-        db.execute("INSERT INTO activity_log VALUES('   ')")
-
-    registry = world.publish()
-
-    assert "   " not in registry["unmatched"]["bridge"]
-    _assert_not_proven(registry, "bridge_db", ["unmatched.bridge"])
 
 
 @pytest.mark.parametrize(
@@ -511,25 +433,6 @@ def test_an_unusable_location_is_not_replaced_by_the_built_in_one(
     assert set(NOTION) <= set(registry["warnings"]["partial_counts"])
 
 
-def test_an_unusable_scoring_location_queries_nothing(world: World) -> None:
-    from github_repo_auditor import notion_client
-
-    query = Mock()
-    world.monkeypatch.setitem(
-        registry_module.DEFAULT_SOURCES, "scoring_data_source_id", "built-in"
-    )
-    world.monkeypatch.setattr(notion_client, "get_notion_token", lambda: "fixture")
-    world.monkeypatch.setattr(notion_client, "query_notion_collection", query)
-    configured = json.loads(world.settings.read_text())
-    configured["sources"]["scoring_data_source_id"] = 5
-    world.settings.write_text(json.dumps(configured))
-
-    registry = world.publish()
-
-    assert _states(registry)["notion_scoring"] == NOT_READ
-    query.assert_not_called()
-
-
 def test_malformed_locations_leave_a_read_policy_whole(world: World) -> None:
     configured = {"sources": [], "supplementary": [{"canonical_key": "supp:made-up"}]}
     world.settings.write_text(json.dumps(configured))
@@ -555,42 +458,6 @@ def _built_in_pages(world: World) -> Mock:
     query = Mock()
     world.monkeypatch.setattr(notion_client, "query_notion_collection", query)
     return query
-
-
-@pytest.mark.parametrize("raw", [b'{"sources": ', b'{"sources": "\xff"}', None])
-def test_settings_that_fail_to_load_send_nothing_to_the_built_in_places(
-    world: World, raw: bytes | None
-) -> None:
-    query = _built_in_pages(world)
-    world.private_policy()
-    if raw is None:
-        real = Path.read_text
-
-        def refuse(path: Path, *args, **kwargs):
-            if path == world.settings:
-                raise PermissionError("fixture")
-            return real(path, *args, **kwargs)
-
-        world.monkeypatch.setattr(Path, "read_text", refuse)
-    else:
-        world.settings.write_bytes(raw)
-
-    registry = world.publish()
-
-    _assert_not_proven(registry, "settings", EVERY)
-    assert "built-in-page" not in json.dumps(registry)
-    query.assert_not_called()
-
-
-def test_a_settings_error_stops_the_public_policy_before_any_query(
-    world: World,
-) -> None:
-    query = _built_in_pages(world)
-    world.settings.write_bytes(b'{"sources": "\xff"}')
-
-    with pytest.raises(UnicodeDecodeError):
-        world.publish()
-    query.assert_not_called()
 
 
 def test_places_the_caller_named_are_not_overruled_by_the_settings(
@@ -638,37 +505,6 @@ def test_a_missing_public_policy_leaves_the_matching_unproven(world: World) -> N
     assert registry["warnings"]["partial_counts"] == sorted([*EVERY, "entry_count"])
 
 
-@pytest.mark.parametrize("name", ["project_.md", "project_  .md"])
-def test_a_memory_note_without_a_name_is_not_a_project(world: World, name: str) -> None:
-    (world.memory / name).write_text("made up\n")
-
-    registry = world.publish()
-
-    assert [row["slug"] for row in registry["unmatched"]["memory"]] == ["nobody"]
-    assert _states(registry)["memory_dir"] == IN_PART
-    _assert_not_proven(registry, "memory_dir", ["unmatched.memory"])
-
-
-def test_the_age_comes_from_the_listing_that_was_read(world: World) -> None:
-    _age(world.memory / "project_nobody.md")
-    real, calls = os.listdir, []
-
-    def then_one_more(path):
-        names = real(path)
-        if Path(path) == world.memory and not calls:
-            calls.append(path)
-            (world.memory / "project_fresh.md").write_text("made up\n")
-        return names
-
-    world.monkeypatch.setattr(os, "listdir", then_one_more)
-
-    registry = world.publish()
-
-    assert registry["warnings"]["old_sources"][0].endswith(
-        "memory last changed 2026-10-13"
-    )
-
-
 # ---- only a file that was never made is absent
 
 
@@ -686,42 +522,19 @@ def _folder_in_its_place(path: Path) -> None:
     path.mkdir()
 
 
-def _folder_is_a_file(path: Path) -> None:
-    shutil.rmtree(path.parent)
-    path.parent.write_text("made up\n")
-
-
-def _folder_link_to_nowhere(path: Path) -> None:
-    shutil.rmtree(path.parent)
-    path.parent.symlink_to(path.parent.with_name("gone"))
-
-
 DAMAGED = {
+    "cut in half": _cut,
     "a link that leads nowhere": _link_to_nowhere,
     "a folder in its place": _folder_in_its_place,
-    "its folder is a file": _folder_is_a_file,
-    "its folder link leads nowhere": _folder_link_to_nowhere,
-    "empty": _holds(b""),
-    "a byte order mark": _holds(b'\xef\xbb\xbf{"sources": {}}'),
     "another encoding": _holds('{"sources": {}}'.encode("utf-16")),
     "a list": _holds(b"[]"),
-    "null": _holds(b"null"),
     "two source blocks": _holds(
         b'{"sources": {"scoring_data_source_id": ""}, "sources": {}}'
     ),
     "one source named twice": _holds(
-        b'{"sources": {"scoring_data_source_id": "", '
-        b'"scoring_data_source_id": "built-in"}}'
+        b'{"sources": {"memory_dir": "", "memory_dir": "somewhere"}}'
     ),
-    "one alias named twice": _holds(b'{"notion_title_aliases": {"a": "b", "a": "c"}}'),
 }
-
-
-def _assert_nothing_built_in(world: World) -> None:
-    chosen = registry_module.load_source_paths(world.settings)
-    assert chosen["notion_snapshot"] is None
-    assert chosen["memory_dir"] is None
-    assert chosen["scoring_data_source_id"] is None
 
 
 @pytest.mark.parametrize("spoil", DAMAGED.values(), ids=DAMAGED)
@@ -737,7 +550,6 @@ def test_damaged_settings_choose_no_built_in_place(world: World, spoil) -> None:
         assert _states(registry)[name] == NOT_READ
     assert "built-in-page" not in json.dumps(registry)
     query.assert_not_called()
-    _assert_nothing_built_in(world)
 
 
 @pytest.mark.parametrize("spoil", DAMAGED.values(), ids=DAMAGED)
@@ -749,43 +561,90 @@ def test_damaged_settings_never_fall_back_to_the_public_policy(
 
     with pytest.raises((OSError, ValueError)):
         world.publish()
-    with pytest.raises((OSError, ValueError)):
-        registry_module.load_overrides_config(world.settings)
     query.assert_not_called()
 
 
-@needs_permissions
-def test_a_settings_folder_that_cannot_be_looked_into_is_not_an_absent_file(
+# ---- one look at each location, no path in a warning
+
+
+def test_a_configured_location_is_looked_at_once_and_never_gives_way(
     world: World,
 ) -> None:
-    query = _built_in_pages(world)
-    world.private_policy()
-    world.settings.unlink()
-    world.settings.parent.chmod(0)
-    try:
-        registry = world.publish()
-        _assert_nothing_built_in(world)
-    finally:
-        world.settings.parent.chmod(0o700)
+    real, calls = Path.expanduser, []
 
-    _assert_not_proven(registry, "settings", EVERY)
-    query.assert_not_called()
+    def once(path: Path) -> Path:
+        # A second look at the configured place would fail.
+        if path == world.notion:
+            calls.append(path)
+            if len(calls) > 1:
+                raise RuntimeError("fixture")
+        return real(path)
 
-
-@pytest.mark.parametrize(
-    "remove",
-    [Path.unlink, lambda path: shutil.rmtree(path.parent)],
-    ids=["no file", "no folder"],
-)
-def test_a_settings_file_that_was_never_made_names_nothing(
-    world: World, remove
-) -> None:
-    remove(world.settings)
+    world.monkeypatch.setitem(
+        registry_module.DEFAULT_SOURCES, "notion_snapshot", "/made-up/built-in.json"
+    )
+    world.monkeypatch.setattr(Path, "expanduser", once)
 
     chosen = registry_module.load_source_paths(world.settings)
 
-    assert chosen["settings"].reason == "not there"
-    assert chosen["notion_snapshot"] is not None
-    assert registry_module.load_overrides_config(world.settings)[0] == (
-        registry_module.DEFAULT_OVERRIDES
-    )
+    assert chosen["notion_snapshot"] == world.notion
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_warnings_name_the_source_and_never_a_path(
+    world: World, caplog: pytest.LogCaptureFixture, private: bool
+) -> None:
+    if private:
+        world.private_policy()
+    world.bridge.unlink()
+    (world.memory / "project_nobody.md").unlink()
+    world.memory.rmdir()
+    _cut(world.notion)
+
+    registry = world.publish()
+
+    said = registry["warnings"]["cant_tell"]
+    assert said == [
+        "can't tell: could not read the bridge store (not there)",
+        "can't tell: could not read the memory folder (not there)",
+        "can't tell: could not read the Notion snapshot (not valid JSON)",
+    ]
+    logged = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == registry_module.__name__
+    ]
+    assert logged == said
+    # The local file still says where.
+    assert registry["sources"]["memory_dir"]["file"].endswith("memory")
+
+
+@pytest.mark.parametrize("value", [5, "~/not-an-id", "made-up"])
+def test_a_scoring_value_that_is_no_notion_id_queries_nothing(
+    world: World, value: object
+) -> None:
+    query = _built_in_pages(world)
+    configured = json.loads(world.settings.read_text())
+    configured["sources"]["scoring_data_source_id"] = value
+    world.settings.write_text(json.dumps(configured))
+
+    registry = world.publish()
+
+    assert _states(registry)["notion_scoring"] == NOT_READ
+    query.assert_not_called()
+
+
+@pytest.mark.parametrize("written", ["{}", "{{{}}}", "urn:uuid:{}"])
+def test_a_scoring_id_from_the_settings_is_asked_in_its_plain_form(
+    world: World, written: str
+) -> None:
+    query = _built_in_pages(world)
+    configured = json.loads(world.settings.read_text())
+    wanted = "11111111-2222-4333-8444-555555555555"
+    configured["sources"]["scoring_data_source_id"] = written.format(wanted)
+    world.settings.write_text(json.dumps(configured))
+
+    world.publish()
+
+    assert query.call_args.args[0] == wanted

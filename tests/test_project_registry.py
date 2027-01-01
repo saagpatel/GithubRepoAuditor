@@ -679,7 +679,6 @@ def test_registry_schema_version_pins_the_published_shape():
         "normalized_key_collisions",
         "cant_tell",
         "partial_counts",
-        "old_sources",
     }
 
 

@@ -44,9 +44,6 @@ from github_repo_auditor.strict_json import load_unique_json
 
 logger = logging.getLogger(__name__)
 
-# A source that was read but last changed longer ago than this is shown with its date.
-DATED_AFTER_DAYS = 14
-
 COMPLETE = "read completely"
 IN_PART = "read in part"
 NOT_READ = "not read"
@@ -69,6 +66,15 @@ _FEEDS: dict[str, tuple[str, ...]] = {
 }
 
 
+# What a warning calls each source. A warning never carries a path.
+_NAMES = {
+    "settings": "the registry settings",
+    "bridge_db": "the bridge store",
+    "memory_dir": "the memory folder",
+    "notion_snapshot": "the Notion snapshot",
+    "notion_scoring": "the Notion scoring pages",
+}
+
 # The settings key of each source whose location the file can name.
 _LOCATED = {
     "bridge_db": "bridge_db",
@@ -87,12 +93,11 @@ class SourceRead:
     path: Path | None = None
     reason: str = ""
     error: Exception | None = None
-    # Settings only: the source locations that are written down but cannot be used,
-    # and whether no settings file was ever made.
-    unusable: tuple[str, ...] = ()
+    # Settings only. ``places`` holds each location the file names: what it
+    # resolves to, or ``None`` when it cannot be used. ``absent`` means there is
+    # no settings file at all.
+    places: dict[str, Any] | None = None
     absent: bool = False
-    # Stores only: when what was read last changed.
-    changed: float | None = None
 
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
@@ -270,64 +275,50 @@ def _read_settings(config_path: Path | None) -> SourceRead:
     """The one read of the settings file; its value is the parsed object or ``{}``."""
     if config_path is None:
         return SourceRead(value={})
+    # A file that is there and cannot be honoured names no usable place, and no
+    # built-in one is read instead.
+    nowhere = dict.fromkeys(_LOCATED)
 
     def not_read(reason: str, error: Exception) -> SourceRead:
-        # A file that is there and cannot be honoured names no usable place, so
-        # no built-in one is read instead.
-        return SourceRead(
-            NOT_READ, {}, config_path, reason, error, unusable=tuple(_LOCATED)
-        )
+        return SourceRead(NOT_READ, {}, config_path, reason, error, places=nowhere)
 
-    # An absent file names nothing at all.
-    if _never_made(config_path):
+    try:
+        # lstat, so that a link that leads nowhere is still there.
+        config_path.lstat()
+    except FileNotFoundError:
         return SourceRead(NOT_READ, {}, config_path, "not there", absent=True)
+    except OSError as exc:
+        return not_read("cannot be opened", exc)
     try:
         data = load_unique_json(config_path.read_text(encoding="utf-8"))
     except OSError as exc:
         return not_read("cannot be opened", exc)
-    except (ValueError, RecursionError) as exc:
+    except ValueError as exc:
         return not_read("not valid JSON", exc)
     if not isinstance(data, dict):
         return not_read(
             "not a settings object", ValueError("Settings are not a JSON object.")
         )
     sources = data.get("sources", {})
-    if not isinstance(sources, dict):
-        # The policy in the file still holds; none of its locations do.
-        return SourceRead(COMPLETE, data, config_path, unusable=tuple(_LOCATED))
-    unusable = tuple(
-        name
-        for name in _LOCATED
-        if name in sources and not _usable_location(sources[name])
+    # With a "sources" of the wrong shape the policy still holds; no location does.
+    places = (
+        {key: _place(key, sources[key]) for key in _LOCATED if key in sources}
+        if isinstance(sources, dict)
+        else nowhere
     )
-    return SourceRead(COMPLETE, data, config_path, unusable=unusable)
+    return SourceRead(COMPLETE, data, config_path, places=places)
 
 
-def _never_made(path: Path) -> bool:
-    """True only when the file, or a folder on the way to it, was never made.
-
-    A link that leads nowhere, or a folder that cannot be looked into, is there.
-    """
-    for entry in (path, *path.parents):
-        try:
-            entry.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
-        # The first entry found: the file itself, or the folder it would be under.
-        return entry != path and entry.is_dir()
-    return False
-
-
-def _usable_location(value: object) -> bool:
+def _place(key: str, value: object) -> Path | str | None:
+    """What a written location resolves to, or ``None`` when it cannot be used."""
     if not isinstance(value, str) or not value.strip() or "\0" in value:
-        return False
+        return None
     try:
-        os.fsencode(Path(value).expanduser())
-    except (RuntimeError, UnicodeError):  # no such home folder, or no such name
-        return False
-    return True
+        if key == "scoring_data_source_id":
+            return str(UUID(value))  # a Notion id, sent in its plain form
+        return Path(value).expanduser()
+    except (ValueError, RuntimeError):  # no such id, or no such home folder
+        return None
 
 
 def load_overrides_config(
@@ -406,31 +397,19 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
     Returns a dict with ``bridge_db``/``notion_snapshot``/``memory_dir`` as
     expanded ``Path`` objects and ``scoring_data_source_id`` as a string.
     ``bridge_db`` is ``None`` unless the config names one. ``settings`` is how
-    the config file was read, for the registry to report. A location that is
-    written down but unusable is ``None``: the built-in one is a different place,
-    and reading it would bind pages nobody pointed at.
+    the config file was read, for the registry to report. A key that is written
+    down replaces the built-in location even when its value cannot be used:
+    the built-in one is a different place.
     """
     settings = _read_settings(config_path)
-    sources = dict(DEFAULT_SOURCES)
-    configured = settings.value.get("sources", {})
-    if isinstance(configured, dict):
-        sources.update(
-            {k: v for k, v in configured.items() if v and _usable_location(v)}
-        )
-    for name in settings.unusable:
-        sources.pop(name, None)
-
-    def location(name: str) -> Path | None:
-        value = sources.get(name)
-        return Path(value).expanduser() if value else None
-
-    return {
-        "bridge_db": location("bridge_db"),
-        "notion_snapshot": location("notion_snapshot"),
-        "memory_dir": location("memory_dir"),
-        "scoring_data_source_id": sources.get("scoring_data_source_id"),
-        "settings": settings,
+    named = settings.places or {}
+    places: dict[str, object] = {
+        key: value if key == "scoring_data_source_id" else Path(value).expanduser()
+        for key, value in DEFAULT_SOURCES.items()
+        if value and key not in named
     }
+    places.update(named)
+    return {**{key: places.get(key) for key in _LOCATED}, "settings": settings}
 
 
 def _shown(path: Path) -> str:
@@ -446,24 +425,15 @@ def _note(
     state: str,
     path: Path | None,
     reason: str = "",
-    changed: float | None = None,
 ) -> None:
     if reads is not None:
-        reads[source] = SourceRead(state, path=path, reason=reason, changed=changed)
+        reads[source] = SourceRead(state, path=path, reason=reason)
 
 
 def _why(error: Exception) -> str:
     if isinstance(error, FileNotFoundError):
         return "not there"
     return "cannot be opened" if isinstance(error, OSError) else "not valid JSON"
-
-
-def _dated_line(path: Path, changed: float, now: datetime) -> str | None:
-    """``<file> last changed <date>`` when a source that was read is old."""
-    if now.timestamp() - changed <= DATED_AFTER_DAYS * 86400:
-        return None
-    day = datetime.fromtimestamp(changed, timezone.utc).date().isoformat()
-    return f"{_shown(path)} last changed {day}"
 
 
 def _read_bridge_names(
@@ -473,7 +443,7 @@ def _read_bridge_names(
     if bridge_db_path is None:
         return []
     try:
-        changed = bridge_db_path.stat().st_mtime
+        bridge_db_path.stat()  # "not there" and "not a store" are different answers
         # as_uri() escapes #, ? and %, which SQLite would read as URI syntax.
         uri = f"{bridge_db_path.absolute().as_uri()}?mode=ro"
         with sqlite3.connect(uri, uri=True) as conn:
@@ -488,7 +458,7 @@ def _read_bridge_names(
     names = [r[0] for r in rows if isinstance(r[0], str) and r[0].strip()]
     short = "" if len(names) == len(rows) else "rows without a name"
     state = IN_PART if short else COMPLETE
-    _note(reads, "bridge_db", state, bridge_db_path, short, changed)
+    _note(reads, "bridge_db", state, bridge_db_path, short)
     return names
 
 
@@ -536,7 +506,7 @@ def _read_notion_projects(
 
     try:
         verified = verified_notion_snapshot(notion_snapshot_path, now=now)
-    except (ValueError, RecursionError):
+    except ValueError:
         # A file cut inside a character does not decode at all.
         verified = None
     if verified is not None:
@@ -544,7 +514,7 @@ def _read_notion_projects(
     else:
         try:
             data = json.loads(notion_snapshot_path.read_text())
-        except (ValueError, OSError, RecursionError) as exc:
+        except (ValueError, OSError) as exc:
             return not_read(_why(exc))
         if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
             return not_read("no project list")
@@ -586,21 +556,12 @@ def _read_memory_slugs(
     except OSError as exc:
         _note(reads, "memory_dir", NOT_READ, memory_dir, _why(exc))
         return []
-    notes = [n for n in names if n.startswith("project_") and n.endswith(".md")]
-    slugs, times = [], []
-    for name in notes:
-        slug = name[len("project_") : -len(".md")]
-        if not slug.strip():
-            continue
-        slugs.append(slug)
-        try:
-            times.append((memory_dir / name).stat().st_mtime)
-        except OSError:
-            pass  # the name was read; only its age is unknown
-    short = "" if len(slugs) == len(notes) else "notes without a name"
-    state = IN_PART if short else COMPLETE
-    _note(reads, "memory_dir", state, memory_dir, short, max(times, default=None))
-    return sorted(slugs)
+    _note(reads, "memory_dir", COMPLETE, memory_dir)
+    return sorted(
+        n[len("project_") : -len(".md")]
+        for n in names
+        if n.startswith("project_") and n.endswith(".md")
+    )
 
 
 def read_scoring_source(data_source_id: object) -> SourceRead:
@@ -1114,11 +1075,10 @@ def _build_registry(
         else:
             bridge_orphans.append(name)
 
-    for name in settings.unusable if located else ():
-        _mark_unusable(reads, name, overrides_config_path, include_notion)
-    coverage = _coverage(
-        reads, located=located, public_policy=selected is None, now=generated_at
-    )
+    for key, place in (settings.places or {}).items() if located else ():
+        if place is None:
+            _mark_unusable(reads, key, overrides_config_path, include_notion)
+    coverage = _coverage(reads, located=located, public_policy=selected is None)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1161,7 +1121,6 @@ def _build_registry(
             "normalized_key_collisions": collisions,
             "cant_tell": coverage["cant_tell"],
             "partial_counts": coverage["partial_counts"],
-            "old_sources": coverage["old_sources"],
         },
     }
 
@@ -1183,17 +1142,12 @@ def _mark_unusable(
 
 
 def _coverage(
-    reads: dict[str, SourceRead],
-    *,
-    located: bool,
-    public_policy: bool,
-    now: datetime,
+    reads: dict[str, SourceRead], *, located: bool, public_policy: bool
 ) -> dict[str, Any]:
     """Everything the registry says about how much it read, from the reads alone."""
     sources: dict[str, dict[str, str]] = {}
     cant_tell: list[str] = []
     partial: set[str] = set()
-    old: list[str] = []
     for name, read in reads.items():
         row = {"state": read.state}
         if read.path is not None:
@@ -1202,9 +1156,10 @@ def _coverage(
             row["reason"] = read.reason
         sources[name] = row
         if read.state in (IN_PART, NOT_READ):
-            what = row.get("file", "the Notion scoring pages")
             part = "all of " if read.state == IN_PART else ""
-            cant_tell.append(f"can't tell: could not read {part}{what} ({read.reason})")
+            cant_tell.append(
+                f"can't tell: could not read {part}{_NAMES[name]} ({read.reason})"
+            )
             # The settings also hold the public matching rules, which every
             # bucket depends on, however the places were named.
             if name != "settings" or located or public_policy:
@@ -1212,18 +1167,12 @@ def _coverage(
             # Without its settings the public policy fell back to built-in entries.
             if name == "settings" and public_policy:
                 partial.add("entry_count")
-        # Only what was read has an age worth telling.
-        if read.path is not None and read.changed is not None:
-            line = _dated_line(read.path, read.changed, now)
-            if line:
-                old.append(line)
-    for line in cant_tell + old:
+    for line in cant_tell:
         logger.warning("%s", line)
     return {
         "sources": sources,
         "cant_tell": cant_tell,
         "partial_counts": sorted(partial),
-        "old_sources": old,
     }
 
 
