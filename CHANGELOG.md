@@ -13,6 +13,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+- Build private migration lookups from the selected registry and reserve unavailable alias targets. Match metadata-only notes using the same policy spelling rules.
+
 - Keep verified page IDs paired with their titles, enforce one owner across registry page sources, and discard incomplete scoring responses.
 
 - Add an offline private input reader and compare audit identities against an independently supplied repository set. Registry publication can now opt in. Qualified ownership survives serialization and ambiguous names require a decision.
