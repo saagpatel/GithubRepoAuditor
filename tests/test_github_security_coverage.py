@@ -257,6 +257,28 @@ def test_normalized_provider_state_fixture_matches_production_constructor(
             "malformed",
             {
                 "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": False,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": True,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
                 "http_status": 418,
                 "reason": "unexpected_http_418",
                 "conditional_result": "failed",
@@ -417,6 +439,28 @@ def test_provider_rejects_coherently_fabricated_failure_reason() -> None:
             "malformed",
             {
                 "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": False,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
+                "http_status": 304,
+                "reason": "unexpected_not_modified",
+                "conditional_request": True,
+                "conditional_result": "malformed",
+            },
+        ),
+        (
+            "dependabot",
+            "malformed",
+            {
+                "observed_at": NOW.isoformat(),
                 "http_status": 418,
                 "reason": "unexpected_http_418",
                 "conditional_result": "failed",
@@ -492,6 +536,33 @@ def test_normalized_provider_state_machine_rejects_impossible_envelopes(
 
     with pytest.raises(SecurityCoverageError, match=message):
         validate_normalized_security_provider("dependabot", tampered)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    (
+        (lambda value: value.update(observed_at=None), "observed_at is required"),
+        (
+            lambda value: value["conditional"].update(result="not_used"),
+            "conditional metadata",
+        ),
+    ),
+)
+def test_full_page_reason_requires_an_answered_request(
+    mutation: Any, message: str
+) -> None:
+    provider = _provider_result(
+        "dependabot",
+        state="not_requested",
+        observed_at=NOW.isoformat(),
+        reason="full_page_without_pagination_link",
+        conditional_result="incomplete",
+    )
+    assert validate_normalized_security_provider("dependabot", provider) == provider
+    mutation(provider)
+
+    with pytest.raises(SecurityCoverageError, match=message):
+        validate_normalized_security_provider("dependabot", provider)
 
 
 def test_normalized_provider_freshness_honors_configured_window() -> None:
@@ -1633,6 +1704,33 @@ def test_not_modified_on_a_later_page_does_not_repeat_the_prior_counts(
     assert "open_alerts" not in checked
 
 
+def test_an_unexpected_not_modified_has_its_own_reason_and_records_what_was_sent() -> (
+    None
+):
+    # A first request with no prior tag asked for no conditional answer.
+    untagged = _providers(_one_repository(_Response(304), _Response(), _Response()))[
+        "dependabot"
+    ]
+    assert untagged["state"] == "malformed"
+    assert untagged["reason"] == "unexpected_not_modified"
+    assert untagged["conditional"] == {"requested": False, "result": "malformed"}
+
+    # A later page never carries the tag, but the first request did.
+    tagged = {"ETag": '"stable"'}
+    prior = _one_repository(_Response(headers=tagged), _Response(), _Response())
+    full = _Response(
+        200,
+        _numbered_alerts("dependabot", range(1, 101)),
+        headers=tagged,
+        next_url="https://x.test/2",
+    )
+    later = _providers(
+        _one_repository(full, _Response(304), _Response(), _Response(), prior=prior)
+    )["dependabot"]
+    assert later["reason"] == "unexpected_not_modified"
+    assert later["conditional"] == {"requested": True, "result": "malformed"}
+
+
 @pytest.mark.parametrize(
     "limits",
     [{"base_request_limit": 2, "total_request_limit": 2}, {"quota_reserve": 4000}],
@@ -1663,6 +1761,22 @@ def test_page_probe_that_cannot_be_afforded_leaves_the_check_incomplete(
     assert observed["reason"] == "full_page_without_pagination_link"
     assert observed["counts"] is None
     assert not any("page" in (call[1].get("params") or {}) for call in session.calls)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        lambda p: p.update(observed_at=None),
+        lambda p: p["conditional"].update(result="not_used"),
+    ],
+)
+def test_receipt_rejects_unproducible_full_page_without_link(tamper: Any) -> None:
+    page = _Response(200, [_dependabot(n, "high") for n in range(1, 101)])
+    page.links = {}
+    receipt = _one_repository(page, _Response(), _Response())
+    tamper(_providers(receipt)["dependabot"])
+    with pytest.raises(SecurityCoverageError):
+        validate_security_coverage_receipt(receipt, expected_cohort_count=1, now=NOW)
 
 
 def test_alerts_on_several_pages_are_read_in_full_every_time() -> None:
@@ -2156,3 +2270,20 @@ def test_canonical_receipt_join_does_not_fall_back_to_repo_basename() -> None:
         )
         is entry
     )
+
+
+@pytest.mark.parametrize("timestamp", [{}, {"observed_at": None}])
+def test_partial_full_page_row_needs_only_an_incomplete_result(
+    timestamp: dict[str, None],
+) -> None:
+    entry = {
+        "state": "not_requested",
+        "reason": "full_page_without_pagination_link",
+        "conditional": {"requested": False, "result": "incomplete"},
+        **timestamp,
+    }
+    validate_security_provider("dependabot", entry)
+
+    entry["conditional"] = {"requested": False, "result": "not_used"}
+    with pytest.raises(ValueError, match="HTTP evidence"):
+        validate_security_provider("dependabot", entry)

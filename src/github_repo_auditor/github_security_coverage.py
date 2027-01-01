@@ -604,6 +604,11 @@ def _validate_provider_reason_domain(
                 and conditional_result == "invalid_prior"
             )
             or (
+                http_status == 304
+                and reason == "unexpected_not_modified"
+                and conditional_result == "malformed"
+            )
+            or (
                 http_status is not None
                 and http_status < 500
                 and http_status not in {200, 304, 401, 403, 404, 410, 429}
@@ -631,10 +636,11 @@ def _validate_provider_conditional_domain(
         valid = (
             http_status == 200 and result == ("modified" if requested else "not_used")
         ) or (http_status == 304 and requested and result == "not_modified")
+    elif state == "not_requested" and reason == "full_page_without_pagination_link":
+        valid = result == "incomplete"
     elif state == "not_requested":
         incomplete_reasons = {
             "base_request_limit",
-            "full_page_without_pagination_link",
             "quota_reserve_before_pagination_complete",
             "total_request_limit",
         }
@@ -651,6 +657,7 @@ def _validate_provider_conditional_domain(
         valid = (
             (http_status == 200 and result == "malformed")
             or (http_status == 304 and requested and result == "invalid_prior")
+            or (http_status == 304 and result == "malformed")
             or (
                 reason is not None
                 and reason.startswith("unexpected_http_")
@@ -912,6 +919,13 @@ def validate_normalized_security_provider(
             raise SecurityCoverageError(f"{provider}.observed_at is future-dated")
     elif state != "not_requested":
         raise SecurityCoverageError(f"{provider}.observed_at is required for {state}")
+    # Only an answered request can show a full page.
+    if value.get("reason") == "full_page_without_pagination_link" and (
+        observed_at is None
+    ):
+        raise SecurityCoverageError(
+            f"{provider}.observed_at is required for a full page without a link"
+        )
 
     if max_age_hours is not None:
         if max_age_hours <= 0:
@@ -1545,12 +1559,22 @@ def _fetch_provider(
             prior_counts = prior.get("counts")
             # Only the first request carries the prior tag, so only its "not
             # modified" speaks for the prior receipt.
-            if (
-                not first_response
-                or not prior_etag
-                or prior.get("state") != "observed"
-                or not isinstance(prior_counts, dict)
-            ):
+            if not first_response or not prior_etag:
+                # No request asked for a conditional answer here: a later page never
+                # carries the tag, and a first request without a prior tag sent none.
+                return (
+                    _provider_result(
+                        provider,
+                        state="malformed",
+                        http_status=304,
+                        reason="unexpected_not_modified",
+                        observed_at=now_iso,
+                        conditional_request=bool(prior_etag),
+                        conditional_result="malformed",
+                    ),
+                    False,
+                )
+            if prior.get("state") != "observed" or not isinstance(prior_counts, dict):
                 return (
                     _provider_result(
                         provider,

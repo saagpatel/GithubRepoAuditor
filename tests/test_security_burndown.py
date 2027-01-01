@@ -431,6 +431,12 @@ class TestBurndownGrouping:
         assert set(entry.affected_repos) == {"repo-a", "repo-b", "repo-c"}
         assert entry.ghsa_id == ghsa
 
+    def test_same_fix_in_two_ecosystems_keeps_two_rows(self) -> None:
+        data = _ghas("repo", [_flat(ecosystem="npm"), _flat(ecosystem="pip")])
+        report = build_security_burndown(data)
+        assert [e.ecosystem for e in report.entries] == ["npm", "pip"]
+        assert report.distinct_advisories == 1
+
     def test_affected_repos_sorted(self) -> None:
         detail = {
             "package": "pkg",
@@ -808,6 +814,17 @@ class TestRenderBurndownMarkdown:
         )
         md = render_burndown_markdown(report)
         assert "pip/requests" in md
+
+    def test_pipes_in_saved_text_do_not_add_columns(self) -> None:
+        detail = _flat(
+            package="a|b",
+            ecosystem="n\\|m",
+            ghsa_id="GHSA|x",
+            first_patched_version="1||2",
+        )
+        md = render_burndown_markdown(build_security_burndown(_ghas("r|s", [detail])))
+        row = md.splitlines()[-1]
+        assert row == (r"| GHSA\|x (n\\\|m/a\|b) | CRITICAL | 1\|\|2 | r\|s |")
 
     def test_summary_line_counts(self) -> None:
         entry = BurndownEntry(
