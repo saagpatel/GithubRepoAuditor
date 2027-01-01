@@ -22,7 +22,7 @@ class UnitTests(ToolTestCase):
 
     def test_html_loses_tags_and_entities(self):
         got = units("a.html", "<p>Run <code>uvx foo&amp;bar</code></p>\n<pre>\npip install x\n</pre>\n")
-        self.assertEqual(got[0][:2], (1, "Run uvx foo&bar"))
+        self.assertEqual(got[0][:2], (1, "Run `uvx foo&bar`"))
         self.assertEqual(got[1], (3, "pip install x", 2))  # inside <pre> a line that starts with a command is a command
 
     def test_shell_files_are_all_commands(self):

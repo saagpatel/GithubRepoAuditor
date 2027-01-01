@@ -29,7 +29,9 @@ class PackageTable:
         try:
             doc = json.loads(Path(path).read_text())
             packages = doc["packages"]
-        except (OSError, ValueError, KeyError) as exc:
+            if not isinstance(packages, list) or not all(isinstance(row, dict) for row in packages):
+                raise ValueError("`packages` must be a list of objects")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             raise ConfigError(f"cannot read package table {path}: {exc}") from exc
         rows: Dict[Tuple[str, str], dict] = {}
         for row in packages:

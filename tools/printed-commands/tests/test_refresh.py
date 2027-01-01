@@ -7,9 +7,9 @@ import io
 import json
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
-from unittest import mock
 
 from support import TOOL, ToolTestCase
 import refresh_packages as refresh
@@ -44,11 +44,11 @@ class RefreshTests(ToolTestCase):
         data = wheel("[console_scripts]\naudit = demo:main\n\n[other.group]\nx = y\n")
         branch = {"project": {"version": "1.1", "scripts": {"audit": "demo:main", "not-released-yet": "demo:new"}}}
         with (
-            mock.patch.object(refresh, "http_json", return_value=pypi_answer([wheel_file(data)])),
-            mock.patch.object(refresh, "http_bytes", return_value=data),
-            mock.patch.object(refresh, "default_branch", return_value="main"),
-            mock.patch.object(refresh, "remote_tags", return_value=["v1.0"]),
-            mock.patch.object(refresh, "read_manifest", return_value=branch),
+            unittest.mock.patch.object(refresh, "http_json", return_value=pypi_answer([wheel_file(data)])),
+            unittest.mock.patch.object(refresh, "http_bytes", return_value=data),
+            unittest.mock.patch.object(refresh, "default_branch", return_value="main"),
+            unittest.mock.patch.object(refresh, "remote_tags", return_value=["v1.0"]),
+            unittest.mock.patch.object(refresh, "read_manifest", return_value=branch),
         ):
             row = refresh.refresh_row(ROW)
         self.assertEqual(row["commands"], ["audit"])
@@ -56,7 +56,7 @@ class RefreshTests(ToolTestCase):
 
     def test_a_wheel_without_commands_and_a_release_without_a_wheel_differ(self):
         data = wheel(None)
-        with mock.patch.object(refresh, "http_bytes", return_value=data):
+        with unittest.mock.patch.object(refresh, "http_bytes", return_value=data):
             self.assertEqual(refresh.wheel_commands([wheel_file(data)]), [])
             self.assertIsNone(refresh.wheel_commands([{"packagetype": "sdist"}]))
             with self.assertRaisesRegex(RuntimeError, "digest"):
@@ -71,12 +71,12 @@ class RefreshTests(ToolTestCase):
         rows = [r for r in json.loads((TOOL / "packages.json").read_text())["packages"] if not r["manifest"]]
         self.assertEqual({r["name"] for r in rows}, {"jsm-ticket-analytics-export", "mcp-permission-audit"})
         data = wheel("[console_scripts]\nfrom-store = demo:main\n")
-        no_source = mock.Mock(side_effect=AssertionError("the source repo must not be asked"))
+        no_source = unittest.mock.Mock(side_effect=AssertionError("the source repo must not be asked"))
         with (
-            mock.patch.object(refresh, "http_json", return_value=pypi_answer([wheel_file(data)])),
-            mock.patch.object(refresh, "http_bytes", return_value=data),
-            mock.patch.object(refresh, "git_remote", no_source),
-            mock.patch.object(refresh, "http_text", no_source),
+            unittest.mock.patch.object(refresh, "http_json", return_value=pypi_answer([wheel_file(data)])),
+            unittest.mock.patch.object(refresh, "http_bytes", return_value=data),
+            unittest.mock.patch.object(refresh, "git_remote", no_source),
+            unittest.mock.patch.object(refresh, "http_text", no_source),
         ):
             for row in rows:
                 fresh = refresh.refresh_row(row)
@@ -93,7 +93,7 @@ class MainTests(ToolTestCase):
         path.write_text(json.dumps({"checked_at": "before", "packages": rows}))
         quiet = io.StringIO()
         with (
-            mock.patch.object(refresh, "refresh_row", side_effect=refresh_row),
+            unittest.mock.patch.object(refresh, "refresh_row", side_effect=refresh_row),
             contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet),
         ):
             code = refresh.main(["--file", str(path), *args])

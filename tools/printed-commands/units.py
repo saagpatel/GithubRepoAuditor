@@ -109,22 +109,22 @@ def _partner(text: str, pos: int, want: str) -> Optional[re.Match]:
     return None
 
 
-def _pairs(text: str) -> Iterator[Tuple[int, str, str]]:
-    """(position, command, args body) of each object that holds both, in either order."""
+def _pairs(text: str) -> Iterator[Tuple[int, str, str, int]]:
+    """(position, command, args body, floor) of each object that holds both, in either order."""
     for first in _KEY.finditer(text):
         want = "args" if first.group("cmd") is not None else "cmd"
         second = _partner(text, first.end(), want)
         if second is not None:
             cmd, args = (first.group("cmd"), second.group("args")) if want == "args" else (second.group("cmd"), first.group("args"))
-            yield first.start(), cmd.strip("\"'"), args
+            yield first.start(), cmd.strip("\"'"), args, 2
     for m in _ARGS_BARE.finditer(text):
-        yield m.start(), m.group("cmd"), m.group("args")
+        yield m.start(), m.group("cmd"), m.group("args"), 1  # may be a plain list of names
 
 
 def args_array_units(text: str, starts: List[int]) -> Iterator[Unit]:
     """`command` + `args` pairs and bare launcher arrays, as one command line each."""
     seen = set()
-    for start, command, body in _pairs(text):
+    for start, command, body, floor in _pairs(text):
         if re.sub(r"\s|,", "", _QUOTED.sub("", body)):
             continue  # not a plain list of strings (an expression, a comment)
         parts = [command] + _unquote_list(body)
@@ -132,10 +132,10 @@ def args_array_units(text: str, starts: List[int]) -> Iterator[Unit]:
         if key in seen:
             continue
         seen.add(key)
-        yield Unit(line_of(starts, start), _shellish(parts))
+        yield Unit(line_of(starts, start), _shellish(parts), floor)
     for m in _YAML_ARGS.finditer(text):
         items = [re.sub(r"^\s*-\s*", "", ln).strip().strip("'\"") for ln in m.group("args").splitlines()]
-        yield Unit(line_of(starts, m.start()), _shellish([m.group("cmd")] + items))
+        yield Unit(line_of(starts, m.start()), _shellish([m.group("cmd")] + items), 2)
 
 
 _LIT_LINE = re.compile(
@@ -194,6 +194,14 @@ _BLOCK_TAGS = {
     "footer", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "table", "details", "summary", "label",
     "button", "a", "nav", "main", "aside", "figure", "figcaption", "hr", "form", "option",
 }
+
+
+def _tag_text(tag: str, inline: bool) -> str:
+    if tag in ("code", "kbd", "samp"):
+        return "`" if inline else ""
+    return " " if tag in _BLOCK_TAGS else ""
+
+
 SHELL_SUFFIXES = {".sh", ".bash", ".zsh", ".tape", ".yml", ".yaml", ".toml", ".mk", ".ps1", ".bat", ".cmd", ".cfg", ".ini", ".env"}
 SHELL_NAMES = {"makefile", "dockerfile", "justfile", "procfile", "taskfile"}
 
@@ -211,10 +219,11 @@ def physical_lines(text: str, kind: str, shellish: bool = False) -> Tuple[List[T
             if "<pre" in ln:
                 in_pre = True
             floors[idx] = 2 if in_pre else 1
+            inline = not in_pre  # outside <pre>, <code> marks where a command starts and ends, like a backtick
             if "</pre" in ln:
                 in_pre = False
             if "<" in ln:
-                ln = _TAG_RE.sub(lambda m: " " if m.group(1).lower() in _BLOCK_TAGS else "", ln)
+                ln = _TAG_RE.sub(lambda m: _tag_text(m.group(1).lower(), inline), ln)
             if "&" in ln:
                 ln = html.unescape(ln)
         elif shellish:
