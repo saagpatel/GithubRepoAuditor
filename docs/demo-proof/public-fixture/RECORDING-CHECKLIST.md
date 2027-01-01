@@ -35,7 +35,7 @@ Use this checklist for a public-safe Portfolio Command Center recording.
 - local absolute paths;
 - hostnames, usernames, or account menus;
 - real security advisory details;
-- Notion, email, calendar, Slack, bridge-db, or SecondBrain content;
+- Notion, email, calendar, Slack, bridge-db, or private note content;
 - terminal scrollback, env vars, tokens, cookies, or config files.
 
 ## Existing Public-Safe Frames

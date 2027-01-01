@@ -39,6 +39,15 @@
       "maxItems": 5,
       "items": { "$ref": "#/$defs/actionableDecision" }
     },
+    "answered_decisions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/actionableDecision",
+        "required": ["answer"],
+        "properties": { "answer": { "$ref": "#/$defs/answer" } }
+      }
+    },
+    "answers_state": { "type": "string", "pattern": "^(none|read|damaged)$" },
     "withheld_decisions": {
       "type": "array",
       "items": { "$ref": "#/$defs/withheldDecision" }
@@ -50,6 +59,46 @@
     "summary": { "type": "object" }
   },
   "$defs": {
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "answer_id",
+        "outcome",
+        "answered_at",
+        "asks_again_at",
+        "covers",
+        "asked_again_because",
+        "new_or_worse_alerts"
+      ],
+      "properties": {
+        "answer_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "outcome": { "type": "string", "pattern": "^(accept|defer|reject)$" },
+        "answered_at": { "type": "string", "minLength": 1 },
+        "asks_again_at": { "type": ["string", "null"] },
+        "covers": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dependabot", "code_scanning", "secret_scanning"],
+          "properties": {
+            "dependabot": { "type": "array", "items": { "$ref": "#/$defs/openAlert" } },
+            "code_scanning": { "type": "array", "items": { "$ref": "#/$defs/openAlert" } },
+            "secret_scanning": { "type": "array", "items": { "$ref": "#/$defs/openAlert" } }
+          }
+        },
+        "asked_again_because": { "type": ["string", "null"] },
+        "new_or_worse_alerts": { "type": "integer" }
+      }
+    },
+    "openAlert": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number", "severity"],
+      "properties": {
+        "number": { "type": "integer" },
+        "severity": { "type": "string", "pattern": "^(critical|high|open)$" }
+      }
+    },
     "sha256Identity": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"

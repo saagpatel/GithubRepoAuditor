@@ -131,25 +131,33 @@ def build_catalog_seeds_for(
 
 def _index_projects(
     snapshot: PortfolioTruthSnapshot,
-) -> tuple[dict[str, PortfolioTruthProject], dict[str, PortfolioTruthProject]]:
-    """Index projects by GitHub slug and by display name (mirrors risk keying)."""
+) -> tuple[dict[str, PortfolioTruthProject], dict[str, list[PortfolioTruthProject]]]:
+    """Index projects by lower-cased GitHub slug and by display name."""
     by_slug: dict[str, PortfolioTruthProject] = {}
-    by_name: dict[str, PortfolioTruthProject] = {}
+    by_name: dict[str, list[PortfolioTruthProject]] = {}
     for project in snapshot.projects:
         if project.identity.repo_full_name:
-            by_slug[project.identity.repo_full_name] = project
-        by_name[project.identity.display_name] = project
+            by_slug[project.identity.repo_full_name.lower()] = project
+        by_name.setdefault(project.identity.display_name, []).append(project)
     return by_slug, by_name
 
 
 def _resolve_project(
     proposal: AutomationProposal,
     by_slug: dict[str, PortfolioTruthProject],
-    by_name: dict[str, PortfolioTruthProject],
+    by_name: dict[str, list[PortfolioTruthProject]],
 ) -> PortfolioTruthProject | None:
-    if proposal.repo_full_name and proposal.repo_full_name in by_slug:
-        return by_slug[proposal.repo_full_name]
-    return by_name.get(proposal.display_name)
+    """Find the project a proposal names, or None when the match is not certain.
+
+    A proposal that names a GitHub slug matches only that slug (ignoring case);
+    it never falls back to a project that merely shares the display name. A
+    proposal with no slug matches by display name only when exactly one project
+    has that name.
+    """
+    if proposal.repo_full_name:
+        return by_slug.get(proposal.repo_full_name.lower())
+    matches = by_name.get(proposal.display_name, [])
+    return matches[0] if len(matches) == 1 else None
 
 
 def execute_approved_proposals(

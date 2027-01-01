@@ -177,7 +177,7 @@ demo, benchmark, and direct exporter calls require an explicit overlay argument.
 ### Prerequisites
 
 - Python 3.12 to 3.14 (3.15 is not supported yet; pick a supported interpreter, for example `uv python install 3.13`)
-- [uv](https://docs.astral.sh/uv/) 0.13.9 or any later 0.13.x (for example the current Homebrew uv) for the `make` targets (`make setup`, `make demo`, `make check`). `pyproject.toml` sets `required-version = ">=0.13.9,<0.14"`, so uv 0.14 or newer fails with a version mismatch; CI runs exactly 0.13.9. Install or update with `brew install uv` or `curl -LsSf https://astral.sh/uv/0.13.9/install.sh | sh`. uv picks its own supported project interpreter (see the Python range above). The plain `pip install` paths below do not need uv.
+- [uv](https://docs.astral.sh/uv/) 0.13.9 or newer (for example the current Homebrew uv) for the `make` targets (`make setup`, `make demo`, `make check`). `pyproject.toml` sets `required-version = ">=0.13.0"`; CI runs exactly 0.13.9. Install or update with `brew install uv` or `curl -LsSf https://astral.sh/uv/0.13.9/install.sh | sh`. uv picks its own supported project interpreter (see the Python range above). The plain `pip install` paths below do not need uv.
 - pnpm and Node (versions pinned in `web/`) for `make setup` and `make check`
 - A GitHub account (public repos work without a token)
 - `GITHUB_TOKEN` env var or `gh` CLI authenticated (for private repos and higher rate limits)
@@ -235,7 +235,7 @@ output is private operator evidence unless it has been intentionally sanitized.
 ```bash
 git clone https://github.com/saagpatel/GithubRepoAuditor.git
 cd GithubRepoAuditor
-uv sync --locked --extra config   # requires uv 0.13.9 or any later 0.13.x, see Prerequisites
+uv sync --locked --extra config   # use uv 0.13.9 or newer, see Prerequisites
 make demo
 ```
 
@@ -366,7 +366,7 @@ frontend uses Next.js 15 and React 19 with pinned Node and pnpm toolchains.
 JSON, Markdown, HTML, workbooks, and Notion payloads share the audit model.
 The canonical local portfolio truth path is `output/portfolio-truth-latest.json`.
 
-For a contributor checkout, install uv 0.13.9 or any later 0.13.x (see Prerequisites), run `make setup`, then `make check` (this is the test command; Python tests alone: `make check-python`). These use
+For a contributor checkout, install uv 0.13.9 or newer (see Prerequisites), run `make setup`, then `make check` (this is the test command; Python tests alone: `make check-python`). These use
 locked dependencies and offline fixtures; semantic-index checks are a separate
 opt-in lane. See [CONTRIBUTING.md](CONTRIBUTING.md) for focused checks.
 
@@ -438,7 +438,9 @@ uv run operator-os-seam-linter --identity-resolution --identity-since 2026-07-03
 
 The since window applies only to timestamped local stores: bridge-db activity,
 session-costs, and notification-hub durable events. Untimestamped Notion
-snapshot rows are skipped in since-window mode.
+snapshot rows are skipped in since-window mode. bridge-db and notification-hub
+are retired: without `--bridge-db` or `--notification-db` pointing at an old copy,
+neither is read.
 
 Phase 104 added a second standalone workspace mode: `--portfolio-context-recovery`. That mode freezes the active/recent weak-context cohort from the live truth snapshot, writes dry-run recovery plan artifacts into `output/`, skips dirty or temporary repos automatically, and can apply bounded minimum-context upgrades plus repo-level catalog seeds before regenerating the truth snapshot and compatibility outputs.
 
@@ -534,6 +536,14 @@ Common fixes:
 - Config/profile errors: fix `audit-config.yaml` syntax or choose an existing scoring profile under `config/scoring-profiles/`.
 
 There is also a longer operator guide in [docs/operator-troubleshooting.md](docs/operator-troubleshooting.md).
+
+### A catalog that stays on this machine
+
+`config/portfolio-catalog.yaml` is public and lists public repositories only. A full catalog can stay in `config/portfolio-catalog.local.yaml`, which Git and Docker builds ignore. Name it with `--catalog config/portfolio-catalog.local.yaml`; it is used instead of the public one, so it needs the public rows too.
+
+A checkout that needs more than the public rows: between two scheduled runs, copy `config/portfolio-catalog.yaml` to `config/portfolio-catalog.local.yaml`, then update the checkout. Do not commit the copy: Git ignores it only after the update. If a local catalog is already there, keep it and check that it has the rows you need. If you have already updated, take the earlier `config/portfolio-catalog.yaml` from Git history instead.
+
+After the update, add `--catalog config/portfolio-catalog.local.yaml` to the commands you already run, before the next scheduled run, and keep their other options and their order. That goes for `portfolio_cohort_plan`, `operator_os_seam_linter` and every `audit` command that reads or writes a catalog, among them `--portfolio-truth`, `--portfolio-context-recovery` and `--execute-proposals`. Each of them uses the public catalog unless told otherwise. For `audit` commands, `catalog: config/portfolio-catalog.local.yaml` in `audit-config.yaml` does the same. Check the path in each checkout: `--portfolio-truth` treats a missing file as an empty catalog, without a warning.
 
 ## Proof Packages
 

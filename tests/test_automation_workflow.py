@@ -601,6 +601,55 @@ def test_execute_skips_proposal_with_no_matching_project(tmp_path: Path) -> None
     assert results[0].detail == "project-not-found"
 
 
+def _execute_against(root: Path, proposal: AutomationProposal, slugs: list[str]):
+    """Run one approved proposal against projects that all display as "Shared"."""
+    projects = []
+    for slug in slugs:
+        (root / slug).mkdir(parents=True)
+        projects.append(_project(display_name="Shared", path=slug, repo_full_name=slug))
+    queue = root / "queue.json"
+    _write(queue, proposal)
+    commands = FakeRunner()
+    [result] = execute_approved_proposals(
+        proposals_path=queue,
+        snapshot=_snapshot(*projects),
+        workspace_root=root,
+        catalog_path=root / "catalog.yaml",
+        executed_at=NOW,
+        dry_run=False,
+        runner=commands,
+    )
+    return result, commands.calls, load_proposals(queue)[0].status
+
+
+@pytest.mark.parametrize(
+    ("wanted", "slugs"),
+    [
+        ("gone/Shared", ["beta/Shared"]),
+        ("", ["alpha/Shared", "beta/Shared"]),
+    ],
+    ids=["owner no longer listed", "no owner and two candidates"],
+)
+def test_uncertain_target_is_left_alone(
+    tmp_path: Path, wanted: str, slugs: list[str]
+) -> None:
+    proposal = _proposal(display_name="Shared", repo_full_name=wanted)
+
+    result, commands, status = _execute_against(tmp_path, proposal, slugs)
+
+    assert (result.outcome, result.detail) == ("skipped", "project-not-found")
+    assert commands == []
+    assert status == STATUS_APPROVED
+
+
+def test_owner_and_name_match_in_any_letter_case(tmp_path: Path) -> None:
+    proposal = _proposal(display_name="Old name", repo_full_name="BETA/shared")
+
+    result, _, _ = _execute_against(tmp_path, proposal, ["alpha/Shared", "beta/Shared"])
+
+    assert result.outcome == "applied"
+
+
 def test_execute_isolates_one_failure_from_the_rest_of_the_batch(
     tmp_path: Path,
 ) -> None:

@@ -31,6 +31,8 @@ _NORMALIZED_FIELDS = frozenset(
         "counts",
     }
 )
+# Listed only when observed, and absent in older receipts.
+_OPTIONAL_FIELDS = frozenset({"open_alerts"})
 _STATES = frozenset(
     {
         "observed",
@@ -242,7 +244,7 @@ def _response(provider: str, state: str, entry: dict) -> None:
             "unknown HTTP evidence",
         )
         return
-    if entry.keys() == _NORMALIZED_FIELDS:
+    if entry.keys() - _OPTIONAL_FIELDS == _NORMALIZED_FIELDS:
         _require(
             entry["http_status"] is not None or not _has_response_headers(entry),
             "HTTP response headers",
@@ -256,7 +258,8 @@ def _normalized(provider: str, entry: object) -> None:
     _require(provider in _COUNT_KEYS, "provider name")
     _require(type(entry) is dict, "provider")
     _require(
-        entry.keys() <= _NORMALIZED_FIELDS, "unexpected normalized provider fields"
+        entry.keys() <= _NORMALIZED_FIELDS | _OPTIONAL_FIELDS,
+        "unexpected normalized provider fields",
     )
     state = entry.get("state", "unknown")
     _require(type(state) is str and state in _STATES, "provider state")
@@ -268,6 +271,11 @@ def _normalized(provider: str, entry: object) -> None:
             _count(count)
     else:
         _require(counts is None, "unobserved counts")
+    if "open_alerts" in entry:
+        try:
+            receipt.validate_open_alerts(provider, entry["open_alerts"], counts)
+        except receipt.SecurityCoverageError as exc:
+            raise ValueError("Invalid security overlay open alerts.") from exc
     if "pagination_complete" in entry:
         complete = entry["pagination_complete"]
         _require(complete is (state in {"observed", "stale"}), "pagination flag")
