@@ -48,8 +48,10 @@ def _download(url: str) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, */*"})
     try:
         with _OPENER.open(req, timeout=TIMEOUT) as resp:
+            if resp.status != 200:  # 206 is a part of the answer, and 203 somebody else's version of it
+                raise Odd(f"{url} answered with status {resp.status}")
             data = resp.read(MAX_DOWNLOAD + 1)
-            missing = getattr(resp, "length", None)  # what the answer announced and did not send
+            missing = resp.length  # what the answer announced and did not send
     except (OSError, http.client.HTTPException) as exc:
         raise Odd(f"{url}: {exc or type(exc).__name__}") from exc  # a 404 for a manifest: it moved, so `repo` or `manifest` needs an edit
     if len(data) > MAX_DOWNLOAD:

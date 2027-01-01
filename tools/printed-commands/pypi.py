@@ -5,7 +5,9 @@ import configparser
 import email.parser
 import hashlib
 import io
+import keyword
 import re
+import struct
 import urllib.parse
 import zipfile
 import zlib
@@ -60,6 +62,9 @@ def check_file(f: dict, name: str, version: str) -> None:
         pairs = [(m.group(1)[: dash.start()], m.group(1)[dash.end() :]) for dash in re.finditer("-", m.group(1))]
     if not any(normalize_name("pypi", a) == normalize_name("pypi", name) and same("pypi", b, version) for a, b in pairs):
         raise Odd(f"PyPI lists {filename!r} under {name} {version}")
+    address = need(f, "url", str, "PyPI")
+    if not address.startswith(FILES) or urllib.parse.unquote(address.rsplit("/", 1)[1]) != filename:
+        raise Odd(f"the address of {filename} is not that file where PyPI keeps its files")
 
 
 def release_commands(files: list[dict], name: str, version: str, extras: list[str] | None, license_name: str | None) -> list[str] | None:
@@ -69,7 +74,7 @@ def release_commands(files: list[dict], name: str, version: str, extras: list[st
         if f["packagetype"] == "bdist_wheel":
             try:
                 found.append(wheel_commands(f, name, version, extras, license_name))
-            except (zipfile.BadZipFile, zlib.error, configparser.Error, KeyError, ValueError, NotImplementedError, RuntimeError, EOFError) as exc:
+            except (zipfile.BadZipFile, zlib.error, configparser.Error, KeyError, ValueError, NotImplementedError, RuntimeError, EOFError, OSError, OverflowError, struct.error) as exc:
                 raise Odd(f"{f['filename']} cannot be read: {exc}") from exc  # torn, packed in an unknown way, or locked
     if any(commands != found[0][0] for commands, _ in found):
         raise Odd(f"the wheels of {name} {version} do not hold the same commands")
@@ -79,7 +84,12 @@ def release_commands(files: list[dict], name: str, version: str, extras: list[st
 
 
 # module:function, with the extras it needs; an entry without one starts nothing
-_ENTRY_POINT = re.compile(r"[^\W\d]\w*(?:\.\w+)*[ \t]*:[ \t]*[^\W\d]\w*(?:\.\w+)*[ \t]*(?:\[[\w., \t-]*\])?")
+_ENTRY_POINT = re.compile(r"([\w.]+)[ \t]*:[ \t]*([\w.]+)[ \t]*(?:\[[\w., \t-]*\])?")
+
+
+def names_function(target: str) -> bool:
+    m = _ENTRY_POINT.fullmatch(target)
+    return m is not None and all(part.isidentifier() and not keyword.iskeyword(part) for path in m.groups() for part in path.split("."))
 
 
 def read_member(archive: zipfile.ZipFile, name: str) -> str:
@@ -93,9 +103,6 @@ def read_member(archive: zipfile.ZipFile, name: str) -> str:
 
 def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | None, license_name: str | None) -> tuple[list[str], str | None]:
     """The console commands in a wheel, and the license it names."""
-    address = need(wheel, "url", str, "PyPI")
-    if not address.startswith(FILES) or urllib.parse.unquote(address.rsplit("/", 1)[1]) != wheel["filename"]:
-        raise Odd(f"the address of {wheel['filename']} is not that file where PyPI keeps its files")
     data = http_bytes(wheel["url"])
     if hashlib.sha256(data).hexdigest() != need(need(wheel, "digests", dict, "PyPI"), "sha256", str, "PyPI"):
         raise Odd(f"{wheel['filename']} does not match the digest the store gives")
@@ -132,7 +139,7 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
             parser.read_string(read_member(archive, f"{infos[0]}/entry_points.txt"))
             if parser.has_section("console_scripts"):
                 for command, target in parser["console_scripts"].items():
-                    if not _ENTRY_POINT.fullmatch(target):
+                    if not names_function(target):
                         raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
                     scripts.add(command)
     return command_names(scripts, "the wheel"), own_license

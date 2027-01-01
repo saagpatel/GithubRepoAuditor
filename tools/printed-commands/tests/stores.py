@@ -40,7 +40,11 @@ def listed(data: bytes, **change) -> dict:
     }
 
 
-SDIST = {**listed(b""), "packagetype": "sdist", "filename": "demo-1.0.tar.gz", "upload_time_iso_8601": "2026-01-01T00:00:00Z"}
+def sdist(filename: str, **change) -> dict:
+    return listed(b"", **{"filename": filename, "packagetype": "sdist", "upload_time_iso_8601": "2026-01-01T00:00:00Z", **change})
+
+
+SDIST = sdist("demo-1.0.tar.gz")
 
 
 class World:
@@ -52,7 +56,7 @@ class World:
         files = [listed(self.file), copy.deepcopy(SDIST)]
         self.pypi = {
             "info": {"name": "Demo", "version": "1.0", "yanked": False, "license": "MIT", "provides_extra": ["x", "b"], "classifiers": []},
-            "releases": {"0.9": [{**SDIST, "filename": "demo-0.9.tar.gz"}], "0.10": [{**SDIST, "filename": "demo-0.10.tar.gz"}], "0.1": [], "1.0": files},
+            "releases": {"0.9": [sdist("demo-0.9.tar.gz")], "0.10": [sdist("demo-0.10.tar.gz")], "0.1": [], "1.0": files},
             "urls": copy.deepcopy(files),
         }
         self.npm = {

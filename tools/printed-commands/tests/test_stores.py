@@ -12,7 +12,7 @@ from support import ToolTestCase
 import answers
 import npm
 import pypi
-from stores import ABOUT, FILES, LIVE, MISSING, NOT_TEXT, SDIST, World, listed, set_at, wheel
+from stores import ABOUT, FILES, LIVE, MISSING, NOT_TEXT, SDIST, World, listed, sdist, set_at, wheel
 
 
 class GoodAnswerTests(ToolTestCase):
@@ -47,12 +47,12 @@ class GoodAnswerTests(ToolTestCase):
             "0.8.1": ("bdist_wheel", "demo-0.8.1-1b-cp39.cp310-abi3-manylinux_2_17_x86_64.whl"),
         }
         for version, (kind, name) in names.items():
-            world.pypi["releases"][version] = [{**SDIST, "packagetype": kind, "filename": name}]
+            world.pypi["releases"][version] = [sdist(name, packagetype=kind)]
         self.assertLess(set(names), set(world.read()["published_versions"]))
 
     def test_which_version_is_live(self):
         world = World("pypi")
-        world.pypi["releases"].update({"2.0": [{**SDIST, "filename": "demo-2.0.tar.gz", "yanked": True}], "2.1rc1": [{**SDIST, "filename": "demo-2.1rc1.tar.gz"}]})
+        world.pypi["releases"].update({"2.0": [sdist("demo-2.0.tar.gz", yanked=True)], "2.1rc1": [sdist("demo-2.1rc1.tar.gz")]})
         self.assertEqual(world.read()["published_versions"], ["0.9", "0.10", "1.0", "2.0", "2.1rc1"])
 
     def test_the_earliest_file_is_by_time_and_not_by_text(self):
@@ -169,8 +169,8 @@ class RefusalTests(ToolTestCase):
             (("info",), (MISSING, None, [], 5)), (("urls",), (MISSING, None, {}, [], [5])), (("releases",), (MISSING, None, [], {}, {"1.0": 5})), (("info", "name"), (*NOT_TEXT, "other")), (("info", "version"), (*NOT_TEXT, "latest", "0.9")),
             (("info", "license"), (MISSING, 5, True, False, [], ["MIT"], {"a": 1})), (("info", "license_expression"), (5, ["a"], False)), (("info", "yanked"), (MISSING, None, "false", True)),
             (("info", "provides_extra"), (MISSING, [1], ["a", None], "dev", 5, False, {"a": 1}, ["\x1b[1m"], [""], ["b", "x", "-a"], ["b", "x", "not an extra"], ["b"])),
-            (("info", "requires_dist"), ("a", {"a": 1}, [5], False, ["a; extra == 'zzz'"], ["a; 'zzz' == extra"])), (("releases", "0.9"), (None, 5)), (("releases", "junk"), ([{**SDIST, "filename": "demo-junk.tar.gz"}],)),
-            (("releases", "2.0"), ([{**SDIST, "filename": "demo-2.0.tar.gz"}], [{**SDIST, "filename": "demo-2.0.tar.gz", "yanked": "false"}])), (LIVE, ([], [SDIST], [listed(wheel())])),
+            (("info", "requires_dist"), ("a", {"a": 1}, [5], False, ["a; extra == 'zzz'"], ["a; 'zzz' == extra"])), (("releases", "0.9"), (None, 5)), (("releases", "junk"), ([sdist("demo-junk.tar.gz")],)),
+            (("releases", "2.0"), ([sdist("demo-2.0.tar.gz")], [sdist("demo-2.0.tar.gz", yanked="false")])), (LIVE, ([], [SDIST], [listed(wheel())])),
             ((*LIVE, 0, "digests"), ({"sha256": "0" * 64},)), ((*LIVE, 0, "url"), (FILES + "x/demo-1.0-py3-none-any.whl",)), ((*LIVE, 0, "yanked"), (True,)), ((*LIVE, 0, "upload_time_iso_8601"), ("2020-01-01T00:00:00Z",)),
         ))
 
@@ -189,7 +189,7 @@ class RefusalTests(ToolTestCase):
         """The reason matters where another check could be what stops the answer."""
         self.assert_refused(
             "pypi", ("cannot be the name of one", lambda w: w.pypi["info"].update(provides_extra=["-a"])), ("license that is not text", lambda w: w.pypi["info"].update(license=5)), ("does not match the digest", lambda w: w.both(digests={"sha256": "0" * 64})),
-            *(("names no function", lambda w, bad=bad: w.hold(wheel(f"[console_scripts]\na = {bad}\n"))) for bad in ("", "demo", ":main", "demo:", "1:2", "a b:c")), ("cannot be a command name", lambda w: w.hold(wheel("[console_scripts]\n../x = a:b\n"))),
+            *(("names no function", lambda w, bad=bad: w.hold(wheel(f"[console_scripts]\na = {bad}\n"))) for bad in ("", "demo", ":main", "demo:", "1:2", "a b:c", "demo:run.123", "demo.1:run", "demo..a:run", "demo:class", "demo.import.x:run", "a:b:c")), ("cannot be a command name", lambda w: w.hold(wheel("[console_scripts]\n../x = a:b\n"))),
             ("holds other-1.0.dist-info", lambda w: w.hold(wheel(info="other-1.0.dist-info"))), ("holds demo-0.9.dist-info", lambda w: w.hold(wheel(info="demo-0.9.dist-info"))), ("holds aaa-1.dist-info", lambda w: w.hold(wheel(**{"aaa-1.dist-info/x": ""}))),
             ("holds other-9.0.data", lambda w: w.hold(wheel(**{"other-9.0.data/scripts/x": ""}))), ("which package it holds", lambda w: w.hold(wheel(info="demo"))), ("cannot be read", lambda w: w.hold(b"hello")), ("cannot be read", lambda w: w.hold(wheel("no section\n"))), ("cannot be read", lambda w: w.hold(wheel().replace(b"tool = demo", b"evil = demo"))),
             *(("METADATA", lambda w, a=ABOUT.replace(*change): w.hold(wheel(about=a))) for change in (
@@ -198,11 +198,13 @@ class RefusalTests(ToolTestCase):
             ("still to come", lambda w: [w.both(i, upload_time_iso_8601="2999-01-01T00:00:00Z") for i in (0, 1)]), ("calls 'demo-1.0-py3-none-any.whl' a bdist_egg", lambda w: w.both(packagetype="bdist_egg")),
             *(("is not that file where PyPI keeps", lambda w, u=u: w.both(url=u)) for u in ("https://evil.invalid/demo-1.0-py3-none-any.whl", FILES + "demo-1.0-py3-none-win32.whl", FILES + "x")),
             *(("packed in a way", lambda w, m=method, d=damage: w.hold(repacked(m, d))) for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA) for damage in (False, True)), ("cannot be read", lambda w: w.hold(repacked(zipfile.ZIP_DEFLATED, True))),
-            *(("no usable 'yanked'", lambda w, turn=turn: w.pypi["releases"].update({"0.9": [dict(SDIST, filename="demo-0.9.tar.gz"), {k: v for k, v in dict(SDIST, filename="demo-0.9.zip").items() if k != "yanked"}][::turn]})) for turn in (1, -1)),
-            *(("two files of the same name", lambda w, n=name: w.hold(twice(n))) for name in ("METADATA", "entry_points.txt")), ("two different file lists", lambda w: [part.append(part[1]) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]), ("also lists 2.0", lambda w: w.pypi["releases"].update({"2.0": [{**SDIST, "filename": "demo-2.0.tar.gz"}]})),
+            *(("no usable 'yanked'", lambda w, turn=turn: w.pypi["releases"].update({"0.9": [sdist("demo-0.9.tar.gz"), {k: v for k, v in sdist("demo-0.9.zip").items() if k != "yanked"}][::turn]})) for turn in (1, -1)),
+            *(("is not that file where PyPI keeps", lambda w, v=version, u=url: w.pypi["releases"].update({v: [sdist(f"demo-{v}.tar.gz", url=u)]})) for version in ("0.9", "0.10") for url in (FILES + "other-9.tar.gz", "https://evil.invalid/demo-0.9.tar.gz", FILES.replace("https", "http") + "demo-0.9.tar.gz")),
+            ("is not that file where PyPI keeps", lambda w: [part[1].update(url=FILES + "packages/other-9.tar.gz") for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]),
+            *(("two files of the same name", lambda w, n=name: w.hold(twice(n))) for name in ("METADATA", "entry_points.txt")), ("two different file lists", lambda w: [part.append(part[1]) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]), ("also lists 2.0", lambda w: w.pypi["releases"].update({"2.0": [sdist("demo-2.0.tar.gz")]})),
             ("also lists 0.10", lambda w: [f.update(yanked=True) for f in (*w.pypi["urls"], *w.pypi["releases"]["1.0"])]), ("on whether 1.0 is yanked", lambda w: w.pypi["info"].update(yanked=True)),
-            ("under two spellings", lambda w: w.pypi["releases"].update({"0.9.0": [{**SDIST, "filename": "demo-0.9.0.tar.gz"}]})),
-            *(("under demo 0.5", lambda w, k=kind, n=name: w.pypi["releases"].update({"0.5": [{**SDIST, "packagetype": k, "filename": n}]})) for kind, name in (
+            ("under two spellings", lambda w: w.pypi["releases"].update({"0.9.0": [sdist("demo-0.9.0.tar.gz")]})),
+            *(("under demo 0.5", lambda w, k=kind, n=name: w.pypi["releases"].update({"0.5": [sdist(n, packagetype=k)]})) for kind, name in (
                 ("bdist_wininst", "demo-0.5.1.win32.exe"), ("bdist_dumb", "demo-0.5.1.linux-x86_64.tar.gz"), ("bdist_rpm", "demo-0.5.1-1.noarch.rpm"), ("bdist_msi", "demo-0.5.1.win-amd64-py2.7.msi"), ("bdist_egg", "demo-0.5.1-py2.7.egg"),
                 ("bdist_dmg", "demo-0.5.dmg"), ("sdist", "demo-0.5.exe"), ("other", "demo-0.5.tar.gz"), ("bdist_wheel", "demo-0.5-rc1.whl"), ("bdist_wheel", "demo-0.5-py3-none.whl"), ("bdist_egg", "demo-0.5-cli-1.0.tar.gz"), ("bdist_egg", "demo-0.5-rc1.egg"),
             )),
@@ -246,6 +248,7 @@ class FetchTests(ToolTestCase):
             return response
 
         for raw, good in (
+            (b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\n{}", False), (b"HTTP/1.1 203 Other\r\nContent-Length: 2\r\n\r\n{}", False),
             (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", True), (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}", False),
             (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n", True), (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{}", False),
         ):
@@ -261,13 +264,16 @@ class FetchTests(ToolTestCase):
             answers.http_json("https://a.invalid")
 
     def test_size_and_errors(self):
+        class Body(io.BytesIO):
+            status, length = 200, 0
+
         def fetch(**patch):
             with unittest.mock.patch.object(answers._OPENER, "open", **patch):
                 return answers.http_bytes("https://a.invalid")
 
-        self.assertEqual(fetch(side_effect=lambda *_, **__: io.BytesIO(b"1234")), b"1234")
+        self.assertEqual(fetch(side_effect=lambda *_, **__: Body(b"1234")), b"1234")
         with unittest.mock.patch.object(answers, "MAX_DOWNLOAD", 3), self.assertRaisesRegex(answers.Odd, "https://a.invalid is larger"):
-            fetch(side_effect=lambda *_, **__: io.BytesIO(b"1234"))
+            fetch(side_effect=lambda *_, **__: Body(b"1234"))
         for error in (OSError("HTTP Error 404"), answers.http.client.IncompleteRead(b"")):
             with self.assertRaisesRegex(answers.Odd, "https://a.invalid: "):
                 fetch(side_effect=error)
