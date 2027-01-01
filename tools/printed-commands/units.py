@@ -7,7 +7,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 JSON_SUFFIXES = {".json", ".ipynb", ".webmanifest"}
 HTML_SUFFIXES = {".html", ".htm", ".xhtml", ".vue", ".svelte", ".astro"}
@@ -38,21 +38,20 @@ def line_of(starts: List[int], pos: int) -> int:
 
 
 _STRING_RE = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
-_ARGS_AFTER = re.compile(
-    r"""["']?command["']?\s*[:=]\s*["'](?P<cmd>[^"'\n]+)["']\s*,?\s*
-        ["']?args["']?\s*[:=]\s*\[(?P<args>[^\]]*)\]""",
-    re.VERBOSE,
+# A string on one line, and the inside of [ ... ] where a bracket inside a string does not count.
+_STR = r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')"""
+_LIST_BODY = rf"""(?:{_STR}|[^\]"'])*"""
+_KEY = re.compile(
+    rf"""(?<![\w.-])["']?(?:command["']?\s*[:=]\s*(?P<cmd>{_STR}|[\w./@-]+)|args["']?\s*[:=]\s*\[(?P<args>{_LIST_BODY})\])"""
 )
-_ARGS_BEFORE = re.compile(
-    r"""["']?args["']?\s*[:=]\s*\[(?P<args>[^\]]*)\]\s*,?\s*
-        ["']?command["']?\s*[:=]\s*["'](?P<cmd>[^"'\n]+)["']""",
-    re.VERBOSE,
-)
+# What the walk from one key to its partner steps over: strings, brackets, and where an entry ends.
+_STEP = re.compile(rf"""^[ \t]*\[\[?[\w."' -]+\]\]?[ \t]*$|{_STR}|[\[{{(]|[\]}})]|^[ \t]*(?:```|~~~)""", re.MULTILINE)
 _ARGS_BARE = re.compile(
-    r"""\[\s*["'](?P<cmd>uvx|npx|bunx|pipx|uv|pip3?|npm|pnpm|yarn|mcp-audits?)["']\s*,(?P<args>[^\]]*)\]""",
+    rf"""\[\s*["'](?P<cmd>uvx|npx|bunx|pipx|uv|pip3?|npm|pnpm|yarn|mcp-audits?)["']\s*,(?P<args>{_LIST_BODY})\]""",
 )
+_YAML_OTHER = r"(?:(?P=ind)(?!args:|command:|-[ \t])[^\n]*\n)*?"  # other keys, and what sits under them
 _YAML_ARGS = re.compile(
-    r"^(?P<ind>[ \t]*)command:[ \t]*(?P<cmd>[\w.-]+)[ \t]*\n(?P=ind)args:[ \t]*\n(?P<args>(?:(?P=ind)[ \t]*-[ \t]*.+\n?)+)",
+    rf"^(?P<ind>[ \t]*)command:[ \t]*(?P<cmd>[\w.-]+)[ \t]*\n{_YAML_OTHER}(?P=ind)args:[ \t]*\n(?P<args>(?:(?P=ind)[ \t]*-[ \t]*.+\n?)+)",
     re.MULTILINE,
 )
 _QUOTED = re.compile(r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')""")
@@ -80,20 +79,60 @@ def _shellish(parts: Sequence[str]) -> str:
     return " ".join(out)
 
 
+def _partner(text: str, pos: int, want: str) -> Optional[re.Match]:
+    """The sibling `args` (or `command`) after pos in the same object, with any other keys in between."""
+    depth = 0
+    end = min(len(text), pos + 4000)
+    while pos < end:
+        key = _KEY.search(text, pos, end)
+        step = _STEP.search(text, pos, end)
+        if key and (step is None or key.start() <= step.start()):
+            if depth == 0:
+                return key if key.group(want) is not None else None
+            pos = key.end()
+            continue
+        if step is None:
+            return None
+        mark = step.group(0).strip()
+        if depth and mark not in ("[", "{", "(", "]", "}", ")"):
+            pos = step.end()  # inside a nested value only its brackets matter
+            continue
+        if mark in ("[", "{", "("):
+            depth += 1
+        elif mark in ("]", "}", ")"):
+            depth -= 1
+            if depth < 0:
+                return None
+        elif mark[0] not in "\"'":
+            return None  # a TOML table header or the end of a fenced block
+        pos = step.end()
+    return None
+
+
+def _pairs(text: str) -> Iterator[Tuple[int, str, str]]:
+    """(position, command, args body) of each object that holds both, in either order."""
+    for first in _KEY.finditer(text):
+        want = "args" if first.group("cmd") is not None else "cmd"
+        second = _partner(text, first.end(), want)
+        if second is not None:
+            cmd, args = (first.group("cmd"), second.group("args")) if want == "args" else (second.group("cmd"), first.group("args"))
+            yield first.start(), cmd.strip("\"'"), args
+    for m in _ARGS_BARE.finditer(text):
+        yield m.start(), m.group("cmd"), m.group("args")
+
+
 def args_array_units(text: str, starts: List[int]) -> Iterator[Unit]:
     """`command` + `args` pairs and bare launcher arrays, as one command line each."""
     seen = set()
-    for regex in (_ARGS_AFTER, _ARGS_BEFORE, _ARGS_BARE):
-        for m in regex.finditer(text):
-            if re.sub(r"\s|,", "", _QUOTED.sub("", m.group("args"))):
-                continue  # not a plain list of strings (an expression, a comment)
-            args = _unquote_list(m.group("args"))
-            parts = [m.group("cmd")] + args
-            key = (m.start(), tuple(parts))
-            if key in seen:
-                continue
-            seen.add(key)
-            yield Unit(line_of(starts, m.start()), _shellish(parts))
+    for start, command, body in _pairs(text):
+        if re.sub(r"\s|,", "", _QUOTED.sub("", body)):
+            continue  # not a plain list of strings (an expression, a comment)
+        parts = [command] + _unquote_list(body)
+        key = (start, tuple(parts))
+        if key in seen:
+            continue
+        seen.add(key)
+        yield Unit(line_of(starts, start), _shellish(parts))
     for m in _YAML_ARGS.finditer(text):
         items = [re.sub(r"^\s*-\s*", "", ln).strip().strip("'\"") for ln in m.group("args").splitlines()]
         yield Unit(line_of(starts, m.start()), _shellish([m.group("cmd")] + items))
@@ -218,6 +257,6 @@ def extract_units(path: str, text: str) -> List[Unit]:
         for no, ln in lines:
             if TRIGGER_RE.search(ln):
                 units.append(Unit(no, ln, floors.get(no, 1)))
-    if re.search(r"""["'](?:args|command)["']?\s*[:=]|\[\s*["'](?:uvx|npx|bunx|pipx|uv|pip3?|npm|pnpm|yarn|mcp-audits?)["']|^\s*command:""", text, re.M):
+    if re.search(r"""\b(?:args|command)["']?\s*[:=]|\[\s*["'](?:uvx|npx|bunx|pipx|uv|pip3?|npm|pnpm|yarn|mcp-audits?)["']""", text):
         units.extend(args_array_units(text, starts))
     return units

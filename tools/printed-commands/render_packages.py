@@ -59,7 +59,7 @@ def notes(row: dict) -> List[str]:
 
 def cell_text(row: dict, key: str) -> str:
     if key == "release_tag":
-        return row.get("release_tag") or "none"
+        return row.get("release_tag") or ("not checked" if str(row.get("tag_status", "")).startswith("not checked") else "none")
     if key == "last_checked":
         return (row.get("last_checked") or "")[:16].replace("T", " ")
     if key == "note":
@@ -81,14 +81,14 @@ def render_html(doc: dict) -> str:
             elif key == "source" and row.get("source"):
                 text = f'<a href="{html.escape(row["source"])}">{html.escape(row["source"].replace("https://github.com/", ""))}</a>'
             elif key == "release_tag" and not row.get("release_tag"):
-                text = '<span class="none">none</span>'
+                text = f'<span class="none">{text}</span>'
             elif key == "note":
                 text = "<br>".join(html.escape(n) for n in notes(row))
             cells.append(f"<td>{text}</td>")
         body.append("<tr>" + "".join(cells) + "</tr>")
     checked = html.escape(str(doc.get("checked_at", "")))
     n_search = sum(1 for r in rows if r.get("found_by") == "search")
-    n_none = sum(1 for r in rows if not r.get("release_tag"))
+    n_none = sum(1 for r in rows if str(r.get("tag_status", "")).startswith("none"))
     return f"""<!doctype html>
 <html lang="en">
 <head>

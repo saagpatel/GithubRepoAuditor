@@ -41,6 +41,8 @@ class PackageTable:
             rows[(row["store"], normalize_name(row["store"], row["name"]))] = row
         wrong = {}
         for bad, good in (doc.get("known_wrong_names") or {}).items():
+            if any(normalize_name(s, bad) in (normalize_name(s, good), n) for s, n in rows if s == "pypi"):
+                raise ConfigError(f"known_wrong_names lists {bad!r}, which is a correct spelling of a published name")
             wrong[bad.lower()] = good
             wrong[normalize_name("pypi", bad)] = good
         return cls(rows, wrong, [p.lower() for p in doc.get("owned_prefixes", [])])

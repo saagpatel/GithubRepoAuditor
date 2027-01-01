@@ -1,6 +1,7 @@
 """Reading files by their shape: which lines may hold a command, and how broken lines are joined."""
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +33,26 @@ class UnitTests(ToolTestCase):
         got = {(u.line, u.text) for u in extract_units("c.json", text)}
         self.assertIn((2, "uvx foo --x"), got)
         self.assertIn((3, "uvx --from pkg==1.0 tool"), got)
+
+    def test_arrays_with_extras_other_keys_and_either_order(self):
+        def texts(path, text):
+            return [u.text for u in extract_units(path, text)]
+
+        self.assertIn("pip install checkseal[dev]==9.0", texts("a.py", 'run(["pip", "install", "checkseal[dev]==9.0"])\n'))
+        servers = {"servers": {
+            "env between": {"command": "uvx", "env": {"A": "]}", "command": "other"}, "args": ["--from", "pkg[x]==1.0", "tool"]},
+            "args first": {"args": ["-y", "pkg@1"], "type": "stdio", "command": "npx"},
+            "no args": {"command": "npx"},
+            "no command": {"args": ["stray"]},
+        }}
+        for indent in (None, 2):
+            got = texts("a.json", json.dumps(servers, indent=indent))
+            self.assertEqual([t for t in got if " " in t], ["uvx --from pkg[x]==1.0 tool", "npx -y pkg@1"])
+        toml = '[mcp.a]\ncommand = "uvx"\nenv = { A = "1" }\nargs = ["pkg==1"]\n[mcp.b]\ncommand = "npx"\n[mcp.c]\nargs = ["stray"]\n'
+        got = texts("a.toml", toml)
+        self.assertIn("uvx pkg==1", got)
+        self.assertFalse([t for t in got if "stray" in t])
+        self.assertIn("npx -y pkg@1", texts("a.yml", "s:\n  command: npx\n  env:\n    A: 1\n  args:\n    - -y\n    - pkg@1\n"))
 
     def test_yaml_command_and_args(self):
         got = [u.text for u in extract_units("c.yml", "command: npx\nargs:\n  - -y\n  - pkg@1.2.3\n")]

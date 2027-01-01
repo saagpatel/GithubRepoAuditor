@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Refresh packages.json from the public stores and each source repo.
 
-Network script, read-only: it calls the public PyPI and npm JSON APIs, runs
+Network script, read-only: it calls the public PyPI and npm JSON APIs, reads the
+command names inside the published wheel (never installing or running it), runs
 `git ls-remote` against public repos, and reads each repo's manifest from
-raw.githubusercontent.com. It never publishes, tags or writes anywhere but the
+raw.githubusercontent.com. A row without a manifest uses the store only. It never publishes, tags or writes anywhere but the
 packages.json it is given.
 
 Each row in packages.json carries static fields (name, store, repo, manifest,
@@ -17,12 +18,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import configparser
 import datetime as _dt
+import hashlib
+import io
 import json
 import subprocess
 import sys
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -34,11 +39,6 @@ from versions import parse_version  # noqa: E402
 USER_AGENT = "printed-commands-refresh"
 TIMEOUT = 25
 
-# Static fields a person owns. Everything else is rewritten on refresh.
-STATIC = (
-    "name", "store", "repo", "manifest", "found_by", "note",
-    "deprecated", "successor", "tag_prefixes",
-)
 LIVE_ORDER = (
     "name", "store", "owner", "owner_basis", "source", "license",
     "live_version", "code_version", "release_tag", "tag_status",
@@ -68,6 +68,12 @@ def http_text(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
         return resp.read().decode("utf-8", "replace")
+
+
+def http_bytes(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        return resp.read()
 
 
 def git_remote(repo: str, *args: str, patterns: tuple = ()) -> str:
@@ -167,6 +173,7 @@ def refresh_pypi(row: dict) -> dict:
         "store_url": f"https://pypi.org/project/{row['name']}/",
         "last_published": last,
         "published_versions": versions,
+        "commands": wheel_commands(data["releases"].get(info["version"]) or data.get("urls") or []),
         "extras": sorted(info.get("provides_extra") or []),
         "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)",
         "owner": row["repo"].split("/")[0],
@@ -185,19 +192,37 @@ def refresh_npm(row: dict) -> dict:
         "store_url": f"https://www.npmjs.com/package/{row['name']}",
         "last_published": data.get("time", {}).get(live),
         "published_versions": versions,
+        "commands": npm_commands(vdata, row["name"]),
         "extras": [],
         "owner_basis": "npm maintainers (account names only)",
         "owner": ", ".join(maint) or row["repo"].split("/")[0],
     }
 
 
-def commands_from_manifest(store: str, manifest: dict, name: str) -> list[str]:
-    if store == "pypi":
-        return sorted((manifest.get("project", {}).get("scripts") or {}).keys())
-    bins = manifest.get("bin")
+def wheel_commands(files: list[dict]) -> list[str] | None:
+    """Console commands of the published wheel, or None when the release has no wheel to read."""
+    wheel = next((f for f in files if f.get("packagetype") == "bdist_wheel" and not f.get("yanked")), None)
+    if wheel is None:
+        return None
+    data = http_bytes(wheel["url"])
+    if hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
+        raise RuntimeError(f"{wheel['filename']} does not match the digest the store gives")
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        name = next((n for n in archive.namelist() if n.endswith(".dist-info/entry_points.txt")), None)
+        if name is None:
+            return []
+        parser = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+        parser.optionxform = str  # command names keep their case
+        parser.read_string(archive.read(name).decode("utf-8"))
+    return sorted(parser["console_scripts"]) if parser.has_section("console_scripts") else []
+
+
+def npm_commands(version_data: dict, name: str) -> list[str]:
+    """Commands of the published npm version, from the `bin` field the registry keeps for it."""
+    bins = version_data.get("bin")
     if isinstance(bins, str):
         return [name.split("/")[-1]]
-    return sorted((bins or {}).keys())
+    return sorted(bins or {})
 
 
 def code_version_of(store: str, manifest: dict, tags: list[str]) -> str | None:
@@ -212,26 +237,29 @@ def code_version_of(store: str, manifest: dict, tags: list[str]) -> str | None:
     return str(manifest.get("version")) if manifest.get("version") else None
 
 
-def refresh_row(row: dict) -> dict:
-    store = row["store"]
-    store_part = refresh_pypi(row) if store == "pypi" else refresh_npm(row)
+NOT_READ = "not checked: the source repo is not read for this row"
+
+
+def source_fields(row: dict, live: str) -> dict:
+    """What the source repo says. A row without a manifest is store-only: its link is kept, nothing is fetched."""
+    if not row.get("manifest"):
+        return {"source": row["source"], "default_branch": None, "code_version": None, "release_tag": None, "tag_status": NOT_READ}
     repo = row["repo"]
     branch = default_branch(repo)
     tags = remote_tags(repo)
-    manifest = read_manifest(repo, branch, row["manifest"]) if row.get("manifest") else {}
-    prefixes = list(row.get("tag_prefixes") or [])
-    tag = match_tag(tags, row["name"], store_part["live_version"], prefixes)
-    out = dict(row)
-    out.update(store_part)
-    out.update(
-        source=f"https://github.com/{repo}",
-        default_branch=branch,
-        code_version=code_version_of(store, manifest, tags) if manifest else None,
-        commands=commands_from_manifest(store, manifest, row["name"]) if manifest else row.get("commands", []),
-        release_tag=tag,
-        tag_status="found" if tag else "none: no git tag names the live version",
-        last_checked=now_pacific(),
-    )
+    tag = match_tag(tags, row["name"], live, list(row.get("tag_prefixes") or []))
+    return {
+        "source": f"https://github.com/{repo}",
+        "default_branch": branch,
+        "code_version": code_version_of(row["store"], read_manifest(repo, branch, row["manifest"]), tags),
+        "release_tag": tag,
+        "tag_status": "found" if tag else "none: no git tag names the live version",
+    }
+
+
+def refresh_row(row: dict) -> dict:
+    store_part = refresh_pypi(row) if row["store"] == "pypi" else refresh_npm(row)
+    out = {**row, **store_part, **source_fields(row, store_part["live_version"]), "last_checked": now_pacific()}
     ordered = {k: out[k] for k in LIVE_ORDER if k in out}
     for k in out:
         ordered.setdefault(k, out[k])
@@ -247,6 +275,10 @@ def main(argv: list[str] | None = None) -> int:
 
     path = Path(args.file)
     doc = json.loads(path.read_text())
+    unknown = sorted(set(args.only) - {row["name"] for row in doc["packages"]})
+    if unknown:
+        print(f"error: no such package in {path.name}: {', '.join(unknown)}", file=sys.stderr)
+        return 2
     failures = 0
     changed = 0
     new_rows = []
@@ -256,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         try:
             fresh = refresh_row(row)
-        except (urllib.error.URLError, RuntimeError, KeyError, ValueError, OSError) as exc:
+        except (urllib.error.URLError, RuntimeError, KeyError, ValueError, OSError, zipfile.BadZipFile, configparser.Error) as exc:
             print(f"FAIL {row['name']}: {exc}", file=sys.stderr)
             failures += 1
             new_rows.append(row)
@@ -269,7 +301,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ok      {row['name']} {fresh['live_version']}")
         new_rows.append(fresh)
     doc["packages"] = new_rows
-    doc["checked_at"] = now_pacific()
+    if not failures and not args.only:
+        doc["checked_at"] = now_pacific()  # the last time every package was checked
     if args.check:
         return 1 if (changed or failures) else 0
     dump_file(path, doc)

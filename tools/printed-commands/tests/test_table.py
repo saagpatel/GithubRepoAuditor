@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from support import TOOL
 import compact_json
-from table import PackageTable
+from table import ConfigError, PackageTable
 
 
 class TableTests(unittest.TestCase):
@@ -23,7 +25,7 @@ class TableTests(unittest.TestCase):
                     self.assertIn(key, row)
                 self.assertTrue(row["live_version"])
                 self.assertRegex(row["last_checked"], r"^\d{4}-\d\d-\d\dT")
-                self.assertTrue(row["release_tag"] or row["tag_status"].startswith("none"))
+                self.assertTrue(row["release_tag"] or row["tag_status"].startswith(("none", "not checked")))
                 self.assertIn(row["live_version"], row["published_versions"])
 
     def test_the_named_packages_are_present(self):
@@ -44,6 +46,14 @@ class TableTests(unittest.TestCase):
     def test_table_loads_and_has_no_duplicates(self):
         table = PackageTable.load(TOOL / "packages.json")
         self.assertEqual(len(table.rows), len(self.doc["packages"]))
+
+    def test_a_correct_spelling_cannot_be_listed_as_wrong(self):
+        for bad in ("vcr_core", "VCR.Core", "mcp-trust"):
+            doc = {"packages": self.doc["packages"], "known_wrong_names": {bad: "vcr-core"}}
+            path = Path(tempfile.mkdtemp()) / "packages.json"
+            path.write_text(json.dumps(doc))
+            with self.subTest(bad), self.assertRaisesRegex(ConfigError, "correct spelling"):
+                PackageTable.load(path)
 
 
 class CompactJsonTests(unittest.TestCase):
