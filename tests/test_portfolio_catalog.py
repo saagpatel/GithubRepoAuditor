@@ -5,6 +5,8 @@ import tempfile
 
 from pathlib import Path
 
+import pytest
+
 from github_repo_auditor.portfolio_catalog import (
     build_catalog_line,
     build_intent_alignment_summary,
@@ -754,3 +756,17 @@ def test_invalid_enum_reported_even_when_default_exists(tmp_path):
         "entry 'demo' has invalid criticality: hihg" in e for e in loaded["errors"]
     )
     assert any("group 'g' has invalid criticality: hihg" in e for e in loaded["errors"])
+
+
+@pytest.mark.parametrize("bad", ["false", "0"])
+def test_falsey_enum_values_reported_even_when_default_exists(tmp_path, bad):
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "defaults:\n  criticality: medium\n"
+        f"repos:\n  demo:\n    criticality: {bad}\n"
+        f"groups:\n  g:\n    path_prefixes: [a]\n    criticality: {bad}\n",
+        encoding="utf-8",
+    )
+    loaded = load_portfolio_catalog(catalog)
+    assert any("entry 'demo' has invalid criticality" in e for e in loaded["errors"])
+    assert any("group 'g' has invalid criticality" in e for e in loaded["errors"])
