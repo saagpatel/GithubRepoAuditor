@@ -41,7 +41,7 @@ def test_private_registry_roundtrip(select, tmp_path, monkeypatch):
     assert registry["entry_count"] == 1
     assert registry["entries"][0]["notion_local_page_id"] is None
     assert PAGE not in json.dumps(registry)
-    assert reg.load_overrides_config(bad)[0] == {"renamed": "supp:widget"}
+    assert reg.load_overrides_config(None)[0] == reg.DEFAULT_OVERRIDES
     index = reg.build_index(json.loads(json.dumps(registry)))
     for spelling in ["sample/widget", "renamed", "Earlier", "Previous"]:
         assert reg.resolve(spelling, index)["canonical_key"] == "new"

@@ -210,8 +210,8 @@ def load_overrides_config(
     dict[str, str],
     dict[str, str],
 ]:
-    """A configured private policy replaces identity fields, never source paths."""
-    return _registry_policy(config_path, private_identity())
+    """Read the public policy only. Private consumers select the full policy once."""
+    return _registry_policy(config_path, None)
 
 
 def _registry_policy(config_path, selected):
