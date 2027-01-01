@@ -1,0 +1,162 @@
+"""Which files are read, and which are left alone."""
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+
+from support import ToolTestCase, new_folder
+from walk import SKIP_DIRS, admit, iter_files, may_hold_secrets, read_text
+
+
+class WalkTests(ToolTestCase):
+    def test_files_that_may_hold_secrets_are_never_opened(self):
+        root = new_folder()
+        secret = (
+            ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "api_key.txt", "access-token.json", "passwords.txt", "x-firebase-adminsdk-1.json", "a.ovpn", "prod.tfvars", "terraform.tfvars.json", "prod.auto.tfvars.json", "a.tfvars.json.bak", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
+        )
+        plain = (".env.example", ".env.sample", ".env.dist", "tokens.md", "api-keys.md", "tokenizer.json", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md", "README.md.bak", "author.json", "id_card.md")
+        for name in (*secret, *plain):
+            (root / name).parent.mkdir(exist_ok=True)
+            (root / name).write_text("uvx a")
+        self.assertEqual({p.relative_to(root).as_posix() for p in iter_files(root, SKIP_DIRS)}, set(plain))
+        for name in ("allowlist.private.json", "Secrets/b.md", ".SSH/c"):
+            (root / name).parent.mkdir(exist_ok=True)
+            (root / name).write_text("uvx a")
+        self.assertEqual({p.relative_to(root).as_posix() for p in iter_files(root, SKIP_DIRS)}, set(plain))
+        outside = new_folder()
+        (outside / "x.md").write_text("uvx a")
+        (root / "file.md").symlink_to(outside / "x.md")
+        (root / "folder").symlink_to(outside)
+        for name in ("allowlist.private.json", "Secrets", "Secrets/b.md", ".ssh/config", ".SSH/c", "file.md", "folder"):
+            unread = []
+            self.assertEqual((list(iter_files(root / name, SKIP_DIRS, unread)), len(unread)), ([], 1), name)
+        unread = []
+        self.assertEqual(list(iter_files(root / ".env", SKIP_DIRS, unread)), [])
+        self.assertEqual([(Path(p).name, why) for p, why in unread], [(".env", "may hold secrets, so it is not opened")])
+
+    def test_links_on_the_way(self):
+        home = new_folder()
+        outside, repo = home / "outside", home / "repo"
+        for folder in (outside / "in", outside / ".ssh", repo / ".git"):
+            folder.mkdir(parents=True)
+        for path in (outside / "in/a.md", outside / ".ssh/a.md", repo / "b.md"):
+            path.write_text("uvx a")
+        (repo / "alias").symlink_to(outside)
+        (home / "keys").symlink_to(outside / ".ssh")
+        (home / "link").symlink_to(repo)
+        for path in (repo / "alias/in/a.md", repo / "alias/in", home / "keys/a.md"):
+            unread: list = []
+            self.assertEqual((list(iter_files(path, SKIP_DIRS, unread)), len(unread)), ([], 1), path)
+        self.assertEqual(admit(home / "link"), (repo, ""))  # a repo may be named by a link to it
+        self.assertEqual([p.name for p in iter_files(home / "link/b.md", SKIP_DIRS)], ["b.md"])
+        self.assertIsNone(read_text(repo / "alias/in") or read_text(home / "link"))
+
+    def test_wide_encodings(self):
+        path = new_folder() / "a.md"
+        for codec in ("utf-16", "utf-16-le", "utf-16-be", "utf-32"):
+            path.write_bytes("pip install mcp-audit\n".encode(codec))
+            self.assertEqual(read_text(path), "pip install mcp-audit\n", codec)
+
+    def test_a_byte_order_mark_is_not_text(self):
+        path = new_folder() / "a.md"
+        path.write_bytes(b"\xef\xbb\xbf```sh\nuvx a\n```\n")
+        self.assertEqual(read_text(path), "```sh\nuvx a\n```\n")
+
+    def test_a_named_pipe_is_not_waited_for(self):
+        root, unread = new_folder(), []
+        os.mkfifo(root / "a.md")
+        self.assertEqual([read_text(p, unread) for p in iter_files(root, SKIP_DIRS)], [None])
+        self.assertEqual([why for _, why in unread], ["not a regular file"])
+
+    def test_copies_of_secret_files(self):
+        for name in (".env", ".npmrc", "id_ed25519", "allowlist.private.json", "server.pem", "credentials.json"):
+            for copy in ("{}~", "{}.~1~", "{}.bak", "{}.bak~", "{}.old.bak", "{}.bak2", "{}.orig", ".{}.swp", ".{}.swo", "#{}#", "{}.1", "{} copy", "{} copy 2", "{}.save", "{}-copy", "{}.backup~"):
+                self.assertTrue(may_hold_secrets(Path(copy.format(name))), copy.format(name))
+        for name in ("allowlist.private copy.json", "allowlist.private (1).json", "allowlist.private 2.json", "allowlist.private copy 3.json", "credentials copy.json", "credentials (2).json", "credentials-copy.json", "server copy.pem", "id_rsa (1)", "prod copy.env", ".env (1)", "credentials copy.json.bak", "secrets.old.yaml"):
+            self.assertTrue(may_hold_secrets(Path(name)), name)
+        for name in ("notes copy.md", "README (1).md", "data 2.json", "config copy.json", "copy.json", "README.md~", "notes.bak", "#a.md#", "page 2.md", "v1.2", "a~b.md", "~", "#", ".bak", "1"):
+            self.assertFalse(may_hold_secrets(Path(name)), name)
+
+    def test_what_is_swapped_during_the_check(self):
+        """Whenever the swap happens, a path outside is never given, or it is refused by its name."""
+        real = Path.resolve
+        for when in range(1, 5):
+            home = new_folder()
+            (home / "repo/.git").mkdir(parents=True)
+            (home / "out").mkdir()
+            for name in ("out/.env", "out/b.md", "repo/a.md", "plain.md"):
+                (home / name).write_text("x")
+            for start, target in (("repo/a.md", "out/.env"), ("repo/a.md", "out/b.md"), ("plain.md", "out/.env")):
+                place, calls = home / start, []
+
+                def resolve(path, *args, place=place, target=target, calls=calls, when=when, **more):
+                    calls.append(path)
+                    if len(calls) == when:
+                        place.unlink()
+                        place.symlink_to(home / target)
+                    return real(path, *args, **more)
+
+                with unittest.mock.patch.object(Path, "resolve", resolve):
+                    found = list(iter_files(place, SKIP_DIRS))
+                self.assertIn(found, ([], [home / start]), (when, start, target))
+                for one in found:
+                    self.assertIn(read_text(one), (None, "x"))
+                    self.assertTrue(one.is_symlink() is False or read_text(one) is None)
+                place.unlink()
+                place.write_text("x")
+
+    def test_what_is_swapped_after_the_check(self):
+        """A file or a folder on the way that turns into a link before it is opened."""
+        for swap in ("a/b/c.md", "a/b", "a"):
+            root, secret = new_folder(), new_folder()
+            for place in (root, secret):
+                (place / "a/b").mkdir(parents=True)
+                (place / "a/b/c.md").write_text("uvx a" if place == root else "secret")
+            (found,) = iter_files(root, SKIP_DIRS)
+            self.assertEqual(read_text(found), "uvx a")
+            (root / swap).rename(root / "old")
+            (root / swap).symlink_to(secret / swap)
+            unread: list = []
+            self.assertIsNone(read_text(found, unread), swap)
+            self.assertEqual(len(unread), 1)
+
+    def test_skips_dependencies_locks_and_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "node_modules").mkdir()
+            (root / "node_modules" / "x.md").write_text("uvx x")
+            (root / "uv.lock").write_text("uvx x")
+            (root / "keep.md").write_text("uvx x")
+            (root / "blob.dat").write_bytes(b"\0\1\2")
+            names = {p.name for p in iter_files(root, SKIP_DIRS)}
+            self.assertEqual(names, {"keep.md", "blob.dat"})
+            self.assertIsNone(read_text(root / "blob.dat"))
+            self.assertEqual(read_text(root / "keep.md"), "uvx x")
+
+    def test_what_cannot_be_read_is_named(self):
+        root = new_folder()
+        (root / "locked").mkdir()
+        (root / "locked" / "a.md").write_text("uvx a")
+        (root / "big.md").write_text("uvx a")
+        (root / "gone.md").write_text("uvx a")
+        (root / "wide.ps1").write_bytes("uvx b".encode("utf-16"))
+        (root / "blob").write_bytes(b"\0\1")
+        for path in ("locked", "gone.md"):
+            (root / path).chmod(0)
+        unread: list = []
+        try:
+            with unittest.mock.patch("walk.MAX_FILE_BYTES", 30):
+                (root / "big.md").write_text("x" * 31)
+                texts = [read_text(p, unread) for p in iter_files(root, set(), unread)]
+        finally:
+            for path in ("locked", "gone.md"):
+                (root / path).chmod(0o700)
+        self.assertEqual([t for t in texts if t], ["uvx b"])
+        self.assertEqual(sorted(Path(p).name for p, _ in unread), ["big.md", "gone.md", "locked"])
+
+
+if __name__ == "__main__":
+    unittest.main()

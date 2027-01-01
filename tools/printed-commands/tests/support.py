@@ -27,7 +27,7 @@ def line_of(path: Path, needle: str) -> int:
 
 def new_folder() -> Path:
     """A temporary folder that is gone when the tests end."""
-    folder = Path(tempfile.mkdtemp(prefix="printed-commands-"))
+    folder = Path(tempfile.mkdtemp(prefix="printed-commands-")).resolve()
     atexit.register(shutil.rmtree, folder, ignore_errors=True)
     return folder
 
