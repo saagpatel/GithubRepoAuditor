@@ -299,11 +299,13 @@ def load_latest_portfolio_truth(
         # A failed read never establishes freshness or supplies proposal evidence.
         from github_repo_auditor.portfolio_truth_validate import (
             canonicalize_prior_security_truth_payload,
+            require_bound_prior_security_evidence,
         )
 
         payload = canonicalize_prior_security_truth_payload(
             payload, security_max_age_hours=security_max_age_hours
         )
+        require_bound_prior_security_evidence(payload)
         return path, payload
     except (
         OSError,
@@ -374,15 +376,20 @@ def build_weekly_command_center_digest(
         weekly_pack.get("queue_pressure_summary")
     )
 
+    truth_unknown = freshness["status"] == "unknown"
     headline = (
-        "Refresh the audit report before acting on control-center queue pressure."
+        "Check portfolio truth before acting on control-center queue pressure."
+        if source_is_stale and truth_unknown
+        else "Refresh the audit report before acting on control-center queue pressure."
         if source_is_stale
         else _safe_text(operator_summary.get("headline"))
         or _safe_text(weekly_story.get("headline"))
         or "No weekly headline is recorded yet."
     )
     decision = (
-        "Refresh the audit report, then rerun the read-only control center before choosing a repo action."
+        "Check or regenerate the portfolio truth snapshot, then rerun the read-only control center before choosing a repo action."
+        if source_is_stale and truth_unknown
+        else "Refresh the audit report, then rerun the read-only control center before choosing a repo action."
         if source_is_stale
         else operator_decision
         or _safe_text(weekly_story.get("decision"))
@@ -403,7 +410,9 @@ def build_weekly_command_center_digest(
                 "state": "refresh-needed",
                 "headline": freshness["summary"],
                 "next_step": (
-                    "Refresh the audit report, then rerun the read-only control center."
+                    "Check or regenerate the portfolio truth snapshot, then rerun the read-only control center."
+                    if truth_unknown
+                    else "Refresh the audit report, then rerun the read-only control center."
                 ),
                 "reason_codes": [freshness["status"]],
             }

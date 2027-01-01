@@ -87,6 +87,7 @@ def test_cli_preserves_warning_when_truth_is_unavailable(
     output = capsys.readouterr()
     assert "Retained review items: 1" in output.out + output.err
     assert "Portfolio truth freshness is unknown" in output.out + output.err
+    assert "RepoC security posture changed" not in output.out + output.err
 
 
 def test_truth_reader_accepts_local_valid_input_and_rejects_links(
@@ -157,3 +158,73 @@ def test_weekly_reader_forwards_explicit_freshness_policy(
         tmp_path, security_max_age_hours=8
     ) == (path, local_weekly_truth)
     assert seen == [8]
+
+
+def test_unbound_receipt_backed_prior_evidence_is_rejected(
+    tmp_path, monkeypatch, local_weekly_truth
+):
+    import copy
+
+    from github_repo_auditor import portfolio_truth_validate as validate
+
+    unbound = copy.deepcopy(local_weekly_truth)
+    unbound["projects"][0].setdefault("security", {})["receipt_schema_version"] = "1"
+    unbound.setdefault("inputs", {})["github_security"] = {}
+    with pytest.raises(ValueError, match="not immutably bound"):
+        validate.require_bound_prior_security_evidence(unbound)
+    bound = copy.deepcopy(unbound)
+    bound["inputs"]["github_security"] = {"receipt_id": "r", "content_sha256": "h"}
+    validate.require_bound_prior_security_evidence(bound)
+    validate.require_bound_prior_security_evidence(local_weekly_truth)
+
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(unbound))
+    monkeypatch.setattr(
+        validate,
+        "canonicalize_prior_security_truth_payload",
+        lambda payload, **_: payload,
+    )
+    assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
+
+
+@pytest.mark.parametrize("clock", [20260804, "not-a-date", ""])
+def test_cli_reports_unknown_report_age_for_unusable_report_clock(
+    tmp_path, monkeypatch, capsys, local_weekly_truth, clock
+):
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-offline-token")
+    (tmp_path / "portfolio-truth-latest.json").write_text(
+        json.dumps(local_weekly_truth)
+    )
+    report = {
+        "username": "testuser",
+        "generated_at": clock,
+        "review_summary": {"status": "open"},
+    }
+    (tmp_path / "audit-report-testuser-2026-08-04.json").write_text(json.dumps(report))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "triage",
+            "testuser",
+            "--control-center",
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    cli.main()
+    assert list(tmp_path.glob("weekly-command-center-testuser-*.json"))
+    output = capsys.readouterr()
+    assert "audit report timestamp is missing" in output.out + output.err
+
+
+def test_unknown_truth_directs_the_operator_to_truth_not_the_audit_report():
+    report = {"generated_at": "2026-08-04T12:00:00+00:00"}
+    digest = weekly_command_center.build_weekly_command_center_digest(
+        report, {"operator_queue": []}, portfolio_truth={}
+    )
+    assert digest["source_freshness"]["status"] == "unknown"
+    assert "portfolio truth" in digest["decision"]
+    assert "audit report" not in digest["decision"]
+    section = digest["section_digest"][0]
+    assert "portfolio truth" in section["next_step"]

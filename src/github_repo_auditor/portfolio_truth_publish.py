@@ -43,6 +43,7 @@ from github_repo_auditor.portfolio_truth_sources import (
 from github_repo_auditor.portfolio_truth_types import truth_latest_path
 from github_repo_auditor.portfolio_truth_validate import (
     canonicalize_prior_security_truth_payload,
+    require_bound_prior_security_evidence,
     validate_portfolio_report_markdown,
     validate_publish_targets,
     validate_registry_markdown,
@@ -210,14 +211,10 @@ def load_prior_security_evidence(
         for project in projects
         if (project.get("security") or {}).get("receipt_schema_version")
     ]
-    if receipt_projects:
-        github_security = (canonical.get("inputs") or {}).get("github_security") or {}
-        if not github_security.get("receipt_id") or not github_security.get(
-            "content_sha256"
-        ):
-            raise PortfolioTruthPublishError(
-                "Prior PortfolioTruth security evidence is not immutably bound."
-            )
+    try:
+        require_bound_prior_security_evidence(canonical)
+    except ValueError as exc:
+        raise PortfolioTruthPublishError(str(exc)) from exc
 
     prior_security_metadata = (canonical.get("inputs") or {}).get(
         "github_security"

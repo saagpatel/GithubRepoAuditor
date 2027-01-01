@@ -2025,6 +2025,27 @@ def _project_decision_for_security_policy(
     return risk, attention
 
 
+def require_bound_prior_security_evidence(canonical: Mapping[str, Any]) -> None:
+    """Reject receipt-backed prior evidence that names no receipt and content hash.
+
+    Publication, cohort planning and the weekly reader share this check, so a
+    snapshot that publication would refuse never supplies evidence elsewhere.
+    """
+    projects = canonical.get("projects") or []
+    if not any(
+        (project.get("security") or {}).get("receipt_schema_version")
+        for project in projects
+    ):
+        return
+    github_security = (canonical.get("inputs") or {}).get("github_security") or {}
+    if not github_security.get("receipt_id") or not github_security.get(
+        "content_sha256"
+    ):
+        raise ValueError(
+            "Prior PortfolioTruth security evidence is not immutably bound."
+        )
+
+
 def canonicalize_prior_security_truth_payload(
     payload: Mapping[str, Any],
     *,

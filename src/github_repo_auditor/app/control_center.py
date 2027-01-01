@@ -59,10 +59,13 @@ def run_control_center_mode(args: Any, parser: Any) -> None:
         normalized, output_dir=output_dir, triage_view=args.triage_view
     )
     snapshot = enrich_control_center_snapshot_from_report(normalized, snapshot, args)
+    try:
+        report_clock = parse_iso_datetime(normalized.get("generated_at"))
+    except (AttributeError, TypeError, ValueError):
+        # An unusable report clock is judged by the freshness check, not here.
+        report_clock = None
     artifact_generated_at = report_artifact_datetime(
-        report_path,
-        parse_iso_datetime(normalized.get("generated_at"))
-        or datetime.now(timezone.utc),
+        report_path, report_clock or datetime.now(timezone.utc)
     )
     json_artifact, md_artifact, weekly_json, weekly_md, payload = (
         write_control_center_artifacts(
