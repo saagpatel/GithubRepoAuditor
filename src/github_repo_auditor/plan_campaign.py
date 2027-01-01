@@ -77,14 +77,17 @@ class CampaignPlanPacket:
 # ---------------------------------------------------------------------------
 
 
-def candidates_from_truth(truth: dict) -> list[dict]:
+def candidates_from_truth(truth: dict, *, owner: str | None = None) -> list[dict]:
     """Return campaign candidates from a portfolio truth snapshot.
 
     A snapshot keeps its entries under ``projects``. Only a project with a
     repository identity can be a campaign target, so local-only and supplementary
     projects are skipped. The older flat ``repos`` or ``results`` lists are still
-    read as they are. Fields the snapshot does not record are left out, and the
-    prompt shows them as unknown.
+    read as they are. With ``owner`` only that owner's repositories are kept, because
+    an approved action is applied under one owner and must not reach a same-named
+    repository of another. Fields the snapshot does not record are left out, and the
+    prompt shows them as unknown. The snapshot's archived flag also covers a declared
+    lifecycle, so it is passed as ``lifecycle_archived``, not as GitHub's flag.
     """
     flat = truth.get("repos", truth.get("results"))
     if flat is not None:
@@ -100,16 +103,18 @@ def candidates_from_truth(truth: dict) -> list[dict]:
             "supp:"
         ):
             continue
+        if owner and repo_full_name.split("/", 1)[0].casefold() != owner.casefold():
+            continue
         stack = derived.get("stack") or []
         candidates.append(
             {
                 "repo_name": repo_full_name.rsplit("/", 1)[-1],
                 "full_name": repo_full_name,
                 "description": (project.get("declared") or {}).get("purpose") or "",
-                "primary_language": str(stack[0]) if stack else "",
+                "stack": [str(item) for item in stack],
                 "has_readme": int(derived.get("readme_char_count") or 0) > 0,
                 "has_license": bool(derived.get("has_license")),
-                "archived": bool(derived.get("archived")),
+                "lifecycle_archived": bool(derived.get("archived")),
             }
         )
     return candidates
@@ -205,28 +210,43 @@ def _build_action_prompt(repo: dict, *, goal: str) -> str:
     repo_name = str(repo.get("repo_name") or repo.get("name") or "unknown")
     description = str(repo.get("description") or "")
     language = str(repo.get("primary_language") or repo.get("language") or "")
-    topics = repo.get("topics") or []
-    if isinstance(topics, list):
+    stack = repo.get("stack")
+    topics = repo.get("topics")
+    if topics is None:
+        topics_str = "unknown"
+    elif isinstance(topics, list):
         topics_str = ", ".join(str(t) for t in topics) if topics else "none"
     else:
         topics_str = str(topics)
     has_readme = bool(repo.get("has_readme") or repo.get("readme_exists"))
     has_license = bool(repo.get("has_license") or repo.get("license"))
-    stars = int(repo.get("stars") or repo.get("stargazers_count") or 0)
-    archived = bool(repo.get("archived") or repo.get("is_archived"))
+    stars = repo.get("stars", repo.get("stargazers_count"))
+    stars_str = "unknown" if stars is None else str(int(stars))
+    archived = repo.get("archived", repo.get("is_archived"))
+    archived_str = "unknown" if archived is None else str(bool(archived))
+    lines = [
+        f"Repository: {repo_name}",
+        f"Description: {description or '(none)'}",
+        f"Language: {language or '(unknown)'}",
+    ]
+    if stack:
+        lines.append(f"Detected stack: {', '.join(str(item) for item in stack)}")
+    lines += [
+        f"Topics: {topics_str}",
+        f"Has README: {has_readme}",
+        f"Has license: {has_license}",
+        f"Stars: {stars_str}",
+        f"Archived: {archived_str}",
+    ]
+    if "lifecycle_archived" in repo:
+        lines.append(
+            f"Portfolio lifecycle archived: {bool(repo['lifecycle_archived'])}"
+        )
 
     return (
-        f"{_SYSTEM_PROMPT}\n\n"
-        f"Campaign goal: {goal}\n\n"
-        f"Repository: {repo_name}\n"
-        f"Description: {description or '(none)'}\n"
-        f"Language: {language or '(unknown)'}\n"
-        f"Topics: {topics_str}\n"
-        f"Has README: {has_readme}\n"
-        f"Has license: {has_license}\n"
-        f"Stars: {stars}\n"
-        f"Archived: {archived}\n\n"
-        "JSON response:"
+        f"{_SYSTEM_PROMPT}\n\nCampaign goal: {goal}\n\n"
+        + "\n".join(lines)
+        + ("\n\nJSON response:")
     )
 
 

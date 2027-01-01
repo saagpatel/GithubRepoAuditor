@@ -174,7 +174,9 @@ def _run_plan_campaign_mode(args) -> None:
 
     try:
         raw = json.loads(truth_path.read_text(encoding="utf-8"))
-        audit_results: list[dict] = candidates_from_truth(raw)
+        audit_results: list[dict] = candidates_from_truth(
+            raw, owner=str(getattr(args, "username", "") or "") or None
+        )
     except (OSError, json.JSONDecodeError) as exc:
         print_info(f"Error reading portfolio-truth-latest.json: {exc}")
         return

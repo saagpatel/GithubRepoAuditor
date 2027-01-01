@@ -603,9 +603,9 @@ class TestPlanCampaignReadsSnapshotProjects:
         truth = {
             "projects": [
                 self._project(
-                    "alpha", "owner/alpha", purpose="A tool", stack=["python"]
+                    "alpha", "someuser/alpha", purpose="A tool", stack=["python"]
                 ),
-                self._project("beta", "owner/beta", archived=True),
+                self._project("beta", "someuser/beta", archived=True),
             ]
         }
         names = [c["repo_name"] for c in self._run(tmp_path, truth)]
@@ -615,16 +615,18 @@ class TestPlanCampaignReadsSnapshotProjects:
         truth = {
             "projects": [
                 self._project(
-                    "alpha", "owner/alpha", purpose="A tool", stack=["python", "sql"]
+                    "alpha", "someuser/alpha", purpose="A tool", stack=["python", "sql"]
                 ),
-                self._project("beta", "owner/beta", archived=True),
+                self._project("beta", "someuser/beta", archived=True),
             ]
         }
         alpha, beta = self._run(tmp_path, truth)
         assert alpha["description"] == "A tool"
-        assert alpha["primary_language"] == "python"
+        assert alpha["stack"] == ["python", "sql"]
         assert alpha["has_license"] is True and alpha["has_readme"] is True
-        assert alpha["archived"] is False and beta["archived"] is True
+        assert alpha["lifecycle_archived"] is False
+        assert beta["lifecycle_archived"] is True
+        assert "archived" not in alpha and "stars" not in alpha
 
     def test_projects_without_a_repository_are_not_campaign_targets(
         self, tmp_path: Path
@@ -633,10 +635,22 @@ class TestPlanCampaignReadsSnapshotProjects:
             "projects": [
                 self._project("local-only", ""),
                 self._project("supp:notes", ""),
-                self._project("alpha", "owner/alpha"),
+                self._project("alpha", "someuser/alpha"),
             ]
         }
         assert [c["repo_name"] for c in self._run(tmp_path, truth)] == ["alpha"]
+
+    def test_repositories_of_another_owner_are_not_campaign_targets(
+        self, tmp_path: Path
+    ) -> None:
+        truth = {
+            "projects": [
+                self._project("shared", "other-org/shared"),
+                self._project("shared", "someuser/shared"),
+            ]
+        }
+        names = [(c["full_name"], c["repo_name"]) for c in self._run(tmp_path, truth)]
+        assert names == [("someuser/shared", "shared")]
 
     def test_the_older_repos_list_still_works(self, tmp_path: Path) -> None:
         truth = {"repos": [{"repo_name": "legacy", "description": "old shape"}]}
@@ -1116,3 +1130,37 @@ class TestCampaignFromLedgerEndToEnd:
             assert len(matching) == 1
             # Should still be approved-manual (not applied)
             assert matching[0].get("status") in ("approved-manual", None, "")
+
+
+class TestPromptDoesNotInventFacts:
+    @staticmethod
+    def _prompt(repo: dict) -> str:
+        from github_repo_auditor.plan_campaign import _build_action_prompt
+
+        return _build_action_prompt(repo, goal="tidy up")
+
+    def test_missing_fields_are_unknown_not_zero_or_none(self) -> None:
+        prompt = self._prompt({"repo_name": "alpha"})
+        assert "Stars: unknown" in prompt
+        assert "Topics: unknown" in prompt
+        assert "Archived: unknown" in prompt
+
+    def test_observed_zero_and_empty_values_are_kept(self) -> None:
+        prompt = self._prompt(
+            {"repo_name": "alpha", "stars": 0, "topics": [], "archived": False}
+        )
+        assert "Stars: 0" in prompt
+        assert "Topics: none" in prompt
+        assert "Archived: False" in prompt
+
+    def test_lifecycle_archive_is_not_presented_as_the_github_flag(self) -> None:
+        prompt = self._prompt({"repo_name": "alpha", "lifecycle_archived": True})
+        assert "Archived: unknown" in prompt
+        assert "Portfolio lifecycle archived: True" in prompt
+
+    def test_a_framework_first_stack_is_shown_as_a_stack(self) -> None:
+        prompt = self._prompt(
+            {"repo_name": "alpha", "stack": ["Next.js", "TypeScript"]}
+        )
+        assert "Detected stack: Next.js, TypeScript" in prompt
+        assert "Language: (unknown)" in prompt
