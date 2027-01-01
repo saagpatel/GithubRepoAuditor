@@ -163,6 +163,7 @@ _ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}
 _JOINED = re.compile(r"(?<!\\)((?:\\\\)*)\\[ \t]*\n\s*")  # how TOML writes one line on several
 _LETTERS = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "0": "\0", '"': '"', "'": "'", "\\": "\\", "`": "`"}
 _MORE_LETTERS = {"/": "/", " ": " ", "e": "\x1b"}  # of JSON, YAML and TOML
+_YAML_LETTERS = {"a": "\a", "v": "\v", "\t": "\t", "_": "\xa0", "N": "\x85", "L": "\u2028", "P": "\u2029"}
 
 
 def _unescape(body: str, kind: str) -> str:
@@ -176,7 +177,7 @@ def _unescape(body: str, kind: str) -> str:
         letter = m.group(6)
         if letter in _LETTERS:
             return _LETTERS[letter]
-        return _MORE_LETTERS.get(letter, m.group(0))
+        return _MORE_LETTERS.get(letter) or (_YAML_LETTERS.get(letter) if kind == "yaml" else None) or m.group(0)
 
     if "\\" not in body:
         return body
@@ -193,8 +194,14 @@ def unquote(raw: str, kind: str = "json") -> str:
     start, end = _inside(raw, kind)
     body, mark = raw[start:end].replace("\r\n", "\n"), raw[0]
     if kind == "yaml":
-        if "\n" in body:  # one line break is a space, and each empty line is a break
-            body = re.sub(r"(?<![\\ \t])[ \t]*\n\s*", lambda m: "\n" * (m.group(0).count("\n") - 1) or " ", body)
+        def fold(m: re.Match) -> str:
+            """One line break is a space, and each empty line is a break. After a backslash the first one is nothing."""
+            part = m.group(0)
+            return part if "\n" not in part else "\n" * (part.count("\n") - 1) or ("" if part[0] == "\\" else " ")
+
+        if "\n" in body:
+            escaped = r"|\\\n\s*|\\[\s\S]" if mark == '"' else ""  # in double quotes a backslash takes the next letter with it
+            body = re.sub(rf"[ \t]*\n\s*{escaped}", fold, body)
         return body.replace("''", "'") if mark == "'" else _unescape(body, kind)
     if kind == "toml":
         body = body[1:] if body[:1] == "\n" and start == 3 else body

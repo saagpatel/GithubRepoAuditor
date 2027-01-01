@@ -8,7 +8,7 @@ import tomllib
 import unittest
 
 from support import ToolTestCase
-from objects import Finds, is_shell, read_tokens
+from objects import Finds, is_shell, read_tokens, unquote
 
 KINDS = {"json": "json", "toml": "toml"}
 
@@ -154,6 +154,12 @@ class ObjectTests(ToolTestCase):
             for mark in ('"""', "'''"):
                 text = f"command = {mark}\r\nuvx{mark}\r\nargs = [{mark}{body}{mark}]\r\n"
                 self.assertEqual(self.words("a.toml", text), [[tomllib.loads(text)["command"], *tomllib.loads(text)["args"]]], text)
+
+    def test_a_text_of_yaml_on_several_lines(self):
+        for raw, want in (
+            ("'C:\\\n  foo'", "C:\\ foo"), ('"C:\\\\\n  foo"', "C:\\ foo"), ('"a\\\n  b"', "ab"), ('"a \\\n\n  b"', "a \nb"), ("'a\n\n\n b'", "a\n\nb"), ('"a  \n b\\ \n c"', "a b  c"), ("'it''s\n so'", "it's so"), ('"\\a\\\t\\_"', "\a\t\xa0"), ('"\\\\\\\n b"', "\\b"),
+        ):
+            self.assertEqual(unquote(raw, "yaml"), want, raw)
 
     def test_is_shell(self):
         for words, want in ((["bash", "-c", "x"], True), (["/bin/sh", "-lc"], True), (["sh", "-e", "-c", "x"], True), (["bash", "x.sh"], False), ([], False), (["uvx", "-c"], False)):
