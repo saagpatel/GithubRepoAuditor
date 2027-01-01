@@ -749,3 +749,31 @@ def test_minimal_supplement_promotion(monkeypatch):
         data = reg.build_project_registry(dict(projects=rows))
         assert data["entry_count"] == 1
         assert reg.resolve("supp:widget", reg.build_index(data))
+
+
+@pytest.mark.parametrize("source", ["bridge", "memory", "notion"])
+def test_historical_aliases_not_owners(source):
+    legacy = {
+        "schema_version": "1.1",
+        "resolution_overrides": {"alpha/widget": "local"},
+        "entries": [
+            {
+                "canonical_key": "supp:widget",
+                "supp_key": "supp:widget",
+                "display_name": "Old project",
+                "repo_full_name": None,
+                "aliases": [source + ":SuppWidget"],
+            },
+            {
+                "canonical_key": "local",
+                "repo_full_name": "team/gadget",
+                "display_name": "Gadget",
+                "aliases": [source + ":Widget"],
+            },
+        ],
+    }
+    index = reg.build_index(json.loads(json.dumps(legacy)))
+    assert reg.resolve("SuppWidget", index) is None
+    assert reg.resolve("Widget", index) is None
+    assert reg.resolve("supp:widget", index)["canonical_key"] == "supp:widget"
+    assert reg.resolve("alpha/widget", index)["canonical_key"] == "local"

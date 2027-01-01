@@ -890,7 +890,6 @@ def build_index(registry: dict) -> dict:
     titles = registry.get("projection_policy", {}).get("notion_title_aliases", {})
     _bindings(titles)
     _bindings(registry.get("resolution_overrides", {}))
-    title_forms = {normalize(raw) for raw in titles if not is_qualified(raw)}
     ambiguous = set()
     norm2entry: dict[str, dict] = {}
     for entry in registry["entries"]:
@@ -907,12 +906,11 @@ def build_index(registry: dict) -> dict:
         forms = {_bare(entry["display_name"]), _bare(entry["canonical_key"])}
         if entry.get("repo_full_name"):
             forms.add(normalize(_repo_base(entry["repo_full_name"])))
+        # Observations from older schema 1.1 writers can reflect a lossy
+        # basename match. Only configured supplements contribute extra forms.
         for alias in entry.get("aliases", []):
-            spelling = _strip_alias_prefix(alias)
             if alias.startswith("supplementary:"):
-                forms.add(_bare(spelling))
-            elif not is_qualified(spelling) and normalize(spelling) not in title_forms:
-                forms.add(normalize(spelling))
+                forms.add(_bare(_strip_alias_prefix(alias)))
         for form in forms:
             if form:
                 if norm2entry.setdefault(form, entry) is not entry:
