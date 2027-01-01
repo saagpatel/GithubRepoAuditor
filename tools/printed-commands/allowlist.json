@@ -70,7 +70,7 @@
       "codes": [
         "mcp-audit-unknown-option"
       ],
-      "contains": "--detials",
+      "command": "mcp-audit check --detials",
       "reason": "A deliberate typo: the page shows that `mcp-audit check --detials` makes the CLI suggest `--details`."
     },
     {

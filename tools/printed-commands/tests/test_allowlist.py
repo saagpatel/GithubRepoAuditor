@@ -29,7 +29,7 @@ class MatchTests(unittest.TestCase):
         entry = AllowEntry(path="*", reason="x", codes=[], contains="mcp-audits==2.1")
         for command, covered in (
             ("pip install mcp-audits==2.1", True), ("pip install mcp-audits==2.1.", True), ("pip install mcp-audits==2.1, then", True), ("pip install mcp-audits==2.1.post1", False), ("pip install mcp-audits==2.1.dev3", False),
-            ("pip install mcp-audits==2.1.x", False), ("pip install mcp-audits==2.1,<9", False), ("pip install mcp-audits==2.1!1", False), ('pip install "mcp-audits==2.1, <9"', False), ("pip install mcp-audits==2.1, or else", True),
+            ("pip install mcp-audits==2.1.x", False), ("pip install mcp-audits==2.1,<9", False), ("pip install mcp-audits==2.1!1", False), ('pip install "mcp-audits==2.1, <9"', False), ('pip install "mcp-audits==2.1 ,<9"', False), ('pip install "mcp-audits==2.1 , <9"', False), ("pip install mcp-audits==2.1, or else", True),
         ):
             self.assertEqual(entry.matches("a", "version-stale", command), covered, command)
         entry = AllowEntry(path="*", reason="x", codes=[], contains="2.1")
@@ -70,6 +70,7 @@ class MatchTests(unittest.TestCase):
             path = new_folder() / name
             path.write_text(json.dumps({"entries": [{"path": "secret-repo/**", "contains": "a", "reason": "x"}]}))
             self.assertEqual("secret-repo" not in load_allowlist(path)[0].label(), private)
+            self.assertEqual("secret-repo" not in repr(load_allowlist(path)) + repr(load_allowlist(path)[0]), private)
             path.write_text(json.dumps({"entries": [{"path": "secret-repo/**"}]}))
             with self.assertRaises(ConfigError) as caught:
                 load_allowlist(path)
@@ -82,14 +83,21 @@ class MatchTests(unittest.TestCase):
         self.assertFalse(e.matches("repo/docs/a.md", "name-wrong", "mcp-audit scan --json x"))
         self.assertFalse(e.matches("repo/docs/a.md", "mcp-audit-scan-refused", "mcp-audit scan"))
 
-    def test_command_is_exact_but_ignores_flattened_prose(self):
+    def test_command_is_exact(self):
         want = "mcp-audit scan --json report.json"
         self.assertTrue(command_matches(want, want))
-        self.assertTrue(command_matches(want, want + "    Generate this receipt."))  # HTML text runs on
-        self.assertFalse(command_matches(want, want + " --ssrf-check"))  # one more option is a different command
-        self.assertFalse(command_matches(want, "uvx --from mcp-audits " + want))
-        self.assertFalse(command_matches(want, "mcp-audit scan --skip-connect --json report.json"))
-        self.assertFalse(command_matches(want, "mcp-audit scan"))
+        for other in (want + " --ssrf-check", want + " ./server.json", want + "  Generate this receipt.", "uvx --from mcp-audits " + want, "mcp-audit scan --skip-connect --json report.json", "mcp-audit scan"):
+            self.assertFalse(command_matches(want, other), other)
+
+    def test_what_the_shipped_entries_do_not_cover(self):
+        entries = load_allowlist(TOOL / "allowlist.json")
+        for path, code, good, others in (
+            ("mcpforge/tests/test_project_metadata.py", "mcp-audit-scan-refused", "mcp-audit scan", ("mcp-audit scan ./server.json", "mcp-audit scan --json")),
+            ("MCPAudit/docs/cli.md", "mcp-audit-unknown-option", "mcp-audit check --detials", ("mcp-audit check --detials --bogus", "mcp-audit check --bogus --detials", "mcp-audit pin --detials")),
+        ):
+            self.assertTrue(any(e.matches(path, code, good) for e in entries), good)
+            for other in others:
+                self.assertFalse(any(e.matches(path, code, other) for e in entries), other)
 
     def test_command_entries_need_one_exact_path_and_a_code(self):
         for bad in (

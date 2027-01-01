@@ -5,9 +5,8 @@ slashes) and can narrow itself:
 
   codes             rule codes it covers (globs)
   contains          whole words that must appear in the printed command; a version counts as one word
-  command           the exact printed command it covers (or a list of them). Words after it that are
-                    not options are ignored (text flattened from HTML runs on), but an option after
-                    it is not. An entry with `command` must name one exact path and give `codes`.
+  command           the exact printed command it covers (or a list of them); one more word is another
+                    command. An entry with `command` must name one exact path and give `codes`.
   pending_release   {"package": "mcp-audits", "version": "3.1.0"}: the command is on the main branch
                     but not yet in a published release. The entry allows the finding only while the
                     table says an older version is live. Once the table shows that version live and the
@@ -31,12 +30,11 @@ GLOB_CHARS = re.compile(r"[*?\[]")
 
 def contains_words(want: str, command: str) -> bool:
     """Whole words only: `mcp-audit trust` does not cover `mcp-audit trust-key`."""
-    return re.search(rf"(?<![\w-])(?<!\w[.!+]){re.escape(want)}(?![\w+/!-]|\.[\w*]|,\s*[<>=!~])", command) is not None
+    return re.search(rf"(?<![\w-])(?<!\w[.!+]){re.escape(want)}(?![\w+/!-]|\.[\w*]|\s*,\s*[<>=!~])", command) is not None
 
 
 def command_matches(entry: str, found: str) -> bool:
-    want, got = entry.split(), found.split()
-    return got[: len(want)] == want and not any(w.lstrip("\"'").startswith("-") for w in got[len(want):])
+    return found.split() == entry.split()
 
 
 def _order(store: str, version: str):
@@ -46,7 +44,7 @@ def _order(store: str, version: str):
     return parse_version(version)
 
 
-@dataclass
+@dataclass(repr=False)
 class AllowEntry:
     path: str
     reason: str
@@ -93,6 +91,9 @@ class AllowEntry:
         extra += f" command={'; '.join(self.commands)!r}" if self.commands else ""
         extra += f" pending={self.pending['package']} {self.pending['version']}" if self.pending else ""
         return f"{self.path}{extra}"
+
+    def __repr__(self) -> str:
+        return f"<AllowEntry {self.label()}>"  # never more than label() shows
 
 
 FIELDS = {"path", "reason", "codes", "contains", "command", "pending_release"}
