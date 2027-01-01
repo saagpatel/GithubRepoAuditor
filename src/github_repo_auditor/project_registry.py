@@ -77,6 +77,8 @@ class SourceRead:
     path: Path | None = None
     reason: str = ""
     error: Exception | None = None
+    # Settings only: the source locations that are written down but cannot be used.
+    unusable: tuple[str, ...] = ()
 
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
@@ -271,11 +273,24 @@ def _read_settings(config_path: Path | None) -> SourceRead:
             "not a settings object", ValueError("Settings are not a JSON object.")
         )
     sources = data.get("sources", {})
-    if not isinstance(sources, dict) or not all(
-        value is None or isinstance(value, str) for value in sources.values()
-    ):
+    if not isinstance(sources, dict):
         return SourceRead(IN_PART, data, config_path, "source locations unusable")
-    return SourceRead(COMPLETE, data, config_path)
+    unusable = tuple(
+        name
+        for name, value in sources.items()
+        if value is not None and not _usable_location(value)
+    )
+    return SourceRead(COMPLETE, data, config_path, unusable=unusable)
+
+
+def _usable_location(value: object) -> bool:
+    if not isinstance(value, str) or "\0" in value:
+        return False
+    try:
+        Path(value).expanduser()
+    except RuntimeError:  # a home folder that does not exist
+        return False
+    return True
 
 
 def load_overrides_config(
@@ -361,7 +376,7 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
     configured = settings.value.get("sources", {})
     if isinstance(configured, dict):
         sources.update(
-            {k: v for k, v in configured.items() if v and isinstance(v, str)}
+            {k: v for k, v in configured.items() if v and _usable_location(v)}
         )
     bridge_db = sources.get("bridge_db")
     return {
@@ -430,7 +445,7 @@ def _read_bridge_names(
         why = _why(exc) if isinstance(exc, OSError) else "not a readable store"
         _note(reads, "bridge_db", NOT_READ, bridge_db_path, why)
         return []
-    names = [r[0] for r in rows if isinstance(r[0], str) and r[0]]
+    names = [r[0] for r in rows if isinstance(r[0], str) and r[0].strip()]
     if len(names) == len(rows):
         _note(reads, "bridge_db", COMPLETE, bridge_db_path)
     else:
@@ -560,7 +575,10 @@ def read_scoring_source(data_source_id: object) -> SourceRead:
         raise
     except Exception:
         return not_read("the request failed")
-    return not_read(failed[0]) if failed else SourceRead(COMPLETE, pages)
+    if not failed:
+        return SourceRead(COMPLETE, pages)
+    # Pages that did arrive still bind; the rest are not known.
+    return SourceRead(IN_PART if pages else NOT_READ, pages, reason=failed[0])
 
 
 class _Entry:
@@ -1042,6 +1060,8 @@ def _build_registry(
         else:
             bridge_orphans.append(name)
 
+    for name in settings.unusable:
+        _mark_unusable(reads, name, overrides_config_path)
     coverage = _coverage(reads, public_policy=selected is None, now=generated_at)
 
     return {
@@ -1088,6 +1108,33 @@ def _build_registry(
             "old_sources": coverage["old_sources"],
         },
     }
+
+
+# The settings key of each source whose location the file can name.
+_LOCATED = {
+    "bridge_db": "bridge_db",
+    "memory_dir": "memory_dir",
+    "notion_snapshot": "notion_snapshot",
+    "scoring_data_source_id": "notion_scoring",
+}
+
+
+def _mark_unusable(
+    reads: dict[str, SourceRead], key: str, settings_path: Path | None
+) -> None:
+    """A source named in the settings by something unusable was not read as meant."""
+    source = _LOCATED.get(key)
+    if source is None:
+        return
+    state = reads[source].state
+    # Notion that was not wanted stays not wanted. A store is only read when named.
+    if state == NOT_ASKED and source != "bridge_db":
+        return
+    reads[source] = SourceRead(
+        IN_PART if state in (COMPLETE, IN_PART) else NOT_READ,
+        path=settings_path,
+        reason=f"{key} there cannot be used",
+    )
 
 
 def _coverage(
@@ -1254,6 +1301,7 @@ def fetch_scoring_pageids(
         return {}
 
     rows = []
+    unnamed = False
     cursor: str | None = None
     seen_cursors = set()
     try:
@@ -1295,6 +1343,8 @@ def fetch_scoring_pageids(
                 if name:
                     page_id = _page_identity(page["id"], strict=False)
                     rows.append((name, page_id))
+                else:
+                    unnamed = True
             if not payload["has_more"]:
                 if payload.get("next_cursor") is not None:
                     return short("the answer was not whole")
@@ -1316,4 +1366,6 @@ def fetch_scoring_pageids(
     for name, page_id in rows:
         if result.setdefault(name, page_id) != page_id:
             raise IdentityError("Conflicting scoring page IDs.")
+    if unnamed and failed is not None:
+        failed.append("pages without a name")
     return result

@@ -119,7 +119,7 @@ def test_invalid_second_response(monkeypatch, second):
 def test_page_sources(monkeypatch, reverse):
     monkeypatch.setattr(
         reg,
-        "load_overrides_config",
+        "_registry_policy",
         lambda *args: ({"Previous": "First"}, [], {}, "v2", {}, {}, {}),
     )
     truth = {
@@ -145,6 +145,8 @@ def test_page_sources(monkeypatch, reverse):
     for scoring in (padded, OTHER):
         data = reg.build_project_registry(truth, scoring_pageids={"First": scoring})
         first = next(x for x in data["entries"] if x["canonical_key"] == "First")
+        # "Previous" is another title of First, not a project of its own.
+        assert data["unmatched"]["notion_local"] == []
         assert (
             first["notion_local_title"] == "First"
             and first["notion_local_page_id"] == page

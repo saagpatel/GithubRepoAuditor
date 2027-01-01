@@ -319,10 +319,7 @@ def test_settings_that_fail_once_are_not_forgiven_by_a_later_read(
     assert len(calls) == 1, "one read decides; there is no second opinion"
 
 
-@pytest.mark.parametrize(
-    "text",
-    ["[]", '{"sources": []}', '{"sources": {"memory_dir": 5}}'],
-)
+@pytest.mark.parametrize("text", ["[]", '{"sources": []}'])
 def test_settings_of_the_wrong_shape(world: World, text: str) -> None:
     world.private_policy()
     world.settings.write_text(text)
@@ -403,4 +400,80 @@ def test_scoring_pages_that_did_not_arrive(world: World, failure: str) -> None:
     registry = world.publish()
 
     assert _states(registry)["notion_scoring"] == NOT_READ
+    assert any("scoring pages" in line for line in registry["warnings"]["cant_tell"])
+
+
+@pytest.mark.parametrize("value", ["nul\u0000path", "~no-such-user-at-all/x", 5])
+@pytest.mark.parametrize(
+    ("key", "counts"),
+    [
+        ("bridge_db", ["unmatched.bridge"]),
+        ("memory_dir", ["unmatched.memory"]),
+        ("notion_snapshot", NOTION),
+    ],
+)
+def test_one_unusable_location_marks_only_what_depends_on_it(
+    world: World, key: str, counts: list[str], value: object
+) -> None:
+    configured = json.loads(world.settings.read_text())
+    configured["sources"][key] = value
+    world.settings.write_text(json.dumps(configured))
+
+    registry = world.publish()
+
+    _assert_not_proven(registry, key, counts)
+    assert _states(registry)["settings"] == COMPLETE
+
+
+def test_an_unusable_location_that_is_not_wanted_says_nothing(world: World) -> None:
+    configured = json.loads(world.settings.read_text())
+    configured["sources"]["notion_snapshot"] = 5
+    world.settings.write_text(json.dumps(configured))
+
+    registry = world.publish(include_notion=False)
+
+    assert registry["warnings"]["partial_counts"] == []
+
+
+def test_a_blank_name_in_the_store_is_not_a_project(world: World) -> None:
+    with sqlite3.connect(world.bridge) as db:
+        db.execute("INSERT INTO activity_log VALUES('   ')")
+
+    registry = world.publish()
+
+    assert "   " not in registry["unmatched"]["bridge"]
+    _assert_not_proven(registry, "bridge_db", ["unmatched.bridge"])
+
+
+@pytest.mark.parametrize(
+    ("names", "state"), [([""], NOT_READ), (["  ", "Row"], IN_PART)]
+)
+def test_scoring_pages_without_a_name(
+    world: World, names: list[str], state: str
+) -> None:
+    from github_repo_auditor import notion_client
+
+    response = Mock(status_code=200)
+    response.json.return_value = {
+        "results": [
+            {
+                "id": f"{n}" * 8 + "-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "properties": {"Project Name": {"title": [{"plain_text": name}]}},
+            }
+            for n, name in enumerate(names, start=1)
+        ],
+        "has_more": False,
+        "next_cursor": None,
+    }
+    world.monkeypatch.setitem(
+        registry_module.DEFAULT_SOURCES, "scoring_data_source_id", "made-up"
+    )
+    world.monkeypatch.setattr(notion_client, "get_notion_token", lambda: "fixture")
+    world.monkeypatch.setattr(
+        notion_client, "query_notion_collection", lambda *a, **kw: response
+    )
+
+    registry = world.publish()
+
+    assert _states(registry)["notion_scoring"] == state
     assert any("scoring pages" in line for line in registry["warnings"]["cant_tell"])
