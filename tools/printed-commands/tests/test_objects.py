@@ -8,7 +8,7 @@ import tomllib
 import unittest
 
 from support import ToolTestCase
-from objects import Finds, is_shell, read_tokens, unquote
+from objects import Finds, is_shell, read_flow, read_tokens, unquote
 
 KINDS = {"json": "json", "toml": "toml"}
 
@@ -108,40 +108,22 @@ class ObjectTests(ToolTestCase):
             text = f'command = "uvx"\nargs = [{value}, "x"]'
             self.assertEqual(self.words("a.toml", text), [["uvx", *tomllib.loads(text)["args"]]], value)
 
-    def test_the_branches_of_a_template(self):
+    def test_templates(self):
         for text, want in (
-            ('{ {% if a %} "command":"uvx", {% else %} "args":["foo"], {% endif %} "enabled":true }', []), ('{"command":"uvx", {% if a %} "args":["a"] {% elif b %} "args":["b"] {% else %} "args":["c"] {% endif %} }', [["uvx", "a"], ["uvx", "b"], ["uvx", "c"]]),
-            ('{ {%- if a -%} "command":"uvx","args":["a"] {%- else -%} "command":"npx","args":["b"] {%- endif -%} }', [["npx", "b"], ["uvx", "a"]]), ('{"command":"uvx", {% if a %} "env":{}, {% endif %} "args":["a"]}', [["uvx", "a"]]),
-            ('{ {% if a %} "command":"uvx", {% else %} "command":"npx", {% endif %} "args":["foo"] }', [["npx", "foo"], ["uvx", "foo"]]), ('{ {% if a %} "command":"uvx", {% else %} "command":["npx", "x"], {% endif %} {% if b %} "args":["a"] {% else %} "args":["b"] {% endif %} }', [["npx", "x", "a"], ["npx", "x", "b"], ["uvx", "a"], ["uvx", "b"]]),
-            ('{"command":"foo", {% if a %} "entrypoint":["uvx"] {% else %} "args":["bar"] {% endif %}}', [["foo", "bar"], ["uvx", "foo"]]),
-            ('{ {% if a %} "command":["uvx", "x"], {% else %} "args":["foo"], {% endif %} "b":1 }', [["uvx", "x"]]), ('{ {% if a %} "command":"uvx", {% else %} "command":"npx", {% endif %} "command":"bunx", "args":["a"] }', [["bunx", "a"]]),
-            ('{ {% if a %} "command":"uvx", {% endif %} {% if b %} "args":["a"] {% endif %} }', [["uvx", "a"]]), ('{ {% if a %} {% if b %} "command":"uvx", {% endif %} {% else %} "args":["a"] {% endif %} }', []), ('{"command":"uvx","args":[{% if a %}"foo"{% else %}"bar"{% endif %}]}', [["uvx", "bar"], ["uvx", "foo"]]), ('{"command":"uvx","args":["x"{% if a %}, "foo"{% endif %}, "y"]}', [["uvx", "x", "foo", "y"], ["uvx", "x", "y"]]),
-            ('{"command":"uvx","args":[{% if a %}"foo"{% else %}3{% endif %}]}', [["uvx", "foo"]]), ('{ {% if a %} "command":"npx", "args":["a"{% if b %}, "b"{% endif %}] {% else %} "command":"uvx", "args":["c"] {% endif %} }', [["npx", "a"], ["npx", "a", "b"], ["uvx", "c"]]),
-            ('{"command":["uvx","foo"]{% if debug %},"entrypoint":["echo"]{% endif %}}', [["echo", "uvx", "foo"], ["uvx", "foo"]]), ('{"command":["uvx","foo"]{% if debug %},"args":["-v"]{% endif %}}', [["uvx", "foo"], ["uvx", "foo", "-v"]]),
-            ('{"command": {% if a %}"uvx"{% else %}"npx"{% endif %}, "args":["foo"]}', []),
-            ('{"command":"uvx", {% set x = 1 %} "args":["a"]}', [["uvx", "a"]]),
-            ('{"command":"uvx", {% if a %} "command":"npx", {% endif %} "args":["foo"]}', [["npx", "foo"], ["uvx", "foo"]]), ('{"command":"uvx", {% if a %} "command":"npx", {% else %} "command":"bunx", {% endif %} "args":["foo"]}', [["bunx", "foo"], ["npx", "foo"]]),
-            ('{"command":"uvx", {% if a %} "command":"npx", {% elif b %} "command":"bunx", {% endif %} "args":["foo"]}', [["bunx", "foo"], ["npx", "foo"], ["uvx", "foo"]]), ('{"command":"uvx", {% if a %} "command":"npx", {% else %} "b":1, {% endif %} "args":["foo"]}', [["npx", "foo"], ["uvx", "foo"]]),
-            ('{"command":"uvx", {% if a %} "command":"npx", "command":"bunx", {% endif %} "args":["foo"]}', [["bunx", "foo"], ["uvx", "foo"]]), ('{"command":"uvx", {% if a %} "command":"npx", {% endif %} "args":["a"], {% if b %} "args":["b"] {% endif %}}', [["npx", "a"], ["npx", "b"], ["uvx", "a"], ["uvx", "b"]]),
-            ('{"command":"uvx", {% if a %} {% if b %} "command":"npx", {% endif %} {% endif %} "args":["foo"]}', [["npx", "foo"], ["uvx", "foo"]]), ('{ {% if a %} "command":"npx", {% endif %} "command":"uvx", "args":["foo"]}', [["uvx", "foo"]]),
+            ('{\n{% if x %}\n"command": "uvx",\n"args": ["foo"]\n{% else %}\n"url": "x"\n{% endif %}\n}', [["uvx", "foo"]]), ('{"a": {{% if x %}"command": "uvx", "args": ["foo"]{% endif %}}, {% if y %}"b": 1{% endif %}}', [["uvx", "foo"]]), ('{% if x %}{"command": "uvx", "args": ["foo"]}{% endif %}', [["uvx", "foo"]]),
+            ('{"env": "{% if a %}b{% endif %}", "command": "uvx", "args": ["foo", "{{ b }}"]}', [["uvx", "foo", "{{ b }}"]]), ('{"command": "uvx", "args": ["foo"], "env": {{% if a %}"b": 1{% endif %}}}', [["uvx", "foo"]]),
+            # what belongs together is not clear
+            ('{"command": "uvx", {% if a %}"args": ["foo"]{% endif %}}', []), ('{"command":"uvx", {% if a %} "command":"npx", {% endif %} "args":["foo"]}', []), ('{"command": "uvx", "args": ["x"{% if a %}, "foo"{% endif %}]}', []), ('{"command": {% if a %}"uvx"{% else %}"npx"{% endif %}, "args": ["foo"]}', []),
+            ('{"command":["uvx","foo"],{% if a %}"args":null{% else %}"args":["--check"]{% endif %}}', []), ('{{% if a %}"command": "uvx", "args": ["foo"]{% else %}"command": "npx", "args": ["bar"]{% endif %}}', []), ('{"command": {% if a %} null {% endif %}, "args": ["foo"]}', []),
         ):
-            self.assertEqual(sorted(self.words("a.json", text)), want, text)
-        finds = read("a.json", '[["uvx", {% if a %}"foo"{% else %}"bar"{% endif %}, "x"]]')
-        self.assertEqual(sorted(finds.bare), [(1, ["uvx", "bar", "x"]), (1, ["uvx", "foo", "x"])])
+            self.assertEqual(self.words("a.json", text), want, text)
+        self.assertEqual(read("a.json", '["uvx", {% if a %}"foo"{% endif %}]').bare, [])
 
-    def test_many_conditions(self):
-        """Nine in each other, where only ten ways are possible; and as many as the file holds, without taking for ever."""
-        def chain(depth):
-            return '"command": ["uvx", "last"]' if not depth else f'{{% if a %}} "command": ["uvx", "c{depth}"] {{% else %}} {chain(depth - 1)} {{% endif %}}'
-
-        self.assertEqual(sorted(self.words("a.json", "{" + chain(9) + "}")), sorted([["uvx", "last"], *(["uvx", f"c{i}"] for i in range(1, 10))]))
-        for text in (
-            '{"command": "uvx", "args": [' + "".join(f'{{% if a %}}"x{i}", ' for i in range(3000)) + "{% endif %}" * 3000 + "]}", '{"command": "uvx", "args": [' + "".join(f'{{% if a %}}"x{i}", {{% endif %}}' for i in range(3000)) + "]}",
-            "{" + "{% if a %}" * 5000 + '"command": ["uvx", "x"]' + "{% endif %}" * 5000 + "}", "{" + '{% if a %}"command": "a", {% else %}"command": "uvx", {% endif %}' * 3000 + '"args": ["x"]}',
-        ):
-            start = time.process_time()
-            self.assertTrue(self.words("a.json", text))
-            self.assertLess(time.process_time() - start, 8, text[:60])
+    def test_lists_of_yaml(self):
+        for text, want in (("[CMD, uvx, foo]", ["uvx", "foo"]), ('[CMD, "uvx", foo]', ["uvx", "foo"]), ("[uvx, 'foo', b c]", ["uvx", "foo", "b c"]), ("[CMD, curl, foo]", None), ("[uvx, {a: b}]", None)):
+            finds = Finds(lambda *_: None)
+            read_flow(text, 0, finds, 0, lambda _: True)
+            self.assertEqual([words for _, words in finds.bare], [want] if want else [], text)
 
     def test_two_equal_keys(self):
         for path in ("a.json",):
@@ -160,6 +142,13 @@ class ObjectTests(ToolTestCase):
             ("'C:\\\n  foo'", "C:\\ foo"), ('"C:\\\\\n  foo"', "C:\\ foo"), ('"a\\\n  b"', "ab"), ('"a \\\n\n  b"', "a \nb"), ("'a\n\n\n b'", "a\n\nb"), ('"a  \n b\\ \n c"', "a b  c"), ("'it''s\n so'", "it's so"), ('"\\a\\\t\\_"', "\a\t\xa0"), ('"\\\\\\\n b"', "\\b"),
         ):
             self.assertEqual(unquote(raw, "yaml"), want, raw)
+
+    def test_the_time_to_fold_a_text(self):
+        for text in (" " * 300_000 + "a\n b", "a\n" + " " * 300_000 + "b", "a\n" * 100_000, " \n" * 100_000, "\\\n " * 100_000, "a \t" * 100_000 + "\n"):
+            for mark in "'\"":
+                start = time.process_time()
+                unquote(mark + text + mark, "yaml")
+                self.assertLess(time.process_time() - start, 2, text[:10])
 
     def test_is_shell(self):
         for words, want in ((["bash", "-c", "x"], True), (["/bin/sh", "-lc"], True), (["sh", "-e", "-c", "x"], True), (["bash", "x.sh"], False), ([], False), (["uvx", "-c"], False)):
@@ -182,6 +171,7 @@ class ObjectTests(ToolTestCase):
         for path, text in (
             ("a.json", '{"command":"uvx",' + '"k":"v",' * 60_000 + '"args":["a"]}'), ("a.json", '{"command":"a","x":' * 20_000 + "1" + "}" * 20_000), 
             ("a.toml", '"""' * 20_001 + 'command="uvx"\n' * 3000), ("a.toml", "command = [\n" * 20_000), ("a.toml", "".join(f'a{i}.command=["uvx","x"]\n' for i in range(30_000))), ("a.json", '{"command": [' * 20_000),
+            ("a.json", '{"command": "uvx", "args": [' + '{% if a %}"x", ' * 30_000 + "]}"), ("a.json", "{" + '{% if a %}"command": "x", ' * 30_000 + "}"),
         ):
             start = time.process_time()
             self.words(path, text)

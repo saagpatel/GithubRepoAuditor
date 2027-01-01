@@ -25,39 +25,12 @@ def is_shell(words: Sequence[str]) -> bool:
 
 # ---------------------------------------------------------------- what the values of one object make together
 
-class Condition:
-    """An {% if %} of a template, up to its {% endif %}."""
-    __slots__ = ("inside", "parts", "whole")
-
-    def __init__(self, inside: Optional["Branch"]):
-        self.inside = inside  # the branch it stands in
-        self.parts = 1  # how many branches it has
-        self.whole = False  # with an {% else %}, so that one of them is always used
-
-
-class Branch:
-    """One branch of a condition. All that stands in it points to the same one."""
-    __slots__ = ("condition",)
-
-    def __init__(self, condition: Condition):
-        self.condition = condition
-
-
 class Value:
     """The value of a key: one text, a list of words, null, or something that cannot be read ("odd")."""
-    __slots__ = ("kind", "words", "pos", "lines", "branch", "arms")
+    __slots__ = ("kind", "words", "pos", "lines")
 
     def __init__(self, kind: str, words: Sequence[str] = (), pos: int = -1, lines: Iterable[int] = ()):
         self.kind, self.words, self.pos, self.lines = kind, list(words), pos, lines
-        self.branch: Optional[Branch] = None  # the branch of a template it stands in
-        self.arms: List[Optional[Branch]] = []  # the same for each word, when a list has conditions in it
-
-    def taken(self, turned: Set[Optional[Branch]]) -> "Value":
-        """What is left of it when the conditions turn out like this. A word of None is something that cannot be read."""
-        if not self.arms:
-            return self
-        words = [word for word, branch in zip(self.words, self.arms) if branch in turned]
-        return Value("odd" if None in words else "list", words, self.pos, self.lines)
 
 
 class Finds:
@@ -139,9 +112,7 @@ _SLASH_NOTE = r"/\*(?:[^*]|\*(?!/))*+(?:\*/|\Z)"
 _MARK = r"(?P<mark>[\[\]{}(),;])"
 _OTHER = r"(?P<other>===?|[!<>]=|=>|::|->|\\.)"
 _SEP = r"(?P<sep>:=|[:=])"
-_TAG = r"(?P<tag>\{%[^%\n]*%\})"  # {% else %} of a template stands between two entries
-_OPENS = ("if", "ifchanged", "unless", "for", "case", "block", "macro", "with", "call", "filter")
-_TURNS = ("else", "elif", "elsif", "elseif", "when", "empty")
+_TAG = r"(?P<tag>\{%[^%\n]*%\})"  # of a template, such as {% if a %}
 _TOKENS = {
     "json": (
         r"(?P<skip>\s+)", _TAG, rf"(?P<note>//[^\n]*|{_SLASH_NOTE})", rf"(?P<text>{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')",
@@ -200,8 +171,8 @@ def unquote(raw: str, kind: str = "json") -> str:
             return part if "\n" not in part else "\n" * (part.count("\n") - 1) or ("" if part[0] == "\\" else " ")
 
         if "\n" in body:
-            escaped = r"|\\\n\s*|\\[\s\S]" if mark == '"' else ""  # in double quotes a backslash takes the next letter with it
-            body = re.sub(rf"[ \t]*\n\s*{escaped}", fold, body)
+            escaped = r"|\\\n\s*+|\\[\s\S]" if mark == '"' else ""  # in double quotes a backslash takes the next letter with it
+            body = re.sub(rf"[ \t]++(?:\n\s*+)?|\n\s*+{escaped}", fold, body)
         return body.replace("''", "'") if mark == "'" else _unescape(body, kind)
     if kind == "toml":
         body = body[1:] if body[:1] == "\n" and start == 3 else body
@@ -225,7 +196,7 @@ def _tokens(text: str, kind: str, finds: Finds, depth: int, start: int = 0) -> I
                 finds.nested(value, pos, depth, exact=False)
             yield Token("text", pos, value)
         elif group == "tag":
-            yield Token("tag", pos, re.sub(r"\W+", " ", raw).split(" ")[1])
+            yield Token("tag", pos)
         elif group in ("mark", "sep"):
             yield Token(raw, pos, raw)
         else:
@@ -255,17 +226,16 @@ def _matched(found: Sequence[Token]) -> Set[int]:
 # ---------------------------------------------------------------- one pass over the tokens
 
 class _Group:
-    __slots__ = ("mark", "pos", "parts", "items", "arms", "found", "others", "tables", "split")
+    __slots__ = ("mark", "pos", "parts", "items", "found", "tables", "stretch", "said")
 
     def __init__(self, mark: str, pos: int):
         self.mark, self.pos = mark, pos
         self.parts: list = []  # of the entry being read: tokens and closed groups
         self.items: List[Optional[Token]] = []  # of a list; None for anything but one text or word
-        self.arms: List[Optional[Branch]] = []  # of each item
         self.found: Dict[str, Tuple[int, Value]] = {}
-        self.others: List[Tuple[str, Tuple[int, Value]]] = []  # what a key has in the other branches of a template
         self.tables: Dict[Tuple[str, ...], Dict[str, Tuple[int, Value]]] = {}  # TOML: what a.b.KEY = ... says of a.b
-        self.split = False  # something in it stands in a branch of a template
+        self.stretch = 0  # how many marks of a template stood in it so far
+        self.said: Set[int] = set()  # between which of them a key was set
 
 
 _SEPARATORS = (":", "=", ":=")
@@ -274,46 +244,6 @@ _NULL = ("null", "Null", "NULL", "~", "None", "undefined")
 
 def _kinds(parts: list) -> List[str]:
     return [part.kind if isinstance(part, Token) else "group" for part in parts]
-
-
-def _outcomes(branches: Iterable[Optional[Branch]]) -> Iterator[Set[Optional[Branch]]]:
-    """Each way in which the conditions of a template can turn out, as the branches that are used then. A condition counts
-    only where the branch is used that it stands in. After 300 ways it stops."""
-    below: Dict[Optional[Branch], List[Condition]] = {}  # the conditions that stand in a branch
-    used: Dict[Condition, List[Branch]] = {}
-    seen: Set[Branch] = set()
-    for branch in branches:
-        while branch is not None and branch not in seen:
-            seen.add(branch)
-            condition = branch.condition
-            if condition not in used:
-                used[condition] = []
-                below.setdefault(condition.inside, []).append(condition)
-            used[condition].append(branch)
-            branch = condition.inside
-    chain = None  # linked lists, so that two ways share what they have in common
-    for condition in below.get(None, ()):
-        chain = (condition, chain)
-    todo = [(None, chain)]
-    count = 0
-    while todo and count < 300:
-        taken, waiting = todo.pop()
-        if waiting is None:
-            turned: Set[Optional[Branch]] = {None}
-            while taken is not None:
-                turned.add(taken[0])
-                taken = taken[1]
-            count += 1
-            yield turned
-            continue
-        condition, waiting = waiting
-        if not condition.whole or len(used[condition]) < condition.parts:
-            todo.append((taken, waiting))  # none of those that say something
-        for branch in used[condition]:
-            more = waiting
-            for inner in below.get(branch, ()):
-                more = (inner, more)
-            todo.append(((branch, taken), more))
 
 
 def _carries_on(part) -> bool:
@@ -342,10 +272,6 @@ def _value(parts: list, kind: str) -> Value:
     one = parts[0]
     if len(parts) > 1:
         return Value("odd", pos=one.pos)
-    if isinstance(one, _Group) and one.mark == "[" and any(one.arms):
-        value = Value("list", pos=one.pos)
-        value.words, value.arms = [item.value if item and item.kind == "text" else None for item in one.items], one.arms
-        return value
     if isinstance(one, _Group):
         good = one.mark == "[" and all(item is not None and (item.kind == "text" or kind == "yaml") for item in one.items)
         return Value("list", [item.value for item in one.items if item], one.pos) if good else Value("odd", pos=one.pos)
@@ -355,14 +281,15 @@ def _value(parts: list, kind: str) -> Value:
     return Value("text", [one.value], one.pos) if one.kind == "text" or (one.kind == "word" and kind == "yaml") else Value("odd", pos=one.pos)
 
 
-def launched(items: Sequence[Optional[Token]]) -> Optional[List[str]]:
-    """The command of a list that starts with a launcher, maybe after `python -m` or `sudo`."""
+def launched(items: Sequence[Optional[Token]], plain: bool = False) -> Optional[List[str]]:
+    """The command of a list that starts with a launcher, maybe after `python -m` or `sudo`. `plain`: a word without quotes
+    is a text, as in YAML."""
     if len(items) < 2 or any(item is None for item in items):
         return None
     first, second = items[0].value, items[1].value
     skip = 2 if second == "-m" and (first == "sys.executable" or _PYTHON.fullmatch(first)) else 1 if first in ("CMD", "sudo") else 0
     words = items[skip:]
-    if len(words) < 2 or any(item.kind != "text" for item in words) or not re.fullmatch(LAUNCHER, words[0].value):
+    if len(words) < 2 or any(item.kind != "text" and not plain for item in words) or not re.fullmatch(LAUNCHER, words[0].value):
         return None
     return [item.value for item in words]
 
@@ -373,18 +300,16 @@ class _Reader:
     def __init__(self, kind: str, finds: Finds):
         self.kind, self.finds = kind, finds
         self.groups = [_Group("", -1)]
-        self.branch: Optional[Branch] = None  # of a template, where the reader stands now
 
     def settle(self, group: _Group) -> None:
-        entries, seen = [*group.others, *group.found.items()], len(self.finds.sure)
-        ways = _outcomes(branch for _, (_, value) in entries for branch in (value.branch, *value.arms)) if group.split else [{None}]
-        for turned in ways:  # in each of them the last of two equal keys counts
-            self.finds.settle({name: (pos, value.taken(turned)) for name, (pos, value) in entries if value.branch in turned}, self.kind == "yaml")
+        """Keys that stand apart, with a mark such as {% if a %} between them, may not belong together, and count for nothing."""
+        if len(group.said) < 2:
+            self.finds.settle(group.found, self.kind == "yaml")
+        else:
+            self.finds.used.update(value.pos for _, value in group.found.values())
         for found in group.tables.values():
             self.finds.settle(found)
-        once = {(pos, tuple(words)): (pos, words) for pos, words in self.finds.sure[seen:]}
-        self.finds.sure[seen:] = once.values()
-        group.found, group.tables, group.others, group.split = {}, {}, [], False
+        group.found, group.tables, group.said = {}, {}, set()
 
     def finish(self, by: str = "") -> None:
         """The entry is complete."""
@@ -404,7 +329,6 @@ class _Reader:
         self.finds.vague.update(part.pos for part, after in zip(parts, parts[1:]) if isinstance(part, _Group) and _carries_on(after))  # more follows the list
         if group.mark == "[":
             group.items.append(parts[0] if kinds in (["text"], ["word"]) else None)
-            group.arms.append(self.branch)
             return
         if at < 1 or kinds[at - 1] not in ("text", "word") or group.mark == "(":
             return
@@ -420,56 +344,34 @@ class _Reader:
             return  # more than a key stands before the mark
         if name not in KEYS:
             return
-        value = _value(parts[at + 1 :], self.kind)
-        if by == "%" and value.kind == "null":
-            value = Value("odd")  # KEY: {% if a %} ...
-        value.branch = self.branch
+        value = _value(parts[at + 1 :], self.kind) if by != "%" or len(parts) > at + 1 else Value("odd")  # KEY: {% if a %} ...
         if found is not group.found:
             if name in found:
                 self.finds.settle(found)
                 found.clear()
             found[name] = (key.pos, value)
             return
-        self.put(group, name, key.pos, value, mark == ":" and group.mark == "{")
+        if name in found and mark == ":" and group.mark == "{":
+            self.finds.used.add(found[name][1].pos)  # of two equal keys in an object the last one counts
+        elif name in found:
+            self.settle(group)
+        group.found[name] = (key.pos, value)
+        group.said.add(group.stretch)
 
-    def put(self, group: _Group, name: str, pos: int, value: Value, last_counts: bool) -> None:
-        group.split = group.split or value.branch is not None or any(value.arms)
-        if name in group.found:
-            old = group.found[name]
-            if group.split:
-                group.others.append((name, old))  # it counts when the conditions turn out the other way
-            elif not last_counts:
-                self.settle(group)
-            if last_counts:
-                self.finds.used.add(old[1].pos)  # of two equal keys in an object the last one counts
-            group.split = group.split or value.branch is not None
-        group.found[name] = (pos, value)
-
-    def tag(self, word: str) -> None:
+    def tag(self) -> None:
         self.finish("%")
-        if word in _OPENS:
-            self.branch = Branch(Condition(self.branch))
-        elif self.branch is None:
-            return
-        elif word in _TURNS:
-            condition = self.branch.condition
-            condition.parts += 1
-            condition.whole = condition.whole or word in ("else", "empty")
-            self.branch = Branch(condition)
-        elif word.startswith("end"):
-            self.branch = self.branch.condition.inside
+        group = self.groups[-1]
+        group.stretch += 1
+        if group.mark == "[":
+            group.items.append(None)
 
     def close(self) -> _Group:
         self.finish()
         group = self.groups.pop()
         self.settle(group)
-        if group.mark == "[" and len(group.items) > 1:
-            lists = []
-            for turned in _outcomes(group.arms):
-                words = launched([item for item, branch in zip(group.items, group.arms) if branch in turned])
-                if words:
-                    lists.append(tuple(words))
-            self.finds.bare.extend((group.pos, list(words)) for words in dict.fromkeys(lists))
+        words = launched(group.items, self.kind == "yaml") if group.mark == "[" else None
+        if words:
+            self.finds.bare.append((group.pos, words))
         self.groups[-1].parts.append(group)
         return group
 
@@ -502,7 +404,7 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> None:
                 skip = header.end()
                 continue
         if token.kind == "tag":
-            reader.tag(token.value)
+            reader.tag()
         elif token.kind in ("[", "{", "(") and token.pos in good:
             reader.groups.append(_Group(token.kind, token.pos))
         elif token.kind in ("]", "}", ")") and token.pos in good and top.mark:
