@@ -254,7 +254,7 @@ def _kinds(parts: list) -> List[str]:
 
 def _carries_on(part) -> bool:
     """Whether this changes the value before it: [1:], .concat(more), + more. The next statement does not."""
-    return isinstance(part, _Group) or part.kind == "other" or part.value[:1] in (".", "-", "/") or part.value in ("if", "or", "and", "in", "is", "instanceof")
+    return isinstance(part, _Group) or part.kind == "other" or part.value[:1] in (".", "-", "+", "/") or part.value in ("if", "or", "and", "in", "is", "instanceof")
 
 
 def _path(parts: Sequence[Token]) -> Tuple[str, ...]:
