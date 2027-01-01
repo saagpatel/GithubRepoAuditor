@@ -150,6 +150,7 @@ def _run_plan_campaign_mode(args) -> None:
     from github_repo_auditor.narrative import _resolve_provider
     from github_repo_auditor.operator_prefs import load_prefs, prefs_path
     from github_repo_auditor.plan_campaign import (
+        candidates_from_truth,
         generate_plan,
         narrow_candidates,
         write_packet_to_ledger,
@@ -173,7 +174,7 @@ def _run_plan_campaign_mode(args) -> None:
 
     try:
         raw = json.loads(truth_path.read_text(encoding="utf-8"))
-        audit_results: list[dict] = list(raw.get("repos", raw.get("results", [])))
+        audit_results: list[dict] = candidates_from_truth(raw)
     except (OSError, json.JSONDecodeError) as exc:
         print_info(f"Error reading portfolio-truth-latest.json: {exc}")
         return

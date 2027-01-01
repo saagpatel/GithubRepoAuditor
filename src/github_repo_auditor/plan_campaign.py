@@ -73,6 +73,49 @@ class CampaignPlanPacket:
 
 
 # ---------------------------------------------------------------------------
+# Candidates from a portfolio truth snapshot
+# ---------------------------------------------------------------------------
+
+
+def candidates_from_truth(truth: dict) -> list[dict]:
+    """Return campaign candidates from a portfolio truth snapshot.
+
+    A snapshot keeps its entries under ``projects``. Only a project with a
+    repository identity can be a campaign target, so local-only and supplementary
+    projects are skipped. The older flat ``repos`` or ``results`` lists are still
+    read as they are. Fields the snapshot does not record are left out, and the
+    prompt shows them as unknown.
+    """
+    flat = truth.get("repos", truth.get("results"))
+    if flat is not None:
+        return list(flat)
+    candidates: list[dict] = []
+    for project in truth.get("projects") or []:
+        if not isinstance(project, dict):
+            continue
+        identity = project.get("identity") or {}
+        derived = project.get("derived") or {}
+        repo_full_name = str(identity.get("repo_full_name") or "").strip()
+        if not repo_full_name or str(identity.get("project_key") or "").startswith(
+            "supp:"
+        ):
+            continue
+        stack = derived.get("stack") or []
+        candidates.append(
+            {
+                "repo_name": repo_full_name.rsplit("/", 1)[-1],
+                "full_name": repo_full_name,
+                "description": (project.get("declared") or {}).get("purpose") or "",
+                "primary_language": str(stack[0]) if stack else "",
+                "has_readme": int(derived.get("readme_char_count") or 0) > 0,
+                "has_license": bool(derived.get("has_license")),
+                "archived": bool(derived.get("archived")),
+            }
+        )
+    return candidates
+
+
+# ---------------------------------------------------------------------------
 # Candidate narrowing
 # ---------------------------------------------------------------------------
 

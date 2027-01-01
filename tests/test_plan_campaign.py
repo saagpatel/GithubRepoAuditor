@@ -547,6 +547,102 @@ class TestCLIDispatch:
         assert list(tmp_path.iterdir()) == []
 
 
+class TestPlanCampaignReadsSnapshotProjects:
+    """A real portfolio truth snapshot keeps its entries under ``projects``."""
+
+    @staticmethod
+    def _project(key, repo_full_name, *, purpose="", stack=None, archived=False):
+        return {
+            "identity": {
+                "project_key": key,
+                "display_name": key,
+                "repo_full_name": repo_full_name,
+            },
+            "declared": {"purpose": purpose},
+            "derived": {
+                "stack": stack or [],
+                "archived": archived,
+                "has_license": True,
+                "readme_char_count": 120,
+            },
+        }
+
+    def _run(self, tmp_path: Path, truth: dict) -> list[dict]:
+        from github_repo_auditor.cli import main
+
+        (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(truth))
+        seen: list[list[dict]] = []
+
+        def capture(candidates, **_kwargs):
+            seen.append(list(candidates))
+            return CampaignPlanPacket(
+                goal="g",
+                actions=[],
+                candidate_count=len(candidates),
+                qualified_count=0,
+                llm_provider="fake",
+                llm_model="m",
+                llm_cost_usd=0.0,
+                generated_at="2026-05-12T00:00:00+00:00",
+            )
+
+        argv = ["audit", "report", "someuser", "--plan-campaign", "tidy up"]
+        with (
+            patch("github_repo_auditor.app.campaign_workflow.print_info"),
+            patch(
+                "github_repo_auditor.narrative._resolve_provider",
+                return_value=(object(), "m"),
+            ),
+            patch("github_repo_auditor.plan_campaign.generate_plan", capture),
+            patch("sys.argv", [*argv, "--output-dir", str(tmp_path)]),
+        ):
+            main()
+        return seen[0] if seen else []
+
+    def test_snapshot_projects_become_candidates(self, tmp_path: Path) -> None:
+        truth = {
+            "projects": [
+                self._project(
+                    "alpha", "owner/alpha", purpose="A tool", stack=["python"]
+                ),
+                self._project("beta", "owner/beta", archived=True),
+            ]
+        }
+        names = [c["repo_name"] for c in self._run(tmp_path, truth)]
+        assert names == ["alpha", "beta"]
+
+    def test_candidate_carries_what_the_snapshot_records(self, tmp_path: Path) -> None:
+        truth = {
+            "projects": [
+                self._project(
+                    "alpha", "owner/alpha", purpose="A tool", stack=["python", "sql"]
+                ),
+                self._project("beta", "owner/beta", archived=True),
+            ]
+        }
+        alpha, beta = self._run(tmp_path, truth)
+        assert alpha["description"] == "A tool"
+        assert alpha["primary_language"] == "python"
+        assert alpha["has_license"] is True and alpha["has_readme"] is True
+        assert alpha["archived"] is False and beta["archived"] is True
+
+    def test_projects_without_a_repository_are_not_campaign_targets(
+        self, tmp_path: Path
+    ) -> None:
+        truth = {
+            "projects": [
+                self._project("local-only", ""),
+                self._project("supp:notes", ""),
+                self._project("alpha", "owner/alpha"),
+            ]
+        }
+        assert [c["repo_name"] for c in self._run(tmp_path, truth)] == ["alpha"]
+
+    def test_the_older_repos_list_still_works(self, tmp_path: Path) -> None:
+        truth = {"repos": [{"repo_name": "legacy", "description": "old shape"}]}
+        assert [c["repo_name"] for c in self._run(tmp_path, truth)] == ["legacy"]
+
+
 # ── load_approved_campaign_plans ──────────────────────────────────────────────
 
 
