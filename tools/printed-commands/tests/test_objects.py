@@ -197,6 +197,37 @@ class ObjectTests(ToolTestCase):
             self.assertEqual(self.words("a.js", "x = " + text), [["uvx", "foo"]], text)
         self.assertEqual(self.words("a.js", "function f({command, args}) { run({command, args}) }"), [])
 
+    def test_what_is_spread(self):
+        for text, want in (
+            ('{command: "uvx", args: ["old"], ...{args: ["foo"]}}', [["uvx", "foo"]]), ('{...{command: "uvx"}, args: ["foo"]}', [["uvx", "foo"]]), ('{...{command: "uvx", args: ["old"]}, args: ["foo"]}', [["uvx", "foo"]]), ('{...base, command: "uvx", args: ["foo"]}', [["uvx", "foo"]]), ('{command: "uvx", args: ["foo"], ...base}', []),
+            ('{command: "uvx", args: ["old"], ...base, args: ["foo"]}', []), ('{command: "old", args: ["old"], ...base, command: "uvx", args: ["foo"]}', [["uvx", "foo"]]), ('{command: "uvx", args: ["foo"], ...(env && {env})}', [["uvx", "foo"]]), ('{command: "uvx", args: ["foo"], ...(a ? {env: a} : {})}', [["uvx", "foo"]]),
+            ('{command: "uvx", args: ["foo"], ...(a ? {args: a} : {})}', []), ('{command: "uvx", args: ["foo"], ...(a ? {...b} : {})}', []), ('{command: "uvx", args: ["foo"], ...f()}', []), ('{command: "uvx", args: ["foo"], ...(f())}', []), ('{command: "uvx", args: ["foo"], ...{...base}}', []), ('{command: "uvx", args: ["foo"], ...}', [["uvx", "foo"]]),
+            ('{command: "uvx", args: ["foo"], env: {...base}}', [["uvx", "foo"]]), ('{command: "uvx", args: ["foo"], ...{...{args: ["bar"]}}}', [["uvx", "bar"]]),
+        ):
+            for path in ("a.js", "a.md"):
+                self.assertEqual(self.words(path, "x = " + text), want, text)
+
+    def test_what_defines_a_function(self):
+        pair = 'command = "uvx", args = ["foo"]'
+        for text in (f"function noop({pair}) {{ return null }}", f"x = function ({pair}) {{ }}", f"function* g({pair}) {{ }}", f"class A {{ m({pair}) {{ }} }}", f"class A {{ async m({pair}): Promise<void> {{ }} }}", f"x = ({pair}) => 1", f"async ({pair}) => {{ }}", f"fn run({pair}) -> bool {{ }}", f"export default function ({pair}) {{}}"):
+            self.assertEqual(self.words("a.js", text), [], text)
+        for text in (f"x = a ? f({pair}) : {{}}", f"f({pair}); {{ }}", f"g(f({pair}), () => {{}})", f"x = {{a: f({pair}), b: {{}}}}"):
+            self.assertEqual(self.words("a.js", text), [["uvx", "foo"]], text)
+
+    def test_many_conditions(self):
+        """Nine in each other, where only ten ways are possible; and as many as the file holds, without taking for ever."""
+        def chain(depth):
+            return '"command": ["uvx", "last"]' if not depth else f'{{% if a %}} "command": ["uvx", "c{depth}"] {{% else %}} {chain(depth - 1)} {{% endif %}}'
+
+        self.assertEqual(sorted(self.words("a.json", "{" + chain(9) + "}")), sorted([["uvx", "last"], *(["uvx", f"c{i}"] for i in range(1, 10))]))
+        for text in (
+            '{"command": "uvx", "args": [' + "".join(f'{{% if a %}}"x{i}", ' for i in range(3000)) + "{% endif %}" * 3000 + "]}", '{"command": "uvx", "args": [' + "".join(f'{{% if a %}}"x{i}", {{% endif %}}' for i in range(3000)) + "]}",
+            "{" + "{% if a %}" * 5000 + '"command": ["uvx", "x"]' + "{% endif %}" * 5000 + "}", "{" + '{% if a %}"command": "a", {% else %}"command": "uvx", {% endif %}' * 3000 + '"args": ["x"]}',
+        ):
+            start = time.process_time()
+            self.assertTrue(self.words("a.json", text))
+            self.assertLess(time.process_time() - start, 8, text[:60])
+
     def test_what_is_a_call(self):
         pair = 'command = "uvx", args = ["foo"]'
         for text in (f"for (let {pair}; ready; go()) {{}}", f"for ({pair}; a; b) {{}}", f"for await ({pair}) {{}}", f"x = ({pair})", f"({pair})", f"if ({pair}) {{}}", f"return ({pair})", f"a && ({pair})"):

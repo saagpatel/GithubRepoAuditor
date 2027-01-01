@@ -5,14 +5,13 @@ only ever paired inside its own object, and a word in a string or a comment is n
 is written line by line."""
 from __future__ import annotations
 
-import itertools
 import re
 from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from words import split_words
 
 KEYS = ("entrypoint", "command", "args")
-_LAUNCHER = r"(?:[\w.~-]{0,80}/){0,20}(?:uvx?|npx|npm|pnpm|pnpx|bunx?|yarn|pipx|pip[\d.]*|mcp-audits?)"
+_LAUNCHER = r"(?:[\w.~-]{0,80}/){0,20}(?:uvx?|npx|npm|pnpm|pnpx|bunx?|yarn|pipx|pip[\d.]*|mcp-audits?)(?:\.(?:exe|cmd))?"
 _PYTHON = re.compile(r"[\w./~-]{0,200}python[\d.]*")
 WORTH = re.compile(rf"""command|entrypoint|["']{_LAUNCHER}["']""")  # without one of these there is nothing to find
 END = re.compile(r"^(?:---|\.\.\.)(?=\s|$)[^\n]*|^[ \t]*(?:`{3}|~{3})[^\n]*", re.M)  # of a YAML document or a fenced block
@@ -26,7 +25,22 @@ def is_shell(words: Sequence[str]) -> bool:
 
 # ---------------------------------------------------------------- what the values of one object make together
 
-_Branch = Tuple[Tuple[int, int], ...]  # where something stands in the {% if %} and {% else %} of a template: (which condition, which part)
+class Condition:
+    """An {% if %} of a template, up to its {% endif %}."""
+    __slots__ = ("inside", "parts", "whole")
+
+    def __init__(self, inside: Optional["Branch"]):
+        self.inside = inside  # the branch it stands in
+        self.parts = 1  # how many branches it has
+        self.whole = False  # with an {% else %}, so that one of them is always used
+
+
+class Branch:
+    """One branch of a condition. All that stands in it points to the same one."""
+    __slots__ = ("condition",)
+
+    def __init__(self, condition: Condition):
+        self.condition = condition
 
 
 class Value:
@@ -35,14 +49,14 @@ class Value:
 
     def __init__(self, kind: str, words: Sequence[str] = (), pos: int = -1, lines: Iterable[int] = ()):
         self.kind, self.words, self.pos, self.lines = kind, list(words), pos, lines
-        self.branch: _Branch = ()
-        self.arms: List[_Branch] = []  # the same for each word, when a list has conditions in it
+        self.branch: Optional[Branch] = None  # the branch of a template it stands in
+        self.arms: List[Optional[Branch]] = []  # the same for each word, when a list has conditions in it
 
-    def taken(self, turned: Set[Tuple[int, int]]) -> "Value":
+    def taken(self, turned: Set[Optional[Branch]]) -> "Value":
         """What is left of it when the conditions turn out like this. A word of None is something that cannot be read."""
         if not self.arms:
             return self
-        words = [word for word, branch in zip(self.words, self.arms) if turned.issuperset(branch)]
+        words = [word for word, branch in zip(self.words, self.arms) if branch in turned]
         return Value("odd" if None in words else "list", words, self.pos, self.lines)
 
 
@@ -308,22 +322,22 @@ def _tokens(text: str, kind: str, finds: Finds, depth: int, start: int = 0) -> I
             yield Token("other" if group in ("odd", "regex") else group, pos, raw.strip() if group == "word" else raw)
 
 
-def _matched(found: Sequence[Token]) -> Set[int]:
-    """The places of the brackets that have a partner. A lone one, as in a smiley, is not a bracket."""
-    good: Set[int] = set()
-    opened: List[Token] = []
+def _matched(found: Sequence[Token]) -> Dict[int, int]:
+    """The places of the brackets that have a partner, and which token that is. A lone one, as in a smiley, is no bracket."""
+    good: Dict[int, int] = {}
+    opened: List[Tuple[int, Token]] = []
     count = {"[": 0, "{": 0, "(": 0}
-    for token in found:
+    for i, token in enumerate(found):
         if token.kind in count:
-            opened.append(token)
+            opened.append((i, token))
             count[token.kind] += 1
         elif token.kind in ("]", "}", ")"):
             mark = {"]": "[", "}": "{", ")": "("}[token.kind]
             while count[mark]:
-                last = opened.pop()
+                at, last = opened.pop()
                 count[last.kind] -= 1
                 if last.kind == mark:
-                    good.update((last.pos, token.pos))
+                    good[last.pos], good[token.pos] = i, at
                     break
         elif token.kind == "end":
             opened, count = [], {"[": 0, "{": 0, "(": 0}
@@ -333,17 +347,21 @@ def _matched(found: Sequence[Token]) -> Set[int]:
 # ---------------------------------------------------------------- one pass over the tokens
 
 class _Group:
-    __slots__ = ("mark", "pos", "call", "parts", "items", "arms", "found", "others", "tables")
+    __slots__ = ("mark", "pos", "call", "parts", "items", "arms", "found", "others", "tables", "split", "kept", "unknown", "objects")
 
     def __init__(self, mark: str, pos: int, call: bool = False):
         self.mark, self.pos = mark, pos
         self.call = call  # the (...) after the name of a function
         self.parts: list = []  # of the entry being read: tokens and closed groups
         self.items: List[Optional[Token]] = []  # of a list; None for anything but one text or word
-        self.arms: List[_Branch] = []  # of each item
+        self.arms: List[Optional[Branch]] = []  # of each item
         self.found: Dict[str, Tuple[int, Value]] = {}
         self.others: List[Tuple[str, Tuple[int, Value]]] = []  # what a key has in the other branches of a template
         self.tables: Dict[Tuple[str, ...], Dict[str, Tuple[int, Value]]] = {}  # TOML: what a.b.KEY = ... says of a.b
+        self.split = False  # something in it stands in a branch of a template
+        self.kept: List[Tuple[str, Tuple[int, Value]]] = []  # of a closed object: what it said
+        self.unknown = False  # ...base was in it, which may say anything
+        self.objects: List[_Group] = []  # of (...): the objects in it
 
 
 _SEPARATORS = (":", "=", ":=")
@@ -354,23 +372,48 @@ def _kinds(parts: list) -> List[str]:
     return [part.kind if isinstance(part, Token) else "group" for part in parts]
 
 
-def _apart(one: Value, other: Value) -> bool:
-    """Whether they stand in two branches of a template of which only one is ever used."""
-    return any(a[0] == b[0] and a[1] != b[1] for a, b in zip(one.branch, other.branch))
-
-
-def _outcomes(branches: Iterable[_Branch], arms: Dict[int, int], whole: Set[int]) -> List[Set[Tuple[int, int]]]:
-    """Each way in which the conditions of a template can turn out, as the parts that are used then. `arms`: how many parts
-    each condition has; `whole`: those of which one is always used. After 300 ways it stops."""
-    seen: Dict[int, Set[int]] = {}
+def _outcomes(branches: Iterable[Optional[Branch]]) -> Iterator[Set[Optional[Branch]]]:
+    """Each way in which the conditions of a template can turn out, as the branches that are used then. A condition counts
+    only where the branch is used that it stands in. After 300 ways it stops."""
+    below: Dict[Optional[Branch], List[Condition]] = {}  # the conditions that stand in a branch
+    used: Dict[Condition, List[Branch]] = {}
+    seen: Set[Branch] = set()
     for branch in branches:
-        for condition, arm in branch:
-            seen.setdefault(condition, set()).add(arm)
-    choices = [[*sorted(used), *([] if condition in whole and len(used) == arms[condition] else [-1])] for condition, used in seen.items()]
-    return [set(zip(seen, picked)) for picked in itertools.islice(itertools.product(*choices), 300)]
+        while branch is not None and branch not in seen:
+            seen.add(branch)
+            condition = branch.condition
+            if condition not in used:
+                used[condition] = []
+                below.setdefault(condition.inside, []).append(condition)
+            used[condition].append(branch)
+            branch = condition.inside
+    chain = None  # linked lists, so that two ways share what they have in common
+    for condition in below.get(None, ()):
+        chain = (condition, chain)
+    todo = [(None, chain)]
+    count = 0
+    while todo and count < 300:
+        taken, waiting = todo.pop()
+        if waiting is None:
+            turned: Set[Optional[Branch]] = {None}
+            while taken is not None:
+                turned.add(taken[0])
+                taken = taken[1]
+            count += 1
+            yield turned
+            continue
+        condition, waiting = waiting
+        if not condition.whole or len(used[condition]) < condition.parts:
+            todo.append((taken, waiting))  # none of those that say something
+        for branch in used[condition]:
+            more = waiting
+            for inner in below.get(branch, ()):
+                more = (inner, more)
+            todo.append(((branch, taken), more))
 
 
-_NO_CALL = ("for", "if", "while", "switch", "catch", "with", "return", "typeof", "case", "in", "of", "delete", "void", "throw", "await", "yield", "else", "do", "elif", "and", "or", "not", "unless", "until", "when", "foreach", "match")
+_DEFINES = ("function", "def", "fn", "func", "fun", "sub")
+_NO_CALL = (*_DEFINES, "for", "if", "while", "switch", "catch", "with", "return", "typeof", "case", "in", "of", "delete", "void", "throw", "await", "yield", "else", "do", "elif", "and", "or", "not", "unless", "until", "when", "foreach", "match")
 
 
 def _is_call(parts: list, pos: int, kind: str) -> bool:
@@ -382,6 +425,17 @@ def _is_call(parts: list, pos: int, kind: str) -> bool:
         return last.value not in _NO_CALL
     name = len(parts) > 1 and isinstance(parts[-2], Token) and parts[-2].kind == "word" and parts[-2].pos + len(parts[-2].value) == last.pos
     return kind != "code" or last.value == ">" or (last.value in ("!", "?") and name)  # f<T>(...), and NAME!(...) in Rust
+
+
+def _defines(parts: list, after: Sequence[Token]) -> bool:
+    """Whether (...) holds the parameters of a function that is defined here. `parts`: what stands before it, `after`: behind."""
+    if any(isinstance(part, Token) and part.value in _DEFINES for part in parts[-3:]):
+        return True
+    after = [token for token in after if token.kind != "line"]
+    if after and after[0].kind == ":":  # m(x): Type {
+        end = next((i for i, token in enumerate(after[1:]) if token.kind in (",", ";", ")", "]", "}", ":", "=", "{") or token.value == "=>"), -1)
+        after = after[end + 1 :] if end > 0 else []
+    return bool(after) and (after[0].kind == "{" or after[0].value in ("=>", "->"))
 
 
 def _plain_key(parts: list) -> list:
@@ -475,20 +529,18 @@ class _Reader:
     def __init__(self, kind: str, finds: Finds):
         self.kind, self.finds = kind, finds
         self.groups = [_Group("", -1)]
-        self.branch: List[Tuple[int, int]] = []  # of each open {% if %}: which one, and which of its parts
-        self.arms: Dict[int, int] = {}  # of each condition in a template, the number of its branches
-        self.whole: Set[int] = set()  # those with an {% else %}
+        self.branch: Optional[Branch] = None  # of a template, where the reader stands now
 
     def settle(self, group: _Group) -> None:
         entries, seen = [*group.others, *group.found.items()], len(self.finds.sure)
-        for turned in _outcomes((branch for _, (_, value) in entries for branch in (value.branch, *value.arms)), self.arms, self.whole):
-            # in each of them the last of two equal keys counts
-            self.finds.settle({name: (pos, value.taken(turned)) for name, (pos, value) in entries if turned.issuperset(value.branch)}, self.kind == "yaml")
+        ways = _outcomes(branch for _, (_, value) in entries for branch in (value.branch, *value.arms)) if group.split else [{None}]
+        for turned in ways:  # in each of them the last of two equal keys counts
+            self.finds.settle({name: (pos, value.taken(turned)) for name, (pos, value) in entries if value.branch in turned}, self.kind == "yaml")
         for found in group.tables.values():
             self.finds.settle(found)
         once = {(pos, tuple(words)): (pos, words) for pos, words in self.finds.sure[seen:]}
         self.finds.sure[seen:] = once.values()
-        group.found, group.tables, group.others = {}, {}, []
+        group.found, group.tables, group.others, group.split = {}, {}, [], False
 
     def finish(self, by: str = "") -> None:
         """The entry is complete."""
@@ -504,9 +556,12 @@ class _Reader:
         if not parts:
             if by == "," and group.mark == "[" and self.kind == "code":
                 group.items.append(None)  # a hole: ["a", , "b"]
-                group.arms.append(tuple(self.branch))
+                group.arms.append(self.branch)
             return
         if group.mark == "{" and self.kind in ("code", "any"):
+            if isinstance(parts[0], Token) and parts[0].kind == "word" and parts[0].value.startswith("...") and (len(parts) > 1 or len(parts[0].value) > 3):
+                self.spread(group, parts)
+                return
             parts = _plain_key(parts)
         kinds = _kinds(parts)
         at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), -1) if group.mark != "[" else -1
@@ -514,7 +569,7 @@ class _Reader:
             self.finds.vague.update(part.pos for part, after in zip(parts, parts[1:]) if isinstance(part, _Group) and _carries_on(after))
         if group.mark == "[":
             group.items.append(parts[0] if kinds in (["text"], ["word"]) else None)
-            group.arms.append(tuple(self.branch))
+            group.arms.append(self.branch)
             return
         if at < 1 or kinds[at - 1] not in ("text", "word"):
             return
@@ -547,46 +602,76 @@ class _Reader:
         value = _value(parts[at + 1 :], self.kind)
         if by == "%" and value.kind == "null":
             value = Value("odd")  # KEY: {% if a %} ...
-        value.branch = tuple(self.branch)
-        if name in found and _apart(found[name][1], value):
-            group.others.append((name, found.pop(name)))  # {% if %} and {% else %}: each has its own
-        if name in found and mark == ":" and group.mark == "{":
-            if value.branch or any(entry[1].branch for other, entry in group.others if other == name) or found[name][1].branch:
-                group.others.append((name, found[name]))  # it counts when the condition turns out the other way
-            self.finds.used.add(found[name][1].pos)  # of two equal keys in an object the last one counts
-        elif name in found and found is group.found:
-            self.settle(group)
-            found = group.found
-        elif name in found:
-            self.finds.settle(found)
-            found.clear()
-        found[name] = (key.pos, value)
+        value.branch = self.branch
+        if found is not group.found:
+            if name in found:
+                self.finds.settle(found)
+                found.clear()
+            found[name] = (key.pos, value)
+            return
+        self.put(group, name, key.pos, value, mark == ":" and group.mark == "{")
+
+    def put(self, group: _Group, name: str, pos: int, value: Value, last_counts: bool) -> None:
+        group.split = group.split or value.branch is not None or any(value.arms)
+        if name in group.found:
+            old = group.found[name]
+            if group.split:
+                group.others.append((name, old))  # it counts when the conditions turn out the other way
+            elif not last_counts:
+                self.settle(group)
+            if last_counts:
+                self.finds.used.add(old[1].pos)  # of two equal keys in an object the last one counts
+            group.split = group.split or value.branch is not None
+        group.found[name] = (pos, value)
+
+    def spread(self, group: _Group, parts: list) -> None:
+        """...{args: [...]} says the same as what is in it. ...base may change all that was said before. An expression such
+        as ...(a && {env: b}) changes nothing when its objects have no key that counts."""
+        inner = parts[1] if len(parts) == 2 and isinstance(parts[1], _Group) else None
+        known = inner is not None and ((inner.mark == "{" and not inner.unknown) or (inner.mark == "(" and bool(inner.objects) and not any(one.kept or one.unknown for one in inner.objects)))
+        if not known:
+            group.unknown = True
+            for name in list(group.found):
+                odd = Value("odd")
+                odd.branch = self.branch
+                self.put(group, name, parts[0].pos, odd, True)
+        for name, (pos, value) in inner.kept if inner is not None and inner.mark == "{" else ():
+            self.put(group, name, pos, value, True)
 
     def tag(self, word: str) -> None:
         self.finish("%")
         if word in _OPENS:
-            self.arms[len(self.arms)] = 1
-            self.branch.append((len(self.arms) - 1, 0))
-        elif word in _TURNS and self.branch:
-            condition, arm = self.branch[-1]
-            self.arms[condition] += 1
-            self.branch[-1] = (condition, arm + 1)
-            if word in ("else", "empty"):
-                self.whole.add(condition)
-        elif word.startswith("end") and self.branch:
-            self.branch.pop()
+            self.branch = Branch(Condition(self.branch))
+        elif self.branch is None:
+            return
+        elif word in _TURNS:
+            condition = self.branch.condition
+            condition.parts += 1
+            condition.whole = condition.whole or word in ("else", "empty")
+            self.branch = Branch(condition)
+        elif word.startswith("end"):
+            self.branch = self.branch.condition.inside
 
     def close(self) -> _Group:
         self.finish()
         group = self.groups.pop()
+        around = self.groups[-1]
+        if group.mark == "{":
+            group.kept = [*group.others, *group.found.items()]
+            if around.parts and isinstance(around.parts[-1], Token) and around.parts[-1].value == "..." and around.mark == "{":
+                group.found, group.others = {}, []  # it belongs to the object around it
+            if around.mark == "(":
+                around.objects.append(group)
+        elif group.mark == "(" and around.mark == "(":
+            around.objects.extend(group.objects)
         self.settle(group)
         if group.mark == "[" and len(group.items) > 1:
             lists = []
-            for turned in _outcomes(group.arms, self.arms, self.whole):
-                words = launched([item for item, branch in zip(group.items, group.arms) if turned.issuperset(branch)])
-                if words and words not in lists:
-                    lists.append(words)
-            self.finds.bare.extend((group.pos, words) for words in lists)
+            for turned in _outcomes(group.arms):
+                words = launched([item for item, branch in zip(group.items, group.arms) if branch in turned])
+                if words:
+                    lists.append(tuple(words))
+            self.finds.bare.extend((group.pos, list(words)) for words in dict.fromkeys(lists))
         self.groups[-1].parts.append(group)
         return group
 
@@ -665,7 +750,7 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tupl
             top.parts.append(Token("other", token.pos, "`"))
             skip = end
         elif token.kind in ("[", "{", "(") and token.pos in good:
-            reader.groups.append(_Group(token.kind, token.pos, token.kind == "(" and _is_call(top.parts, token.pos, kind)))
+            reader.groups.append(_Group(token.kind, token.pos, token.kind == "(" and _is_call(top.parts, token.pos, kind) and not _defines(top.parts, found[good[token.pos] + 1 : good[token.pos] + 16])))
         elif token.kind in ("]", "}", ")") and token.pos in good and top.mark:
             group = reader.close()
             if len(reader.groups) == 1:

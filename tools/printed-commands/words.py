@@ -6,11 +6,12 @@ from typing import List, Optional, Sequence, Tuple
 
 _ANGLE = re.compile(r"<[^<>\s]+>")
 _OPEN_PLACEHOLDER = re.compile(r"^<[^<>\s]+>$")
+_FILLED_IN = re.compile(r"\$?\{\{[^{}\n]{0,200}\}\}|\$\([^()\n]{0,200}\)")  # ${{ env.V }}, {{ version }}, $(git describe)
 _PLACEHOLDER_AT = re.compile(r"<[^<>\s/][^<>\s]*>")  # <PATH>, not a closing tag
 
 
 # NAME">=1" and NAME@"1.2": a quoted rest of the word, and not the end of a quoted text
-_GLUED = re.compile(r"""(["'])[<>=~!\w.\[][^\s"']{0,200}\1(?=[\s;&|)]|$)""")
+_GLUED = re.compile(r"""(["'])[<>=~!^\w.\[][^"'\n]{0,200}\1(?=[\s;&|)]|$)""")
 
 
 _QUOTE = re.compile(r"""\\.|(?<=\w)'(?=\w)|(["'`])""")
@@ -97,14 +98,15 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 stop_after = True
                 break
             whole = _PLACEHOLDER_AT.match(s, j) if ch == "<" and (j == i or s[j - 1] in "=/:@,") else None
+            whole = whole or (_FILLED_IN.match(s, j) if ch in "${" else None)
             if whole:
-                buf.append(whole.group(0))
+                buf.append("$()" if whole.group(0)[:2] == "$(" else whole.group(0))
                 j = whole.end()
                 continue
             if ch in ";|&>" or (ch == "<" and j > i):
                 stop_after = True
                 break
-            if ch == "]" and s.startswith("](", j):
+            if ch == "]" and (s.startswith("](", j) or "[" not in buf):
                 stop_after = True  # the end of a Markdown link text
                 break
             if ch == "(":
@@ -121,7 +123,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
             elif ch == "\\" and s[j + 1 : j + 2] in ("'", '"') and before.count(s[j : j + 2]) % 2:
                 stop_after = True  # \"uvx foo\" in a text that has quotes of its own
                 break
-            elif ch == "\\" and j + 1 < n and s[j + 1] in " <>&|;()#$*!\"'":  # escaped, so it is a letter like any other
+            elif ch == "\\" and j + 1 < n and s[j + 1] in " <>&|;()#$*![]\"'":  # escaped, so it is a letter like any other
                 buf.append(s[j + 1])
                 j += 2
                 continue
@@ -129,7 +131,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
             j += 1
         tok = "".join(buf)
         i = j
-        if len(tok) > 1 and tok[-1] in ",.:!?" and s[i - 1] == tok[-1] and not q and not set(tok) <= {"."} and not tok.endswith(("/.", "..")):
+        if len(tok) > 1 and tok[-1] in ",.:!?" and s[i - 1] == tok[-1] and not q and not set(tok) <= {"."} and not tok.endswith(("/.", "..")) and not re.fullmatch(r"(?:--[\w-]+=)?:\w+:", tok):
             toks.append(tok.rstrip(",.:!?"))  # the word ends a phrase or sentence, also after a version: 4.2.0. Then ...
             break
         if tok or quoted:  # '' is a word as well
