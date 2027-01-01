@@ -42,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from compact_json import dump_file  # noqa: E402
-from table import ConfigError, check_fields, normalize_name  # noqa: E402
+from table import ConfigError, PackageTable, check_fields, normalize_name  # noqa: E402
 from versions import npm_key, parse_version  # noqa: E402
 
 USER_AGENT = "printed-commands-refresh"
@@ -105,8 +105,13 @@ def default_branch(repo: str) -> str:
 
 
 def remote_tags(repo: str) -> list[str]:
-    found = (re.fullmatch(r"[0-9a-f]{40,64}\trefs/tags/(.+?)(?:\^\{\})?", line) for line in git_remote(repo, "--tags", "*").split("\n"))
-    return sorted({m.group(1) for m in found if m and m.group(1).isprintable()})
+    found = set()
+    for line in filter(None, git_remote(repo, "--tags", "*").split("\n")):
+        m = re.fullmatch(r"[0-9a-f]{40,64}\trefs/tags/(.+?)(?:\^\{\})?", line)
+        if m is None:
+            raise Odd(f"git listed something that is not a tag of {repo}")
+        found.add(m.group(1))
+    return sorted(tag for tag in found if tag.isprintable())  # an unprintable tag names no version
 
 
 def read_manifest(repo: str, branch: str, path: str) -> dict:
@@ -203,11 +208,15 @@ def check_file(f: dict, name: str, version: str) -> None:
         raise Odd(f"PyPI lists {filename!r} under {name} {version}")
 
 
-def wheel_commands(files: list[dict], name: str, version: str) -> list[str] | None:
-    """Console commands of the published wheel, or None when the release has no wheel to read."""
-    wheel = next((f for f in files if f["packagetype"] == "bdist_wheel"), None)
-    if wheel is None:
-        return None
+def release_commands(files: list[dict], name: str, version: str) -> list[str] | None:
+    """Console commands of a release, or None when it has no wheel to read. The table has one list for every system."""
+    found = [wheel_commands(f, name, version) for f in files if f["packagetype"] == "bdist_wheel"]
+    if any(commands != found[0] for commands in found):
+        raise Odd(f"the wheels of {name} {version} do not hold the same commands")
+    return found[0] if found else None
+
+
+def wheel_commands(wheel: dict, name: str, version: str) -> list[str]:
     data = http_bytes(need(wheel, "url", str, "PyPI"))
     if hashlib.sha256(data).hexdigest() != need(need(wheel, "digests", dict, "PyPI"), "sha256", str, "PyPI"):
         raise Odd(f"{wheel['filename']} does not match the digest the store gives")
@@ -215,9 +224,12 @@ def wheel_commands(files: list[dict], name: str, version: str) -> list[str] | No
         # only at the top: a bundled copy of another package has its own files further down
         tops = {n.split("/")[0] for n in archive.namelist() if "/" in n}
         infos = [t for t in tops if t.endswith(".dist-info")]
-        owner = infos[0].removesuffix(".dist-info").rsplit("-", 1) if len(infos) == 1 else []
-        if len(owner) != 2 or normalize_name("pypi", owner[0]) != normalize_name("pypi", name) or not same("pypi", owner[1], version):
-            raise Odd(f"{wheel['filename']} does not hold {name} {version}")
+        for top in [*infos, *(t for t in tops if t.endswith(".data"))]:
+            owner = top.rsplit(".", 1)[0].rsplit("-", 1)
+            if len(owner) != 2 or normalize_name("pypi", owner[0]) != normalize_name("pypi", name) or not same("pypi", owner[1], version):
+                raise Odd(f"{wheel['filename']} holds {top}, which is not {name} {version}")
+        if len(infos) != 1:
+            raise Odd(f"{wheel['filename']} does not say which package it holds")
         scripts = {m.group(1) for n in archive.namelist() if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
         if f"{infos[0]}/entry_points.txt" in archive.namelist():
             parser = configparser.ConfigParser(delimiters=("=",), interpolation=None, strict=False, default_section="\0")
@@ -254,7 +266,7 @@ def refresh_pypi(row: dict) -> dict:
         "store_url": f"https://pypi.org/project/{row['name']}/",
         "last_published": min(date(need(f, "upload_time_iso_8601", str, "PyPI")) for f in files),
         "published_versions": sorted(versions, key=lambda v: (parse_version(v) is not None, parse_version(v) or v)),
-        "commands": wheel_commands(files, row["name"], live),
+        "commands": release_commands(files, row["name"], live),
         "extras": extra_names([] if info["provides_extra"] is None else info["provides_extra"]),
         "owner_basis": "source repo owner (the PyPI JSON API does not list maintainers)" if row.get("repo") else "given by hand",
         "owner": row["repo"].split("/")[0] if row.get("repo") else row.get("owner"),
@@ -392,16 +404,19 @@ def refresh_row(row: dict) -> dict:
     return {**{k: new[k] for k in ORDER if k in new}, **{k: v for k, v in new.items() if k not in ORDER}}
 
 
-def load(path: Path) -> dict:
+def load(path: Path) -> tuple[dict, bytes]:
+    """The table and its exact bytes. What the checker would refuse is refused here as well."""
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        data = path.read_bytes()
+        doc = json.loads(data.decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("packages"), list):
         raise ConfigError(f"{path} holds no list of packages")
     for row in doc["packages"]:
         check_row(row)
-    return doc
+    PackageTable.load(path)
+    return doc, data
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -411,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check", action="store_true", help="write nothing; exit 1 if a live field is stale or a check failed")
     args = ap.parse_args(argv)
     try:
-        doc = load(args.file)
+        doc, before = load(args.file)
         unknown = sorted(set(args.only) - {row["name"] for row in doc["packages"]})
         if unknown:
             raise ConfigError(f"no such package in {args.file.name}: {', '.join(unknown)}")
@@ -436,6 +451,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if changed or failures else 0
     if not failures and not args.only:
         doc["checked_at"] = now_pacific()  # the last time every package was checked
+    if args.file.read_bytes() != before:
+        print(f"error: {args.file} was changed while this ran, so nothing was written; run it again", file=sys.stderr)
+        return 2
     dump_file(args.file, doc)
     return 1 if failures else 0
 

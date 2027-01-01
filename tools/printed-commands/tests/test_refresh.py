@@ -222,10 +222,21 @@ class OddAnswerTests(ToolTestCase):
         with zipfile.ZipFile(two, "a") as archive:
             archive.writestr("aaa-1.dist-info/entry_points.txt", "[console_scripts]\nwrong = a:b\n")
         self.assert_kept(
-            "pypi", ("another package", holding(wheel(info="other-9.dist-info"))), ("another version", holding(wheel(info="demo-0.9.dist-info"))), ("two packages", holding(two.getvalue())),
+            "pypi", ("another package", holding(wheel(info="other-9.dist-info"))), ("another package's scripts", holding(wheel(**{"other-9.0.data/scripts/x": ""}))), ("nothing said", holding(wheel(info="demo"))), ("another version", holding(wheel(info="demo-0.9.dist-info"))), ("two packages", holding(two.getvalue())),
             ("no commands any more", holding(wheel(None))), ("one command less", holding(wheel("[console_scripts]\ntool = demo:main\n"))), ("a path as a command", holding(wheel("[console_scripts]\n../../x = a:b\n"))), ("a colour code", holding(wheel("[console_scripts]\n\x1b[31mx = a:b\n"))),
             ("torn", holding(torn)), ("not a zip", holding(b"hello")), ("other bytes", lambda w: setattr(w, "file", wheel(None))),
         )
+
+    def test_wheels_that_disagree(self):
+        """One wheel for each system: the same commands are fine, and the order of the files never decides."""
+        for second, want in ((wheel(), 0), (wheel(None), 1)):
+            for turned in (False, True):
+                world, path = World("pypi"), table(PYPI)
+                files = [listed(world.file, url="https://files.invalid/a"), listed(second, url="https://files.invalid/b", filename="demo-1.0-py3-none-win32.whl")]
+                world.pypi["urls"] = world.pypi["releases"]["1.0"] = files[::-1] if turned else files
+                plain = world.http_bytes
+                world.http_bytes = lambda url, plain=plain, second=second: second if url.endswith("/b") else plain(url)
+                self.assertEqual(world.run(path)[0], want)
 
     def test_npm_fields(self):
         live = ("versions", "1.0.0")
@@ -290,7 +301,7 @@ class OddAnswerTests(ToolTestCase):
         for store, bends in (
             ("pypi", (
                 *self.fields("pypi", (("info", "license"), (MISSING, 5, [], False)), (("info", "license_expression"), (5,)), (("info", "provides_extra"), (MISSING, 5, "dev", [1], ["x" * 301]))),
-                ("no branch", lambda w: setattr(w, "head", "warning: x\n")), ("no version", lambda w: w.manifest.update({"pyproject.toml": bare})),
+                ("no branch", lambda w: setattr(w, "head", "warning: x\n")), ("no tags", lambda w: setattr(w, "tags", "warning: x\n")), ("half a tag", lambda w: setattr(w, "tags", w.tags + "refs/tags/v2\n")), ("no version", lambda w: w.manifest.update({"pyproject.toml": bare})),
                 ("not dynamic", lambda w: w.manifest.update({"pyproject.toml": bare + '\ndynamic = ["readme"]'})),
                 ("junk version", lambda w: (w.pypi["info"].update(version="junk"), w.pypi.update(urls=[{**SDIST, "filename": "demo-junk.tar.gz"}]))),
             )),
@@ -352,7 +363,7 @@ class SmallPartTests(ToolTestCase):
             "demo-1.0.data/scripts/demo-run": "#!python", "demo/_vendor/other-2.dist-info/entry_points.txt": "[console_scripts]\nwrong = x:y\n",
         })
         with unittest.mock.patch.object(refresh, "http_bytes", return_value=data):
-            self.assertEqual(refresh.wheel_commands([SDIST, listed(data)], "demo", "1.0"), ["Demo", "demo-run"])
+            self.assertEqual(refresh.release_commands([SDIST, listed(data)], "demo", "1.0"), ["Demo", "demo-run"])
 
     def test_shipped_rows_without_a_manifest_use_the_store_only(self):
         shipped = [r for r in json.loads((TOOL / "packages.json").read_text())["packages"] if not r["manifest"]]
@@ -410,12 +421,21 @@ class CommandLineTests(ToolTestCase):
             self.assertEqual(world.run(path, "--check")[0], want)
             self.assertEqual(path.read_bytes(), before)
 
+    def test_an_edit_made_meanwhile_is_kept(self):
+        world, path = World("pypi"), table({**PYPI, "name": "first"}, PYPI)
+        edited = path.read_text().replace('"first"', '"edited"')
+        plain = world.git
+        world.git = lambda *args: (path.write_text(edited), plain(*args))[1]
+        code, said = world.run(path, "--only", "demo")
+        self.assertEqual((code, path.read_text()), (2, edited))
+        self.assertIn("nothing was written", said)
+
     def test_unusable_tables_are_errors(self):
         for text in ("{", "[]", "{}", '{"packages": null}', '{"packages": {}}', '{"packages": [5]}', '{"packages": [{}]}', *(
             json.dumps({"packages": [PYPI, {**PYPI, **bad}]}) for bad in (
-                {"name": None}, {"name": "../x"}, {"store": "PyPI"}, {"repo": "x"}, {"repo": 5}, {"repo": None}, {"manifest": "../x.toml"}, {"manifest": 5}, {"tag_prefixes": "v"}, {"tag_prefixes": [""]}, {"extras": "x"},
+                {"name": None}, {"name": "../x"}, {"store": "PyPI"}, {"repo": "x"}, {"repo": 5}, {"repo": None}, {"manifest": "../x.toml"}, {"manifest": 5}, {"tag_prefixes": "v"}, {"tag_prefixes": [""]}, {"extras": "x"}, {}, {"name": "Demo"},
             )
-        )):
+        ), json.dumps({"packages": [PYPI], "known_wrong_names": {"demo": "x"}})):
             path = new_folder() / "packages.json"
             path.write_text(text)
             with self.subTest(text[-120:]):
