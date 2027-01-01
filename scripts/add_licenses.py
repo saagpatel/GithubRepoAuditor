@@ -13,7 +13,6 @@ Environment:
 
 import argparse
 import base64
-import json
 import os
 import sys
 import time
@@ -23,6 +22,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from github_repo_auditor.strict_json import load_unique_json  # noqa: E402
 
 OWNER = "saagpatel"
 CURRENT_YEAR = 2026
@@ -69,8 +71,7 @@ def build_headers(token: str) -> dict[str, str]:
 
 def get_targets_from_audit(audit_path: Path) -> list[RepoTarget]:
     """Parse audit JSON and return repos missing a license (non-fork, non-archived)."""
-    with open(audit_path) as f:
-        data = json.load(f)
+    data = load_unique_json(Path(audit_path).read_text())
 
     targets: list[RepoTarget] = []
     for repo in data["audits"]:

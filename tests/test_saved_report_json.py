@@ -36,3 +36,15 @@ def test_saved_report_preserves_unknown_source_clock_and_metadata(tmp_path):
         selected,
         {"generated_at": None, "audits": [{"metadata": {"name": "A"}}]},
     )
+
+
+@pytest.mark.parametrize(
+    "payload", ['{"username":"u"}', '{"username":"u","generated_at":null}']
+)
+def test_report_reconstruction_never_invents_a_generation_time(payload):
+    import json
+
+    from github_repo_auditor.report_state import report_from_dict
+
+    with pytest.raises(ValueError, match="generation time"):
+        report_from_dict(json.loads(payload))

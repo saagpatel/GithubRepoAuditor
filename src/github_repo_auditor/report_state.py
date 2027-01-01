@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from github_repo_auditor.models import (
@@ -87,10 +87,12 @@ def report_from_dict(data: dict) -> AuditReport:
         else None
     )
     summary = data.get("summary", {})
+    generated_at = parse_iso_datetime(data.get("generated_at"))
+    if generated_at is None:
+        raise ValueError("Saved report has no generation time.")
     return AuditReport(
         username=data["username"],
-        generated_at=parse_iso_datetime(data.get("generated_at"))
-        or datetime.now(timezone.utc),
+        generated_at=generated_at,
         total_repos=data.get("total_repos", 0),
         repos_audited=data.get("repos_audited", 0),
         tier_distribution=data.get("tier_distribution", {}),

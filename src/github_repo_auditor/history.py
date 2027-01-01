@@ -82,7 +82,7 @@ def load_trend_data(history_dir: Path = HISTORY_DIR, max_runs: int = 10) -> list
 
             trends.append(
                 {
-                    "date": data.get("generated_at", "")[:10],
+                    "date": (data.get("generated_at") or "")[:10],
                     "average_score": data.get("average_score", 0),
                     "repos_audited": data.get("repos_audited", 0),
                     "tier_distribution": data.get("tier_distribution", {}),
@@ -251,7 +251,7 @@ def _update_index(report_path: Path, history_dir: Path) -> None:
         data = load_unique_json(report_path.read_text())
         entry = {
             "filename": report_path.name,
-            "generated_at": data.get("generated_at", ""),
+            "generated_at": data.get("generated_at"),
             "repos_audited": data.get("repos_audited", 0),
             "average_score": data.get("average_score", 0),
             "tier_distribution": data.get("tier_distribution", {}),
@@ -267,7 +267,7 @@ def _update_index(report_path: Path, history_dir: Path) -> None:
     index.append(entry)
 
     # Keep sorted by date, most recent first
-    index.sort(key=lambda e: e.get("generated_at", ""), reverse=True)
+    index.sort(key=lambda e: e.get("generated_at") or "", reverse=True)
 
     index_path.write_text(json.dumps(index, indent=2))
 

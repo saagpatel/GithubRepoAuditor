@@ -24,3 +24,23 @@ def test_saved_audit_consumers_reject_duplicate_fields(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="duplicate"):
         export_excel(report, output)
     assert not output.exists()
+
+
+def _load_add_licenses():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "scripts" / "add_licenses.py"
+    spec = importlib.util.spec_from_file_location("add_licenses_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_license_script_rejects_duplicate_repository_names(tmp_path):
+    audit = tmp_path / "audit.json"
+    audit.write_text(
+        '{"audits":[{"metadata":{"name":"A","name":"B"},"analyzer_results":[]}]}'
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        _load_add_licenses().get_targets_from_audit(audit)

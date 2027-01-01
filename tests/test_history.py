@@ -257,3 +257,28 @@ class TestLoadComplexityTrends:
         output_dir = self._setup_history(tmp_path, [report])
         result = load_complexity_trends(output_dir)
         assert result == {}
+
+
+def test_undated_report_does_not_break_index_or_trends(tmp_path):
+    import json
+
+    from github_repo_auditor.history import (
+        _update_index,
+        load_history_index,
+        load_trend_data,
+    )
+
+    dated = tmp_path / "audit-report-a-2026-01-01.json"
+    dated.write_text(
+        json.dumps({"generated_at": "2026-01-01T00:00:00+00:00", "audits": []})
+    )
+    undated = tmp_path / "audit-report-b-2026-01-02.json"
+    undated.write_text(json.dumps({"generated_at": None, "audits": []}))
+    _update_index(dated, tmp_path)
+    _update_index(undated, tmp_path)
+    index = load_history_index(tmp_path)
+    assert {e["filename"]: e["generated_at"] for e in index} == {
+        dated.name: "2026-01-01T00:00:00+00:00",
+        undated.name: None,
+    }
+    assert sorted(t["date"] for t in load_trend_data(tmp_path)) == ["", "2026-01-01"]
