@@ -1396,13 +1396,28 @@ class GitHubClient:
         self,
         username: str,
         on_progress: "Callable[[int, int, str], None] | None" = None,
+        *,
+        fresh_owner_inventory: bool = False,
     ) -> tuple[list[RepoMetadata], list[dict]]:
         """Fetch metadata for all repos, including per-repo language breakdowns.
 
         Returns (metadata_list, errors_list).
         on_progress(current, total, repo_name) — called per repo.
         """
-        raw_repos = self.list_repos(username)
+        if fresh_owner_inventory:
+            # Do not reuse a visibility cache or fall back to the public list.
+            owner = self.get_authenticated_user()
+            if not owner or owner.casefold() != username.casefold():
+                raise ValueError(
+                    "Private export needs an authenticated owner inventory."
+                )
+            raw_repos = self._paginate(
+                f"{API_BASE}/user/repos", {"per_page": "100", "type": "owner"}
+            )
+            if not raw_repos:
+                raise ValueError("Empty private owner inventory.")
+        else:
+            raw_repos = self.list_repos(username)
         total = len(raw_repos)
         if not on_progress:
             print(f"Found {total} repos for {username}", file=sys.stderr)

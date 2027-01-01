@@ -48,11 +48,14 @@ def bulk_fetch_repos(
     username: str,
     token: str,
     on_progress: "Callable[[int, int], None] | None" = None,
+    *,
+    require_complete: bool = False,
 ) -> list[dict]:
     """Fetch all repos via GraphQL, returning dicts compatible with REST API format.
 
     Replaces list_repos + get_languages in a single paginated query.
     on_progress(page, repos_so_far) — called per page.
+    require_complete rejects partial results before they can define export scope.
     """
     session = requests.Session()
     session.headers.update(
@@ -64,6 +67,7 @@ def bulk_fetch_repos(
 
     all_repos: list[dict] = []
     cursor: str | None = None
+    seen_cursors: set[str] = set()
     page = 0
 
     while True:
@@ -78,11 +82,28 @@ def bulk_fetch_repos(
         data = response.json()
 
         if "errors" in data:
+            if require_complete:
+                raise ValueError("Incomplete GraphQL repository metadata.")
             logger.warning("GraphQL errors: %s", data["errors"])
             break
 
         repos_data = data["data"]["user"]["repositories"]
         nodes = repos_data["nodes"]
+        page_info = repos_data["pageInfo"]
+        if require_complete:
+            if not isinstance(nodes, list) or not isinstance(
+                page_info.get("hasNextPage"), bool
+            ):
+                raise ValueError("Incomplete GraphQL repository page.")
+            if page_info["hasNextPage"]:
+                following = page_info.get("endCursor")
+                if (
+                    not isinstance(following, str)
+                    or not following.strip()
+                    or following in seen_cursors
+                ):
+                    raise ValueError("Incomplete GraphQL repository pagination.")
+                seen_cursors.add(following)
         if on_progress:
             on_progress(page, len(all_repos) + len(nodes))
         else:
@@ -91,7 +112,6 @@ def bulk_fetch_repos(
         for node in nodes:
             all_repos.append(_map_to_rest_format(node))
 
-        page_info = repos_data["pageInfo"]
         if not page_info["hasNextPage"]:
             break
         cursor = page_info["endCursor"]
