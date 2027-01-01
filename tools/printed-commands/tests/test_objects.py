@@ -119,6 +119,24 @@ class ObjectTests(ToolTestCase):
             self.assertEqual(self.words("a.json", text), want, text)
         self.assertEqual(read("a.json", '["uvx", {% if a %}"foo"{% endif %}]').bare, [])
 
+    def test_whole_marks_of_a_template(self):
+        for mark in ("{% elif n % 2 == 0 %}", "{% elif a\n  and b %}", "{% elif a == '%}' %}", '{%- elif a == "%}" -%}', "{% elif it's %}"):
+            self.assertEqual(self.words("a.json", '{"v":0{% if x %}, "command":"uvx", "a":1' + mark + ', "args":["foo"]{% endif %}}'), [], mark)
+        live = '{"command":"uvx","args":["live"]}'
+        for note in ('{# {"command":"uvx","args":["off"]} #}', '{#\n {"command":"uvx","args":["off"]}\n# } it\'s "\n#}', "{##}"):
+            self.assertEqual(self.words("a.json", note + "\n" + live), [["uvx", "live"]], note)
+            self.assertEqual(self.words("a.json", '{"command":"uvx",' + note + '"args":["live"]}'), [["uvx", "live"]], note)
+        self.assertEqual(self.words("a.json", '{"command":"uvx","args":["{# a #}"]}'), [["uvx", "{# a #}"]])
+
+    def test_plain_words_of_yaml(self):
+        for text, want in (
+            ("{command: uvx, args: [hello\n  world]}", ["uvx", "hello world"]), ("{command: uvx, args: [hello\n\n  world]}", ["uvx", "hello\nworld"]), ("{command: uvx, args: [a\n\n \n  b\n  c]}", ["uvx", "a\n\nb c"]),
+            ("{entrypoint: uvx, command: None}", ["uvx", "None"]), ("{entrypoint: uvx, command: undefined}", ["uvx", "undefined"]), ("{entrypoint: [uvx, foo], command: null}", ["uvx", "foo"]), ("{entrypoint: [uvx, foo], command: ~}", ["uvx", "foo"]), ("{command: uvx, args: [foo, null]}", None), ("{command: !t uvx, args: &a [!!str foo]}", ["uvx", "foo"]), ("{command: uvx, args: [foo\n !t ]}", None), ("{command: uvx, args: [foo\n !t bar]}", None),
+        ):
+            finds = Finds(lambda *_: None)
+            read_flow(text, 0, finds, 0, lambda _: True)
+            self.assertEqual([words for _, words in finds.sure], [want] if want else [], text)
+
     def test_lists_of_yaml(self):
         for text, want in (("[CMD, uvx, foo]", ["uvx", "foo"]), ('[CMD, "uvx", foo]', ["uvx", "foo"]), ("[uvx, 'foo', b c]", ["uvx", "foo", "b c"]), ("[CMD, curl, foo]", None), ("[uvx, {a: b}]", None)):
             finds = Finds(lambda *_: None)
@@ -171,7 +189,7 @@ class ObjectTests(ToolTestCase):
         for path, text in (
             ("a.json", '{"command":"uvx",' + '"k":"v",' * 60_000 + '"args":["a"]}'), ("a.json", '{"command":"a","x":' * 20_000 + "1" + "}" * 20_000), 
             ("a.toml", '"""' * 20_001 + 'command="uvx"\n' * 3000), ("a.toml", "command = [\n" * 20_000), ("a.toml", "".join(f'a{i}.command=["uvx","x"]\n' for i in range(30_000))), ("a.json", '{"command": [' * 20_000),
-            ("a.json", '{"command": "uvx", "args": [' + '{% if a %}"x", ' * 30_000 + "]}"), ("a.json", "{" + '{% if a %}"command": "x", ' * 30_000 + "}"),
+            ("a.json", '{"command": "uvx", "args": [' + '{% if a %}"x", ' * 30_000 + "]}"), ("a.json", "{% " * 60_000), ("a.json", "{# " * 60_000), ("a.json", "{%'" * 60_000), ("a.json", '{% "' * 60_000 + "\n" + "%}{" * 20_000), ("a.json", "{" + '{% if a %}"command": "x", ' * 30_000 + "}"),
         ):
             start = time.process_time()
             self.words(path, text)

@@ -9,6 +9,12 @@ from words import is_placeholder, split_words, strip_trailing_punct, tokenize
 
 
 class WordTests(ToolTestCase):
+    def test_a_quoted_text_with_quotes_of_its_own(self):
+        for text, want in (
+            (r'uvx foo --message=" say \"hi\"" --ok', ["uvx", "foo", '--message= say "hi"', "--ok"]), (r'uvx foo ", \"a\"" b', ["uvx", "foo", ', "a"', "b"]), (r'uvx foo " a\\" b', ["uvx", "foo", " a\\", "b"]), ("uvx foo --m=' a' b", ["uvx", "foo", "--m= a", "b"]),
+        ):
+            self.assertEqual(tokenize(text)[0], want, text)
+
     def test_a_command_ends_at_an_operator_comment_or_sentence(self):
         self.assertEqual(tokenize("uvx foo --bar && echo hi")[0], ["uvx", "foo", "--bar"])
         self.assertEqual(tokenize("pip install foo  # why")[0], ["pip", "install", "foo"])

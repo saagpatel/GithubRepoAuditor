@@ -112,10 +112,11 @@ _SLASH_NOTE = r"/\*(?:[^*]|\*(?!/))*+(?:\*/|\Z)"
 _MARK = r"(?P<mark>[\[\]{}(),;])"
 _OTHER = r"(?P<other>===?|[!<>]=|=>|::|->|\\.)"
 _SEP = r"(?P<sep>:=|[:=])"
-_TAG = r"(?P<tag>\{%[^%\n]*%\})"  # of a template, such as {% if a %}
+_TAG = r"""(?P<tag>\{%(?:"[^"\n]*+"|'[^'\n]*+'|[^%]|%(?!\}))*+(?:%\}|\Z))"""  # of a template, such as {% if a %}
+_TEMPLATE_NOTE = r"\{\#(?:[^#]|\#(?!\}))*+(?:\#\}|\Z)"  # {# it gives nothing #}
 _TOKENS = {
     "json": (
-        r"(?P<skip>\s+)", _TAG, rf"(?P<note>//[^\n]*|{_SLASH_NOTE})", rf"(?P<text>{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')",
+        rf"(?P<skip>\s+|{_TEMPLATE_NOTE})", _TAG, rf"(?P<note>//[^\n]*|{_SLASH_NOTE})", rf"(?P<text>{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')",
         _MARK, _OTHER, _SEP, r"(?P<word>(?:[\w.@+-]|/(?![/*]))+)",
     ),
     "toml": (
@@ -123,7 +124,7 @@ _TOKENS = {
         _MARK, _OTHER, _SEP, r"(?P<word>[\w./@+-]+)",
     ),
     "yaml": (
-        r"(?P<skip>\s+|[&!][^\s,\[\]{}]*)", r"(?P<note>(?<=\s)\#[^\n]*)", r"""(?P<text>"(?:[^"\\]|\\[\s\S])*+"|'(?:''|[^'])*+')""", r"(?P<mark>[\[\]{},])",
+        r"(?P<skip>\s+)", r"(?P<tie>[&!][^\s,\[\]{}]*)", r"(?P<note>(?<=\s)\#[^\n]*)", r"""(?P<text>"(?:[^"\\]|\\[\s\S])*+"|'(?:''|[^'])*+')""", r"(?P<mark>[\[\]{},])",
         r"""(?P<sep>:(?=[\s,\[\]{}]|$)|(?<=["']):)""", r"(?P<other>\*[^\s,\[\]{}]*)",
         r"""(?P<word>(?:[^\s,\[\]{}:\#"']|:(?=[^\s,\[\]{}])|(?<=\S)\#)(?:[^\s,\[\]{}:\#]|:(?=[^\s,\[\]{}])|(?<=\S)\#|[ \t]+(?![\s\#]))*+)""",
     ),
@@ -239,7 +240,7 @@ class _Group:
 
 
 _SEPARATORS = (":", "=", ":=")
-_NULL = ("null", "Null", "NULL", "~", "None", "undefined")
+_NULL = {"json": ("null",), "yaml": ("null", "Null", "NULL", "~")}  # None and undefined are ordinary texts in YAML
 
 
 def _kinds(parts: list) -> List[str]:
@@ -275,7 +276,7 @@ def _value(parts: list, kind: str) -> Value:
     if isinstance(one, _Group):
         good = one.mark == "[" and all(item is not None and (item.kind == "text" or kind == "yaml") for item in one.items)
         return Value("list", [item.value for item in one.items if item], one.pos) if good else Value("odd", pos=one.pos)
-    if one.kind == "word" and one.value in _NULL:
+    if one.kind == "word" and one.value in _NULL.get(kind, ()):
         return Value("null")
     # Only in YAML a word without quotes is a text; elsewhere it is a number or the like.
     return Value("text", [one.value], one.pos) if one.kind == "text" or (one.kind == "word" and kind == "yaml") else Value("odd", pos=one.pos)
@@ -297,8 +298,8 @@ def launched(items: Sequence[Optional[Token]], plain: bool = False) -> Optional[
 class _Reader:
     """Puts tokens together. An entry ends at a comma, and where the format allows it at the end of a line."""
 
-    def __init__(self, kind: str, finds: Finds):
-        self.kind, self.finds = kind, finds
+    def __init__(self, kind: str, finds: Finds, text: str):
+        self.kind, self.finds, self.text = kind, finds, text
         self.groups = [_Group("", -1)]
 
     def settle(self, group: _Group) -> None:
@@ -321,14 +322,18 @@ class _Reader:
             while at and kinds[at - 1] == "word":
                 at -= 1
             if len(kinds) - at > 1:
-                parts[at:] = [Token("word", parts[at].pos, " ".join(part.value for part in parts[at:]))]
+                whole = parts[at].value
+                for last, part in zip(parts[at:], parts[at + 1 :]):  # one line break is a space, and each empty line is a break
+                    whole += "\n" * (self.text.count("\n", last.pos + len(last.value), part.pos) - 1) or " "
+                    whole += part.value
+                parts[at:] = [Token("word", parts[at].pos, whole)]
         if not parts:
             return
         kinds = _kinds(parts)
         at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), -1) if group.mark != "[" else -1
         self.finds.vague.update(part.pos for part, after in zip(parts, parts[1:]) if isinstance(part, _Group) and _carries_on(after))  # more follows the list
         if group.mark == "[":
-            group.items.append(parts[0] if kinds in (["text"], ["word"]) else None)
+            group.items.append(parts[0] if kinds == ["text"] or (kinds == ["word"] and parts[0].value not in _NULL.get(self.kind, ())) else None)
             return
         if at < 1 or kinds[at - 1] not in ("text", "word") or group.mark == "(":
             return
@@ -384,7 +389,7 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> None:
     """Read a whole text of JSON or TOML."""
     found = list(_tokens(text, kind, finds, depth))
     good = _matched(found)
-    reader = _Reader(kind, finds)
+    reader = _Reader(kind, finds, text)
     fresh = True  # in TOML: a line starts here
     skip = 0  # where a table header ends
     for token in found:
@@ -419,7 +424,7 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> None:
 def read_flow(text: str, start: int, finds: Finds, depth: int, inside: Callable[[int], bool]) -> Tuple[Value, int]:
     """The YAML value that begins with [ or { at `start`, and where it ends; an end of -1 when it is not complete.
     `inside` tells whether a place still belongs to it, by the indentation."""
-    reader = _Reader("yaml", finds)
+    reader = _Reader("yaml", finds, text)
     for token in _tokens(text, "yaml", finds, depth, start):
         if not inside(token.pos):
             break
@@ -433,6 +438,10 @@ def read_flow(text: str, start: int, finds: Finds, depth: int, inside: Callable[
                 return _value(reader.groups[0].parts, "yaml"), token.pos + 1
         elif token.kind == ",":
             reader.finish(",")
+        elif token.kind == "tie":  # !tag or &name stands before a value; after one it is something else
+            parts = reader.groups[-1].parts
+            if parts and _kinds(parts)[-1] not in _SEPARATORS:
+                parts.append(Token("other", token.pos, token.value))
         else:
             reader.groups[-1].parts.append(token)
     return Value("odd", pos=start), -1

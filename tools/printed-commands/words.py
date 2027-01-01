@@ -26,6 +26,17 @@ def _open_quote(before: str) -> Optional[str]:
     return is_open
 
 
+_DOUBLE = re.compile(r'"(?:[^"\\]|\\[\s\S])*+"')
+
+
+def _closing(s: str, start: int) -> int:
+    """Where the quote that opens at `start` is closed, or -1. In double quotes \\" is a letter."""
+    if s[start] != '"':
+        return s.find(s[start], start + 1, start + 4000)
+    m = _DOUBLE.match(s, start, start + 4000)
+    return m.end() - 1 if m else -1
+
+
 def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
     """Split shell-like words from s[i:], stopping at an operator, an unmatched
     closing quote or parenthesis, a comment, or the end of the line."""
@@ -84,7 +95,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 opener = j == i or s[j - 1] in "=:"
                 if opener and nxt in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n"):
                     # "," is an argument when every quote before it is closed; otherwise this one closes the text around the command
-                    close = s.find(ch, j + 1, j + 4000)
+                    close = _closing(s, j)
                     opener = close > 0 and s[close + 1 : close + 2] in ("", " ", "\t", ";", "&", "|", ")", "\r", "\n") and ch != _open_quote(s[max(0, start_of_all - 4000) : start_of_all])
                 if not opener and j > i and _GLUED.match(s, j):
                     opener = True
