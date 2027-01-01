@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import contextlib
 import datetime as _dt
 import email.parser
+import fcntl
 import hashlib
 import http.client
 import io
@@ -191,7 +193,9 @@ def date(value: str) -> str:
 
 
 def readable(store: str, version: str) -> bool:
-    return len(npm_key(version)[0]) == 3 if store == "npm" else parse_version(version) is not None
+    if store == "npm":  # the one spelling npm publishes: no v before it, no + after it
+        return re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version, re.ASCII) is not None and len(npm_key(version)[0]) == 3
+    return parse_version(version) is not None
 
 
 def same(store: str, a: str, b: str) -> bool:
@@ -269,8 +273,9 @@ _ENTRY_POINT = re.compile(r"[^\W\d]\w*(?:\.\w+)*[ \t]*:[ \t]*[^\W\d]\w*(?:\.\w+)
 
 
 def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | None, license_name: str | None) -> list[str]:
-    if not need(wheel, "url", str, "PyPI").startswith(FILES):
-        raise Odd(f"{wheel['filename']} is not kept where PyPI keeps its files")
+    address = need(wheel, "url", str, "PyPI")
+    if not address.startswith(FILES) or urllib.parse.unquote(address.rsplit("/", 1)[1]) != wheel["filename"]:
+        raise Odd(f"the address of {wheel['filename']} is not that file where PyPI keeps its files")
     data = http_bytes(wheel["url"])
     if hashlib.sha256(data).hexdigest() != need(need(wheel, "digests", dict, "PyPI"), "sha256", str, "PyPI"):
         raise Odd(f"{wheel['filename']} does not match the digest the store gives")
@@ -520,6 +525,18 @@ def refresh_row(row: dict) -> dict:
     return {**{k: new[k] for k in ORDER if k in new}, **{k: v for k, v in new.items() if k not in ORDER}}
 
 
+@contextlib.contextmanager
+def alone(path: Path):
+    """Hold the folder of the table, so that no other refresh writes between the last look at the file and the swap.
+    The folder is locked and not the file, because the file is replaced."""
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(folder)
+
+
 def once(pairs: list[tuple[str, object]]) -> dict:
     """A JSON object whose keys all differ. Of two equal keys one would be lost without a word."""
     found = dict(pairs)
@@ -572,15 +589,16 @@ def main(argv: list[str] | None = None) -> int:
         changed += bool(differs)
         print(f"changed {row['name']}: {', '.join(sorted(differs))}" if differs else f"ok      {row['name']} {fresh['live_version']}")
         doc["packages"][i] = fresh
-    if not path.is_file() or path.read_bytes() != before:
-        print(f"error: {args.file} was changed while this ran, so this result is not for what it holds now and nothing was written; run it again", file=sys.stderr)
-        return 2
-    if args.check:
-        return 1 if changed or failures else 0
-    if not failures and not args.only:
-        doc["checked_at"] = now_pacific()  # the last time every package was checked
     try:
-        dump_file(path, doc)
+        with alone(path):
+            if not path.is_file() or path.read_bytes() != before:
+                print(f"error: {args.file} was changed while this ran, so this result is not for what it holds now and nothing was written; run it again", file=sys.stderr)
+                return 2
+            if args.check:
+                return 1 if changed or failures else 0
+            if not failures and not args.only:
+                doc["checked_at"] = now_pacific()  # the last time every package was checked
+            dump_file(path, doc)
     except OSError as exc:
         print(f"error: cannot write {args.file}, so it is as it was: {exc}", file=sys.stderr)
         return 2

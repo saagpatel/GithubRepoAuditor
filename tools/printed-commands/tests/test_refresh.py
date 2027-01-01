@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import fcntl
 import hashlib
 import io
 import json
@@ -39,8 +40,9 @@ def wheel(scripts: str | None = "[console_scripts]\ntool = demo:main\nother = de
 
 
 def listed(data: bytes, **change) -> dict:
+    name = change.get("filename", "demo-1.0-py3-none-any.whl")
     return {
-        "packagetype": "bdist_wheel", "filename": "demo-1.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/demo.whl", "yanked": False,
+        "packagetype": "bdist_wheel", "filename": name, "url": f"{refresh.FILES}packages/{name}", "yanked": False,
         "upload_time_iso_8601": "2026-01-02T00:00:00Z", "digests": {"sha256": hashlib.sha256(data).hexdigest()}, **change,
     }
 
@@ -254,10 +256,10 @@ class OddAnswerTests(ToolTestCase):
         for second, want in ((wheel(), 0), (wheel(None), 1)):
             for turned in (False, True):
                 world, path = World("pypi"), table(PYPI)
-                files = [listed(world.file, url="https://files.pythonhosted.org/a"), listed(second, url="https://files.pythonhosted.org/b", filename="demo-1.0-py3-none-win32.whl")]
+                files = [listed(world.file), listed(second, filename="demo-1.0-py3-none-win32.whl")]
                 world.pypi["urls"] = world.pypi["releases"]["1.0"] = files[::-1] if turned else files
                 plain = world.http_bytes
-                world.http_bytes = lambda url, plain=plain, second=second: second if url.endswith("/b") else plain(url)
+                world.http_bytes = lambda url, plain=plain, second=second: second if url.endswith("-win32.whl") else plain(url)
                 self.assertEqual(world.run(path)[0], want)
 
     def test_npm_fields(self):
@@ -374,7 +376,8 @@ class OddAnswerTests(ToolTestCase):
                 ("bdist_wininst", "demo-0.5.1.win32.exe"), ("bdist_dumb", "demo-0.5.1.linux-x86_64.tar.gz"), ("bdist_rpm", "demo-0.5.1-1.noarch.rpm"), ("bdist_msi", "demo-0.5.1.win-amd64-py2.7.msi"), ("bdist_egg", "demo-0.5.1-py2.7.egg"),
                 ("bdist_dmg", "demo-0.5.dmg"), ("bdist_wheel", "demo-0.5-rc1.whl"), ("bdist_wheel", "demo-0.5-py3-none.whl"), ("bdist_egg", "demo-0.5-cli-1.0.tar.gz"), ("bdist_egg", "demo-0.5-rc1.egg"), ("sdist", "demo-0.5.exe"), ("other", "demo-0.5.tar.gz"),
             )),
-            ("pypi", "is not kept where", lambda w: both(w, url="https://evil.invalid/demo.whl")), ("pypi", "two different file lists", lambda w: w.pypi["urls"][0].update(url=refresh.FILES + "other.whl")),
+            *(("pypi", "is not that file where PyPI keeps", lambda w, u=u: both(w, url=u)) for u in ("https://evil.invalid/demo-1.0-py3-none-any.whl", refresh.FILES + "packages/demo-1.0-py3-none-win32.whl", refresh.FILES + "x")),
+            ("npm", "'v2.0.0' is not a version", lambda w: (w.npm["versions"].update({"v2.0.0": {"name": "demo", "version": "v2.0.0"}}), w.npm["dist-tags"].update(latest="v2.0.0"), w.npm["time"].update({"v2.0.0": "2026-02-01"}))), ("pypi", "two different file lists", lambda w: w.pypi["urls"][0].update(url=refresh.FILES + "other.whl")),
             ("pypi", "under demo 0.5", lambda w: w.pypi["releases"].update({"0.5": [{**SDIST, "packagetype": "bdist_dumb", "filename": "demo-0.51.linux.zip"}]})),
             ("pypi", "under two spellings", lambda w: w.pypi["releases"].update({"0.9.0": [{**SDIST, "filename": "demo-0.9.0.tar.gz"}]})),
             ("pypi", "calls 'demo-1.0-py3-none-any.whl' a bdist_egg", lambda w: both(w, packagetype="bdist_egg")), ("pypi", "a version that cannot be read", lambda w: w.pypi["releases"].update(junk=[{**SDIST, "filename": "demo-junk.tar.gz"}])),
@@ -394,11 +397,11 @@ class OddAnswerTests(ToolTestCase):
         files = []
         for name, script in (("a", "tool"), ("b", "tool.exe")):
             data = wheel(None, **{f"demo-1.0.data/scripts/{script}": ""})
-            files.append((data, listed(data, url=f"https://files.pythonhosted.org/{name}", filename=f"demo-1.0-py3-none-{name}.whl")))
+            files.append((data, listed(data, filename=f"demo-1.0-py3-none-{name}.whl")))
         world.pypi["urls"] = world.pypi["releases"]["1.0"] = [f for _, f in files]
         world.pypi["info"].update(license=None, classifiers=["License :: OSI Approved :: MIT License", "License :: OSI Approved :: Apache Software License"])
         plain = world.http_bytes
-        world.http_bytes = lambda url: files["ab".index(url[-1])][0] if url.startswith(refresh.FILES) else plain(url)
+        world.http_bytes = lambda url: files["ab".index(url.removesuffix(".whl")[-1])][0] if url.startswith(refresh.FILES) else plain(url)
         self.assertEqual(world.run(path)[0], 0)
         self.assertEqual(rows(path)[0]["commands"], ["tool"])
         self.assertTrue(rows(path)[0]["license"].startswith("Apache Software, MIT (from"))
@@ -639,6 +642,26 @@ class CommandLineTests(ToolTestCase):
             code, said = world.run(path, flag)
             self.assertEqual((code, path.read_text()), (2, edited))
             self.assertIn("nothing was written", said)
+
+    def test_no_other_refresh_comes_in_between(self):
+        """Another one tries to write after this one has compared the file, and before it has swapped it."""
+        world, path, tried = World("pypi"), table(PYPI), []
+        plain = refresh.dump_file
+
+        def other_comes(*args):
+            folder = os.open(path.parent, os.O_RDONLY)
+            try:
+                fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                tried.append("waits")
+            finally:
+                os.close(folder)
+            plain(*args)
+
+        with unittest.mock.patch.object(refresh, "dump_file", side_effect=other_comes):
+            self.assertEqual(world.run(path)[0], 0)
+        self.assertEqual(tried, ["waits"])
+        self.assertEqual(world.run(path)[0], 0)  # and the folder is free again
 
     def test_links_and_lost_files(self):
         world, path = World("pypi"), table(PYPI)
