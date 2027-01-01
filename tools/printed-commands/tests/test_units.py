@@ -197,9 +197,9 @@ class ProbeTests(ToolTestCase):
             ("a.yml", servers), ("a.json", '"args":[ 1,' * 20_000), ("a.yml", "command: uvx" + " " * 200_000 + "b\n"),
             ("a.js", '"' * 100_000), ("a.html", "<pre>" * 20_000), ("a.md", "> " * 50_000 + "pip"), ("a.py", "'a' \\\n" * 20_000),
         ):
-            start = time.perf_counter()
+            start = time.process_time()
             extract_units(path, text)
-            self.assertLess(time.perf_counter() - start, 8, (path, text[:30]))
+            self.assertLess(time.process_time() - start, 8, (path, text[:30]))
 
 
 class WalkTests(ToolTestCase):

@@ -127,9 +127,9 @@ class ShapeTests(ToolTestCase):
 
     def test_many_commands_in_one_paragraph(self):
         text = "<p>" + "see npx z\n" * 40_000
-        start = time.perf_counter()
+        start = time.process_time()
         self.assertEqual(read("a.html", text)[-1].line, 40_000)
-        self.assertLess(time.perf_counter() - start, 8)
+        self.assertLess(time.process_time() - start, 8)
 
     def test_recipe_marks(self):
         for path in ("Makefile", "x.mk", "justfile"):
@@ -219,9 +219,9 @@ class ShapeTests(ToolTestCase):
 
     def test_many_mentions_on_one_line(self):
         text = "see mcp-audits for it " * 20_000
-        start = time.perf_counter()
+        start = time.process_time()
         found = read("a.md", text)
-        self.assertLess(time.perf_counter() - start, 8)
+        self.assertLess(time.process_time() - start, 8)
         self.assertEqual(len(found), 20_000)
         self.assertLess(sum(len(c.text) for c in found), 2 * len(text))
 
@@ -268,9 +268,9 @@ class ShapeTests(ToolTestCase):
             ("a.html", "<p>" + "<span>a</span>" * 20_000 + "uvx a"), ("a.sh", "uvx a; " * 20_000), ("a.md", "`" + "a\n" * 50_000 + "uvx a"),
             ("a.ipynb", json.dumps({"cells": [{"cell_type": "code", "source": ["!uvx a\n"]}] * 3_000})),
         ):
-            start = time.perf_counter()
+            start = time.process_time()
             read(path, text)
-            self.assertLess(time.perf_counter() - start, 10, (path, text[:20]))
+            self.assertLess(time.process_time() - start, 10, (path, text[:20]))
 
 
 if __name__ == "__main__":
