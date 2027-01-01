@@ -895,7 +895,7 @@ def _resolver(truth, selected):
             seen_identities.add(effective.casefold())
             by_key[key] = effective
         if isinstance(canonical, str) and "/" in canonical:
-            if selected and "/" in str(identity.get("project_key")):
+            if selected and is_qualified(key):
                 add(identity.get("project_key"), canonical)
             for value in (
                 identity.get("display_name"),
@@ -903,7 +903,8 @@ def _resolver(truth, selected):
                 _repo_name(canonical),
             ):
                 add(value, canonical)
-            add(_flatten_project_key(identity.get("project_key")), canonical)
+            if not selected or not str(key).casefold().startswith("supp:"):
+                add(_flatten_project_key(identity.get("project_key")), canonical)
         else:
             # Repo-less project: its canonical key is supp:<project_key> per the
             # signed IDENTITY-DECISION-RECORD. Register its name / key / supp
@@ -925,6 +926,8 @@ def _resolver(truth, selected):
         canonical = supp_entry.get("canonical_key")
         if selected:
             canonical = supp_entry.get("repo_full_name") or supp_key_for(canonical)
+            if supp_entry.get("repo_full_name"):
+                add(_repo_name(canonical), canonical)
             prior = by_key.setdefault(supp_entry["canonical_key"], canonical)
             if prior.casefold() != canonical.casefold():
                 raise IdentityError("Conflicting private registry identity.")
@@ -955,11 +958,14 @@ def _resolver(truth, selected):
         if selected
         else DEFAULT_NOTION_TITLE_ALIASES
     )
+    direct = resolver.copy() if selected else resolver
     for raw_title, target in titles.items():
-        canonical = by_key.get(target) or resolver.get(
+        canonical = by_key.get(target) or direct.get(
             _identity_norm(target, qualified=bool(selected))
         )
-        if canonical:
+        if canonical and (
+            not selected or _identity_norm(raw_title, qualified=True) not in direct
+        ):
             add(raw_title, canonical)
     return {key: value for key, value in resolver.items() if value}
 

@@ -236,3 +236,64 @@ def test_observed_alias_cannot_establish_ownership(monkeypatch):
     index = reg.build_index(json.loads(json.dumps(data)))
     assert reg.resolve("unknown/widget", index) is None
     assert reg.resolve("sample/widget", index)["canonical_key"] == "local"
+
+
+def test_no_flattened_ownership(select, monkeypatch):
+    select(sample())
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("SuppWidget", PAGE)]
+    )
+    data = reg.build_project_registry({})
+    assert data["entries"][0]["notion_local_page_id"] is None
+    index = reg.build_index(data)
+    assert reg.resolve("SuppWidget", index) is None
+    assert reg.resolve("supp:widget", index)
+    assert "suppwidget" not in lint._build_identity_resolver({})
+
+
+def test_supplementary_remote_name(select):
+    d = inputs()
+    select(d)
+    assert lint._build_identity_resolver({})["widget"] == "sample/widget"
+    truth = dict(projects=[project("other", "alpha/widget", "Other")])
+    assert "widget" not in lint._build_identity_resolver(truth)
+    d["registry"]["overrides"]["widget"] = "other"
+    select(d)
+    assert lint._build_identity_resolver(truth)["widget"] == "alpha/widget"
+
+
+def test_coalesced_key(select, monkeypatch):
+    select(inputs())
+    truth = dict(projects=[project("new", "sample/widget")])
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("supp:widget", PAGE)]
+    )
+    data = reg.build_project_registry(truth)
+    assert data["entries"][0]["notion_local_page_id"] == PAGE
+    assert (
+        reg.resolve("supp:widget", reg.build_index(json.loads(json.dumps(data))))[
+            "canonical_key"
+        ]
+        == "new"
+    )
+    assert lint._build_identity_resolver(truth)["supp:widget"] == "sample/widget"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_title_one_hop(select, monkeypatch, reverse):
+    d = sample()
+    pairs = [("Recent", "Widget"), ("Old", "Recent")]
+    d["registry"]["notion_title_aliases"] = dict(pairs[::-1] if reverse else pairs)
+    select(d)
+    monkeypatch.setattr(
+        reg,
+        "_read_notion_projects",
+        lambda *a, **kw: [("Recent", PAGE), ("Old", OTHER)],
+    )
+    data = reg.build_project_registry({})
+    index = reg.build_index(data)
+    assert data["entries"][0]["notion_local_page_id"] == PAGE
+    assert reg.resolve("Recent", index)["canonical_key"] == "supp:widget"
+    assert reg.resolve("Old", index) is None
+    resolver = lint._build_identity_resolver({})
+    assert resolver["recent"] == "supp:widget" and "old" not in resolver

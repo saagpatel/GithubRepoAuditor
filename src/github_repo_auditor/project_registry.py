@@ -386,7 +386,13 @@ class _Entry:
     )
 
     def __init__(
-        self, identity: dict, lifecycle_state: str | None, source: str, note: str | None
+        self,
+        identity: dict,
+        lifecycle_state: str | None,
+        source: str,
+        note: str | None,
+        *,
+        private=False,
     ):
         self.canonical_key = identity["project_key"]
         self.display_name = identity.get("display_name") or self.canonical_key
@@ -398,8 +404,8 @@ class _Entry:
         self.matchset = {
             f
             for f in (
-                normalize(self.display_name),
-                normalize(self.canonical_key),
+                _bare(self.display_name) if private else normalize(self.display_name),
+                _bare(self.canonical_key) if private else normalize(self.canonical_key),
                 normalize(_repo_base(self.repo_full_name)),
             )
             if f
@@ -461,11 +467,15 @@ class _Entry:
         return out
 
 
+def _bare(value):
+    return "" if value and value.casefold().startswith("supp:") else normalize(value)
+
+
 def is_qualified(name: str | None) -> bool:
     return bool(name and ("/" in name or name.casefold().startswith("supp:")))
 
 
-def _bind_supplements(entries, supplementary, *tables):
+def _bind_supplements(entries, supplementary, overrides, *tables):
     """Coalesce only an exact checkout. Never give its key to another remote."""
     by_key = {}
     by_identity = {}
@@ -489,11 +499,18 @@ def _bind_supplements(entries, supplementary, *tables):
         if match is None:
             remaining.append(row)
         else:
-            for table in tables:
+            for table in (overrides, *tables):
                 for alias, target in table.items():
                     if target == key:
                         table[alias] = match.canonical_key
-            match.matchset.add(normalize(row["display_name"]))
+            if key != match.canonical_key:
+                if (
+                    overrides.setdefault(key, match.canonical_key)
+                    != match.canonical_key
+                ):
+                    raise IdentityError("Conflicting supplementary binding.")
+            if form := _bare(row["display_name"]):
+                match.matchset.add(form)
             match.add_alias("supplementary:" + row["display_name"])
     return remaining
 
@@ -553,6 +570,7 @@ def _build_registry(
             (p.get("declared") or {}).get("lifecycle_state"),
             "auditor",
             None,
+            private=selected is not None,
         )
         for p in snapshot.get("projects", [])
     ]
@@ -575,6 +593,7 @@ def _build_registry(
                 supp.get("lifecycle_state"),
                 "supplementary",
                 supp.get("note"),
+                private=selected is not None,
             )
         )
         existing_keys.add(supp["canonical_key"])
@@ -624,7 +643,12 @@ def _build_registry(
                 and index[raw.casefold()].canonical_key != target
             ):
                 raise IdentityError("Conflicting qualified registry override.")
-    override_norm = {lookup_key(raw): key for raw, key in overrides.items()}
+    override_norm = {}
+    for raw, key in overrides.items():
+        if override_norm.setdefault(lookup_key(raw), key) != key:
+            if selected is not None:
+                raise IdentityError("Conflicting registry bindings.")
+            override_norm[lookup_key(raw)] = key
     title_alias_norm = {
         lookup_key(raw): target for raw, target in notion_title_aliases.items()
     }
@@ -819,17 +843,22 @@ def build_index(registry: dict) -> dict:
             if qualified.setdefault(key, entry) is not entry:
                 qualified[key] = None
 
+    titles = registry.get("projection_policy", {}).get("notion_title_aliases", {})
+    title_forms = {normalize(raw) for raw in titles if not is_qualified(raw)}
     ambiguous = set()
     norm2entry: dict[str, dict] = {}
     for entry in registry["entries"]:
         for key in ("canonical_key", "repo_full_name", "supp_key"):
             exact(entry.get(key), entry)
-        forms = {normalize(entry["display_name"]), normalize(entry["canonical_key"])}
+        forms = {_bare(entry["display_name"]), _bare(entry["canonical_key"])}
         if entry.get("repo_full_name"):
             forms.add(normalize(_repo_base(entry["repo_full_name"])))
         for alias in entry.get("aliases", []):
             spelling = _strip_alias_prefix(alias)
-            if not is_qualified(spelling):
+            if not is_qualified(spelling) and (
+                alias.startswith("supplementary:")
+                or normalize(spelling) not in title_forms
+            ):
                 forms.add(normalize(spelling))
         for form in forms:
             if form:
@@ -845,19 +874,19 @@ def build_index(registry: dict) -> dict:
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
     for raw, key in registry.get("resolution_overrides", {}).items():
         exact(raw, by_key.get(key))
-    for raw, target in (
-        registry.get("projection_policy", {}).get("notion_title_aliases", {}).items()
-    ):
+    direct = norm2entry.copy()
+    exact_direct = qualified.copy()
+    for raw, target in titles.items():
         entry = by_key.get(target)
         if entry is None:
             if is_qualified(target):
-                entry = qualified.get(target.casefold())
+                entry = exact_direct.get(target.casefold())
             else:
                 form = normalize(target)
                 entry = (
                     by_key.get(override_norm[form])
                     if form in override_norm
-                    else norm2entry.get(form)
+                    else direct.get(form)
                 )
         if entry is not None:
             if is_qualified(raw):
