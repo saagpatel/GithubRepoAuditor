@@ -81,7 +81,8 @@ def http_bytes(url: str) -> bytes:
 def git_remote(repo: str, *args: str, patterns: tuple = ()) -> str:
     url = f"https://github.com/{repo}.git"
     out = subprocess.run(
-        ["git", "ls-remote", *args, url, *patterns],
+        # no credential helper: the table is public, so a private repo must fail here, not be read
+        ["git", "-c", "credential.helper=", "ls-remote", *args, url, *patterns],
         capture_output=True, text=True, timeout=60, check=False,
         env={"GIT_TERMINAL_PROMPT": "0", "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(Path.home())},
     )
@@ -160,7 +161,9 @@ def refresh_pypi(row: dict) -> dict:
     info = data["info"]
     versions = []
     last = None
-    releases = {**(data.get("releases") or {})}
+    if not data.get("releases"):  # the store may stop sending the history; keep what the row already knows
+        raise RuntimeError("PyPI sent no release history, so the row was left as it is")
+    releases = dict(data["releases"])
     releases[info["version"]] = releases.get(info["version"]) or data.get("urls") or []
     for ver, files in releases.items():
         if files:  # a yanked version stays: it was published, and an exact pin still installs it

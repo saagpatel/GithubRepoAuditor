@@ -95,10 +95,12 @@ def _pep440_clause(version: str, have: Version, op: str, text: str) -> Optional[
         return have <= want
     if op == ">=":
         return have >= want
-    if op == "<":  # <1.0 leaves out the pre-releases of 1.0 itself
-        return have < want and not (have.same_release(want) and have.is_prerelease and not want.is_prerelease)
-    if op == ">":  # and >1.0 leaves out its post-releases
-        return have > want and not (have.same_release(want) and have.post >= 0 and want.post < 0)
+    if op == "<":  # <1.0 leaves out the pre-releases of 1.0 itself, and <1.0.post1 those of 1.0.post1
+        own = have.same_release(want) and not want.is_prerelease and (want.post < 0 or (have.pre, have.post) == (want.pre, want.post))
+        return have < want and not own
+    if op == ">":  # >1.0 leaves out the post-releases of 1.0 itself, and >1.0rc1 those of 1.0rc1
+        own = have.same_release(want) and have.pre == want.pre and have.post >= 0 and want.post < 0
+        return have > want and not own
     m = re.match(r"^v?(?:\d+!)?(\d+(?:\.\d+)+)", text)
     if m is None:
         return None  # ~=1 is not allowed: there is nothing to keep fixed
@@ -119,6 +121,8 @@ def npm_satisfied(version: str, spec: str) -> Optional[bool]:
     have = _npm_parts(version)
     if have is None or len(have[0]) != 3:
         return None
+    if any(_is_any(alt) for alt in spec.split("||")):
+        return have[1][1] == (1,)  # npm then ignores the other alternatives, and * takes no pre-release
     unsure = False
     for alt in spec.split("||"):
         res = _npm_one(have, alt.strip())
@@ -156,12 +160,30 @@ def npm_key(version: str) -> tuple:
     return parts[1] if parts else ([], (0, ()))
 
 
-def _npm_one(have: tuple, spec: str) -> Optional[bool]:
-    hyphen = _HYPHEN.match(spec)
+_OPERATOR = re.compile(r"^(\^|~>?|>=|<=|>|<|=)?(.*)$")
+
+
+def _comparators(spec: str) -> List[str]:
+    hyphen = _HYPHEN.match(spec.strip())
     if hyphen:
         spec = f">={hyphen.group(1)} <={hyphen.group(2)}"
-    spec = re.sub(r"(>=|<=|>|<|=|\^|~>?)\s+", r"\1", spec)
-    parts = spec.split() or ["*"]
+    return re.sub(r"(>=|<=|>|<|=|\^|~>?)\s+", r"\1", spec).split() or ["*"]
+
+
+def _is_any(spec: str) -> bool:
+    """Every comparator lets every release in: *, x, or >=0.0.0."""
+    for part in _comparators(spec):
+        op, body = _OPERATOR.match(part).groups()
+        want = _npm_parts(body) if body else ([], None)
+        if want is None or op in ("<", ">"):
+            return False
+        if want[0] and not (op == ">=" and not any(want[0]) and want[1][1] == (1,)):
+            return False
+    return True
+
+
+def _npm_one(have: tuple, spec: str) -> Optional[bool]:
+    parts = _comparators(spec)
     results = [_npm_comparator(have, part) for part in parts]
     if have[1][1] != (1,) and None not in results:
         # npm lets a pre-release in only when the range names a pre-release of the same three numbers
@@ -175,7 +197,7 @@ def _npm_one(have: tuple, spec: str) -> Optional[bool]:
 
 def _npm_comparator(have: tuple, part: str) -> Optional[bool]:
     nums, key = have
-    m = re.match(r"^(\^|~>?|>=|<=|>|<|=)?(.*)$", part)
+    m = _OPERATOR.match(part)
     op, want = m.group(1) or "", _npm_parts(m.group(2))
     if want is None:
         return None
@@ -185,6 +207,8 @@ def _npm_comparator(have: tuple, part: str) -> Optional[bool]:
     if not given:
         return op not in ("<", ">")  # nothing is above or below every version
     low = given + [0] * (3 - len(given))
+    if op == ">=" and low == [0, 0, 0] and wkey[1] == (1,):
+        return True  # npm reads >=0.0.0 as no lower limit, so it also takes pre-releases of 0.0.0
     if op in (">=", "<=", ">", "<") and len(given) == 3:
         return {">=": key >= wkey, "<=": key <= wkey, ">": key > wkey, "<": key < wkey}[op]
     if op == "^":
@@ -195,12 +219,14 @@ def _npm_comparator(have: tuple, part: str) -> Optional[bool]:
     else:
         fixed = len(given) - 1
     high = low[:fixed] + [low[fixed] + 1] + [0] * (2 - fixed)
+    first, after = (low, _semver_pre(None)), (high, (0, ()))  # >=LOW, and below HIGH and all its pre-releases
     if op == ">=":
-        return nums >= low
+        return key >= first
     if op == "<":
-        return nums < low
+        return key < (low, (0, ()))
     if op == ">":
-        return nums >= high
+        return key >= (high, _semver_pre(None))
     if op == "<=":
-        return nums < high
-    return key >= wkey and nums < high
+        return key < after
+    above = key >= (wkey if len(given) == 3 else first) or (low == [0, 0, 0] and wkey[1] == (1,))
+    return above and key < after

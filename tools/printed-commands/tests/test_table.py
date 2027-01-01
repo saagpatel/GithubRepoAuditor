@@ -54,7 +54,7 @@ class TableTests(unittest.TestCase):
                 PackageTable.load(path)
 
     def test_a_correct_spelling_cannot_be_listed_as_wrong(self):
-        for bad in ("vcr_core", "VCR.Core", "mcp-trust"):
+        for bad in ("vcr_core", "VCR.Core", "mcp-trust", "saagar-operant-mcp"):
             doc = {"packages": self.doc["packages"], "known_wrong_names": {bad: "vcr-core"}}
             path = new_folder() / "packages.json"
             path.write_text(json.dumps(doc))

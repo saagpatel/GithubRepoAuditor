@@ -60,6 +60,22 @@ class VersionTests(ToolTestCase):
         self.assertFalse(sat("2.0rc1", "~=1.4"))
         self.assertTrue(sat("1", "==1.0.*"))
 
+    def test_bounds_as_packaging_and_node_semver_read_them(self):
+        """Cases found by comparing 150,000 random pairs with each of those two libraries."""
+        for version, spec, want in (
+            ("1.0.post1", ">1.0rc1", True), ("1.0rc1", ">=1.0rc1,<1.0.post1", True), ("1.0rc1.post1", ">1.0rc1", False),
+            ("1.0a1.post2", "<1.0", False), ("1.0.post1.dev1", "<1.0.post1", False),
+        ):
+            with self.subTest(version=version, spec=spec):
+                self.assertIs(versions.pep440_satisfied(version, spec), want)
+        for version, spec, want in (
+            ("1.2.0-beta.2", "1.2 >=1.2.0-beta.1", False), ("1.3.0-beta.2", "1.2 || >=1.3.0-beta.1", True), ("1.3.0-beta.2", "<=1.2 >1.3.0-alpha", False),
+            ("0.0.0-beta.2", "0 <=0.0.0-rc.1", True), ("0.1.0-beta.2", "0.1 <=0.1.0-rc.1", False),
+            ("0.0.0-beta.1", "^0.0.0-beta.1 || >=0.0.0", False), ("1.0.0", "^2 || *", True),
+        ):
+            with self.subTest(version=version, spec=spec):
+                self.assertIs(versions.npm_satisfied(version, spec), want)
+
     def test_epochs_local_builds_and_short_post_releases(self):
         for version, spec, want in (
             ("1.0", ">=1!1.0", False), ("1!1.0", ">=2.0", True), ("4.2.0+cu1", "==4.2.0", True), ("4.2.0", "==4.2.0+cu1", False),

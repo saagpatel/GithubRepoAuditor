@@ -88,13 +88,23 @@ class RefreshTests(ToolTestCase):
     def test_yanked_and_unlisted_releases_were_still_published(self):
         data = wheel(None)
         yanked = {**wheel_file(data), "yanked": True}
-        for answer in (pypi_answer([yanked]), {**pypi_answer([]), "releases": {}, "urls": [yanked]}):
+        for answer in (pypi_answer([yanked]), {**pypi_answer([]), "releases": {"1.0": []}, "urls": [yanked]}):
             with (
                 unittest.mock.patch.object(refresh, "http_json", return_value=answer),
                 unittest.mock.patch.object(refresh, "http_bytes", return_value=data),
             ):
                 row = refresh.refresh_pypi(ROW)
             self.assertEqual((row["published_versions"], row["last_published"]), (["1.0"], "2026-01-01T00:00:00Z"))
+
+    def test_a_missing_release_history_keeps_the_row(self):
+        path = new_folder() / "packages.json"
+        row = {**ROW, "live_version": "1.0", "published_versions": ["0.8", "0.9", "1.0"], "last_checked": "then"}
+        path.write_text(json.dumps({"checked_at": "before", "packages": [row]}))
+        answer = {**pypi_answer([]), "urls": [wheel_file(wheel(None))]}
+        del answer["releases"]
+        with unittest.mock.patch.object(refresh, "http_json", return_value=answer), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(refresh.main(["--file", str(path)]), 1)
+        self.assertEqual(json.loads(path.read_text()), {"checked_at": "before", "packages": [row]})
 
     def test_only_the_wheels_own_commands_count(self):
         data = io.BytesIO()
@@ -103,6 +113,13 @@ class RefreshTests(ToolTestCase):
             archive.writestr("demo-1.0.dist-info/entry_points.txt", "[console_scripts]\nright = x:y\n")
         with unittest.mock.patch.object(refresh, "http_bytes", return_value=data.getvalue()):
             self.assertEqual(refresh.wheel_commands([wheel_file(data.getvalue())]), ["right"])
+
+    def test_saved_sign_ins_are_never_used(self):
+        done = subprocess.CompletedProcess([], 0, stdout="abc\trefs/tags/v1.0\n", stderr="")
+        with unittest.mock.patch.object(refresh.subprocess, "run", return_value=done) as run:
+            self.assertEqual(refresh.remote_tags("someone/demo"), ["v1.0"])
+        self.assertEqual(run.call_args.args[0][:4], ["git", "-c", "credential.helper=", "ls-remote"])
+        self.assertEqual(run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
 
     def test_license_objects(self):
         self.assertEqual(refresh.clean_license({"type": "MIT"}), "MIT")

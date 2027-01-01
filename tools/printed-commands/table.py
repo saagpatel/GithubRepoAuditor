@@ -47,7 +47,7 @@ class PackageTable:
             rows[(row["store"], normalize_name(row["store"], row["name"]))] = row
         wrong = {}
         for bad, good in wrong_names.items():
-            if any(normalize_name(s, bad) in (normalize_name(s, good), n) for s, n in rows if s == "pypi"):
+            if normalize_name("pypi", bad) == normalize_name("pypi", good) or any(normalize_name(s, bad) == n for s, n in rows):
                 raise ConfigError(f"known_wrong_names lists {bad!r}, which is a correct spelling of a published name")
             wrong[bad.lower()] = good
             wrong[normalize_name("pypi", bad)] = good
