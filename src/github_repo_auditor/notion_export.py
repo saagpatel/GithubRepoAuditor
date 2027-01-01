@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -189,8 +189,11 @@ class ExportSelection:
     bindings: tuple[tuple[str, str], ...]
 
     owner: str
+    approved_payload: str | None = field(default=None, repr=False)
 
     def checked_events(self, payload: str) -> list[dict]:
+        if not isinstance(payload, str) or self.approved_payload != payload:
+            raise IdentityError("Event batch differs from approved export.")
         events = json.loads(payload)["events"]
         if not isinstance(events, list) or len(events) != len(self.bindings):
             raise IdentityError("Incomplete private event batch.")
@@ -215,7 +218,7 @@ def select_export(
     audits: list, expected: frozenset[str], *, targeted: bool, campaign: bool
 ) -> ExportSelection:
     private = check_audit_coverage(
-        audits, expected_repositories=expected, targeted=targeted, owner_only=campaign
+        audits, expected_repositories=expected, targeted=targeted, owner_only=True
     )
     if private is None:
         raise IdentityError("Missing private export selection.")
@@ -285,6 +288,9 @@ def export_notion_events(
 
     return {
         "event_payload": payload,
+        "batch_selection": replace(selection, approved_payload=payload)
+        if selection
+        else None,
         "events_path": events_path,
         "event_count": len(events),
         "unmapped": unmapped,

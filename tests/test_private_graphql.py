@@ -202,3 +202,22 @@ def test_owner_continuation(metadata, monkeypatch, problem):
     else:
         assert len(client._private_inventory()) == 101
     assert request.call_count == (1 if problem in ("missing", "short") else 2)
+
+
+@pytest.mark.parametrize("extra", [[], [{"full_name": "sample/additional"}], {}])
+def test_exact_rest_boundary(extra, monkeypatch):
+    client = run_audit.GitHubClient()
+    rows = [{"full_name": f"sample/r{i}"} for i in range(100)]
+    request = Mock(
+        side_effect=[
+            Mock(status_code=200, headers={}, json=lambda: rows),
+            Mock(status_code=200, headers={}, json=lambda: extra),
+        ]
+    )
+    monkeypatch.setattr(client, "_request", request)
+    if extra == []:
+        assert client._private_inventory() == rows
+    else:
+        with pytest.raises(ValueError):
+            client._private_inventory()
+    assert request.call_args.args[1]["page"] == "2"

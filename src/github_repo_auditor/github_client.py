@@ -193,7 +193,13 @@ class GitHubClient:
                 raise ValueError("Inconsistent private owner inventory continuation.")
             if "next" not in links:
                 if not links and len(rows) == 100 and last is None:
-                    raise ValueError("Unverified private owner inventory boundary.")
+                    probe = self._request(url, {**params, "page": "2"})
+                    if (
+                        probe.status_code != 200
+                        or probe.json() != []
+                        or "Link" in probe.headers
+                    ):
+                        raise ValueError("Unverified private owner inventory boundary.")
                 return results
             page += 1
 

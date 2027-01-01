@@ -175,7 +175,7 @@ def test_concurrent_export_does_not_redirect_sync(private, monkeypatch, tmp_path
     update.assert_not_called()
     result = notion_sync.sync_notion_events(
         previous["events_path"],
-        selection=first,
+        selection=previous["batch_selection"],
         event_payload=previous["event_payload"],
     )
     assert result["created"] == 1
@@ -196,7 +196,7 @@ def test_targeted_foreign_owner(private, monkeypatch, tmp_path):
             "audits": [{"metadata": {"name": "Other", "full_name": "other/Other"}}]
         },
     )
-    with pytest.raises(private_identity.IdentityError, match="owner"):
+    with pytest.raises(private_identity.IdentityError):
         run_audit._write_report_outputs(
             report,
             args,
@@ -240,7 +240,9 @@ def test_existing_destination(private, monkeypatch, tmp_path, ids):
     )
     monkeypatch.setattr(notion_sync, "_notion_request", request)
     result = notion_sync.sync_notion_events(
-        batch["events_path"], selection=selection, event_payload=batch["event_payload"]
+        batch["events_path"],
+        selection=batch["batch_selection"],
+        event_payload=batch["event_payload"],
     )
     valid = ids == [PAGE.replace("-", "")]
     assert result["errors"] == int(not valid)
@@ -325,3 +327,50 @@ def test_public_sync_uses_own_batch(private, monkeypatch, tmp_path):
         == update.call_args.args[0]
         == "public-page"
     )
+
+
+def test_mixed_owner_before_write(private, tmp_path, monkeypatch):
+    write = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", write)
+    args = SimpleNamespace(username="sample", notion=True, campaign=False)
+    report = SimpleNamespace(
+        username="sample",
+        errors=[],
+        to_dict=lambda: {
+            "audits": [ROW, {"metadata": {"name": "Docs", "full_name": "other/Docs"}}]
+        },
+    )
+    with pytest.raises(private_identity.IdentityError):
+        run_audit._write_report_outputs(
+            report, args, tmp_path, expected_repositories=SCOPE | {"other/Docs"}
+        )
+    write.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("change", ["date", "score", "url"])
+def test_bound_event_payload(private, tmp_path, monkeypatch, change):
+    selection = notion_export.select_export(
+        [ROW], SCOPE, targeted=False, campaign=False
+    )
+    batch = notion_export.export_notion_events(
+        {"audits": [ROW], "generated_at": "2025-01-01"}, tmp_path, selection=selection
+    )
+    data = json.loads(batch["event_payload"])
+    event = data["events"][0]
+    if change == "date":
+        event["occurredAt"] = "2024-01-01"
+        event["eventKey"] = event["eventKey"].replace("2025-01-01", "2024-01-01")
+    elif change == "score":
+        event["machineData"]["overall_score"] = 0.99
+    else:
+        event["sourceUrl"] = "https://example.invalid/other/widget"
+    token = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(notion_sync, "get_notion_token", token)
+    with pytest.raises(private_identity.IdentityError, match="approved export"):
+        notion_sync.sync_notion_events(
+            batch["events_path"],
+            selection=batch["batch_selection"],
+            event_payload=json.dumps(data, indent=2),
+        )
+    token.assert_not_called()

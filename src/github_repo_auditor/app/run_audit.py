@@ -1383,7 +1383,7 @@ def _write_report_outputs(
                 result = sync_notion_events(
                     notion_result["events_path"],
                     Path("config"),
-                    selection=selection,
+                    selection=notion_result["batch_selection"],
                     event_payload=notion_result["event_payload"],
                 )
                 if _notion_events_complete(result, notion_result["event_count"]):
