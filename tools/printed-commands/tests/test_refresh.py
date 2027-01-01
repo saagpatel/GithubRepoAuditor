@@ -126,7 +126,7 @@ class GoodAnswerTests(ToolTestCase):
             "store_url": "https://pypi.org/project/demo/", "last_published": "2026-01-01T00:00:00Z", "published_versions": ["0.9", "0.10", "1.0"],
             "commands": ["other", "tool"], "extras": ["b", "x"], "default_branch": "main",
         })
-        self.assertIn("https://raw.githubusercontent.com/someone/demo/main/pyproject.toml", world.asked)
+        self.assertIn(f"https://raw.githubusercontent.com/someone/demo/{SHA}/pyproject.toml", world.asked)
         self.assertEqual(json.loads(path.read_text())["checked_at"], "now")
 
     def test_npm_row(self):
@@ -395,13 +395,13 @@ class OddAnswerTests(ToolTestCase):
     def test_windows_wheels_and_two_licenses(self):
         world, path = World("pypi"), table(PYPI)
         files = []
-        for name, script in (("a", "tool"), ("b", "tool.exe")):
+        for name, script in (("linux_x86_64", "tool"), ("win_amd64", "tool.exe"), ("win32", "tool.exe")):
             data = wheel(None, **{f"demo-1.0.data/scripts/{script}": ""})
             files.append((data, listed(data, filename=f"demo-1.0-py3-none-{name}.whl")))
         world.pypi["urls"] = world.pypi["releases"]["1.0"] = [f for _, f in files]
         world.pypi["info"].update(license=None, classifiers=["License :: OSI Approved :: MIT License", "License :: OSI Approved :: Apache Software License"])
         plain = world.http_bytes
-        world.http_bytes = lambda url: files["ab".index(url.removesuffix(".whl")[-1])][0] if url.startswith(refresh.FILES) else plain(url)
+        world.http_bytes = lambda url: next((data for data, f in files if f["url"] == url), None) or plain(url)
         self.assertEqual(world.run(path)[0], 0)
         self.assertEqual(rows(path)[0]["commands"], ["tool"])
         self.assertTrue(rows(path)[0]["license"].startswith("Apache Software, MIT (from"))
@@ -444,11 +444,17 @@ class OddAnswerTests(ToolTestCase):
         world, path = World("pypi"), table({**PYPI, "live_version": "1.0", "code_version": "next"})
         self.assertEqual((world.run(path)[0], rows(path)[0]["code_version"]), (0, "1.1"))
 
+    def test_an_exe_outside_windows_keeps_its_name(self):
+        world, path = World("pypi"), table(PYPI)
+        world.file = wheel(None, **{"demo-1.0.data/scripts/tool.exe": ""})
+        world.pypi["urls"] = world.pypi["releases"]["1.0"] = [listed(world.file, filename="demo-1.0-py3-none-manylinux_2_17_x86_64.whl")]
+        self.assertEqual((world.run(path)[0], rows(path)[0]["commands"]), (0, ["tool.exe"]))
+
     def test_an_address_that_fails_is_named(self):
         with unittest.mock.patch.object(refresh, "http_bytes", return_value=b"<html>"), self.assertRaisesRegex(refresh.Odd, "https://a.invalid did not send JSON"):
             refresh.http_json("https://a.invalid")
-        with unittest.mock.patch.object(refresh._OPENER, "open", side_effect=OSError("HTTP Error 404")), self.assertRaisesRegex(refresh.Odd, "someone/demo/a%23b/x.json: HTTP Error 404"):
-            refresh.read_manifest("someone/demo", "a#b", "x.json")
+        with unittest.mock.patch.object(refresh._OPENER, "open", side_effect=OSError("HTTP Error 404")), self.assertRaisesRegex(refresh.Odd, "someone/demo/abc/x.json: HTTP Error 404"):
+            refresh.read_manifest("someone/demo", "abc", "x.json")
 
     def test_a_resolved_dynamic_version_stays_resolved(self):
         world, path = World("pypi"), table(PYPI)

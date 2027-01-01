@@ -122,11 +122,12 @@ def git_remote(repo: str, *args: str) -> str:
     return out.stdout
 
 
-def default_branch(repo: str) -> str:
-    m = re.fullmatch(r"ref: refs/heads/(\S+)\tHEAD\n[0-9a-f]{40,64}\tHEAD\n?", git_remote(repo, "--symref", "HEAD"))
+def default_branch(repo: str) -> tuple[str, str]:
+    """Its name, and the commit it stands at now."""
+    m = re.fullmatch(r"ref: refs/heads/(\S+)\tHEAD\n([0-9a-f]{40,64})\tHEAD\n?", git_remote(repo, "--symref", "HEAD"))
     if m is None:
         raise Odd(f"no default branch for {repo}")
-    return text(m.group(1), "the default branch")
+    return text(m.group(1), "the default branch"), m.group(2)
 
 
 def remote_tags(repo: str) -> list[str]:
@@ -139,8 +140,9 @@ def remote_tags(repo: str) -> list[str]:
     return sorted(tag for tag in found if tag.isprintable())  # an unprintable tag names no version
 
 
-def read_manifest(repo: str, branch: str, path: str) -> dict:
-    data = http_bytes(f"https://raw.githubusercontent.com/{repo}/{urllib.parse.quote(branch)}/{path}").decode("utf-8")
+def read_manifest(repo: str, commit: str, path: str) -> dict:
+    """By commit: an address with the name of a branch may be answered with an older copy."""
+    data = http_bytes(f"https://raw.githubusercontent.com/{repo}/{commit}/{path}").decode("utf-8")
     return json.loads(data, object_pairs_hook=once) if path.endswith(".json") else tomllib.loads(data)
 
 
@@ -297,7 +299,8 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
         if not agrees or (own_license and license_name and own_license != license_name):
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
         # a compiled command has .exe at its end in a wheel for Windows, and is called without it
-        scripts = {m.group(1).removesuffix(".exe") for n in archive.namelist() if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
+        ending = ".exe" if re.search(r"-win(?:32|_\w+)\.whl$", wheel["filename"]) else ""
+        scripts = {m.group(1).removesuffix(ending) for n in archive.namelist() if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
         if f"{infos[0]}/entry_points.txt" in archive.namelist():
             parser = configparser.ConfigParser(delimiters=("=",), interpolation=None, strict=False, default_section="\0")
             parser.optionxform = str  # command names keep their case
@@ -432,9 +435,9 @@ def tag_version(tag: str, row: dict) -> str | None:
     return None
 
 
-def code_version(row: dict, branch: str, tagged: dict[str, str]) -> str:
+def code_version(row: dict, commit: str, tagged: dict[str, str]) -> str:
     """The version the default branch declares. The manifest must be the one of this package."""
-    manifest = read_manifest(row["repo"], branch, row["manifest"])
+    manifest = read_manifest(row["repo"], commit, row["manifest"])
     project = manifest if row["store"] == "npm" else need(manifest, "project", dict, "the manifest")
     if normalize_name(row["store"], need(project, "name", str, "the manifest")) != normalize_name(row["store"], row["name"]):
         raise Odd(f"{row['manifest']} belongs to {project['name']!r}")
@@ -455,13 +458,13 @@ def source_fields(row: dict, live: str) -> dict:
     """What the source repo says. A row without a manifest is store-only: its link is kept, nothing is fetched."""
     if not row.get("manifest"):
         return {"source": row.get("source"), "default_branch": None, "code_version": None, "release_tag": None, "tag_status": NOT_READ}
-    branch = default_branch(row["repo"])
+    branch, commit = default_branch(row["repo"])
     tagged = {tag: v for tag in remote_tags(row["repo"]) if (v := tag_version(tag, row))}
     hits = sorted((tag for tag, v in tagged.items() if same(row["store"], v, live)), key=lambda tag: (tagged[tag] != live, len(tag), tag))
     return {
         "source": f"https://github.com/{row['repo']}",
         "default_branch": branch,
-        "code_version": code_version(row, branch, tagged),
+        "code_version": code_version(row, commit, tagged),
         "release_tag": hits[0] if hits else None,
         "tag_status": "found" if hits else "none: no git tag names the live version",
     }
