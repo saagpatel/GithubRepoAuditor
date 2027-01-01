@@ -9,3 +9,5 @@ Registry output may contain private names, overrides, notes and projection rules
 This does not select a campaign, certify completeness, alter portfolio discovery or enable event exports or writeback. Keep the settings absent from scheduled jobs until every consumer has been validated together.
 
 Qualified repository names and supp: keys use exact lookup ignoring outer spaces and ASCII case. A flattened spelling of a supplementary key does not establish ownership. Use a full identity or an explicit binding when several projects share a short name.
+
+Private identity lint reports a generic failure if a configured store cannot be read. Notion projection exclusions apply to Notion rows only. Historical flattened slugs cannot replace an authoritative binding.

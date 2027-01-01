@@ -762,12 +762,25 @@ def _check_identity_resolution(
     findings: list[SeamLintFinding] = []
     checked = resolved = explicit_unresolved = 0
 
-    for identity in _read_emitted_identities(
-        bridge_db_path=bridge_db_path,
-        notification_db_path=notification_db_path,
-        notion_snapshot_path=notion_snapshot_path,
-        identity_since=identity_since,
-    ):
+    try:
+        emitted = _read_emitted_identities(
+            bridge_db_path=bridge_db_path,
+            notification_db_path=notification_db_path,
+            notion_snapshot_path=notion_snapshot_path,
+            identity_since=identity_since,
+            strict=selected is not None,
+        )
+    except (OSError, ValueError, sqlite3.Error):
+        if selected is None:
+            raise
+        return [
+            _identity_finding(
+                artifact="identity-store",
+                violation="unreadable identity store",
+                detail="Check access and format of configured identity stores.",
+            )
+        ]
+    for identity in emitted:
         checked += 1
         raw = identity["value"]
         source = identity["source"]
@@ -778,7 +791,7 @@ def _check_identity_resolution(
         if normalized in EXPLICIT_UNRESOLVED_IDENTITIES:
             explicit_unresolved += 1
             continue
-        if normalized in projection_only:
+        if normalized in projection_only and (not selected or source == "notion"):
             # Notion projection-only rows are intentionally not portfolio
             # projects (app shells, fixtures, vaults); accept, do not flag.
             explicit_unresolved += 1
@@ -902,13 +915,14 @@ def _resolver(truth, selected):
     result.update({k: v for k, v in slugs.items() if v})
     # Explicit migration aliases may bind a bare label, but never redirect a
     # qualified identity or restore an explicitly unresolved override.
+    registered = result.copy()
     for alias, canonical in selected["aliases"].items():
         form = _identity_norm(alias, qualified=True)
         if form in owners and not owners[form]:
             continue
-        if is_qualified(form) and form in result:
-            if identity_key(result[form]) != identity_key(canonical):
-                del result[form]
+        if is_qualified(form) and form in registered:
+            if identity_key(registered[form]) != identity_key(canonical):
+                result.pop(form, None)
         else:
             result[form] = canonical
     return result
@@ -988,29 +1002,41 @@ def _read_emitted_identities(
     notification_db_path: Path | None,
     notion_snapshot_path: Path | None,
     identity_since: datetime | None,
+    strict: bool = False,
 ) -> list[dict[str, str]]:
     identities: list[dict[str, str]] = []
     identities.extend(
-        _read_bridge_identities(bridge_db_path, identity_since=identity_since)
+        _read_bridge_identities(
+            bridge_db_path, identity_since=identity_since, strict=strict
+        )
     )
     identities.extend(
         _read_notification_identities(
             notification_db_path,
             identity_since=identity_since,
+            strict=strict,
         )
     )
     identities.extend(
-        _read_session_cost_identities(bridge_db_path, identity_since=identity_since)
+        _read_session_cost_identities(
+            bridge_db_path, identity_since=identity_since, strict=strict
+        )
     )
     if identity_since is None:
-        identities.extend(_read_notion_title_identities(notion_snapshot_path))
+        identities.extend(
+            _read_notion_title_identities(notion_snapshot_path, strict=strict)
+        )
     return identities
 
 
 def _read_bridge_identities(
-    path: Path | None, *, identity_since: datetime | None
+    path: Path | None, *, identity_since: datetime | None, strict: bool = False
 ) -> list[dict[str, str]]:
-    if path is None or not path.exists():
+    if path is None:
+        return []
+    if not path.exists():
+        if strict:
+            raise OSError("Store unavailable.")
         return []
     where = ""
     params: tuple[Any, ...] = ()
@@ -1021,6 +1047,7 @@ def _read_bridge_identities(
         path,
         "SELECT DISTINCT project_name, canonical_key FROM activity_log" + where,
         params,
+        strict=strict,
     )
     identities: list[dict[str, str]] = []
     for project_name, canonical_key in rows:
@@ -1046,9 +1073,13 @@ def _read_bridge_identities(
 
 
 def _read_session_cost_identities(
-    path: Path | None, *, identity_since: datetime | None
+    path: Path | None, *, identity_since: datetime | None, strict: bool = False
 ) -> list[dict[str, str]]:
-    if path is None or not path.exists():
+    if path is None:
+        return []
+    if not path.exists():
+        if strict:
+            raise OSError("Store unavailable.")
         return []
     where = ""
     params: tuple[Any, ...] = ()
@@ -1059,6 +1090,7 @@ def _read_session_cost_identities(
         path,
         "SELECT DISTINCT project_name FROM session_costs" + where,
         params,
+        strict=strict,
     )
     return [
         {
@@ -1072,13 +1104,19 @@ def _read_session_cost_identities(
 
 
 def _read_notification_identities(
-    path: Path | None, *, identity_since: datetime | None
+    path: Path | None, *, identity_since: datetime | None, strict: bool = False
 ) -> list[dict[str, str]]:
-    if path is None or not path.exists():
+    if path is None:
         return []
-    if _sqlite_table_exists(path, "notification_feed"):
-        rows = _sqlite_rows(path, "SELECT DISTINCT project FROM notification_feed")
-    elif _sqlite_table_exists(path, "durable_events"):
+    if not path.exists():
+        if strict:
+            raise OSError("Store unavailable.")
+        return []
+    if _sqlite_table_exists(path, "notification_feed", strict=strict):
+        rows = _sqlite_rows(
+            path, "SELECT DISTINCT project FROM notification_feed", strict=strict
+        )
+    elif _sqlite_table_exists(path, "durable_events", strict=strict):
         where = ""
         params: tuple[Any, ...] = ()
         if identity_since is not None:
@@ -1088,8 +1126,11 @@ def _read_notification_identities(
             path,
             "SELECT DISTINCT project FROM durable_events" + where,
             params,
+            strict=strict,
         )
     else:
+        if strict:
+            raise ValueError("Missing notification store.")
         rows = []
     return [
         {
@@ -1102,13 +1143,30 @@ def _read_notification_identities(
     ]
 
 
-def _read_notion_title_identities(path: Path | None) -> list[dict[str, str]]:
-    if path is None or not path.exists():
+def _read_notion_title_identities(
+    path: Path | None, *, strict: bool = False
+) -> list[dict[str, str]]:
+    if path is None:
+        return []
+    if not path.exists():
+        if strict:
+            raise OSError("Store unavailable.")
         return []
     try:
         payload = json.loads(path.read_text())
     except (json.JSONDecodeError, OSError):
+        if strict:
+            raise
         return []
+    if strict and (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("projects"), list)
+        or not all(
+            isinstance(row, dict) and isinstance(row.get("title"), str)
+            for row in payload["projects"]
+        )
+    ):
+        raise ValueError("Invalid identity snapshot.")
     projects = payload.get("projects", []) if isinstance(payload, dict) else []
     return [
         {
@@ -1123,21 +1181,24 @@ def _read_notion_title_identities(path: Path | None) -> list[dict[str, str]]:
 
 
 def _sqlite_rows(
-    path: Path, query: str, params: tuple[Any, ...] = ()
+    path: Path, query: str, params: tuple[Any, ...] = (), *, strict: bool = False
 ) -> list[tuple[Any, ...]]:
     try:
-        uri = f"file:{path}?mode=ro"
+        uri = path.absolute().as_uri() + "?mode=ro"
         with sqlite3.connect(uri, uri=True) as conn:
             return list(conn.execute(query, params).fetchall())
     except sqlite3.Error:
+        if strict:
+            raise
         return []
 
 
-def _sqlite_table_exists(path: Path, table: str) -> bool:
+def _sqlite_table_exists(path: Path, table: str, *, strict: bool = False) -> bool:
     safe_table = table.replace("'", "''")
     rows = _sqlite_rows(
         path,
         f"SELECT name FROM sqlite_master WHERE type='table' AND name='{safe_table}'",
+        strict=strict,
     )
     return any(row[0] == table for row in rows)
 

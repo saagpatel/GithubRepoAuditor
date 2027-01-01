@@ -14,14 +14,14 @@ from tests.test_identity_reader import (
 )
 
 
-def findings(truth, monkeypatch, *names):
+def findings(truth, monkeypatch, *names, source="bridge"):
     monkeypatch.setattr(
         lint,
         "_read_emitted_identities",
         lambda **kw: [
             dict(
                 value=n,
-                source="bridge",
+                source=source,
                 field="canonical_key",
                 artifact="private-marker/fixture.sqlite",
             )
@@ -56,7 +56,7 @@ def test_private_projection_and_redaction(select, monkeypatch, capsys):
     monkeypatch.setattr(
         lint, "BRIDGE_CANONICAL_KEY_DISAGREEMENTS", {"legacy": "conflict"}
     )
-    result = findings({}, monkeypatch, "Excluded", "legacy", "private-unmatched")
+    result = findings({}, monkeypatch, "legacy", "private-unmatched")
     assert len(result) == 2
     report = lint.SeamLintResult(
         lint.datetime.now(lint.UTC), "fixture", 1, tuple(result)
@@ -70,7 +70,8 @@ def test_private_projection_and_redaction(select, monkeypatch, capsys):
     )
     assert "private-marker" not in text and "fixture.sqlite" not in text
     assert "sample/widget" not in text and "private-unmatched" not in text
-    assert not findings({}, monkeypatch, "Excluded")
+    assert not findings({}, monkeypatch, "Excluded", source="notion")
+    assert findings({}, monkeypatch, "Excluded")
 
 
 def test_no_selection_for_disabled_lint(select):
@@ -216,3 +217,70 @@ def test_reserved_checkout_rejected(select):
     ):
         with pytest.raises(IdentityError):
             lint._build_identity_resolver(dict(projects=[row]))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_qualified_alias(select, monkeypatch, reverse):
+    d = inputs()
+    pairs = [("sample/widget", "wrong/owner"), ("SAMPLE/Widget", "wrong/owner")]
+    d["aliases"] = dict(pairs[::-1] if reverse else pairs)
+    select(d)
+    truth = dict(projects=[project("new", "sample/widget")])
+    assert "sample/widget" not in lint._build_identity_resolver(truth)
+    assert findings(truth, monkeypatch, "sample/widget")
+
+
+def test_private_access_error(select, monkeypatch, tmp_path):
+    select(sample())
+    path = tmp_path / "private-marker"
+
+    def verify():
+        errors = lint._check_identity_resolution(
+            {},
+            bridge_db_path=None,
+            notification_db_path=None,
+            notion_snapshot_path=path,
+            identity_since=None,
+        )
+        assert len(errors) == 1 and errors[0].level == "fail"
+        assert errors[0].artifact == "identity-store" and "private-marker" not in str(
+            errors
+        )
+
+    path.write_text("invalid snapshot")
+    verify()
+
+    def deny(*args):
+        raise PermissionError(str(path))
+
+    with monkeypatch.context() as patch:
+        original = lint.Path.exists
+        patch.setattr(
+            lint.Path, "exists", lambda item: deny() if item == path else original(item)
+        )
+        verify()
+
+
+def test_private_store_access(select, tmp_path):
+    import sqlite3
+
+    select(sample())
+    path = tmp_path / "private-marker?#.db"
+
+    def check():
+        return lint._check_identity_resolution(
+            {},
+            bridge_db_path=None,
+            notification_db_path=path,
+            notion_snapshot_path=None,
+            identity_since=None,
+        )
+
+    assert check() and not path.exists()
+    with sqlite3.connect(path) as db:
+        db.execute("create table unrelated(name text)")
+    assert check() and "private-marker" not in str(check())
+    with sqlite3.connect(path) as db:
+        db.execute("create table notification_feed(project text)")
+        db.execute("insert into notification_feed values ('Widget')")
+    assert check() == []
