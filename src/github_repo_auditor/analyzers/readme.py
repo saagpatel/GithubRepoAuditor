@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.analyzers.base import BaseAnalyzer, strict_reads
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,8 @@ class ReadmeAnalyzer(BaseAnalyzer):
         try:
             readme_bytes = readme_path.read_bytes()
         except OSError:
+            if strict_reads.get():
+                raise
             return None
         readme_ts = _git_last_touched_unix(repo_path, readme_path.name)
         code_ts = _git_last_touched_unix(repo_path, *_CODE_GLOBS)
@@ -115,6 +117,8 @@ class ReadmeAnalyzer(BaseAnalyzer):
         try:
             content = readme_path.read_text(errors="replace")
         except OSError:
+            if strict_reads.get():
+                raise
             findings.append("Could not read README")
             return self._result(score, findings, details)
 

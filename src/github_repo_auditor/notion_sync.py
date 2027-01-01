@@ -202,6 +202,11 @@ def sync_notion_events(
     A created event still counts as created when its project update fails.
     Callers must check errors even when created plus deduped covers the export.
     """
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    if private_export_requested():
+        raise IdentityError("Private sync is unavailable.")
     token = get_notion_token()
     if not token:
         print("  NOTION_TOKEN not set. Skipping Notion sync.", file=sys.stderr)
@@ -221,6 +226,8 @@ def sync_notion_events(
     # Load events
     try:
         data = json.loads(events_path.read_text())
+        if data.get("private_selection"):
+            raise IdentityError("Private sync is unavailable.")
     except (json.JSONDecodeError, OSError) as exc:
         print(f"  Failed to read events file: {exc}", file=sys.stderr)
         return {"skipped": True, "reason": str(exc)}
@@ -340,6 +347,12 @@ def sync_campaign_actions(
     """Create or update managed Notion action and campaign records."""
     if not apply:
         return [], {}, []
+
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    if private_export_requested():
+        raise IdentityError("Private campaigns require destination preflight.")
 
     token = get_notion_token()
     if not token:

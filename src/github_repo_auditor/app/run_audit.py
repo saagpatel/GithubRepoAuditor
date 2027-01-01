@@ -190,16 +190,286 @@ def _normalize_profile_name(profile_name: str | None) -> str:
     return normalize_scoring_profile(profile_name)
 
 
+def _validate_private_targets(raw_names, expected):
+    from github_repo_auditor.private_identity import IdentityError, _owner, _repo
+
+    qualified = {name.lower() for name in expected}
+    bare = {name.split("/")[-1] for name in qualified}
+    for raw in raw_names:
+        key = raw.strip()
+        if not key.isascii():
+            raise IdentityError("Invalid private target.")
+        url = key.startswith("https://github.com/")
+        parts = key.removeprefix("https://github.com/").removesuffix("/").split("/")
+        if len(parts) == 1 and not url and _repo(parts[0]) and parts[0].lower() in bare:
+            continue
+        if (
+            len(parts) == 2
+            and _owner(parts[0])
+            and _repo(parts[1])
+            and "/".join(parts).lower() in qualified
+        ):
+            continue
+        raise IdentityError("Targeted private export has an unmatched repository.")
+
+
+def _notion_campaign(args) -> bool:
+    return bool(
+        getattr(args, "campaign", None)
+        and args.writeback_apply
+        and args.writeback_target in {"github", "notion", "all"}
+    )
+
+
+def _private_notion_run(args) -> bool:
+    from github_repo_auditor.notion_export import private_export_requested
+
+    return private_export_requested() and (
+        getattr(args, "notion", False) or _notion_campaign(args)
+    )
+
+
+def _check_private_options(args):
+    from github_repo_auditor.private_identity import IdentityError
+
+    if any(
+        getattr(args, option, False)
+        for option in (
+            "upload_badges",
+            "create_issues",
+            "sync_registry",
+            "writeback_apply",
+        )
+    ):
+        raise IdentityError(
+            "Private export requires destination preflight for external writes."
+        )
+    if getattr(args, "reconcile_cache", False):
+        raise IdentityError("Private export cannot use --reconcile-cache.")
+
+
+def _export_scope(args, repos, errors) -> dict:
+    """Freeze fetched identities before analysis, resume filtering or report merging."""
+    if not _private_notion_run(args):
+        return {}
+    from github_repo_auditor.private_identity import IdentityError
+
+    _check_private_options(args)
+    names = frozenset(repo.full_name for repo in repos)
+    if errors or not names or len(names) != len(repos):
+        raise IdentityError("Incomplete repository metadata for private export.")
+    return {"expected_repositories": names}
+
+
+def _private_weights(custom_weights, results, sbom_source):
+    import math
+    from github_repo_auditor.scorer import WEIGHTS
+
+    weights = WEIGHTS if custom_weights is None else custom_weights
+    dimensions = {r.dimension for r in results if "error" not in r.details}
+    if (
+        not weights
+        or not set(weights) <= dimensions
+        or not all(
+            type(w) in (int, float) and math.isfinite(w) and w >= 0
+            for w in weights.values()
+        )
+        or not 0 < sum(weights.values()) < math.inf
+    ):
+        raise ValueError("Invalid private scoring weights.")
+    if sbom_source == "github" and not any(
+        r.dimension == "dependencies" and r.details.get("sbom_source") == "github"
+        for r in results
+    ):
+        raise ValueError("Incomplete private SBOM.")
+    return weights
+
+
+def _valid_score_input(url, data):
+    def count(value):
+        return type(value) is int and value >= 0
+
+    def series(value):
+        return (
+            isinstance(value, list)
+            and len(value) == 52
+            and all(count(n) for n in value)
+        )
+
+    def timestamp(value):
+        if not isinstance(value, str):
+            return False
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+
+    if url.endswith("/community/profile"):
+        files = data["files"]
+        required = {
+            "readme",
+            "license",
+            "code_of_conduct",
+            "contributing",
+            "issue_template",
+            "pull_request_template",
+        }
+        return (
+            count(data["health_percentage"])
+            and data["health_percentage"] <= 100
+            and isinstance(files, dict)
+            and required <= files.keys()
+            and all(
+                item is None or (isinstance(item, dict) and bool(item))
+                for item in files.values()
+            )
+        )
+    if url.endswith("/stats/participation"):
+        return (
+            series(data["all"])
+            and series(data["owner"])
+            and all(a >= b for a, b in zip(data["all"], data["owner"]))
+        )
+    if url.endswith("/dependency-graph/sbom"):
+        packages = data["sbom"]["packages"]
+        return (
+            isinstance(packages, list)
+            and all(
+                isinstance(p, dict)
+                and isinstance(p.get("externalRefs", []), list)
+                and all(
+                    isinstance(ref, dict)
+                    and isinstance(ref.get("referenceType"), str)
+                    and isinstance(ref.get("referenceLocator"), str)
+                    for ref in p.get("externalRefs", [])
+                )
+                for p in packages
+            )
+            and all(
+                isinstance(p.get("name"), str) and p["name"].strip() for p in packages
+            )
+        )
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        return False
+    if url.endswith("/stats/contributors"):
+        return all(count(row["total"]) for row in data)
+    if url.endswith("/stats/commit_activity"):
+        if not data:
+            return True
+        weeks = [row["week"] for row in data]
+        now = datetime.now(timezone.utc)
+        # GitHub activity buckets start at Sunday midnight UTC. Accept the
+        # current or most recently completed week during rollover.
+        latest = (
+            int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+            - ((now.weekday() + 1) % 7) * 86400
+        )
+        step = 7 * 86400
+        return (
+            series([row["total"] for row in data])
+            and all(count(w) for w in weeks)
+            and weeks[-1] in (latest, latest - step)
+            and all(b - a == step for a, b in zip(weeks, weeks[1:]))
+        )
+    if url.endswith("/commits"):
+        return all(isinstance(row["commit"]["message"], str) for row in data)
+    if url.endswith("/pulls"):
+        return all(
+            row["merged_at"] is None or timestamp(row["merged_at"]) for row in data
+        )
+    if url.endswith("/releases"):
+        return all(
+            type(row["prerelease"]) is bool
+            and timestamp(row["published_at"] or row["created_at"])
+            for row in data
+        )
+    return False
+
+
+class _PrivateScoringClient(GitHubClient):
+    """Reject failed or unfinished scoring requests before best-effort fallbacks."""
+
+    private_scoring = True
+    failed = False
+
+    def _checked(self, url, params, retry):
+        from github_repo_auditor.strict_json import load_unique_json
+
+        try:
+            import time
+
+            for attempt in range(4):
+                response = self._request(url, params, allow_redirects=False)
+                if not retry or response.status_code != 202 or attempt == 3:
+                    break
+                time.sleep(2 ** (attempt + 1))
+            if response.status_code != 200 or response.history:
+                raise ValueError
+            data = load_unique_json(response.content)
+            if not _valid_score_input(url, data):
+                raise ValueError
+            return data
+        except Exception:
+            self.failed = True
+            raise ValueError("Incomplete private scoring input.") from None
+
+    def _fetch_json(self, url, params=None):
+        return self._checked(url, params, False)
+
+    def _fetch_json_with_202_retry(self, url, params=None):
+        return self._checked(url, params, True)
+
+
 def _run_main_audit_cycle(args, config_inspection) -> None:
+    if not _private_notion_run(args):
+        return _audit_cycle(args, config_inspection)
+    import logging
+    from contextlib import redirect_stderr, redirect_stdout
+
+    _check_private_options(args)
+    # The CLI owns this cycle, including analyzer worker threads. Keep raw
+    # diagnostics out of logs and restore stream and logging state on every exit.
+    previous = logging.root.manager.disable
+    try:
+        with (
+            open(os.devnull, "w") as sink,
+            redirect_stdout(sink),
+            redirect_stderr(sink),
+        ):
+            logging.disable(sys.maxsize)
+            preview = _audit_cycle(args, config_inspection)
+    except SystemExit as exc:
+        raise SystemExit(1 if exc.code else 0) from None
+    except Exception:
+        raise ValueError(
+            "Private audit failed. Check inventory, analysis and storage."
+        ) from None
+    finally:
+        logging.disable(previous)
+    if preview is not None:
+        print_info(
+            f"Private dry run selected {preview} repositories. Nothing published."
+        )
+        return
+    print_info("Private audit cycle completed.")
+
+
+def _audit_cycle(args, config_inspection) -> int | None:
     from github_repo_auditor.diagnostics import (
         format_preflight_summary,
         run_diagnostics,
         should_block_run,
     )
 
+    if _private_notion_run(args):
+        _check_private_options(args)
     if args.preflight_mode != "off":
+        diagnostic_args = args
+        if _private_notion_run(args):
+            from copy import copy
+
+            diagnostic_args = copy(args)
+            diagnostic_args.repos = []
+            diagnostic_args.incremental = False
         preflight = run_diagnostics(
-            args, config_inspection=config_inspection, full=False
+            diagnostic_args, config_inspection=config_inspection, full=False
         )
         setattr(args, "_preflight_summary", preflight.to_preflight_summary())
         print_info(format_preflight_summary(preflight))
@@ -209,7 +479,11 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         if should_block_run(preflight, args.preflight_mode):
             raise SystemExit(1)
 
-    custom_weights, scoring_profile_name = _load_scoring_profile(args.scoring_profile)
+    custom_weights, scoring_profile_name = (
+        _load_scoring_profile(args.scoring_profile, strict=True)
+        if _private_notion_run(args)
+        else _load_scoring_profile(args.scoring_profile)
+    )
 
     if not args.token:
         print_warning(
@@ -217,7 +491,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
             "  Set GITHUB_TOKEN or pass --token for private repo access."
         )
 
-    cache = None if args.no_cache else ResponseCache()
+    cache = None if args.no_cache or _private_notion_run(args) else ResponseCache()
     client = GitHubClient(token=args.token, cache=cache)
     output_dir = Path(args.output_dir)
 
@@ -231,6 +505,35 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
     _print_filter_summary(all_repos, repos, args)
 
     if getattr(args, "dry_run", False):
+        if _private_notion_run(args):
+            selected = repos
+            if args.repos:
+                selected, missing = _select_target_repos(
+                    _resolve_repo_names(args.repos), repos
+                )
+                if missing:
+                    raise ValueError("Unmatched private target.")
+            scope = _export_scope(args, selected, errors)
+            if args.repos:
+                _validate_private_targets(args.repos, scope["expected_repositories"])
+            from github_repo_auditor.private_identity import check_audit_coverage
+
+            identity = check_audit_coverage(
+                [
+                    {"metadata": {"name": r.name, "full_name": r.full_name}}
+                    for r in selected
+                ],
+                expected_repositories=scope["expected_repositories"],
+                targeted=bool(args.repos),
+                owner_only=True,
+            )
+            if (
+                not identity
+                or not args.username.isascii()
+                or identity["owner"].casefold() != args.username.casefold()
+            ):
+                raise ValueError("Invalid private owner.")
+            return len(selected)
         _print_dry_run_summary(repos)
         return
 
@@ -266,9 +569,15 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         )
         return
 
+    scope = _export_scope(args, repos, errors)
     resumed_names: set[str] = set()
     resumed_audits: list[RepoAudit] = []
-    if getattr(args, "resume", False):
+    # Progress records lack a binding to the current scoring context and pushes.
+    if scope and getattr(args, "resume", False):
+        print_info(
+            "Private export reanalyzes the complete inventory instead of using saved progress."
+        )
+    if not scope and getattr(args, "resume", False):
         from github_repo_auditor.progress import load_progress
 
         saved = load_progress(output_dir)
@@ -298,6 +607,8 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
     )
     all_audits = resumed_audits + audits
 
+    if scope and not all_audits:
+        raise ValueError("No audits for private export.")
     if all_audits:
         audits = all_audits
         baseline_context = build_baseline_context_from_args(
@@ -329,10 +640,14 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         )
         report.preflight_summary = getattr(args, "_preflight_summary", {})
         report.runtime_breakdown = runtime_stats
-        _apply_requested_reconciliation(report, args, audits)
+        if not scope:
+            _apply_requested_reconciliation(report, args, audits)
         outputs = _write_report_outputs(
-            report, args, output_dir, client=client, cache=cache
+            report, args, output_dir, client=client, cache=cache, **scope
         )
+        if scope:
+            _finish_notion_sync(outputs, args)
+            return
         _print_output_summary(
             f"Audited {report.repos_audited} repos for {report.username}",
             report,
@@ -390,6 +705,9 @@ def _run_watch_mode(args, config_inspection) -> None:
     from github_repo_auditor.recurring_review import choose_watch_plan
     from github_repo_auditor.watch import run_watch_loop
 
+    if _private_notion_run(args) and getattr(args, "repos", None):
+        raise ValueError("Private watch cannot discard repository targets.")
+
     def _run_watch_once() -> None:
         watch_plan = choose_watch_plan(
             Path(args.output_dir),
@@ -417,11 +735,15 @@ def _run_watch_mode(args, config_inspection) -> None:
 def _fetch_repo_metadata(
     args, client: GitHubClient
 ) -> tuple[list[RepoMetadata], list[dict]]:
+    private = _private_notion_run(args)
+    # Each strict reader authenticates its own token and checks account counts.
     if args.graphql and args.token:
         from github_repo_auditor.graphql_client import bulk_fetch_repos
 
         print_info("Using GraphQL bulk fetch...")
-        raw_repos = bulk_fetch_repos(args.username, args.token)
+        raw_repos = bulk_fetch_repos(
+            args.username, args.token, require_complete=private
+        )
         all_repos: list[RepoMetadata] = []
         errors: list[dict] = []
         for repo_data in raw_repos:
@@ -437,6 +759,8 @@ def _fetch_repo_metadata(
         print_info(f"GraphQL: {len(all_repos)} repos fetched")
         return all_repos, errors
 
+    if private:
+        return client.get_repo_metadata(args.username, fresh_owner_inventory=True)
     return client.get_repo_metadata(args.username)
 
 
@@ -514,7 +838,11 @@ def _use_analysis_progress(workers: int) -> bool:
 
 def _use_analyzer_cache(args, workers: int) -> bool:
     """Use the SQLite analyzer cache only for single-worker analysis."""
-    return not getattr(args, "no_analyzer_cache", False) and workers == 1
+    return (
+        not getattr(args, "no_analyzer_cache", False)
+        and workers == 1
+        and not _private_notion_run(args)
+    )
 
 
 def _select_target_repos(
@@ -552,7 +880,9 @@ def _analyze_repos(
 
     extra_analyzers = []
     if getattr(args, "analyzers_dir", None):
-        extra_analyzers = load_custom_analyzers(Path(args.analyzers_dir))
+        extra_analyzers = load_custom_analyzers(
+            Path(args.analyzers_dir), strict=_private_notion_run(args)
+        )
         if extra_analyzers:
             print_info(
                 f"Loaded {len(extra_analyzers)} custom analyzer(s) from {args.analyzers_dir}"
@@ -588,18 +918,42 @@ def _analyze_repos(
             _warehouse_conn = None
 
     def _analyze_one(repo_meta: RepoMetadata, repo_path: Path) -> RepoAudit:
-        worker_client = GitHubClient(token=client.token, cache=client.cache)
-        _commit_sha = repo_meta.pushed_at.isoformat() if repo_meta.pushed_at else ""
-        results = run_all_analyzers(
-            repo_path,
-            repo_meta,
-            worker_client,
-            extra_analyzers=extra_analyzers,
-            conn=_warehouse_conn,
-            commit_sha=_commit_sha,
-            sbom_source=getattr(args, "sbom_source", "lockfile"),
+        worker_class = (
+            _PrivateScoringClient if _private_notion_run(args) else GitHubClient
         )
-        return score_repo(
+        worker_client = worker_class(token=client.token, cache=client.cache)
+        _commit_sha = repo_meta.pushed_at.isoformat() if repo_meta.pushed_at else ""
+        from github_repo_auditor.analyzers.base import PrivatePath, strict_reads
+
+        if _private_notion_run(args):
+            repo_path = PrivatePath(repo_path)
+
+        marker = strict_reads.set(_private_notion_run(args))
+        try:
+            results = run_all_analyzers(
+                repo_path,
+                repo_meta,
+                worker_client,
+                extra_analyzers=extra_analyzers,
+                conn=_warehouse_conn,
+                commit_sha=_commit_sha,
+                sbom_source=getattr(args, "sbom_source", "lockfile"),
+            )
+        finally:
+            strict_reads.reset(marker)
+        weights = None
+        if _private_notion_run(args):
+            from github_repo_auditor.analyzers import ALL_ANALYZERS
+
+            expected = sorted(x.name for x in [*ALL_ANALYZERS, *extra_analyzers])
+            if worker_client.failed or sorted(r.dimension for r in results) != expected:
+                raise ValueError("Incomplete private analyzer set.")
+            weights = _private_weights(
+                custom_weights, results, getattr(args, "sbom_source", "lockfile")
+            )
+            # Security posture is separate enrichment, outside event scoring.
+            worker_client = GitHubClient(token=client.token, cache=None)
+        audit = score_repo(
             repo_meta,
             results,
             repo_path=repo_path,
@@ -607,13 +961,22 @@ def _analyze_repos(
             custom_weights=custom_weights,
             scoring_profile=getattr(custom_weights, "overrides", None),
             github_client=worker_client,
-            scorecard_enabled=args.scorecard,
+            scorecard_enabled=args.scorecard and not _private_notion_run(args),
             security_offline=args.security_offline,
         )
 
+        if weights is not None:
+            import math
+
+            if set(audit.scored_dimensions) != set(weights) or not math.isclose(
+                audit.scored_weight_sum, sum(weights.values())
+            ):
+                raise ValueError("Incomplete private scores.")
+        return audit
+
     # ── Optional async enrichment prefetch ───────────────────────────────────
     _fetch_mode: str = getattr(args, "fetch_mode", "sync")
-    if _fetch_mode == "async" and repos:
+    if _fetch_mode == "async" and repos and not _private_notion_run(args):
         from github_repo_auditor.github_client_async import (
             fetch_enrichment_sync as _async_prefetch,
         )
@@ -1112,6 +1475,8 @@ def _write_report_outputs(
     archive: bool = True,
     save_fingerprint_data: bool = True,
     diff_source: Path | None = None,
+    expected_repositories: frozenset[str] | None = None,
+    targeted_export: bool = False,
 ) -> dict[str, object]:
     from github_repo_auditor.diff import diff_reports, format_diff_markdown
     from github_repo_auditor.excel_export import export_excel
@@ -1126,6 +1491,52 @@ def _write_report_outputs(
     from github_repo_auditor.warehouse import write_warehouse_snapshot
 
     output_start = perf_counter()
+    selection = None
+    if expected_repositories is not None or _private_notion_run(args):
+        from github_repo_auditor.notion_export import select_export
+        from github_repo_auditor.private_identity import IdentityError
+
+        if expected_repositories is None or report.errors:
+            raise IdentityError("Missing or incomplete private export scope.")
+        event_rows = report.to_dict()["audits"]
+        if targeted_export:
+            selected = {n.lower() for n in expected_repositories}
+            event_rows = [
+                r for r in event_rows if r["metadata"]["full_name"].lower() in selected
+            ]
+        selection = select_export(
+            event_rows,
+            expected_repositories,
+            targeted=targeted_export,
+            campaign=_notion_campaign(args),
+        )
+        if (
+            not args.username.isascii()
+            or not report.username.isascii()
+            or args.username.casefold() != selection.owner
+            or report.username.casefold() != selection.owner
+        ):
+            raise IdentityError(
+                "Private export owner differs from inventory or report."
+            )
+        if _notion_campaign(args):
+            raise IdentityError("Private campaigns require destination preflight.")
+    if selection and getattr(args, "notion_sync", False):
+        raise ValueError("Private sync is unavailable. Use offline export.")
+    if selection:
+        from github_repo_auditor.notion_export import export_notion_events
+
+        _check_private_options(args)
+        batch = export_notion_events(
+            {
+                "audits": event_rows,
+                "generated_at": report.to_dict().get("generated_at", ""),
+            },
+            output_dir,
+            selection=selection,
+        )
+        print_info(f"Private audit batch saved ({batch['event_count']} events).")
+        return batch
     _apply_ops_writeback(report, args, client, output_dir)
     _apply_governance_view_filter(report, args.governance_view)
     if write_json:
@@ -1596,13 +2007,18 @@ def _run_targeted_audit(
     existing_report_path: Path | None = None,
     existing_report_data: dict | None = None,
     watch_plan=None,
+    incremental_refresh: bool = False,
     latest_trusted_baseline: dict | None = None,
 ) -> None:
     """Audit only specific repos and merge into the most recent full report."""
     target_names = _resolve_repo_names(args.repos)
     print_status(f"Targeted audit: {len(target_names)} repos")
 
-    if existing_report_path is None and existing_report_data is None:
+    if (
+        not _private_notion_run(args)
+        and existing_report_path is None
+        and existing_report_data is None
+    ):
         existing_report_path, existing_report_data = _load_latest_report(output_dir)
 
     filtered_repos = _filter_repos(
@@ -1621,6 +2037,10 @@ def _run_targeted_audit(
         )
         print_warning(f"Repo not found: {name}")
 
+    selected_scope = _export_scope(args, targeted_repos, run_errors)
+    merged_scope = _export_scope(args, filtered_repos, run_errors)
+    if selected_scope:
+        _validate_private_targets(args.repos, selected_scope["expected_repositories"])
     if not targeted_repos:
         print_warning("No repos to audit.")
         return
@@ -1633,6 +2053,8 @@ def _run_targeted_audit(
     if not _ensure_partial_run_baseline_compatible(
         existing_report_data, baseline_context
     ):
+        if selected_scope:
+            raise ValueError("Private export requires a compatible baseline.")
         return
 
     portfolio_lang_freq = _portfolio_lang_freq_for_filtered_baseline(filtered_repos)
@@ -1645,6 +2067,11 @@ def _run_targeted_audit(
         custom_weights=custom_weights,
         runtime_stats=runtime_stats,
     )
+    if selected_scope:
+        fresh = [a.metadata.full_name.casefold() for a in new_audits]
+        wanted = {n.casefold() for n in selected_scope["expected_repositories"]}
+        if len(fresh) != len(wanted) or set(fresh) != wanted:
+            raise ValueError("Targeted private export lacks fresh audits.")
     if not new_audits:
         return
 
@@ -1652,6 +2079,9 @@ def _run_targeted_audit(
     existing_audits = (
         existing_report_data.get("audits", []) if existing_report_data else []
     )
+    if selected_scope and incremental_refresh:
+        # A targeted merge cannot attest to the scoring context of retained rows.
+        existing_audits = []
     if existing_report_path:
         print_info(
             f"Merging into {existing_report_path.name} ({len(existing_audits)} existing repos)"
@@ -1694,8 +2124,13 @@ def _run_targeted_audit(
     )
     report.preflight_summary = getattr(args, "_preflight_summary", {})
     report.runtime_breakdown = runtime_stats
-    _apply_requested_reconciliation(report, args, merged_audits)
+    if not selected_scope:
+        _apply_requested_reconciliation(report, args, merged_audits)
 
+    # Explicit targets own only fresh rows, regardless of retained local history.
+    scope = merged_scope
+    if selected_scope and not incremental_refresh:
+        scope = dict(selected_scope, targeted_export=True)
     outputs = _write_report_outputs(
         report,
         args,
@@ -1703,7 +2138,11 @@ def _run_targeted_audit(
         client=client,
         cache=None,
         diff_source=args.diff or existing_report_path,
+        **scope,
     )
+    if selected_scope:
+        _finish_notion_sync(outputs, args)
+        return
     _print_output_summary(
         f"Targeted audit: {len(new_audits)} new/updated + {len(kept_audits)} existing = {len(merged_audits)} total",
         report,
@@ -1720,6 +2159,7 @@ def _regenerate_outputs_from_latest_report(
     existing_report_path: Path,
     existing_report_data: dict,
     watch_state_override: dict | None = None,
+    expected_repositories: frozenset[str] | None = None,
 ) -> None:
     report = _report_from_dict(existing_report_data)
     if getattr(args, "_preflight_summary", {}):
@@ -1736,6 +2176,7 @@ def _regenerate_outputs_from_latest_report(
         write_json=needs_fresh_json,
         archive=needs_fresh_json,
         save_fingerprint_data=False,
+        expected_repositories=expected_repositories,
     )
     print(
         f"\n✓ Regenerated outputs from latest audit for {report.username}\n"
@@ -1771,25 +2212,35 @@ def _run_incremental_audit(
     """Only re-audit repos whose pushed_at changed since last run."""
     from github_repo_auditor.history import load_fingerprints
 
-    existing_report_path, existing_report_data = _load_latest_report(output_dir)
-    if not existing_report_path or not existing_report_data:
-        print_warning("No previous audit report found. Run a full audit first.")
-        return
-
-    fingerprints = load_fingerprints(output_dir / ".audit-fingerprints.json")
-    if not fingerprints:
-        print_warning("No fingerprints found. Run a full audit first.")
-        print_info(f"Usage: python -m github_repo_auditor {args.username}")
-        return
+    if _private_notion_run(args):
+        existing_report_path, existing_report_data = None, None
+        fingerprints = {}
+    else:
+        existing_report_path, existing_report_data = _load_latest_report(output_dir)
+        if not existing_report_path or not existing_report_data:
+            print_warning("No previous audit report found. Run a full audit first.")
+            return
+        fingerprints = load_fingerprints(output_dir / ".audit-fingerprints.json")
+        if not fingerprints:
+            print_warning("No fingerprints found. Run a full audit first.")
+            print_info(f"Usage: python -m github_repo_auditor {args.username}")
+            return
 
     repos = _filter_repos(
         all_repos, skip_forks=args.skip_forks, skip_archived=args.skip_archived
     )
 
+    # Private incremental exports need a fresh score for every filtered repo.
+    # Fingerprints do not bind scoring policy or the original novelty cohort.
+    private_refresh = bool(_export_scope(args, repos, errors))
+
     # Compare current pushed_at timestamps against stored fingerprints
     changed: list[str] = []
     new: list[str] = []
     for repo in repos:
+        if private_refresh:
+            changed.append(repo.name)
+            continue
         prev = fingerprints.get(repo.name)
         curr_pushed = repo.pushed_at.isoformat() if repo.pushed_at else None
         if prev is None:
@@ -1831,9 +2282,13 @@ def _run_incremental_audit(
             existing_report_path=existing_report_path,
             existing_report_data=existing_report_data,
             watch_state_override=watch_state,
+            **_export_scope(args, repos, errors),
         )
         return
 
+    from copy import copy
+
+    args = copy(args)
     args.repos = needs_audit
     effective_watch_plan = watch_plan or argparse.Namespace(
         mode="incremental",
@@ -1851,12 +2306,15 @@ def _run_incremental_audit(
         existing_report_path=existing_report_path,
         existing_report_data=existing_report_data,
         watch_plan=effective_watch_plan,
+        incremental_refresh=True,
         latest_trusted_baseline=latest_trusted_baseline,
     )
 
 
 def _load_scoring_profile(
     profile_name: str | None,
+    *,
+    strict: bool = False,
 ) -> tuple[dict[str, float] | None, str]:
     normalized = _normalize_profile_name(profile_name)
     if not profile_name:
@@ -1865,7 +2323,42 @@ def _load_scoring_profile(
     profile_path = Path(f"config/scoring-profiles/{profile_name}.json")
     if profile_path.is_file():
         print_info(f"Using scoring profile: {profile_name}")
-        profile = json.loads(profile_path.read_text())
+        from github_repo_auditor.strict_json import load_unique_json
+
+        profile = (
+            load_unique_json(profile_path.read_bytes())
+            if strict
+            else json.loads(profile_path.read_text())
+        )
+        if strict:
+            if not isinstance(profile, dict):
+                raise ValueError("Invalid private scoring profile.")
+            days = profile.get("stale_threshold_days", 1)
+            if type(days) is not int or days <= 0:
+                raise ValueError("Invalid private stale threshold.")
+            for key in ("grade_thresholds", "completeness_tiers"):
+                if key not in profile:
+                    continue
+                pairs = profile[key]
+                previous = 2
+                labels = set()
+                if not isinstance(pairs, list) or not pairs:
+                    raise ValueError("Invalid private thresholds.")
+                for pair in pairs:
+                    if not isinstance(pair, list) or len(pair) != 2:
+                        raise ValueError("Invalid private threshold.")
+                    value, label = pair if key == "grade_thresholds" else pair[::-1]
+                    if (
+                        type(value) not in (int, float)
+                        or not 0 <= value <= 1
+                        or value >= previous
+                        or not isinstance(label, str)
+                        or not label.strip()
+                        or label in labels
+                    ):
+                        raise ValueError("Invalid private threshold.")
+                    labels.add(label)
+                    previous = value
         overrides = {
             key: profile.pop(key)
             for key in _SCORING_PROFILE_RESERVED_KEYS
@@ -1873,6 +2366,8 @@ def _load_scoring_profile(
         }
         return ScoringProfile(profile, overrides=overrides), normalized
 
+    if strict:
+        raise ValueError("Missing private scoring profile.")
     print_warning(f"Scoring profile not found: {profile_path}")
     return None, normalized
 

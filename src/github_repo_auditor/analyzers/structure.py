@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.analyzers.base import BaseAnalyzer, strict_reads
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 CONFIG_FILES = {
@@ -59,6 +59,8 @@ class StructureAnalyzer(BaseAnalyzer):
         try:
             entries = sorted(p.name for p in repo_path.iterdir())
         except OSError:
+            if strict_reads.get():
+                raise
             return None
         h = hashlib.sha256()
         for name in entries:

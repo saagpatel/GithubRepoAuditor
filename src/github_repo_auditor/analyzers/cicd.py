@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.analyzers.base import BaseAnalyzer, strict_reads
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 ALT_CI_FILES = (
@@ -88,6 +88,8 @@ def _has_build_scripts(repo_path: Path) -> bool:
             if "build" in scripts or "test" in scripts:
                 return True
         except (json.JSONDecodeError, OSError):
+            if strict_reads.get():
+                raise
             # Malformed or unreadable package metadata means no script signal is detected.
             pass
 

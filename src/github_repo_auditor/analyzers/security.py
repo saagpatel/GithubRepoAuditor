@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.analyzers.base import BaseAnalyzer, strict_reads
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 if TYPE_CHECKING:
@@ -254,6 +254,8 @@ def _scan_secrets(repo_path: Path, max_files: int = 200) -> list[tuple[str, str]
                     found.append((label, str(rel)))
                     break  # One finding per file is enough
         except OSError:
+            if strict_reads.get():
+                raise
             continue
 
     return found

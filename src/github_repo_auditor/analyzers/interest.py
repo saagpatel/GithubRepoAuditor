@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.analyzers.base import BaseAnalyzer, strict_reads
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 if TYPE_CHECKING:
@@ -284,6 +284,8 @@ def _estimate_loc(repo_path: Path, max_files: int = 200) -> int:
                 total += len(path.read_text(errors="replace").splitlines())
                 count += 1
             except OSError:
+                if strict_reads.get():
+                    raise
                 continue
     return total
 
@@ -333,5 +335,7 @@ def _score_readme_storytelling(repo_path: Path) -> float:
                         return 0.10
                 return 0.0
             except OSError:
+                if strict_reads.get():
+                    raise
                 return 0.0
     return 0.0
