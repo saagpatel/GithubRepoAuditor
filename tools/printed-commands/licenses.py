@@ -43,7 +43,7 @@ _SPELLED = {  # other common names in the older license field
     "The MIT License": {"MIT"}, "The MIT License (MIT)": {"MIT"}, "MIT License (MIT)": {"MIT"}, "ISC License": {"ISC"}, "PSF": {"PSF-2.0", "Python-2.0", "Python-2.0.1"}, "MPL 2.0": {"MPL-2.0"}, "Mozilla Public License 2.0": {"MPL-2.0"},
     "GPL": _gnu("GPL", "2.0", "3.0"), "GPLv2": _gnu("GPL", "2.0"), "GPLv2+": _gnu("GPL", "2.0", later=True), "GPLv3": _gnu("GPL", "3.0"), "GPLv3+": _gnu("GPL", "3.0", later=True), "LGPL": _gnu("LGPL", "2.0", "2.1", "3.0"), "LGPLv3": _gnu("LGPL", "3.0"), "LGPLv3+": _gnu("LGPL", "3.0", later=True), "AGPLv3": _gnu("AGPL", "3.0"), "AGPLv3+": _gnu("AGPL", "3.0", later=True),
 }
-_MEANS = {name.casefold(): frozenset(means) for name, means in _SPELLED.items()}
+_MEANS = {name.casefold(): (name, frozenset(means)) for name, means in _SPELLED.items()}
 _IDS = {one.casefold(): one for one in (
     *(one for means in CLASSIFIERS.values() for one in means), "MIT-CMU", "CC-BY-3.0", "CC-BY-4.0", "CC-BY-SA-3.0", "CC-BY-SA-4.0", "ECL-2.0", "NCSA", "HPND", "OFL-1.1", "UPL-1.0", "BlueOak-1.0.0", "WTFPL", "BSD-4-Clause", "Apache-1.0", *_gnu("GPL", "1.0"),
 )}
@@ -100,7 +100,10 @@ def _understand(key: str, value: str) -> tuple[str, str | None, frozenset[str] |
         return expression[0], expression[0], expression[1]
     if key == "license_expression":
         raise Odd(f"the license expression {line[:80]!r} is not one that is understood")
-    return line, short_license(value, "PyPI"), _MEANS.get(line.casefold()) if line.isascii() else None
+    if line.isascii() and line.casefold() in _MEANS:
+        name, means = _MEANS[line.casefold()]
+        return name, name, means
+    return line, short_license(value, "PyPI"), None
 
 
 def read_license(info: dict) -> Stated:
@@ -137,5 +140,7 @@ def agreed_license(sources: Iterable[Stated]) -> str | None:
             raise Odd(f"a package states the license {declared[0][0][:80]!r} and the classifier {one!r}, which do not surely fit")
     if declared:
         return declared[-1][1] or None
-    named = [one.removesuffix(" License") for one in (classified[0] if classified else ()) if one != "OSI Approved"]
-    return ", ".join(named) + _NOTE if named else None
+    named = [one for one in (classified[0] if classified else ()) if one != "OSI Approved"]
+    if named and "OSI Approved" in classified[0] and all(_APPROVED.isdisjoint(CLASSIFIERS[one]) for one in named):
+        raise Odd(f"the license classifier 'OSI Approved' does not fit {', '.join(named)!r}")
+    return ", ".join(one.removesuffix(" License") for one in named) + _NOTE if named else None

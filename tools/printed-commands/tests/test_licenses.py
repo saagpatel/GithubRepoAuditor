@@ -84,7 +84,7 @@ class LicenseTests(ToolTestCase):
 
     def test_other_names_in_the_older_field(self):
         for name, classifier in (
-            ("MIT License", "MIT License"), ("the mit license (mit)", "MIT License"), ("Apache License, Version 2.0", "Apache Software License"), ("BSD", "BSD License"), ("BSD 3-Clause", "BSD License"), ("GPLv3", "GNU General Public License v3 (GPLv3)"), ("GPLv3", "GNU General Public License v3 or later (GPLv3+)"),
+            ("MIT License", "MIT License"), ("The MIT License (MIT)", "MIT License"), ("Apache License, Version 2.0", "Apache Software License"), ("BSD", "BSD License"), ("BSD 3-Clause", "BSD License"), ("GPLv3", "GNU General Public License v3 (GPLv3)"), ("GPLv3", "GNU General Public License v3 or later (GPLv3+)"),
             ("GNU General Public License v3 (GPLv3)", "GNU General Public License v3 (GPLv3)"), ("MPL 2.0", "Mozilla Public License 2.0 (MPL 2.0)"),
         ):
             self.assertEqual(agreed_license([read_license(said(name, classifier))]), name)
@@ -131,6 +131,17 @@ class LicenseTests(ToolTestCase):
                     results.append(Odd)
             self.assertEqual(len(set(results)), 1, count)
             self.assertEqual(results[0] is Odd, count > 60)
+
+    def test_approved_beside_other_classifiers(self):
+        approved, cc0 = "License :: OSI Approved", "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication"
+        self.assertRaises(Odd, agreed_license, [read_license(said(None, approved, cc0))])
+        self.assertEqual(agreed_license([read_license(said(None, cc0))]), cc0 + NOTE)
+        self.assertEqual(agreed_license([read_license(said(None, approved, cc0, "MIT License"))]), f"{cc0}, MIT{NOTE}")
+
+    def test_a_known_name_however_it_is_written(self):
+        for one in ("MIT\n        |License", "mit license", "MIT  License", "MIT License"):
+            for other in ("MIT License", "Mit License"):
+                self.assertEqual(agreed_license(map(read_license, (said(one, "MIT License"), said(other)))), "MIT License", one)
 
     def test_oddly_written_classifiers(self):
         for odd in ("License ::Other/Proprietary License", "License:: OSI Approved :: MIT License", "License  ::  OSI Approved :: MIT License", " License :: OSI Approved :: MIT License", "license :: OSI Approved :: MIT License", "License", "License :: OSI Approved :: MIT License ", "Licence :: x"):
