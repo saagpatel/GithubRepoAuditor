@@ -1182,7 +1182,7 @@ class TestPromptDoesNotInventFacts:
     def test_purpose_is_labelled_as_portfolio_purpose_not_description(self) -> None:
         prompt = self._prompt({"repo_name": "alpha", "portfolio_purpose": "Internal"})
         assert "Portfolio purpose: Internal" in prompt
-        assert "Description: (none)" in prompt
+        assert "Description: (unknown)" in prompt
 
 
 def test_flat_rows_that_name_another_owner_are_dropped():
@@ -1197,3 +1197,53 @@ def test_flat_rows_that_name_another_owner_are_dropped():
         kept = candidates_from_truth({key: rows}, owner="alpha")
         assert [r["full_name"] for r in kept if "full_name" in r] == ["alpha/shared"]
         assert {r["repo_name"] for r in kept} == {"shared", "plain"}
+
+    def test_an_absent_description_is_unknown_and_an_observed_empty_one_is_none(
+        self,
+    ) -> None:
+        assert "Description: (unknown)" in self._prompt({"repo_name": "a"})
+        assert "Description: (none)" in self._prompt(
+            {"repo_name": "a", "description": ""}
+        )
+        assert "Description: Existing text" in self._prompt(
+            {"repo_name": "a", "description": "Existing text"}
+        )
+
+    def test_whitespace_only_values_fall_back_to_their_aliases(self) -> None:
+        prompt = self._prompt(
+            {
+                "repo_name": "alpha",
+                "stars": " ",
+                "stargazers_count": 3,
+                "archived": " ",
+                "is_archived": False,
+            }
+        )
+        assert "Stars: 3" in prompt
+        assert "Archived: False" in prompt
+
+
+def test_an_empty_username_stops_planning_before_any_provider_or_ledger_use(
+    tmp_path,
+):
+    from github_repo_auditor.cli import main
+
+    truth = {
+        "projects": [
+            TestPlanCampaignReadsSnapshotProjects._project("s", "beta/shared"),
+            TestPlanCampaignReadsSnapshotProjects._project("s", "alpha/shared"),
+        ]
+    }
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(truth))
+    argv = ["audit", "report", "", "--plan-campaign", "tidy up"]
+    with (
+        patch("github_repo_auditor.app.campaign_workflow.print_info") as printed,
+        patch("github_repo_auditor.narrative._resolve_provider") as provider,
+        patch("github_repo_auditor.plan_campaign.write_packet_to_ledger") as ledger,
+        patch("sys.argv", [*argv, "--output-dir", str(tmp_path)]),
+    ):
+        main()
+    provider.assert_not_called()
+    ledger.assert_not_called()
+    assert "needs a GitHub username" in printed.call_args.args[0]
+    assert [p.name for p in tmp_path.iterdir()] == ["portfolio-truth-latest.json"]

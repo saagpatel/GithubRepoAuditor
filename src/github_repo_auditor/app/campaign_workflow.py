@@ -158,6 +158,13 @@ def _run_plan_campaign_mode(args) -> None:
     from github_repo_auditor.warehouse import WAREHOUSE_FILENAME
 
     output_dir = Path(args.output_dir)
+    owner = str(getattr(args, "username", "") or "").strip()
+    if not owner:
+        print_info(
+            "--plan-campaign needs a GitHub username: an approved action is applied "
+            "under one owner, so candidates are limited to that owner's repositories."
+        )
+        return
     goal: str = str(args.plan_campaign).strip()
     max_repos: int = int(getattr(args, "max_repos", 50) or 50)
     reviewer: str = getattr(args, "approval_reviewer", None) or _default_reviewer()
@@ -174,9 +181,7 @@ def _run_plan_campaign_mode(args) -> None:
 
     try:
         raw = json.loads(truth_path.read_text(encoding="utf-8"))
-        audit_results: list[dict] = candidates_from_truth(
-            raw, owner=str(getattr(args, "username", "") or "") or None
-        )
+        audit_results: list[dict] = candidates_from_truth(raw, owner=owner)
     except (OSError, json.JSONDecodeError) as exc:
         print_info(f"Error reading portfolio-truth-latest.json: {exc}")
         return

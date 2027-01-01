@@ -220,14 +220,20 @@ def _first_present(repo: dict, *keys: str) -> object:
     """The first value that is neither missing nor blank; an explicit 0 or False counts."""
     for key in keys:
         value = repo.get(key)
-        if value is not None and value != "":
-            return value
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        return value
     return None
 
 
 def _build_action_prompt(repo: dict, *, goal: str) -> str:
     repo_name = str(repo.get("repo_name") or repo.get("name") or "unknown")
-    description = str(repo.get("description") or "")
+    # An absent description is unknown; only an observed empty one is "(none)".
+    raw_description = repo.get("description")
+    description = "" if raw_description is None else str(raw_description)
+    description_str = (
+        "(unknown)" if raw_description is None else description or "(none)"
+    )
     language = str(repo.get("primary_language") or repo.get("language") or "")
     stack = repo.get("stack")
     topics = _first_present(repo, "topics")
@@ -248,7 +254,7 @@ def _build_action_prompt(repo: dict, *, goal: str) -> str:
     archived_str = "unknown" if archived is None else str(bool(archived))
     lines = [
         f"Repository: {repo_name}",
-        f"Description: {description or '(none)'}",
+        f"Description: {description_str}",
     ]
     if repo.get("portfolio_purpose"):
         lines.append(f"Portfolio purpose: {repo['portfolio_purpose']}")
