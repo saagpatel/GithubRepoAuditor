@@ -64,6 +64,45 @@ class ShapeTests(ToolTestCase):
         self.assert_sure("a.ipynb", notebook("markdown", "```sh\n", "mcp-audit chek\n", "```\n", "mcp-audit reads files."), 2, 1)
         self.assert_pin("a.ipynb", json.dumps({"cells": [{"cell_type": "code", "source": f"!uvx {PIN}"}]}))
 
+    def test_empty_cells(self):
+        cells = [{"cell_type": "markdown", "source": []}, {"cell_type": "code", "source": ""}, {"cell_type": "code", "source": [f"!uvx {PIN}"]}]
+        text = json.dumps({"cells": cells}, indent=1)
+        self.assert_pin("a.ipynb", text, next(i for i, ln in enumerate(text.split("\n"), 1) if PIN in ln))
+
+    def test_launchers_that_stand_alone_in_settings(self):
+        for tool in ("npm", "bun"):
+            self.assertEqual([c.specs[0].name for c in read("a.json", json.dumps({"command": tool, "args": ["install", "foo@1"]}))], ["foo"])
+        self.assertEqual([c.specs[0].name for c in read("a.js", 'run(["npm", "install", "foo@1"])')], ["foo"])
+
+    def test_quoted_and_commented_yaml_keys(self):
+        self.assert_pin("a.yml", f'a:\n  "command": "uvx"\nb:\n  "args": ["{PIN}"]\n', times=0)
+        self.assert_pin("a.yml", f'a:\n  "command": "uvx"\n  "args": ["{PIN}"]\n', 2)
+        self.assert_pin("a.yml", f'a:\n  # command: uvx\n  args: ["{PIN}"]\n', times=0)
+        self.assert_pin("a.yml", f'a:\n  command: uvx\n  # args: ["{PIN}"]\n', times=0)
+        self.assert_pin("a.json", f'{{"command": "uvx",\n"env": {{}},\n      "args": ["{PIN}"]}}')
+
+    def test_a_split_command_is_counted_once(self):
+        for path, text in (
+            ("a.yml", 'command: ["mcp-audit", "scan"]\nargs: ["--config", "foo.json"]\n'), ("a.yml", 'entrypoint: ["mcp-audit", "scan"]\ncommand: ["--config", "foo.json"]\n'),
+            ("a.json", '{"command": ["mcp-audit", "scan"], "args": ["--config", "foo.json"]}'),
+        ):
+            with self.subTest(text):
+                self.assertEqual([c.cli_tokens for c in read(path, text)], [["scan", "--config", "foo.json"]])
+
+    def test_an_install_line_after_a_mention(self):
+        (mention, install) = read("a.md", "Install mcp-audits with pip install mcp-audits==3.0.0")
+        self.assertEqual((mention.level, install.specs[0].version_spec), (0, "==3.0.0"))
+
+    def test_a_separator_belongs_to_the_command_it_follows(self):
+        (cmd,) = read("a.sh", "uvx --from mcp-audits mcp-audit check -- --config foo")
+        self.assertEqual(cmd.run_args, ["check", "--", "--config", "foo"])
+        (cmd,) = read("a.sh", "npx -- foo@1 x")
+        self.assertEqual((cmd.specs[0].name, cmd.run_args), ("foo", ["x"]))
+
+    def test_the_same_letter_before_the_verb(self):
+        for line in ("pnpm -w add foo@1", "pnpm add -w foo@1", "npm -w web install foo@1", "npm install -w web foo@1"):
+            self.assertEqual([s.name for c in read("a.sh", line) for s in c.specs], ["foo"], line)
+
     def test_wrappers_with_options(self):
         for options in ("", "--locked ", "--extra dev ", "--python 3.12 --with x ", "-p 3.12 --env-file=.env "):
             self.assert_sure("run.sh", f"uv run {options}mcp-audit chek", 2)

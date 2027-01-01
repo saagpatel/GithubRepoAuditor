@@ -7,26 +7,33 @@ from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from words import is_placeholder, strip_trailing_punct, tokenize
 
-# Flags between a tool and its verb: pip -q install, npm --prefix web install. Only these take a value there.
-_VERB_VALUE = r"(?:--prefix|--workspace|-w|--filter|-F|--dir|-C|--cwd|--python|--directory|--project)"
-_FLAG = rf"(?:\s+(?:{_VERB_VALUE}\s+[^\s-]\S*|(?!{_VERB_VALUE}\s+[^\s-])--?[A-Za-z][\w-]*(?:=\S+)?))"
-_FLAGS = rf"{_FLAG}{{0,8}}"
+def _flags(values: str) -> str:
+    """Flags between a tool and its verb: pip -q install, npm --prefix web install. Only `values` take one there."""
+    return rf"(?:\s+(?:(?:{values})\s+[^\s-]\S*|(?!(?:{values})\s+[^\s-])--?[A-Za-z][\w-]*(?:=\S+)?))"
+
+
+_UV_FLAG = _flags("--directory|--project|--python|--cache-dir|--config-file|--color")
+_PIP_FLAG = _flags("--python|--log|--proxy|--cache-dir")
+_NPM_FLAG = _flags("--prefix|--workspace|-w|--registry|--loglevel")
+_PNPM_FLAG = _flags("--filter|-F|--dir|-C|--registry|--loglevel|--package")
+_YARN_FLAG = _flags("--cwd|--registry")
+_MAX = "{0,8}"
 LAUNCHER_RE = re.compile(
     rf"""(?<![\w./~@:-])(?:(?<![${{}}])[\w.~$/{{}}-]*/)?(?<![\w.~@:-])
     (?P<l>
         uvx
-      | uv{_FLAGS}\s+tool\s+(?:install|run|upgrade)
-      | uv{_FLAGS}\s+pip\s+install
-      | uv{_FLAGS}\s+add
-      | (?:python[\d.]*\s+-m\s+)?pip[\d.]*{_FLAGS}\s+install
-      | (?:python[\d.]*\s+-m\s+)?pipx{_FLAGS}\s+(?:install|run|upgrade|inject)
+      | uv{_UV_FLAG}{_MAX}\s+tool\s+(?:install|run|upgrade)
+      | uv{_UV_FLAG}{_MAX}\s+pip\s+install
+      | uv{_UV_FLAG}{_MAX}\s+add
+      | (?:python[\d.]*\s+-m\s+)?pip[\d.]*{_PIP_FLAG}{_MAX}\s+install
+      | (?:python[\d.]*\s+-m\s+)?pipx{_PIP_FLAG}{_MAX}\s+(?:install|run|upgrade|inject)
       | npx
-      | npm{_FLAGS}\s+(?:install|in|i|add|exec|x)
-      | pnpm{_FLAGS}\s+(?:add|dlx|install|i)
+      | npm{_NPM_FLAG}{_MAX}\s+(?:install|in|i|add|exec|x)
+      | pnpm{_PNPM_FLAG}{_MAX}\s+(?:add|dlx|install|i)
       | pnpx
-      | yarn{_FLAGS}\s+(?:global\s+)?(?:add|dlx)
+      | yarn{_YARN_FLAG}{_MAX}\s+(?:global\s+)?(?:add|dlx)
       | bunx
-      | bun{_FLAGS}\s+(?:add|x|install|i)
+      | bun{_YARN_FLAG}{_MAX}\s+(?:add|x|install|i)
       | mcp-audits?
     )(?![\w./@:=<>\[{{(~!+\\-])
     | (?<=[A-Za-z]\.)(?P<glued>mcp-audits?)(?=\s+(?:scan|check|monitor)\b)   # "report.mcp-audit scan": text flattened from HTML
@@ -173,7 +180,7 @@ def _split_options(tokens: List[str], value_opts: Set[str], runner: bool) -> Tup
     i = 0
     while i < len(tokens):
         t = tokens[i]
-        if t == "--":
+        if t == "--" and not (runner and pos):  # after the command it belongs to the command
             pos.extend(tokens[i + 1 :])
             break
         if t.startswith("-") and len(t) > 1 and not (runner and pos):
@@ -192,9 +199,14 @@ def _split_options(tokens: List[str], value_opts: Set[str], runner: bool) -> Tup
     return opts, pos
 
 
+def _pre_verb_flag(launcher: str) -> str:
+    tool = re.sub(r"^python[\d.]*\s+-m\s+", "", launcher.strip()).split()[0]
+    return {"uv": _UV_FLAG, "npm": _NPM_FLAG, "pnpm": _PNPM_FLAG, "yarn": _YARN_FLAG, "bun": _YARN_FLAG}.get(tool, _PIP_FLAG)
+
+
 def canonical_launcher(text: str) -> str:
     """`python3 -m pip -q install` and `pip3.12 install` are both "pip install"."""
-    words = re.sub(_FLAG, "", re.sub(r"^python[\d.]*\s+-m\s+", "", text.strip())).split()
+    words = re.sub(_pre_verb_flag(text), "", re.sub(r"^python[\d.]*\s+-m\s+", "", text.strip())).split()
     words[0] = re.sub(r"^pip[\d.]+$", "pip", words[0])
     words = [w for w in words if w != "global"]
     if words[0] == "pnpx" or words == ["bun", "x"]:
@@ -216,7 +228,7 @@ def _listed(values: List[str]) -> List[str]:
 def build_command(launcher_text: str, tokens: List[str], line: int, text: str, level: int) -> Optional[Command]:
     launcher = canonical_launcher(launcher_text)
     # flags before the verb count too: pnpm --package=NAME dlx COMMAND
-    tokens = [w for flag in re.findall(_FLAG, launcher_text) for w in flag.split()] + tokens
+    tokens = [w for flag in re.findall(_pre_verb_flag(launcher_text), launcher_text) for w in flag.split()] + tokens
     tokens = [strip_trailing_punct(t) for t in tokens]
     tokens = [t for t in tokens if t]
     cmd = Command(launcher=launcher, line=line, text=text, level=level)
@@ -329,6 +341,9 @@ def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False)
             level = 2  # a shell line such as `timeout 30 uvx ...`
         cmd = build_command(launcher, tokens, line_no, text[m.start() : end].strip(), level)
         pos = max(end, m.end())
+        if level == 0 and launcher.startswith("mcp-audit"):  # only a mention: an install line may follow it
+            later = LAUNCHER_RE.search(text, m.end(), end)
+            pos = later.start() if later else pos
         if cmd is not None:
             yield cmd
             if cmd.run_command and not nested:  # npx SOME-TOOL uvx OUR-PACKAGE: a runner can start another one

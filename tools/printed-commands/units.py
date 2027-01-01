@@ -22,7 +22,7 @@ SHELL_SUFFIXES = YAML_SUFFIXES | {".sh", ".bash", ".zsh", ".tape", ".toml", ".mk
 SHELL_NAMES = {"makefile", "dockerfile", "justfile", "procfile", "taskfile"}
 
 # A cheap first sieve. Flags may stand between a tool and its verb, so the tool name alone is enough here.
-TRIGGER_RE = re.compile(r"(?:\b|\\[nrt])uvx?\b|pip|npx|npm\s|pnpm|pnpx|yarn|bunx|\bbun\s|mcp-audit", re.I)
+TRIGGER_RE = re.compile(r"(?:\b|\\[nrt])uvx?\b|pip|npx|\bnpm\b|pnpm|pnpx|yarn|bunx|\bbun\b|mcp-audit", re.I)
 LONG_LINE = 4000  # generated or minified: read as it is, never joined with its neighbours
 
 
@@ -123,9 +123,9 @@ def _partner(text: str, pos: int, want_args: bool) -> Optional[re.Match]:
 
 
 def _leaves_mapping(text: str, first: re.Match, second: re.Match) -> bool:
-    """Bare keys at the start of a line may be YAML: a line indented less in between ends the mapping, and a
+    """Keys at the start of a line may be YAML: a line indented less in between ends the mapping, and a
     key in another column belongs to another one."""
-    if text[first.start()] in "\"'" or text.find("\n", first.end(), second.start()) < 0:
+    if text.find("\n", first.end(), second.start()) < 0:
         return False
     lead = text[text.rfind("\n", 0, first.start()) + 1 : first.start()]
     if lead.strip(" \t-"):
@@ -137,12 +137,16 @@ def _leaves_mapping(text: str, first: re.Match, second: re.Match) -> bool:
     return any(len(ln) - len(ln.lstrip()) < len(lead) for ln in between.split("\n")[1:] if ln.strip())
 
 
-def _object_pairs(text: str, plain: bool) -> Iterator[Tuple[int, List[str], int]]:
+def _commented(text: str, m: re.Match) -> bool:
+    return text[text.rfind("\n", 0, m.start()) + 1 : m.start()].lstrip()[:2] in ("#", "# ", "//") or text[max(0, m.start() - 2) : m.start()] == "# "
+
+
+def _object_pairs(text: str, plain: bool, json_text: bool) -> Iterator[Tuple[int, List[str], int]]:
     """(position, words, floor) of each object that holds `command` and `args`, and of bare launcher arrays."""
     for first in _KEY.finditer(text):
         is_args = first.group("args") is not None
         second = _partner(text, first.end(), not is_args)
-        if second is None or _leaves_mapping(text, first, second):
+        if second is None or (not json_text and (_commented(text, first) or _commented(text, second) or _leaves_mapping(text, first, second))):
             continue
         cmd, args = (second, first) if is_args else (first, second)
         if cmd.group("cmds") is not None:
@@ -252,16 +256,19 @@ def _yaml_pairs(text: str) -> Iterator[Tuple[int, List[str]]]:
         yield starts[first] + len(_YAML_KEY.match(lines[first]).group("lead")), words + (args or [])
 
 
-def args_array_units(text: str, starts: List[int], plain: bool = False) -> Iterator[Unit]:
+def args_array_units(text: str, starts: List[int], plain: bool = False, json_text: bool = False) -> Iterator[Unit]:
     """`command` + `args` pairs and bare launcher arrays, as one command line each."""
-    seen = set()
+    found = {}
     yaml = ((pos, words, 2) for pos, words in _yaml_pairs(text))
-    for pairs in (_object_pairs(text, plain), yaml):
-        for start, words, floor in pairs:
-            key = (line_of(starts, start), tuple(words))
-            if key not in seen:
-                seen.add(key)
-                yield Unit(key[0], shellish(words), floor)
+    for start, words, floor in (*_object_pairs(text, plain, json_text), *yaml):
+        found.setdefault((line_of(starts, start), tuple(words)), floor)
+    whole = sorted((line, words) for (line, words), floor in found.items() if floor == 2)
+    for (line, words), floor in found.items():
+        if floor == 1:  # the list may be the first half of a pair, which is one command and not two
+            near = whole[bisect.bisect_left(whole, (line - 60,)) : bisect.bisect_right(whole, (line + 1,))]
+            if any(pair[: len(words)] == words for _, pair in near):
+                continue
+        yield Unit(line, shellish(words), floor)
 
 
 # ---------------------------------------------------------------- joining lines
@@ -543,7 +550,7 @@ def _json_units(text: str) -> Iterator[Unit]:
     for m in _STRING_RE.finditer(text):
         if TRIGGER_RE.search(m.group(1)):
             yield Unit(line_of(starts, m.start()), html.unescape(_unquote(m.group(0))))
-    yield from args_array_units(text, starts)
+    yield from args_array_units(text, starts, json_text=True)
 
 
 _CELL_SOURCE = re.compile(rf'"source"\s*:\s*(?:\[(?P<list>{_LIST_BODY})\]|(?P<one>"(?:[^"\\\n]|\\.)*+"))')
@@ -565,6 +572,8 @@ def _notebook_units(text: str) -> Optional[List[Unit]]:
         for m in _STRING_RE.finditer(text, source.start("list") if source.group("list") is not None else source.start("one"), source.end()):
             no = line_of(starts, m.start())
             lines.extend(Line(no, part) for part in _unquote(m.group(0)).removesuffix("\n").split("\n"))
+        if not lines:
+            continue
         if kind == "markdown":
             cell = markdown_lines("\n".join(ln.text for ln in lines))
             joined = join_continuations(join_spans([c._replace(no=lines[c.no - 1].no) for c in cell]))
