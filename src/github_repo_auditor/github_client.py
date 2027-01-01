@@ -165,6 +165,7 @@ class GitHubClient:
         results = []
         last = None
         seen = set()
+        ids = set()
         probing = False
         while True:
             response = self._request(
@@ -184,9 +185,13 @@ class GitHubClient:
                     not isinstance(name, str)
                     or not name.isascii()
                     or name.lower() in seen
+                    or type(row.get("id")) is not int
+                    or row["id"] <= 0
+                    or row["id"] in ids
                 ):
                     raise ValueError("Invalid private owner inventory identity.")
                 seen.add(name.lower())
+                ids.add(row["id"])
             results.extend(rows)
             links = {}
             header = response.headers.get("Link")

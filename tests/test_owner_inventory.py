@@ -18,6 +18,7 @@ def _reply(*, json, **kwargs):
 def _owner_row():
     return dict(
         name="widget",
+        id=1,
         full_name="sample/widget",
         owner={"login": "sample"},
         description=None,
@@ -57,18 +58,20 @@ def test_owner_continuation(monkeypatch, problem):
     first = _reply(
         status_code=200,
         json=lambda: (
-            [{"full_name": "sample/widget"}]
+            [{"full_name": "sample/widget", "id": 1}]
             + (
                 []
                 if problem == "short"
-                else [{"full_name": f"sample/r{i}"} for i in range(99)]
+                else [{"full_name": f"sample/r{i}", "id": i + 2} for i in range(99)]
             )
         ),
         headers={"Link": header},
     )
     second = _reply(
         status_code=200,
-        json=lambda: {} if problem == "shape" else [{"full_name": "sample/other"}],
+        json=lambda: (
+            {} if problem == "shape" else [{"full_name": "sample/other", "id": 101}]
+        ),
         headers={"Link": link(1, "prev")},
     )
     if problem == "repeated":
@@ -89,10 +92,12 @@ def test_owner_continuation(monkeypatch, problem):
     assert request.call_count == (1 if problem in ("missing", "short") else 2)
 
 
-@pytest.mark.parametrize("extra", [[], [{"full_name": "sample/additional"}], {}])
+@pytest.mark.parametrize(
+    "extra", [[], [{"full_name": "sample/additional", "id": 102}], {}]
+)
 def test_exact_rest_boundary(extra, monkeypatch):
     client = GitHubClient()
-    rows = [{"full_name": f"sample/r{i}"} for i in range(100)]
+    rows = [{"full_name": f"sample/r{i}", "id": i + 2} for i in range(100)]
     request = Mock(
         side_effect=[
             _reply(status_code=200, headers={}, json=lambda: rows),
@@ -126,8 +131,8 @@ def test_second_boundary(fault, monkeypatch):
 
     client = GitHubClient()
     url = API_BASE + "/user/repos?per_page=100&type=owner&page="
-    rows = [{"full_name": f"sample/r{i}"} for i in range(200)]
-    extra = [{"full_name": "sample/extra"}] if fault == "extra" else []
+    rows = [{"full_name": f"sample/r{i}", "id": i + 2} for i in range(200)]
+    extra = [{"full_name": "sample/extra", "id": 202}] if fault == "extra" else []
     header = f'<{url}2>; rel="prev"'
     if fault == "malformed":
         header = "invalid"
@@ -420,3 +425,41 @@ def test_private_progress(monkeypatch, capsys, fail):
         client.get_repo_metadata("sample", callback, fresh_owner_inventory=True)
         callback.assert_called_once_with(1, 1, "widget")
     assert not capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad_id", [None, True, "1", 0, -1, 1])
+def test_repository_ids_across_pages(monkeypatch, bad_id):
+    from github_repo_auditor.github_client import API_BASE
+
+    client = GitHubClient(token="fixture")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: ("sample", 0, 101))
+    url = API_BASE + "/user/repos?per_page=100&type=owner&page=2"
+    rows = []
+    for i in range(101):
+        name = f"r{i}"
+        html = f"https://github.com/sample/{name}"
+        rows.append(
+            {
+                **_owner_row(),
+                "id": i + 1,
+                "name": name,
+                "full_name": f"sample/{name}",
+                "html_url": html,
+                "clone_url": html + ".git",
+            }
+        )
+    rows[-1]["id"] = bad_id
+    request = Mock(
+        side_effect=[
+            _reply(
+                status_code=200,
+                headers={"Link": f'<{url}>; rel="next", <{url}>; rel="last"'},
+                json=lambda: rows[:100],
+            ),
+            _reply(status_code=200, headers={}, json=lambda: rows[100:]),
+        ]
+    )
+    monkeypatch.setattr(client, "_request", request)
+    with pytest.raises(ValueError, match="inventory identity"):
+        client.get_repo_metadata("sample", fresh_owner_inventory=True)
+    assert request.call_count == 2
