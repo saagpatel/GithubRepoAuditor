@@ -608,6 +608,14 @@ def test_clean_private_cycles(
         with pytest.raises(ValueError):
             run_audit._run_main_audit_cycle(args, None)
     assert not (tmp_path / ".private-audit").exists()
+    sample_metadata.full_name = "wrong/Widget"
+    args.username = "wrong"
+    for scope in ([], ["wrong/Widget"]):
+        args.repos = scope
+        with pytest.raises(ValueError):
+            run_audit._run_main_audit_cycle(args, None)
+    args.username = "sample"
+    sample_metadata.full_name = "sample/Widget"
     args.dry_run = False
     for mode in ("full", "incremental", "targeted"):
         args.incremental = mode == "incremental"

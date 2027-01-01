@@ -516,6 +516,23 @@ def _audit_cycle(args, config_inspection) -> int | None:
             scope = _export_scope(args, selected, errors)
             if args.repos:
                 _validate_private_targets(args.repos, scope["expected_repositories"])
+            from github_repo_auditor.private_identity import check_audit_coverage
+
+            identity = check_audit_coverage(
+                [
+                    {"metadata": {"name": r.name, "full_name": r.full_name}}
+                    for r in selected
+                ],
+                expected_repositories=scope["expected_repositories"],
+                targeted=bool(args.repos),
+                owner_only=True,
+            )
+            if (
+                not identity
+                or not args.username.isascii()
+                or identity["owner"].casefold() != args.username.casefold()
+            ):
+                raise ValueError("Invalid private owner.")
             return len(selected)
         _print_dry_run_summary(repos)
         return
