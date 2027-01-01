@@ -13,6 +13,7 @@ import struct
 import urllib.parse
 import zipfile
 import zlib
+from collections.abc import Iterable
 from typing import NamedTuple
 
 from answers import Fetch, Odd, check_versions, command_names, date, moment, names, need, read_json, same, text
@@ -65,26 +66,25 @@ def check_file(f: dict, name: str, version: str) -> None:
 class Wheel(NamedTuple):
     """What one wheel says of its release."""
     commands: list[str]
-    extras: list[str] | None
+    extras: Extras
     license: Stated
 
 
-def read_wheels(files: list[dict], name: str, version: str, extras: list[str] | None, fetch: Fetch) -> list[Wheel]:
+def read_wheels(files: list[dict], name: str, version: str, fetch: Fetch) -> list[Wheel]:
     """What the wheels of a release say. They must have the same commands: the table has one list for every system."""
     found = []
     for f in files:
         if f["packagetype"] == "bdist_wheel":
             try:
-                found.append(read_wheel(f, name, version, extras, fetch))
+                found.append(read_wheel(f, name, version, fetch))
             except (zipfile.BadZipFile, zlib.error, KeyError, ValueError, NotImplementedError, RuntimeError, EOFError, OSError, OverflowError, struct.error) as exc:
                 raise Odd(f"{f['filename']} cannot be read: {exc}") from exc  # torn, packed in an unknown way, or locked
     if any(wheel.commands != found[0].commands for wheel in found):
         raise Odd(f"the wheels of {name} {version} do not hold the same commands")
-    if any(wheel.extras != found[0].extras for wheel in found):
-        raise Odd(f"the wheels of {name} {version} do not have the same extras")
     return found
 
 
+_ABOUT_EXTRA = re.compile(r"""\bextra\s*={2,3}\s*["']([^"']+)["']|["']([^"']+)["']\s*={2,3}\s*extra\b""")
 # module:function, with the extras it needs; an entry without one starts nothing
 _ENTRY_POINT = re.compile(r"([\w.]+)[ \t]*:[ \t]*([\w.]+)[ \t]*(?:\[[\w., \t-]*\])?")
 
@@ -96,6 +96,8 @@ def names_function(target: str) -> bool:
 
 def console_scripts(listed: str) -> list[tuple[str, str]]:
     """The commands in entry_points.txt. Installers read a badly formed one in different ways, so it is refused."""
+    if not re.sub(r"[\n\r\t]", " ", listed).isprintable():  # some readers end a line at a form feed or at U+2028
+        raise ValueError("entry_points.txt holds an odd letter")
     found, section = [], None
     for line in listed.replace("\r\n", "\n").replace("\r", "\n").rstrip().split("\n"):
         if not line.strip() or line[0] in "#;":
@@ -104,7 +106,7 @@ def console_scripts(listed: str) -> list[tuple[str, str]]:
         name, mark, target = line.partition("=")
         if header:
             section = header.group(1)
-        elif not mark or not name.strip() or section is None or line[0] in "[ \t" or not line.replace("\t", " ").isprintable():
+        elif not mark or not name.strip() or section is None or line[0] in "[ \t":
             raise ValueError(f"entry_points.txt has the line {line[:80]!a}")
         elif section == "console_scripts":
             found.append((name.strip(), target.strip()))
@@ -120,7 +122,7 @@ def read_member(archive: zipfile.ZipFile, name: str) -> str:
     return data.decode("utf-8")
 
 
-def read_wheel(wheel: dict, name: str, version: str, extras: list[str] | None, fetch: Fetch) -> Wheel:
+def read_wheel(wheel: dict, name: str, version: str, fetch: Fetch) -> Wheel:
     data = fetch(wheel["url"])
     if hashlib.sha256(data).hexdigest() != need(need(wheel, "digests", dict, "PyPI"), "sha256", str, "PyPI"):
         raise Odd(f"{wheel['filename']} does not match the digest the store gives")
@@ -144,10 +146,8 @@ def read_wheel(wheel: dict, name: str, version: str, extras: list[str] | None, f
         about = email.parser.Parser().parsestr(read_member(archive, f"{infos[0]}/METADATA"), headersonly=True)
         if about.defects or any(len(about.get_all(header, [])) > 1 for header in ("Name", "Version", "License", "License-Expression")):
             raise Odd(f"the METADATA in {wheel['filename']} is malformed, or says one thing twice")
-        own_extras = pypi_extras({"provides_extra": about.get_all("Provides-Extra"), "requires_dist": about.get_all("Requires-Dist")})
-        own_extras = own_extras if own_extras is None else sorted({normalize_name("pypi", e) for e in own_extras})
+        extras = read_extras({"provides_extra": about.get_all("Provides-Extra"), "requires_dist": about.get_all("Requires-Dist")})
         agrees = normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
-        agrees = agrees and (extras is None or own_extras == sorted({normalize_name("pypi", e) for e in extras}))
         if not agrees:
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
         # a compiled command has .exe at its end in a wheel for Windows, and is called without it
@@ -161,23 +161,41 @@ def read_wheel(wheel: dict, name: str, version: str, extras: list[str] | None, f
                     raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
                 scripts.add(command)
     stated = read_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
-    return Wheel(command_names(scripts, "the wheel"), own_extras, stated)
+    return Wheel(command_names(scripts, "the wheel"), extras, stated)
 
 
-def pypi_extras(info: dict) -> list[str] | None:
-    """The extras PyPI lists. It sends null when there are none, and also for a release older than that field: when a
-    requirement speaks of an extra all the same, the extras are not known."""
+class Extras(NamedTuple):
+    """What one source says of the extras: PyPI, or one wheel."""
+    listed: list[str] | None  # None when it is not known
+    asked: set[str]  # those that a requirement speaks of
+
+
+def _plain(extras: Iterable[str]) -> set[str]:
+    return {normalize_name("pypi", one) for one in extras}
+
+
+def read_extras(info: dict) -> Extras:
+    """PyPI sends null when there are none, and also for a release older than that field: when a requirement speaks of an
+    extra all the same, the extras are not known."""
     requirements = [] if info.get("requires_dist") is None else info["requires_dist"]
     if not isinstance(requirements, list) or not all(isinstance(r, str) for r in requirements):
         raise Odd("PyPI sent requirements that are not a list of texts")
-    markers = [r.partition(";")[2] for r in requirements]
-    if info["provides_extra"] is None:
-        return None if any(re.search(r"\bextra\b", m) for m in markers) else []
-    extras = extra_names(info["provides_extra"])
-    named = {a or b for m in markers for a, b in re.findall(r"""\bextra\s*==\s*["']([^"']+)["']|["']([^"']+)["']\s*==\s*extra\b""", m)}
-    if {normalize_name("pypi", e) for e in named} - {normalize_name("pypi", e) for e in extras}:
-        raise Odd("PyPI lists requirements of an extra that it does not list")
-    return extras
+    asked = set()
+    for marker in (requirement.partition(";")[2] for requirement in requirements):
+        rest = _ABOUT_EXTRA.sub(lambda m: asked.add(m.group(1) or m.group(2)) or " ", marker)
+        if re.search(r"\bextra\b", rest):
+            raise Odd(f"a requirement speaks of an extra in a way that is not read: {marker.strip()[:80]!r}")
+    listed = info["provides_extra"]
+    return Extras(extra_names(listed) if listed is not None else None if asked else [], _plain(asked))
+
+
+def check_extras(sources: list[Extras]) -> None:
+    """All of them must list the same, and no requirement may speak of another one, whoever says it."""
+    listed = [_plain(one.listed) for one in sources if one.listed is not None]
+    if any(one != listed[0] for one in listed):
+        raise Odd("PyPI and the wheels do not have the same extras")
+    if listed and any(one.asked - listed[0] for one in sources):
+        raise Odd("a requirement speaks of an extra that is not listed")
 
 
 def read_pypi(row: dict, fetch: Fetch) -> dict:
@@ -214,8 +232,9 @@ def read_pypi(row: dict, fetch: Fetch) -> dict:
         raise Odd(f"PyPI calls {live} live but also lists {best}")
     if all(f["yanked"] for f in files) != need(info, "yanked", bool, "PyPI"):
         raise Odd(f"PyPI does not agree with itself on whether {live} is yanked")
-    extras = pypi_extras(info)
-    wheels = read_wheels(files, row["name"], live, extras, fetch)
+    extras = read_extras(info)
+    wheels = read_wheels(files, row["name"], live, fetch)
+    check_extras([extras, *(wheel.extras for wheel in wheels)])
     return {
         "live_version": live,
         "license": agreed_license([read_license(info), *(wheel.license for wheel in wheels)]),
@@ -223,7 +242,7 @@ def read_pypi(row: dict, fetch: Fetch) -> dict:
         "last_published": min((date(f["upload_time_iso_8601"]) for f in files), key=moment),
         "published_versions": sorted(versions, key=parse_version),
         "commands": wheels[0].commands if wheels else None,
-        "extras": extras,
+        "extras": extras.listed,
         "owner_basis": "source repo owner (PyPI's own list of owners is not read)" if row.get("repo") else "as the table has it: there is no source repo" if row.get("owner") else "unknown",
         "owner": row["repo"].split("/")[0] if row.get("repo") else row.get("owner"),
     }

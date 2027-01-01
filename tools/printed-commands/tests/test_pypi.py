@@ -86,6 +86,25 @@ class WheelTests(ToolTestCase):
                 with self.assertRaises(answers.Odd):
                     world.read()
 
+    def test_extras_of_a_release_older_than_the_list(self):
+        """PyPI sends null then, and its requirements still have to fit the wheel."""
+        for marker, good in (("extra == 'b'", True), ("'x' == extra", True), ("extra == 'docs'", False), ("'docs' == extra", False), ("python_version > '3' and extra == 'docs'", False), ("extra in 'b x'", False), ("extra != 'b'", False), ("extra == 'B'", True), ("extra == 'extra'", False)):
+            world = World("pypi")
+            world.pypi["info"].update(provides_extra=None, requires_dist=[f"a; {marker}"])
+            with self.subTest(marker):
+                if good:
+                    self.assertIsNone(world.read()["extras"])
+                else:
+                    self.assertRaises(answers.Odd, world.read)
+
+    def test_lines_that_end_in_an_odd_way(self):
+        for odd in ("\u2028", "\u2029", "\x0c", "\x0b", "\x85", "\x1c", "\0", "\x1b"):
+            for text in (f"[console_scripts]\n# note{odd}[other]\nfoo = demo:main\n", f"[other]\n# {odd}[console_scripts]\nfoo = demo:main\n", f"[console_scripts]\nfoo = demo:main{odd}", f"[a{odd}b]\n"):
+                world = World("pypi")
+                world.hold(wheel(text))
+                with self.subTest(text), self.assertRaisesRegex(answers.Odd, "cannot be read"):
+                    world.read()
+
     def test_what_two_wheels_say_in_two_ways(self):
         said = {"MIT": "License-Expression: MIT", "GPL": "License-Expression: GPL-3.0-only", "mit": "Classifier: License :: OSI Approved :: MIT License", "bsd": "Classifier: License :: OSI Approved :: BSD License"}
         for first, second, want in (("MIT", "mit", "MIT"), ("mit", "MIT", "MIT"), ("mit", "mit", "MIT (from the classifier; the license field has no short name)"), ("GPL", "mit", None), ("mit", "bsd", None)):
@@ -134,7 +153,7 @@ class WheelTests(ToolTestCase):
             if good:
                 self.assertEqual(world.read()["extras"], ["b", "x"])
             else:
-                self.assertRaisesRegex(answers.Odd, "an extra that it does not list", world.read)
+                self.assertRaisesRegex(answers.Odd, "an extra that is not listed", world.read)
 
     def test_the_license_of_the_wheel_and_of_the_store(self):
         long = "(MIT OR Apache-2.0) AND (BSD-3-Clause OR ISC) AND GPL-3.0-or-later WITH Classpath-exception-2.0"
@@ -286,7 +305,7 @@ class RefusalTests(ToolTestCase):
             ("holds other-1.0.dist-info", lambda w: w.hold(wheel(info="other-1.0.dist-info"))), ("holds demo-0.9.dist-info", lambda w: w.hold(wheel(info="demo-0.9.dist-info"))), ("holds aaa-1.dist-info", lambda w: w.hold(wheel(**{"aaa-1.dist-info/x": ""}))),
             ("holds other-9.0.data", lambda w: w.hold(wheel(**{"other-9.0.data/scripts/x": ""}))), ("which package it holds", lambda w: w.hold(wheel(info="demo"))), ("cannot be read", lambda w: w.hold(b"hello")), ("cannot be read", lambda w: w.hold(wheel("no section\n"))), ("cannot be read", lambda w: w.hold(wheel().replace(b"tool = demo", b"evil = demo"))),
             *(("METADATA", lambda w, a=ABOUT.replace(*change): w.hold(wheel(about=a))) for change in (
-                ("demo", "other"), ("1.0", "9"), ("Extra: b", "Extra: c"), *((f"{h}: {v}", f"{h}: {v}\n{h}: x") for h, v in (("Name", "demo"), ("Version", "1.0"))), ("Extra: b", "Extra: b\nLicense: MIT\nLicense: GPL"), ("Extra: b", "Extra: b\nLicense-Expression: MIT\nLicense-Expression: GPL"), ("Name: demo", "Name: demo\nno header"), (ABOUT, ""),
+                ("demo", "other"), ("1.0", "9"), *((f"{h}: {v}", f"{h}: {v}\n{h}: x") for h, v in (("Name", "demo"), ("Version", "1.0"))), ("Extra: b", "Extra: b\nLicense: MIT\nLicense: GPL"), ("Extra: b", "Extra: b\nLicense-Expression: MIT\nLicense-Expression: GPL"), ("Name: demo", "Name: demo\nno header"), (ABOUT, ""),
             )),
             ("still to come", lambda w: [w.both(i, upload_time_iso_8601="2999-01-01T00:00:00Z") for i in (0, 1)]), ("calls 'demo-1.0-py3-none-any.whl' a bdist_egg", lambda w: w.both(packagetype="bdist_egg")),
             *(("is not that file where PyPI keeps", lambda w, u=u: w.both(url=u)) for u in ("https://evil.invalid/demo-1.0-py3-none-any.whl", FILES + "demo-1.0-py3-none-win32.whl", FILES + "x")),
