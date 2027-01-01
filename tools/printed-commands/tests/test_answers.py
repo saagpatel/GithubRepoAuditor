@@ -1,7 +1,9 @@
 """Fetching an answer, and checking its values. No network."""
 from __future__ import annotations
 
+import contextlib
 import io
+import socket
 import threading
 import time
 import unittest
@@ -11,6 +13,45 @@ from support import ToolTestCase
 import answers
 
 
+def opens(**patch):
+    """Let every address be answered like this."""
+    return unittest.mock.patch.object(answers, "_opener", return_value=unittest.mock.Mock(open=unittest.mock.Mock(**patch)))
+
+
+class Plain(answers._Held, answers.http.client.HTTPConnection):
+    """To the server of a test, which has no certificate."""
+
+
+class Server:
+    """Sends what it is given, piece by piece, on this computer only."""
+
+    def __init__(self, *pieces) -> None:
+        self.pieces, self.asked = pieces, []
+        self.socket = socket.create_server(("127.0.0.1", 0))
+        self.url = f"https://127.0.0.1:{self.socket.getsockname()[1]}/a"
+        self.free = threading.Event()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self) -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                connection, _ = self.socket.accept()
+                with connection:
+                    self.asked.append(connection.recv(1000).split(b" ")[1])
+                    for piece in self.pieces:
+                        if piece is None:
+                            self.free.wait(5)
+                        else:
+                            connection.sendall(piece)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.free.set()
+        self.socket.close()
+
+
 class FetchTests(ToolTestCase):
     def test_a_redirect_stays_on_its_host(self):
         handler, request = answers._SameHost(), answers.urllib.request.Request("https://pypi.org/pypi/A/json")
@@ -18,7 +59,7 @@ class FetchTests(ToolTestCase):
         for other in ("https://evil.invalid/a", "http://pypi.org/pypi/a/json", "https://pypi.org.evil.invalid/"):
             with self.assertRaisesRegex(answers.Odd, "another host"):
                 handler.redirect_request(request, None, 302, "", {}, other)
-        self.assertTrue(any(isinstance(h, answers._SameHost) for h in answers._OPENER.handlers))
+        self.assertTrue(any(isinstance(h, answers._SameHost) for h in answers._opener(answers._Download("https://a.invalid")).handlers))
 
     def test_the_body_of_a_redirect_is_not_read(self):
         class Endless(io.BytesIO):
@@ -46,7 +87,7 @@ class FetchTests(ToolTestCase):
             (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", True), (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}", False),
             (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n", True), (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{}", False),
         ):
-            with unittest.mock.patch.object(answers._OPENER, "open", return_value=answer(raw)):
+            with opens(return_value=answer(raw)):
                 if good:
                     self.assertEqual(answers.http_json("https://a.invalid"), {})
                 else:
@@ -57,55 +98,46 @@ class FetchTests(ToolTestCase):
         with unittest.mock.patch.object(answers, "_download", return_value=b"[" * 200_000), self.assertRaisesRegex(answers.Odd, "JSON that can be read"):
             answers.http_json("https://a.invalid")
 
-    def test_a_late_download_stops(self):
-        class Endless(io.BytesIO):
-            status, length, pieces = 200, None, 0
+    def test_a_late_download_is_cut_off(self):
+        moved = b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"
+        for name, pieces in (
+            ("before the headers", (None, moved)), ("in the headers", (b"HTTP/1.1 302 Found\r\nLoca", None, b"tion: /b\r\n\r\n")), ("in the body", (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{}", None, b"  ")),
+            ("with no length", (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", None)),
+        ):
+            with self.subTest(name), Server(*pieces) as server, unittest.mock.patch.object(answers, "_Connection", Plain), unittest.mock.patch.object(answers, "MAX_SECONDS", 0.2):
+                before = set(threading.enumerate())
+                with self.assertRaisesRegex(answers.Odd, "took longer than"):
+                    answers.http_json(server.url)
+                workers = set(threading.enumerate()) - before
+                for worker in workers:
+                    worker.join(2)
+                self.assertFalse([w for w in workers if w.is_alive()])  # although the server still holds its answer back
+                server.free.set()
+                time.sleep(0.05)
+                self.assertEqual(server.asked, [b"/a"])
 
-            def read1(self, *_):
-                self.pieces += 1
-                time.sleep(0.01)
-                return b"x"
+    def test_no_connection_after_the_end(self):
+        late = answers._Download("https://a.invalid")
+        late.cut()
+        self.assertRaisesRegex(answers.Odd, "took longer than", answers._read, late)
+        with unittest.mock.patch.object(answers.http.client.HTTPSConnection, "connect", side_effect=AssertionError("connects")):
+            self.assertRaisesRegex(answers.Odd, "took longer than", answers._read, late)
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            self.assertRaises(answers.Odd, late.hold, ours)
 
-        endless = Endless()
-        with unittest.mock.patch.object(answers._OPENER, "open", return_value=endless), unittest.mock.patch.object(answers, "MAX_SECONDS", 0.05):
-            with self.assertRaisesRegex(answers.Odd, "took longer than"):
-                answers.http_bytes("https://a.invalid")
-            for worker in threading.enumerate():
-                if worker.daemon:
-                    worker.join(5)
-        self.assertTrue(endless.closed)
-        self.assertLess(endless.pieces, 100)
-
-    def test_a_late_download_is_never_taken(self):
-        """Also when it ends between the moment it is late and the look at what it brought."""
-        class Waits(threading.Event):
-            def set(self):
-                super().set()
-                free.set()
-                for worker in threading.enumerate():
-                    if worker.daemon:
-                        worker.join(5)
-
-        class Partial(io.BytesIO):
-            status, length, first = 200, None, True
-
-            def read1(self, *_):
-                if self.first:
-                    self.first = False
-                    return b"{}"
-                free.wait(5)
-                return b""
-
-        free = threading.Event()
-        with unittest.mock.patch.object(answers._OPENER, "open", return_value=Partial()), unittest.mock.patch.object(answers, "MAX_SECONDS", 0.05), unittest.mock.patch.object(answers, "Event", Waits):
-            with self.assertRaisesRegex(answers.Odd, "took longer than"):
-                answers.http_json("https://a.invalid")
+    def test_a_good_answer(self):
+        for body in (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}"):
+            with Server(body) as server, unittest.mock.patch.object(answers, "_Connection", Plain):
+                self.assertEqual(answers.http_json(server.url), {})
+        with self.assertRaisesRegex(answers.Odd, "not an https address"):
+            answers.http_bytes("http://a.invalid")
 
     def test_a_redirect_to_no_address(self):
         def moved(request, **_):
             return answers._SameHost().http_error_302(request, io.BytesIO(), 302, "", {"location": "https://[a"})
 
-        with unittest.mock.patch.object(answers._OPENER, "open", side_effect=moved), self.assertRaisesRegex(answers.Odd, "https://a.invalid: "):
+        with opens(side_effect=moved), self.assertRaisesRegex(answers.Odd, "https://a.invalid: "):
             answers.http_bytes("https://a.invalid")
 
     def test_size_and_errors(self):
@@ -113,12 +145,12 @@ class FetchTests(ToolTestCase):
             status, length = 200, 0
 
         def fetch(**patch):
-            with unittest.mock.patch.object(answers._OPENER, "open", **patch):
+            with opens(**patch):
                 return answers.http_bytes("https://a.invalid")
 
         self.assertEqual(fetch(side_effect=lambda *_, **__: Body(b"1234")), b"1234")
         class Slow(Body):
-            def read1(self, *_):
+            def read(self, *_):
                 wait.wait(5)
                 return b""
 

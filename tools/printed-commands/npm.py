@@ -47,7 +47,8 @@ def check_identity(record: dict, name: str, version: str) -> None:
     if record.get("dist") is None or "tarball" not in need(record, "dist", dict, "npm"):
         return
     place = f"https://registry.npmjs.org/{name}/-/{name.split('/')[-1]}-"
-    if need(record["dist"], "tarball", str, "npm") not in {f"{place}{spelled}.tgz" for spelled in (version, version.replace("-", "", 1))}:  # old: 3.0.0rc4
+    old = re.sub(r"^([\d.]+)-(?=[A-Za-z])", r"\1", version)  # 3.0.0rc4, which is no version of its own; 1.0.1-2 would be 1.0.12
+    if need(record["dist"], "tarball", str, "npm") not in (f"{place}{version}.tgz", f"{place}{old}.tgz"):
         raise Odd(f"npm's file of {version} is not where npm keeps {name} {version}")
 
 

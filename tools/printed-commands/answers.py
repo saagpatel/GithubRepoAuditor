@@ -1,11 +1,13 @@
 """Fetch what a store or a repo says, and check each value before anything uses it. Nothing odd gets through."""
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import http.client
 import io
 import json
 import re
+import socket
 import urllib.parse
 import urllib.request
 from threading import Event, Thread
@@ -23,6 +25,78 @@ class Odd(Exception):
     """An answer that cannot be used. The row stays as it was."""
 
 
+# ---------------------------------------------------------------- one download, which can be cut off
+
+class _Download:
+    """One address, with a limit for all of it: TIMEOUT is for each wait, and a slow answer has many waits."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.late = Event()
+        self.sockets: list[socket.socket] = []
+        self.result: list = []
+
+    def check(self) -> None:
+        if self.late.is_set():
+            raise Odd(f"{self.url} took longer than {MAX_SECONDS} seconds")
+
+    def hold(self, sock: socket.socket) -> None:
+        self.sockets.append(sock)  # first this and then the check, as cut() does it the other way round
+        self.check()
+
+    def cut(self) -> None:
+        """Whoever waits for one of these connections gets its end at once, and no new one is opened."""
+        self.late.set()
+        for sock in self.sockets:
+            with contextlib.suppress(OSError):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+    def work(self) -> None:
+        try:
+            self.result.append(_read(self))
+        except Exception as exc:  # handed to the one who waits
+            self.result.append(exc)
+
+    def run(self) -> bytes:
+        worker = Thread(target=self.work, daemon=True)
+        worker.start()
+        worker.join(MAX_SECONDS)
+        if worker.is_alive():  # asked before it is cut off: what it still brings is not whole
+            self.cut()
+            self.check()
+        if isinstance(self.result[0], Exception):
+            raise self.result[0]
+        return self.result[0]
+
+
+class _Held:
+    """A connection that its download knows."""
+    download: _Download
+
+    def connect(self) -> None:
+        self.download.check()
+        super().connect()
+        self.download.hold(self.sock)
+
+
+class _Connection(_Held, http.client.HTTPSConnection):
+    pass
+
+
+class _Connect(urllib.request.HTTPSHandler):
+    def __init__(self, download: _Download) -> None:
+        super().__init__()
+        self.download = download
+
+    def https_open(self, req):
+        def connection(*args, **kwargs):
+            made = _Connection(*args, **kwargs)
+            made.download = self.download
+            return made
+
+        return self.do_open(connection, req)
+
+
 class _SameHost(urllib.request.HTTPRedirectHandler):
     """A store may move an address, but not to another host."""
 
@@ -38,49 +112,18 @@ class _SameHost(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-_OPENER = urllib.request.build_opener(_SameHost)
+def _opener(download: _Download) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_SameHost, _Connect(download))
 
 
-def http_bytes(url: str) -> bytes:
-    """The one way out: everything that is fetched comes through here."""
-    return _download(url)
-
-
-def _download(url: str) -> bytes:
-    """All of it within MAX_SECONDS. TIMEOUT is for each wait, and a slow answer has many: redirects, headers, pieces."""
-    done: list = []
-    late = Event()
-
-    def work() -> None:
-        try:
-            done.append(_read(url, late))
-        except Exception as exc:  # handed to the one who waits
-            done.append(exc)
-
-    worker = Thread(target=work, daemon=True)
-    worker.start()
-    worker.join(MAX_SECONDS)
-    if worker.is_alive():  # asked before it is told to stop: what it still brings is not whole
-        late.set()
-        raise Odd(f"{url} took longer than {MAX_SECONDS} seconds")
-    if isinstance(done[0], Exception):
-        raise done[0]
-    return done[0]
-
-
-def _read(url: str, late: Event) -> bytes:
+def _read(download: _Download) -> bytes:
+    url = download.url
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, */*"})
     try:
-        with _OPENER.open(req, timeout=TIMEOUT) as resp:
+        with _opener(download).open(req, timeout=TIMEOUT) as resp:
             if resp.status != 200:  # 206 is a part of the answer, and 203 somebody else's version of it
                 raise Odd(f"{url} answered with status {resp.status}")
-            pieces, size = [], 0
-            while size <= MAX_DOWNLOAD and (piece := resp.read1(65_536)):
-                if late.is_set():
-                    raise Odd(f"{url} is late")
-                pieces.append(piece)
-                size += len(piece)
-            data = b"".join(pieces)
+            data = resp.read(MAX_DOWNLOAD + 1)
             missing = resp.length  # what the answer announced and did not send
     except (OSError, http.client.HTTPException, ValueError) as exc:  # ValueError: an address that is none, as in a redirect
         raise Odd(f"{url}: {exc or type(exc).__name__}") from exc  # a 404 for a manifest: it moved, so `repo` or `manifest` needs an edit
@@ -90,6 +133,19 @@ def _read(url: str, late: Event) -> bytes:
         raise Odd(f"{url} ended too early: {missing} bytes are missing")
     return data
 
+
+def http_bytes(url: str) -> bytes:
+    """The one way out: everything that is fetched comes through here."""
+    return _download(url)
+
+
+def _download(url: str) -> bytes:
+    if not url.startswith("https://"):
+        raise Odd(f"{url} is not an https address")
+    return _Download(url).run()
+
+
+# ---------------------------------------------------------------- checking values
 
 def once(pairs: list[tuple[str, object]]) -> dict:
     """A JSON object whose keys all differ. Of two equal keys one would be lost without a word."""
