@@ -24,13 +24,14 @@ from github_repo_auditor.portfolio_truth_sources import (
     WORKSPACE_DISCOVERY_POLICY_VERSION,
     workspace_exclusion_reason,
 )
+from github_repo_auditor.private_identity import IdentityError, private_identity
 from github_repo_auditor.project_registry import (
     BRIDGE_CANONICAL_KEY_DISAGREEMENTS,
     DEFAULT_NOTION_PROJECTION_ONLY_ROWS,
     DEFAULT_NOTION_TITLE_ALIASES,
     IDENTITY_ALIAS_MAP,
     IDENTITY_ALIAS_MAP_DEPRECATES_AFTER,
-    load_overrides_config,
+    _registry_policy,
     normalize,
     supp_key_for,
 )
@@ -738,8 +739,21 @@ def _check_identity_resolution(
     notion_snapshot_path: Path | None,
     identity_since: datetime | None,
 ) -> list[SeamLintFinding]:
-    resolver = _build_identity_resolver(truth)
-    projection_only = {normalize(row) for row in DEFAULT_NOTION_PROJECTION_ONLY_ROWS}
+    if all(
+        path is None
+        for path in (bridge_db_path, notification_db_path, notion_snapshot_path)
+    ):
+        return []
+    selected = private_identity()
+    resolver = _resolver(truth, selected)
+    projection = (
+        selected["registry"]["notion_projection_only_rows"]
+        if selected
+        else DEFAULT_NOTION_PROJECTION_ONLY_ROWS
+    )
+    projection_only = {
+        _identity_norm(row, qualified=bool(selected)) for row in projection
+    }
     findings: list[SeamLintFinding] = []
     checked = resolved = explicit_unresolved = 0
 
@@ -754,7 +768,7 @@ def _check_identity_resolution(
         source = identity["source"]
         field = identity["field"]
         artifact = identity["artifact"]
-        normalized = _identity_norm(raw)
+        normalized = _identity_norm(raw, qualified=bool(selected))
 
         if normalized in EXPLICIT_UNRESOLVED_IDENTITIES:
             explicit_unresolved += 1
@@ -818,7 +832,7 @@ def _check_identity_resolution(
                 check=finding.check,
                 artifact=finding.artifact,
                 violation=finding.violation,
-                detail=f"{finding.detail};{summary}",
+                detail=summary.strip() if selected else f"{finding.detail};{summary}",
             )
             for finding in findings
         ]
@@ -835,9 +849,27 @@ def _identity_finding(*, artifact: str, violation: str, detail: str) -> SeamLint
 
 
 def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
+    return _resolver(truth, private_identity())
+
+
+def _resolver(truth, selected):
     resolver: dict[str, str] = {}
-    for alias, canonical in IDENTITY_ALIAS_MAP.items():
-        _add_identity_alias(resolver, alias, canonical)
+
+    def add(alias, canonical):
+        if not isinstance(alias, str) or not canonical:
+            return
+        form = _identity_norm(alias, qualified=bool(selected))
+        if not form:
+            return
+        previous = resolver.setdefault(form, canonical)
+        if "/" in form and previous.casefold() != canonical.casefold():
+            resolver[form] = ""
+
+    by_key = {}
+    seen_remotes = set()
+    aliases = selected["aliases"] if selected else IDENTITY_ALIAS_MAP
+    for alias, canonical in aliases.items():
+        add(alias, canonical)
     for project in truth.get("projects", []):
         if not isinstance(project, dict):
             continue
@@ -845,16 +877,23 @@ def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
         if not isinstance(identity, dict):
             continue
         canonical = identity.get("repo_full_name")
+        key = identity.get("project_key")
+        if selected and isinstance(key, str):
+            if key in by_key or (canonical and canonical.casefold() in seen_remotes):
+                raise IdentityError("Duplicate private registry identity.")
+            if canonical:
+                seen_remotes.add(canonical.casefold())
+            by_key[key] = canonical or supp_key_for(key)
         if isinstance(canonical, str) and "/" in canonical:
+            if selected and "/" in str(identity.get("project_key")):
+                add(identity.get("project_key"), canonical)
             for value in (
                 identity.get("display_name"),
                 identity.get("repo_full_name"),
                 _repo_name(canonical),
             ):
-                _add_identity_alias(resolver, value, canonical)
-            _add_identity_alias(
-                resolver, _flatten_project_key(identity.get("project_key")), canonical
-            )
+                add(value, canonical)
+            add(_flatten_project_key(identity.get("project_key")), canonical)
         else:
             # Repo-less project: its canonical key is supp:<project_key> per the
             # signed IDENTITY-DECISION-RECORD. Register its name / key / supp
@@ -864,42 +903,55 @@ def _build_identity_resolver(truth: dict[str, Any]) -> dict[str, str]:
             supp = supp_key_for(project_key if isinstance(project_key, str) else None)
             if supp:
                 for value in (identity.get("display_name"), project_key, supp):
-                    _add_identity_alias(resolver, value, supp)
+                    add(value, supp)
     # Supplementary registry projects (operator-OS projects the auditor's
     # portfolio-truth does not track) must come from the same operator-owned
     # config consumed by the registry generator. Falling back to built-ins
     # preserves degraded operation when that config is absent.
-    _, supplementary, *_ = load_overrides_config(
-        DEFAULT_PROJECT_REGISTRY_OVERRIDES_PATH
+    _, supplementary, *_ = _registry_policy(
+        DEFAULT_PROJECT_REGISTRY_OVERRIDES_PATH, selected
     )
     for supp_entry in supplementary:
         canonical = supp_entry.get("canonical_key")
+        if selected:
+            canonical = supp_entry.get("repo_full_name") or supp_key_for(canonical)
+            prior = by_key.setdefault(supp_entry["canonical_key"], canonical)
+            if prior.casefold() != canonical.casefold():
+                raise IdentityError("Conflicting private registry identity.")
         if not isinstance(canonical, str) or not canonical:
             continue
         for value in (
             supp_entry.get("display_name"),
             supp_entry.get("repo_full_name"),
+            supp_entry.get("canonical_key"),
             canonical,
         ):
-            _add_identity_alias(resolver, value, canonical)
+            add(value, canonical)
+    if selected:
+        # Census aliases already name their emitted identity. Registry overrides
+        # name project keys and must never fall back to a matching display name.
+        explicit = {_identity_norm(name, qualified=True) for name in aliases}
+        for raw, key in selected["registry"]["overrides"].items():
+            form = _identity_norm(raw, qualified=True)
+            if "/" in form:
+                add(raw, by_key.get(key))
+            elif form not in explicit:
+                resolver[form] = by_key.get(key) or ""
     # Notion title aliases (e.g. "OrbitForge (staging)" -> OrbitForge): resolve
     # the alias target to its canonical, then map the drifted title onto it so
     # the identity check honors the projection policy the registry already uses.
-    for raw_title, target in DEFAULT_NOTION_TITLE_ALIASES.items():
-        canonical = resolver.get(normalize(target))
+    titles = (
+        selected["registry"]["notion_title_aliases"]
+        if selected
+        else DEFAULT_NOTION_TITLE_ALIASES
+    )
+    for raw_title, target in titles.items():
+        canonical = by_key.get(target) or resolver.get(
+            _identity_norm(target, qualified=bool(selected))
+        )
         if canonical:
-            _add_identity_alias(resolver, raw_title, canonical)
-    return resolver
-
-
-def _add_identity_alias(
-    resolver: dict[str, str], alias: object, canonical: str | None
-) -> None:
-    if not isinstance(alias, str) or not isinstance(canonical, str) or not canonical:
-        return
-    normalized = _identity_norm(alias)
-    if normalized:
-        resolver.setdefault(normalized, canonical)
+            add(raw_title, canonical)
+    return {key: value for key, value in resolver.items() if value}
 
 
 def _read_emitted_identities(
@@ -1062,10 +1114,14 @@ def _sqlite_table_exists(path: Path, table: str) -> bool:
     return any(row[0] == table for row in rows)
 
 
-def _identity_norm(value: object) -> str:
+def _identity_norm(value: object, *, qualified=False) -> str:
     if value is None:
         return ""
-    return normalize(str(value))
+    return (
+        str(value).casefold()
+        if qualified and "/" in str(value)
+        else normalize(str(value))
+    )
 
 
 def _is_silent_unresolved_identity(value: object) -> bool:

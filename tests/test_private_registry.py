@@ -1,0 +1,184 @@
+"""Offline registry policy and resolver integration."""
+
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from github_repo_auditor import operator_os_seam_linter as lint
+from github_repo_auditor import portfolio_truth_publish as publish
+from github_repo_auditor import project_registry as reg
+from github_repo_auditor.private_identity import IdentityError
+from tests.test_identity_reader import (
+    PAGE,
+    OTHER,
+    sample,
+    select as select,
+    native_selection as native_selection,
+)
+
+
+def project(key, remote, name="Widget"):
+    return {"identity": dict(project_key=key, repo_full_name=remote, display_name=name)}
+
+
+def inputs():
+    d = sample()
+    d["registry"]["supplementary"][0].update(
+        repo_full_name="sample/widget", display_name="Earlier"
+    )
+    return d
+
+
+def findings(truth, monkeypatch, *names):
+    monkeypatch.setattr(
+        lint,
+        "_read_emitted_identities",
+        lambda **kw: [
+            dict(value=n, source="bridge", field="canonical_key", artifact="fixture")
+            for n in names
+        ],
+    )
+    return lint._check_identity_resolution(
+        truth,
+        bridge_db_path="fixture",
+        notification_db_path=None,
+        notion_snapshot_path=None,
+        identity_since=None,
+    )
+
+
+def test_private_registry_roundtrip(select, tmp_path, monkeypatch):
+    doc = inputs()
+    select(doc)
+    monkeypatch.chdir(tmp_path)
+    bad = tmp_path / "unread"
+    bad.write_text("not-json")
+    truth = dict(projects=[project("new", "sample/widget")])
+    registry = reg.build_project_registry(truth, overrides_config_path=bad)
+    assert registry["entry_count"] == 1
+    assert registry["entries"][0]["notion_local_page_id"] is None
+    assert PAGE not in json.dumps(registry)
+    assert reg.load_overrides_config(bad)[0] == {"renamed": "supp:widget"}
+    index = reg.build_index(json.loads(json.dumps(registry)))
+    for spelling in ["sample/widget", "renamed", "Earlier", "Previous"]:
+        assert reg.resolve(spelling, index)["canonical_key"] == "new"
+    assert reg.resolve("unknown/widget", index) is None
+    resolver = lint._build_identity_resolver(truth)
+    for key in ["sample/widget", "legacy", "renamed", "earlier", "previous"]:
+        assert resolver[key] == "sample/widget"
+    assert not findings(
+        truth, monkeypatch, "sample/widget", "renamed", "Earlier", "legacy", "Previous"
+    )
+    assert findings(truth, monkeypatch, "unknown/widget")
+
+
+def test_private_projection_and_redaction(select, monkeypatch):
+    d = inputs()
+    d["registry"]["notion_projection_only_rows"] = {"Excluded": "fixture"}
+    select(d)
+    monkeypatch.setattr(
+        lint, "BRIDGE_CANONICAL_KEY_DISAGREEMENTS", {"legacy": "conflict"}
+    )
+    result = findings({}, monkeypatch, "Excluded", "legacy", "private-unmatched")
+    assert len(result) == 2
+    text = json.dumps([f.to_dict() for f in result])
+    assert "sample/widget" not in text and "private-unmatched" not in text
+    assert not findings({}, monkeypatch, "Excluded")
+
+
+def test_no_selection_for_disabled_lint(select):
+    select(sample()).unlink()
+    assert (
+        lint._check_identity_resolution(
+            {},
+            bridge_db_path=None,
+            notification_db_path=None,
+            notion_snapshot_path=None,
+            identity_since=None,
+        )
+        == []
+    )
+    with pytest.raises(IdentityError):
+        lint._build_identity_resolver({})
+
+
+def test_bad_pin_before_enrichment(select, monkeypatch):
+    select(sample()).write_text("{}")
+    lookup = Mock(side_effect=AssertionError("provider access"))
+    monkeypatch.setattr(publish, "load_source_paths", lookup)
+    with pytest.raises(IdentityError):
+        publish._build_project_registry_json(Mock(), include_notion=True)
+    lookup.assert_not_called()
+    with pytest.raises(IdentityError):
+        reg.build_project_registry({})
+
+
+def test_one_read_during_render(select, monkeypatch):
+    path = select(sample())
+
+    def rotate(_):
+        path.unlink()
+        return dict(bridge_db=None, notion_snapshot=None, memory_dir=None)
+
+    monkeypatch.setattr(publish, "load_source_paths", rotate)
+    result = json.loads(
+        publish._build_project_registry_json(
+            Mock(to_dict=lambda: {"projects": []}, generated_at=None),
+            include_notion=False,
+        )
+    )
+    assert [p["canonical_key"] for p in result["entries"]] == ["supp:widget"]
+    with pytest.raises(IdentityError):
+        publish._build_project_registry_json(Mock(), include_notion=False)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_qualified_and_unknown_alias_targets(select, monkeypatch, tmp_path, reverse):
+    d = sample()
+    d["registry"]["supplementary"] = []
+    d["registry"]["overrides"] = {"ghost/widget": "missing", "old/name": "key-b"}
+    d["registry"]["notion_title_aliases"] = {"Prior": "beta/widget"}
+    select(d)
+    rows = [project("key-a", "alpha/widget"), project("key-b", "beta/widget")]
+    truth = dict(projects=rows[::-1] if reverse else rows)
+    monkeypatch.setattr(
+        reg,
+        "_read_notion_projects",
+        lambda *a, **k: [("Prior", PAGE), ("ghost/widget", OTHER)],
+    )
+    data = reg.build_project_registry(truth, notion_snapshot_path=tmp_path)
+    assert {e["canonical_key"]: e["notion_local_page_id"] for e in data["entries"]} == {
+        "key-a": None,
+        "key-b": PAGE,
+    }
+    index = reg.build_index(data)
+    for raw in ["beta/widget", "old/name"]:
+        assert reg.resolve(raw, index)["canonical_key"] == "key-b"
+    assert reg.resolve("ghost/widget", index) is None
+    assert lint._build_identity_resolver(truth)["prior"] == "beta/widget"
+
+
+def test_conflicting_verified_pages(select, monkeypatch):
+    select(sample())
+    monkeypatch.setattr(
+        reg,
+        "_read_notion_projects",
+        lambda *a, **k: [("Widget", PAGE), ("Other", PAGE.replace("-", ""))],
+    )
+    with pytest.raises(IdentityError):
+        reg.build_project_registry(
+            dict(projects=[project("other", "sample/other", "Other")])
+        )
+
+
+def test_conflicting_remote(select):
+    select(inputs())
+    with pytest.raises(IdentityError):
+        reg.build_project_registry(
+            dict(projects=[project("supp:widget", "another/widget")])
+        )
+    with pytest.raises(IdentityError):
+        lint._build_identity_resolver(
+            dict(projects=[project("supp:widget", "another/widget")])
+        )
