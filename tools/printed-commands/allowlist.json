@@ -1,0 +1,109 @@
+{
+  "about": "Printed commands the checker should not fail on. Every entry needs a reason. Paths are matched as REPO/path, where REPO is the folder name of the scanned root; * also matches slashes. Keep this to dated history, recorded samples and frozen files: a command that people can copy today gets fixed, not listed. Entries that name one printed command (`command`) cover that command in that one file and nothing else. Entries with `pending_release` stop covering their lines when the table shows that release live. See allowlist.py for the fields.",
+  "entries": [
+    {
+      "path": "*tools/printed-commands/tests/fixtures/**",
+      "reason": "Planted wrong names, wrong versions and old commands that the checker's own tests must see."
+    },
+    {
+      "path": "*tools/printed-commands/*.py",
+      "reason": "The checker names the refused forms in its own messages and notes, and its tests spell out refused forms and wrong versions on purpose."
+    },
+    {
+      "path": "*tools/printed-commands/allowlist*.json",
+      "reason": "The allowlists quote the commands they cover."
+    },
+    {
+      "path": "*/CHANGELOG.md",
+      "reason": "Dated release history. Old commands stay as they were written."
+    },
+    {
+      "path": "MCPAudit/docs/*RELEASE-NOTES.md",
+      "reason": "Dated release notes. They quote the forms of their own release."
+    },
+    {
+      "path": "MCPAudit/docs/3.0-MIGRATION.md",
+      "reason": "The 3.0 migration guide names the removed commands and refused forms on purpose."
+    },
+    {
+      "path": "MCPAudit/docs/3.0-BOUNDARY-PROPOSAL.md",
+      "reason": "Dated proposal that discusses the removed forms."
+    },
+    {
+      "path": "MCPAudit/docs/guides/scan-migration.md",
+      "reason": "Migration guide for the old scan form; it prints the old command beside the new one."
+    },
+    {
+      "path": "MCPAudit/docs/handoffs/**",
+      "reason": "Dated working notes from design sessions; not instructions for users."
+    },
+    {
+      "path": "MCPAudit/maintainers/**",
+      "reason": "Dated maintainer notes and launch drafts, written against the versions of the day."
+    },
+    {
+      "path": "MCPAudit/tests/**",
+      "reason": "Tests feed old forms, old versions and prose on purpose to check how they are handled."
+    },
+    {
+      "path": "MCPAudit/.github/ISSUE_TEMPLATE/**",
+      "reason": "Issue templates use placeholders such as `mcp-audit ...` and `--new-flag`."
+    },
+    {
+      "path": "MCPAudit/archive/**",
+      "reason": "Archived 1.x documents, kept as written."
+    },
+    {
+      "path": "MCPAudit/docs/proof-packages/**",
+      "reason": "Dated proof packages; the commands are part of the signed record."
+    },
+    {
+      "path": "mcpforge/tests/test_project_metadata.py",
+      "codes": [
+        "mcp-audit-scan-refused"
+      ],
+      "command": "mcp-audit scan",
+      "reason": "A test that names the old command in order to forbid it. The entry covers that bare mention in this one file; a full old command here still fails."
+    },
+    {
+      "path": "MCPAudit/docs/cli.md",
+      "codes": [
+        "mcp-audit-unknown-option"
+      ],
+      "contains": "--detials",
+      "reason": "A deliberate typo: the page shows that `mcp-audit check --detials` makes the CLI suggest `--details`."
+    },
+    {
+      "path": "MCPAudit/docs/guides/trust-*.md",
+      "codes": [
+        "mcp-audit-unknown-command"
+      ],
+      "contains": "mcp-audit trust",
+      "reason": "Each of these guides says at its top that no release offers `trust` yet. Remove this entry when a release does."
+    },
+    {
+      "path": "MCPAudit/src/mcp_audit/trust/*.py",
+      "codes": [
+        "mcp-audit-unknown-command"
+      ],
+      "contains": "mcp-audit trust",
+      "reason": "The source of the unreleased `trust` command names itself."
+    },
+    {
+      "path": "MCPAudit/docs/guides/trust-*.md",
+      "codes": [
+        "mcp-audit-unknown-command"
+      ],
+      "contains": "mcp-audit trust-diff",
+      "reason": "Each of these guides says at its top that no release offers `trust` yet. Remove this entry when a release does."
+    },
+    {
+      "path": "MCPAudit/src/mcp_audit/trust/*.py",
+      "codes": [
+        "mcp-audit-unknown-command"
+      ],
+      "contains": "mcp-audit trust-diff",
+      "reason": "The source of the unreleased `trust` command names itself."
+    }
+  ]
+}

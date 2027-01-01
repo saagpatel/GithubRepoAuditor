@@ -1,0 +1,148 @@
+"""Allowlist entries: what they match, what they refuse to match, and when a pending entry expires."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from support import PACKAGES, TOOL, new_folder
+from allowlist import AllowEntry, command_matches, load_allowlist
+from table import ConfigError, PackageTable
+
+
+def write(entries) -> Path:
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump({"entries": entries}, tmp)
+    tmp.close()
+    return Path(tmp.name)
+
+
+def entry(**kw) -> AllowEntry:
+    kw.setdefault("path", "repo/a.md")
+    kw.setdefault("reason", "because")
+    return load_allowlist(write([kw]))[0]
+
+
+class MatchTests(unittest.TestCase):
+    def test_a_version_is_one_word(self):
+        entry = AllowEntry(path="*", reason="x", codes=[], contains="mcp-audits==2.1")
+        for command, covered in (
+            ("pip install mcp-audits==2.1", True), ("pip install mcp-audits==2.1.", True), ("pip install mcp-audits==2.1, then", True), ("pip install mcp-audits==2.1.post1", False), ("pip install mcp-audits==2.1.dev3", False),
+            ("pip install mcp-audits==2.1.x", False), ("pip install mcp-audits==2.1,<9", False), ("pip install mcp-audits==2.1!1", False),
+        ):
+            self.assertEqual(entry.matches("a", "version-stale", command), covered, command)
+
+    def test_a_quoted_option_is_an_option(self):
+        for option in ("--x", '"--x"', "'--x'"):
+            self.assertFalse(command_matches("mcp-audit scan", f"mcp-audit scan {option}"), option)
+
+    def test_a_private_file_is_not_quoted(self):
+        for name, private in (("allowlist.private.json", True), ("allowlist.json", False)):
+            path = new_folder() / name
+            path.write_text(json.dumps({"entries": [{"path": "secret-repo/**", "contains": "a", "reason": "x"}]}))
+            self.assertEqual("secret-repo" not in load_allowlist(path)[0].label(), private)
+            path.write_text(json.dumps({"entries": [{"path": "secret-repo/**"}]}))
+            with self.assertRaises(ConfigError) as caught:
+                load_allowlist(path)
+            self.assertNotIn("secret-repo", str(caught.exception))
+
+    def test_path_codes_and_contains(self):
+        e = entry(path="repo/docs/**", codes=["mcp-audit-scan-*"], contains="--json")
+        self.assertTrue(e.matches("repo/docs/a/b.md", "mcp-audit-scan-refused", "mcp-audit scan --json x"))
+        self.assertFalse(e.matches("repo/other.md", "mcp-audit-scan-refused", "mcp-audit scan --json x"))
+        self.assertFalse(e.matches("repo/docs/a.md", "name-wrong", "mcp-audit scan --json x"))
+        self.assertFalse(e.matches("repo/docs/a.md", "mcp-audit-scan-refused", "mcp-audit scan"))
+
+    def test_command_is_exact_but_ignores_flattened_prose(self):
+        want = "mcp-audit scan --json report.json"
+        self.assertTrue(command_matches(want, want))
+        self.assertTrue(command_matches(want, want + "    Generate this receipt."))  # HTML text runs on
+        self.assertFalse(command_matches(want, want + " --ssrf-check"))  # one more option is a different command
+        self.assertFalse(command_matches(want, "uvx --from mcp-audits " + want))
+        self.assertFalse(command_matches(want, "mcp-audit scan --skip-connect --json report.json"))
+        self.assertFalse(command_matches(want, "mcp-audit scan"))
+
+    def test_command_entries_need_one_exact_path_and_a_code(self):
+        for bad in (
+            {"path": "repo/*.json", "codes": ["x"], "command": "mcp-audit scan"},
+            {"path": "repo/a.json", "command": "mcp-audit scan"},
+        ):
+            with self.assertRaises(ConfigError, msg=bad):
+                load_allowlist(write([{**bad, "reason": "r"}]))
+        self.assertTrue(entry(path="repo/a.json", codes=["x"], command="mcp-audit scan"))
+
+
+class LoadTests(unittest.TestCase):
+    def test_a_reason_is_required(self):
+        with self.assertRaisesRegex(ConfigError, "no reason"):
+            load_allowlist(write([{"path": "repo/**"}]))
+
+    def test_pending_release_needs_a_package_and_a_version(self):
+        with self.assertRaises(ConfigError):
+            load_allowlist(write([{"path": "repo/a.md", "reason": "r", "pending_release": {"package": "mcp-audits"}}]))
+
+    def test_malformed_entries_are_errors(self):
+        good = {"path": "repo/a.md", "reason": "r"}
+        empty = (None, 0, False, [], {}, "", " ", [""], [5], 5, True)
+        release = {"package": "mcp-audits", "version": "3.1.0"}
+        for bad in (
+            *({key: value} for key in ("path", "reason", "codes", "contains", "pending_release") for value in empty), *({"codes": ["x"], "command": value} for value in empty),
+            {"contains": ["a"]}, {"pending_release": "3.1.0"}, {"codes": {"a": 1}}, *({key: ["x"]} for key in ("code", "contain", "commands", "pending")),
+            *({"pending_release": {**release, **change}} for change in ({"package": 5}, {"version": 3.1}, {"version": "soon"}, {"store": "x"}, {"until": "x"})),
+        ):
+            with self.subTest(bad), self.assertRaises(ConfigError):
+                load_allowlist(write([{**good, **bad}]))
+
+    def test_one_code_may_be_written_as_text(self):
+        (e,) = load_allowlist(write([{"path": "repo/a.md", "reason": "r", "codes": "mcp-audit-scan-*"}]))
+        self.assertTrue(e.matches("repo/a.md", "mcp-audit-scan-refused", "x"))
+        self.assertFalse(e.matches("repo/a.md", "name-wrong", "x"))
+
+    def test_contains_means_whole_words(self):
+        (e,) = load_allowlist(write([{"path": "repo/a.md", "reason": "r", "contains": "mcp-audit trust"}]))
+        self.assertTrue(e.matches("repo/a.md", "c", "mcp-audit trust some-server"))
+        self.assertFalse(e.matches("repo/a.md", "c", "mcp-audit trust-key --add X"))
+        self.assertFalse(e.matches("repo/a.md", "c", "my-mcp-audit trust x"))
+        e = entry(contains="mcp-audits==2.1")
+        self.assertTrue(e.matches("repo/a.md", "c", "pip install mcp-audits==2.1."))
+        for want, command in (("1.0", "pip install a==2.1.0"), ("2.1", "npx a@3.2.1"), ("report.json", "x my.report.json"), ("mcp-audit trust", "mcp-audit trust/x")):
+            self.assertFalse(entry(contains=want).matches("repo/a.md", "c", command), want)
+        self.assertTrue(entry(contains="mcp-audit trust").matches("repo/a.md", "c", ".venv/bin/mcp-audit trust x"))
+        for longer in ("2.1.*", "2.1.0", "2.1rc1", "2.1+local", "2.10"):
+            self.assertFalse(e.matches("repo/a.md", "c", f"pip install mcp-audits=={longer}"))
+
+    def test_the_shipped_allowlist_is_well_formed(self):
+        entries = load_allowlist(TOOL / "allowlist.json")
+        self.assertTrue(entries)
+        for e in entries:
+            self.assertTrue(e.reason.strip())
+            if e.commands:  # recorded receipts and tests that name the old command: one file, one command
+                self.assertEqual(e.path.count("*"), 0, e.path)
+
+
+class PendingTests(unittest.TestCase):
+    def table(self, live: str | None) -> PackageTable:
+        doc = json.loads(PACKAGES.read_text())
+        for row in doc["packages"]:
+            if row["name"] == "mcp-audits":
+                row["live_version"] = live
+        path = new_folder() / "packages.json"
+        path.write_text(json.dumps(doc))
+        return PackageTable.load(path)
+
+    def test_expires_once_the_version_is_live(self):
+        e = entry(pending_release={"package": "mcp-audits", "version": "3.1.0"})
+        self.assertIsNone(e.expired(self.table("3.0.0")))
+        self.assertIn("3.1.0 is live now", e.expired(self.table("3.1.0")))
+        self.assertIn("3.1.0 is live now", e.expired(self.table("3.2.0")))
+        self.assertIsNone(e.expired(self.table(None)))
+        for release in ({"package": "nobody"}, {"package": "mcp-audits", "store": "npm"}):
+            self.assertIn("is not in the package table", entry(pending_release={"version": "3.1.0", **release}).expired(self.table("3.0.0")))
+
+    def test_an_entry_without_a_pending_release_never_expires(self):
+        self.assertIsNone(entry().expired(self.table("9.0.0")))
+
+
+if __name__ == "__main__":
+    unittest.main()

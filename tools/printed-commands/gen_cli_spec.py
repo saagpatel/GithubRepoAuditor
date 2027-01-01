@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Write mcp_audit_cli.json from the published mcp-audits command line.
+
+Runs `uvx --from mcp-audits==VERSION mcp-audit ... --help` in a clean temporary
+folder, once per command path, and parses the help text. `--help` is eager, so
+nothing is discovered, read or connected. It also probes a few hidden options
+the 3.0 migration guide says exist, by adding `--help` and checking the exit
+code.
+
+Usage:
+    python3 gen_cli_spec.py                 # newest published version
+    python3 gen_cli_spec.py --version 3.0.0
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+from typing import Dict, List, Optional
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from compact_json import dump_file  # noqa: E402
+
+# Commands whose subcommands live in a separate distribution (mcp-audits-labs), so the core `--help`
+# cannot list them. The checker accepts any arguments after these.
+PASSTHROUGH = {("lab",), ("safeforge",)}
+
+# Options the 3.0 migration guide documents but `--help` hides. Each is probed by adding `--help` to it.
+HIDDEN_PROBES = {"check": ["--skip-connect", "--config-only", "--scan-compatible-sources"]}
+
+
+def live_version() -> str:
+    req = urllib.request.Request("https://pypi.org/pypi/mcp-audits/json", headers={"User-Agent": "printed-commands"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return json.load(resp)["info"]["version"]
+
+
+def run_mcp_audit(version: str, workdir: str, args: List[str]):
+    """(exit code, stdout) of `mcp-audit ARGS` from the published package, run in an empty folder."""
+    uvx = shutil.which("uvx")
+    if not uvx:
+        raise SystemExit("uvx not found on PATH")
+    cmd = [uvx, "--from", f"mcp-audits=={version}", "mcp-audit", *args]
+    out = subprocess.run(cmd, capture_output=True, text=True, cwd=workdir, timeout=120)
+    return out.returncode, out.stdout
+
+
+class NotUnderstood(Exception):
+    """Help text of a shape this script does not read. A partial spec would call good commands wrong, so none is written."""
+
+
+_METAVAR = re.compile(r"(?!\S*\.\.\.$)\S+(?: RANGE)?|\[[^\[\]]+\]")  # one value: NAME, HOST:PORT, INTEGER RANGE or [one|two]
+_OPT_LINE = re.compile(r"^  (?P<names>-[^\s,]+(?:,\s*-[^\s,]+)*(?:\s+/\s+--[\w-]+)?)(?:(?P<gap>\s+)(?P<rest>\S.*))?$")
+
+
+def parse_options(help_text: str) -> Dict[str, dict]:
+    options: Dict[str, dict] = {}
+    in_options = False
+    for line in help_text.splitlines():
+        if re.match(r"\S.*\boptions:$|options:$", line, re.I):  # also a group such as `Output options:`
+            in_options = True
+            continue
+        if in_options and line and not line.startswith(" "):
+            in_options = False
+        if not in_options:
+            continue
+        m = _OPT_LINE.match(line)
+        if not m:
+            if line.startswith("  -"):
+                raise NotUnderstood(f"option line {line.strip()!r}")
+            continue
+        names = re.split(r",\s*|\s+/\s+", m.group("names"))
+        rest = (m.group("rest") or "").strip()
+        metavar = None
+        # Click prints `--name METAVAR  description` with one space before a metavar and at
+        # least two before a description, so the gap tells a value option from a flag.
+        if rest and len(m.group("gap") or "") == 1:
+            metavar = re.split(r"\s{2,}", rest, maxsplit=1)[0]
+        if metavar and not _METAVAR.fullmatch(metavar):
+            raise NotUnderstood(f"option value {metavar!r}")
+        entry: dict = {"takes": metavar is not None}
+        if metavar and metavar.startswith("[") and "|" in metavar and "%" not in metavar:  # [%Y-%m-%d|...] are date formats
+            entry["choices"] = metavar.strip("[]").split("|")
+        for name in names:
+            options[name] = dict(entry)
+    return options
+
+
+def parse_usage_args(help_text: str, is_group: bool) -> List[dict]:
+    usage = re.search(r"^Usage:.*(?:\n[ \t]+\S.*)*", help_text, re.M)
+    _, found, tail = " ".join(usage.group(0).split()).partition("[OPTIONS]") if usage else ("", "", "")
+    if not found:
+        raise NotUnderstood("a usage line without [OPTIONS]")
+    args = []
+    for tok in tail.split():
+        if not re.fullmatch(r"(?:[A-Z][A-Z0-9_]*|\[[A-Z][A-Z0-9_]*\])(?:\.\.\.)?", tok):
+            raise NotUnderstood(f"argument {tok!r}")
+        if tok.strip("[].") in ("COMMAND",) or (is_group and tok.strip("[].") == "ARGS"):
+            continue
+        args.append({"name": tok.strip("[].").lower(), "required": not tok.startswith("["), "variadic": tok.endswith("...")})
+    return args
+
+
+def command_paths(help_all: str) -> List[List[str]]:
+    paths = []
+    for line in help_all.splitlines():
+        m = re.match(r"^  ([a-z][\w-]*(?: [a-z][\w-]*)*)(?:\s{2,}.*)?$", line)
+        if m:
+            paths.append(m.group(1).split())
+    return paths
+
+
+def build(version: str) -> dict:
+    with tempfile.TemporaryDirectory(prefix="mcp-audit-spec-") as tmp:
+        def show_help(path: List[str], extra: Optional[List[str]] = None):  # `--help` is eager: nothing runs
+            return run_mcp_audit(version, tmp, [*path, *(extra or []), "--help"])
+
+        def must(result, what: str) -> str:  # a partial spec would call good commands wrong, so write none
+            if result[0] != 0 or not result[1].strip():
+                raise SystemExit(f"error: `mcp-audit {what}` failed for mcp-audits {version}; nothing was written")
+            if "--help" in what.split() and ("Usage:" not in result[1] or "--help" not in parse_options(result[1])):
+                raise SystemExit(f"error: the help text of `mcp-audit {what}` was not understood; nothing was written")
+            return result[1]
+
+        paths = command_paths(must(run_mcp_audit(version, tmp, ["--help-all"]), "--help-all"))
+        root_help = must(show_help([]), "--help")
+        root = {"options": parse_options(root_help), "commands": {}, "args": []}
+        listed = {path[0] for path in command_paths(root_help)}  # both lists must name the same top commands
+        if ["check"] not in paths or not listed or not listed <= {path[0] for path in paths}:
+            raise SystemExit(f"error: the help text of mcp-audits {version} was not understood; nothing was written")
+        for path in sorted(paths, key=len):  # parents before children
+            if any(tuple(path[: len(p)]) == p and len(path) > len(p) for p in PASSTHROUGH):
+                continue
+            text = must(show_help(path), " ".join([*path, "--help"]))
+            parent = root
+            for part in path[:-1]:
+                parent = (parent.get("commands") or {}).get(part)
+                if parent is None:
+                    raise NotUnderstood(f"{' '.join(path)} is listed without the command it belongs to")
+            parent.setdefault("commands", {})
+            is_group = bool(re.search(r"COMMAND\]? \[ARGS\]", text))
+            entry = {"options": parse_options(text), "args": parse_usage_args(text, is_group)}
+            below = {tuple([*path, *sub]) for sub in command_paths(text.partition("\nCommands:")[2])}
+            if tuple(path) not in PASSTHROUGH and not below <= set(map(tuple, paths)):
+                raise NotUnderstood(f"{' '.join(path)} lists commands that --help-all does not")
+            if is_group:
+                entry["commands"] = {}
+            if tuple(path) in PASSTHROUGH:
+                entry["passthrough"] = True
+            parent["commands"][path[-1]] = entry
+        for cmd_name, flags in HIDDEN_PROBES.items():
+            for flag in flags:
+                status = show_help([cmd_name], [flag])[0]
+                if status not in (0, 2):  # 2 is how the command line refuses an unknown option
+                    raise SystemExit(f"error: asking {cmd_name} about {flag} ended with status {status}; nothing was written")
+                if status == 0:
+                    root["commands"][cmd_name]["options"].setdefault(flag, {"takes": False, "hidden": True})
+                else:
+                    print(f"note: hidden option {flag} is not accepted by {cmd_name} in {version}", file=sys.stderr)
+    return {
+        "source": "mcp-audits",
+        "version": version,
+        "generated_by": "gen_cli_spec.py (runs --help and --help-all only; connects to nothing)",
+        "root": root,
+    }
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", help="mcp-audits version (default: newest on PyPI)")
+    ap.add_argument("--out", type=Path, default=HERE / "mcp_audit_cli.json")
+    args = ap.parse_args(argv)
+    if args.version is not None and not args.version.strip():
+        raise SystemExit("error: --version needs a version; nothing was written")
+    try:
+        version = args.version or live_version()
+    except (OSError, ValueError, KeyError) as exc:
+        raise SystemExit(f"error: PyPI did not say which version is live ({exc}); nothing was written") from exc
+    try:
+        spec = build(version)
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(f"error: {exc}; nothing was written") from exc
+    except NotUnderstood as exc:
+        raise SystemExit(f"error: the help text of mcp-audits {version} was not understood ({exc}); nothing was written") from exc
+    dump_file(args.out, spec)
+    n = sum(1 for _ in _walk(spec["root"]))
+    print(f"wrote {args.out} for mcp-audits {version}: {n} command nodes")
+    return 0
+
+
+def _walk(node):
+    yield node
+    for child in (node.get("commands") or {}).values():
+        yield from _walk(child)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

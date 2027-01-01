@@ -71,3 +71,4 @@ id_ed25519
 # Local settings and a local catalog can name private repositories
 /audit-config.yaml
 /config/portfolio-catalog.local.yaml
+/tools/printed-commands/allowlist.private.json
