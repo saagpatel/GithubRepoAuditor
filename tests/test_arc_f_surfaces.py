@@ -22,6 +22,8 @@ from github_repo_auditor.excel_repo_data_helpers import (
     _arc_f_detail_cols,
     repo_detail_rows,
 )
+import pytest
+
 from github_repo_auditor.excel_security_sheet_helpers import (
     SECURITY_HEADERS,
     build_security_sheet_rows,
@@ -550,6 +552,26 @@ class TestControlCenterArcFLanes:
             i for i in queue if "arc-f:ghas-critical" in i.get("item_id", "")
         ]
         assert not arc_f_items
+
+    @pytest.mark.parametrize(
+        "stale",
+        [
+            {"dep_critical": 3, "dep_available": False},
+            {"cs_critical": 3, "cs_available": False},
+            {"ss_open": 3, "ss_available": False},
+        ],
+        ids=["dependabot", "code_scanning", "secret_scanning"],
+    )
+    def test_ghas_unread_category_alone_does_not_add_blocked_item(
+        self, tmp_path: Path, stale: dict
+    ) -> None:
+        """A count left on a category that was not read is not a finding."""
+        report = _make_report_data(
+            [_make_audit_with_arc_f(name="unread-repo")],
+            ghas_alerts={"unread-repo": _make_ghas_entry(**stale)},
+        )
+        queue = self._snapshot(report, tmp_path)["operator_queue"]
+        assert not [i for i in queue if "arc-f:ghas-critical" in i.get("item_id", "")]
 
     def test_ossf_low_score_lands_in_ready_lane(self, tmp_path: Path) -> None:
         audit = _make_audit_with_arc_f(
