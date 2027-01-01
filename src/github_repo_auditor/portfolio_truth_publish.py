@@ -683,10 +683,15 @@ def _publish_portfolio_truth_locked(
         cohort_transition_path,
     }
     _recover_interrupted_publication(output_dir, allowed_targets=allowed_targets)
+    # A run without Notion reads nothing of Notion's, earlier editions included.
     notion_context_fallback = (
-        load_prior_notion_context(latest_path) if allow_empty_notion else None
+        load_prior_notion_context(latest_path)
+        if include_notion and allow_empty_notion
+        else None
     )
-    prior_notion_generated_at = resolve_notion_origin(latest_path)
+    prior_notion_generated_at = (
+        resolve_notion_origin(latest_path) if include_notion else None
+    )
     prior_security_evidence = (
         _load_prior_security_alerts(
             latest_path,

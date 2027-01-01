@@ -149,6 +149,7 @@ def lint_operator_os_seams(
                 notification_db_path=notification_db_path,
                 notion_snapshot_path=notion_snapshot_path,
                 identity_since=identity_since,
+                now=generated_at,
             )
         )
         if catalog_path is not None and not contract_shadow:
@@ -743,6 +744,7 @@ def _check_identity_resolution(
     notification_db_path: Path | None,
     notion_snapshot_path: Path | None,
     identity_since: datetime | None,
+    now: datetime | None = None,
 ) -> list[SeamLintFinding]:
     if all(
         path is None
@@ -778,6 +780,7 @@ def _check_identity_resolution(
             notion_snapshot_path=notion_snapshot_path,
             identity_since=identity_since,
             strict=selected is not None,
+            now=now,
         )
     except (OSError, ValueError, sqlite3.Error, RecursionError, OverflowError):
         if selected is None:
@@ -960,6 +963,7 @@ def _read_emitted_identities(
     notion_snapshot_path: Path | None,
     identity_since: datetime | None,
     strict: bool = False,
+    now: datetime | None = None,
 ) -> list[dict[str, str]]:
     identities: list[dict[str, str]] = []
     identities.extend(
@@ -981,7 +985,7 @@ def _read_emitted_identities(
     )
     if identity_since is None:
         identities.extend(
-            _read_notion_title_identities(notion_snapshot_path, strict=strict)
+            _read_notion_title_identities(notion_snapshot_path, strict=strict, now=now)
         )
     return identities
 
@@ -1101,7 +1105,7 @@ def _read_notification_identities(
 
 
 def _read_notion_title_identities(
-    path: Path | None, *, strict: bool = False
+    path: Path | None, *, strict: bool = False, now: datetime | None = None
 ) -> list[dict[str, str]]:
     if path is None:
         return []
@@ -1124,7 +1128,7 @@ def _read_notion_title_identities(
         )
     ):
         raise ValueError("Invalid identity snapshot.")
-    if notion_snapshot_expired(payload):
+    if notion_snapshot_expired(payload, now=now):
         return []
     projects = payload.get("projects", []) if isinstance(payload, dict) else []
     return [

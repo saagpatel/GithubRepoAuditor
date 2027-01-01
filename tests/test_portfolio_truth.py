@@ -6959,6 +6959,14 @@ def test_cli_portfolio_truth_no_notion_drops_previously_published_rows(
     ]
     monkeypatch.setattr("sys.argv", argv)
 
+    def read_earlier_notion(*_args, **_kwargs):
+        raise AssertionError("a run without Notion must not read earlier Notion rows")
+
+    for name in ("load_prior_notion_context", "resolve_notion_origin"):
+        monkeypatch.setattr(
+            f"github_repo_auditor.portfolio_truth_publish.{name}", read_earlier_notion
+        )
+
     # The guard against losing Notion rows must not stop a run that asked for none.
     main()
 
