@@ -592,3 +592,48 @@ def test_clean_private_cycles(
         run_audit._run_main_audit_cycle(args, None)
     out = capsys.readouterr()
     assert "Widget" not in out.out + out.err + caplog.text + str(err.value)
+
+
+def test_private_complete_scorer(private, tmp_path, sample_metadata, monkeypatch):
+    import requests
+    from contextlib import nullcontext
+    from github_repo_auditor.models import AnalyzerResult
+
+    monkeypatch.setattr(
+        run_audit,
+        "clone_workspace",
+        lambda *a, **kw: nullcontext({sample_metadata.name: tmp_path}),
+    )
+
+    def results(*args, **kwargs):
+        assert isinstance(args[2], run_audit._PrivateScoringClient)
+        return [AnalyzerResult(**row) for row in ROW["analyzer_results"]]
+
+    monkeypatch.setattr(run_audit, "run_all_analyzers", results)
+    seen = []
+
+    def request(self, method, url, **kwargs):
+        seen.append(url)
+        r = requests.Response()
+        r.status_code = 200
+        r._content = b"[]" if url.endswith("alerts") else b"{}"
+        return r
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    audits = run_audit._analyze_repos(
+        [sample_metadata],
+        args=SimpleNamespace(
+            notion=True,
+            token="fixture",
+            scorecard=False,
+            security_offline=False,
+            skip_clone=False,
+            verbose=False,
+        ),
+        client=run_audit.GitHubClient(token="fixture"),
+        portfolio_lang_freq={},
+        custom_weights=None,
+    )
+    assert len(audits) == 1 and any(
+        u.endswith("/repos/" + sample_metadata.full_name) for u in seen
+    )

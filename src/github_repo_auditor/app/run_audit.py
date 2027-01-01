@@ -785,6 +785,8 @@ def _analyze_repos(
             expected = sorted(x.name for x in [*ALL_ANALYZERS, *extra_analyzers])
             if worker_client.failed or sorted(r.dimension for r in results) != expected:
                 raise ValueError("Incomplete private analyzer set.")
+            # Security posture is separate enrichment, outside event scoring.
+            worker_client = GitHubClient(token=client.token, cache=None)
         return score_repo(
             repo_meta,
             results,
