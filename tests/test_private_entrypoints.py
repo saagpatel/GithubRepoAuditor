@@ -215,10 +215,15 @@ def test_private_resume_reanalyzes_full_inventory(
     ] == run_audit._portfolio_lang_freq_for_filtered_baseline(inventory)
     args.resume = False
     args.incremental = True
+    args.diff = None
+    baseline = deepcopy(report.to_dict())
+    # Identical metadata and profile name can conceal old cohort scores or weights.
+    baseline["audits"][0]["interest_score"] = 0.777
+    baseline["audits"][1]["overall_score"] = 0.888
     monkeypatch.setattr(
         run_audit,
         "_load_latest_report",
-        lambda _: (tmp_path / "report.json", report.to_dict()),
+        lambda _: (tmp_path / "report.json", baseline),
     )
     monkeypatch.setattr(
         "github_repo_auditor.history.load_fingerprints",
@@ -230,10 +235,13 @@ def test_private_resume_reanalyzes_full_inventory(
     regenerate = Mock()
     monkeypatch.setattr(run_audit, "_regenerate_outputs_from_latest_report", regenerate)
     run_audit._run_main_audit_cycle(args, None)
-    assert regenerate.call_args.kwargs["expected_repositories"] == {
+    regenerate.assert_not_called()
+    assert output.call_args.args[0].audits == fresh
+    assert analyze.call_count == 2
+    assert analyze.call_args.args[0] == inventory
+    assert output.call_args.kwargs["expected_repositories"] == {
         r.full_name for r in inventory
     }
-    analyze.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -346,15 +354,6 @@ def test_fingerprint_cannot_mask_stale_audit(
             scoring_profile_name="default",
         )
 
-    if field == "generated_at":
-        with pytest.raises(ValueError, match="dated baseline"):
-            refresh()
-        analyze.assert_not_called()
-        return
     refresh()
-    if field == "language":
-        assert analyze.call_args.args[0].repos == [repo.name for repo in inventory]
-        return
-    assert analyze.call_args.args[0].repos == [sample_metadata.name] + (
-        ["another"] if also_changed else []
-    )
+    assert analyze.call_args.args[0].repos == [r.name for r in inventory]
+    assert analyze.call_args.kwargs["incremental_refresh"] is True

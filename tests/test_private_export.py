@@ -687,3 +687,100 @@ def test_bound_notion_transport(monkeypatch):
         notion_client.notion_request("GET", "/pages/example", "fixture").status_code
         == 302
     )
+
+
+@pytest.mark.parametrize("status", [None, {}, "complete", {"type": "incomplete"}])
+@pytest.mark.parametrize("continued", [True, False])
+def test_private_request_status(private, monkeypatch, tmp_path, status, continued):
+    selection = notion_export.select_export([ROW], SCOPE, targeted=True, campaign=False)
+    batch = notion_export.export_notion_events(
+        {"audits": [ROW]}, tmp_path, selection=selection
+    )
+    responses = [
+        Mock(
+            status_code=200,
+            json=lambda: {"results": [], "has_more": False, "request_status": status},
+        )
+    ]
+    if continued:
+        responses.insert(
+            0,
+            Mock(
+                status_code=200,
+                json=lambda: {
+                    "results": [],
+                    "has_more": True,
+                    "next_cursor": "next",
+                    "request_status": {"type": "complete"},
+                },
+            ),
+        )
+    request = Mock(side_effect=responses)
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    write = Mock(side_effect=AssertionError)
+    for name in ("_create_event_page", "_update_project_fields"):
+        monkeypatch.setattr(notion_sync, name, write)
+    result = notion_sync.sync_notion_events(
+        batch["events_path"],
+        selection=batch["batch_selection"],
+        event_payload=batch["event_payload"],
+        connection=(
+            "fixture",
+            {"events_database_id": SOURCE, "notion_version": "2022-06-28"},
+        ),
+    )
+    assert result["errors"] and request.call_count == 1 + int(continued)
+    write.assert_not_called()
+
+
+def test_private_interruption(monkeypatch):
+    events = [
+        {"eventKey": key, "localProjectId": page}
+        for key, page in zip("ab", [PAGE, SOURCE])
+    ]
+    calls = []
+
+    def create(event, *_):
+        calls.append(("create", event["eventKey"]))
+        if len(calls) == 3:
+            raise notion_sync.NotionOutcomeUnknownError("interrupted")
+        return PAGE
+
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    monkeypatch.setattr(notion_sync, "_create_event_page", create)
+    monkeypatch.setattr(
+        notion_sync,
+        "_update_project_fields",
+        lambda page, *_: calls.append(("update", page)) is None,
+    )
+    monkeypatch.setattr(
+        notion_sync,
+        "_confirmed_project",
+        lambda event, *_: calls.append(("confirm", event["eventKey"])) is None,
+    )
+
+    def sync(existing):
+        return notion_sync._sync_private_batch(
+            events,
+            existing,
+            notion_sync._EventCollection(SOURCE, False),
+            "fixture",
+            "2022-06-28",
+        )
+
+    with pytest.raises(notion_sync.NotionOutcomeUnknownError):
+        sync(set())
+    assert sync({"a"}) == {
+        "created": 1,
+        "updated_projects": 1,
+        "deduped": 1,
+        "errors": 0,
+    }
+    assert calls == [
+        ("create", "a"),
+        ("update", PAGE),
+        ("create", "b"),
+        ("confirm", "a"),
+        ("create", "b"),
+        ("update", SOURCE),
+    ]

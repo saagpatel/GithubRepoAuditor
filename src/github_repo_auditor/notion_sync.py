@@ -168,6 +168,13 @@ def _query_existing_event_keys(
             ) from exc
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise RuntimeError("existing-event enumeration returned an invalid page")
+        if "request_status" in data:
+            status_info = data["request_status"]
+            if (
+                not isinstance(status_info, dict)
+                or status_info.get("type") != "complete"
+            ):
+                raise RuntimeError("Incomplete existing-event enumeration")
         for page in data.get("results", []):
             props = page.get("properties", {})
             ek = props.get("Event Key", {})
@@ -330,6 +337,41 @@ def _update_project_fields(
     return False
 
 
+def _sync_private_batch(
+    events: list[dict],
+    existing: set[str],
+    collection: _EventCollection,
+    token: str,
+    version: str,
+) -> dict:
+    """Finish each confirmed pair before starting another non-repeatable write."""
+    result = {"created": 0, "deduped": 0, "updated_projects": 0, "errors": 0}
+    for event in events:
+        if event["eventKey"] in existing:
+            if not _confirmed_project(event, token, version):
+                result["errors"] += 1
+                return result
+            result["deduped"] += 1
+            time.sleep(REQUEST_DELAY)
+    for event in events:
+        if event["eventKey"] in existing:
+            continue
+        page_id = _create_event_page(event, collection, token, version)
+        if not isinstance(page_id, str) or not page_id.strip():
+            result["errors"] += 1
+            break
+        result["created"] += 1
+        time.sleep(REQUEST_DELAY)
+        if not _update_project_fields(
+            event["localProjectId"], _extract_audit_data(event), token, version
+        ):
+            result["errors"] += 1
+            break
+        result["updated_projects"] += 1
+        time.sleep(REQUEST_DELAY)
+    return result
+
+
 def sync_notion_events(
     events_path: Path,
     config_dir: Path = Path("config"),
@@ -415,16 +457,7 @@ def sync_notion_events(
     updated_projects = 0
 
     if selection is not None:
-        for event in events:
-            if event["eventKey"] in existing_keys:
-                if not _confirmed_project(event, token, version):
-                    return {
-                        "created": 0,
-                        "deduped": 0,
-                        "updated_projects": 0,
-                        "errors": 1,
-                    }
-                time.sleep(REQUEST_DELAY)
+        return _sync_private_batch(events, existing_keys, events_db_id, token, version)
 
     # Only a confirmed create can supply a subsequent project update.
     created_events: list[dict] = []

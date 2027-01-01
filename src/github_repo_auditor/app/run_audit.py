@@ -1709,35 +1709,6 @@ def _print_output_summary(
     print_info(_normal_audit_next_step_hint(report.username))
 
 
-def _reusable_event_audit(row: dict) -> bool:
-    """Check source values before deserialization can substitute defaults."""
-
-    def score(value):
-        return type(value) in (float, int) and 0 <= value <= 1
-
-    results = row.get("analyzer_results")
-    return (
-        all(
-            isinstance(row.get(k), str) and row[k].strip()
-            for k in ("grade", "completeness_tier")
-        )
-        and all(score(row.get(k)) for k in ("overall_score", "interest_score"))
-        and all(isinstance(row.get(k), list) for k in ("badges", "flags"))
-        and isinstance(results, list)
-        and bool(results)
-        and all(
-            isinstance(r, dict)
-            and isinstance(r.get("dimension"), str)
-            and r["dimension"].strip()
-            and score(r.get("score"))
-            and type(r.get("max_score")) in (float, int)
-            and r["max_score"] > 0
-            and isinstance(r.get("findings"), list)
-            for r in results
-        )
-    )
-
-
 def _run_targeted_audit(
     args,
     client: GitHubClient,
@@ -1818,6 +1789,9 @@ def _run_targeted_audit(
     existing_audits = (
         existing_report_data.get("audits", []) if existing_report_data else []
     )
+    if selected_scope and incremental_refresh:
+        # A targeted merge cannot attest to the scoring context of retained rows.
+        existing_audits = []
     if existing_report_path:
         print_info(
             f"Merging into {existing_report_path.name} ({len(existing_audits)} existing repos)"
@@ -1963,41 +1937,22 @@ def _run_incremental_audit(
         all_repos, skip_forks=args.skip_forks, skip_archived=args.skip_archived
     )
 
-    # A report and its fingerprint file can come from different runs.
-    retained = None
-    if _private_notion_run(args):
-        from github_repo_auditor.inventory_metadata import _timestamp
-
-        if not _timestamp(existing_report_data.get("generated_at")):
-            raise ValueError("Private incremental export needs a dated baseline.")
-        retained = {}
-        old_languages = Counter()
-        for row in existing_report_data["audits"]:
-            meta = row["metadata"]
-            key = meta["name"]
-            if key in retained:
-                raise ValueError("Ambiguous private incremental baseline.")
-            old_languages[meta.get("language")] += 1
-            retained[key] = (
-                json.dumps(meta, sort_keys=True) if _reusable_event_audit(row) else None
-            )
-        if old_languages != Counter(repo.language for repo in repos):
-            # Novelty depends on the entire filtered cohort.
-            retained.clear()
+    # Private incremental exports need a fresh score for every filtered repo.
+    # Fingerprints do not bind scoring policy or the original novelty cohort.
+    private_refresh = bool(_export_scope(args, repos, errors))
 
     # Compare current pushed_at timestamps against stored fingerprints
     changed: list[str] = []
     new: list[str] = []
     for repo in repos:
+        if private_refresh:
+            changed.append(repo.name)
+            continue
         prev = fingerprints.get(repo.name)
         curr_pushed = repo.pushed_at.isoformat() if repo.pushed_at else None
         if prev is None:
             # Repo not seen before — add to audit queue
             new.append(repo.name)
-        elif retained is not None and retained.get(repo.name) != json.dumps(
-            repo.to_dict(), sort_keys=True
-        ):
-            changed.append(repo.name)
         elif prev.get("pushed_at") != curr_pushed:
             # pushed_at changed — new commits since last run
             changed.append(repo.name)
@@ -2010,18 +1965,6 @@ def _run_incremental_audit(
     )
 
     if not needs_audit:
-        if _private_notion_run(args):
-            context = build_baseline_context_from_args(
-                args,
-                scoring_profile=scoring_profile_name,
-                portfolio_baseline_size=len(repos),
-            )
-            if not _ensure_partial_run_baseline_compatible(
-                existing_report_data, context
-            ):
-                raise ValueError(
-                    "Private incremental export requires a compatible baseline."
-                )
         effective_watch_plan = watch_plan or argparse.Namespace(
             mode="incremental",
             reason="manual-incremental-run",
