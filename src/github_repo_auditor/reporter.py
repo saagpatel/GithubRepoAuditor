@@ -128,11 +128,13 @@ def _write_text_atomic(path: Path, text: str) -> None:
             raise OSError(f"{target} is not a regular file")
         os.close(os.open(target, os.O_WRONLY))  # refuses a read-only report
     temporary = target.with_name(f".report-{secrets.token_hex(8)}.tmp")
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if existing else 0o666
-    )
+    if existing is None:
+        staged_file = open(temporary, "x")  # the ordinary umask mode, as before
+    else:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        staged_file = os.fdopen(descriptor, "w")
     try:
-        with os.fdopen(descriptor, "w") as handle:
+        with staged_file as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
