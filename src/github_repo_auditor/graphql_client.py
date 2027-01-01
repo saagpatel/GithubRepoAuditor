@@ -44,9 +44,59 @@ query($login: String!, $cursor: String) {
 """
 
 
-STRICT_REPOS_QUERY = REPOS_QUERY.replace(
-    "  user(login:", "  viewer { login }\n  user(login:"
-).replace("      pageInfo", "      totalCount\n      pageInfo")
+# Keep the public query unchanged. A strict export may not use a top-ten sample.
+STRICT_REPOS_QUERY = (
+    REPOS_QUERY.replace("  user(login:", "  viewer { login }\n  user(login:")
+    .replace("      pageInfo", "      totalCount\n      pageInfo")
+    .replace("languages(first: 10,", "languages(first: 100,")
+    .replace(
+        "          edges",
+        "          totalCount pageInfo { hasNextPage }\n          edges",
+    )
+    .replace(
+        "repositoryTopics(first: 10) {",
+        "repositoryTopics(first: 100) { totalCount pageInfo { hasNextPage }",
+    )
+)
+
+
+def _complete_items(connection: object, key: str) -> list:
+    if isinstance(connection, dict):
+        items = connection.get(key)
+        count = connection.get("totalCount")
+        page = connection.get("pageInfo")
+        if (
+            isinstance(items, list)
+            and type(count) is int
+            and count == len(items) <= 100
+            and isinstance(page, dict)
+            and page.get("hasNextPage") is False
+        ):
+            return items
+    raise ValueError("Incomplete GraphQL repository connection.")
+
+
+def _validate_breakdowns(node: dict) -> None:
+    for field, key, nested in (
+        ("languages", "edges", "node"),
+        ("repositoryTopics", "nodes", "topic"),
+    ):
+        names = set()
+        for item in _complete_items(node.get(field), key):
+            entry = item.get(nested) if isinstance(item, dict) else None
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or name != name.strip()
+                or name.casefold() in names
+            ):
+                raise ValueError("Invalid GraphQL breakdown identity.")
+            names.add(name.casefold())
+            if field == "languages" and (
+                type(item.get("size")) is not int or item["size"] < 0
+            ):
+                raise ValueError("Invalid GraphQL language size.")
 
 
 def bulk_fetch_repos(
@@ -87,6 +137,7 @@ def bulk_fetch_repos(
                 "variables": variables,
             },
             timeout=30,
+            **({"allow_redirects": False} if require_complete else {}),
         )
         response.raise_for_status()
         if require_complete and response.status_code != 200:
@@ -140,6 +191,7 @@ def bulk_fetch_repos(
                     or name.lower() in identities
                 ):
                     raise ValueError("Incomplete GraphQL repository identity.")
+                _validate_breakdowns(node)
                 identities.add(name.lower())
             if (
                 len(identities) > count

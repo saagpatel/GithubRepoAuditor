@@ -11,6 +11,12 @@ def _page(name, more, cursor):
     node = {
         "name": name,
         "nameWithOwner": f"sample/{name}",
+        "languages": {"totalCount": 0, "pageInfo": {"hasNextPage": False}, "edges": []},
+        "repositoryTopics": {
+            "totalCount": 0,
+            "pageInfo": {"hasNextPage": False},
+            "nodes": [],
+        },
         "isPrivate": True,
         "isFork": False,
         "isArchived": False,
@@ -244,7 +250,9 @@ def test_strict_flags(monkeypatch, flag, value):
         graphql_client.bulk_fetch_repos("sample", "fixture", require_complete=True)
 
 
-@pytest.mark.parametrize("kind", ["http", "partial", "invalid", "empty", "valid"])
+@pytest.mark.parametrize(
+    "kind", ["http", "redirect", "partial", "invalid", "empty", "valid"]
+)
 def test_strict_languages(monkeypatch, kind):
     import requests
 
@@ -254,7 +262,9 @@ def test_strict_languages(monkeypatch, kind):
     payload = {"empty": {}, "invalid": {"Python": False}}.get(kind, {"Python": 42})
     request = Mock(
         return_value=Mock(
-            status_code=206 if kind == "partial" else 200, json=lambda: payload
+            status_code=206 if kind == "partial" else 200,
+            history=[Mock(status_code=301)] if kind == "redirect" else [],
+            json=lambda: payload,
         )
     )
     if kind == "http":
@@ -269,6 +279,61 @@ def test_strict_languages(monkeypatch, kind):
         with pytest.raises(ValueError, match="Incomplete private owner metadata"):
             client.get_repo_metadata("sample", fresh_owner_inventory=True)
     request.assert_called_once()
+    assert request.call_args.kwargs["allow_redirects"] is False
     if kind == "http":
         monkeypatch.setattr(client, "_fetch_json", Mock(side_effect=requests.HTTPError))
         assert client.get_languages("sample", "widget") == {}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "short",
+        "more",
+        "negative",
+        "string",
+        "bool",
+        "blank",
+        "duplicate",
+        "bad_edge",
+        "topic",
+        None,
+    ],
+)
+def test_language_inventory(monkeypatch, fault):
+    page = _page("widget", False, None)
+    repos = page["data"]["user"]["repositories"]
+    repos["totalCount"] = 1
+    node = repos["nodes"][0]
+    languages = node["languages"]
+    edges = [{"node": {"name": f"language{i}"}, "size": i} for i in range(11)]
+    languages.update(totalCount=11, edges=edges)
+    if fault == "missing":
+        del node["languages"]
+    if fault == "short":
+        edges.pop()
+    if fault == "more":
+        languages["pageInfo"]["hasNextPage"] = True
+    if fault in ("negative", "string", "bool"):
+        edges[0]["size"] = {"negative": -1, "string": "0", "bool": True}[fault]
+    if fault in ("blank", "duplicate"):
+        edges[0]["node"]["name"] = " " if fault == "blank" else "language1"
+    if fault == "bad_edge":
+        edges[0] = None
+    if fault == "topic":
+        node["repositoryTopics"]["pageInfo"]["hasNextPage"] = True
+    post = Mock(return_value=Mock(status_code=200, json=lambda: page))
+    monkeypatch.setattr(graphql_client.requests.Session, "post", post)
+    if fault:
+        with pytest.raises(ValueError):
+            graphql_client.bulk_fetch_repos("sample", "fixture", require_complete=True)
+    else:
+        rows = graphql_client.bulk_fetch_repos(
+            "sample", "fixture", require_complete=True
+        )
+        assert rows[0]["_languages"] == {f"language{i}": i for i in range(11)}
+    query = post.call_args.kwargs["json"]["query"]
+    assert "languages(first: 100," in query
+    assert query.count("totalCount pageInfo { hasNextPage }") == 2
+    assert "languages(first: 10," in graphql_client.REPOS_QUERY

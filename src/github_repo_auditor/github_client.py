@@ -95,9 +95,13 @@ class GitHubClient:
             )
             time.sleep(sleep_seconds)
 
-    def _request(self, url: str, params: dict | None = None) -> requests.Response:
+    def _request(
+        self, url: str, params: dict | None = None, *, allow_redirects: bool = True
+    ) -> requests.Response:
         """Make an authenticated request with rate-limit awareness."""
-        response = self.session.get(url, params=params, timeout=30)
+        response = self.session.get(
+            url, params=params, timeout=30, allow_redirects=allow_redirects
+        )
         self._check_rate_limit(response)
         response.raise_for_status()
         return response
@@ -131,7 +135,9 @@ class GitHubClient:
         seen = set()
         probing = False
         while True:
-            response = self._request(url, {**params, "page": str(page)})
+            response = self._request(
+                url, {**params, "page": str(page)}, allow_redirects=False
+            )
             rows = response.json()
             if (
                 response.status_code != 200
@@ -1549,11 +1555,13 @@ class GitHubClient:
                 owner = repo_data["owner"]["login"]
                 if fresh_owner_inventory:
                     response = self._request(
-                        f"{API_BASE}/repos/{owner}/{repo_name}/languages"
+                        f"{API_BASE}/repos/{owner}/{repo_name}/languages",
+                        allow_redirects=False,
                     )
                     languages = response.json()
                     if (
                         response.status_code != 200
+                        or response.history
                         or not isinstance(languages, dict)
                         or any(
                             not isinstance(key, str)
