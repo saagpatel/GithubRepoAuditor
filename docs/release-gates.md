@@ -154,6 +154,8 @@ All three must pass before tagging:
 
 - The GitHub Actions `release.yml` workflow runs these same steps on every PEP 440-compatible `v*` tag
   and uploads all three artifacts to the GitHub Release.
+- The run names the `release` environment, so the repository's settings for that environment decide who
+  must approve it before it builds.
 - Use tags like `v0.1.0` or `v0.1.1`. Avoid suffix tags such as
   `v0.1.0-public-baseline`; package version derivation comes from `setuptools-scm`
   and non-PEP 440 tag suffixes can break the release build.
