@@ -171,8 +171,19 @@ def test_concurrent_export_does_not_redirect_sync(private, monkeypatch, tmp_path
     monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
     with pytest.raises(private_identity.IdentityError):
         notion_sync.sync_notion_events(previous["events_path"])
+    for plan in (None, first):
+        with pytest.raises(private_identity.IdentityError):
+            notion_sync.sync_notion_events(
+                previous["events_path"],
+                selection=plan,
+                event_payload=later["event_payload"],
+            )
+    create.assert_not_called()
+    update.assert_not_called()
     result = notion_sync.sync_notion_events(
-        previous["events_path"], event_payload=previous["event_payload"]
+        previous["events_path"],
+        selection=first,
+        event_payload=previous["event_payload"],
     )
     assert result["created"] == 1
     assert create.call_args.args[0]["localProjectId"] == PAGE
@@ -210,3 +221,55 @@ def test_combined_apply_checks_history_before_github(private, monkeypatch, tmp_p
         )
     github.assert_not_called()
     notion.assert_not_called()
+
+
+def test_campaign_summary_round_trip(private, tmp_path, monkeypatch, sample_metadata):
+    from github_repo_auditor import warehouse
+    from github_repo_auditor.models import AuditReport, RepoAudit
+
+    selection = notion_export.select_export([ROW], SCOPE, targeted=True, campaign=True)
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync,
+        "_load_notion_config",
+        lambda _: {
+            "campaign_runs_db_id": "summary",
+            "action_requests_db_id": "actions",
+        },
+    )
+    request = Mock(return_value=Mock(status_code=200, json=lambda: {"url": "fixture"}))
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    monkeypatch.setattr(
+        notion_sync, "_query_page_by_rich_text_id", Mock(side_effect=AssertionError)
+    )
+    results, _, _ = notion_sync.sync_campaign_actions(
+        [], {}, apply=True, selection=selection
+    )
+    assert results[0]["target"] == "notion-campaign"
+    report = AuditReport.from_audits(
+        "sample",
+        [
+            RepoAudit(
+                metadata=sample_metadata,
+                analyzer_results=[],
+                overall_score=0.7,
+                completeness_tier="functional",
+            )
+        ],
+        [],
+        1,
+    )
+    report.campaign_summary = {"campaign_type": "audit"}
+    report.writeback_results = {"results": results}
+    warehouse.write_warehouse_snapshot(report, tmp_path)
+    state = warehouse.load_latest_campaign_state(tmp_path, "audit")
+    assert len(state["actions"]) == 1
+    again, _, _ = notion_sync.sync_campaign_actions(
+        [], {}, apply=True, selection=selection, previous_state=state
+    )
+    assert again == results
+    assert request.call_count == 2
+    old = next(iter(state["actions"].values()))
+    old["snapshots"]["notion-action"] = {}
+    with pytest.raises(private_identity.IdentityError):
+        selection.campaign_state([], state)

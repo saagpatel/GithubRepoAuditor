@@ -198,6 +198,7 @@ def sync_notion_events(
     config_dir: Path = Path("config"),
     *,
     event_payload: str | None = None,
+    selection=None,
 ) -> dict:
     """Push audit events. Errors count failed creates and failed project updates.
 
@@ -207,10 +208,11 @@ def sync_notion_events(
     from github_repo_auditor.notion_export import private_export_requested
     from github_repo_auditor.private_identity import IdentityError
 
-    if event_payload is None and private_export_requested():
-        raise IdentityError(
-            "Private event sync requires the validated in-memory export."
-        )
+    events = None
+    if selection is not None or event_payload is not None or private_export_requested():
+        if selection is None or event_payload is None:
+            raise IdentityError("Private sync requires a checked event batch.")
+        events = selection.checked_events(event_payload)
 
     token = get_notion_token()
     if not token:
@@ -228,16 +230,13 @@ def sync_notion_events(
         print("  events_database_id not set in notion-config.json", file=sys.stderr)
         return {"skipped": True, "reason": "no events_database_id"}
 
-    # Load events
-    try:
-        data = json.loads(
-            event_payload if event_payload is not None else events_path.read_text()
-        )
-    except (json.JSONDecodeError, OSError) as exc:
-        print(f"  Failed to read events file: {exc}", file=sys.stderr)
-        return {"skipped": True, "reason": str(exc)}
+    if events is None:
+        try:
+            events = json.loads(events_path.read_text()).get("events", [])
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"  Failed to read events file: {exc}", file=sys.stderr)
+            return {"skipped": True, "reason": str(exc)}
 
-    events = data.get("events", [])
     if not events:
         print("  No events to sync.", file=sys.stderr)
         return {"created": 0, "deduped": 0, "updated_projects": 0, "errors": 0}
@@ -360,7 +359,7 @@ def sync_campaign_actions(
     if selection is None and private_export_requested():
         raise IdentityError("Private campaign requires independent audit coverage.")
     if selection is not None:
-        selection.verify_campaign(actions, previous_state)
+        previous_state = selection.campaign_state(actions, previous_state)
 
     token = get_notion_token()
     if not token:

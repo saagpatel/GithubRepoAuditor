@@ -448,11 +448,18 @@ def _run_watch_mode(args, config_inspection) -> None:
 def _fetch_repo_metadata(
     args, client: GitHubClient
 ) -> tuple[list[RepoMetadata], list[dict]]:
+    private = _private_notion_run(args)
+    if private:
+        login = client.get_authenticated_user()
+        if not login or login.casefold() != args.username.casefold():
+            raise ValueError("Private export needs an authenticated owner inventory.")
     if args.graphql and args.token:
         from github_repo_auditor.graphql_client import bulk_fetch_repos
 
         print_info("Using GraphQL bulk fetch...")
-        raw_repos = bulk_fetch_repos(args.username, args.token)
+        raw_repos = bulk_fetch_repos(
+            args.username, args.token, require_complete=private
+        )
         all_repos: list[RepoMetadata] = []
         errors: list[dict] = []
         for repo_data in raw_repos:
@@ -468,6 +475,8 @@ def _fetch_repo_metadata(
         print_info(f"GraphQL: {len(all_repos)} repos fetched")
         return all_repos, errors
 
+    if private:
+        return client.get_repo_metadata(args.username, fresh_owner_inventory=True)
     return client.get_repo_metadata(args.username)
 
 
@@ -1015,7 +1024,7 @@ def _apply_ops_writeback(
     )
     if selection is not None and _notion_campaign(args):
         # Validate historical closures before either provider in a combined apply.
-        selection.verify_campaign(actions, previous_state)
+        previous_state = selection.campaign_state(actions, previous_state)
     campaign_summary["sync_mode"] = args.campaign_sync_mode
     report.campaign_summary = campaign_summary
     report.writeback_preview = build_writeback_preview(
@@ -1332,6 +1341,7 @@ def _write_report_outputs(
                 result = sync_notion_events(
                     notion_result["events_path"],
                     Path("config"),
+                    selection=selection,
                     event_payload=notion_result["event_payload"] if selection else None,
                 )
                 if _notion_events_complete(result, notion_result["event_count"]):

@@ -190,10 +190,23 @@ class ExportSelection:
 
     campaign: bool
 
-    def verify_campaign(self, actions: list[dict], previous_state: dict | None) -> None:
+    def campaign_state(self, actions: list[dict], previous_state: dict | None) -> dict:
+        """Only repository actions can participate in stale-action closure."""
         allowed = set(self.identities)
         full_names = {full.casefold() for _, full in allowed}
-        history = (previous_state or {}).get("actions", {})
+        history = {}
+        for key, old in (previous_state or {}).get("actions", {}).items():
+            snapshots = old.get("snapshots", {})
+            if (
+                key.startswith("unattributed::notion-campaign:")
+                and not old.get("repo_full_name")
+                and set(snapshots) == {"notion-campaign"}
+                and snapshots["notion-campaign"]["details"].get("target")
+                == "notion-campaign"
+                and not old.get("external_refs")
+            ):
+                continue
+            history[key] = old
         if (
             not self.campaign
             or any(
@@ -207,6 +220,19 @@ class ExportSelection:
             )
         ):
             raise IdentityError("Private campaign exceeds the checked audit scope.")
+
+        return {**(previous_state or {}), "actions": history}
+
+    def checked_events(self, payload: str) -> list[dict]:
+        events = json.loads(payload)["events"]
+        if not isinstance(events, list) or len(events) != len(self.bindings):
+            raise IdentityError("Incomplete private event batch.")
+        for event, (name, page) in zip(events, self.bindings, strict=True):
+            if event["localProjectId"] != page or event["eventKey"] != _build_event_key(
+                name, event["occurredAt"], event["status"]
+            ):
+                raise IdentityError("Event does not match its approved destination.")
+        return events
 
     def project_map(self) -> dict[str, dict]:
         return {name: {"localProjectId": page} for name, page in self.bindings}
