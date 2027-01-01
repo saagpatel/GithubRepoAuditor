@@ -17,7 +17,7 @@ def once(pairs: list[tuple[str, object]]) -> dict:
     """A JSON object whose keys all differ. Of two equal keys one would be lost without a word."""
     found = dict(pairs)
     if len(found) < len(pairs):
-        raise ValueError(f"a key is there twice, among {', '.join(k for k, _ in pairs)[:80]}")
+        raise ValueError(f"a key is there twice, among {ascii([k for k, _ in pairs])[:80]}")
     return found
 
 
@@ -63,7 +63,12 @@ def command_names(value, what: str) -> list[str]:
     return found
 
 
+_TIME = re.compile(r"\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?)?", re.ASCII)
+
+
 def moment(value: str) -> _dt.datetime:
+    if not _TIME.fullmatch(value):  # Python alone also reads 2026-01-01X02:33
+        raise Odd(f"{value!r} is no date")
     try:
         when = _dt.datetime.fromisoformat(value)
     except ValueError as exc:

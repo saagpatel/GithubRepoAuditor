@@ -14,10 +14,15 @@ class ValueTests(ToolTestCase):
             with self.assertRaisesRegex(answers.Odd, "https://a.invalid did not send JSON that can be read"):
                 answers.read_json(lambda _, body=body: body, "https://a.invalid")
 
+    def test_an_error_shows_no_control_characters(self):
+        with self.assertRaises(answers.Odd) as caught:
+            answers.read_json(lambda _: b'{"\\u001b[31m\\n\\ud800": 1, "\\u001b[31m\\n\\ud800": 2}', "https://a.invalid")
+        self.assertTrue(str(caught.exception).isprintable() and str(caught.exception).isascii())
+
     def test_dates(self):
         for value in ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.123Z", "2026-01-01T00:00:00+02:00", "2026-01-01"):
             self.assertEqual(answers.date(value), value)
-        for value in ("2026-01-01Z", "2026-01-01T00:00:00ZZ", "2026-13-01T00:00:00Z", "soon", "2999-01-01"):
+        for value in ("2026-01-01Z", "2026-01-01T00:00:00ZZ", "2026-13-01T00:00:00Z", "soon", "2999-01-01", "2026-01-01X02:33:00Z", "2026-01-01+02:00", "20260101", "2026-W01-1", "2026-01-01T00:00", "\u0662026-01-01"):
             self.assertRaises(answers.Odd, answers.date, value)
 
     def test_numbers_that_are_not_json(self):
