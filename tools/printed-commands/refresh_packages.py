@@ -96,7 +96,7 @@ def http_bytes(url: str) -> bytes:
 
 def http_json(url: str):
     try:
-        return json.loads(http_bytes(url))
+        return json.loads(http_bytes(url), object_pairs_hook=once)
     except ValueError as exc:
         raise Odd(f"{url} did not send JSON: {exc}") from exc
 
@@ -139,7 +139,7 @@ def remote_tags(repo: str) -> list[str]:
 
 def read_manifest(repo: str, branch: str, path: str) -> dict:
     data = http_bytes(f"https://raw.githubusercontent.com/{repo}/{urllib.parse.quote(branch)}/{path}").decode("utf-8")
-    return json.loads(data) if path.endswith(".json") else tomllib.loads(data)
+    return json.loads(data, object_pairs_hook=once) if path.endswith(".json") else tomllib.loads(data)
 
 
 # ---------------------------------------------------------------- checking values
@@ -230,6 +230,8 @@ def pypi_license(info: dict) -> str | None:
 
 _ARCHIVE = r"\.(?:tar\.(?:gz|bz2|xz|Z)|tgz|zip)"
 _FILE_NAMES = {  # NAME-VERSION, and what each kind of file puts after it
+    "bdist_wheel": re.compile(r"([^-]+)-([^-]+)(?:-\d[^-]*)?(?:-[\w.]+){3}\.whl"),
+    "bdist_egg": re.compile(r"([^-]+)-([^-]+)(?:-py\d[\d.]*(?:-[\w.-]+)?)?\.egg"),
     "sdist": re.compile(rf"(.+?){_ARCHIVE}"),
     "bdist_dumb": re.compile(rf"(.+?)\.(?:linux|macosx|win|freebsd|cygwin|darwin)[\w.-]*?{_ARCHIVE}"),
     "bdist_wininst": re.compile(r"(.+?)\.win(?:32|-\w+)(?:-py[\d.]+)?\.exe"),
@@ -243,13 +245,13 @@ def check_file(f: dict, name: str, version: str) -> None:
     filename, kind = need(f, "filename", str, "PyPI"), need(f, "packagetype", str, "PyPI")
     if (kind == "bdist_wheel") != filename.endswith(".whl"):
         raise Odd(f"PyPI calls {filename!r} a {kind}")
-    if kind in ("bdist_wheel", "bdist_egg"):
-        first, _, rest = filename.partition("-")
-        pairs = [(first, rest.removesuffix(".egg").split("-")[0])]
+    m = _FILE_NAMES[kind].fullmatch(filename) if kind in _FILE_NAMES else None
+    if m is None:
+        pairs = []
+    elif kind in ("bdist_wheel", "bdist_egg"):
+        pairs = [(m.group(1), m.group(2))]
     else:  # either part may hold a dash: my-tool-1.0-beta1.tar.gz
-        m = _FILE_NAMES[kind].fullmatch(filename) if kind in _FILE_NAMES else None
-        stem = m.group(1) if m else ""
-        pairs = [(stem[: m.start()], stem[m.end() :]) for m in re.finditer("-", stem)]
+        pairs = [(m.group(1)[: dash.start()], m.group(1)[dash.end() :]) for dash in re.finditer("-", m.group(1))]
     if not any(normalize_name("pypi", a) == normalize_name("pypi", name) and same("pypi", b, version) for a, b in pairs):
         raise Odd(f"PyPI lists {filename!r} under {name} {version}")
 
@@ -285,7 +287,7 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
         about = email.parser.Parser().parsestr(archive.read(f"{infos[0]}/METADATA").decode("utf-8"))
         own_extras = {normalize_name("pypi", e) for e in about.get_all("Provides-Extra", [])}
         own_license = pypi_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
-        agrees = normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
+        agrees = len(about.get_all("Name", [])) == len(about.get_all("Version", [])) == 1 and normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
         agrees = agrees and (extras is None or own_extras == {normalize_name("pypi", e) for e in extras})
         if not agrees or (own_license and license_name and own_license != license_name):
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
@@ -397,6 +399,8 @@ def refresh_npm(row: dict) -> dict:
             raise Odd(f"npm's record of {v} does not name {row['name']} {v}")
     version = need(published, live, dict, "npm")
     maintainers = sorted({need(m, "name", str, "npm") for m in need(data, "maintainers", list, "npm")})
+    if not all(re.fullmatch(r"[\w.~-]+", m, re.ASCII) for m in maintainers):  # the table is public: account names, and no mail addresses
+        raise Odd("npm sent a maintainer that is not an account name")
     return {
         "live_version": live,
         "license": npm_license(version),
@@ -517,7 +521,7 @@ def refresh_row(row: dict) -> dict:
 
 
 def once(pairs: list[tuple[str, object]]) -> dict:
-    """A JSON object whose keys all differ. Of two equal keys one would be lost when the table is written."""
+    """A JSON object whose keys all differ. Of two equal keys one would be lost without a word."""
     found = dict(pairs)
     if len(found) < len(pairs):
         raise ValueError(f"a key is there twice, among {', '.join(k for k, _ in pairs)[:80]}")

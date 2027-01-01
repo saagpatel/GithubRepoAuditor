@@ -159,7 +159,7 @@ class GoodAnswerTests(ToolTestCase):
         world, path = World("pypi"), table(PYPI)
         for version, kind, name in (
             ("0.5-1", "sdist", "demo-0.5-1.tar.gz"), ("0.5b1", "sdist", "demo-0.5-beta1.tar.gz"), ("0.5", "bdist_wininst", "demo-0.5.win32.exe"), ("0.6", "bdist_dumb", "demo-0.6.linux-x86_64.tar.gz"),
-            ("0.7", "bdist_rpm", "demo-0.7-1.noarch.rpm"), ("0.7.1", "bdist_msi", "demo-0.7.1.win-amd64-py2.7.msi"), ("0.7.2", "bdist_dumb", "demo-0.7.2.macosx-10.9-x86_64.tar.gz"), ("0.8", "bdist_egg", "demo-0.8-py2.7.egg"),
+            ("0.7", "bdist_rpm", "demo-0.7-1.noarch.rpm"), ("0.7.1", "bdist_msi", "demo-0.7.1.win-amd64-py2.7.msi"), ("0.7.2", "bdist_dumb", "demo-0.7.2.macosx-10.9-x86_64.tar.gz"), ("0.8", "bdist_egg", "demo-0.8-py2.7.egg"), ("0.8.1", "bdist_wheel", "demo-0.8.1-1b-cp39.cp310-abi3-manylinux_2_17_x86_64.whl"), ("0.8.2", "bdist_egg", "demo-0.8.2-py2.7-macosx-10.9-x86_64.egg"),
         ):
             world.pypi["releases"][version] = [{**SDIST, "packagetype": kind, "filename": name}]
         good = world.pypi["urls"], world.pypi["releases"]["1.0"]
@@ -268,7 +268,7 @@ class OddAnswerTests(ToolTestCase):
             (("versions",), (MISSING, None, [], {})), (live, (MISSING, None, {}, [])), ((*live, "name"), (*NOT_TEXT, "other")), ((*live, "version"), (*NOT_TEXT, "0.9.0")),
             ((*live, "bin"), (MISSING, None, [], False, "", 5, {}, {"../x": "a"}, {"\x1b": "a"}, {"tool": "x.js"}, *({"tool": "x.js", "other": v} for v in (None, 5, "", {})))), ((*live, "license"), (MISSING, None, 5, True, [], {}, {"type": 5}, "", [5])),
             (("versions", "0.9.0"), (MISSING, None, 5)), (("versions", "0.8.0"), ({}, {"name": "other", "version": "0.8.0"}, {"name": "demo", "version": "0.7.0"})), (("versions", "junk\0"), ({},)), (("time",), (MISSING, None, {}, [])), (("time", "1.0.0"), (*NOT_TEXT, "../../etc")),
-            (("maintainers",), (MISSING, None, [], {}, ["me"], [None], [{}], [{"name": ""}], [{"name": None}], [{"name": "\ud800"}])),
+            (("maintainers",), (MISSING, None, [], {}, ["me"], [None], [{}], [{"name": ""}], *([{"name": n}] for n in ("Demo User <demo@example.invalid>", "demo@example.invalid", "a, b", "é")), [{"name": None}], [{"name": "\ud800"}])),
         ), ("null", lambda w: setattr(w, "npm", None)))
 
     def test_an_unreadable_older_version(self):
@@ -368,11 +368,11 @@ class OddAnswerTests(ToolTestCase):
             ("pypi", "cannot be the name of one", lambda w: w.pypi["info"].update(provides_extra=["-a"])), ("pypi", "license that is not text", lambda w: w.pypi["info"].update(license=5)),
             ("pypi", "does not match the digest", lambda w: both(w, digests={"sha256": "0" * 64})), ("pypi", "names no function", lambda w: file(w, wheel("[console_scripts]\na = b\n"))),
             ("pypi", "holds other-1.0.dist-info", lambda w: file(w, wheel(info="other-1.0.dist-info"))), ("pypi", "which package it holds", lambda w: file(w, wheel(info="demo"))),
-            *(("pypi", "METADATA", lambda w, a=ABOUT.replace(*change): file(w, wheel(about=a))) for change in (("demo", "other"), ("1.0", "9"), ("Extra: b", "Extra: c"), ("Extra: b", "Extra: b\nLicense-Expression: GPL-3.0"), (ABOUT, ""))),
+            *(("pypi", "METADATA", lambda w, a=ABOUT.replace(*change): file(w, wheel(about=a))) for change in (("demo", "other"), ("1.0", "9"), ("Extra: b", "Extra: c"), ("Name: demo", "Name: demo\nName: other"), ("Version: 1.0", "Version: 1.0\nVersion: 2"), ("Extra: b", "Extra: b\nLicense-Expression: GPL-3.0"), (ABOUT, ""))),
             ("npm", "still to come", lambda w: w.npm["time"].update({"1.0.0": "2999-01-01"})), ("npm", "cannot be a command name", lambda w: w.npm["versions"]["1.0.0"].update(bin={"-x": "x"})),
             ("npm", "is not usable text", lambda w: w.npm.update(maintainers=[{"name": " me "}])), *(("pypi", "under demo 0.5", lambda w, k=kind, n=name: w.pypi["releases"].update({"0.5": [{**SDIST, "packagetype": k, "filename": n}]})) for kind, name in (
                 ("bdist_wininst", "demo-0.5.1.win32.exe"), ("bdist_dumb", "demo-0.5.1.linux-x86_64.tar.gz"), ("bdist_rpm", "demo-0.5.1-1.noarch.rpm"), ("bdist_msi", "demo-0.5.1.win-amd64-py2.7.msi"), ("bdist_egg", "demo-0.5.1-py2.7.egg"),
-                ("bdist_dmg", "demo-0.5.dmg"), ("sdist", "demo-0.5.exe"), ("other", "demo-0.5.tar.gz"),
+                ("bdist_dmg", "demo-0.5.dmg"), ("bdist_wheel", "demo-0.5-rc1.whl"), ("bdist_wheel", "demo-0.5-py3-none.whl"), ("bdist_egg", "demo-0.5-cli-1.0.tar.gz"), ("bdist_egg", "demo-0.5-rc1.egg"), ("sdist", "demo-0.5.exe"), ("other", "demo-0.5.tar.gz"),
             )),
             ("pypi", "is not kept where", lambda w: both(w, url="https://evil.invalid/demo.whl")), ("pypi", "two different file lists", lambda w: w.pypi["urls"][0].update(url=refresh.FILES + "other.whl")),
             ("pypi", "under demo 0.5", lambda w: w.pypi["releases"].update({"0.5": [{**SDIST, "packagetype": "bdist_dumb", "filename": "demo-0.51.linux.zip"}]})),
@@ -402,6 +402,18 @@ class OddAnswerTests(ToolTestCase):
         self.assertEqual(world.run(path)[0], 0)
         self.assertEqual(rows(path)[0]["commands"], ["tool"])
         self.assertTrue(rows(path)[0]["license"].startswith("Apache Software, MIT (from"))
+
+    def test_two_equal_keys_in_an_answer(self):
+        self.assertEqual(json.loads('{"name": "other", "name": "demo"}'), {"name": "demo"})  # what json does on its own
+        for store, bend in (
+            ("npm", lambda w: w.manifest.update({"package.json": '{"name": "other", "name": "demo", "version": "1.1.0"}'})), ("npm", lambda w: setattr(w, "npm", json.dumps(w.npm).replace('{"name": "demo"', '{"name": "x", "name": "demo"', 1).encode())),
+            ("pypi", lambda w: setattr(w, "pypi", json.dumps(w.pypi).replace('"version"', '"version": "9", "version"', 1).encode())),
+        ):
+            world, path = World(store), table(PYPI if store == "pypi" else NPM)
+            bend(world)
+            code, said = world.run(path)
+            self.assertEqual(code, 1)
+            self.assertIn("a key is there twice", said)
 
     def test_a_redirect_stays_on_its_host(self):
         handler, request = refresh._SameHost(), refresh.urllib.request.Request("https://pypi.org/pypi/A/json")
