@@ -24,6 +24,9 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
+
+from github_repo_auditor.private_identity import IdentityError
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
@@ -324,7 +327,7 @@ def _read_notion_projects(
         if not isinstance(project, dict):
             continue
         title = project.get("title")
-        if not title:
+        if not isinstance(title, str) or not title.strip():
             continue
         page_id = project.get("page_id") if verified is not None else None
         page_id = (
@@ -437,6 +440,20 @@ class _Entry:
         if self.note:
             out["note"] = self.note
         return out
+
+
+def _page_identity(value, *, strict):
+    """Canonicalize supported Notion UUIDs without coercing malformed input."""
+    if not isinstance(value, str) or not value.strip():
+        raise IdentityError("Invalid page identifier.")
+    value = value.strip()
+    if re.fullmatch(
+        r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value
+    ):
+        return str(UUID(value))
+    if strict:
+        raise IdentityError("Invalid verified page identifier.")
+    return value
 
 
 def build_project_registry(
@@ -558,12 +575,24 @@ def build_project_registry(
     # The verified live snapshot is the only source of a row's page id. The
     # hand-maintained static map that used to fill the gaps now serves only
     # notion_export's repo-name keyspace and is not read here.
+    page_owners = {}
     for title, page_id in _read_notion_projects(notion_snapshot_path, now=generated_at):
         entry = resolve_entry(title, refuse_ambiguous=True)
         if entry is not None:
-            entry.notion_local_title = title
             if page_id:
-                entry.notion_local_page_id = page_id
+                page_id = _page_identity(page_id, strict=False)
+                if (
+                    entry.notion_local_page_id not in (None, page_id)
+                    or page_owners.setdefault(page_id, entry) is not entry
+                ):
+                    raise IdentityError("Conflicting verified page bindings.")
+                if not entry.notion_local_page_id or title < entry.notion_local_title:
+                    entry.notion_local_title, entry.notion_local_page_id = (
+                        title,
+                        page_id,
+                    )
+            elif not entry.notion_local_page_id:
+                entry.notion_local_title = min(entry.notion_local_title or title, title)
             entry.add_alias(f"notion:{title}")
         elif normalize(title) in collision_norms:
             notion_ambiguous.append(
@@ -597,8 +626,16 @@ def build_project_registry(
             notion_orphans.append(title)
 
     for project_name, page_id in (scoring_pageids or {}).items():
-        entry = resolve_entry(project_name)
+        entry = resolve_entry(project_name, refuse_ambiguous=True)
         if entry is not None:
+            page_id = _page_identity(page_id, strict=False)
+            if page_owners.setdefault(
+                page_id, entry
+            ) is not entry or entry.notion_scoring_page_id not in (
+                None,
+                page_id,
+            ):
+                raise IdentityError("Conflicting scoring bindings.")
             entry.notion_scoring_page_id = page_id
 
     memory_orphans: list[dict] = []
@@ -722,12 +759,13 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
     """Read Project Name -> page_id from the Notion Project Portfolio DB.
 
     Uses the auditor's Notion client; paginates the data source. Returns an
-    empty dict on any failure so registry generation never hard-depends on it.
+    empty dict on transport failure. Conflicting identities abort publication.
     """
     from github_repo_auditor.notion_client import query_notion_collection
 
-    result: dict[str, str] = {}
+    rows = []
     cursor: str | None = None
+    seen_cursors = set()
     try:
         while True:
             body = {"page_size": 100}
@@ -735,21 +773,57 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 body["start_cursor"] = cursor
             response = query_notion_collection(data_source_id, token, body=body)
             if response is None or response.status_code != 200:
-                break
+                return {}
             payload = response.json()
-            for page in payload.get("results", []):
-                title_prop = page.get("properties", {}).get("Project Name", {})
-                segments = (
-                    title_prop.get("title", []) if isinstance(title_prop, dict) else []
-                )
+            if not isinstance(payload.get("results"), list) or not isinstance(
+                payload.get("has_more"), bool
+            ):
+                return {}
+            if "request_status" in payload:
+                request_status = payload["request_status"]
+                if (
+                    not isinstance(request_status, dict)
+                    or request_status.get("type") != "complete"
+                ):
+                    return {}
+            for page in payload["results"]:
+                if (
+                    not isinstance(page, dict)
+                    or not isinstance(page.get("id"), str)
+                    or not page["id"].strip()
+                ):
+                    return {}
+                title_prop = page.get("properties", {}).get("Project Name")
+                if not isinstance(title_prop, dict) or not isinstance(
+                    title_prop.get("title"), list
+                ):
+                    return {}
+                segments = title_prop["title"]
+                if not all(isinstance(seg.get("plain_text"), str) for seg in segments):
+                    return {}
                 name = "".join(seg.get("plain_text", "") for seg in segments).strip()
-                if name and page.get("id"):
-                    result[name] = page["id"]
-            if not payload.get("has_more"):
+                if name:
+                    page_id = _page_identity(page["id"], strict=False)
+                    rows.append((name, page_id))
+            if not payload["has_more"]:
+                if payload.get("next_cursor") is not None:
+                    return {}
                 break
             cursor = payload.get("next_cursor")
-            if not cursor:
-                break
+            if (
+                not isinstance(cursor, str)
+                or not cursor.strip()
+                or cursor in seen_cursors
+            ):
+                return {}
+            seen_cursors.add(cursor)
+    except IdentityError:
+        raise
     except Exception:
-        return result
+        return {}
+    # Only complete, structurally valid collections establish ownership.
+    result: dict[str, str] = {}
+    for name, page_id in rows:
+        if result.setdefault(name, page_id) != page_id:
+            raise IdentityError("Conflicting scoring page IDs.")
     return result
