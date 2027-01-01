@@ -5,7 +5,7 @@ import json
 import time
 
 from support import ToolTestCase
-from commands import find_commands
+from commands import unit_commands
 from units import TRIGGER_RE, extract_units
 
 PIN = "checkseal==0.0.9"
@@ -15,7 +15,7 @@ def read(path: str, text: str):
     """Every command of the file as the checker meets it, the first quick test included."""
     if not TRIGGER_RE.search(text):
         return []
-    return [c for u in extract_units(path, text) for c in find_commands(u.line, u.text, u.floor)]
+    return [c for u in extract_units(path, text) for c in unit_commands(u)]
 
 
 class ShapeTests(ToolTestCase):
@@ -33,7 +33,103 @@ class ShapeTests(ToolTestCase):
         self.assert_pin("a.json", json.dumps({"m": f"Install:\nuvx {PIN}"}))
         self.assert_pin("a.jsonl", json.dumps({"m": f"Install:\nuvx {PIN}"}) + "\n")
         self.assert_pin("a.py", f'print("Install:\\nuvx {PIN}")')
+        for tool in ("npm", "bun"):
+            self.assertEqual([s.name for c in read("a.json", json.dumps({"m": f"Install:\n{tool} install foo@1"})) for s in c.specs], ["foo"])
         self.assert_pin("a.sh", f"printf 'Install:\\nuvx {PIN}\\n'")
+
+    def test_marks_named_in_backticks_change_nothing(self):
+        self.assert_pin("a.md", f"Mark it with `<!--`.\n\n```\nuvx {PIN}\n```\n", 4)
+        self.assert_sure("a.md", "Shown in a `<pre>` block.\n\nmcp-audit checks every config file.", 1)
+        self.assert_pin("a.md", f"`a` <!-- `b` uvx {PIN} --> `c`", times=0)
+        self.assert_pin("a.md", f"`uvx --from <NAME> x` or `uvx {PIN}`")
+
+    def test_a_pipe_in_a_table_cell(self):
+        (cmd,) = read("a.md", "| x | `uvx --from mcp-audits mcp-audit check --config ./a.json \\| jq .` |")
+        self.assertEqual(cmd.run_args, ["check", "--config", "./a.json"])
+
+    def test_a_quoted_package_inside_a_string(self):
+        for path, text in (
+            ("a.yml", f'run: "pip install \\"{PIN}\\""'), ("a.toml", f'run = "pip install \\"{PIN}\\""'), ("a.sh", f'bash -c "uvx --from \\"{PIN}\\" x"'),
+            ("Dockerfile", f'CMD ["sh","-c","uvx --from \\"{PIN}\\" x"]'), ("a.md", f'```sh\nbash -c "uvx --from \\"{PIN}\\" x"\n```'), ("a.sh", f'bash -c "\nuvx \\"{PIN}\\" x"'),
+            ("a.toml", f'x = "Run:\\nuvx \\"{PIN}\\""'), ("a.json", json.dumps({"m": f'bash -c "uvx \\"{PIN}\\" x"'})),
+        ):
+            self.assert_pin(path, text, 2 if "\n" in text else 1)
+        (cmd,) = read("a.sh", 'mcp-audit check --note "a \\"b\\" c" --json')
+        self.assertEqual(cmd.cli_tokens, ["check", "--note", 'a "b" c', "--json"])
+
+    def test_breaks_in_json_strings_comments_and_text(self):
+        self.assert_pin("a.json", json.dumps({"m": f"Run:\nuvx \\\n  {PIN}"}))
+        self.assert_pin("a.json", json.dumps({"m": f"```\nuvx \\\n  {PIN}\n```"}))
+        for path, mark in (("a.sh", "#"), ("a.py", "#"), ("a.ts", "//"), ("a.ts", " *"), ("Dockerfile", "#")):
+            self.assert_pin(path, f"{mark} uvx \\\n{mark}   {PIN}\n")
+        self.assert_pin("a.sh", f"# note \\\npip install {PIN}", 2)
+        self.assert_sure("a.sh", "# note \\\nmcp-audit chek", 2)
+        self.assert_pin("a.md", f"Then\\\nuvx {PIN}", 2)
+        self.assert_pin("a.md", f"    uvx \\\n      {PIN}")
+
+    def test_short_options_with_their_value(self):
+        for line in ("npx -p=foo@1 bar", "npx -pfoo@1 bar", "npx -yp foo@1 bar", "npm exec -p=foo@1 -- bar", "yarn dlx -pfoo@1 bar", "bunx -p=foo@1 bar"):
+            (cmd,) = read("a.sh", line)
+            self.assertEqual(([s.name for s in cmd.specs], cmd.run_command), (["foo"], "bar"), line)
+        self.assert_pin("a.sh", f"uvx -w{PIN} pytest")
+        self.assertEqual([s.name for c in read("a.sh", "uvx -p3.12 foo") for s in c.specs], ["foo"])
+
+    def test_flags_and_workspaces_before_the_verb(self):
+        for line, launcher in (
+            ("uv tool --quiet install foo", "uv tool install"), ("uv pip --quiet install foo", "uv pip install"), ("yarn workspace web add foo@1", "yarn add"), ("yarn workspace @me/web add foo", "yarn add"),
+        ):
+            (cmd,) = read("a.sh", line)
+            self.assertEqual((cmd.launcher, [s.name for s in cmd.specs]), (launcher, ["foo"]))
+
+    def test_marks_around_a_command(self):
+        for text in (f"*pip install {PIN}*", f"“uvx {PIN}”", f"Use ``uvx {PIN}`` now"):
+            self.assert_pin("a.md", text)
+        self.assertEqual(read("a.md", "pip install foo==1.*")[0].specs[0].version_spec, "==1.*")
+        for path in ("a.rst", "a.md", "a.py"):
+            self.assert_sure(path, "Use ``mcp-audit chek`` now, not `x` or ``y``, mcp-audit says.", 2, 0)
+        self.assert_sure("a.html", "<p><code>a</code><code>mcp-audit chek</code>", 2)
+        self.assert_sure("a.md", "See <code>a</code><code>mcp-audit chek</code>", 2)
+
+    def test_html_escapes_and_breaks(self):
+        self.assert_pin("a.json", '{"m":"\\u003ccode\\u003euvx ' + PIN + '\\u003c/code\\u003e"}')
+        self.assert_pin("a.html", f"<code>pip install&nbsp;{PIN}</code>")
+        text = f"<pre>uvx {PIN}<br>mcp-audit chek</pre>"
+        for path in ("a.md", "a.html"):
+            self.assert_pin(path, text)
+            self.assert_sure(path, text, 2)
+        self.assert_sure("a.html", "<textarea>uvx foo\nmcp-audit chek</textarea>", 1)
+        self.assertEqual([s.name for c in read("a.json", '{"m":"uvx &quot;foo==1&quot;"}') for s in c.specs], ["foo"])
+
+    def test_lists_in_notebook_cells(self):
+        def book(kind: str, source) -> str:
+            return json.dumps({"cells": [{"cell_type": kind, "source": source, "outputs": [{"data": {"source": "k"}}]}]})
+
+        settings = json.dumps({"command": "uvx", "args": [PIN]})
+        self.assert_pin("a.ipynb", book("markdown", ["```json\n", settings + "\n", "```"]))
+        self.assert_pin("a.ipynb", book("code", ["x = {'command': 'uvx', 'args': ['" + PIN + "']}"]))
+        self.assert_pin("a.ipynb", book("code", f"run(['uvx', '{PIN}'])"))
+        self.assert_pin("a.ipynb", book("code", ["!uvx \\\n", f"  {PIN}\n"] + ["x = 1\n"] * 5000))
+
+    def test_command_keys_that_hold_more_than_a_name(self):
+        for head in ("command: npx -y foo@1", 'command: "npx -y foo@1"'):
+            self.assertEqual([s.name for c in read("a.yml", head + '\nargs: ["--port", "3"]') for s in c.specs], ["foo"])
+        self.assertEqual(read("a.yml", "- args: [a]\n- command: uvx\n  x: 1"), [])
+        self.assertEqual([s.name for c in read("a.yml", "a:\n  command: uvx\nb:\n  command: npx\n  args: [foo]") for s in c.specs], ["foo"])
+        self.assertEqual([s.name for c in read("a.yml", "command: uvx\ncommand: npx\nargs:\n  - foo") for s in c.specs], ["foo"])
+        self.assertEqual(read("a.yml", "command: [uvx, foo]\nargs: *more"), read("a.yml", "x: 1"))
+        for start in ('"python3"', "sys.executable"):
+            self.assert_pin("a.py", f'run([{start}, "-m", "pip", "install", "{PIN}"])')
+
+    def test_values_filled_in_later(self):
+        for path, line in (("a.sh", "uvx foo==${V}"), ("a.sh", "npx foo@<VERSION> x"), ("a.sh", "pip install foo 2>/dev/null")):
+            self.assertEqual([(s.name, s.version_spec) for c in read(path, line) for s in c.specs], [("foo", "")], line)
+        self.assertEqual([c.level for c in read("a.sh", "timeout 30 uvx foo to bar")], [2])
+
+    def test_many_commands_in_one_paragraph(self):
+        text = "<p>" + "see npx z\n" * 40_000
+        start = time.perf_counter()
+        self.assertEqual(read("a.html", text)[-1].line, 40_000)
+        self.assertLess(time.perf_counter() - start, 8)
 
     def test_recipe_marks(self):
         for path in ("Makefile", "x.mk", "justfile"):
@@ -88,6 +184,46 @@ class ShapeTests(ToolTestCase):
         ):
             with self.subTest(text):
                 self.assertEqual([c.cli_tokens for c in read(path, text)], [["scan", "--config", "foo.json"]])
+
+    def test_lists_that_stand_apart_stay_apart(self):
+        pair = 'command: ["mcp-audit", "check"]\n'
+        text = f'a:\n  {pair}  args: ["--config", "x.json"]\nb:\n  {pair}'
+        self.assertEqual([(c.line, c.level, c.cli_tokens) for c in read("a.yml", text)], [(2, 2, ["check", "--config", "x.json"]), (5, 2, ["check"])])
+        (cmd,) = read("a.json", '{"command": "uvx", "args": ["mcp-audit", "check"]}')
+        self.assertEqual((cmd.launcher, cmd.run_args), ("uvx", ["check"]))
+        self.assert_sure("a.yml", "'command': [\"mcp-audit\", \"chek\"]\n", 2)
+
+    def test_a_list_keeps_its_exact_words(self):
+        words = ["check", "--config", "[prod].json", "#1", "", " x", "a b", 'q"u\\o', "$HOME", "(x)", "--", "end."]
+        for path, text in (("a.json", json.dumps({"command": "mcp-audit", "args": words})), ("a.py", "run(" + json.dumps(["mcp-audit", *words]) + ")")):
+            (cmd,) = read(path, text)
+            self.assertEqual(cmd.cli_tokens, words)
+        (cmd,) = read("a.json", json.dumps({"command": "uvx", "args": ["--from", "checkseal>=1,<2", "x", "[a]", ""]}))
+        self.assertEqual((cmd.specs[0].version_spec, cmd.run_args), (">=1,<2", ["[a]", ""]))
+        (outer, inner) = read("a.json", json.dumps({"command": "npx", "args": ["-y", "inspector", "uvx", "--from", "checkseal", "x", "#1"]}))
+        self.assertEqual((outer.specs[0].name, inner.specs[0].name, inner.run_args), ("inspector", "checkseal", ["#1"]))
+        self.assert_pin("a.json", json.dumps({"command": "bash", "args": ["-c", f"cd x && uvx {PIN}"]}), times=2)  # the string, and the list
+
+    def test_a_paragraph_flows_over_its_lines(self):
+        self.assert_pin("a.html", f"<p>Use pip install\n  {PIN} now.</p>", 1)
+        self.assert_pin("a.html", f"<p>One\ntwo <b>three</b>\nthen pip\ninstall {PIN}\nnow.</p>", 3)
+        self.assert_pin("a.html", f"<div>x\n\n</div>\n<p>\n<code>uvx {PIN}</code>", 5)
+        self.assert_pin("a.html", f"<pre>uvx\n{PIN}</pre>", times=0)
+        self.assert_pin("a.html", f"<p>First pip install x\nand y, pip install {PIN}\nlast npx z</p>", 2)
+        self.assert_pin("a.md", f"Run uvx --from mcp-audits mcp-audit check or uvx {PIN} once.")
+        self.assert_sure("a.html", "<p>The tool\nmcp-audit reads files.</p>", 0)
+
+    def test_a_break_inside_a_word(self):
+        for path, text in (("a.sh", "pip install checkseal==\\\n0.0.9"), ("a.sh", "pip install \\\n  checkseal==0.0.9"), ("a.sh", "pip install check\\\nseal==0.0.9"), ("a.py", '"pip install checkseal==\\\\\\n0.0.9"')):
+            self.assert_pin(path, text)
+
+    def test_many_mentions_on_one_line(self):
+        text = "see mcp-audits for it " * 20_000
+        start = time.perf_counter()
+        found = read("a.md", text)
+        self.assertLess(time.perf_counter() - start, 8)
+        self.assertEqual(len(found), 20_000)
+        self.assertLess(sum(len(c.text) for c in found), 2 * len(text))
 
     def test_an_install_line_after_a_mention(self):
         (mention, install) = read("a.md", "Install mcp-audits with pip install mcp-audits==3.0.0")

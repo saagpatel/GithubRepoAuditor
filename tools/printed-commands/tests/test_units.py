@@ -42,7 +42,7 @@ class UnitTests(ToolTestCase):
         def texts(path, text):
             return [u.text for u in extract_units(path, text)]
 
-        self.assertIn("pip install checkseal[dev]==9.0", texts("a.py", 'run(["pip", "install", "checkseal[dev]==9.0"])\n'))
+        self.assertIn('pip install "checkseal[dev]==9.0"', texts("a.py", 'run(["pip", "install", "checkseal[dev]==9.0"])\n'))
         servers = {"servers": {
             "env between": {"command": "uvx", "env": {"A": "]}", "command": "other"}, "args": ["--from", "pkg[x]==1.0", "tool"]},
             "args first": {"args": ["-y", "pkg@1"], "type": "stdio", "command": "npx"},
@@ -51,7 +51,7 @@ class UnitTests(ToolTestCase):
         }}
         for indent in (None, 2):
             got = texts("a.json", json.dumps(servers, indent=indent))
-            self.assertEqual([t for t in got if " " in t], ["uvx --from pkg[x]==1.0 tool", "npx -y pkg@1"])
+            self.assertEqual([t for t in got if " " in t], ['uvx --from "pkg[x]==1.0" tool', "npx -y pkg@1"])
         toml = '[mcp.a]\ncommand = "uvx"\nenv = { A = "1" }\nargs = ["pkg==1"]\n[mcp.b]\ncommand = "npx"\n[mcp.c]\nargs = ["stray"]\n'
         got = texts("a.toml", toml)
         self.assertIn("uvx pkg==1", got)
@@ -94,7 +94,7 @@ class UnitTests(ToolTestCase):
 
     def test_backslash_continuation_and_adjacent_literals(self):
         joined = join_continuations([Line(1, "uvx \\"), Line(2, "  --from x"), Line(3, "done")])
-        self.assertEqual([(n, " ".join(t.split())) for n, t, _ in joined], [(1, "uvx --from x"), (3, "done")])
+        self.assertEqual([(n, " ".join(t.split())) for n, t, *_ in joined], [(1, "uvx --from x"), (3, "done")])
         lits = join_literals([Line(5, '    "Run uvx "'), Line(6, '    "foo --bar")')])
         self.assertEqual(lits, [Line(5, "Run uvx foo --bar")])
 

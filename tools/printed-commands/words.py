@@ -107,8 +107,10 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
 def strip_trailing_punct(tok: str) -> str:
     if len(tok) > 2 and tok.endswith("**"):
         tok = tok[:-2]  # bold text in Markdown
+    elif re.fullmatch(r"[^*/]*[\w\]]\*", tok):
+        tok = tok[:-1]  # the end of *emphasis*; `1.*` and `@*` are versions
     if len(tok) > 1 and not set(tok) <= {"."}:
-        return tok.rstrip(".,;:!?")
+        return tok.rstrip(".,;:!?”’»")
     return tok
 
 

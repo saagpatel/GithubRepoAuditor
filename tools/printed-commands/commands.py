@@ -1,10 +1,12 @@
 """Turn the words after a launcher (uvx, pip, npx, mcp-audit ...) into a command with package specs."""
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterator, List, Optional, Set, Tuple
 
+from units import Unit, fenced, shellish, tick_runs
 from words import is_placeholder, strip_trailing_punct, tokenize
 
 def _flags(values: str) -> str:
@@ -22,8 +24,8 @@ LAUNCHER_RE = re.compile(
     rf"""(?<![\w./~@:-])(?:(?<![${{}}])[\w.~$/{{}}-]*/)?(?<![\w.~@:-])
     (?P<l>
         uvx
-      | uv{_UV_FLAG}{_MAX}\s+tool\s+(?:install|run|upgrade)
-      | uv{_UV_FLAG}{_MAX}\s+pip\s+install
+      | uv{_UV_FLAG}{_MAX}\s+tool{_UV_FLAG}{_MAX}\s+(?:install|run|upgrade)
+      | uv{_UV_FLAG}{_MAX}\s+pip{_UV_FLAG}{_MAX}\s+install
       | uv{_UV_FLAG}{_MAX}\s+add
       | (?:python[\d.]*\s+-m\s+)?pip[\d.]*{_PIP_FLAG}{_MAX}\s+install
       | (?:python[\d.]*\s+-m\s+)?pipx{_PIP_FLAG}{_MAX}\s+(?:install|run|upgrade|inject)
@@ -31,7 +33,7 @@ LAUNCHER_RE = re.compile(
       | npm{_NPM_FLAG}{_MAX}\s+(?:install|in|i|add|exec|x)
       | pnpm{_PNPM_FLAG}{_MAX}\s+(?:add|dlx|install|i)
       | pnpx
-      | yarn{_YARN_FLAG}{_MAX}\s+(?:global\s+)?(?:add|dlx)
+      | yarn{_YARN_FLAG}{_MAX}\s+(?:global\s+|workspace\s+[\w@./-]+\s+)?(?:add|dlx)
       | bunx
       | bun{_YARN_FLAG}{_MAX}\s+(?:add|x|install|i)
       | mcp-audits?
@@ -40,6 +42,10 @@ LAUNCHER_RE = re.compile(
     """,
     re.VERBOSE,
 )
+
+
+# The same without mcp-audit, which is also the command that other launchers run.
+_INSTALLER_RE = re.compile(re.sub(r"\n\s+\| mcp-audits\?\n", "\n", LAUNCHER_RE.pattern.split("\n    | (?<=[A-Za-z]")[0]), re.VERBOSE)
 
 
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])(?:\s+|$)")
@@ -127,6 +133,7 @@ class Command:
     level: int = 2  # 2 certainly a command, 1 starts a line, 0 inside a sentence
     store: str = "pypi"
     cli_tokens: Optional[List[str]] = None  # tokens after a bare `mcp-audit`
+    start: int = 0  # where the launcher starts in its text
     unread_source: bool = False  # --from names a folder, a Git URL or a variable: nothing published to check against
 
 
@@ -190,6 +197,11 @@ def _split_options(tokens: List[str], value_opts: Set[str], runner: bool) -> Tup
             elif t in value_opts and i + 1 < len(tokens):
                 opts.setdefault(t, []).append(tokens[i + 1])
                 i += 1
+            elif t[:2] in value_opts:  # -pNAME and -p=NAME
+                opts.setdefault(t[:2], []).append(t[2:].removeprefix("="))
+            elif re.fullmatch(r"-[A-Za-z]{2,}", t) and "-" + t[-1] in value_opts and i + 1 < len(tokens):  # -yp NAME
+                opts.setdefault("-" + t[-1], []).append(tokens[i + 1])
+                i += 1
             else:
                 opts.setdefault(t, [])
             i += 1
@@ -208,6 +220,8 @@ def canonical_launcher(text: str) -> str:
     """`python3 -m pip -q install` and `pip3.12 install` are both "pip install"."""
     words = re.sub(_pre_verb_flag(text), "", re.sub(r"^python[\d.]*\s+-m\s+", "", text.strip())).split()
     words[0] = re.sub(r"^pip[\d.]+$", "pip", words[0])
+    if words[:2] == ["yarn", "workspace"]:
+        del words[1:3]
     words = [w for w in words if w != "global"]
     if words[0] == "pnpx" or words == ["bun", "x"]:
         return "pnpm dlx" if words[0] == "pnpx" else "bunx"
@@ -225,12 +239,12 @@ def _listed(values: List[str]) -> List[str]:
     return [part for v in values for part in re.split(r",(?=\s*[A-Za-z])(?![^\[]*\])", v)]
 
 
-def build_command(launcher_text: str, tokens: List[str], line: int, text: str, level: int) -> Optional[Command]:
+def build_command(launcher_text: str, tokens: List[str], line: int, text: str, level: int, exact: bool = False) -> Optional[Command]:
     launcher = canonical_launcher(launcher_text)
     # flags before the verb count too: pnpm --package=NAME dlx COMMAND
     tokens = [w for flag in re.findall(_pre_verb_flag(launcher_text), launcher_text) for w in flag.split()] + tokens
-    tokens = [strip_trailing_punct(t) for t in tokens]
-    tokens = [t for t in tokens if t]
+    if not exact:
+        tokens = [t for t in map(strip_trailing_punct, tokens) if t]
     cmd = Command(launcher=launcher, line=line, text=text, level=level)
     if launcher.startswith("mcp-audit"):
         if not tokens:
@@ -301,7 +315,7 @@ def context_level(prefix: str, floor: int = 1, ticks: Optional[int] = None) -> i
     if p == "":
         return floor
     if p[-1] == "`":
-        return 2 if (p.count("`") if ticks is None else ticks) % 2 else 0  # an opening backtick, or the end of an earlier span
+        return 2 if (tick_runs(p) if ticks is None else ticks) % 2 else 0  # an opening backtick, or the end of an earlier span
     if p[-1] in "\"'":
         if _COMMAND_KEY.search(p[:-1]):
             return 2  # run: "mcp-audit ..."
@@ -320,7 +334,31 @@ def context_level(prefix: str, floor: int = 1, ticks: Optional[int] = None) -> i
 _TAIL = 400
 
 
-def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False) -> Iterator[Command]:
+def word_places(text: str, words: List[str]) -> Dict[int, str]:
+    """Where each word starts in the text that shellish() made of them."""
+    places, pos = {}, 0
+    for word in words:
+        places[pos] = word
+        pos += len(shellish([word])) + 1
+    return places
+
+
+def unit_commands(unit: Unit) -> Iterator[Command]:
+    """The commands of one unit, each with the line it starts on."""
+    if unit.words:
+        yield from find_commands(unit.line, unit.text, unit.floor, words=unit.words)
+        return
+    for text, floor in fenced(unit.text.replace("\xa0", " ").split("\n"), unit.floor):
+        for cmd in find_commands(unit.line, text, floor):
+            at = bisect.bisect_right(unit.marks, cmd.start, key=lambda mark: mark[0])
+            if at:
+                cmd.line = unit.marks[at - 1][1]
+            yield cmd
+
+
+def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False, words: Optional[List[str]] = None) -> Iterator[Command]:
+    """The commands in one line of text. `words` are its exact words, when the file gave them as a list."""
+    places = word_places(text, words) if words else {}
     pos = counted = ticks = 0
     comment = floor == 2 and re.match(r"\s*(?:#|//)", text) is not None
     while True:
@@ -328,8 +366,8 @@ def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False)
         if not m:
             return
         launcher = m.group("l") or m.group("glued")
-        tokens, end = tokenize(text, m.end())
-        ticks += text.count("`", counted, m.start())
+        bare = launcher.startswith("mcp-audit")
+        ticks += tick_runs(text[counted : m.start()])
         counted = m.start()
         if m.start() <= _TAIL:
             prefix = text[: m.start()]
@@ -337,18 +375,28 @@ def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False)
         else:  # a long line: its end is enough, and reading it whole for each command would take for ever
             prefix = "x " + text[m.start() - _TAIL : m.start()]
             level = context_level(prefix, 1 if comment else floor, ticks)
-        if level == 0 and floor == 2 and not comment and not launcher.startswith("mcp-audit") and not re.search("[\"'`#]", prefix):
+        if level == 0 and floor == 2 and not comment and not bare and not re.search("[\"'`#]", prefix):
             level = 2  # a shell line such as `timeout 30 uvx ...`
-        cmd = build_command(launcher, tokens, line_no, text[m.start() : end].strip(), level)
+        exact = m.start("l") in places
+        if exact:
+            rest = [p for p in places if p >= m.end()]
+            tokens, end = [places[p] for p in rest], len(text)
+        elif level < 2:  # in a sentence the next command ends this one
+            later = (LAUNCHER_RE if bare else _INSTALLER_RE).search(text, m.end())
+            part = text[m.end() : later.start() if later else len(text)]
+            tokens, end = tokenize(part)
+            end += m.end()
+        else:
+            tokens, end = tokenize(text, m.end())
+        cmd = build_command(launcher, tokens, line_no, re.sub(r"[ \t]{2,}|\t", " ", text[m.start() : end].strip()), level, exact)
         pos = max(end, m.end())
-        if level == 0 and launcher.startswith("mcp-audit"):  # only a mention: an install line may follow it
-            later = LAUNCHER_RE.search(text, m.end(), end)
-            pos = later.start() if later else pos
         if cmd is not None:
+            cmd.start = m.start("l") if m.group("l") else m.start()
             yield cmd
             if cmd.run_command and not nested:  # npx SOME-TOOL uvx OUR-PACKAGE: a runner can start another one
                 inner = next((n for n in LAUNCHER_RE.finditer(text, m.end(), end) if not (n.group("l") or "mcp-audit").startswith("mcp-audit")), None)
                 if inner:
-                    for second in find_commands(line_no, text[inner.start() : end], 2, nested=True):
+                    own = [places[p] for p in places if p >= inner.start()] if inner.start("l") in places else None
+                    for second in find_commands(line_no, text[inner.start() : end], 2, nested=True, words=own):
                         second.level = level
                         yield second
