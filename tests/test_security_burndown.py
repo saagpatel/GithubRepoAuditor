@@ -986,6 +986,14 @@ class TestRunSecurityBurndownMode:
             _run_security_burndown_mode(args)
         assert exc.value.code == 1
 
+    def test_longer_login_file_is_not_used(self, tmp_path) -> None:
+        self._write_ghas(tmp_path, "octocat-work")
+        args = SimpleNamespace(output_dir=str(tmp_path), username="octocat")
+        with pytest.raises(SystemExit) as exc:
+            _run_security_burndown_mode(args)
+        assert exc.value.code == 1
+        assert not list(tmp_path.glob("security-burndown-*"))
+
     def test_counts_only_ghas_exits_without_writing(self, tmp_path) -> None:
         """A counts-only ghas file (no dependabot_details) exits 0, writes nothing."""
         today = datetime.date.today().isoformat()

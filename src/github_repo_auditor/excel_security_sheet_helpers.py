@@ -50,20 +50,25 @@ SECURITY_DEBT_HEADERS = [
 ]
 
 
-def _extract_ghas_counts(ghas_entry: dict[str, Any]) -> tuple[int, int, int, int, int]:
+def _extract_ghas_counts(
+    ghas_entry: dict[str, Any],
+) -> tuple[int | str, int | str, int | str, int | str, int | str]:
     """Extract (dep_critical, dep_high, cs_critical, cs_high, ss_open) from a GHAS entry.
 
-    Returns zeros for any missing or unavailable category.
+    A category that was not read is "unknown", never zero.
     """
-    dep = ghas_entry.get("dependabot", {})
-    cs = ghas_entry.get("code_scanning", {})
-    ss = ghas_entry.get("secret_scanning", {})
-    dep_critical = dep.get("critical", 0) if dep.get("available") else 0
-    dep_high = dep.get("high", 0) if dep.get("available") else 0
-    cs_critical = cs.get("critical", 0) if cs.get("available") else 0
-    cs_high = cs.get("high", 0) if cs.get("available") else 0
-    ss_open = ss.get("open", 0) if ss.get("available") else 0
-    return dep_critical, dep_high, cs_critical, cs_high, ss_open
+
+    def count(category: str, key: str) -> int | str:
+        counts = ghas_entry.get(category, {})
+        return counts.get(key, 0) if counts.get("available") else "unknown"
+
+    return (
+        count("dependabot", "critical"),
+        count("dependabot", "high"),
+        count("code_scanning", "critical"),
+        count("code_scanning", "high"),
+        count("secret_scanning", "open"),
+    )
 
 
 def build_security_sheet_rows(
@@ -84,12 +89,9 @@ def build_security_sheet_rows(
         # GHAS counts — from lookup if provided, otherwise "—"
         ghas_entry: dict[str, Any] = (ghas_lookup or {}).get(repo_name, {})
         if ghas_entry:
-            dep_c, dep_h, cs_c, cs_h, ss_o = _extract_ghas_counts(ghas_entry)
-            dep_critical: int | str = dep_c
-            dep_high: int | str = dep_h
-            cs_critical: int | str = cs_c
-            cs_high: int | str = cs_h
-            ss_open: int | str = ss_o
+            dep_critical, dep_high, cs_critical, cs_high, ss_open = (
+                _extract_ghas_counts(ghas_entry)
+            )
         else:
             dep_critical = dep_high = cs_critical = cs_high = ss_open = "—"
 
