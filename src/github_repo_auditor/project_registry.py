@@ -14,10 +14,11 @@ normalization diverges, plus supplementary entries for operator-OS projects
 the auditor does not track.
 
 Every external source is optional: a missing bridge-db / Notion snapshot /
-memory dir degrades to reduced coverage rather than failing the run. A source
-that was asked for and could not be read is named in ``warnings.cant_tell`` and
-the counts it feeds are listed in ``warnings.partial_counts``, so an empty
-bucket is never taken for "nothing there".
+memory dir degrades to reduced coverage rather than failing the run. Each source
+is judged once, where it is read (``SourceRead``): read completely, read in
+part, not read, or not asked. The registry publishes that under ``sources``, and
+``warnings`` is derived from it and from nothing else, so an empty bucket is
+never taken for "nothing there" unless every source behind it was read whole.
 """
 
 from __future__ import annotations
@@ -27,8 +28,10 @@ import logging
 import os
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from github_repo_auditor.private_identity import (
@@ -43,12 +46,38 @@ logger = logging.getLogger(__name__)
 # A source that was read but last changed longer ago than this is shown with its date.
 DATED_AFTER_DAYS = 14
 
-# What one Notion read fills: a failed read leaves every one of these incomplete.
-NOTION_COUNTS = (
+COMPLETE = "read completely"
+IN_PART = "read in part"
+NOT_READ = "not read"
+NOT_ASKED = "not asked"
+
+# The registry buckets each source fills. Settings say where the others are, so
+# every bucket depends on them.
+_NOTION_COUNTS = (
     "unmatched.notion_local",
     "unmatched.notion_local_ambiguous",
     "projection_only.notion_local",
 )
+_FEEDS: dict[str, tuple[str, ...]] = {
+    "settings": ("unmatched.bridge", "unmatched.memory", *_NOTION_COUNTS),
+    "bridge_db": ("unmatched.bridge",),
+    "memory_dir": ("unmatched.memory",),
+    "notion_snapshot": _NOTION_COUNTS,
+    # Fills a field of each entry, not a bucket.
+    "notion_scoring": (),
+}
+
+
+@dataclass(frozen=True)
+class SourceRead:
+    """What one source gave, decided once by the code that read it."""
+
+    state: str = NOT_ASKED
+    value: Any = None
+    path: Path | None = None
+    reason: str = ""
+    error: Exception | None = None
+
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
@@ -221,6 +250,34 @@ def supp_key_for(project_key: str | None) -> str | None:
     return f"supp:{project_key}"
 
 
+def _read_settings(config_path: Path | None) -> SourceRead:
+    """The one read of the settings file; its value is the parsed object or ``{}``."""
+    if config_path is None:
+        return SourceRead(value={})
+
+    def not_read(reason: str, error: Exception) -> SourceRead:
+        return SourceRead(NOT_READ, {}, config_path, reason, error)
+
+    try:
+        data = json.loads(config_path.read_text())
+    except FileNotFoundError as exc:
+        return not_read("not there", exc)
+    except OSError as exc:
+        return not_read("cannot be opened", exc)
+    except (ValueError, RecursionError) as exc:
+        return not_read("not valid JSON", exc)
+    if not isinstance(data, dict):
+        return not_read(
+            "not a settings object", ValueError("Settings are not a JSON object.")
+        )
+    sources = data.get("sources", {})
+    if not isinstance(sources, dict) or not all(
+        value is None or isinstance(value, str) for value in sources.values()
+    ):
+        return SourceRead(IN_PART, data, config_path, "source locations unusable")
+    return SourceRead(COMPLETE, data, config_path)
+
+
 def load_overrides_config(
     config_path: Path | None,
 ) -> tuple[
@@ -233,10 +290,10 @@ def load_overrides_config(
     dict[str, str],
 ]:
     """Read the public policy only. Private consumers select the full policy once."""
-    return _registry_policy(config_path, None)
+    return _registry_policy(_read_settings(config_path), None)
 
 
-def _registry_policy(config_path, selected):
+def _registry_policy(settings, selected):
     if selected is not None:
         policy = selected["registry"]
         return tuple(
@@ -252,7 +309,7 @@ def _registry_policy(config_path, selected):
             )
         )
 
-    if config_path is None or not config_path.exists():
+    if settings.path is None or isinstance(settings.error, FileNotFoundError):
         return (
             dict(DEFAULT_OVERRIDES),
             [dict(s) for s in DEFAULT_SUPPLEMENTARY],
@@ -262,7 +319,10 @@ def _registry_policy(config_path, selected):
             dict(DEFAULT_NOTION_PROJECTION_ONLY_ROWS),
             dict(DEFAULT_NOTION_TRUTH_SHADOW_ROWS),
         )
-    data = json.loads(config_path.read_text())
+    # A settings file that is there but unusable still stops the public policy.
+    if settings.error is not None:
+        raise settings.error
+    data = settings.value
     overrides = data.get("overrides", DEFAULT_OVERRIDES)
     supplementary = data.get("supplementary", DEFAULT_SUPPLEMENTARY)
     memory_meta = data.get("memory_meta", DEFAULT_MEMORY_META)
@@ -293,22 +353,23 @@ def load_source_paths(config_path: Path | None) -> dict[str, object]:
 
     Returns a dict with ``bridge_db``/``notion_snapshot``/``memory_dir`` as
     expanded ``Path`` objects and ``scoring_data_source_id`` as a string.
-    ``bridge_db`` is ``None`` unless the config names one.
+    ``bridge_db`` is ``None`` unless the config names one. ``settings`` is how
+    the config file was read, for the registry to report.
     """
+    settings = _read_settings(config_path)
     sources = dict(DEFAULT_SOURCES)
-    if config_path is not None and config_path.exists():
-        try:
-            configured = json.loads(config_path.read_text()).get("sources", {})
-            sources.update({k: v for k, v in configured.items() if v})
-        except (json.JSONDecodeError, OSError):
-            # Optional source overrides are best-effort; keep built-in defaults.
-            pass
+    configured = settings.value.get("sources", {})
+    if isinstance(configured, dict):
+        sources.update(
+            {k: v for k, v in configured.items() if v and isinstance(v, str)}
+        )
     bridge_db = sources.get("bridge_db")
     return {
         "bridge_db": Path(bridge_db).expanduser() if bridge_db else None,
         "notion_snapshot": Path(sources["notion_snapshot"]).expanduser(),
         "memory_dir": Path(sources["memory_dir"]).expanduser(),
         "scoring_data_source_id": sources.get("scoring_data_source_id"),
+        "settings": settings,
     }
 
 
@@ -319,28 +380,21 @@ def _shown(path: Path) -> str:
     return "~" + text[len(home) :] if text.startswith(home + os.sep) else text
 
 
-def _cannot(
-    problems: list[tuple[str, str]] | None,
-    counts: tuple[str, ...],
-    path: Path,
-    detail: str = "",
+def _note(
+    reads: dict[str, SourceRead] | None,
+    source: str,
+    state: str,
+    path: Path | None,
+    reason: str = "",
 ) -> None:
-    """Record that ``counts`` are incomplete because ``path`` could not be used."""
-    if problems is not None:
-        line = f"can't tell: could not read {_shown(path)}"
-        line = f"{line} ({detail})" if detail else line
-        problems.extend((count, line) for count in counts)
+    if reads is not None:
+        reads[source] = SourceRead(state, path=path, reason=reason)
 
 
-def _settings_unreadable(config_path: Path | None) -> bool:
-    """True when a named settings file is missing, locked or not a settings object."""
-    if config_path is None:
-        return False
-    try:
-        data = json.loads(config_path.read_text())
-    except (OSError, ValueError):
-        return True
-    return not isinstance(data, dict) or not isinstance(data.get("sources", {}), dict)
+def _why(error: Exception) -> str:
+    if isinstance(error, FileNotFoundError):
+        return "not there"
+    return "cannot be opened" if isinstance(error, OSError) else "not valid JSON"
 
 
 def _dated_line(path: Path | None, now: datetime, pattern: str = "") -> str | None:
@@ -360,7 +414,7 @@ def _dated_line(path: Path | None, now: datetime, pattern: str = "") -> str | No
 
 def _read_bridge_names(
     bridge_db_path: Path | None,
-    problems: list[tuple[str, str]] | None = None,
+    reads: dict[str, SourceRead] | None = None,
 ) -> list[str]:
     if bridge_db_path is None:
         return []
@@ -372,17 +426,23 @@ def _read_bridge_names(
                 "SELECT DISTINCT project_name FROM activity_log "
                 "UNION SELECT DISTINCT project_name FROM pending_handoffs"
             ).fetchall()
-        return [r[0] for r in rows if r[0]]
-    except (OSError, sqlite3.Error):
-        _cannot(problems, ("unmatched.bridge",), bridge_db_path)
+    except (OSError, sqlite3.Error) as exc:
+        why = _why(exc) if isinstance(exc, OSError) else "not a readable store"
+        _note(reads, "bridge_db", NOT_READ, bridge_db_path, why)
         return []
+    names = [r[0] for r in rows if isinstance(r[0], str) and r[0]]
+    if len(names) == len(rows):
+        _note(reads, "bridge_db", COMPLETE, bridge_db_path)
+    else:
+        _note(reads, "bridge_db", IN_PART, bridge_db_path, "rows without a name")
+    return names
 
 
 def _read_notion_projects(
     notion_snapshot_path: Path | None,
     *,
     now: datetime | None = None,
-    problems: list[tuple[str, str]] | None = None,
+    reads: dict[str, SourceRead] | None = None,
 ) -> list[tuple[str, str | None]]:
     """Read ``(title, page_id)`` for every row of a Notion snapshot that is not expired.
 
@@ -400,37 +460,42 @@ def _read_notion_projects(
     stays the only source. Titles keep an unverified read, because a wrong title
     costs enrichment rather than a misdirected write, but a snapshot dated past the
     freshness window gives no row at all.
+
+    Only a verified snapshot whose every row has a title counts as read
+    completely. Any other list may be short, and is read in part at best.
     """
     if notion_snapshot_path is None:
         return []
+
+    def not_read(reason: str) -> list[tuple[str, str | None]]:
+        _note(reads, "notion_snapshot", NOT_READ, notion_snapshot_path, reason)
+        return []
+
     try:
         notion_snapshot_path.stat()
-    except OSError:
-        _cannot(problems, NOTION_COUNTS, notion_snapshot_path)
-        return []
+    except OSError as exc:
+        return not_read(_why(exc))
     from github_repo_auditor.portfolio_truth_sources import (
         notion_snapshot_expired,
         verified_notion_snapshot,
     )
 
-    verified = verified_notion_snapshot(notion_snapshot_path, now=now)
+    try:
+        verified = verified_notion_snapshot(notion_snapshot_path, now=now)
+    except (ValueError, RecursionError):
+        # A file cut inside a character does not decode at all.
+        verified = None
     if verified is not None:
         projects, _ = verified
     else:
         try:
             data = json.loads(notion_snapshot_path.read_text())
-        except (ValueError, OSError):
-            _cannot(problems, NOTION_COUNTS, notion_snapshot_path)
-            return []
+        except (ValueError, OSError, RecursionError) as exc:
+            return not_read(_why(exc))
         if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
-            _cannot(problems, NOTION_COUNTS, notion_snapshot_path, "no project list")
-            return []
+            return not_read("no project list")
         if notion_snapshot_expired(data, now=now):
-            dated = str(data.get("generated_at"))[:10]
-            _cannot(
-                problems, NOTION_COUNTS, notion_snapshot_path, f"dated {dated}, too old"
-            )
-            return []
+            return not_read(f"dated {str(data.get('generated_at'))[:10]}, too old")
         projects = data["projects"]
     rows: list[tuple[str, str | None]] = []
     for project in projects:
@@ -444,26 +509,58 @@ def _read_notion_projects(
             page_id.strip() if isinstance(page_id, str) and page_id.strip() else None
         )
         rows.append((title, page_id))
+    if verified is None:
+        short = "could not be verified as the whole list"
+    elif len(rows) < len(projects):
+        short = "rows without a title"
+    else:
+        short = ""
+    state = IN_PART if short else COMPLETE
+    _note(reads, "notion_snapshot", state, notion_snapshot_path, short)
     return rows
 
 
 def _read_memory_slugs(
     memory_dir: Path | None,
-    problems: list[tuple[str, str]] | None = None,
+    reads: dict[str, SourceRead] | None = None,
 ) -> list[str]:
     if memory_dir is None:
         return []
     try:
         # listdir, not glob: glob returns nothing for a folder it may not open.
         names = os.listdir(memory_dir)
-    except OSError:
-        _cannot(problems, ("unmatched.memory",), memory_dir)
+    except OSError as exc:
+        _note(reads, "memory_dir", NOT_READ, memory_dir, _why(exc))
         return []
+    _note(reads, "memory_dir", COMPLETE, memory_dir)
     return sorted(
         name[len("project_") : -len(".md")]
         for name in names
         if name.startswith("project_") and name.endswith(".md")
     )
+
+
+def read_scoring_source(data_source_id: object) -> SourceRead:
+    """The Notion scoring pages, as ``{title: page_id}`` in ``value``."""
+    if not data_source_id:
+        return SourceRead(value={})
+
+    def not_read(reason: str) -> SourceRead:
+        return SourceRead(NOT_READ, {}, reason=reason)
+
+    failed: list[str] = []
+    try:
+        from github_repo_auditor.notion_client import get_notion_token
+
+        token = get_notion_token()
+        if not token:
+            return not_read("no Notion token")
+        pages = fetch_scoring_pageids(str(data_source_id), token, failed)
+    except IdentityError:
+        raise
+    except Exception:
+        return not_read("the request failed")
+    return not_read(failed[0]) if failed else SourceRead(COMPLETE, pages)
 
 
 class _Entry:
@@ -708,7 +805,20 @@ def _build_registry(
     scoring_pageids,
     overrides_config_path,
     generated_at,
+    settings=None,
+    scoring=None,
 ):
+    # The publisher hands in the read its source locations came from, so there is
+    # never a second opinion about the settings file.
+    if settings is None:
+        settings = _read_settings(overrides_config_path)
+    reads: dict[str, SourceRead] = {
+        "settings": settings,
+        "bridge_db": SourceRead(),
+        "memory_dir": SourceRead(),
+        "notion_snapshot": SourceRead(),
+        "notion_scoring": scoring or SourceRead(),
+    }
     (
         overrides,
         supplementary,
@@ -717,20 +827,8 @@ def _build_registry(
         notion_title_aliases,
         notion_projection_only_rows,
         notion_truth_shadow_rows,
-    ) = (
-        load_overrides_config(overrides_config_path)
-        if selected is None
-        else _registry_policy(overrides_config_path, selected)
-    )
+    ) = _registry_policy(settings, selected)
     generated_at = generated_at or datetime.now(timezone.utc)
-    problems: list[tuple[str, str]] = []
-    if _settings_unreadable(overrides_config_path):
-        # The source locations fell back to the built-in ones, so any of them
-        # may be the wrong file.
-        counts = ("unmatched.bridge", "unmatched.memory", *NOTION_COUNTS)
-        if selected is None:
-            counts += ("entry_count",)
-        _cannot(problems, counts, overrides_config_path)
 
     entries: list[_Entry] = [
         _Entry(
@@ -843,7 +941,7 @@ def _build_registry(
     # notion_export's repo-name keyspace and is not read here.
     page_owners = {}
     for title, page_id in _read_notion_projects(
-        notion_snapshot_path, now=generated_at, problems=problems
+        notion_snapshot_path, now=generated_at, reads=reads
     ):
         form = lookup_key(title)
         if selected is not None and form in projection_only_norm:
@@ -913,7 +1011,7 @@ def _build_registry(
 
     memory_orphans: list[dict] = []
     memory_bindings = _bindings(memory_meta) if selected is not None else memory_meta
-    for slug in _read_memory_slugs(memory_dir, problems):
+    for slug in _read_memory_slugs(memory_dir, reads):
         memory_key = binding_form(slug) if selected is not None else slug
         if memory_key in memory_bindings:
             parent = memory_bindings[memory_key]
@@ -935,7 +1033,7 @@ def _build_registry(
             memory_orphans.append({"slug": slug, "kind": "unmatched"})
 
     bridge_orphans: list[str] = []
-    for name in _read_bridge_names(bridge_db_path, problems):
+    for name in _read_bridge_names(bridge_db_path, reads):
         entry = resolve_entry(name)
         if entry is not None:
             if name not in entry.bridge_names:
@@ -944,17 +1042,7 @@ def _build_registry(
         else:
             bridge_orphans.append(name)
 
-    cant_tell = list(dict.fromkeys(line for _, line in problems))
-    old_sources = [
-        line
-        for line in (
-            _dated_line(bridge_db_path, generated_at),
-            _dated_line(memory_dir, generated_at, "project_*.md"),
-        )
-        if line
-    ]
-    for line in cant_tell + old_sources:
-        logger.warning("%s", line)
+    coverage = _coverage(reads, public_policy=selected is None, now=generated_at)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -992,12 +1080,53 @@ def _build_registry(
                 notion_ambiguous, key=lambda row: str(row["title"])
             ),
         },
+        "sources": coverage["sources"],
         "warnings": {
             "normalized_key_collisions": collisions,
-            "cant_tell": cant_tell,
-            "partial_counts": sorted({count for count, _ in problems}),
-            "old_sources": old_sources,
+            "cant_tell": coverage["cant_tell"],
+            "partial_counts": coverage["partial_counts"],
+            "old_sources": coverage["old_sources"],
         },
+    }
+
+
+def _coverage(
+    reads: dict[str, SourceRead], *, public_policy: bool, now: datetime
+) -> dict[str, Any]:
+    """Everything the registry says about how much it read, from the reads alone."""
+    sources: dict[str, dict[str, str]] = {}
+    cant_tell: list[str] = []
+    partial: set[str] = set()
+    old: list[str] = []
+    for name, read in reads.items():
+        row = {"state": read.state}
+        if read.path is not None:
+            row["file"] = _shown(read.path)
+        if read.reason:
+            row["reason"] = read.reason
+        sources[name] = row
+        if read.state in (IN_PART, NOT_READ):
+            what = row.get("file", "the Notion scoring pages")
+            part = "all of " if read.state == IN_PART else ""
+            cant_tell.append(f"can't tell: could not read {part}{what} ({read.reason})")
+            partial.update(_FEEDS[name])
+            # Without its settings the public policy fell back to built-in entries.
+            if name == "settings" and public_policy:
+                partial.add("entry_count")
+        # Only what was read has an age worth telling.
+        if read.state in (COMPLETE, IN_PART) and name in ("bridge_db", "memory_dir"):
+            line = _dated_line(
+                read.path, now, "project_*.md" if name == "memory_dir" else ""
+            )
+            if line:
+                old.append(line)
+    for line in cant_tell + old:
+        logger.warning("%s", line)
+    return {
+        "sources": sources,
+        "cant_tell": cant_tell,
+        "partial_counts": sorted(partial),
+        "old_sources": old,
     }
 
 
@@ -1108,13 +1237,21 @@ def resolve(name: str, index: dict) -> dict | None:
     return None
 
 
-def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
+def fetch_scoring_pageids(
+    data_source_id: str, token: str, failed: list[str] | None = None
+) -> dict[str, str]:
     """Read Project Name -> page_id from the Notion Project Portfolio DB.
 
     Uses the auditor's Notion client; paginates the data source. Returns an
-    empty dict on transport failure. Conflicting identities abort publication.
+    empty dict on transport failure, and says why in ``failed`` so that the
+    empty dict is not read as "no pages". Conflicting identities abort publication.
     """
     from github_repo_auditor.notion_client import query_notion_collection
+
+    def short(reason: str) -> dict[str, str]:
+        if failed is not None:
+            failed.append(reason)
+        return {}
 
     rows = []
     cursor: str | None = None
@@ -1126,41 +1263,41 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 body["start_cursor"] = cursor
             response = query_notion_collection(data_source_id, token, body=body)
             if response is None or response.status_code != 200:
-                return {}
+                return short("the answer was not whole")
             payload = response.json()
             if not isinstance(payload.get("results"), list) or not isinstance(
                 payload.get("has_more"), bool
             ):
-                return {}
+                return short("the answer was not whole")
             if "request_status" in payload:
                 request_status = payload["request_status"]
                 if (
                     not isinstance(request_status, dict)
                     or request_status.get("type") != "complete"
                 ):
-                    return {}
+                    return short("the answer was not whole")
             for page in payload["results"]:
                 if (
                     not isinstance(page, dict)
                     or not isinstance(page.get("id"), str)
                     or not page["id"].strip()
                 ):
-                    return {}
+                    return short("the answer was not whole")
                 title_prop = page.get("properties", {}).get("Project Name")
                 if not isinstance(title_prop, dict) or not isinstance(
                     title_prop.get("title"), list
                 ):
-                    return {}
+                    return short("the answer was not whole")
                 segments = title_prop["title"]
                 if not all(isinstance(seg.get("plain_text"), str) for seg in segments):
-                    return {}
+                    return short("the answer was not whole")
                 name = "".join(seg.get("plain_text", "") for seg in segments).strip()
                 if name:
                     page_id = _page_identity(page["id"], strict=False)
                     rows.append((name, page_id))
             if not payload["has_more"]:
                 if payload.get("next_cursor") is not None:
-                    return {}
+                    return short("the answer was not whole")
                 break
             cursor = payload.get("next_cursor")
             if (
@@ -1168,12 +1305,12 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 or not cursor.strip()
                 or cursor in seen_cursors
             ):
-                return {}
+                return short("the answer was not whole")
             seen_cursors.add(cursor)
     except IdentityError:
         raise
     except Exception:
-        return {}
+        return short("the request failed")
     # Only complete, structurally valid collections establish ownership.
     result: dict[str, str] = {}
     for name, page_id in rows:
