@@ -188,7 +188,7 @@ class GitHubClient:
                     and (last < page or (last > page) != ("next" in links))
                 )
                 or (page == 1 and links and "next" not in links)
-                or ("next" in links and (not rows or last is None))
+                or ("next" in links and (len(rows) != 100 or last is None))
             ):
                 raise ValueError("Inconsistent private owner inventory continuation.")
             if "next" not in links:

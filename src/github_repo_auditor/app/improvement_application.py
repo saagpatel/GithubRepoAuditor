@@ -11,6 +11,7 @@ from github_repo_auditor.github_client import GitHubClient
 
 def _run_apply_improvements_mode(args, parser) -> None:
     from github_repo_auditor.repo_improver import (
+        check_improvement_mode,
         apply_metadata_updates,
         apply_readme_updates,
         generate_execution_report,
@@ -27,6 +28,7 @@ def _run_apply_improvements_mode(args, parser) -> None:
     if not apply_readmes and not apply_metadata:
         parser.error("--apply-metadata / --apply-readmes requires --improvements-file")
 
+    check_improvement_mode(getattr(args, "dry_run", False))
     cache = None if args.no_cache else ResponseCache()
     client = GitHubClient(token=args.token, cache=cache)
     output_dir = Path(args.output_dir)

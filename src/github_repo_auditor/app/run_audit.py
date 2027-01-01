@@ -320,7 +320,12 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
     scope = _export_scope(args, repos, errors)
     resumed_names: set[str] = set()
     resumed_audits: list[RepoAudit] = []
-    if getattr(args, "resume", False):
+    # Progress records lack a binding to the current scoring context and pushes.
+    if scope and getattr(args, "resume", False):
+        print_info(
+            "Private export reanalyzes the complete inventory instead of using saved progress."
+        )
+    if not scope and getattr(args, "resume", False):
         from github_repo_auditor.progress import load_progress
 
         saved = load_progress(output_dir)

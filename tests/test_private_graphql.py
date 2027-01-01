@@ -155,7 +155,8 @@ def test_private_inventory_never_falls_back_to_cached_or_public(
 
 
 @pytest.mark.parametrize(
-    "problem", ["shape", "repeated", "malformed", "missing", "contradiction", None]
+    "problem",
+    ["shape", "repeated", "malformed", "missing", "contradiction", "short", None],
 )
 def test_owner_continuation(metadata, monkeypatch, problem):
     from github_repo_auditor.github_client import API_BASE
@@ -170,7 +171,14 @@ def test_owner_continuation(metadata, monkeypatch, problem):
     header = link(2, "next") + ", " + link(2, "last")
     first = Mock(
         status_code=200,
-        json=lambda: [{"full_name": "sample/widget"}],
+        json=lambda: (
+            [{"full_name": "sample/widget"}]
+            + (
+                []
+                if problem == "short"
+                else [{"full_name": f"sample/r{i}"} for i in range(99)]
+            )
+        ),
         headers={"Link": header},
     )
     second = Mock(
@@ -192,5 +200,5 @@ def test_owner_continuation(metadata, monkeypatch, problem):
         with pytest.raises(ValueError):
             client._private_inventory()
     else:
-        assert len(client._private_inventory()) == 2
-    assert request.call_count == (1 if problem == "missing" else 2)
+        assert len(client._private_inventory()) == 101
+    assert request.call_count == (1 if problem in ("missing", "short") else 2)

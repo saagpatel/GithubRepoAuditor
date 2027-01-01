@@ -94,3 +94,143 @@ def test_private_growth_needs_refresh(monkeypatch, tmp_path, sample_metadata):
             existing_report_data={"portfolio_baseline_size": 1},
         )
     write.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["metadata", "readme", "ledger"])
+def test_improvement_campaign_guard(monkeypatch, tmp_path, kind):
+    from github_repo_auditor import draft_readmes, repo_improver
+    from github_repo_auditor.app import improvement_application
+
+    monkeypatch.setenv("GHRA_IDENTITY_SHA256", "fixture")
+    args = SimpleNamespace(
+        apply_metadata=kind == "metadata",
+        apply_readmes=kind != "metadata",
+        improvements_file=None if kind == "ledger" else str(tmp_path / "updates.json"),
+        dry_run=False,
+        no_cache=True,
+        token=None,
+        username="sample",
+        output_dir=tmp_path,
+    )
+    row = {
+        "repo": "other/widget",
+        "readme": "fixture",
+        "description": "fixture",
+        "content": "fixture",
+        "path": "fixture",
+    }
+    if args.improvements_file:
+        (tmp_path / "updates.json").write_text(
+            '{"other/widget":{"description":"fixture","readme":"fixture"}}'
+        )
+    approved = Mock(
+        return_value=[
+            SimpleNamespace(repo_name="widget", readme="fixture", state="approved")
+        ]
+    )
+    monkeypatch.setattr(draft_readmes, "load_approved_drafts", approved)
+    mark = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(draft_readmes, "mark_draft_applied", mark)
+    with pytest.raises(private_identity.IdentityError):
+        improvement_application._run_apply_improvements_mode(args, Mock())
+    approved.assert_not_called()
+    mark.assert_not_called()
+    client = Mock()
+    for writer in (
+        repo_improver.apply_metadata_updates,
+        repo_improver.apply_readme_updates,
+        repo_improver.apply_file_updates,
+    ):
+        with pytest.raises(private_identity.IdentityError):
+            writer(client, "sample", [row])
+        assert writer(client, "sample", [row], dry_run=True)
+    assert not client.mock_calls
+
+
+@pytest.mark.parametrize("change", ["push", "profile"])
+def test_private_resume_reanalyzes_full_inventory(
+    monkeypatch, tmp_path, sample_metadata, change
+):
+    from copy import deepcopy
+    from github_repo_auditor.models import RepoAudit
+
+    monkeypatch.setenv("GHRA_IDENTITY_FILE", "fixture")
+    args = SimpleNamespace(
+        preflight_mode="off",
+        token=None,
+        no_cache=True,
+        username="user",
+        output_dir=tmp_path,
+        skip_archived=False,
+        skip_forks=False,
+        repos=[],
+        incremental=False,
+        resume=True,
+        notion=True,
+        campaign=None,
+        scoring_profile=None,
+        portfolio_profile="default",
+        collection=None,
+    )
+    other = deepcopy(sample_metadata)
+    other.name = "another"
+    other.full_name = "user/another"
+    inventory = [sample_metadata, other]
+    fresh = [
+        RepoAudit(
+            metadata=item,
+            analyzer_results=[],
+            overall_score=0.7,
+            completeness_tier="functional",
+        )
+        for item in inventory
+    ]
+    stale = fresh[0].to_dict()
+    stale["overall_score"] = 0.1
+    if change == "push":
+        stale["metadata"]["pushed_at"] = "2020-01-01T00:00:00Z"
+    load = Mock(
+        return_value=(
+            [stale],
+            {"scoring_profile": "old" if change == "profile" else "default"},
+        )
+    )
+    monkeypatch.setattr("github_repo_auditor.progress.load_progress", load)
+    monkeypatch.setattr(run_audit, "GitHubClient", Mock())
+    monkeypatch.setattr(run_audit, "_fetch_repo_metadata", lambda *_: (inventory, []))
+    analyze = Mock(return_value=fresh)
+    monkeypatch.setattr(run_audit, "_analyze_repos", analyze)
+    monkeypatch.setattr(run_audit, "_apply_requested_reconciliation", Mock())
+    monkeypatch.setattr(run_audit, "_print_output_summary", Mock())
+    monkeypatch.setattr(run_audit, "_finish_notion_sync", Mock())
+    output = Mock(return_value={})
+    monkeypatch.setattr(run_audit, "_write_report_outputs", output)
+    run_audit._run_main_audit_cycle(args, None)
+    load.assert_not_called()
+    assert analyze.call_args.args[0] == inventory
+    report = output.call_args.args[0]
+    assert report.portfolio_baseline_size == 2 and report.audits == fresh
+    assert analyze.call_args.kwargs[
+        "portfolio_lang_freq"
+    ] == run_audit._portfolio_lang_freq_for_filtered_baseline(inventory)
+    args.resume = False
+    args.incremental = True
+    monkeypatch.setattr(
+        run_audit,
+        "_load_latest_report",
+        lambda _: (tmp_path / "report.json", report.to_dict()),
+    )
+    monkeypatch.setattr(
+        "github_repo_auditor.history.load_fingerprints",
+        lambda _: {
+            r.name: {"pushed_at": r.pushed_at.isoformat() if r.pushed_at else None}
+            for r in inventory
+        },
+    )
+    regenerate = Mock()
+    monkeypatch.setattr(run_audit, "_regenerate_outputs_from_latest_report", regenerate)
+    run_audit._run_main_audit_cycle(args, None)
+    assert regenerate.call_args.kwargs["expected_repositories"] == {
+        r.full_name for r in inventory
+    }
+    analyze.assert_called_once()
