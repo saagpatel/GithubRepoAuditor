@@ -130,11 +130,12 @@ def test_partial_graphql_blocks_both_providers(metadata, monkeypatch, second, ca
     monkeypatch.setattr(ops_writeback, "apply_github_writeback", github)
     monkeypatch.setattr(notion_sync, "sync_campaign_actions", notion)
     monkeypatch.setattr(run_audit, "_analyze_repos", Mock(side_effect=AssertionError))
-    with pytest.raises(ValueError, match="Incomplete GraphQL"):
+    with pytest.raises(ValueError, match="Private audit failed"):
         run_audit._run_main_audit_cycle(args, None)
     assert post.call_count == 2
     assert post.call_args.kwargs["json"]["variables"]["cursor"] == "next"
     assert "provider detail" not in caplog.text
+    assert post.call_count == 2
     github.assert_not_called()
     notion.assert_not_called()
 

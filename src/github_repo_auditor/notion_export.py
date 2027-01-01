@@ -298,35 +298,60 @@ def _check_batch_access(fd: int, *, directory: bool) -> None:
 
 def _publish_private_batch(directory: Path, date: str, payload: str) -> Path:
     """Atomically publish under an owner-only directory, without following links."""
-    import secrets
-
     if datetime.strptime(date, "%Y-%m-%d").date().isoformat() != date:
         raise IdentityError("Invalid private export date.")
     folder = directory / ".private-audit"
-    folder.mkdir(mode=0o700, exist_ok=True)
-    target = f"events-{date}-{secrets.token_hex(16)}.json"
-    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    from github_repo_auditor.report_exports import _trusted_directory
+
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        _check_batch_access(fd, directory=True)
-        temporary = ".pending-" + secrets.token_hex(16)
-        out = os.open(
-            temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=fd,
+        _trusted_directory(parent, directory, parent=True)
+        try:
+            os.mkdir(folder.name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        fd = os.open(
+            folder.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
         )
         try:
-            with os.fdopen(out, "w", encoding="utf-8") as stream:
-                _check_batch_access(stream.fileno(), directory=False)
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, target, src_dir_fd=fd, dst_dir_fd=fd)
-        except BaseException:
-            os.unlink(temporary, dir_fd=fd)
-            raise
+
+            def verify():
+                _trusted_directory(parent, directory, parent=True)
+                _check_batch_access(fd, directory=True)
+                if not os.path.samestat(folder.lstat(), os.fstat(fd)):
+                    raise OSError("Private directory changed.")
+
+            verify()
+            return _write_batch(folder, fd, date, payload, verify)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(parent)
+
+
+def _write_batch(folder, fd, date, payload, verify):
+    import secrets
+
+    target = f"events-{date}-{secrets.token_hex(16)}.json"
+    temporary = ".pending-" + secrets.token_hex(16)
+    out = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=fd,
+    )
+    try:
+        with os.fdopen(out, "w", encoding="utf-8") as stream:
+            _check_batch_access(stream.fileno(), directory=False)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        verify()
+        os.replace(temporary, target, src_dir_fd=fd, dst_dir_fd=fd)
+    except BaseException:
+        os.unlink(temporary, dir_fd=fd)
+        raise
+    verify()
     return folder / target
 
 
@@ -388,7 +413,7 @@ def export_notion_events(
         },
     }
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(mode=0o700 if selection else 0o777, parents=True, exist_ok=True)
     events_path = output_dir / f"notion-audit-events-{date}.json"
     payload = json.dumps(output, indent=2)
     if selection is not None:

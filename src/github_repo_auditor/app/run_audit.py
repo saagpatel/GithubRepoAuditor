@@ -261,7 +261,77 @@ def _export_scope(args, repos, errors) -> dict:
     return {"expected_repositories": names}
 
 
+class _PrivateScoringClient(GitHubClient):
+    """Reject failed or unfinished scoring requests before best-effort fallbacks."""
+
+    failed = False
+
+    def _checked(self, url, params, retry):
+        from github_repo_auditor.strict_json import load_unique_json
+
+        try:
+            import time
+
+            for attempt in range(4):
+                response = self._request(url, params, allow_redirects=False)
+                if not retry or response.status_code != 202 or attempt == 3:
+                    break
+                time.sleep(2 ** (attempt + 1))
+            if response.status_code != 200 or response.history:
+                raise ValueError
+            data = load_unique_json(response.content)
+            mapping = url.endswith(
+                (
+                    "/community/profile",
+                    "/stats/participation",
+                    "/dependency-graph/sbom",
+                    "/languages",
+                )
+            )
+            if not isinstance(data, dict if mapping else list):
+                raise ValueError
+            return data
+        except Exception:
+            self.failed = True
+            raise ValueError("Incomplete private scoring input.") from None
+
+    def _fetch_json(self, url, params=None):
+        return self._checked(url, params, False)
+
+    def _fetch_json_with_202_retry(self, url, params=None):
+        return self._checked(url, params, True)
+
+
 def _run_main_audit_cycle(args, config_inspection) -> None:
+    if not _private_notion_run(args):
+        return _audit_cycle(args, config_inspection)
+    import logging
+    from contextlib import redirect_stderr, redirect_stdout
+
+    _check_private_options(args)
+    # The CLI owns this cycle, including analyzer worker threads. Keep raw
+    # diagnostics out of logs and restore stream and logging state on every exit.
+    previous = logging.root.manager.disable
+    try:
+        with (
+            open(os.devnull, "w") as sink,
+            redirect_stdout(sink),
+            redirect_stderr(sink),
+        ):
+            logging.disable(sys.maxsize)
+            _audit_cycle(args, config_inspection)
+    except SystemExit as exc:
+        raise SystemExit(1 if exc.code else 0) from None
+    except Exception:
+        raise ValueError(
+            "Private audit failed. Check inventory, analysis and storage."
+        ) from None
+    finally:
+        logging.disable(previous)
+    print_info("Private audit cycle completed.")
+
+
+def _audit_cycle(args, config_inspection) -> None:
     from github_repo_auditor.diagnostics import (
         format_preflight_summary,
         run_diagnostics,
@@ -271,8 +341,15 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
     if _private_notion_run(args):
         _check_private_options(args)
     if args.preflight_mode != "off":
+        diagnostic_args = args
+        if _private_notion_run(args):
+            from copy import copy
+
+            diagnostic_args = copy(args)
+            diagnostic_args.repos = []
+            diagnostic_args.incremental = False
         preflight = run_diagnostics(
-            args, config_inspection=config_inspection, full=False
+            diagnostic_args, config_inspection=config_inspection, full=False
         )
         setattr(args, "_preflight_summary", preflight.to_preflight_summary())
         print_info(format_preflight_summary(preflight))
@@ -688,7 +765,10 @@ def _analyze_repos(
             _warehouse_conn = None
 
     def _analyze_one(repo_meta: RepoMetadata, repo_path: Path) -> RepoAudit:
-        worker_client = GitHubClient(token=client.token, cache=client.cache)
+        worker_class = (
+            _PrivateScoringClient if _private_notion_run(args) else GitHubClient
+        )
+        worker_client = worker_class(token=client.token, cache=client.cache)
         _commit_sha = repo_meta.pushed_at.isoformat() if repo_meta.pushed_at else ""
         results = run_all_analyzers(
             repo_path,
@@ -703,7 +783,7 @@ def _analyze_repos(
             from github_repo_auditor.analyzers import ALL_ANALYZERS
 
             expected = sorted(x.name for x in [*ALL_ANALYZERS, *extra_analyzers])
-            if sorted(r.dimension for r in results) != expected:
+            if worker_client.failed or sorted(r.dimension for r in results) != expected:
                 raise ValueError("Incomplete private analyzer set.")
         return score_repo(
             repo_meta,
@@ -1757,7 +1837,11 @@ def _run_targeted_audit(
     target_names = _resolve_repo_names(args.repos)
     print_status(f"Targeted audit: {len(target_names)} repos")
 
-    if existing_report_path is None and existing_report_data is None:
+    if (
+        not _private_notion_run(args)
+        and existing_report_path is None
+        and existing_report_data is None
+    ):
         existing_report_path, existing_report_data = _load_latest_report(output_dir)
 
     filtered_repos = _filter_repos(
@@ -1951,20 +2035,19 @@ def _run_incremental_audit(
     """Only re-audit repos whose pushed_at changed since last run."""
     from github_repo_auditor.history import load_fingerprints
 
-    existing_report_path, existing_report_data = _load_latest_report(output_dir)
-    if not existing_report_path or not existing_report_data:
-        if _private_notion_run(args):
-            raise ValueError("Private incremental export needs a baseline.")
-        print_warning("No previous audit report found. Run a full audit first.")
-        return
-
-    fingerprints = load_fingerprints(output_dir / ".audit-fingerprints.json")
-    if not fingerprints:
-        if _private_notion_run(args):
-            raise ValueError("Private incremental export needs fingerprints.")
-        print_warning("No fingerprints found. Run a full audit first.")
-        print_info(f"Usage: python -m github_repo_auditor {args.username}")
-        return
+    if _private_notion_run(args):
+        existing_report_path, existing_report_data = None, None
+        fingerprints = {}
+    else:
+        existing_report_path, existing_report_data = _load_latest_report(output_dir)
+        if not existing_report_path or not existing_report_data:
+            print_warning("No previous audit report found. Run a full audit first.")
+            return
+        fingerprints = load_fingerprints(output_dir / ".audit-fingerprints.json")
+        if not fingerprints:
+            print_warning("No fingerprints found. Run a full audit first.")
+            print_info(f"Usage: python -m github_repo_auditor {args.username}")
+            return
 
     repos = _filter_repos(
         all_repos, skip_forks=args.skip_forks, skip_archived=args.skip_archived

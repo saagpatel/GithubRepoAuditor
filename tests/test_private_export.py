@@ -39,6 +39,9 @@ def private(monkeypatch, tmp_path):
         "github_repo_auditor.linux_publication_mount.require_linux_mount",
         lambda *a, **kw: None,
     )
+    monkeypatch.setattr(
+        "github_repo_auditor.report_exports.require_linux_mount", lambda *a, **kw: None
+    )
     monkeypatch.setenv("GHRA_IDENTITY_FILE", "fixture")
     selected = Mock(
         return_value={
@@ -460,3 +463,132 @@ def test_missing_analysis(private, key):
         del row[key]
     with pytest.raises(private_identity.IdentityError, match="successful analysis"):
         notion_export.select_export([row], SCOPE, targeted=True, campaign=False)
+
+
+@pytest.mark.parametrize("failure", ["profile", "stats", "empty"])
+def test_scoring_inputs(tmp_path, monkeypatch, sample_metadata, failure):
+    from github_repo_auditor.analyzers.activity import ActivityAnalyzer
+    from github_repo_auditor.analyzers.community_profile import CommunityProfileAnalyzer
+    from requests import Response
+
+    client = run_audit._PrivateScoringClient(token="fixture")
+
+    def reply(url, **kwargs):
+        r = Response()
+        r.status_code = (
+            503
+            if failure == "profile"
+            else 202
+            if failure == "stats" and url.endswith("commit_activity")
+            else 200
+        )
+        r._content = b"{}" if url.endswith("profile") else b"[]"
+        return r
+
+    get = Mock(side_effect=reply)
+    monkeypatch.setattr(client.session, "get", get)
+    monkeypatch.setattr("github_repo_auditor.github_client.time.sleep", lambda _: None)
+    if failure == "empty":
+        for analyzer in (CommunityProfileAnalyzer(), ActivityAnalyzer()):
+            analyzer.analyze(tmp_path, sample_metadata, client)
+        assert not client.failed
+    else:
+        analyzer = (
+            CommunityProfileAnalyzer() if failure == "profile" else ActivityAnalyzer()
+        )
+        with pytest.raises(ValueError, match="scoring input"):
+            analyzer.analyze(tmp_path, sample_metadata, client)
+        assert client.failed
+        if failure == "stats":
+            assert (
+                sum(c.args[0].endswith("commit_activity") for c in get.call_args_list)
+                == 4
+            )
+
+
+@pytest.mark.parametrize("redirect", ["link", "replace", "writable"])
+def test_private_root(private, tmp_path, monkeypatch, redirect):
+    import os
+
+    root = tmp_path / "root"
+    target = tmp_path / "other"
+    target.mkdir()
+    if redirect == "link":
+        root.symlink_to(target)
+    else:
+        root.mkdir()
+    if redirect == "replace":
+        replace = os.replace
+
+        def swap(*args, **kwargs):
+            replace(*args, **kwargs)
+            root.rename(tmp_path / "moved")
+            root.symlink_to(target)
+
+        monkeypatch.setattr(os, "replace", swap)
+    if redirect == "writable":
+        root.chmod(0o777)
+    with pytest.raises(OSError):
+        notion_export._publish_private_batch(root, "2026-01-01", "private")
+    assert not list(target.iterdir())
+
+
+def test_clean_private_cycles(
+    private, monkeypatch, tmp_path, sample_metadata, capsys, caplog
+):
+    import logging
+    from github_repo_auditor.models import RepoAudit, AnalyzerResult
+
+    sample_metadata.name = "Widget"
+    sample_metadata.full_name = "sample/Widget"
+    args = SimpleNamespace(
+        notion=True,
+        notion_sync=False,
+        preflight_mode="off",
+        token=None,
+        no_cache=False,
+        username="sample",
+        output_dir=tmp_path,
+        skip_archived=False,
+        skip_forks=False,
+        repos=[],
+        incremental=False,
+        resume=False,
+        campaign=None,
+        scoring_profile=None,
+        portfolio_profile="default",
+        collection=None,
+        diff=None,
+    )
+    monkeypatch.setattr(
+        run_audit, "_fetch_repo_metadata", lambda *_: ([sample_metadata], [])
+    )
+    monkeypatch.setattr(
+        run_audit, "_load_latest_report", Mock(side_effect=AssertionError)
+    )
+
+    def analyze(*a, **kw):
+        print("Widget")
+        logging.warning("Widget")
+        return [
+            RepoAudit(
+                metadata=sample_metadata,
+                analyzer_results=[AnalyzerResult(**r) for r in ROW["analyzer_results"]],
+                overall_score=0.5,
+                completeness_tier="functional",
+            )
+        ]
+
+    monkeypatch.setattr(run_audit, "_analyze_repos", analyze)
+    for mode in ("full", "incremental", "targeted"):
+        args.incremental = mode == "incremental"
+        args.repos = ["Widget"] if mode == "targeted" else []
+        run_audit._run_main_audit_cycle(args, None)
+    assert len(list((tmp_path / ".private-audit").glob("events*"))) == 3
+    monkeypatch.setattr(
+        run_audit, "_analyze_repos", Mock(side_effect=RuntimeError("Widget"))
+    )
+    with pytest.raises(ValueError) as err:
+        run_audit._run_main_audit_cycle(args, None)
+    out = capsys.readouterr()
+    assert "Widget" not in out.out + out.err + caplog.text + str(err.value)
