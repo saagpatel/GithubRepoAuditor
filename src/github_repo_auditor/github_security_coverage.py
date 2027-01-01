@@ -1543,7 +1543,14 @@ def _fetch_provider(
             if reserve_reached:
                 budget.stop_reason = "quota_reserve"
             prior_counts = prior.get("counts")
-            if prior.get("state") != "observed" or not isinstance(prior_counts, dict):
+            # Only the first request carries the prior tag, so only its "not
+            # modified" speaks for the prior receipt.
+            if (
+                not first_response
+                or not prior_etag
+                or prior.get("state") != "observed"
+                or not isinstance(prior_counts, dict)
+            ):
                 return (
                     _provider_result(
                         provider,
