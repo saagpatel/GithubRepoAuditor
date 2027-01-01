@@ -315,20 +315,23 @@ def _apart(one: Value, other: Value) -> bool:
     return any(a[0] == b[0] and a[1] != b[1] for a, b in zip(one.branch, other.branch))
 
 
-def _worlds(group: _Group) -> List[Dict[str, Tuple[int, Value]]]:
-    """The object as it is, or as each choice of the branches in a template makes it."""
-    if not any(value.branch for _, value in group.found.values()):
+def _worlds(group: _Group, arms: Dict[int, int], whole: Set[int]) -> List[Dict[str, Tuple[int, Value]]]:
+    """The object as it is, or as each way makes it in which the conditions of a template can turn out. In each, the last
+    of two equal keys counts. `arms`: how many branches each condition has; `whole`: those of which one is always used."""
+    entries = [*group.others, *group.found.items()]
+    seen: Dict[int, Set[int]] = {}
+    for _, (_, value) in entries:
+        for condition, arm in value.branch:
+            seen.setdefault(condition, set()).add(arm)
+    if not seen:
         return [group.found]
-    choices: Dict[str, List[Tuple[int, Value]]] = {}
-    for name, entry in (*group.others, *group.found.items()):
-        choices.setdefault(name, []).append(entry)
-    worlds = []  # each with one entry or none for a name, and only such as can stand together
-    for picked in itertools.islice(itertools.product(*((*entries, None) for entries in choices.values())), 300):
-        world = {name: entry for name, entry in zip(choices, picked) if entry}
-        if not any(_apart(one[1], other[1]) for one, other in itertools.combinations(world.values(), 2)):
-            worlds.append(world)
-    places = [{pos for pos, _ in world.values()} for world in worlds]
-    return [world for world, here in zip(worlds, places) if not any(here < other for other in places)]
+    choices = [[*sorted(used), *([] if condition in whole and len(used) == arms[condition] else [-1])] for condition, used in seen.items()]
+    worlds = {}
+    for picked in itertools.islice(itertools.product(*choices), 300):
+        turned = set(zip(seen, picked))
+        world = {name: entry for name, entry in entries if turned.issuperset(entry[1].branch)}
+        worlds[frozenset(pos for pos, _ in world.values())] = world
+    return [world for here, world in worlds.items() if not any(here < other for other in worlds)]
 
 
 def _carries_on(part) -> bool:
@@ -404,10 +407,11 @@ class _Reader:
         self.kind, self.finds = kind, finds
         self.groups = [_Group("", -1)]
         self.branch: List[Tuple[int, int]] = []  # of each open {% if %}: which one, and which of its parts
-        self.branches = 0
+        self.arms: Dict[int, int] = {}  # of each condition in a template, the number of its branches
+        self.whole: Set[int] = set()  # those with an {% else %}
 
     def settle(self, group: _Group) -> None:
-        for found in (*_worlds(group), *group.tables.values()):
+        for found in (*_worlds(group, self.arms, self.whole), *group.tables.values()):
             self.finds.settle(found, self.kind == "yaml")
         group.found, group.tables, group.others = {}, {}, []
 
@@ -464,8 +468,9 @@ class _Reader:
         if name in found and _apart(found[name][1], value):
             group.others.append((name, found.pop(name)))  # {% if %} and {% else %}: each has its own
         if name in found and mark == ":" and group.mark == "{":
+            if value.branch or any(entry[1].branch for other, entry in group.others if other == name) or found[name][1].branch:
+                group.others.append((name, found[name]))  # it counts when the condition turns out the other way
             self.finds.used.add(found[name][1].pos)  # of two equal keys in an object the last one counts
-            group.others = [(other, entry) for other, entry in group.others if other != name or _apart(entry[1], value)]
         elif name in found and found is group.found:
             self.settle(group)
             found = group.found
@@ -477,10 +482,14 @@ class _Reader:
     def tag(self, word: str) -> None:
         self.finish(";")
         if word in _OPENS:
-            self.branches += 1
-            self.branch.append((self.branches, 0))
+            self.arms[len(self.arms)] = 1
+            self.branch.append((len(self.arms) - 1, 0))
         elif word in _TURNS and self.branch:
-            self.branch[-1] = (self.branch[-1][0], self.branch[-1][1] + 1)
+            condition, arm = self.branch[-1]
+            self.arms[condition] += 1
+            self.branch[-1] = (condition, arm + 1)
+            if word in ("else", "empty"):
+                self.whole.add(condition)
         elif word.startswith("end") and self.branch:
             self.branch.pop()
 

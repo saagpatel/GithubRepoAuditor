@@ -155,6 +155,10 @@ class ObjectTests(ToolTestCase):
             ('{"command":"foo", {% if a %} "entrypoint":["uvx"] {% else %} "args":["bar"] {% endif %}}', [["foo", "bar"], ["uvx", "foo"]]),
             ('{ {% if a %} "command":["uvx", "x"], {% else %} "args":["foo"], {% endif %} "b":1 }', [["uvx", "x"]]), ('{ {% if a %} "command":"uvx", {% else %} "command":"npx", {% endif %} "command":"bunx", "args":["a"] }', [["bunx", "a"]]),
             ('{ {% if a %} "command":"uvx", {% endif %} {% if b %} "args":["a"] {% endif %} }', [["uvx", "a"]]), ('{ {% if a %} {% if b %} "command":"uvx", {% endif %} {% else %} "args":["a"] {% endif %} }', []), ('{"command":"uvx", {% set x = 1 %} "args":["a"]}', [["uvx", "a"]]),
+            ('{"command":"uvx", {% if a %} "command":"npx", {% endif %} "args":["foo"]}', [["npx", "foo"], ["uvx", "foo"]]), ('{"command":"uvx", {% if a %} "command":"npx", {% else %} "command":"bunx", {% endif %} "args":["foo"]}', [["bunx", "foo"], ["npx", "foo"]]),
+            ('{"command":"uvx", {% if a %} "command":"npx", {% elif b %} "command":"bunx", {% endif %} "args":["foo"]}', [["bunx", "foo"], ["npx", "foo"], ["uvx", "foo"]]), ('{"command":"uvx", {% if a %} "command":"npx", {% else %} "b":1, {% endif %} "args":["foo"]}', [["npx", "foo"], ["uvx", "foo"]]),
+            ('{"command":"uvx", {% if a %} "command":"npx", "command":"bunx", {% endif %} "args":["foo"]}', [["bunx", "foo"], ["uvx", "foo"]]), ('{"command":"uvx", {% if a %} "command":"npx", {% endif %} "args":["a"], {% if b %} "args":["b"] {% endif %}}', [["npx", "a"], ["npx", "b"], ["uvx", "a"], ["uvx", "b"]]),
+            ('{"command":"uvx", {% if a %} {% if b %} "command":"npx", {% endif %} {% endif %} "args":["foo"]}', [["npx", "foo"], ["uvx", "foo"]]), ('{ {% if a %} "command":"npx", {% endif %} "command":"uvx", "args":["foo"]}', [["uvx", "foo"]]),
         ):
             self.assertEqual(sorted(self.words("a.json", text)), want, text)
 
