@@ -242,11 +242,12 @@ def run_portfolio_context_recovery_mode(args: Any) -> None:
     )
     legacy_registry_path = Path(args.registry) if args.registry else registry_output
     catalog_path = Path(args.catalog) if args.catalog else None
+    include_notion = not getattr(args, "portfolio_truth_no_notion", False)
     build_result = build_portfolio_truth_snapshot(
         workspace_root=workspace_root,
         catalog_path=catalog_path,
         legacy_registry_path=legacy_registry_path,
-        include_notion=True,
+        include_notion=include_notion,
     )
     plan = build_context_recovery_plan(
         build_result.snapshot,
@@ -285,7 +286,7 @@ def run_portfolio_context_recovery_mode(args: Any) -> None:
         portfolio_report_output=portfolio_report_output,
         catalog_path=catalog_path,
         legacy_registry_path=legacy_registry_path,
-        include_notion=True,
+        include_notion=include_notion,
     )
     print_info(
         f"Applied context recovery to {len(apply_result.updated_projects)} projects "

@@ -6935,9 +6935,16 @@ def test_cli_portfolio_truth_no_notion_drops_previously_published_rows(
         )
         + "\n"
     )
-    monkeypatch.setattr(
-        "github_repo_auditor.portfolio_truth_sources.load_notion_project_context",
-        lambda _config_dir: None,
+    # A snapshot written just now that names the project: it must not be read.
+    snapshot = tmp_path / "sources" / "notion.json"
+    snapshot.parent.mkdir(exist_ok=True)
+    snapshot.write_text(
+        json.dumps(
+            {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "projects": [{"title": target_name}],
+            }
+        )
     )
     monkeypatch.setattr(
         "github_repo_auditor.portfolio_truth_publish._notion_project_context_configured",
@@ -6962,10 +6969,12 @@ def test_cli_portfolio_truth_no_notion_drops_previously_published_rows(
     def read_earlier_notion(*_args, **_kwargs):
         raise AssertionError("a run without Notion must not read earlier Notion rows")
 
-    for name in ("load_prior_notion_context", "resolve_notion_origin"):
-        monkeypatch.setattr(
-            f"github_repo_auditor.portfolio_truth_publish.{name}", read_earlier_notion
-        )
+    for target in (
+        "portfolio_truth_publish.load_prior_notion_context",
+        "portfolio_truth_publish.resolve_notion_origin",
+        "portfolio_truth_sources.load_notion_project_context",
+    ):
+        monkeypatch.setattr(f"github_repo_auditor.{target}", read_earlier_notion)
 
     # The guard against losing Notion rows must not stop a run that asked for none.
     main()
@@ -6974,6 +6983,9 @@ def test_cli_portfolio_truth_no_notion_drops_previously_published_rows(
     assert published["source_summary"]["notion_context_rows"] == 0
     assert published["source_summary"]["notion_context_carried_forward"] is False
     assert published["inputs"]["notion"]["mode"] == "unavailable"
+    registry = json.loads((output_dir / "project-registry.json").read_text())
+    assert registry["entries"]
+    assert not any(entry["notion_local_title"] for entry in registry["entries"])
     assert not any(
         project["advisory"][field]
         for project in published["projects"]
@@ -6983,6 +6995,104 @@ def test_cli_portfolio_truth_no_notion_drops_previously_published_rows(
             "notion_current_state",
         )
     )
+
+
+@pytest.mark.parametrize("without", [False, True])
+def test_context_recovery_honours_no_notion(
+    without: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from github_repo_auditor.app import portfolio_truth as app
+
+    asked: list[bool] = []
+
+    def build(**kwargs):
+        asked.append(kwargs["include_notion"])
+        return SimpleNamespace(snapshot=None)
+
+    def publish(**kwargs):
+        asked.append(kwargs["include_notion"])
+        return SimpleNamespace(
+            latest_path=tmp_path,
+            registry_output=tmp_path,
+            portfolio_report_output=tmp_path,
+        )
+
+    monkeypatch.setattr(app, "build_portfolio_truth_snapshot", build)
+    monkeypatch.setattr(app, "publish_portfolio_truth", publish)
+    monkeypatch.setattr(
+        app,
+        "build_context_recovery_plan",
+        lambda *_a, **_k: SimpleNamespace(projects=[], target_project_count=0),
+    )
+    monkeypatch.setattr(
+        app, "write_context_recovery_plan_artifacts", lambda *_a, **_k: ("", "")
+    )
+    monkeypatch.setattr(
+        app,
+        "apply_context_recovery_plan",
+        lambda *_a, **_k: SimpleNamespace(
+            failed_projects=[], updated_projects=[], skipped_projects=[]
+        ),
+    )
+
+    app.run_portfolio_context_recovery_mode(
+        SimpleNamespace(
+            output_dir=str(tmp_path / "output"),
+            workspace_root=str(tmp_path),
+            registry_output=None,
+            portfolio_report_output=None,
+            registry=None,
+            catalog=None,
+            apply_context_recovery=True,
+            context_recovery_limit=None,
+            portfolio_truth_no_notion=without,
+        )
+    )
+
+    assert asked == [not without, not without]
+
+
+@pytest.mark.parametrize("without", [False, True])
+def test_proposal_execution_honours_no_notion(
+    without: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from github_repo_auditor import (
+        automation_proposals,
+        automation_workflow,
+        portfolio_truth_reconcile,
+    )
+    from github_repo_auditor.app.automation_proposals import (
+        run_automation_proposals_mode,
+    )
+
+    asked: list[bool] = []
+
+    def build(**kwargs):
+        asked.append(kwargs["include_notion"])
+        return SimpleNamespace(snapshot=None)
+
+    monkeypatch.setattr(automation_proposals, "executable_proposals", lambda _: [1])
+    monkeypatch.setattr(
+        portfolio_truth_reconcile, "build_portfolio_truth_snapshot", build
+    )
+    monkeypatch.setattr(
+        automation_workflow, "execute_approved_proposals", lambda **_: []
+    )
+
+    run_automation_proposals_mode(
+        SimpleNamespace(
+            output_dir=str(tmp_path),
+            workspace_root=str(tmp_path),
+            execute_proposals=True,
+            portfolio_truth_no_notion=without,
+        )
+    )
+
+    assert asked == [not without]
 
 
 def test_publish_allow_empty_notion_without_prior_context_publishes_zero(
