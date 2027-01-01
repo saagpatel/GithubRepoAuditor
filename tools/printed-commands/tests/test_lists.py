@@ -9,7 +9,7 @@ from support import ToolTestCase
 from lists import line_starts, listed_commands
 from objects import is_shell
 
-KINDS = {".yml": "yaml", ".json": "json", ".toml": "toml", ".py": "code", ".js": "code"}
+KINDS = {".yml": "yaml", ".json": "json", ".toml": "toml", ".py": "python", ".js": "code"}
 
 
 class ListTests(ToolTestCase):
@@ -227,6 +227,47 @@ class ListTests(ToolTestCase):
         ):
             self.assertEqual(self.lists(path, text), [(line, ["uvx", "foo"])], text)
         self.assertEqual(self.lists("a.py", '# run(["uvx", "foo"])\n# {"command": "npx", "args": ["bar"]}'), [(1, ["uvx", "foo"])])
+
+    def test_dotted_keys_in_toml(self):
+        for text in ('a.command = "uvx"\na.args = ["foo"]', 'a."command" = "uvx"\n"a" . args = ["foo"]', 'x = { a.b.command = "uvx", a.b.args = ["foo"] }', '[t]\n"command" = "uvx"\n\'args\' = ["foo"]', 'a.command = "uvx"\nb.command = "x"\na.args = ["foo"]'):
+            self.assertEqual(self.words("a.toml", text), [["uvx", "foo"]], text)
+        for text in ('a."command" = "uvx"\nb."args" = ["foo"]', 'a.command = "uvx"\nargs = ["foo"]', 'command.x = "uvx"\nargs = ["foo"]', '"a.command" = "uvx"\n"a.args" = ["foo"]', 'a.command = "uvx"\n[b]\na.args = ["foo"]'):
+            self.assertEqual(self.words("a.toml", text), [], text)
+
+    def test_comments_of_each_language(self):
+        for before in ("print(1)", "x = 'a'", "y = []", "z", ""):
+            self.assertEqual(self.words("a.py", f'{before}# command = "uvx"\nargs = ["foo"]'), [], before)
+        self.assertEqual(self.words("a.py", 'command = "uvx"# why\nargs = ["foo"]# why'), [["uvx", "foo"]])
+        self.assertEqual(self.words("a.py", 'x(command="uvx", n=7 // 2, args=["foo"])'), [["uvx", "foo"]])
+        self.assertEqual(self.words("a.js", 'x({command: "uvx", n: this.#n, args: ["foo"]})//c'), [["uvx", "foo"]])
+
+    def test_a_list_that_is_changed_is_not_the_command(self):
+        for path, key in (("a.py", "command"), ("a.js", "const command"), ("a.py", "cmd")):
+            for more in ("[::-1]", "[1:]", " + more", ".reverse()", ".concat(more)", " if a else b"):
+                text = f'{key} = ["uvx", "foo"]{more}'
+                self.assertNotIn(True, [item.sure for item in listed_commands(text, line_starts(text), KINDS[path[1:]])], text)
+        self.assertEqual(self.words("a.py", 'command = ["uvx", "foo"][::-1]'), [])
+
+    def test_the_same_settings_written_in_another_way(self):
+        want = [["uvx", "foo"]]
+        for text in ("command: uvx\nargs: foo", "{command: uvx, args: foo}", "- {command: uvx, args: 'foo'}", "{command: uvx,\nargs: foo}", "{command: uvx, args: [foo]}\n---\n{command: uvx, args: [foo]}"):
+            for end in ("\n", "\r\n"):
+                self.assertEqual([list(w) for w in dict.fromkeys(map(tuple, self.words("a.yml", text.replace("\n", end))))], want, text)
+        for path, text in (("a.yml", 'command: "uvx"\nargs:\n  - "foo"\n'), ("a.toml", 'command = "uvx"\nargs = ["foo"]\n'), ("a.md", "command: uvx\nargs: [foo]\n"), ("a.py", 'command = "uvx"\nargs = ["foo"]\n')):
+            self.assertEqual(self.lists(path, text.replace("\n", "\r\n")), self.lists(path, text))
+        self.assertEqual(self.words("a.yml", "command: uvx\nargs:\n  - foo\n\n    other\n    - x\n\n\n    y\n  - bar"), [["uvx", "foo\nother - x\n\ny", "bar"]])
+
+    def test_the_time_grows_with_the_text(self):
+        def seconds(path: str, text: str) -> float:
+            start = time.process_time()
+            self.lists(path, text)
+            return time.process_time() - start
+
+        for path, part in (
+            ("a.yml", "{command: [uvx, a]}\n---\n"), ("a.yml", "{command:\n"), ("a.yml", "[command, {\n"), ("a.yml", "- {command: [\n"), ("a.yml", "command: [a\n"), ("a.yml", "command: 'a\n"), ("a.yml", "command: a\n\n"), ("a.yml", "- command: |\n   a\n"),
+            ("a.json", '{"command": ['), ("a.toml", "command = [\n"), ("a.py", "command = (\n"), ("a.md", "command: ({[`\n"), ("a.js", "command /* `\n"),
+        ):
+            self.assertLess(seconds(path, part * 20_000), 8, part)
 
     def test_is_shell(self):
         for words, want in ((["bash", "-c", "x"], True), (["/bin/sh", "-lc"], True), (["sh", "-e", "-c", "x"], True), (["bash", "x.sh"], False), ([], False), (["uvx", "-c"], False)):

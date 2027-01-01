@@ -40,6 +40,7 @@ class Finds:
         self.sure: List[Tuple[int, List[str]]] = []
         self.bare: List[Tuple[int, List[str]]] = []
         self.used: Set[int] = set()  # places of lists
+        self.vague: Set[int] = set()  # places of lists that are only a part of a value
         self.spent: Set[int] = set()  # numbers of lines
 
     def nested(self, text: str, pos: int, depth: int, exact: bool = True, note: bool = False) -> None:
@@ -55,19 +56,25 @@ class Finds:
             self.sure.extend((pos + at if exact else pos, words) for at, words in inner.sure)
         self.bare.extend((pos + at if exact else pos, words) for at, words in inner.bare if at not in inner.used)
 
-    def settle(self, found: Dict[str, Tuple[int, Value]]) -> None:
+    def settle(self, found: Dict[str, Tuple[int, Value]], yaml: bool = False) -> None:
         """One object is complete: does it hold a command? Kubernetes and MCP settings have `command` and `args`, and
         compose has `entrypoint` and `command`, where a plain text is split into words as a shell does."""
         known = {key: value for key, (_, value) in found.items() if value.kind != "null"}
+        self.used.update(value.pos for value in known.values() if value.kind == "odd")
+        if yaml and "args" in known and known["args"].kind == "text":
+            known["args"].kind = "list"  # one argument, written without a list
         keys = ("command", "args") if "command" in known and "args" in known else tuple(key for key in KEYS[:2] if key in known)
         values = [known[key] for key in keys]
         if not values or (len(values) == 1 and values[0].kind != "list"):
             return
         if any(value.kind == "odd" for value in values):
-            self.used.update(value.pos for value in values)
+            self.used.update(value.pos for value in values)  # the others too: they are a part of something unknown
             return
         if "args" in keys:
-            if values[1].kind != "list" or (values[0].kind == "text" and re.search(r"\s", values[0].words[0])):
+            if values[1].kind != "list":
+                self.used.update(value.pos for value in values)
+                return
+            if values[0].kind == "text" and re.search(r"\s", values[0].words[0]):
                 return  # a text of several words is a whole command, and is read as such
             words = values[0].words + values[1].words
         else:
@@ -109,6 +116,11 @@ _TOKENS = {
     "code": (
         r"(?P<skip>[ \t\r\f]+|\\\n)", r"(?P<line>\n)", rf"(?P<note>(?<![\w.:$])//[^\n]*|(?<![^\s,\[({{;])\#[^\n]*|{_SLASH_NOTE})",
         rf"(?P<text>(?:\b[rRbBfFuU]{{1,2}}|\$?@|@?\$)?(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')|(?<![/\\'\"])`(?:[^`\\]|\\[\s\S])*+`)",
+        _MARK, _OTHER, _SEP, r"(?P<word>[\w$./@~-]+)",
+    ),
+    "python": (
+        r"(?P<skip>[ \t\r\f]+|\\\n)", r"(?P<line>\n)", r"(?P<note>\#[^\n]*)",
+        rf"(?P<text>(?:\b[rRbBfFuUtT]{{1,2}})?(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|'(?:[^'\\\n]|\\.)*+'))",
         _MARK, _OTHER, _SEP, r"(?P<word>[\w$./@~-]+)",
     ),
     "any": (
@@ -157,7 +169,7 @@ def unquote(raw: str, kind: str = "json") -> Optional[str]:
     start, end = _inside(raw, kind)
     body, mark = raw[start:end], raw[start - 1]
     prefix = raw[: raw.index(mark)].lower()
-    if (("f" in prefix or "$" in prefix) and "{" in body) or (mark == "`" and "${" in body):
+    if (re.search("[ft$]", prefix) and "{" in body) or (mark == "`" and "${" in body):
         return None
     if kind == "yaml":
         if "\n" in body:  # one line break is a space, and each empty line is a break
@@ -171,8 +183,8 @@ def unquote(raw: str, kind: str = "json") -> Optional[str]:
     return body if "r" in prefix or "@" in prefix else _unescape(body, kind)
 
 
-def _tokens(text: str, kind: str, finds: Finds, depth: int, start: int = 0, end: Optional[int] = None) -> Iterator[Token]:
-    for m in _TOKEN[kind].finditer(text, start, len(text) if end is None else end):
+def _tokens(text: str, kind: str, finds: Finds, depth: int, start: int = 0) -> Iterator[Token]:
+    for m in _TOKEN[kind].finditer(text, start):
         group, pos, raw = m.lastgroup, m.start(), m.group(0)
         if group == "skip":
             continue
@@ -217,16 +229,18 @@ def _matched(found: Sequence[Token]) -> Set[int]:
 # ---------------------------------------------------------------- one pass over the tokens
 
 class _Group:
-    __slots__ = ("mark", "pos", "parts", "items", "found", "col")
+    __slots__ = ("mark", "pos", "parts", "items", "found", "tables", "col")
 
     def __init__(self, mark: str, pos: int, col: int = -1):
         self.mark, self.pos, self.col = mark, pos, col
         self.parts: list = []  # of the entry being read: tokens and closed groups
         self.items: List[Optional[Token]] = []  # of a list; None for anything but one text or word
         self.found: Dict[str, Tuple[int, Value]] = {}
+        self.tables: Dict[Tuple[str, ...], Dict[str, Tuple[int, Value]]] = {}  # TOML: what a.b.KEY = ... says of a.b
 
 
 _SEPARATORS = (":", "=", ":=")
+_CODE = ("code", "python")
 _NULL = ("null", "Null", "NULL", "~", "None", "undefined")
 
 
@@ -234,8 +248,23 @@ def _kinds(parts: list) -> List[str]:
     return [part.kind if isinstance(part, Token) else "group" for part in parts]
 
 
+def _path(parts: Sequence[Token]) -> Tuple[str, ...]:
+    """The names in a TOML key such as a."b.c".d; empty when it is none."""
+    names: List[str] = []
+    dots = 0
+    for part in parts:
+        for name in [part.value] if part.kind == "text" else re.findall(r"[^.]+|\.", part.value):
+            if name == "." and part.kind == "word":
+                dots += 1
+            else:
+                names.append(name)
+            if len(names) - dots not in (0, 1):
+                return ()
+    return tuple(names) if len(names) == dots + 1 else ()
+
+
 def _value(parts: list, kind: str) -> Value:
-    if kind == "code" and len(parts) > 1 and isinstance(parts[1], Token) and parts[1].value in ("as", "satisfies"):
+    if kind in _CODE and len(parts) > 1 and isinstance(parts[1], Token) and parts[1].value in ("as", "satisfies"):
         parts = parts[:1]  # a type in TypeScript
     if not parts:
         return Value("null")
@@ -247,7 +276,7 @@ def _value(parts: list, kind: str) -> Value:
         return Value("list", [item.value for item in one.items if item], one.pos) if good else Value("odd", pos=one.pos)
     if one.kind == "word" and one.value in _NULL:
         return Value("null")
-    return Value("text", [one.value], one.pos) if one.kind == "text" or (one.kind == "word" and kind != "code") else Value("odd", pos=one.pos)
+    return Value("text", [one.value], one.pos) if one.kind == "text" or (one.kind == "word" and kind not in _CODE) else Value("odd", pos=one.pos)
 
 
 def _launched(items: Sequence[Optional[Token]]) -> Optional[List[str]]:
@@ -271,8 +300,9 @@ class _Reader:
         self.scopes: List[_Group] = []  # in source code: the blocks around this line, by their indentation
 
     def settle(self, group: _Group) -> None:
-        self.finds.settle(group.found)
-        group.found = {}
+        for found in (group.found, *group.tables.values()):
+            self.finds.settle(found, self.kind == "yaml")
+        group.found, group.tables = {}, {}
 
     def finish(self, by: str = "") -> None:
         """The entry is complete."""
@@ -291,17 +321,32 @@ class _Reader:
         if group.mark == "[":
             group.items.append(parts[0] if kinds in (["text"], ["word"]) else None)
             return
-        at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), 0)
-        if not at or kinds[at - 1] not in ("text", "word") or parts[at - 1].value not in KEYS:
+        at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), -1)
+        typed = self.kind in _CODE and len(parts) > at + 2 and isinstance(parts[at + 2], Token) and parts[at + 2].value in ("as", "satisfies")
+        if not typed:  # more follows the list, such as [::-1]
+            self.finds.vague.update(part.pos for part in parts[:-1] if isinstance(part, _Group))
+        if at < 1 or kinds[at - 1] not in ("text", "word"):
             return
-        key, mark = parts[at - 1], kinds[at]
+        key, mark, found, name = parts[at - 1], kinds[at], group.found, parts[at - 1].value
+        if self.kind == "toml":
+            path = _path(parts[:at]) if set(kinds[:at]) <= {"text", "word"} else ()
+            if not path or path[-1] not in KEYS:
+                return
+            name = path[-1]
+            if path[:-1]:
+                found = group.tables.setdefault(path[:-1], {})
+        elif at > 1 and kinds[at - 2] == "word" and parts[at - 2].value.endswith("."):
+            return  # a."command", a field of something else
+        if name not in KEYS:
+            return
         if mark == ":" and "=" in kinds[at:]:  # name: type = value
             at, mark = kinds.index("=", at), "="
-        if self.kind == "any" and not group.mark and mark == ":" and by != "," and not group.found:
+        if self.kind == "any" and not group.mark and mark == ":" and by != "," and not found:
             return  # a line of YAML, which lists.py reads
-        if key.value in group.found:
-            self.settle(group)
-        group.found[key.value] = (key.pos, _value(parts[at + 1 :], self.kind))
+        if name in found:
+            self.finds.settle(found, self.kind == "yaml")
+            found.clear()
+        found[name] = (key.pos, _value(parts[at + 1 :], self.kind))
 
     def close(self) -> _Group:
         self.finish()
@@ -364,7 +409,7 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tupl
             continue
         if fresh and not top.mark:
             fresh = False
-            if kind == "code":
+            if kind in _CODE:
                 reader.statement(token.pos - line)
                 top = reader.groups[-1]
             header = HEADER.match(text, token.pos) if token.kind == "[" and kind in ("toml", "any") else None
@@ -392,10 +437,13 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tupl
     return ranges
 
 
-def read_flow(text: str, start: int, end: int, finds: Finds, depth: int) -> Tuple[Value, int]:
-    """The YAML value that begins with [ or { at `start`, and where it ends; an end of -1 when it is not complete."""
+def read_flow(text: str, start: int, finds: Finds, depth: int, inside: Callable[[int], bool]) -> Tuple[Value, int]:
+    """The YAML value that begins with [ or { at `start`, and where it ends; an end of -1 when it is not complete.
+    `inside` tells whether a place still belongs to it, by the indentation."""
     reader = _Reader("yaml", finds)
-    for token in _tokens(text, "yaml", finds, depth, start, end):
+    for token in _tokens(text, "yaml", finds, depth, start):
+        if not inside(token.pos):
+            break
         if token.kind in ("[", "{"):
             reader.groups.append(_Group(token.kind, token.pos))
         elif token.kind in ("]", "}"):

@@ -64,11 +64,15 @@ class _Mapping:
         self.dash = -1
 
 
+MAX_LOST = 100_000
+
+
 class _Lines:
     def __init__(self, text: str, finds: Finds, depth: int, whole: bool):
         self.text, self.finds, self.depth, self.whole = text, finds, depth, whole  # whole: a YAML file, not a page
         self.lines, self.starts = text.split("\n"), line_starts(text)
         self.open: List[_Mapping] = []  # the mappings around this line
+        self.lost = 0  # how many tokens were read for brackets that nothing closes
 
     def indent(self, i: int) -> int:
         return len(self.lines[i]) - len(self.lines[i].lstrip())
@@ -76,14 +80,33 @@ class _Lines:
     def stop(self, i: int) -> int:
         return self.starts[i] + len(self.lines[i])
 
-    def below(self, i: int, col: int, flow: bool = False) -> int:
-        """The line after the value that begins on line `i`. The bracket that closes a list may stand below its key."""
+    def below(self, i: int, col: int) -> int:
+        """The line after the value that begins on line `i`."""
         end = i + 1
-        while end < len(self.lines) and (
-            not self.lines[end].strip() or self.indent(end) > col or (flow and self.indent(end) == col and self.lines[end].lstrip()[0] in "]}")
-        ):
+        while end < len(self.lines) and (not self.lines[end].strip() or self.indent(end) > col):
             end += 1
         return end
+
+    def flow(self, i: int, pos: int, col: int) -> Tuple[Value, int]:
+        """What begins with [ or { at `pos`, and where it ends. Its lines stand further in than the key; but many write
+        the closing bracket below the key, or the next few lines no further in."""
+        last, read = i, 0
+
+        def inside(at: int) -> bool:
+            nonlocal last, read
+            read += 1
+            while last + 1 < len(self.lines) and self.starts[last + 1] <= at:
+                last += 1
+                line = self.lines[last]
+                if not line.strip():
+                    continue
+                if self.indent(last) < col or END.match(line) or (self.indent(last) == col and last > i + 20 and line.lstrip()[0] not in "]}"):
+                    return False
+            return last == i or self.lost < MAX_LOST  # a file full of brackets that nothing closes is not read again and again
+
+        value, end = read_flow(self.text, pos, self.finds, self.depth, inside)
+        self.lost += read if end < 0 else 0
+        return value, end
 
     def inner(self, start: int, end: int) -> None:
         """A text may hold commands of its own, such as JSON in a block of text. In a page everything is read already."""
@@ -94,10 +117,7 @@ class _Lines:
 
     def settle(self, mapping: _Mapping) -> None:
         self.fill(mapping)
-        args = mapping.found.get("args")
-        if args and args[1].kind == "text":
-            args[1].kind = "list"  # one argument, written without a list
-        self.finds.settle(mapping.found)
+        self.finds.settle(mapping.found, yaml=True)
         mapping.found = {}
 
     def fill(self, mapping: _Mapping) -> None:
@@ -154,15 +174,14 @@ class _Lines:
             return Value("odd"), i + 1  # in a page it is as likely source code, and is read as that
         if mark not in "[{\"'":
             return self.plain(i, pos, col)
-        limit = self.stop(self.below(i, col, flow=True) - 1)
         if mark in "[{":
-            value, end = read_flow(text, pos, limit, self.finds, self.depth)
-            if end < 0:  # many write the next lines no further in than the key
-                wide = next((k for k in range(i + 1, min(len(self.lines), i + 20)) if self.lines[k].strip() and self.indent(k) < col), min(len(self.lines), i + 20))
-                value, end = read_flow(text, pos, self.stop(wide - 1), self.finds, self.depth)
-        elif m := _QUOTED.match(text, pos, limit):
+            value, end = self.flow(i, pos, col)
+        elif m := _QUOTED.match(text, pos):
             value, end = Value("text", [unquote(m.group(0), "yaml") or ""]), m.end()
-            self.inner(pos + 1, end - 1)
+            if any(self.lines[k].strip() and self.indent(k) <= col for k in range(i + 1, line_of(self.starts, end - 1))):
+                end = -1  # the next quote belongs to something else
+            else:
+                self.inner(pos + 1, end - 1)
         else:
             end = -1
         if end < 0 or not _REST.match(text, end):
@@ -173,19 +192,22 @@ class _Lines:
 
     def plain(self, i: int, pos: int, col: int) -> Tuple[Value, int]:
         """A text without quotes. In a YAML file it may go on in the next lines, further in."""
-        parts, last, start = [], i, pos
+        value, last, start = "", i, pos
         while True:
             line = self.text[pos : self.stop(last)]
             note = re.search(r"(?:^|\s)#", line)
-            parts.append((line[: note.start()] if note else line).strip())
-            if note or not self.whole or last + 1 == len(self.lines) or not self.lines[last + 1].strip() or self.indent(last + 1) <= col:
+            value += (line[: note.start()] if note else line).strip()
+            following = last + 1
+            while following < len(self.lines) and not self.lines[following].strip():
+                following += 1
+            if note or not self.whole or following == len(self.lines) or self.indent(following) <= col:
                 break
-            pos = self.starts[last + 1] + self.indent(last + 1)
-            if self.text[pos] == "#" or _KEY.match(self.text, pos) or re.match(r"-(?:\s|$)", self.text[pos : pos + 2]):
+            pos = self.starts[following] + self.indent(following)
+            if self.text[pos] == "#" or _KEY.match(self.text, pos):
                 break
-            last += 1
+            value += "\n" * (following - last - 1) or " "  # an empty line is a line break
+            last = following
         self.inner(start, self.stop(last))
-        value = " ".join(parts)
         if value in ("null", "Null", "NULL", "~"):
             return Value("null"), last + 1
         good = value[:1] not in tuple("]},*|>%@`") and value[-1:] != ","
@@ -263,10 +285,13 @@ _LIST_KEY = re.compile(r"""(?:(?<![\w.-])(?:command|cmd|entrypoint)["']?\s*[:=]|
 
 
 def listed_commands(text: str, starts: List[int], kind: str = "any", spent: Optional[set] = None) -> Iterator[Listed]:
-    """`command` and `args` pairs, and lists that start with a tool. `kind`: json, yaml, toml, code, or any for a text
-    that may hold all of them. `spent` collects the lines nobody should read again."""
+    """`command` and `args` pairs, and lists that start with a tool. `kind`: json, yaml, toml, python, code for another
+    language, or any for a text that may hold all of them. `spent` collects the lines nobody should read again."""
     if not WORTH.search(text):
         return
+    if "\r" in text:
+        text = text.replace("\r\n", "\n")
+        starts = line_starts(text)
     finds = Finds(_read_page)
     if kind == "yaml":
         _Lines(text, finds, 0, True).read(())
@@ -280,4 +305,4 @@ def listed_commands(text: str, starts: List[int], kind: str = "any", spent: Opti
         yield Listed(line, list(words), True)
     for pos, words in dict.fromkeys((pos, tuple(words)) for pos, words in sorted(finds.bare)):
         if pos not in finds.used:
-            yield Listed(line_of(starts, pos), list(words), _LIST_KEY.search(text, max(0, pos - 40), pos) is not None)
+            yield Listed(line_of(starts, pos), list(words), pos not in finds.vague and _LIST_KEY.search(text, max(0, pos - 40), pos) is not None)
