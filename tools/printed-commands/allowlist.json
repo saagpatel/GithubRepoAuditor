@@ -2,15 +2,15 @@
   "about": "Printed commands the checker should not fail on. Every entry needs a reason. Paths are matched as REPO/path, where REPO is the folder name of the scanned root; * also matches slashes. Keep this to dated history, recorded samples and frozen files: a command that people can copy today gets fixed, not listed. Entries that name one printed command (`command`) cover that command in that one file and nothing else. Entries with `pending_release` stop covering their lines when the table shows that release live. See allowlist.py for the fields.",
   "entries": [
     {
-      "path": "*tools/printed-commands/tests/fixtures/**",
+      "path": "*/tools/printed-commands/tests/fixtures/**",
       "reason": "Planted wrong names, wrong versions and old commands that the checker's own tests must see."
     },
     {
-      "path": "*tools/printed-commands/*.py",
+      "path": "*/tools/printed-commands/*.py",
       "reason": "The checker names the refused forms in its own messages and notes, and its tests spell out refused forms and wrong versions on purpose."
     },
     {
-      "path": "*tools/printed-commands/allowlist*.json",
+      "path": "*/tools/printed-commands/allowlist*.json",
       "reason": "The allowlists quote the commands they cover."
     },
     {

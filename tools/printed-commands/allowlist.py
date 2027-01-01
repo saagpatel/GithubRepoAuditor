@@ -28,9 +28,17 @@ from versions import npm_key, parse_version
 GLOB_CHARS = re.compile(r"[*?\[]")
 
 
+_VERSION_LAST = re.compile(r"(?:^|[@=<>~^\s])v?\d[^\s@=<>]*$")
+
+
 def contains_words(want: str, command: str) -> bool:
-    """Whole words only: `mcp-audit trust` does not cover `mcp-audit trust-key`."""
-    return re.search(rf"(?<![\w-])(?<![\w-][.!+]){re.escape(want)}(?![\w+/!-]|\.[\w*-]|\s*,\s*[<>=!~])", command) is not None
+    """Whole words only: `mcp-audit trust` does not cover `mcp-audit trust-key`. A version in quotes must be all there is:
+    `a@1.0` does not cover "a@1.0 || 2.0" or "a@1.0 - 2.0"."""
+    for m in re.finditer(rf"(?<![\w-])(?<![\w-][.!+]){re.escape(want)}(?![\w+/!-]|\.[\w*-]|\s*,\s*[<>=!~])", command):
+        quotes = [q for q in "\"'" if command.count(q, 0, m.end()) % 2]
+        if not quotes or not _VERSION_LAST.search(want) or command[m.end():].lstrip()[:1] in quotes:
+            return True
+    return False
 
 
 def command_matches(entry: str, found: str) -> bool:
@@ -142,7 +150,7 @@ def read_entry(e: dict) -> AllowEntry:
 def load_allowlist(path: Optional[Path]) -> List[AllowEntry]:
     if path is None:
         return []
-    private = ".private." in Path(path).name.casefold()  # its entries are only shown by number
+    private = ".private" in Path(path).name.casefold()  # its entries are only shown by number
     try:
         entries = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=once)["entries"]
         if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):

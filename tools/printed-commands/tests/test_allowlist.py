@@ -84,7 +84,7 @@ class MatchTests(unittest.TestCase):
         self.assertIsNotNone(table.lookup("pypi", pypi["name"].upper()))
 
     def test_a_private_file_is_not_quoted(self):
-        for name, private in (("allowlist.private.json", True), ("allowlist.PRIVATE.json", True), ("allowlist.json", False)):
+        for name, private in (("allowlist.private.json", True), ("allowlist.PRIVATE.json", True), ("allowlist.private copy.json", True), ("allowlist.private.json~", True), ("allowlist.private (1).json", True), ("allowlist.json", False)):
             path = new_folder() / name
             path.write_text(json.dumps({"entries": [{"path": "secret-repo/**", "contains": "a", "reason": "x"}]}))
             self.assertEqual("secret-repo" not in load_allowlist(path)[0].label(), private)
@@ -121,6 +121,8 @@ class MatchTests(unittest.TestCase):
 
     def test_what_the_shipped_entries_do_not_cover(self):
         entries = load_allowlist(TOOL / "allowlist.json")
+        for path, covered in (("GithubRepoAuditor/tools/printed-commands/scan.py", True), ("Other/devtools/printed-commands/usage.py", False), ("Other/devtools/printed-commands/allowlist.json", False), ("Other/devtools/printed-commands/tests/fixtures/a.md", False)):
+            self.assertEqual(any(e.matches(path, "name-wrong", "x") for e in entries), covered, path)
         for path, code, good, others in (
             ("mcpforge/tests/test_project_metadata.py", "mcp-audit-scan-refused", "mcp-audit scan", ("mcp-audit scan ./server.json", "mcp-audit scan --json")),
             ("MCPAudit/docs/cli.md", "mcp-audit-unknown-option", "mcp-audit check --detials", ("mcp-audit check --detials --bogus", "mcp-audit check --bogus --detials", "mcp-audit pin --detials")),
@@ -164,6 +166,15 @@ class LoadTests(unittest.TestCase):
         (e,) = load_allowlist(write([{"path": "repo/a.md", "reason": "r", "codes": "mcp-audit-scan-*"}]))
         self.assertTrue(e.matches("repo/a.md", "mcp-audit-scan-refused", "x"))
         self.assertFalse(e.matches("repo/a.md", "name-wrong", "x"))
+
+    def test_a_range_of_npm_is_more_than_one_version(self):
+        e = entry(contains="saagar-mcp-kit@0.1.0")
+        for command, covered in (
+            ('npm install "saagar-mcp-kit@0.1.0"', True), ("npm install 'saagar-mcp-kit@0.1.0 '", True), ("npm install saagar-mcp-kit@0.1.0 || echo no", True), ('sh -c "npx saagar-mcp-kit@0.1.0" x', True),
+            ('npm install "saagar-mcp-kit@0.1.0||0.2.0"', False), ('npm install "saagar-mcp-kit@0.1.0 || 0.2.0"', False), ("npm install 'saagar-mcp-kit@0.1.0 - 0.2.0'", False), ('npm install "saagar-mcp-kit@0.1.0 <3"', False), ('npm i "saagar-mcp-kit@0.1.0||2" "saagar-mcp-kit@0.1.0"', True),
+        ):
+            self.assertEqual(e.matches("repo/a.md", "c", command), covered, command)
+        self.assertTrue(entry(contains="mcp-audit trust").matches("repo/a.md", "c", 'sh -c "mcp-audit trust x"'))
 
     def test_contains_means_whole_words(self):
         (e,) = load_allowlist(write([{"path": "repo/a.md", "reason": "r", "contains": "mcp-audit trust"}]))
