@@ -8,6 +8,10 @@ _OPEN_PLACEHOLDER = re.compile(r"^<[^<>\s]+>$")
 _PLACEHOLDER_AT = re.compile(r"<[^<>\s/][^<>\s]*>")  # <PATH>, not a closing tag
 
 
+# NAME">=1" and NAME@"1.2": a quoted rest of the word, and not the end of a quoted text
+_GLUED = re.compile(r"""(["'])[<>=~!\w.\[][^\s"']{0,200}\1(?=[\s;&|)]|$)""")
+
+
 def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
     """Split shell-like words from s[i:], stopping at an operator, an unmatched
     closing quote or parenthesis, a comment, or the end of the line."""
@@ -56,6 +60,8 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
             if ch in "\"'`":
                 nxt = s[j + 1 : j + 2]
                 opener = (j == i or s[j - 1] == "=") and nxt not in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n")
+                if not opener and j > i and _GLUED.match(s, j):
+                    opener = True
                 if opener and s.find(ch, j + 1, j + 4000) != -1:
                     q = ch
                     quoted = True

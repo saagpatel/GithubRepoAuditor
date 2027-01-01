@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import bisect
 import html
+import itertools
 import json
 import re
 from dataclasses import dataclass
@@ -211,6 +212,11 @@ def _scalar(value: str) -> Optional[str]:
     return value if value and value[0] not in "#[]{},&*|>!%@`" and value[-1] != "," else None
 
 
+def _yaml_null(line: str) -> bool:
+    """`key: null` and `key: ~` say the same as no such key."""
+    return re.fullmatch(r"(?:null|Null|NULL|~)(?:\s+#.*)?\s*", _YAML_MARK.sub("", _YAML_KEY.match(line).group("value") or "")) is not None
+
+
 def _yaml_end(lines: List[str], at: int, col: int) -> int:
     """The line after the value of the key on line `at`."""
     end = at + 1
@@ -281,12 +287,14 @@ def _yaml_pairs(text: str, used: set, spent: set) -> Iterator[Tuple[int, List[st
         if m is None or m.group("key") not in _YAML_ARGS:
             continue
         col = len(m.group("lead"))
-        words = _yaml_value(lines, at, col)
+        words = None if _yaml_null(lines[at]) else _yaml_value(lines, at, col)
         if words is None:
             continue
         found = _yaml_sibling(lines, at, m.group("lead"), 1, m.group("key"))
         if found is None:
             found = _yaml_sibling(lines, at, m.group("lead"), -1, m.group("key"))
+        if found is not None and _yaml_null(lines[found]):
+            found = None
         args = _yaml_value(lines, found, col) if found is not None else None
         texts: list = []
         if m.group("key") == "entrypoint":  # here a plain text is split into words, as a shell does
@@ -388,7 +396,8 @@ def join_literals(lines: Sequence[Line]) -> List[Line]:
             bodies.append(m.group("body"))
             j += 1
         if len(bodies) > 1:
-            out.append(lines[i]._replace(text="".join(bodies)))
+            ends = list(itertools.accumulate(map(len, bodies)))
+            out.append(lines[i]._replace(text="".join(bodies), marks=tuple(zip(ends, (ln.no for ln in lines[i + 1 : j])))))
             i = j
         else:
             out.append(lines[i])
@@ -429,9 +438,19 @@ def source_lines(lines: Sequence[Line]) -> List[Line]:
     """What string literals print: joined, with \\n as a new line and \\t, \\" and \\' as the plain character."""
     out = []
     for ln in join_literals([ln._replace(text=join_same_line(ln.text)) for ln in join_continuations(lines, source=True)]):
-        text = ln.text.replace("\\\\\\n", "")  # a printed shell continuation inside one string
-        for part in _ESCAPED_BREAK.split(text):
-            out.append(ln._replace(text=_ESCAPED.sub(lambda m: " " if m.group(1) == "t" else m.group(1), part)))
+        pieces = [""]
+        marks: List[List[Tuple[int, int]]] = [[(0, ln.no)]]  # for each printed line: where the text of which line begins
+        begins = [(0, ln.no), *ln.marks]
+        for (start, no), (end, _) in zip(begins, [*ln.marks, (len(ln.text), 0)]):
+            body = ln.text[start:end].replace("\\\\\\n", "")  # a printed shell continuation inside one string
+            for k, part in enumerate(_ESCAPED_BREAK.split(body)):
+                if k or not pieces[-1]:
+                    pieces[len(pieces) if k else -1 :] = [""]
+                    marks[len(marks) if k else -1 :] = [[(0, no)]]
+                elif marks[-1][-1][1] != no:
+                    marks[-1].append((len(pieces[-1]), no))
+                pieces[-1] += _ESCAPED.sub(lambda m: " " if m.group(1) == "t" else m.group(1), part)
+        out.extend(ln._replace(no=at[0][1], text=text, marks=tuple(at[1:])) for text, at in zip(pieces, marks))
     return out
 
 
@@ -578,6 +597,9 @@ _BLOCK_TAGS = {
 }
 
 
+_PART = "```"  # ends every list and setting, as in Markdown
+
+
 class _Page(HTMLParser):
     """The text a page shows, line by line. Outside <pre>, <code> becomes a pair of backticks, because it
     marks where a command starts and ends. Comments and styles are dropped; scripts are kept as written."""
@@ -615,11 +637,18 @@ class _Page(HTMLParser):
         self.buf, self.marks, self.size, self.empty = [], [], 0, True
         self.put(mark)
 
+    def part(self) -> None:
+        """Between two blocks: nothing is joined over it. Inside <pre> a block is only a line of the same text."""
+        if not self.pre and self.lines and self.lines[-1].text != _PART:
+            self.lines.append(Line(self.getpos()[0], _PART))
+
     def handle_starttag(self, tag: str, attrs: list) -> None:
         if tag in _BLOCK_TAGS:
             if tag != "br":
                 self.end_code()
             self.flush()
+            if tag != "br":
+                self.part()
             self.pre += tag == "pre"
             self.textarea = tag == "textarea"
         elif tag in ("code", "kbd", "samp"):
@@ -637,6 +666,7 @@ class _Page(HTMLParser):
             self.flush()
             if tag == "pre" and self.pre:
                 self.pre -= 1
+            self.part()
             self.textarea = False
         elif tag in ("code", "kbd", "samp") and self.code:
             self.code -= 1
@@ -714,7 +744,7 @@ def markdown_lines(text: str) -> List[Line]:
                 pre = not tag.group("end")
                 here = True
             if here:
-                shown = re.split(r"<br(?:\s[^<>]*)?/?>", _BREAK.sub("<br>", ln), flags=re.I)
+                shown = re.split(r"<br(?:\s[^<>]*)?/?>", _PRE_TAG.sub(f"<br>{_PART}<br>", _BREAK.sub("<br>", ln)), flags=re.I)
                 out.extend(Line(no, html.unescape(re.sub(r"</?[A-Za-z][^<>]*>", "", part)).replace(_HIDDEN, "<"), 2) for part in shown)
                 continue
             ln = _CODE_TAG.sub("`", re.sub(r"(?<=</code>)(?=<code)", " ", ln, flags=re.I))
@@ -839,7 +869,7 @@ _WINDOWS_SUFFIXES = {".ps1": r"(?<=\s)`", ".bat": r"\^", ".cmd": r"\^"}  # what 
 
 
 def _shell_lines(path: str, text: str) -> List[Line]:
-    """Lines of a shell, settings or recipe file; text that a quoted \n prints on a new line is a line of text."""
+    """Lines of a shell, settings or recipe file, without the marks that a recipe puts before a command."""
     name = Path(path)
     recipe = name.name.lower() in _RECIPE_NAMES or name.suffix.lower() in _RECIPE_SUFFIXES
     windows = name.suffix.lower() in _WINDOWS_SUFFIXES
@@ -847,9 +877,17 @@ def _shell_lines(path: str, text: str) -> List[Line]:
     for no, ln in enumerate(text.split("\n"), start=1):
         if recipe and (windows or not (out and out[-1].text.endswith("\\"))):  # in a continued line - and + are the command's own
             ln = re.sub(r"^(\s*)@+" if windows else r"^(\s*)[@+-]+", r"\1", ln)  # do not echo; in make also: ignore errors
-        first, *more = _ESCAPED_BREAK.split(ln) if not windows and "\\n" in ln and re.search("[\"']", ln) else [ln]
-        out.append(Line(no, first, 2))
-        out.extend(Line(no, part) for part in more)
+        out.append(Line(no, ln, 2))
+    return out
+
+
+def printed_lines(lines: Sequence[Line]) -> List[Line]:
+    """Text that a quoted \\n prints on a new line is a line of text. Only for reading text: in a list it is part of a word."""
+    out: List[Line] = []
+    for ln in lines:
+        first, *more = _ESCAPED_BREAK.split(ln.text) if "\\n" in ln.text and re.search("[\"']", ln.text) else [ln.text]
+        out.append(ln._replace(text=first))
+        out.extend(Line(ln.no, part) for part in more)
     return out
 
 
@@ -869,8 +907,9 @@ def extract_units(path: str, text: str) -> List[Unit]:
         lines = _shell_lines(path, text)
         if "dockerfile" in name:
             lines = docker_lists(join_continuations(lines, docker=True))
-        texts = yaml_quotes(yaml_text(lines)) if suffix in YAML_SUFFIXES else toml_text(lines) if suffix == ".toml" else lines
         windows = _WINDOWS_SUFFIXES.get(suffix)
+        texts = lines if windows else printed_lines(lines)
+        texts = yaml_quotes(yaml_text(texts)) if suffix in YAML_SUFFIXES else toml_text(texts) if suffix == ".toml" else texts
         joined = join_continuations(texts, mark=windows) if windows else join_continuations(texts, docker="dockerfile" in name)
         if suffix in YAML_SUFFIXES:
             joined = fold_yaml(joined)

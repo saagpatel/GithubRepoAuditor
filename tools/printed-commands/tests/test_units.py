@@ -91,7 +91,7 @@ class UnitTests(ToolTestCase):
         joined = join_continuations([Line(1, "uvx \\"), Line(2, "  --from x"), Line(3, "done")])
         self.assertEqual([(n, " ".join(t.split())) for n, t, *_ in joined], [(1, "uvx --from x"), (3, "done")])
         lits = join_literals([Line(5, '    "Run uvx "'), Line(6, '    "foo --bar")')])
-        self.assertEqual(lits, [Line(5, "Run uvx foo --bar")])
+        self.assertEqual(lits, [Line(5, "Run uvx foo --bar", marks=((8, 6),))])
 
     def test_a_line_break_written_in_a_source_string_ends_the_printed_line(self):
         text = 'NOTE = (\n    "Run: uv tool install mcp-audits\\n"\n    "The mcp-audit that came before is old.\\n"\n    "mcp-audit check --redact\\n"\n    "More soon"\n)\n'
@@ -153,6 +153,34 @@ class ProbeTests(ToolTestCase):
             for path in ("a.json", "a.js"):
                 self.assertEqual([u.words for u in extract_units(path, text) if u.words], [["uvx", "foo"]], text)
         self.assertEqual([u.words for u in extract_units("a.js", """x = "{command: 'uvx', args: ['foo']}" """) if u.words], [["uvx", "foo"]])
+
+    def test_a_break_inside_a_list_is_part_of_a_word(self):
+        def words(path, text):
+            return [u.words for u in extract_units(path, text) if u.words]
+
+        self.assertEqual(words("a.yml", """command: uvx\nargs: ["-d", 'C:\\new', "foo==9"]"""), [["uvx", "-d", "C:\\new", "foo==9"]])
+        self.assertEqual(words("a.toml", """cmd = ["uvx", "foo", 'C:\\new']"""), [["uvx", "foo", "C:\\new"]])
+        self.assertEqual(words("Dockerfile", 'CMD ["uvx", "foo", "a\\nb"]'), [["uvx", "foo", "a\nb"]])
+
+    def test_nothing_is_joined_over_two_blocks_of_a_page(self):
+        for path in ("a.html", "a.md"):
+            for text in ('<pre>command: uvx</pre><pre>args: ["foo"]</pre>', '<pre>command: uvx</pre>\n<pre>\nargs: ["foo"]</pre>'):
+                self.assertEqual([u.words for u in extract_units(path, text) if u.words], [], text)
+            self.assertEqual([(u.line, u.words) for u in extract_units(path, '<pre>\ncommand: uvx\nargs: ["foo"]</pre>') if u.words], [(2, ["uvx", "foo"])])
+            texts = [" ".join(u.text.split()) for u in extract_units(path, "<pre>uvx a \\</pre>\n<pre>b</pre>\n<pre>uvx c \\\n  d</pre>")]
+            self.assertEqual([t.strip("` ") for t in texts], ["uvx a", "uvx c d"])
+        rows = '<pre><div>{"command":"uvx",</div><div>"args":["foo"]}</div></pre>'
+        self.assertEqual([u.words for u in extract_units("a.html", rows) if u.words], [["uvx", "foo"]])
+
+    def test_a_setting_that_is_null(self):
+        for null in ("null", "~", "Null  # none", "!x ~"):
+            self.assertEqual([u.words or u.text for u in extract_units("a.yml", f"entrypoint: {null}\ncommand: uvx foo")], ["command: uvx foo"], null)
+            self.assertEqual([u.words for u in extract_units("a.yml", f"command: {null}\nentrypoint: [uvx, foo]") if u.words], [["uvx", "foo"]], null)
+        self.assertEqual([u.words for u in extract_units("a.yml", 'entrypoint: uvx\ncommand: "null"')], [["uvx", "null"]])
+
+    def test_each_printed_line_has_its_own_line_number(self):
+        text = 'print(\n    "First\\n"\n    "uvx a\\n"\n    "pip "\n    "install b\\nuvx "\n    "c and "\n    "uvx d"\n)\n'
+        self.assertEqual([(u.line, u.text, u.marks) for u in extract_units("a.py", text)], [(3, "uvx a", ()), (4, "pip install b", ((4, 5),)), (5, "uvx c and uvx d", ((4, 6), (10, 7)))])
 
     def test_a_line_break_written_as_an_entity(self):
         text = 'line&#10;break\n\n{"command":"uvx","args":["foo"]}'
