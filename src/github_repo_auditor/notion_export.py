@@ -309,11 +309,16 @@ def _publish_private_batch(directory: Path, date: str, payload: str) -> Path:
         try:
             os.mkdir(folder.name, 0o700, dir_fd=parent)
         except FileExistsError:
-            pass
+            # Reuse only a directory that still matches the opened descriptor.
+            existing = os.stat(folder.name, dir_fd=parent, follow_symlinks=False)
+        else:
+            existing = None
         fd = os.open(
             folder.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
         )
         try:
+            if existing is not None and not os.path.samestat(existing, os.fstat(fd)):
+                raise OSError("Private directory changed before opening.")
 
             def verify():
                 _trusted_directory(parent, directory, parent=True)

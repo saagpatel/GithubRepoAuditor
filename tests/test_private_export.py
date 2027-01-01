@@ -544,8 +544,8 @@ def test_clean_private_cycles(
     args = SimpleNamespace(
         notion=True,
         notion_sync=False,
-        preflight_mode="off",
-        token=None,
+        preflight_mode="auto",
+        token="fixture",
         no_cache=False,
         username="sample",
         output_dir=tmp_path,
