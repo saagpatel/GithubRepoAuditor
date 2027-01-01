@@ -740,3 +740,38 @@ def test_malformed_scoring_response(monkeypatch, endpoint, data):
             "https://api.github.com/repos/sample/widget/" + endpoint, None, False
         )
     assert client.failed
+
+
+def test_private_close_failure(private, tmp_path, monkeypatch):
+    import os
+    import stat
+
+    close = os.close
+
+    def fail(fd):
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        close(fd)
+        if regular:
+            raise OSError("close failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "close", fail)
+        with pytest.raises(OSError, match="close failed"):
+            notion_export._publish_private_batch(tmp_path, "2026-01-01", "batch")
+    assert not list((tmp_path / ".private-audit").iterdir())
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        [["testing", 1], ["testing", 0]],
+        {"testing": 1, "grade_thresholds": [[False, "A"]]},
+    ],
+)
+def test_private_profile_schema(tmp_path, monkeypatch, profile):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "config" / "scoring-profiles"
+    root.mkdir(parents=True)
+    (root / "fixture.json").write_text(json.dumps(profile))
+    with pytest.raises(ValueError, match="Invalid private"):
+        run_audit._load_scoring_profile("fixture", strict=True)

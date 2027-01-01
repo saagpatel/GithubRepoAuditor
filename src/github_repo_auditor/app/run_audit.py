@@ -2277,6 +2277,35 @@ def _load_scoring_profile(
             if strict
             else json.loads(profile_path.read_text())
         )
+        if strict:
+            if not isinstance(profile, dict):
+                raise ValueError("Invalid private scoring profile.")
+            days = profile.get("stale_threshold_days", 1)
+            if type(days) is not int or days <= 0:
+                raise ValueError("Invalid private stale threshold.")
+            for key in ("grade_thresholds", "completeness_tiers"):
+                if key not in profile:
+                    continue
+                pairs = profile[key]
+                previous = 2
+                labels = set()
+                if not isinstance(pairs, list) or not pairs:
+                    raise ValueError("Invalid private thresholds.")
+                for pair in pairs:
+                    if not isinstance(pair, list) or len(pair) != 2:
+                        raise ValueError("Invalid private threshold.")
+                    value, label = pair if key == "grade_thresholds" else pair[::-1]
+                    if (
+                        type(value) not in (int, float)
+                        or not 0 <= value <= 1
+                        or value >= previous
+                        or not isinstance(label, str)
+                        or not label.strip()
+                        or label in labels
+                    ):
+                        raise ValueError("Invalid private threshold.")
+                    labels.add(label)
+                    previous = value
         overrides = {
             key: profile.pop(key)
             for key in _SCORING_PROFILE_RESERVED_KEYS

@@ -345,21 +345,25 @@ def _write_batch(folder, fd, date, payload, verify):
         0o600,
         dir_fd=fd,
     )
-    with os.fdopen(out, "w", encoding="utf-8") as stream:
-        original = os.fstat(out)
+    original = os.fstat(out)
 
-        def matches(name):
-            try:
-                return os.path.samestat(
-                    original, os.stat(name, dir_fd=fd, follow_symlinks=False)
-                )
-            except FileNotFoundError:
-                return False
+    def matches(name):
+        try:
+            return os.path.samestat(
+                original, os.stat(name, dir_fd=fd, follow_symlinks=False)
+            )
+        except FileNotFoundError:
+            return False
 
+    try:
         try:
             _check_batch_access(out, directory=False)
-            stream.write(payload)
-            stream.flush()
+            data = memoryview(payload.encode("utf-8"))
+            while data:
+                n = os.write(out, data)
+                if n <= 0:
+                    raise OSError("Incomplete private publication.")
+                data = data[n:]
             os.fsync(out)
             verify()
             if not matches(temporary):
@@ -369,11 +373,13 @@ def _write_batch(folder, fd, date, payload, verify):
             _check_batch_access(out, directory=False)
             if not matches(target):
                 raise OSError("Private publication changed.")
-        except BaseException:
-            for name in (temporary, target):
-                if matches(name):
-                    os.unlink(name, dir_fd=fd)
-            raise
+        finally:
+            os.close(out)
+    except BaseException:
+        for name in (temporary, target):
+            if matches(name):
+                os.unlink(name, dir_fd=fd)
+        raise
     return folder / target
 
 
