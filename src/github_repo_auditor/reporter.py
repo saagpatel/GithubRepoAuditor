@@ -104,10 +104,10 @@ def _has_preflight_issues(preflight_summary: dict) -> bool:
 # ── JSON Report ──────────────────────────────────────────────────────
 
 
-def _write_text_atomic(path: Path, text: str) -> None:
-    """Replace ``path`` with ``text``, or leave it untouched and leave nothing behind.
+def _write_json_atomic(path: Path, data: object) -> None:
+    """Replace ``path`` with ``data`` as JSON, or leave it untouched and leave nothing behind.
 
-    The text is written to a sibling file and renamed over the destination, so a
+    The JSON is written to a sibling file and renamed over the destination, so a
     failure at any point keeps the previous file. A symlinked destination is
     resolved once and its target replaced, as a plain ``open(path, "w")`` would
     write through it. An existing file keeps its mode and, where possible, its
@@ -135,7 +135,7 @@ def _write_text_atomic(path: Path, text: str) -> None:
         staged_file = os.fdopen(descriptor, "w")
     try:
         with staged_file as handle:
-            handle.write(text)
+            json.dump(data, handle, indent=2, allow_nan=False)
             handle.flush()
             os.fsync(handle.fileno())
             if existing is not None:
@@ -154,15 +154,15 @@ def _write_text_atomic(path: Path, text: str) -> None:
 def write_json_report(report: AuditReport, output_dir: Path) -> Path:
     """Write the full audit report as JSON.
 
-    The whole report is serialized first, and a non-finite number is rejected
-    before the destination is touched.
+    A non-finite number is rejected while the replacement is staged, before the
+    destination is touched.
     """
-    text = json.dumps(_sanitize_for_json(report.to_dict()), indent=2, allow_nan=False)
+    data = _sanitize_for_json(report.to_dict())
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _file_path(
         output_dir, "audit-report", report.username, report.generated_at, "json"
     )
-    _write_text_atomic(path, text)
+    _write_json_atomic(path, data)
     return path
 
 
