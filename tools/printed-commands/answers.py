@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import http.client
+import io
 import json
 import re
 import urllib.parse
@@ -28,6 +29,12 @@ class _SameHost(urllib.request.HTTPRedirectHandler):
             raise Odd(f"{req.full_url} leads to another host: {newurl[:200]}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()  # the base class would read the whole body of the redirect, however long
+        return super().http_error_302(req, io.BytesIO(), code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
 
 _OPENER = urllib.request.build_opener(_SameHost)
 
@@ -42,10 +49,13 @@ def _download(url: str) -> bytes:
     try:
         with _OPENER.open(req, timeout=TIMEOUT) as resp:
             data = resp.read(MAX_DOWNLOAD + 1)
+            missing = getattr(resp, "length", None)  # what the answer announced and did not send
     except (OSError, http.client.HTTPException) as exc:
         raise Odd(f"{url}: {exc or type(exc).__name__}") from exc  # a 404 for a manifest: it moved, so `repo` or `manifest` needs an edit
     if len(data) > MAX_DOWNLOAD:
         raise Odd(f"{url} is larger than {MAX_DOWNLOAD // 1_000_000} MB")
+    if missing:
+        raise Odd(f"{url} ended too early: {missing} bytes are missing")
     return data
 
 
@@ -60,8 +70,8 @@ def once(pairs: list[tuple[str, object]]) -> dict:
 def http_json(url: str):
     try:
         return json.loads(http_bytes(url), object_pairs_hook=once)
-    except ValueError as exc:
-        raise Odd(f"{url} did not send JSON: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise Odd(f"{url} did not send JSON that can be read: {exc}") from exc
 
 
 def text(value, what: str) -> str:

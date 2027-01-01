@@ -5,6 +5,7 @@ import io
 import json
 import unittest
 import unittest.mock
+import warnings
 import zipfile
 
 from support import ToolTestCase
@@ -115,6 +116,17 @@ class WheelTests(ToolTestCase):
                 world.read()
 
 
+def twice(name: str) -> bytes:
+    """The good wheel with one file there a second time, and another text in front."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as new, zipfile.ZipFile(io.BytesIO(wheel())) as old, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        new.writestr(f"demo-1.0.dist-info/{name}", "Name: other\n" if name == "METADATA" else "[console_scripts]\nevil = a:b\n")
+        for member in old.namelist():
+            new.writestr(member, old.read(member))
+    return data.getvalue()
+
+
 class RefusalTests(ToolTestCase):
     def assert_refused(self, store: str, *cases) -> None:
         for why, bend in cases:
@@ -167,11 +179,11 @@ class RefusalTests(ToolTestCase):
             ("holds other-1.0.dist-info", lambda w: w.hold(wheel(info="other-1.0.dist-info"))), ("holds demo-0.9.dist-info", lambda w: w.hold(wheel(info="demo-0.9.dist-info"))), ("holds aaa-1.dist-info", lambda w: w.hold(wheel(**{"aaa-1.dist-info/x": ""}))),
             ("holds other-9.0.data", lambda w: w.hold(wheel(**{"other-9.0.data/scripts/x": ""}))), ("which package it holds", lambda w: w.hold(wheel(info="demo"))), ("cannot be read", lambda w: w.hold(b"hello")), ("cannot be read", lambda w: w.hold(wheel("no section\n"))), ("cannot be read", lambda w: w.hold(wheel().replace(b"tool = demo", b"evil = demo"))),
             *(("METADATA", lambda w, a=ABOUT.replace(*change): w.hold(wheel(about=a))) for change in (
-                ("demo", "other"), ("1.0", "9"), ("Extra: b", "Extra: c"), ("Extra: b", "Extra: b\nLicense-Expression: GPL-3.0"), ("Name: demo", "Name: demo\nName: other"), ("Version: 1.0", "Version: 1.0\nVersion: 2"), (ABOUT, ""),
+                ("demo", "other"), ("1.0", "9"), ("Extra: b", "Extra: c"), ("Extra: b", "Extra: b\nLicense-Expression: GPL-3.0"), *((f"{h}: {v}", f"{h}: {v}\n{h}: x") for h, v in (("Name", "demo"), ("Version", "1.0"))), ("Extra: b", "Extra: b\nLicense: MIT\nLicense: GPL"), ("Extra: b", "Extra: b\nLicense-Expression: MIT\nLicense-Expression: GPL"), ("Name: demo", "Name: demo\nno header"), (ABOUT, ""),
             )),
             ("still to come", lambda w: [w.both(i, upload_time_iso_8601="2999-01-01T00:00:00Z") for i in (0, 1)]), ("calls 'demo-1.0-py3-none-any.whl' a bdist_egg", lambda w: w.both(packagetype="bdist_egg")),
             *(("is not that file where PyPI keeps", lambda w, u=u: w.both(url=u)) for u in ("https://evil.invalid/demo-1.0-py3-none-any.whl", FILES + "demo-1.0-py3-none-win32.whl", FILES + "x")),
-            ("two different file lists", lambda w: [part.append(part[1]) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]), ("also lists 2.0", lambda w: w.pypi["releases"].update({"2.0": [{**SDIST, "filename": "demo-2.0.tar.gz"}]})),
+            *(("two files of the same name", lambda w, n=name: w.hold(twice(n))) for name in ("METADATA", "entry_points.txt")), ("two different file lists", lambda w: [part.append(part[1]) for part in (w.pypi["urls"], w.pypi["releases"]["1.0"])]), ("also lists 2.0", lambda w: w.pypi["releases"].update({"2.0": [{**SDIST, "filename": "demo-2.0.tar.gz"}]})),
             ("also lists 0.10", lambda w: [f.update(yanked=True) for f in (*w.pypi["urls"], *w.pypi["releases"]["1.0"])]), ("on whether 1.0 is yanked", lambda w: w.pypi["info"].update(yanked=True)),
             ("under two spellings", lambda w: w.pypi["releases"].update({"0.9.0": [{**SDIST, "filename": "demo-0.9.0.tar.gz"}]})),
             *(("under demo 0.5", lambda w, k=kind, n=name: w.pypi["releases"].update({"0.5": [{**SDIST, "packagetype": k, "filename": n}]})) for kind, name in (
@@ -195,6 +207,42 @@ class FetchTests(ToolTestCase):
             with self.assertRaisesRegex(answers.Odd, "another host"):
                 handler.redirect_request(request, None, 302, "", {}, other)
         self.assertTrue(any(isinstance(h, answers._SameHost) for h in answers._OPENER.handlers))
+
+    def test_the_body_of_a_redirect_is_not_read(self):
+        class Endless(io.BytesIO):
+            def read(self, *_):
+                raise AssertionError("read")
+
+        handler = answers._SameHost()
+        handler.parent = unittest.mock.Mock()
+        for code in (301, 302, 303, 307, 308):
+            request = answers.urllib.request.Request("https://a.invalid/x")
+            request.timeout = 1
+            body = Endless(b"x")
+            getattr(handler, f"http_error_{code}")(request, body, code, "", {"location": "/y"})
+            self.assertTrue(body.closed)
+        self.assertEqual([c.args[0].full_url for c in handler.parent.open.call_args_list], ["https://a.invalid/y"] * 5)
+
+    def test_an_answer_that_ends_too_early(self):
+        def answer(raw: bytes):
+            response = answers.http.client.HTTPResponse(unittest.mock.Mock(makefile=lambda *_: io.BytesIO(raw)))
+            response.begin()
+            return response
+
+        for raw, good in (
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", True), (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}", False),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n", True), (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{}", False),
+        ):
+            with unittest.mock.patch.object(answers._OPENER, "open", return_value=answer(raw)):
+                if good:
+                    self.assertEqual(answers.http_json("https://a.invalid"), {})
+                else:
+                    with self.assertRaises(answers.Odd):
+                        answers.http_json("https://a.invalid")
+
+    def test_json_without_end(self):
+        with unittest.mock.patch.object(answers, "_download", return_value=b"[" * 200_000), self.assertRaisesRegex(answers.Odd, "JSON that can be read"):
+            answers.http_json("https://a.invalid")
 
     def test_size_and_errors(self):
         def fetch(**patch):

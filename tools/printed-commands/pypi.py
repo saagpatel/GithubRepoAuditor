@@ -101,7 +101,10 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
         raise Odd(f"{wheel['filename']} does not match the digest the store gives")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         # only at the top: a bundled copy of another package has its own files further down
-        tops = {n.split("/")[0] for n in archive.namelist() if "/" in n}
+        members = archive.namelist()
+        if len(set(members)) < len(members):
+            raise Odd(f"{wheel['filename']} holds two files of the same name")
+        tops = {n.split("/")[0] for n in members if "/" in n}
         infos = [t for t in tops if t.endswith(".dist-info")]
         for top in [*infos, *(t for t in tops if t.endswith(".data"))]:
             owner = top.rsplit(".", 1)[0].rsplit("-", 1)
@@ -110,16 +113,18 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
         if len(infos) != 1:
             raise Odd(f"{wheel['filename']} does not say which package it holds")
         about = email.parser.Parser().parsestr(read_member(archive, f"{infos[0]}/METADATA"))
+        if about.defects or any(len(about.get_all(header, [])) > 1 for header in ("Name", "Version", "License", "License-Expression")):
+            raise Odd(f"the METADATA in {wheel['filename']} is malformed, or says one thing twice")
         own_extras = {normalize_name("pypi", e) for e in about.get_all("Provides-Extra", [])}
         own_license = pypi_license({"license_expression": about.get("License-Expression"), "license": about.get("License"), "classifiers": about.get_all("Classifier")})
-        agrees = len(about.get_all("Name", [])) == len(about.get_all("Version", [])) == 1 and normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
+        agrees = normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
         agrees = agrees and (extras is None or own_extras == {normalize_name("pypi", e) for e in extras})
         if not agrees or (own_license and license_name and own_license != license_name):
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
         # a compiled command has .exe at its end in a wheel for Windows, and is called without it
         ending = ".exe" if re.search(r"-win(?:32|_\w+)\.whl$", wheel["filename"]) else ""
-        scripts = {m.group(1).removesuffix(ending) for n in archive.namelist() if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
-        if f"{infos[0]}/entry_points.txt" in archive.namelist():
+        scripts = {m.group(1).removesuffix(ending) for n in members if (m := re.fullmatch(r"[^/]+\.data/scripts/([^/]+)", n))}
+        if f"{infos[0]}/entry_points.txt" in members:
             parser = configparser.ConfigParser(delimiters=("=",), interpolation=None, strict=False, default_section="\0")
             parser.optionxform = str  # command names keep their case
             parser.read_string(read_member(archive, f"{infos[0]}/entry_points.txt"))
