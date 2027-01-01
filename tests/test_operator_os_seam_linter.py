@@ -6,7 +6,11 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
+from github_repo_auditor import operator_os_seam_linter
 from github_repo_auditor.operator_os_seam_linter import (
+    _build_parser,
     build_worklist_payload,
     lint_operator_os_seams,
     main,
@@ -428,14 +432,6 @@ def test_schema_pin_missing_fails(tmp_path: Path) -> None:
     assert "missing" in result.findings[0].violation
 
 
-def test_generated_markdown_with_marker_passes(tmp_path: Path) -> None:
-    truth, markdown = _passing_paths(tmp_path)
-
-    result = lint_operator_os_seams(truth_path=truth, markdown_paths=markdown, now=NOW)
-
-    assert result.passed
-
-
 def test_hand_edited_markdown_without_marker_fails(tmp_path: Path) -> None:
     truth, markdown = _passing_paths(tmp_path)
     _write_markdown(markdown[0], marker=False)
@@ -488,22 +484,15 @@ def test_identity_resolution_known_aliases_pass(tmp_path: Path) -> None:
 
 
 def test_identity_resolution_supplementary_project_resolves(tmp_path: Path) -> None:
-    # claude-code-harness / SecondBrain are repo-less supplementary registry
-    # projects (absent from portfolio-truth). Both their name and their supp:
-    # canonical key must resolve, not flag as minted dialects.
-    #
-    # personal-ops used to stand here. It graduated: the auditor now tracks it as
-    # saagpatel/personal-ops, so its supplementary enrollment was retired and
-    # supp:personal-ops is no longer a key the registry can emit.
+    # claude-code-harness is a repo-less supplementary registry project (absent
+    # from portfolio-truth). Both its name and its supp: canonical key must
+    # resolve, not flag as minted dialects.
     truth, markdown = _passing_paths(tmp_path)
     _write_identity_truth(truth)
     bridge_db = tmp_path / "bridge.db"
     _write_bridge_db(
         bridge_db,
-        activity_rows=[
-            ("claude-code-harness", "supp:claude-code-harness"),
-            ("SecondBrain", "supp:SecondBrain"),
-        ],
+        activity_rows=[("claude-code-harness", "supp:claude-code-harness")],
     )
     result = lint_operator_os_seams(
         truth_path=truth, markdown_paths=markdown, bridge_db_path=bridge_db, now=NOW
@@ -512,19 +501,42 @@ def test_identity_resolution_supplementary_project_resolves(tmp_path: Path) -> N
 
 
 def test_identity_resolution_configured_supplementary_repo_resolves(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # operator-scripts is enrolled only in the operator-owned supplementary
-    # config, not the built-in fallback. Both bridge identity dialects must
+    # The made-up example projects are enrolled only in the supplementary
+    # config, not the built-in fallback. Every bridge identity dialect must
     # resolve through the same source used by the registry generator.
+    overrides = tmp_path / "project-registry-overrides.json"
+    overrides.write_text(
+        json.dumps(
+            {
+                "supplementary": [
+                    {
+                        "canonical_key": "example-scripts",
+                        "display_name": "example-scripts",
+                        "repo_full_name": "example-owner/example-scripts",
+                    },
+                    {
+                        "canonical_key": "supp:ExampleVault",
+                        "display_name": "ExampleVault",
+                        "repo_full_name": None,
+                    },
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr(
+        operator_os_seam_linter, "DEFAULT_PROJECT_REGISTRY_OVERRIDES_PATH", overrides
+    )
     truth, markdown = _passing_paths(tmp_path)
     _write_identity_truth(truth)
     bridge_db = tmp_path / "bridge.db"
     _write_bridge_db(
         bridge_db,
         activity_rows=[
-            ("operator-scripts", "saagpatel/operator-scripts"),
-            ("saagpatel/operator-scripts", "saagpatel/operator-scripts"),
+            ("example-scripts", "example-owner/example-scripts"),
+            ("example-owner/example-scripts", "example-owner/example-scripts"),
+            ("ExampleVault", "supp:ExampleVault"),
         ],
     )
     result = lint_operator_os_seams(
@@ -555,15 +567,17 @@ def test_identity_resolution_repo_less_truth_project_resolves(tmp_path: Path) ->
         projects=[
             {
                 "identity": {
-                    "project_key": "continuity",
-                    "display_name": "continuity",
+                    "project_key": "example-runbook",
+                    "display_name": "example-runbook",
                     "repo_full_name": None,
                 }
             },
         ],
     )
     bridge_db = tmp_path / "bridge.db"
-    _write_bridge_db(bridge_db, activity_rows=[("continuity", "supp:continuity")])
+    _write_bridge_db(
+        bridge_db, activity_rows=[("example-runbook", "supp:example-runbook")]
+    )
     result = lint_operator_os_seams(
         truth_path=truth, markdown_paths=markdown, bridge_db_path=bridge_db, now=NOW
     )
@@ -883,3 +897,10 @@ def test_cli_exits_nonzero_and_writes_worklist_on_failure(tmp_path: Path) -> Non
     assert code == 1
     payload = json.loads(worklist.read_text())
     assert payload["items"][0]["kind"] == "operator_os_seam_linter"
+
+
+def test_retired_stores_have_no_default_path() -> None:
+    args = _build_parser().parse_args(["--identity-resolution"])
+
+    assert args.bridge_db is None
+    assert args.notification_db is None

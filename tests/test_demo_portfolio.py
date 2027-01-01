@@ -9,8 +9,12 @@ them renders as UNKNOWN or stale in the app, which is worse than no demo.
 from __future__ import annotations
 
 import json
+import runpy
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
 
 from github_repo_auditor.automation_proposals import VALID_ACTION_TYPES, VALID_STATUSES
 from github_repo_auditor.demo_portfolio import (
@@ -50,12 +54,14 @@ from github_repo_auditor.portfolio_truth_types import (
 )
 from github_repo_auditor.portfolio_truth_reconcile import _build_security_fields
 from github_repo_auditor.portfolio_truth_validate import validate_truth_snapshot_payload
+from github_repo_auditor.warehouse import load_audit_report_path
 
 # Portfolio Command Center reads anything older than this as no longer fresh.
 CONSUMER_FRESH_WINDOW_HOURS = 48
 
 NOW = datetime(2026, 8, 1, 12, 0, tzinfo=timezone.utc)
 DEMO_OUTPUT_DIR = Path("output/demo")
+DEMO_GENERATOR = Path("scripts/build_demo_artifacts.py").resolve()
 
 
 def _snapshot() -> dict:
@@ -500,3 +506,38 @@ def test_history_timestamps_stay_behind_the_published_snapshot() -> None:
     assert newest == generated_at
     assert newest < NOW
     assert newest > NOW - timedelta(hours=CONSUMER_FRESH_WINDOW_HOURS)
+
+
+def _files_holding(folder: Path, *markers: bytes) -> list[str]:
+    """Name every file with one of the markers, the parts of a workbook included."""
+    found = []
+    for path in sorted(folder.rglob("*")):
+        if not path.is_file():
+            continue
+        contents = [path.read_bytes()]
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                contents += [archive.read(name) for name in archive.namelist()]
+        if any(marker in content for content in contents for marker in markers):
+            found.append(path.name)
+    return found
+
+
+def test_committed_demo_files_hold_no_home_folder_path() -> None:
+    assert _files_holding(DEMO_OUTPUT_DIR, b"/Users/", b"/home/") == []
+
+
+def test_generated_demo_files_do_not_name_the_folder_they_were_built_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(DEMO_GENERATOR.parent))
+    generator = runpy.run_path(str(DEMO_GENERATOR))
+    monkeypatch.setitem(generator["main"].__globals__, "OUTPUT_DIR", tmp_path)
+
+    generator["main"]()
+
+    assert (tmp_path / "portfolio-warehouse.db").is_file()
+    assert _files_holding(tmp_path, str(tmp_path).encode()) == []
+    report = load_audit_report_path(tmp_path, "sample-user:2026-04-12T12:00:00+00:00")
+    assert report == tmp_path / "demo-report.json"
+    assert report.is_file()

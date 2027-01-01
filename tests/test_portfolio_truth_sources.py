@@ -12,6 +12,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+from github_repo_auditor import portfolio_truth_sources as sources
 from github_repo_auditor.portfolio_catalog import load_portfolio_catalog
 from github_repo_auditor.portfolio_truth_reconcile import build_portfolio_truth_snapshot
 
@@ -641,7 +642,7 @@ def test_declared_path_to_other_full_clone_overrides_head_reason() -> None:
 
 # --- discovery ignore-list: transient / non-project directories ---
 # NoGoPRJs (operator-flagged never-pursued), `*-smoke-export` (generated
-# AuraForge bundles), and `*-tmp-<ts>` clones are scratch artifacts, not real
+# smoke-test bundles), and `*-tmp-<ts>` clones are scratch artifacts, not real
 # projects. Discovery must skip them (and their subtrees) so they never reach
 # the catalog-completeness gate.
 
@@ -649,7 +650,7 @@ def test_declared_path_to_other_full_clone_overrides_head_reason() -> None:
 def test_ignore_predicate_matches_transient_dirs() -> None:
     assert _is_ignored_project_dir("Misc:NoGoPRJs")  # colon form, as on disk
     assert _is_ignored_project_dir("NoGoPRJs")
-    assert _is_ignored_project_dir("auraforge-signed-smoke-export")
+    assert _is_ignored_project_dir("example-signed-smoke-export")
     assert _is_ignored_project_dir("resume-evolver-tmp-1776063720")
     assert _is_ignored_project_dir("Codex Backups")
     assert workspace_exclusion_reason("Codex Backups") == "backup-container"
@@ -676,7 +677,7 @@ def test_workspace_exclusion_reason_domain_matches_every_policy_branch() -> None
         ("_fable-worktrees", False),
         ("packets", True),
         ("Misc:NoGoPRJs", False),
-        ("auraforge-smoke-export", False),
+        ("example-smoke-export", False),
         ("repo-tmp-1776063720", False),
     )
     observed = {
@@ -690,7 +691,7 @@ def test_ignore_predicate_keeps_real_projects() -> None:
     # guard against over-broad matching: legit names that merely resemble a rule
     for name in (
         "GithubRepoAuditor",
-        "ApplyKit-public",
+        "ExampleKit-public",
         "cost-tracker",
         "resume-evolver",  # the real repo, sans -tmp-<ts> suffix
         "smoke-test-runner",  # "smoke" but not "smoke-export"
@@ -701,6 +702,22 @@ def test_ignore_predicate_keeps_real_projects() -> None:
         assert not _is_ignored_project_dir(name), name
 
 
+def test_a_file_deleted_during_the_scan_does_not_end_it(tmp_path, monkeypatch) -> None:
+    project = tmp_path / "ExampleProject"
+    project.mkdir()
+    (project / "README.md").write_text("# fixture")
+    listed = sources._walk_context_candidates
+
+    def list_then_lose_one(root: Path, *, depth: int) -> list[Path]:
+        return [root / "AGENTS.md", *listed(root, depth=depth)]
+
+    monkeypatch.setattr(sources, "_walk_context_candidates", list_then_lose_one)
+    (found,) = discover_workspace_projects(
+        tmp_path, catalog_data={}, now=datetime(2026, 6, 2, tzinfo=timezone.utc)
+    )
+    assert found["context_files"] == ["README.md"]
+
+
 def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
     def _project(*parts: str) -> None:
         d = tmp_path.joinpath(*parts)
@@ -709,7 +726,7 @@ def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
 
     _project("LegitProject")  # real top-level project -> kept
     _project("NoGoPRJs", "app")  # nested under ignored container -> skipped
-    _project("auraforge-signed-smoke-export", "foo-plan")  # ignored bundle -> skipped
+    _project("example-signed-smoke-export", "foo-plan")  # ignored bundle -> skipped
     _project("resume-evolver-tmp-1776063720")  # top-level tmp clone -> skipped
     _project("Documents", "Codex Backups", "Wave 2R Post-Update", "README-fixture")
     _project("Documents", "RealNestedProject")
@@ -717,8 +734,9 @@ def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
     _project("_backups", "old-repo")
     _project("_preserved-local-artifacts", "saved-repo")
     _project("sweep-reports", "branch-hygiene-2026-07-03")
-    _project("_fable-worktrees", "personal-ops-worklist-phase1")
-    _project("_codex-worktrees", "personal-ops-truth-authority")
+    _project("_fable-worktrees", "example-ops-worklist-phase1")
+    _project("_codex-worktrees", "example-ops-truth-authority")
+    _project("_claude-worktrees", "example-feature")
     _project("Campaign", "packets")
     _project("Campaign", "prompts")
 
@@ -734,7 +752,7 @@ def test_discovery_skips_ignored_subtrees(tmp_path) -> None:
         "backup-container": 2,
         "generated-evidence": 1,
         "generated-reports": 1,
-        "linked-worktree-container": 2,
+        "linked-worktree-container": 3,
         "nested-content": 2,
         "operator-excluded": 1,
         "preserved-artifacts": 1,

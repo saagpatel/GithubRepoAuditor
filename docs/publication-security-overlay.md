@@ -57,6 +57,7 @@ The input validator accepts only the following fields in a normalized provider.
 | `pagination_complete` | Required and true when observed. When supplied for other states, true only for stale evidence. |
 | `completed` | Boolean indicating whether the state is observed. |
 | `zero_findings` | Boolean matching the observed counts, or null for other states. |
+| `open_alerts` | Only when observed: `number` and `severity` of each critical or high alert, or open secret alert, once each, in order, and exactly as many as the counts say. Omission means the alerts are not known, never that there are none. |
 | `observed_at` | Receipt timestamp. A null value is allowed for unknown and unrequested results. |
 | `reason_code`, `reason`, `http_status`, `http_classification` | Receipt values consistent with the same response and state. Omit the reason code for unknown results. |
 | `conditional` | An object containing only `requested` (boolean) and `result` (receipt result string). Omit for unknown results. |

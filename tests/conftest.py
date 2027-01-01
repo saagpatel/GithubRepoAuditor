@@ -9,9 +9,36 @@ from github_repo_auditor.models import RepoMetadata
 
 
 @pytest.fixture(autouse=True)
-def clear_reckoning_overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def clear_reckoning_overlay_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Private runtime settings must not affect fixture exports."""
     monkeypatch.delenv("GHRA_RECKONING_OVERLAY", raising=False)
+    # Never the owner's own answers.
+    monkeypatch.setenv("GHRA_DECISION_ANSWERS", str(tmp_path / "no-answers.json"))
+
+
+@pytest.fixture
+def example_supplementary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the built-in supplementary projects with made-up ones."""
+    from github_repo_auditor import portfolio_truth_reconcile, project_registry
+
+    examples = [
+        {
+            "canonical_key": f"supp:{name}",
+            "display_name": name,
+            "repo_full_name": None,
+            "group_key": "operator_infra",
+            "group_label": "Operator Infrastructure",
+            "section_marker": "Supplementary Projects",
+            "section_label": "Operator OS",
+            "lifecycle_state": "active",
+            "note": "Made-up supplementary project.",
+        }
+        for name in ("example-ops", "ExampleVault")
+    ]
+    for module in (portfolio_truth_reconcile, project_registry):
+        monkeypatch.setattr(module, "DEFAULT_SUPPLEMENTARY", examples)
 
 
 @pytest.fixture

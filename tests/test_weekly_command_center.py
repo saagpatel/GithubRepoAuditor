@@ -186,12 +186,12 @@ def test_build_weekly_command_center_digest_prefers_control_center_snapshot_focu
         "operator_focus_summary": "JobCommandCenter security posture changed and needs review.",
         "follow_through_checkpoint": "Confirm the stale security item is still open.",
     }
-    fresh_codexkit_item = {
-        "repo": "codexkit",
-        "title": "codexkit moved materially",
+    fresh_examplekit_item = {
+        "repo": "examplekit",
+        "title": "examplekit moved materially",
         "recommended_action": "Review whether this change should affect priority or tier.",
-        "operator_focus_summary": "codexkit moved materially and is now the top open item.",
-        "follow_through_checkpoint": "Confirm codexkit no longer returns as the top target.",
+        "operator_focus_summary": "examplekit moved materially and is now the top open item.",
+        "follow_through_checkpoint": "Confirm examplekit no longer returns as the top target.",
     }
     report_data = {
         "username": "testuser",
@@ -221,7 +221,7 @@ def test_build_weekly_command_center_digest_prefers_control_center_snapshot_focu
                 },
             },
             {
-                "metadata": {"name": "codexkit", "language": "Python"},
+                "metadata": {"name": "examplekit", "language": "Python"},
                 "overall_score": 0.66,
                 "grade": "B",
                 "completeness_tier": "standard",
@@ -242,11 +242,11 @@ def test_build_weekly_command_center_digest_prefers_control_center_snapshot_focu
                 "Review whether this change should affect priority or tier."
             ),
             "follow_through_checkpoint_summary": (
-                "Start with codexkit: codexkit moved materially."
+                "Start with examplekit: examplekit moved materially."
             ),
             "trend_summary": (
                 "The operator picture is improving: 3 attention item(s) cleared since the "
-                "last run, and 7 still remain open. Remaining focus: codexkit."
+                "last run, and 7 still remain open. Remaining focus: examplekit."
             ),
             "decision_quality_v1": {
                 "decision_quality_status": "strong",
@@ -255,7 +255,7 @@ def test_build_weekly_command_center_digest_prefers_control_center_snapshot_focu
                 ),
             },
         },
-        "operator_queue": [fresh_codexkit_item],
+        "operator_queue": [fresh_examplekit_item],
     }
 
     digest = build_weekly_command_center_digest(
@@ -264,25 +264,25 @@ def test_build_weekly_command_center_digest_prefers_control_center_snapshot_focu
         generated_at="2026-04-14T12:00:00+00:00",
     )
 
-    assert "codexkit" in digest["decision"]
+    assert "examplekit" in digest["decision"]
     assert "JobCommandCenter" not in digest["decision"]
     assert "Inspect the repo security state" not in digest["decision"]
-    assert "codexkit" in digest["why_this_week"]
+    assert "examplekit" in digest["why_this_week"]
     assert "10 urgent" not in digest["queue_pressure_summary"]
     weekly_priority = next(
         section
         for section in digest["section_digest"]
         if section["id"] == "weekly-priority"
     )
-    assert "codexkit" in weekly_priority["headline"]
+    assert "examplekit" in weekly_priority["headline"]
     assert "Inspect the repo security state" not in weekly_priority["next_step"]
     operator_focus = next(
         section
         for section in digest["section_digest"]
         if section["id"] == "operator-focus"
     )
-    assert "codexkit" in operator_focus["headline"]
-    assert digest["top_repo_briefings"][0]["repo"] == "codexkit"
+    assert "examplekit" in operator_focus["headline"]
+    assert digest["top_repo_briefings"][0]["repo"] == "examplekit"
 
 
 def test_build_weekly_command_center_digest_blocks_stale_queue_when_truth_is_newer() -> (

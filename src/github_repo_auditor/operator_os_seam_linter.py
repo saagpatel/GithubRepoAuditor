@@ -37,10 +37,10 @@ from github_repo_auditor.project_registry import (
 
 DEFAULT_MAX_STALENESS_HOURS = 30
 WORKLIST_SCHEMA_VERSION = "operator_os_seam_linter_worklist.v1"
-DEFAULT_BRIDGE_DB_PATH = Path("~/.local/share/bridge-db/bridge.db").expanduser()
-DEFAULT_NOTIFICATION_DB_PATH = Path(
-    "~/.local/share/notification-hub/inbox.sqlite3"
-).expanduser()
+# Both stores are retired, so neither has a default path. Pass --bridge-db or
+# --notification-db to audit an old copy.
+DEFAULT_BRIDGE_DB_PATH: Path | None = None
+DEFAULT_NOTIFICATION_DB_PATH: Path | None = None
 DEFAULT_NOTION_SNAPSHOT_PATH = Path(
     "~/.local/share/notion-os/project-snapshot.json"
 ).expanduser()
