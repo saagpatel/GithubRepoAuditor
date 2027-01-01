@@ -238,6 +238,29 @@ class OddAnswerTests(ToolTestCase):
             (("maintainers",), (MISSING, None, [], {}, ["me"], [None], [{}], [{"name": ""}], [{"name": None}], [{"name": "\ud800"}])),
         ), ("null", lambda w: setattr(w, "npm", None)))
 
+    def test_an_unreadable_older_version(self):
+        self.assert_kept("pypi", ("junk", lambda w: w.pypi["releases"].update(junk=[{**SDIST, "filename": "demo-junk.tar.gz"}])))
+        self.assert_kept("npm", *((v, lambda w, v=v: w.npm["versions"].update({v: {"name": "demo", "version": v}})) for v in ("1.x", "1.2.x", "1.2", "junk")))
+
+    def test_the_same_version_spelled_differently(self):
+        def respell(w, **change):
+            w.pypi["info"].update(version="1.0.0", **change)
+
+        self.assert_kept("pypi", *((str(c), lambda w, c=c: respell(w, **c)) for c in ({}, {"license": None}, {"provides_extra": ["x"]})))
+        old = {"store": "pypi", "live_version": "1.0", "license": "MIT"}
+        with self.assertRaisesRegex(refresh.Odd, "known license"):
+            refresh.check_change(old, {**old, "live_version": "1.0.0", "license": None, "published_versions": ["1.0.0"], "commands": [], "extras": []})
+
+    def test_no_commands_is_a_fact_too(self):
+        world, path = World("pypi"), table(PYPI)
+        world.file = wheel(None)
+        for f in (world.pypi["urls"][0], world.pypi["releases"]["1.0"][0]):
+            f["digests"] = {"sha256": hashlib.sha256(world.file).hexdigest()}
+        self.assertEqual((world.run(path)[0], rows(path)[0]["commands"]), (0, []))
+        before = path.read_bytes()
+        world.pypi["urls"] = world.pypi["releases"]["1.0"] = [SDIST]
+        self.assertEqual((world.run(path)[0], path.read_bytes()), (1, before))
+
     def test_manifests(self):
         for store, file, texts in (
             ("pypi", "pyproject.toml", (

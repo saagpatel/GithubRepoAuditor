@@ -368,9 +368,10 @@ def check_change(old: dict, new: dict) -> None:
     gone = [v for v in old.get("published_versions") or [] if v not in new["published_versions"]]
     if gone:
         raise Odd(f"{', '.join(gone[:3])} is no longer listed; if that is right, remove it from the row by hand")
-    if old.get("live_version") == new["live_version"]:
+    if old.get("live_version") and same(new["store"], old["live_version"], new["live_version"]):
         for key in LASTING:
-            if old.get(key) and not new.get(key) and not (key in ("code_version", "release_tag", "default_branch") and not new.get("manifest")):
+            known = old.get(key)  # an empty list is a fact as well: this package has no commands
+            if known is not None and (new.get(key) is None or known and not new[key]) and not (key in ("code_version", "release_tag", "default_branch") and not new.get("manifest")):
                 raise Odd(f"the known {key} is missing from the answer; if that is right, clear it in the row by hand")
         for key in ("commands", "extras"):
             lost = [v for v in old.get(key) or [] if v not in new[key]]
@@ -380,8 +381,11 @@ def check_change(old: dict, new: dict) -> None:
 
 def refresh_row(row: dict) -> dict:
     fresh = refresh_pypi(row) if row["store"] == "pypi" else refresh_npm(row)
-    if not readable(row["store"], fresh["live_version"]):
-        raise Odd(f"{fresh['live_version']!r} is not a version")
+    for version in fresh["published_versions"]:  # the live one is among them
+        if not readable(row["store"], version):
+            raise Odd(f"{version!r} is not a version")
+    if row["store"] == "pypi" and len({parse_version(v) for v in fresh["published_versions"]}) < len(fresh["published_versions"]):
+        raise Odd("PyPI lists one version under two spellings")
     new = {**row, **fresh, **source_fields(row, fresh["live_version"]), "last_checked": now_pacific()}
     check_change(row, new)
     check_fields(new)
