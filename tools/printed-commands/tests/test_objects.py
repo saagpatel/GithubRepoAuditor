@@ -134,6 +134,13 @@ class ObjectTests(ToolTestCase):
             self.assertEqual(self.words("a.toml", f'[a]\r\ncommand="uvx"\r\n{header}\r\nargs=["foo"]\r\n'), [], header)
         self.assertEqual(self.words("a.toml", '[a]\r\ncommand="uvx"\r\nargs=["foo"]\r\n'), [["uvx", "foo"]])
 
+    def test_statements_without_semicolons(self):
+        for more in ("if (on) run(command, args)", "for (const a of args) go(a)", "return", "export default 1", "/x/.test(y)", "// end"):
+            for end in ("", ";"):
+                want = [] if more[0] == "/" and more[1] != "/" and not end else [["uvx", "foo"]]  # that one is a division there
+                self.assertEqual(self.words("a.js", f'const command = "uvx"{end}\nconst args = ["foo"]{end}\n{more}'), want, more)
+                self.assertEqual(self.words("a.js", f'function f() {{\n  const command = "uvx"{end}\n  const args = ["foo"]{end}\n  {more}\n}}'), want, more)
+
     def test_what_a_colon_means(self):
         for head in ("if args:", "while args:", "for args in y:", "with x as args:", "case args:", "elif not args:"):
             self.assertEqual(self.words("a.py", f'command = "uvx"\n{head} value = ["foo"]'), [], head)
@@ -168,10 +175,21 @@ class ObjectTests(ToolTestCase):
             ('{ {% if a %} "command":"uvx", {% else %} "args":["foo"], {% endif %} "enabled":true }', []), ('{"command":"uvx", {% if a %} "args":["a"] {% elif b %} "args":["b"] {% else %} "args":["c"] {% endif %} }', [["uvx", "a"], ["uvx", "b"], ["uvx", "c"]]),
             ('{ {%- if a -%} "command":"uvx","args":["a"] {%- else -%} "command":"npx","args":["b"] {%- endif -%} }', [["npx", "b"], ["uvx", "a"]]), ('{"command":"uvx", {% if a %} "env":{}, {% endif %} "args":["a"]}', [["uvx", "a"]]),
             ('{ {% if a %} "command":"uvx", {% else %} "command":"npx", {% endif %} "args":["foo"] }', [["npx", "foo"], ["uvx", "foo"]]), ('{ {% if a %} "command":"uvx", {% else %} "command":["npx", "x"], {% endif %} {% if b %} "args":["a"] {% else %} "args":["b"] {% endif %} }', [["npx", "x", "a"], ["npx", "x", "b"], ["uvx", "a"], ["uvx", "b"]]),
+            ('{"command":"foo", {% if a %} "entrypoint":["uvx"] {% else %} "args":["bar"] {% endif %}}', [["foo", "bar"], ["uvx", "foo"]]),
             ('{ {% if a %} "command":["uvx", "x"], {% else %} "args":["foo"], {% endif %} "b":1 }', [["uvx", "x"]]), ('{ {% if a %} "command":"uvx", {% else %} "command":"npx", {% endif %} "command":"bunx", "args":["a"] }', [["bunx", "a"]]),
             ('{ {% if a %} "command":"uvx", {% endif %} {% if b %} "args":["a"] {% endif %} }', [["uvx", "a"]]), ('{ {% if a %} {% if b %} "command":"uvx", {% endif %} {% else %} "args":["a"] {% endif %} }', []), ('{"command":"uvx", {% set x = 1 %} "args":["a"]}', [["uvx", "a"]]),
         ):
             self.assertEqual(sorted(self.words("a.json", text)), want, text)
+
+    def test_strings_with_fields(self):
+        for string in (
+            """f"{", args = ['demo'], ".join(xs)}\"""", """f"{x["a"]}, args = ['demo'],\"""", """f'{f"{', args = ["demo"], '}"}'""", """rf"\\{x!r:'>{w}}, args=['demo'],\"""", """f"{{{x}}}, args=['demo'],\"""", 'f"""{x}\n", args = ["demo"],\n{"""a"""}"""', """f"{d['}']}, args=['demo'],\"""",
+            """f"{(lambda: {'a': 1})()}, args=['demo'],\"""", "f'{x:%H:%M}, args=[\"demo\"],'", """F"{x,
+  }, args=['demo'],\"""",
+        ):
+            self.assertEqual(self.words("a.py", f'command = "uvx"\ntext = {string}'), [], string)
+            self.assertEqual(self.words("a.py", f'f(command="uvx", text={string}, args=["foo"])'), [["uvx", "foo"]], string)
+        self.assertEqual(self.words("a.py", 'f(command=f"uvx", args=[rf"b"], x=f"{", y="a")'), [["uvx", "b"]])
 
     def test_a_list_in_a_list(self):
         for more, vague in (("[::-1]", True), (" + more", True), ("", False)):

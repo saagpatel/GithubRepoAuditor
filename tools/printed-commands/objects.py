@@ -201,13 +201,77 @@ def unquote(raw: str, kind: str = "json") -> Optional[str]:
     return body if "r" in prefix or "@" in prefix else _unescape(body, kind)
 
 
+_F_STRING = re.compile(r"""\b(?:[fFtT][rR]?|[rR][fFtT])("{3}|'{3}|"|')""")
+_F_PART = re.compile(r"""\\[\s\S]|\{\{|\}\}|"{3}|'{3}|["'{}\n]""")
+_F_FIELD = re.compile(rf"""(?P<string>(?:\b[rRbBuU]{{1,2}})?(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|'(?:[^'\\\n]|\\.)*+'))|\#[^\n]*|(?P<mark>[\[\](){{}}:])""")
+
+
+def _f_string_end(text: str, start: int, level: int = 0) -> int:
+    """Where the Python string f"...{x["a"]}..." at `start` ends; its fields may hold the same quotes. -1: not to be told."""
+    opening = _F_STRING.match(text, start)
+    if opening is None or level > 10:
+        return -1
+    mark, pos, limit = opening.group(1), opening.end(), start + 20_000
+    fields: List[int] = []  # for each open field, how many brackets are open in it; -1 in its format, which is text again
+    while pos < min(limit, len(text)):
+        if not fields or fields[-1] < 0:
+            m = _F_PART.search(text, pos, limit)
+            if m is None:
+                return -1
+            part, pos = m.group(0), m.end()
+            if part == "{":
+                fields.append(0)
+            elif part == "}" and fields:
+                fields.pop()
+            elif part == "}}" and fields:
+                fields.pop()
+                pos -= 1
+            elif not fields and part[0] == mark[0] and text.startswith(mark, m.start()):
+                return m.start() + len(mark)
+            elif not fields and part == "\n" and len(mark) == 1:
+                return -1
+            continue
+        inner = _F_STRING.search(text, pos, limit)
+        m = _F_FIELD.search(text, pos, limit)
+        if inner and (m is None or inner.start() <= m.start()):
+            pos = _f_string_end(text, inner.start(), level + 1)
+            if pos < 0:
+                return -1
+            continue
+        if m is None:
+            return -1
+        pos, part = m.end(), m.group("mark")
+        if part == ":" and fields[-1] == 0:
+            fields[-1] = -1
+        elif part == "}" and fields[-1] == 0:
+            fields.pop()
+        elif part and part in "[({":
+            fields[-1] += 1
+        elif part and part in "])}":
+            fields[-1] = max(0, fields[-1] - 1)
+    return -1
+
+
+def _pieces(text: str, kind: str, start: int) -> Iterator[Tuple[str, int, str]]:
+    """(group, place, text) of each token."""
+    while True:
+        for m in _TOKEN[kind].finditer(text, start):
+            end = _f_string_end(text, m.start()) if kind == "python" and m.group(0)[0] in "fFtTrR" else -1
+            if end >= 0:
+                yield "text", m.start(), text[m.start() : end]
+                start = end
+                break
+            yield m.lastgroup or "odd", m.start(), m.group(0)
+        else:
+            return
+
+
 def _tokens(text: str, kind: str, finds: Finds, depth: int, start: int = 0) -> Iterator[Token]:
-    for m in _TOKEN[kind].finditer(text, start):
-        group, pos, raw = m.lastgroup, m.start(), m.group(0)
+    for group, pos, raw in _pieces(text, kind, start):
         if group == "skip":
             continue
         if "\n" in raw and group in ("note", "text"):
-            finds.spans.append((pos, m.end() - 1))
+            finds.spans.append((pos, pos + len(raw) - 1))
         if group in ("note", "head"):
             finds.nested(raw, pos, depth, note=True)
             if group == "head":
@@ -286,12 +350,13 @@ def _worlds(group: _Group) -> List[Dict[str, Tuple[int, Value]]]:
     choices: Dict[str, List[Tuple[int, Value]]] = {}
     for name, entry in (*group.others, *group.found.items()):
         choices.setdefault(name, []).append(entry)
-    worlds: Dict[Tuple[int, ...], Dict[str, Tuple[int, Value]]] = {}
-    for picked in itertools.islice(itertools.product(*choices.values()), 200):
-        for _, value in picked:
-            world = {name: entry for name, entry in zip(choices, picked) if not _apart(entry[1], value)}
-            worlds[tuple(pos for pos, _ in world.values())] = world
-    return [world for places, world in worlds.items() if not any(set(places) < set(other) for other in worlds)]
+    worlds = []  # each with one entry or none for a name, and only such as can stand together
+    for picked in itertools.islice(itertools.product(*((*entries, None) for entries in choices.values())), 300):
+        world = {name: entry for name, entry in zip(choices, picked) if entry}
+        if not any(_apart(one[1], other[1]) for one, other in itertools.combinations(world.values(), 2)):
+            worlds.append(world)
+    places = [{pos for pos, _ in world.values()} for world in worlds]
+    return [world for world, here in zip(worlds, places) if not any(here < other for other in places)]
 
 
 def _path(parts: Sequence[Token]) -> Tuple[str, ...]:
@@ -467,7 +532,7 @@ def _goes_on(token: Token, mark: str, kind: str) -> bool:
     if kind in ("python", "toml"):
         return mark != ""  # inside brackets only a comma ends an entry, and outside of them every line does
     if token.kind == "word":
-        return token.value[0] in ".-/" or token.value in ("if", "else", "or", "and", "as", "satisfies")
+        return token.value[0] in ".-/" or token.value in ("else", "or", "and", "as", "satisfies") or (token.value == "if" and mark != "" and kind == "any")
     return token.kind in ("other", ",", *_SEPARATORS) or (token.kind in ("[", "(") and (mark != "" or kind == "code"))  # x = a\n[0] is a[0]
 
 
