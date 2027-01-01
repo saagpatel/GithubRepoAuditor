@@ -1,6 +1,8 @@
 """The license of a Python release, from everything that is said about it: by PyPI and by each of its wheels.
 
-All of it is put together and has to fit, whoever says it. Nobody's word counts for more, so the order never matters."""
+All of it is put together and has to fit, whoever says it. Nobody's word counts for more, so the order never matters.
+Nothing is guessed: what a classifier and a name can mean is written down here, and anything else beside a classifier is
+refused."""
 from __future__ import annotations
 
 import re
@@ -9,32 +11,43 @@ from typing import NamedTuple
 
 from answers import Odd, names, short_license, text
 
-_MEANS = (  # what a classifier says, its family, and the SPDX names it can stand for
-    (r"MIT", "MIT", r"MIT"), (r"MIT No Attribution .*", "MIT", r"MIT-0"), (r"Apache Software", "APACHE", r"Apache(?:-[\d.]+)?"), (r"BSD", "BSD", r"BSD(?:-.+)?|0BSD"), (r"ISC .*", "ISC", r"ISC"),
-    (r"Python Software Foundation", "PSF", r"PSF-2\.0|Python-2\.0.*"), (r"The Unlicense .*", "UNLICENSE", r"Unlicense"), (r"zlib/libpng", "ZLIB", r"Zlib"), (r"Boost Software License 1\.0 .*", "BSL", r"BSL-1\.0"),
-    (r"CC0 1\.0 Universal .*", "CC0", r"CC0-1\.0"), (r"Mozilla Public License ([\d.]+) .*", "MPL", r"MPL-\1(?:-.+)?"), (r"Eclipse Public License ([\d.]+) .*", "EPL", r"EPL-\1"), (r"European Union Public Licence ([\d.]+) .*", "EUPL", r"EUPL-\1"),
-    (r"Artistic", "ARTISTIC", r"Artistic-.+"), (r"Public Domain", "PUBLIC DOMAIN", r"LicenseRef-Public-?Domain"), (r"Other/Proprietary", "PROPRIETARY", r"LicenseRef-.+"),
-    (r"GNU .*\((A?L?GPL)v(\d)\+\)", "", r"\1-\2\.[01](?:-or-later|\+)"), (r"GNU .*\((A?L?GPL)v(\d)\)", "", r"\1-\2\.[01](?:-only)?"), (r"GNU .*\((A?L?GPL)\)", "", r"\1-.+"),
-)
-_SPDX = re.compile(
-    r"MIT(?:-0)?|ISC|0BSD|BSD-\d-Clause.*|Apache-\d\.\d|(?:[AL]?GPL|MPL|EPL|EUPL)-\d\.\d.*|PSF-2\.0|Python-2\.0.*|Unlicense|Zlib|BSL-1\.0|CC0-1\.0|Artistic-\d\.\d.*|LicenseRef-.+", re.I,
-)
+_NOTE = " (from the classifier; the license field has no short name)"
+
+
+def _gnu(short: str, *versions: str, later: bool | None = None) -> set[str]:
+    """GPL-3.0, GPL-3.0-only, and for "or later" GPL-3.0-or-later and GPL-3.0+; all of them when `later` is not told."""
+    endings = {True: ("-or-later", "+"), False: ("", "-only"), None: ("", "-only", "-or-later", "+")}[later]
+    return {f"{short}-{version}{ending}" for version in versions for ending in endings}
+
+
+_BSD = {"BSD-2-Clause", "BSD-3-Clause", "BSD-4-Clause"}
+_APACHE = {"Apache-2.0"}
+CLASSIFIERS = {  # the last part of each, as PyPI lists them, and the SPDX names it can stand for
+    "MIT License": {"MIT"}, "MIT No Attribution License (MIT-0)": {"MIT-0"}, "Apache Software License": {"Apache-1.0", "Apache-1.1", "Apache-2.0"}, "BSD License": _BSD, "Zero-Clause BSD (0BSD)": {"0BSD"}, "ISC License (ISCL)": {"ISC"},
+    "Python Software Foundation License": {"PSF-2.0", "Python-2.0", "Python-2.0.1"}, "The Unlicense (Unlicense)": {"Unlicense"}, "zlib/libpng License": {"Zlib"}, "Boost Software License 1.0 (BSL-1.0)": {"BSL-1.0"},
+    "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication": {"CC0-1.0"}, "Artistic License": {"Artistic-1.0", "Artistic-1.0-Perl", "Artistic-2.0"},
+    "Mozilla Public License 1.0 (MPL)": {"MPL-1.0"}, "Mozilla Public License 1.1 (MPL 1.1)": {"MPL-1.1"}, "Mozilla Public License 2.0 (MPL 2.0)": {"MPL-2.0", "MPL-2.0-no-copyleft-exception"},
+    "Eclipse Public License 1.0 (EPL-1.0)": {"EPL-1.0"}, "Eclipse Public License 2.0 (EPL-2.0)": {"EPL-2.0"}, "European Union Public Licence 1.1 (EUPL 1.1)": {"EUPL-1.1"}, "European Union Public Licence 1.2 (EUPL 1.2)": {"EUPL-1.2"},
+    "GNU General Public License (GPL)": _gnu("GPL", "1.0", "2.0", "3.0"), "GNU General Public License v2 (GPLv2)": _gnu("GPL", "2.0", later=False), "GNU General Public License v2 or later (GPLv2+)": _gnu("GPL", "2.0", later=True),
+    "GNU General Public License v3 (GPLv3)": _gnu("GPL", "3.0", later=False), "GNU General Public License v3 or later (GPLv3+)": _gnu("GPL", "3.0", later=True), "GNU Library or Lesser General Public License (LGPL)": _gnu("LGPL", "2.0", "2.1", "3.0"),
+    "GNU Lesser General Public License v2 (LGPLv2)": _gnu("LGPL", "2.0", "2.1", later=False), "GNU Lesser General Public License v2 or later (LGPLv2+)": _gnu("LGPL", "2.0", "2.1", later=True),
+    "GNU Lesser General Public License v3 (LGPLv3)": _gnu("LGPL", "3.0", later=False), "GNU Lesser General Public License v3 or later (LGPLv3+)": _gnu("LGPL", "3.0", later=True),
+    "GNU Affero General Public License v3": _gnu("AGPL", "3.0", later=False), "GNU Affero General Public License v3 or later (AGPLv3+)": _gnu("AGPL", "3.0", later=True),
+}
+_SPELLED = {  # other common names in the older license field
+    **CLASSIFIERS, **dict.fromkeys(("Apache 2.0", "Apache 2", "Apache-2", "Apache License 2.0", "Apache License, Version 2.0", "Apache License Version 2.0", "Apache Software License 2.0"), _APACHE),
+    **dict.fromkeys(("BSD", "New BSD License", "Modified BSD License", "BSD-style"), _BSD), **dict.fromkeys(("BSD 3-Clause", "3-Clause BSD License", "BSD 3-Clause License"), {"BSD-3-Clause"}), **dict.fromkeys(("BSD 2-Clause", "2-Clause BSD License", "BSD 2-Clause License"), {"BSD-2-Clause"}),
+    "The MIT License": {"MIT"}, "The MIT License (MIT)": {"MIT"}, "MIT License (MIT)": {"MIT"}, "ISC License": {"ISC"}, "PSF": {"PSF-2.0", "Python-2.0", "Python-2.0.1"}, "MPL 2.0": {"MPL-2.0"}, "Mozilla Public License 2.0": {"MPL-2.0"},
+    "GPL": _gnu("GPL", "1.0", "2.0", "3.0"), "GPLv2": _gnu("GPL", "2.0"), "GPLv2+": _gnu("GPL", "2.0", later=True), "GPLv3": _gnu("GPL", "3.0"), "GPLv3+": _gnu("GPL", "3.0", later=True), "LGPL": _gnu("LGPL", "2.0", "2.1", "3.0"), "LGPLv3": _gnu("LGPL", "3.0"), "LGPLv3+": _gnu("LGPL", "3.0", later=True), "AGPLv3": _gnu("AGPL", "3.0"), "AGPLv3+": _gnu("AGPL", "3.0", later=True),
+}
+_MEANS = {name.casefold(): {one.casefold() for one in means} for name, means in _SPELLED.items()}
 _EXPRESSION = re.compile(r"[( ]*[\w.+-]+[) ]*(?: (?:AND|OR|WITH) [( ]*[\w.+-]+[) ]*)*", re.I)
-_LONG_NAMES = (
-    (r"GNU Affero General Public", "AGPL"), (r"GNU (?:Lesser|Library) General Public", "LGPL"), (r"GNU General Public", "GPL"), (r"Mozilla Public", "MPL"), (r"Eclipse Public", "EPL"), (r"European Union Public", "EUPL"),
-    (r"Python Software Foundation", "PSF"), (r"Boost Software", "BSL"),
-)
-_FAMILY = re.compile(r"(?<![A-Z])(AGPL|LGPL|GPL|MPL|EPL|EUPL|APACHE|BSD|MIT|ISC|PSF|UNLICENSE|ZLIB|BSL|CC0)(?![A-Z]{2})(?:[ -]*(?:SOFTWARE )?(?:LICEN[CS]E)?,?[ -]*(?:VERSION |V\.? ?)?(\d))?")
-
-
-_OTHER_FAMILY = re.compile(r"\b(ARTISTIC|WTFPL|PUBLIC DOMAIN|CREATIVE COMMONS|CC-BY|PROPRIETARY|COMMERCIAL)\b")  # only in a name: a long text may speak of them
 
 
 class Stated(NamedTuple):
     """What one source says: PyPI, or one wheel."""
     declared: str | None  # the license in its own field, however long, on one line
     name: str | None  # the same, when that is a name and not a whole text
-    exact: bool  # it is an SPDX expression
     classifiers: list[str]
 
 
@@ -54,80 +67,35 @@ def read_license(info: dict) -> Stated:
     if found:
         name = text(info["license_expression"], "the PyPI license expression") if found[0][0] == "license_expression" else short_license(info["license"], "PyPI")
     listed = names(info["classifiers"] if info.get("classifiers") is not None else [], "the PyPI classifiers")
-    classifiers = [c.rsplit(" :: ", 1)[-1].removesuffix(" License") for c in listed if c.startswith("License :: ") and c != "License :: OSI Approved"]
-    return Stated(found[0][1] if found else None, name, bool(found) and (found[0][0] == "license_expression" or _known_expression(found[0][1])), classifiers)
+    return Stated(found[0][1] if found else None, name, [c.rsplit(" :: ", 1)[-1] for c in listed if c.startswith("License :: ") and c != "License :: OSI Approved"])
 
 
-def _ids(expression: str) -> list[str]:
-    """The licenses in an SPDX expression, without exceptions such as WITH Classpath-exception-2.0."""
-    return [word for word in re.findall(r"[\w.+-]+", re.sub(r"\bWITH\s+\S+", "", expression, flags=re.I)) if word.upper() not in ("AND", "OR")]
-
-
-def _known_expression(words: str) -> bool:
-    """Whether the older field holds an SPDX expression as well, and not a name such as "GPLv3" or "GPL v3 or later"."""
-    if len(words) > 300 or not _EXPRESSION.fullmatch(words):
-        return False
-    known = [bool(_SPDX.fullmatch(word)) for word in _ids(words)]
-    short = [not sure and _FAMILY.fullmatch(word.upper()) is not None for sure, word in zip(known, _ids(words))]
-    return not any(short) and (any(known) or any(re.search(r"[A-Za-z]-\d", word) for word in _ids(words)))
-
-
-def _families(words: str) -> dict[str, set[str]]:
-    """The kinds of license that a text names in its first lines, and the main version of each where it tells one."""
-    words = words[:300]
-    for long, short in _LONG_NAMES:
-        words = re.sub(long, short, words, flags=re.I)
-    found: dict[str, set[str]] = {}
-    for family, version in _FAMILY.findall(words.upper()):
-        found.setdefault(family, set()).update(version)
-    if len(words) <= 80:
-        found.update((family, set()) for family in _OTHER_FAMILY.findall(words.upper()))
-    return found
-
-
-def _meaning(classifier: str) -> tuple[re.Match, str, str] | None:
-    return next(((m, family, means) for said, family, means in _MEANS if (m := re.fullmatch(said, classifier))), None)
-
-
-def fits(classifier: str, declared: str, exact: bool) -> bool:
-    """Whether a classifier can mean this license. An SPDX expression is compared exactly, version included. Any other name is
-    compared by the kind of license and its main version, and one that names no kind, such as "see LICENSE", does not speak
-    against any classifier."""
-    entry = _meaning(classifier)
-    if exact:
-        if entry is None or not _EXPRESSION.fullmatch(declared):
-            return False
-        wanted = re.sub(r"\\(\d)", lambda part: re.escape(entry[0].group(int(part.group(1)))), entry[2])
-        return any(re.fullmatch(wanted, word, re.I) for word in _ids(declared))
-    told = _families(declared)
-    if not told:
-        return True
-    if entry is None:
-        return False
-    family = entry[1] or entry[0].group(1)
-    if family not in told:
-        return False
-    version = next((v[0] for v in reversed(entry[0].groups()) if v and v[0].isdigit()), None)
-    return version is None or not told[family] or version in told[family]
+def meanings(declared: str) -> set[str]:
+    """The licenses that are named, in small letters: of a name in the list above, or of an SPDX expression. None of a text."""
+    if declared.casefold() in _MEANS:
+        return _MEANS[declared.casefold()]
+    if len(declared) > 500 or not _EXPRESSION.fullmatch(declared):
+        return set()
+    words = re.findall(r"[\w.+-]+", re.sub(r"\bwith\s+\S+", "", declared.casefold()))  # GPL-2.0-only WITH Classpath-exception-2.0
+    return {word for word in words if word not in ("and", "or")}
 
 
 def agreed_license(sources: Iterable[Stated]) -> str | None:
-    """The license to show, or None when nobody states one. Raises Odd when two things that are said do not fit."""
+    """The license to show, or None when nobody states one. Raises Odd when two things that are said do not fit, or when
+    it cannot be told whether they do."""
     sources = list(sources)
-    declared = sorted({(one.declared, one.exact) for one in sources if one.declared})
+    declared = sorted({one.declared for one in sources if one.declared})
     classified = sorted({tuple(sorted(set(one.classifiers))) for one in sources if one.classifiers})
-    if len({stated.casefold() for stated, _ in declared}) > 1:
-        raise Odd(f"PyPI and the wheels do not state the same license: {' / '.join(stated[:60] for stated, _ in declared)}")
+    if len({stated.casefold() for stated in declared}) > 1:
+        raise Odd(f"PyPI and the wheels do not state the same license: {' / '.join(stated[:60] for stated in declared)}")
     if len(classified) > 1:
         raise Odd(f"PyPI and the wheels do not have the same license classifiers: {' / '.join(', '.join(one) for one in classified)}")
     for one in classified[0] if classified else ():
-        if _meaning(one) is None:
+        if one not in CLASSIFIERS:
             raise Odd(f"the license classifier {one!r} is not one that is understood")
-    for stated, exact in declared:
-        for one in classified[0] if classified else ():
-            if not fits(one, stated, exact):
-                raise Odd(f"a package states the license {stated[:80]!r} and the classifier {one!r}")
+        if declared and _MEANS[one.casefold()].isdisjoint(meanings(declared[0])):
+            raise Odd(f"a package states the license {declared[0][:80]!r} and the classifier {one!r}, which do not surely fit")
     spelled = sorted({one.name for one in sources if one.name})  # the same license, maybe in capitals or not
     if spelled or not classified:
         return spelled[0] if spelled else None
-    return ", ".join(classified[0]) + " (from the classifier; the license field has no short name)"
+    return ", ".join(one.removesuffix(" License") for one in classified[0]) + _NOTE
