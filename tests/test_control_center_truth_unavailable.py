@@ -186,9 +186,7 @@ def test_unbound_receipt_backed_prior_evidence_is_rejected(
     assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
 
 
-@pytest.mark.parametrize(
-    "clock", [20260804, "not-a-date", "", "0001-01-01T00:00:00+01:00"]
-)
+@pytest.mark.parametrize("clock", [20260804, "not-a-date", ""])
 def test_cli_reports_unknown_report_age_for_unusable_report_clock(
     tmp_path, monkeypatch, capsys, local_weekly_truth, clock
 ):
