@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -159,17 +160,33 @@ def load_repo_status_from_audit_by_name(
     return _repo_status_entries_from_metadata(repo_metadata, source="audit_report")
 
 
+def ghas_alerts_files(*, output_dir: Path, username: str) -> list[Path]:
+    """Return this login's dated GHAS alert files, oldest modification first.
+
+    The date must follow the login directly: a ``ghas-alerts-<login>-*`` glob
+    would also take files from longer logins such as ``<login>-work``.
+    """
+    name = re.compile(
+        rf"ghas-alerts-{re.escape(username)}-\d{{4}}-\d{{2}}-\d{{2}}\.json"
+    )
+    return sorted(
+        (
+            path
+            for path in output_dir.glob("ghas-alerts-*.json")
+            if name.fullmatch(path.name)
+        ),
+        key=lambda path: path.stat().st_mtime,
+    )
+
+
 def load_security_alerts_by_name(
     *, output_dir: Path, username: str
 ) -> dict[str, dict] | None:
-    ghas_files = sorted(
-        output_dir.glob(f"ghas-alerts-{username}-*.json"),
-        key=lambda path: path.stat().st_mtime,
-    )
+    ghas_files = ghas_alerts_files(output_dir=output_dir, username=username)
     if not ghas_files:
         logging.getLogger(__name__).warning(
             "--portfolio-truth-include-security requires a prior `audit report --ghas-alerts` "
-            "run; no ghas-alerts-%s-*.json found in %s — skipping security overlay",
+            "run; no ghas-alerts-%s-<date>.json found in %s — skipping security overlay",
             username,
             output_dir,
         )
