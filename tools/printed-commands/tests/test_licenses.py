@@ -132,6 +132,26 @@ class LicenseTests(ToolTestCase):
             self.assertEqual(len(set(results)), 1, count)
             self.assertEqual(results[0] is Odd, count > 60)
 
+    def test_oddly_written_classifiers(self):
+        for odd in ("License ::Other/Proprietary License", "License:: OSI Approved :: MIT License", "License  ::  OSI Approved :: MIT License", " License :: OSI Approved :: MIT License", "license :: OSI Approved :: MIT License", "License", "License :: OSI Approved :: MIT License ", "Licence :: x"):
+            info = {"license": None, "classifiers": [odd]}
+            for sources in ([info], [said("MIT"), info], [info, said(None, "MIT License")]):
+                with self.subTest(sources=sources), self.assertRaises(Odd):
+                    agreed_license(map(read_license, sources))
+
+    def test_what_was_never_approved(self):
+        for name, classifier in (("BSD-4-Clause", "BSD License"), ("Apache-1.0", "Apache Software License"), ("GPL-1.0-only", "GNU General Public License (GPL)")):
+            for listed in ((classifier,), ("License :: OSI Approved",), (classifier, "License :: OSI Approved")):
+                self.assertRaises(Odd, lambda: agreed_license([read_license(said(name, *listed))]))
+            self.assertEqual(agreed_license([read_license(said(name))]), name)
+
+    def test_letters_that_only_look_like_one(self):
+        for odd in ("I\u017fC", "B\u017fD-3-Clause", "MIT OR I\u017fC"):
+            self.assertIsNone(read_expression(odd))
+        self.assertRaises(Odd, lambda: agreed_license([read_license(said("MIT Licen\u017fe", "MIT License"))]))
+        for odd in ("MIT\n|OR ISC", "MIT\n|", "|MIT"):
+            self.assertRaises(Odd, read_license, said(expression=odd))
+
     def test_expressions(self):
         for words, want in (
             ("MIT", "MIT"), ("mit or apache-2.0", "MIT OR Apache-2.0"), ("( MIT OR (Apache-2.0  AND\nisc) )", "(MIT OR (Apache-2.0 AND ISC))"), ("gpl-2.0-only with classpath-exception-2.0 or MIT", "GPL-2.0-only WITH Classpath-exception-2.0 OR MIT"), ("LicenseRef-Acme.1", "LicenseRef-Acme.1"), ("GPL-3.0+", "GPL-3.0+"),

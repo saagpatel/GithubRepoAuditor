@@ -20,34 +20,35 @@ def _gnu(short: str, *versions: str, later: bool | None = None) -> set[str]:
     return {f"{short}-{version}{ending}" for version in versions for ending in endings}
 
 
-_BSD = {"BSD-2-Clause", "BSD-3-Clause", "BSD-4-Clause"}
+_BSD = {"BSD-2-Clause", "BSD-3-Clause"}
 _APACHE = {"Apache-2.0"}
-CLASSIFIERS = {  # the last part of each, as PyPI lists them, and the SPDX names it can stand for
-    "MIT License": {"MIT"}, "MIT No Attribution License (MIT-0)": {"MIT-0"}, "Apache Software License": {"Apache-1.0", "Apache-1.1", "Apache-2.0"}, "BSD License": _BSD, "Zero-Clause BSD (0BSD)": {"0BSD"}, "ISC License (ISCL)": {"ISC"},
+CLASSIFIERS = {  # the last part of each, as PyPI lists them, and the SPDX names it can stand for. All but CC0 stand under "OSI
+    # Approved", so BSD-4-Clause, Apache-1.0 and GPL-1.0 are not among them: they never were
+    "MIT License": {"MIT"}, "MIT No Attribution License (MIT-0)": {"MIT-0"}, "Apache Software License": {"Apache-1.1", "Apache-2.0"}, "BSD License": _BSD, "Zero-Clause BSD (0BSD)": {"0BSD"}, "ISC License (ISCL)": {"ISC"},
     "Python Software Foundation License": {"PSF-2.0", "Python-2.0", "Python-2.0.1"}, "The Unlicense (Unlicense)": {"Unlicense"}, "zlib/libpng License": {"Zlib"}, "Boost Software License 1.0 (BSL-1.0)": {"BSL-1.0"},
     "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication": {"CC0-1.0"}, "Artistic License": {"Artistic-1.0", "Artistic-1.0-Perl", "Artistic-2.0"},
     "Mozilla Public License 1.0 (MPL)": {"MPL-1.0"}, "Mozilla Public License 1.1 (MPL 1.1)": {"MPL-1.1"}, "Mozilla Public License 2.0 (MPL 2.0)": {"MPL-2.0", "MPL-2.0-no-copyleft-exception"},
     "Eclipse Public License 1.0 (EPL-1.0)": {"EPL-1.0"}, "Eclipse Public License 2.0 (EPL-2.0)": {"EPL-2.0"}, "European Union Public Licence 1.1 (EUPL 1.1)": {"EUPL-1.1"}, "European Union Public Licence 1.2 (EUPL 1.2)": {"EUPL-1.2"},
-    "GNU General Public License (GPL)": _gnu("GPL", "1.0", "2.0", "3.0"), "GNU General Public License v2 (GPLv2)": _gnu("GPL", "2.0", later=False), "GNU General Public License v2 or later (GPLv2+)": _gnu("GPL", "2.0", later=True),
+    "GNU General Public License (GPL)": _gnu("GPL", "2.0", "3.0"), "GNU General Public License v2 (GPLv2)": _gnu("GPL", "2.0", later=False), "GNU General Public License v2 or later (GPLv2+)": _gnu("GPL", "2.0", later=True),
     "GNU General Public License v3 (GPLv3)": _gnu("GPL", "3.0", later=False), "GNU General Public License v3 or later (GPLv3+)": _gnu("GPL", "3.0", later=True), "GNU Library or Lesser General Public License (LGPL)": _gnu("LGPL", "2.0", "2.1", "3.0"),
     "GNU Lesser General Public License v2 (LGPLv2)": _gnu("LGPL", "2.0", "2.1", later=False), "GNU Lesser General Public License v2 or later (LGPLv2+)": _gnu("LGPL", "2.0", "2.1", later=True),
     "GNU Lesser General Public License v3 (LGPLv3)": _gnu("LGPL", "3.0", later=False), "GNU Lesser General Public License v3 or later (LGPLv3+)": _gnu("LGPL", "3.0", later=True),
     "GNU Affero General Public License v3": _gnu("AGPL", "3.0", later=False), "GNU Affero General Public License v3 or later (AGPLv3+)": _gnu("AGPL", "3.0", later=True),
 }
-_APPROVED = {*(one for means in CLASSIFIERS.values() for one in means), "ECL-2.0", "NCSA", "HPND", "OFL-1.1", "UPL-1.0", "BlueOak-1.0.0"} - {"BSD-4-Clause", "Apache-1.0", "CC0-1.0", *_gnu("GPL", "1.0")}
+_APPROVED = {*(one for means in CLASSIFIERS.values() for one in means), "ECL-2.0", "NCSA", "HPND", "OFL-1.1", "UPL-1.0", "BlueOak-1.0.0"} - {"CC0-1.0"}
 CLASSIFIERS["OSI Approved"] = _APPROVED  # it names no license, but says something of it
 _SPELLED = {  # other common names in the older license field
     **{name: means for name, means in CLASSIFIERS.items() if name != "OSI Approved"}, **dict.fromkeys(("Apache 2.0", "Apache 2", "Apache-2", "Apache License 2.0", "Apache License, Version 2.0", "Apache License Version 2.0", "Apache Software License 2.0"), _APACHE),
     **dict.fromkeys(("BSD", "New BSD License", "Modified BSD License", "BSD-style"), _BSD), **dict.fromkeys(("BSD 3-Clause", "3-Clause BSD License", "BSD 3-Clause License"), {"BSD-3-Clause"}), **dict.fromkeys(("BSD 2-Clause", "2-Clause BSD License", "BSD 2-Clause License"), {"BSD-2-Clause"}),
     "The MIT License": {"MIT"}, "The MIT License (MIT)": {"MIT"}, "MIT License (MIT)": {"MIT"}, "ISC License": {"ISC"}, "PSF": {"PSF-2.0", "Python-2.0", "Python-2.0.1"}, "MPL 2.0": {"MPL-2.0"}, "Mozilla Public License 2.0": {"MPL-2.0"},
-    "GPL": _gnu("GPL", "1.0", "2.0", "3.0"), "GPLv2": _gnu("GPL", "2.0"), "GPLv2+": _gnu("GPL", "2.0", later=True), "GPLv3": _gnu("GPL", "3.0"), "GPLv3+": _gnu("GPL", "3.0", later=True), "LGPL": _gnu("LGPL", "2.0", "2.1", "3.0"), "LGPLv3": _gnu("LGPL", "3.0"), "LGPLv3+": _gnu("LGPL", "3.0", later=True), "AGPLv3": _gnu("AGPL", "3.0"), "AGPLv3+": _gnu("AGPL", "3.0", later=True),
+    "GPL": _gnu("GPL", "2.0", "3.0"), "GPLv2": _gnu("GPL", "2.0"), "GPLv2+": _gnu("GPL", "2.0", later=True), "GPLv3": _gnu("GPL", "3.0"), "GPLv3+": _gnu("GPL", "3.0", later=True), "LGPL": _gnu("LGPL", "2.0", "2.1", "3.0"), "LGPLv3": _gnu("LGPL", "3.0"), "LGPLv3+": _gnu("LGPL", "3.0", later=True), "AGPLv3": _gnu("AGPL", "3.0"), "AGPLv3+": _gnu("AGPL", "3.0", later=True),
 }
 _MEANS = {name.casefold(): frozenset(means) for name, means in _SPELLED.items()}
 _IDS = {one.casefold(): one for one in (
-    *(one for means in CLASSIFIERS.values() for one in means), "MIT-CMU", "CC-BY-3.0", "CC-BY-4.0", "CC-BY-SA-3.0", "CC-BY-SA-4.0", "ECL-2.0", "NCSA", "HPND", "OFL-1.1", "UPL-1.0", "BlueOak-1.0.0", "WTFPL",
+    *(one for means in CLASSIFIERS.values() for one in means), "MIT-CMU", "CC-BY-3.0", "CC-BY-4.0", "CC-BY-SA-3.0", "CC-BY-SA-4.0", "ECL-2.0", "NCSA", "HPND", "OFL-1.1", "UPL-1.0", "BlueOak-1.0.0", "WTFPL", "BSD-4-Clause", "Apache-1.0", *_gnu("GPL", "1.0"),
 )}
 _EXCEPTIONS = {one.casefold(): one for one in ("Classpath-exception-2.0", "LLVM-exception", "GCC-exception-3.1", "Bootloader-exception", "Autoconf-exception-3.0", "Font-exception-2.0")}
-_PATHS = {(name if name.startswith(("CC0", "OSI")) else f"OSI Approved :: {name}"): name for name in CLASSIFIERS}
+_PATHS = {f"License :: {name if name.startswith(('CC0', 'OSI')) else f'OSI Approved :: {name}'}": name for name in CLASSIFIERS}
 
 
 class Stated(NamedTuple):
@@ -60,6 +61,8 @@ class Stated(NamedTuple):
 
 def read_expression(words: str) -> tuple[str, frozenset[str]] | None:
     """An SPDX expression as SPDX writes it, and the licenses in it. None when any of it is not known."""
+    if not words.isascii():
+        return None  # an odd letter may turn into an ordinary one below
     out: list[str] = []
     found = set()
     depth, want = 0, "license"
@@ -88,14 +91,16 @@ def read_expression(words: str) -> tuple[str, frozenset[str]] | None:
 
 
 def _understand(key: str, value: str) -> tuple[str, str | None, frozenset[str] | None]:
-    line = re.sub(r"\s+", " ", re.sub(r"\n[ \t]*\|", "\n", value)).strip()  # METADATA folds a long text over several lines
+    if key == "license":
+        value = re.sub(r"\n[ \t]*\|", "\n", value)  # METADATA folds a long text over several lines
+    line = re.sub(r"\s+", " ", value).strip()
     if expression := read_expression(line):
         if len(expression[0]) > 500:
             raise Odd("a package states a license expression that is too long to show")
         return expression[0], expression[0], expression[1]
     if key == "license_expression":
         raise Odd(f"the license expression {line[:80]!r} is not one that is understood")
-    return line, short_license(value, "PyPI"), _MEANS.get(line.casefold())
+    return line, short_license(value, "PyPI"), _MEANS.get(line.casefold()) if line.isascii() else None
 
 
 def read_license(info: dict) -> Stated:
@@ -110,8 +115,8 @@ def read_license(info: dict) -> Stated:
     if len({declared for declared, _, _ in found}) > 1:
         raise Odd("a package states two licenses, an expression and another one in the older field")
     listed = names(info["classifiers"] if info.get("classifiers") is not None else [], "the PyPI classifiers")
-    paths = [c.removeprefix("License :: ") for c in listed if c.startswith("License :: ")]
-    return Stated(*(found[0] if found else (None, None, None)), [_PATHS.get(path, f"License :: {path}") for path in paths])
+    classifiers = [_PATHS.get(c, c) for c in listed if re.match(r"\W*licen[sc]e", c, re.I)]  # one that is written oddly stays, and is refused
+    return Stated(*(found[0] if found else (None, None, None)), classifiers)
 
 
 def agreed_license(sources: Iterable[Stated]) -> str | None:
