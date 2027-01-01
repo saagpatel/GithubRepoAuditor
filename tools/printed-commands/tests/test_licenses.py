@@ -10,6 +10,7 @@ from answers import Odd
 from licenses import CLASSIFIERS, agreed_license, read_expression, read_license
 
 OSI = "License :: OSI Approved :: "
+CC0 = "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication"
 NOTE = " (from the classifier; the license field has no short name)"
 LONG = "GPL-2.0-or-later WITH Classpath-exception-2.0"
 MIT_TEXT = "MIT License\n\nPermission is hereby granted, free of charge, to any person who has a copy of this software"
@@ -35,7 +36,7 @@ class LicenseTests(ToolTestCase):
         """Every pair and every three of these, in every order: accepted or refused alike, and refused when any pair is."""
         every = [read_license(info) for info in (
             said(), said("MIT"), said(expression="mit"), said("GPL-3.0-only"), said(None, "MIT License"), said(None, "BSD License"), said("MIT", "MIT License"), said("BSD"), said("see LICENSE"), said(MIT_TEXT), said(None, "GNU General Public License v3 (GPLv3)"), said("GPLv2"),
-            said("MIT-0 or Apache-2.0"), said(expression="MIT-0 OR Apache-2.0"), said(expression="CC-BY-4.0"), said("mit"),
+            said("MIT-0 or Apache-2.0"), said(expression="MIT-0 OR Apache-2.0"), said(expression="CC-BY-4.0"), said("mit"), said("MIT License"), said("BSD"), said(expression="MIT OR CC0-1.0"), said(None, "License :: OSI Approved"), said(None, CC0), said(None, "License :: OSI Approved", CC0), said("MIT", "License :: OSI Approved", CC0), said(None, "License :: Freeware"),
         )]
 
         def answer(sources):
@@ -87,7 +88,7 @@ class LicenseTests(ToolTestCase):
             ("MIT License", "MIT License"), ("The MIT License (MIT)", "MIT License"), ("Apache License, Version 2.0", "Apache Software License"), ("BSD", "BSD License"), ("BSD 3-Clause", "BSD License"), ("GPLv3", "GNU General Public License v3 (GPLv3)"), ("GPLv3", "GNU General Public License v3 or later (GPLv3+)"),
             ("GNU General Public License v3 (GPLv3)", "GNU General Public License v3 (GPLv3)"), ("MPL 2.0", "Mozilla Public License 2.0 (MPL 2.0)"),
         ):
-            self.assertEqual(agreed_license([read_license(said(name, classifier))]), name)
+            self.assertEqual(agreed_license([read_license(said(name, classifier))]), {"MIT License": "MIT", "The MIT License (MIT)": "MIT", "BSD 3-Clause": "BSD-3-Clause", "Apache License, Version 2.0": "Apache-2.0", "MPL 2.0": "MPL-2.0"}.get(name, name))
         notice = "This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0."
         for name, classifier in (  # not in the list, so nobody can say; or it says something else
             ("see LICENSE", "MIT License"), (MIT_TEXT, "MIT License"), (notice, "Mozilla Public License 1.1 (MPL 1.1)"), (notice, "Mozilla Public License 2.0 (MPL 2.0)"), ("UNLICENSED\nAll rights reserved.", "The Unlicense (Unlicense)"), ("Boost Software License 2.0", "Boost Software License 1.0 (BSL-1.0)"),
@@ -112,7 +113,7 @@ class LicenseTests(ToolTestCase):
             for sources in ([said(stated, approved)], [said(stated), said(None, approved)], [said(None, approved), said(stated)]):
                 with self.subTest(sources=sources):
                     if fits:
-                        self.assertEqual(agreed_license(map(read_license, sources)), stated)
+                        self.assertEqual(agreed_license(map(read_license, sources)), stated.removesuffix(" License"))
                     else:
                         self.assertRaises(Odd, agreed_license, map(read_license, sources))
         self.assertIsNone(agreed_license([read_license(said(None, approved))]))
@@ -132,6 +133,15 @@ class LicenseTests(ToolTestCase):
             self.assertEqual(len(set(results)), 1, count)
             self.assertEqual(results[0] is Odd, count > 60)
 
+    def test_a_name_for_one_license_is_that_license(self):
+        for one, other, want in (("MIT", "MIT License", "MIT"), ("The MIT License", "mit", "MIT"), ("Apache License, Version 2.0", "Apache-2.0", "Apache-2.0"), ("BSD 3-Clause", "BSD-3-Clause", "BSD-3-Clause"), ("BSD", "BSD-3-Clause", Odd), ("GPLv3", "GPL-3.0-only", Odd), ("MIT License", "MIT OR ISC", Odd)):
+            for sources in ([said(one), said(other)], [said(other), said(one)], [said(one if one != "MIT" else other, expression=other if one != "MIT" else one)]):
+                with self.subTest(sources=sources):
+                    if want is Odd:
+                        self.assertRaises(Odd, lambda: agreed_license(map(read_license, sources)))
+                    else:
+                        self.assertEqual(agreed_license(map(read_license, sources)), want)
+
     def test_approved_beside_other_classifiers(self):
         approved, cc0 = "License :: OSI Approved", "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication"
         self.assertRaises(Odd, agreed_license, [read_license(said(None, approved, cc0))])
@@ -141,7 +151,7 @@ class LicenseTests(ToolTestCase):
     def test_a_known_name_however_it_is_written(self):
         for one in ("MIT\n        |License", "mit license", "MIT  License", "MIT License"):
             for other in ("MIT License", "Mit License"):
-                self.assertEqual(agreed_license(map(read_license, (said(one, "MIT License"), said(other)))), "MIT License", one)
+                self.assertEqual(agreed_license(map(read_license, (said(one, "MIT License"), said(other)))), "MIT", one)
 
     def test_oddly_written_classifiers(self):
         for odd in ("License ::Other/Proprietary License", "License:: OSI Approved :: MIT License", "License  ::  OSI Approved :: MIT License", " License :: OSI Approved :: MIT License", "license :: OSI Approved :: MIT License", "License", "License :: OSI Approved :: MIT License ", "Licence :: x"):

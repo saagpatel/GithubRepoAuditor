@@ -102,6 +102,7 @@ def _understand(key: str, value: str) -> tuple[str, str | None, frozenset[str] |
         raise Odd(f"the license expression {line[:80]!r} is not one that is understood")
     if line.isascii() and line.casefold() in _MEANS:
         name, means = _MEANS[line.casefold()]
+        name = next(iter(means)) if len(means) == 1 else name  # "MIT License" is MIT, and "BSD" may be one of several
         return name, name, means
     return line, short_license(value, "PyPI"), None
 
@@ -138,9 +139,9 @@ def agreed_license(sources: Iterable[Stated]) -> str | None:
             raise Odd(f"the license classifier {one!r} is not one that is understood")
         if declared and (means is None or means.isdisjoint(CLASSIFIERS[one])):
             raise Odd(f"a package states the license {declared[0][0][:80]!r} and the classifier {one!r}, which do not surely fit")
-    if declared:
-        return declared[-1][1] or None
     named = [one for one in (classified[0] if classified else ()) if one != "OSI Approved"]
     if named and "OSI Approved" in classified[0] and all(_APPROVED.isdisjoint(CLASSIFIERS[one]) for one in named):
         raise Odd(f"the license classifier 'OSI Approved' does not fit {', '.join(named)!r}")
+    if declared:
+        return declared[-1][1] or None
     return ", ".join(one.removesuffix(" License") for one in named) + _NOTE if named else None
