@@ -462,30 +462,22 @@ def build_operator_snapshot(
         # GHAS critical counts → Blocked (any critical Dependabot, CodeQL, or open Secret scanning)
         ghas_entry = ghas_lookup.get(repo_name, {})
         if ghas_entry:
-            dep_critical = ghas_entry.get("dependabot", {}).get("critical", 0) or 0
-            cs_critical = ghas_entry.get("code_scanning", {}).get("critical", 0) or 0
-            ss_open = ghas_entry.get("secret_scanning", {}).get("open", 0) or 0
-            if (
-                (
-                    ghas_entry.get("dependabot", {}).get("available")
-                    and dep_critical >= 1
-                )
-                or (
-                    ghas_entry.get("code_scanning", {}).get("available")
-                    and cs_critical >= 1
-                )
-                or (
-                    ghas_entry.get("secret_scanning", {}).get("available")
-                    and ss_open >= 1
-                )
+            found: list[str] = []
+            unread: list[str] = []
+            for category, key, label, suffix in (
+                ("dependabot", "critical", "Dependabot", "Dependabot critical"),
+                ("code_scanning", "critical", "CodeQL", "CodeQL critical"),
+                ("secret_scanning", "open", "secret scanning", "secret-scanning open"),
             ):
-                parts = []
-                if dep_critical:
-                    parts.append(f"{dep_critical} Dependabot critical")
-                if cs_critical:
-                    parts.append(f"{cs_critical} CodeQL critical")
-                if ss_open:
-                    parts.append(f"{ss_open} secret-scanning open")
+                counts = ghas_entry.get(category, {})
+                if not counts.get("available"):
+                    unread.append(label)
+                elif counts.get(key):
+                    found.append(f"{counts[key]} {suffix}")
+            if found:
+                summary = f"Open security alerts: {', '.join(found)}."
+                if unread:
+                    summary += f" Unknown (not read): {', '.join(unread)}."
                 queue.append(
                     _queue_item(
                         item_id=f"arc-f:ghas-critical:{repo_name}",
@@ -494,7 +486,7 @@ def build_operator_snapshot(
                         priority=88,
                         repo=repo_name,
                         title=f"{repo_name}: critical GHAS alerts",
-                        summary=f"Open security alerts: {', '.join(parts)}.",
+                        summary=summary,
                         recommended_action="Resolve or dismiss critical GHAS alerts before shipping.",
                         source_run_id=review_summary.get("source_run_id", ""),
                         age_reference=age_reference,
