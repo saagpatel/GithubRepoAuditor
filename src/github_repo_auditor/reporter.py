@@ -108,24 +108,31 @@ def _write_text_atomic(path: Path, text: str) -> None:
     """Replace ``path`` with ``text``, or leave it untouched and leave nothing behind.
 
     The text is written to a sibling file and renamed over the destination, so a
-    failure at any point keeps the previous file. An existing file keeps its mode;
-    a new file gets the ordinary umask mode. A symlinked destination is written
-    through, as a plain ``open(path, "w")`` would.
+    failure at any point keeps the previous file. An existing file keeps its mode,
+    and its replacement is never readable more widely than it. A new file gets the
+    ordinary umask mode. A symlinked destination is written through, as a plain
+    ``open(path, "w")`` would. A read-only or special destination is refused.
     """
     target = Path(os.path.realpath(path))
     try:
-        mode = stat.S_IMODE(target.stat().st_mode)
+        existing = target.stat()
     except FileNotFoundError:
-        mode = None
+        existing = None
+    if existing is not None:
+        if not stat.S_ISREG(existing.st_mode):
+            raise OSError(f"{target} is not a regular file")
+        os.close(os.open(target, os.O_WRONLY))  # refuses a read-only report
     temporary = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    descriptor = os.open(
+        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if existing else 0o666
+    )
     try:
         with os.fdopen(descriptor, "w") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(temporary, mode)
+            if existing is not None:
+                os.fchmod(handle.fileno(), stat.S_IMODE(existing.st_mode))
         os.replace(temporary, target)
     except BaseException:
         temporary.unlink(missing_ok=True)

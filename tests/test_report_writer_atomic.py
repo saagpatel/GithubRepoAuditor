@@ -112,3 +112,54 @@ def test_a_symlinked_report_is_written_through_and_stays_a_link(tmp_path):
     write_json_report(report, tmp_path)
     assert destination.is_symlink()
     assert load_unique_json(real.read_text())["username"] == report.username
+
+
+def test_a_private_report_is_never_staged_with_wider_permissions(tmp_path, monkeypatch):
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    destination.write_text("{}")
+    destination.chmod(0o600)
+    seen = []
+    real_fsync = os.fsync
+
+    def inspect(fd):
+        seen.extend(
+            stat.S_IMODE(p.stat().st_mode)
+            for p in tmp_path.iterdir()
+            if p.name.endswith(".tmp")
+        )
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", inspect)
+    previous = os.umask(0o022)
+    try:
+        write_json_report(report, tmp_path)
+    finally:
+        os.umask(previous)
+    assert seen == [0o600]
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write read-only files")
+def test_a_read_only_report_is_not_replaced(tmp_path):
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    destination.write_text('{"previous": true}')
+    destination.chmod(0o444)
+    with pytest.raises(PermissionError):
+        write_json_report(report, tmp_path)
+    assert destination.read_text() == '{"previous": true}'
+    assert _leftovers(tmp_path, destination) == []
+
+
+def test_a_destination_that_is_not_a_regular_file_is_left_alone(tmp_path):
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    destination.symlink_to(fifo)
+    with pytest.raises(OSError, match="not a regular file"):
+        write_json_report(report, tmp_path)
+    assert destination.is_symlink()
+    assert stat.S_ISFIFO(fifo.stat().st_mode)
+    assert _leftovers(tmp_path, destination) == ["pipe"]
