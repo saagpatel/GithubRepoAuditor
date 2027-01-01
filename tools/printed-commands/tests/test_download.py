@@ -70,15 +70,15 @@ class DownloadTests(ToolTestCase):
     def test_what_curl_reports(self):
         """Also of a curl that is less strict about the headers than the one on this computer."""
         for body, report, good in (
-            (b"{}", '200{"content-length":["2"]}', True), (b"{}", "200{}", True), (b"{}", '200{"content-length":["2","2"]}', True), (b"{}", '200{"content-length":["9","2"]}', False), (b"{}", '200{"content-length":["2","9"]}', False),
+            (b"{}", '200{"content-length":["2"]}', True), (b"{}", "200{}", True), (b"{}", '200{"content-length":["002"]}', True), (b"{}", '200{"content-length":["+2"]}', False), (b"{}", '200{"content-length":[""]}', False), (b"{}", '200{"content-length":["2","2"]}', True), (b"{}", '200{"content-length":["9","2"]}', False), (b"{}", '200{"content-length":["2","9"]}', False),
             (b"{}", '200{"content-length":["2, 2"]}', False), (b"{}", "200%{header_json}", False), (b"{}", "200", False), (b"{}", "", False), (b"{}", "200{", False), (b"{}", '206{"content-length":["2"]}', False),
         ):
-            done = unittest.mock.Mock(returncode=0, stdout=body, stderr=f"\n{report}\n".encode())
-            with self.subTest(report), unittest.mock.patch.object(download.subprocess, "run", return_value=done):
+            with self.subTest(report):
                 if good:
-                    self.assertEqual(download.download("http://a.invalid"), body)
+                    self.assertEqual(download.judge("http://a.invalid", 0, body, f"\n{report}\n".encode()), body)
                 else:
-                    self.assertRaises(Odd, download.download, "http://a.invalid")
+                    self.assertRaises(Odd, download.judge, "http://a.invalid", 0, body, f"\n{report}\n".encode())
+        self.assertRaisesRegex(Odd, "http://a.invalid: curl: .6. x", download.judge, "http://a.invalid", 6, b"", b"curl: (6) x\n000{}")
 
     def test_other_answers(self):
         for status in ("206 Partial Content", "203 Other", "404 Not Found", "500 Broken", "302 Found"):
@@ -91,6 +91,12 @@ class DownloadTests(ToolTestCase):
         for name, pieces in (("size", [answer("Content-Length: 50", b"x" * 50)]), ("size in pieces", [answer("X: y", b"x" * 50)])):
             with self.subTest(name), Server(*pieces) as server, unittest.mock.patch.object(download, "MAX_BYTES", 20), self.assertRaises(Odd):
                 download.download(server.url)
+        for head in ("X: y", "Transfer-Encoding: chunked"):  # more than the limit, and then the server waits
+            sent = answer(head, b"20000\r\n" + b"x" * 0x20000 + b"\r\n")
+            with self.subTest(head), Server(sent, None) as server, unittest.mock.patch.object(download, "MAX_BYTES", 1000):
+                start = time.monotonic()
+                self.assertRaises(Odd, download.download, server.url)
+                self.assertLess(time.monotonic() - start, 5)
         for name, pieces in (("before", [None]), ("in the headers", [b"HTTP/1.1 200 OK\r\nA:", None]), ("in the body", [answer("Content-Length: 4"), None])):
             with self.subTest(name), Server(*pieces) as server, unittest.mock.patch.object(download, "MAX_SECONDS", 1):
                 start = time.monotonic()
@@ -103,7 +109,7 @@ class DownloadTests(ToolTestCase):
                 download.download(url)
 
     def test_without_curl(self):
-        with unittest.mock.patch.object(download.subprocess, "run", side_effect=FileNotFoundError("no curl")), self.assertRaisesRegex(Odd, "no curl"):
+        with unittest.mock.patch.dict("os.environ", {"PATH": "/nowhere"}), self.assertRaisesRegex(Odd, "http://127.0.0.1/a: .*curl"):
             download.download("http://127.0.0.1/a")
 
 
