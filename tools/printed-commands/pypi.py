@@ -49,12 +49,22 @@ def license_classifiers(info: dict) -> list[str]:
     return [c.rsplit(" :: ", 1)[-1].removesuffix(" License") for c in found if c.startswith("License :: ") and c != "License :: OSI Approved"]
 
 
-def fits(classifier: str, license_name: str) -> bool:
-    """Whether a classifier can mean this license: "Apache Software" and Apache-2.0, "... License v3 (GPLv3)" and GPL-3.0."""
-    def marks(name: str) -> set[str]:
-        return {re.sub(r"V$", "", word) for word in re.findall(r"[A-Z]{3,}|CC0", name.upper())}
+_MEANS = (  # what a classifier says, and the SPDX names it can stand for
+    (r"MIT", r"MIT"), (r"MIT No Attribution .*", r"MIT-0"), (r"Apache Software", r"Apache(?:-[\d.]+)?"), (r"BSD", r"BSD(?:-.+)?|0BSD"), (r"ISC .*", r"ISC"), (r"Python Software Foundation", r"PSF-2\.0|Python-2\.0.*"), (r"The Unlicense .*", r"Unlicense"),
+    (r"zlib/libpng", r"Zlib"), (r"Boost Software License 1\.0 .*", r"BSL-1\.0"), (r"CC0 1\.0 Universal .*", r"CC0-1\.0"), (r"Mozilla Public License ([\d.]+) .*", r"MPL-\1(?:-.+)?"), (r"Eclipse Public License ([\d.]+) .*", r"EPL-\1"), (r"European Union Public Licence ([\d.]+) .*", r"EUPL-\1"),
+    (r"GNU .*\((A?L?GPL)v(\d)\+\)", r"\1-\2\.[01](?:-or-later|\+)"), (r"GNU .*\((A?L?GPL)v(\d)\)", r"\1-\2\.[01](?:-only)?"), (r"GNU .*\((A?L?GPL)\)", r"\1-.+"),
+)
 
-    return bool(marks(classifier) & marks(license_name) - {"GNU", "SOFTWARE", "LICENSE", "GENERAL", "PUBLIC", "THE", "LATER", "ONLY", "WITH", "AND"})
+
+def fits(classifier: str, license_name: str) -> bool:
+    """Whether a classifier can mean this license, its version included. A classifier that is not in the table fits none."""
+    names_in_it = re.findall(r"[\w.+-]+", re.sub(r"\bWITH\s+\S+", "", license_name))
+    for said, means in _MEANS:
+        m = re.fullmatch(said, classifier)
+        if m:
+            wanted = re.sub(r"\\(\d)", lambda part: re.escape(m.group(int(part.group(1)))), means)
+            return any(re.fullmatch(wanted, name, re.IGNORECASE) for name in names_in_it)
+    return False
 
 
 def pypi_license(info: dict) -> str | None:
@@ -109,11 +119,13 @@ def release_commands(files: list[dict], name: str, version: str, extras: list[st
                 found.append(wheel_commands(f, name, version, extras, info, fetch))
             except (zipfile.BadZipFile, zlib.error, KeyError, ValueError, NotImplementedError, RuntimeError, EOFError, OSError, OverflowError, struct.error) as exc:
                 raise Odd(f"{f['filename']} cannot be read: {exc}") from exc  # torn, packed in an unknown way, or locked
-    if any(commands != found[0][0] for commands, _, _ in found):
+    if any(commands != found[0][0] for commands, *_ in found):
         raise Odd(f"the wheels of {name} {version} do not hold the same commands")
-    if len({own for _, own, _ in found if own}) > 1:
+    names_there = {name for *_, name in found if name}
+    classified = [classes for _, _, classes, _ in found if classes]
+    if len({own for _, own, _, _ in found if own}) > 1 or any(classes != classified[0] for classes in classified) or not all(fits(one, name) for name in names_there for one in (classified or [[]])[0]):
         raise Odd(f"the wheels of {name} {version} do not name the same license")
-    return (found[0][0], next((name for _, _, name in found if name), None)) if found else (None, None)
+    return (found[0][0], next(iter(names_there), None)) if found else (None, None)
 
 
 # module:function, with the extras it needs; an entry without one starts nothing
@@ -151,8 +163,8 @@ def read_member(archive: zipfile.ZipFile, name: str) -> str:
     return data.decode("utf-8")
 
 
-def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | None, info: dict, fetch: Fetch) -> tuple[list[str], str | None, str | None]:
-    """The console commands in a wheel, the license it states in any way, and that license when it is a short name."""
+def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | None, info: dict, fetch: Fetch) -> tuple[list[str], str | None, list[str], str | None]:
+    """The console commands in a wheel, the license it states, its license classifiers, and that license when it is a short name."""
     data = fetch(wheel["url"])
     if hashlib.sha256(data).hexdigest() != need(need(wheel, "digests", dict, "PyPI"), "sha256", str, "PyPI"):
         raise Odd(f"{wheel['filename']} does not match the digest the store gives")
@@ -199,7 +211,7 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
                 if not names_function(target):
                     raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
                 scripts.add(command)
-    return command_names(scripts, "the wheel"), licenses[0][0] or licenses[0][1], named[0] if named else None
+    return command_names(scripts, "the wheel"), licenses[0][0], license_classifiers(own), named[0] if named else None
 
 
 def pypi_extras(info: dict) -> list[str] | None:

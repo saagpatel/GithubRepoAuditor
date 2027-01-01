@@ -87,6 +87,28 @@ class WheelTests(ToolTestCase):
                 with self.assertRaises(answers.Odd):
                     world.read()
 
+    def test_what_two_wheels_say_in_two_ways(self):
+        said = {"MIT": "License-Expression: MIT", "GPL": "License-Expression: GPL-3.0-only", "mit": "Classifier: License :: OSI Approved :: MIT License", "bsd": "Classifier: License :: OSI Approved :: BSD License"}
+        for first, second, want in (("MIT", "mit", "MIT"), ("mit", "MIT", "MIT"), ("mit", "mit", "MIT (from the classifier; the license field has no short name)"), ("GPL", "mit", None), ("mit", "bsd", None)):
+            world = World("pypi")
+            world.pypi["info"].update(license=None, classifiers=["License :: OSI Approved :: MIT License"] if want else [])
+            wheels = [wheel(about=ABOUT.replace("Version: 1.0", f"Version: 1.0\n{said[name]}")) for name in (first, second)]
+            world.release(*((data, listed(data, filename=f"demo-1.0-py3-none-{system}.whl")) for data, system in zip(wheels, ("any", "win32"))))
+            with self.subTest(first=first, second=second):
+                if want:
+                    self.assertEqual(world.read()["license"], want)
+                else:
+                    self.assertRaises(answers.Odd, world.read)
+
+    def test_what_a_classifier_can_mean(self):
+        v3, later, v2 = "GNU General Public License v3 (GPLv3)", "GNU General Public License v3 or later (GPLv3+)", "GNU General Public License v2 (GPLv2)"
+        for classifier, name, good in (
+            ("MIT", "MIT", True), ("MIT", "MIT-0", False), ("MIT", "(MIT OR Apache-2.0)", True), ("MIT", "LicenseRef-MIT", False), ("Apache Software", "Apache-2.0", True), ("BSD", "BSD-3-Clause", True), ("BSD", "MIT", False), (v3, "GPL-3.0-only", True), (v3, "GPL-3.0-or-later", False), (v3, "GPL-2.0-only", False),
+            (v3, "LGPL-3.0-only", False), (later, "GPL-3.0-or-later", True), (later, "GPL-3.0-only", False), (v2, "GPL-3.0-only", False), (v2, "GPL-2.0-only WITH Classpath-exception-2.0", True), ("GNU Lesser General Public License v2 (LGPLv2)", "LGPL-2.1-only", True), ("GNU Affero General Public License v3", "AGPL-3.0-only", False),
+            ("Mozilla Public License 2.0 (MPL 2.0)", "MPL-2.0", True), ("Mozilla Public License 1.1 (MPL 1.1)", "MPL-2.0", False), ("GNU General Public License (GPL)", "GPL-2.0-only", True), ("Other/Proprietary", "MIT", False), ("MIT", "Apache-2.0 WITH MIT", False),
+        ):
+            self.assertEqual(pypi.fits(classifier, name), good, (classifier, name))
+
     def test_the_license_of_the_wheel_and_of_the_store(self):
         long = "(MIT OR Apache-2.0) AND (BSD-3-Clause OR ISC) AND GPL-3.0-or-later WITH Classpath-exception-2.0"
         told = "MIT License\n\nPermission is hereby granted, free of charge, to any person who has a copy of this software"
