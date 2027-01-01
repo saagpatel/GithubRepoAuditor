@@ -594,6 +594,21 @@ def test_clean_private_cycles(
         ]
 
     monkeypatch.setattr(run_audit, "_analyze_repos", analyze)
+    args.dry_run = True
+    args.repos = ["sample/Widget"]
+    run_audit._run_main_audit_cycle(args, None)
+    preview = capsys.readouterr()
+    assert (
+        "selected 1" in preview.out + preview.err
+        and "Nothing published" in preview.out + preview.err
+    )
+    assert "Widget" not in preview.out + preview.err
+    for invalid in ("wrong/Widget", "absent"):
+        args.repos = [invalid]
+        with pytest.raises(ValueError):
+            run_audit._run_main_audit_cycle(args, None)
+    assert not (tmp_path / ".private-audit").exists()
+    args.dry_run = False
     for mode in ("full", "incremental", "targeted"):
         args.incremental = mode == "incremental"
         args.repos = ["Widget"] if mode == "targeted" else []
@@ -608,7 +623,9 @@ def test_clean_private_cycles(
     assert "Widget" not in out.out + out.err + caplog.text + str(err.value)
 
 
-@pytest.mark.parametrize("invalid", ["profile", "weights", "readme", "sbom", None])
+@pytest.mark.parametrize(
+    "invalid", ["profile", "weights", "readme", "sbom", "stat", "scandir", None]
+)
 def test_private_complete_scorer(
     private, tmp_path, sample_metadata, monkeypatch, invalid
 ):
@@ -622,6 +639,27 @@ def test_private_complete_scorer(
         "clone_workspace",
         lambda *a, **kw: nullcontext({sample_metadata.name: tmp_path}),
     )
+    if invalid in {"stat", "scandir"}:
+        import os
+        from pathlib import Path
+
+        original_stat = Path.stat
+        original_scan = os.scandir
+
+        def stat(path, *args, **kwargs):
+            if path == tmp_path / "README.md":
+                raise PermissionError
+            return original_stat(path, *args, **kwargs)
+
+        def scan(path):
+            if path == tmp_path:
+                raise PermissionError
+            return original_scan(path)
+
+        if invalid == "stat":
+            monkeypatch.setattr(Path, "stat", stat)
+        else:
+            monkeypatch.setattr(os, "scandir", scan)
     if invalid == "readme":
         from pathlib import Path
 
@@ -775,3 +813,25 @@ def test_private_profile_schema(tmp_path, monkeypatch, profile):
     (root / "fixture.json").write_text(json.dumps(profile))
     with pytest.raises(ValueError, match="Invalid private"):
         run_audit._load_scoring_profile("fixture", strict=True)
+
+
+def test_ordered_activity_weeks():
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    end = (
+        int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        - ((now.weekday() + 1) % 7) * 86400
+    )
+
+    def series(offset):
+        return [
+            {"week": end - (51 - i + offset) * 604800, "total": i} for i in range(52)
+        ]
+
+    rows = series(0)
+    validate = run_audit._valid_score_input
+    url = "/stats/commit_activity"
+    assert validate(url, rows) and validate(url, series(1))
+    for bad in (rows[:-1], rows[::-1], [rows[0]] * 52, series(2), series(-1)):
+        assert not validate(url, bad)

@@ -351,7 +351,23 @@ def _valid_score_input(url, data):
     if url.endswith("/stats/contributors"):
         return all(count(row["total"]) for row in data)
     if url.endswith("/stats/commit_activity"):
-        return not data or series([row["total"] for row in data])
+        if not data:
+            return True
+        weeks = [row["week"] for row in data]
+        now = datetime.now(timezone.utc)
+        # GitHub activity buckets start at Sunday midnight UTC. Accept the
+        # current or most recently completed week during rollover.
+        latest = (
+            int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+            - ((now.weekday() + 1) % 7) * 86400
+        )
+        step = 7 * 86400
+        return (
+            series([row["total"] for row in data])
+            and all(count(w) for w in weeks)
+            and weeks[-1] in (latest, latest - step)
+            and all(b - a == step for a, b in zip(weeks, weeks[1:]))
+        )
     if url.endswith("/commits"):
         return all(isinstance(row["commit"]["message"], str) for row in data)
     if url.endswith("/pulls"):
@@ -418,7 +434,7 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
             redirect_stderr(sink),
         ):
             logging.disable(sys.maxsize)
-            _audit_cycle(args, config_inspection)
+            preview = _audit_cycle(args, config_inspection)
     except SystemExit as exc:
         raise SystemExit(1 if exc.code else 0) from None
     except Exception:
@@ -427,10 +443,15 @@ def _run_main_audit_cycle(args, config_inspection) -> None:
         ) from None
     finally:
         logging.disable(previous)
+    if preview is not None:
+        print_info(
+            f"Private dry run selected {preview} repositories. Nothing published."
+        )
+        return
     print_info("Private audit cycle completed.")
 
 
-def _audit_cycle(args, config_inspection) -> None:
+def _audit_cycle(args, config_inspection) -> int | None:
     from github_repo_auditor.diagnostics import (
         format_preflight_summary,
         run_diagnostics,
@@ -484,6 +505,18 @@ def _audit_cycle(args, config_inspection) -> None:
     _print_filter_summary(all_repos, repos, args)
 
     if getattr(args, "dry_run", False):
+        if _private_notion_run(args):
+            selected = repos
+            if args.repos:
+                selected, missing = _select_target_repos(
+                    _resolve_repo_names(args.repos), repos
+                )
+                if missing:
+                    raise ValueError("Unmatched private target.")
+            scope = _export_scope(args, selected, errors)
+            if args.repos:
+                _validate_private_targets(args.repos, scope["expected_repositories"])
+            return len(selected)
         _print_dry_run_summary(repos)
         return
 
@@ -873,7 +906,10 @@ def _analyze_repos(
         )
         worker_client = worker_class(token=client.token, cache=client.cache)
         _commit_sha = repo_meta.pushed_at.isoformat() if repo_meta.pushed_at else ""
-        from github_repo_auditor.analyzers.base import strict_reads
+        from github_repo_auditor.analyzers.base import PrivatePath, strict_reads
+
+        if _private_notion_run(args):
+            repo_path = PrivatePath(repo_path)
 
         marker = strict_reads.set(_private_notion_run(args))
         try:
