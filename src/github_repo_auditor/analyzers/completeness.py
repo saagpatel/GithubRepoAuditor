@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.analyzers.base import BaseAnalyzer, strict_reads
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 # Binary file extensions to skip when sampling for comments
@@ -216,6 +216,8 @@ def _sample_comment_density(repo_path: Path, max_files: int = 5) -> float | None
                 continue
             code_files.append((size, path))
         except OSError:
+            if strict_reads.get():
+                raise
             continue
 
     if not code_files:
@@ -240,6 +242,8 @@ def _sample_comment_density(repo_path: Path, max_files: int = 5) -> float | None
                 if any(stripped.startswith(p) for p in prefixes):
                     comment_lines += 1
         except OSError:
+            if strict_reads.get():
+                raise
             continue
 
     if total_lines == 0:

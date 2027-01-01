@@ -5,7 +5,7 @@ import json
 import logging
 from pathlib import Path
 
-from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.analyzers.base import BaseAnalyzer, strict_reads
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,8 @@ class DependenciesAnalyzer(BaseAnalyzer):
                     pieces.append(fname.encode())
                     pieces.append(fpath.read_bytes())
                 except OSError:
+                    if strict_reads.get():
+                        raise
                     # Ignore unreadable dependency files in the cache fingerprint.
                     pass
         if not pieces:
@@ -195,6 +197,8 @@ def _count_dependencies(repo_path: Path, manifests: list[str]) -> int | None:
             dev_deps = len(pkg.get("devDependencies", {}))
             return deps + dev_deps
         except (json.JSONDecodeError, OSError):
+            if strict_reads.get():
+                raise
             # Unparseable package metadata falls through to other manifest types.
             pass
 
@@ -213,6 +217,8 @@ def _count_dependencies(repo_path: Path, manifests: list[str]) -> int | None:
                 and not line.strip().startswith("-")
             )
         except OSError:
+            if strict_reads.get():
+                raise
             # Unreadable requirements files fall through to other manifest types.
             pass
 
@@ -232,6 +238,8 @@ def _count_dependencies(repo_path: Path, manifests: list[str]) -> int | None:
                     count += 1
             return count
         except OSError:
+            if strict_reads.get():
+                raise
             # Unreadable Cargo manifests fall through to other manifest types.
             pass
 
@@ -250,6 +258,8 @@ def _count_dependencies(repo_path: Path, manifests: list[str]) -> int | None:
                     count += 1
             return count
         except OSError:
+            if strict_reads.get():
+                raise
             # Unreadable Go modules fall through to other manifest types.
             pass
 
@@ -269,6 +279,8 @@ def _count_dependencies(repo_path: Path, manifests: list[str]) -> int | None:
                     count += 1
             return count if count > 0 else None
         except OSError:
+            if strict_reads.get():
+                raise
             # Unreadable pyproject metadata means no dependency count is available.
             pass
 

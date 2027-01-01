@@ -544,6 +544,7 @@ def test_private_root(private, tmp_path, monkeypatch, redirect):
     with pytest.raises(OSError):
         notion_export._publish_private_batch(root, "2026-01-01", "private")
     assert not list(target.iterdir())
+    assert not list(tmp_path.rglob("events-*.json"))
 
 
 def test_clean_private_cycles(
@@ -607,7 +608,7 @@ def test_clean_private_cycles(
     assert "Widget" not in out.out + out.err + caplog.text + str(err.value)
 
 
-@pytest.mark.parametrize("invalid", [True, False])
+@pytest.mark.parametrize("invalid", ["profile", "weights", "readme", "sbom", None])
 def test_private_complete_scorer(
     private, tmp_path, sample_metadata, monkeypatch, invalid
 ):
@@ -621,6 +622,19 @@ def test_private_complete_scorer(
         "clone_workspace",
         lambda *a, **kw: nullcontext({sample_metadata.name: tmp_path}),
     )
+    if invalid == "readme":
+        from pathlib import Path
+
+        readme = tmp_path / "README.md"
+        readme.write_text("present")
+        original = Path.read_text
+
+        def read(path, *a, **kw):
+            if path == readme:
+                raise OSError("cannot read file")
+            return original(path, *a, **kw)
+
+        monkeypatch.setattr(Path, "read_text", read)
     seen = []
     monkeypatch.setattr(
         "github_repo_auditor.github_client_async.fetch_enrichment_sync",
@@ -633,7 +647,9 @@ def test_private_complete_scorer(
         r.status_code = 200
         payload = []
         if url.endswith("/community/profile"):
-            payload = {} if invalid else PROFILE
+            payload = {} if invalid == "profile" else PROFILE
+        if url.endswith("/dependency-graph/sbom"):
+            payload = {"sbom": {"packages": [{"name": "package", "externalRefs": 1}]}}
         if url.endswith("/stats/participation"):
             payload = {"owner": [0] * 52, "all": [0] * 52}
         if url.endswith("/repos/sample/Widget"):
@@ -650,6 +666,7 @@ def test_private_complete_scorer(
                 notion=True,
                 token="fixture",
                 scorecard=False,
+                sbom_source="github" if invalid == "sbom" else "lockfile",
                 security_offline=False,
                 fetch_mode="async",
                 skip_clone=False,
@@ -657,12 +674,16 @@ def test_private_complete_scorer(
             ),
             client=run_audit.GitHubClient(token="fixture"),
             portfolio_lang_freq={},
-            custom_weights=None,
+            custom_weights={"testing_typo": 0.9, "activity": 0.1}
+            if invalid == "weights"
+            else None,
         )
 
     if invalid:
-        with pytest.raises(ValueError, match="Incomplete private analyzer set"):
+        with pytest.raises(ValueError, match="private"):
             analyze()
+        if invalid == "sbom":
+            assert any(u.endswith("/dependency-graph/sbom") for u in seen)
         assert not (tmp_path / ".private-audit").exists()
         return
     audits = analyze()

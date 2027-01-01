@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.analyzers.base import BaseAnalyzer, strict_reads
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 TEST_DIRS = ("test", "tests", "__tests__", "spec", "test_suite")
@@ -102,6 +102,8 @@ def _detect_test_framework(repo_path: Path) -> str | None:
             if "cypress" in all_deps:
                 return "cypress"
         except (json.JSONDecodeError, OSError):
+            if strict_reads.get():
+                raise
             # Unreadable package metadata simply means no JS test runner was detected.
             pass
 
@@ -115,6 +117,8 @@ def _detect_test_framework(repo_path: Path) -> str | None:
             if "unittest" in content:
                 return "unittest"
         except OSError:
+            if strict_reads.get():
+                raise
             # Unreadable project metadata simply means no Python test runner was detected.
             pass
 
@@ -131,6 +135,8 @@ def _detect_test_framework(repo_path: Path) -> str | None:
                 if "pytest" in content:
                     return "pytest"
             except OSError:
+                if strict_reads.get():
+                    raise
                 # Unreadable requirements files are ignored during best-effort detection.
                 pass
 
@@ -142,6 +148,8 @@ def _detect_test_framework(repo_path: Path) -> str | None:
             if "[dev-dependencies]" in content:
                 return "cargo-test"
         except OSError:
+            if strict_reads.get():
+                raise
             # Unreadable Cargo metadata simply means no Rust test runner was detected.
             pass
 

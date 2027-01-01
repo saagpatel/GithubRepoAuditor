@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -8,6 +9,9 @@ from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 if TYPE_CHECKING:
     from github_repo_auditor.github_client import GitHubClient
+
+
+strict_reads = ContextVar("strict_analyzer_reads", default=False)
 
 
 class BaseAnalyzer(ABC):

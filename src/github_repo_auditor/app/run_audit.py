@@ -261,6 +261,30 @@ def _export_scope(args, repos, errors) -> dict:
     return {"expected_repositories": names}
 
 
+def _private_weights(custom_weights, results, sbom_source):
+    import math
+    from github_repo_auditor.scorer import WEIGHTS
+
+    weights = WEIGHTS if custom_weights is None else custom_weights
+    dimensions = {r.dimension for r in results if "error" not in r.details}
+    if (
+        not weights
+        or not set(weights) <= dimensions
+        or not all(
+            type(w) in (int, float) and math.isfinite(w) and w >= 0
+            for w in weights.values()
+        )
+        or not 0 < sum(weights.values()) < math.inf
+    ):
+        raise ValueError("Invalid private scoring weights.")
+    if sbom_source == "github" and not any(
+        r.dimension == "dependencies" and r.details.get("sbom_source") == "github"
+        for r in results
+    ):
+        raise ValueError("Incomplete private SBOM.")
+    return weights
+
+
 def _valid_score_input(url, data):
     def count(value):
         return type(value) is int and value >= 0
@@ -305,8 +329,22 @@ def _valid_score_input(url, data):
         )
     if url.endswith("/dependency-graph/sbom"):
         packages = data["sbom"]["packages"]
-        return isinstance(packages, list) and all(
-            isinstance(p.get("name"), str) and p["name"].strip() for p in packages
+        return (
+            isinstance(packages, list)
+            and all(
+                isinstance(p, dict)
+                and isinstance(p.get("externalRefs", []), list)
+                and all(
+                    isinstance(ref, dict)
+                    and isinstance(ref.get("referenceType"), str)
+                    and isinstance(ref.get("referenceLocator"), str)
+                    for ref in p.get("externalRefs", [])
+                )
+                for p in packages
+            )
+            and all(
+                isinstance(p.get("name"), str) and p["name"].strip() for p in packages
+            )
         )
     if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
         return False
@@ -420,7 +458,11 @@ def _audit_cycle(args, config_inspection) -> None:
         if should_block_run(preflight, args.preflight_mode):
             raise SystemExit(1)
 
-    custom_weights, scoring_profile_name = _load_scoring_profile(args.scoring_profile)
+    custom_weights, scoring_profile_name = (
+        _load_scoring_profile(args.scoring_profile, strict=True)
+        if _private_notion_run(args)
+        else _load_scoring_profile(args.scoring_profile)
+    )
 
     if not args.token:
         print_warning(
@@ -831,24 +873,34 @@ def _analyze_repos(
         )
         worker_client = worker_class(token=client.token, cache=client.cache)
         _commit_sha = repo_meta.pushed_at.isoformat() if repo_meta.pushed_at else ""
-        results = run_all_analyzers(
-            repo_path,
-            repo_meta,
-            worker_client,
-            extra_analyzers=extra_analyzers,
-            conn=_warehouse_conn,
-            commit_sha=_commit_sha,
-            sbom_source=getattr(args, "sbom_source", "lockfile"),
-        )
+        from github_repo_auditor.analyzers.base import strict_reads
+
+        marker = strict_reads.set(_private_notion_run(args))
+        try:
+            results = run_all_analyzers(
+                repo_path,
+                repo_meta,
+                worker_client,
+                extra_analyzers=extra_analyzers,
+                conn=_warehouse_conn,
+                commit_sha=_commit_sha,
+                sbom_source=getattr(args, "sbom_source", "lockfile"),
+            )
+        finally:
+            strict_reads.reset(marker)
+        weights = None
         if _private_notion_run(args):
             from github_repo_auditor.analyzers import ALL_ANALYZERS
 
             expected = sorted(x.name for x in [*ALL_ANALYZERS, *extra_analyzers])
             if worker_client.failed or sorted(r.dimension for r in results) != expected:
                 raise ValueError("Incomplete private analyzer set.")
+            weights = _private_weights(
+                custom_weights, results, getattr(args, "sbom_source", "lockfile")
+            )
             # Security posture is separate enrichment, outside event scoring.
             worker_client = GitHubClient(token=client.token, cache=None)
-        return score_repo(
+        audit = score_repo(
             repo_meta,
             results,
             repo_path=repo_path,
@@ -859,6 +911,15 @@ def _analyze_repos(
             scorecard_enabled=args.scorecard and not _private_notion_run(args),
             security_offline=args.security_offline,
         )
+
+        if weights is not None:
+            import math
+
+            if set(audit.scored_dimensions) != set(weights) or not math.isclose(
+                audit.scored_weight_sum, sum(weights.values())
+            ):
+                raise ValueError("Incomplete private scores.")
+        return audit
 
     # ── Optional async enrichment prefetch ───────────────────────────────────
     _fetch_mode: str = getattr(args, "fetch_mode", "sync")
@@ -2199,6 +2260,8 @@ def _run_incremental_audit(
 
 def _load_scoring_profile(
     profile_name: str | None,
+    *,
+    strict: bool = False,
 ) -> tuple[dict[str, float] | None, str]:
     normalized = _normalize_profile_name(profile_name)
     if not profile_name:
@@ -2207,7 +2270,13 @@ def _load_scoring_profile(
     profile_path = Path(f"config/scoring-profiles/{profile_name}.json")
     if profile_path.is_file():
         print_info(f"Using scoring profile: {profile_name}")
-        profile = json.loads(profile_path.read_text())
+        from github_repo_auditor.strict_json import load_unique_json
+
+        profile = (
+            load_unique_json(profile_path.read_bytes())
+            if strict
+            else json.loads(profile_path.read_text())
+        )
         overrides = {
             key: profile.pop(key)
             for key in _SCORING_PROFILE_RESERVED_KEYS
@@ -2215,6 +2284,8 @@ def _load_scoring_profile(
         }
         return ScoringProfile(profile, overrides=overrides), normalized
 
+    if strict:
+        raise ValueError("Missing private scoring profile.")
     print_warning(f"Scoring profile not found: {profile_path}")
     return None, normalized
 

@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from github_repo_auditor.analyzers.base import BaseAnalyzer
+from github_repo_auditor.analyzers.base import BaseAnalyzer, strict_reads
 from github_repo_auditor.models import AnalyzerResult, RepoMetadata
 
 if TYPE_CHECKING:
@@ -225,6 +225,8 @@ def _count_todos(repo_path: Path, max_files: int = 500) -> tuple[int, int]:
             if path.stat().st_size > 1_000_000:
                 continue
         except OSError:
+            if strict_reads.get():
+                raise
             continue
 
         files_scanned += 1
@@ -239,6 +241,8 @@ def _count_todos(repo_path: Path, max_files: int = 500) -> tuple[int, int]:
                 if TODO_PATTERN.search(line):
                     todo_count += 1
         except OSError:
+            if strict_reads.get():
+                raise
             continue
 
     return todo_count, total_loc
@@ -274,6 +278,8 @@ def _has_type_definitions(repo_path: Path, language: str | None) -> bool:
                 if "def " in content and ("->" in content or ": " in content):
                     return True
             except OSError:
+                if strict_reads.get():
+                    raise
                 continue
 
     return False
@@ -300,6 +306,8 @@ def _detect_vendored(repo_path: Path) -> list[str]:
                 if len(issues) >= 5:
                     break
         except OSError:
+            if strict_reads.get():
+                raise
             continue
 
     return issues

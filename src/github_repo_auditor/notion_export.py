@@ -345,18 +345,35 @@ def _write_batch(folder, fd, date, payload, verify):
         0o600,
         dir_fd=fd,
     )
-    try:
-        with os.fdopen(out, "w", encoding="utf-8") as stream:
-            _check_batch_access(stream.fileno(), directory=False)
+    with os.fdopen(out, "w", encoding="utf-8") as stream:
+        original = os.fstat(out)
+
+        def matches(name):
+            try:
+                return os.path.samestat(
+                    original, os.stat(name, dir_fd=fd, follow_symlinks=False)
+                )
+            except FileNotFoundError:
+                return False
+
+        try:
+            _check_batch_access(out, directory=False)
             stream.write(payload)
             stream.flush()
-            os.fsync(stream.fileno())
-        verify()
-        os.replace(temporary, target, src_dir_fd=fd, dst_dir_fd=fd)
-    except BaseException:
-        os.unlink(temporary, dir_fd=fd)
-        raise
-    verify()
+            os.fsync(out)
+            verify()
+            if not matches(temporary):
+                raise OSError("Private staging file changed.")
+            os.replace(temporary, target, src_dir_fd=fd, dst_dir_fd=fd)
+            verify()
+            _check_batch_access(out, directory=False)
+            if not matches(target):
+                raise OSError("Private publication changed.")
+        except BaseException:
+            for name in (temporary, target):
+                if matches(name):
+                    os.unlink(name, dir_fd=fd)
+            raise
     return folder / target
 
 
