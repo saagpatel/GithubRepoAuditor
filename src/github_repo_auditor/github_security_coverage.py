@@ -219,6 +219,8 @@ _COUNT_KEYS = {
     "secret_scanning": ("open",),
 }
 _ALERTS_PER_PAGE = 100
+# Dependabot pages by cursor only; these endpoints also accept a page number.
+_NUMBERED_PAGE_PROVIDERS = ("code_scanning", "secret_scanning")
 # The severities whose alerts are listed one by one in ``open_alerts``.
 _BLOCKING_SEVERITIES = {
     "dependabot": ("critical", "high"),
@@ -1478,7 +1480,9 @@ def _fetch_provider(
     prior: dict[str, Any],
 ) -> tuple[dict[str, Any], bool]:
     endpoint = _ENDPOINTS[provider]
-    next_url: str | None = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
+    first_url = f"{api_base_url}/repos/{repo_full_name}/{endpoint}"
+    next_url: str | None = first_url
+    page_number = 1
     params: dict[str, str] = {"state": "open", "per_page": str(_ALERTS_PER_PAGE)}
     headers: dict[str, str] = {}
     # "Not modified" would only repeat what the prior receipt knows, so a receipt
@@ -1507,7 +1511,7 @@ def _fetch_provider(
         try:
             response = session.get(
                 next_url,
-                params=params if first_response else None,
+                params=params or None,
                 headers=headers if first_response else None,
                 timeout=30,
             )
@@ -1616,11 +1620,26 @@ def _fetch_provider(
                 False,
             )
         next_url = response.links.get("next", {}).get("url")
+        page_number += 1
+        next_params: dict[str, str] = {}
         if next_url:
             several_pages = True
         elif len(page) >= _ALERTS_PER_PAGE and not response.links:
             # A full page without any link does not say whether it was the last.
-            listed.append({"number": None, "severity": None})
+            if (
+                provider in _NUMBERED_PAGE_PROVIDERS
+                and not reserve_reached
+                and budget.total_requests < budget.total_limit
+            ):
+                next_url = first_url
+                next_params = {
+                    "state": "open",
+                    "per_page": str(_ALERTS_PER_PAGE),
+                    "page": str(page_number),
+                }
+                several_pages = True
+            else:
+                listed.append({"number": None, "severity": None})
         if reserve_reached:
             budget.stop_reason = "quota_reserve"
             if next_url:
@@ -1636,7 +1655,7 @@ def _fetch_provider(
                     True,
                 )
         first_response = False
-        params = {}
+        params = next_params
         headers = {}
 
     result = _provider_result(
