@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import tempfile
+from dataclasses import dataclass
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -135,14 +136,26 @@ def _is_entry(key: Any, entry: Any) -> bool:
     )
 
 
-def load_answers(path: Path) -> tuple[dict[str, dict[str, Any]], str]:
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
+def load_answers(
+    path: Path, *, reject_duplicates: bool = False
+) -> tuple[dict[str, dict[str, Any]], str]:
     """Answers by decision key, and ``none``, ``read`` or ``damaged``.
 
     One bad entry makes the whole file damaged: then no answer counts, and every
     question shows.
     """
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_object if reject_duplicates else None,
+        )
     except FileNotFoundError:
         return {}, "none"
     except (OSError, ValueError, RecursionError):
@@ -302,7 +315,7 @@ def _digest_rows(path: Path) -> tuple[list[dict[str, Any]], set[str]]:
 
 
 def _matches_question(item: dict[str, Any], fingerprint: str) -> bool:
-    """Bind undo to the displayed question, whose key selects the stored entry."""
+    """Bind withdrawal to the displayed question, whose key selects the stored entry."""
     # Match the actionable fingerprint contract in portfolio_decision_queue.
     fields = (
         "decision_key",
@@ -327,6 +340,99 @@ def _matches_question(item: dict[str, Any], fingerprint: str) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class Withdrawal:
+    """Values captured together from the displayed report, never inferred at paste time."""
+
+    fingerprint: str
+    key: str
+    answer_id: str
+    outcome: str
+    digest_id: str
+
+
+def _reviewed_answer(request: Withdrawal, path: Path) -> dict[str, Any]:
+    invalid = "Cannot verify the reviewed answer. Reload the report and copy the command again."
+    ids = (request.fingerprint, request.key, request.answer_id, request.digest_id)
+    if request.outcome not in OUTCOMES or not all(
+        isinstance(value, str) and _SHA256_ID.fullmatch(value) for value in ids
+    ):
+        raise AnswersError(invalid)
+    try:
+        raw = path.read_bytes()
+        digest = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise AnswersError(invalid) from exc
+    if (
+        "sha256:" + hashlib.sha256(raw).hexdigest() != request.digest_id
+        or not isinstance(digest, dict)
+        or digest.get("contract_version") != DIGEST_CONTRACT_VERSION
+        or digest.get("answers_state") != "read"
+    ):
+        raise AnswersError(invalid)
+    target = None
+    for field in ("decision_queue", "answered_decisions", "withheld_decisions"):
+        rows = digest.get(field)
+        if not isinstance(rows, list):
+            raise AnswersError(invalid)
+        for row in rows:
+            if not isinstance(row, dict):
+                raise AnswersError(invalid)
+            if (
+                row.get("decision_key") != request.key
+                and row.get("decision_fingerprint") != request.fingerprint
+            ):
+                continue
+            if (
+                target is not None
+                or field != "answered_decisions"
+                or row.get("decision_key") != request.key
+                or row.get("decision_fingerprint") != request.fingerprint
+                or not _matches_question(row, request.fingerprint)
+            ):
+                raise AnswersError(invalid)
+            target = _mapping(row.get("answer"))
+    if (
+        not target
+        or target.get("answer_id") != request.answer_id
+        or target.get("outcome") != request.outcome
+        or _time(target.get("answered_at")) is None
+        or target.get("asked_again_because") is not None
+    ):
+        raise AnswersError(invalid)
+    return target
+
+
+def withdraw_answer(
+    request: Withdrawal, *, digest_path: Path, answers_path: Path
+) -> str:
+    """Compare the reviewed content with the current entry under the writer lock."""
+    answers_path = Path(os.path.realpath(answers_path))
+    with _only_writer(answers_path):
+        displayed = _reviewed_answer(request, digest_path)
+        answers, state = load_answers(answers_path, reject_duplicates=True)
+        if state == "damaged":
+            raise AnswersError(
+                "The file with your answers is damaged. Nothing was changed."
+            )
+        entry = answers.get(request.key)
+        if entry is None:
+            return "There was no answer to take back."
+        # The displayed question can have advanced since this answer was given.
+        # The content ID includes the original fingerprint and alert list.
+        if (
+            _answer_id(entry) != request.answer_id
+            or entry["outcome"] != request.outcome
+            or _time(entry["answered_at"]) != _time(displayed["answered_at"])
+        ):
+            raise AnswersError(
+                "The answer has changed. Nothing was taken back. Review the next report."
+            )
+        del answers[request.key]
+        _write(answers_path, answers)
+    return "Taken back. The question is asked again with the next daily check."
+
+
 def record_answer(
     outcome: str,
     fingerprint: str,
@@ -336,6 +442,10 @@ def record_answer(
     now: datetime,
 ) -> str:
     """Store or take back one answer, and give a sentence that says what happened."""
+    if outcome not in OUTCOMES:
+        raise AnswersError(
+            "This command cannot take back an answer. Copy a new withdrawal command from an updated app."
+        )
     answers_path = Path(os.path.realpath(answers_path))
     with _only_writer(answers_path):
         asked, keys = _digest_rows(digest_path)
@@ -357,24 +467,6 @@ def record_answer(
         key = item.get("decision_key")
         if not isinstance(key, str):
             raise AnswersError("The daily report is damaged. Nothing was saved.")
-        if outcome == "undo":
-            # A withdrawal only names one question. An older digest can omit
-            # unrelated answers that were recorded after it was published.
-            if (
-                not _SHA256_ID.fullmatch(key)
-                or not _matches_question(item, fingerprint)
-                or sum(
-                    row.get("decision_key") == key
-                    or row.get("decision_fingerprint") == fingerprint
-                    for row in asked
-                )
-                != 1
-            ):
-                raise AnswersError("The daily report is damaged. Nothing was saved.")
-            if answers.pop(key, None) is None:
-                return "There was no answer to take back."
-            _write(answers_path, answers)
-            return "Taken back. The question is asked again with the next daily check."
         # Answers to questions that have ended say nothing any more.
         answers = {key: entry for key, entry in answers.items() if key in keys}
         alerts = _listed(item)
@@ -406,30 +498,59 @@ def record_answer(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m github_repo_auditor.decision_answers",
+        allow_abbrev=False,
         description="Remember your answer to one question of the daily report.",
     )
-    parser.add_argument("outcome", choices=[*OUTCOMES, "undo"])
+    parser.add_argument("outcome", choices=[*OUTCOMES, "undo", "withdraw"])
     parser.add_argument("question", help="the fingerprint of the question, sha256:...")
     parser.add_argument(
-        "--digest", type=Path, required=True, help="the daily report with the questions"
+        "--digest",
+        type=Path,
+        action="append",
+        required=True,
+        help="the daily report with the questions",
     )
     parser.add_argument(
         "--answers",
         type=Path,
-        default=None,
+        action="append",
         help="another file for the answers than the usual private one",
     )
+    parser.add_argument(
+        "--expect",
+        nargs=4,
+        action="append",
+        metavar=("KEY", "ANSWER_ID", "OUTCOME", "DIGEST_ID"),
+        help="For withdraw only. Use the displayed identities and sha256: hash of the reviewed file bytes.",
+    )
     args = parser.parse_args(argv)
+    path = args.answers[-1] if args.answers else default_answers_path()
     try:
-        print(
-            record_answer(
+        if args.outcome == "withdraw":
+            if len(args.digest) != 1 or len(args.answers or []) > 1:
+                raise AnswersError(
+                    "Withdrawal requires unambiguous report and answer paths."
+                )
+            if not args.expect or len(args.expect) != 1:
+                raise AnswersError(
+                    "Withdrawal requires one --expect KEY ANSWER_ID OUTCOME DIGEST_ID."
+                )
+            result = withdraw_answer(
+                Withdrawal(args.question, *args.expect[0]),
+                digest_path=args.digest[-1],
+                answers_path=path,
+            )
+        else:
+            if args.expect:
+                raise AnswersError("Only withdraw accepts --expect.")
+            result = record_answer(
                 args.outcome,
                 args.question,
-                digest_path=args.digest,
-                answers_path=args.answers or default_answers_path(),
+                digest_path=args.digest[-1],
+                answers_path=path,
                 now=datetime.now(timezone.utc),
             )
-        )
+        print(result)
     except AnswersError as exc:
         print(exc, file=sys.stderr)
         return 2
