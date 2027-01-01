@@ -16,19 +16,22 @@ HELP = {
     ("--help",): "Usage: mcp-audit [OPTIONS] COMMAND [ARGS]...\n\nOptions:\n  --version  Show it\n" + END + "\nCommands:\n  check  Review\n  pin    Pin\n",
     ("check", "--help"): "Usage: mcp-audit check [OPTIONS]\n\nOptions:\n  --config PATH  A file\n  --client [cursor|codex]  Which\n  --json  Print JSON\n" + END,
     ("pin", "--help"): "Usage: mcp-audit pin [OPTIONS] NAME\n\nOptions:\n  --add TEXT  Key\n" + END,
-    ("check", "--config-only", "--help"): "ok",
 }
+HELP[("check", "--config-only", "--help")] = HELP[("check", "--help")]
 
 
 class SpecTests(ToolTestCase):
-    def generate(self, failing: tuple = (), changed: dict | None = None) -> tuple[bool, str]:
+    def generate(self, failing: tuple = (), changed: dict | None = None, hidden: dict | None = None) -> tuple[bool, str]:
         """(finished, file text afterwards) when some help calls exit 1 or print something else."""
-        texts = {**HELP, **(changed or {})}
+        texts, hidden = {**HELP, **(changed or {})}, hidden or {}
+        texts[("check", "--config-only", "--help")] = texts[("check", "--help")]
 
         def fake(version, workdir, args):
             if tuple(args) in failing:
-                return 1, ""
-            return (0, texts[tuple(args)]) if tuple(args) in texts else (2, "")
+                return 1, "", ""
+            if len(args) == 3 and args[1] in hidden:
+                return hidden[args[1]]
+            return (0, texts[tuple(args)], "") if tuple(args) in texts else (2, "", f"Usage: mcp-audit check [OPTIONS]\nError: No such option: {args[1] if len(args) > 1 else args[0]}")
 
         out = new_folder() / "spec.json"
         out.write_text("old")
@@ -40,6 +43,18 @@ class SpecTests(ToolTestCase):
                 self.assertIn("nothing was written", str(exc))
                 return False, out.read_text()
         return True, out.read_text()
+
+    def test_unclear_answers_about_a_hidden_option(self):
+        for answer in ((0, "", ""), (0, "hello", ""), (2, "", ""), (2, "", "uvx: no network"), (2, "", "Error: No such option: --other"), (2, "", "Error: No such option: --skip-connect-all"), (1, "", "Error: No such option: --skip-connect")):
+            self.assertEqual(self.generate(hidden={"--skip-connect": answer}), (False, "old"), answer)
+        self.assertTrue(self.generate(hidden={"--skip-connect": (2, "", "Error: No such option '--skip-connect'.")})[0])
+
+    def test_a_row_without_its_spaces(self):
+        check = HELP[("check", "--help")]
+        two = check.replace("Options:\n", "Input options:\n  --other PATH  A file\n\nOptions:\n")
+        self.assertTrue(self.generate(changed={("check", "--help"): two})[0])
+        for odd in (two.replace("  --other", "--other"), check.replace("  --json", "--json"), check + "note\n", two.replace("Input options:", "input options:")):
+            self.assertEqual(self.generate(changed={("check", "--help"): odd}), (False, "old"), odd)
 
     def test_a_line_out_of_place(self):
         both = {key: HELP[key].replace("  pin    Pin", "    pin    Pin") for key in (("--help-all",), ("--help",))}

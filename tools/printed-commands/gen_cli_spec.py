@@ -44,13 +44,13 @@ def live_version() -> str:
 
 
 def run_mcp_audit(version: str, workdir: str, args: List[str]):
-    """(exit code, stdout) of `mcp-audit ARGS` from the published package, run in an empty folder."""
+    """(exit code, stdout, stderr) of `mcp-audit ARGS` from the published package, run in an empty folder."""
     uvx = shutil.which("uvx")
     if not uvx:
         raise SystemExit("uvx not found on PATH")
     cmd = [uvx, "--from", f"mcp-audits=={version}", "mcp-audit", *args]
     out = subprocess.run(cmd, capture_output=True, text=True, cwd=workdir, timeout=120)
-    return out.returncode, out.stdout
+    return out.returncode, out.stdout, out.stderr
 
 
 class NotUnderstood(Exception):
@@ -77,7 +77,9 @@ def read_rows(help_text: str) -> Iterator[Tuple[str, str]]:
     for line in help_text.splitlines():
         if line.strip() and not line.startswith(" "):
             check()
-            heading, below, columns = (line if re.fullmatch(r"[A-Z][\w ]*:", line) else ""), [], set()
+            if not re.fullmatch(r"[A-Z][\w ]*:|Usage: .*", line):
+                raise NotUnderstood(f"the line {line.strip()!r}")
+            heading, below, columns = ("" if line.startswith("Usage: ") else line), [], set()
         elif not line.strip():
             check()
             heading, below, columns, after = "", [], set(), after or bool(heading)
@@ -165,10 +167,12 @@ def build(version: str) -> dict:
         listed = {path[0] for path in command_paths(root_help)}  # both lists must name the same top commands
         if ["check"] not in paths or not listed or not listed <= {path[0] for path in paths}:
             raise SystemExit(f"error: the help text of mcp-audits {version} was not understood; nothing was written")
+        helps: Dict[str, str] = {}
         for path in sorted(paths, key=len):  # parents before children
             if any(tuple(path[: len(p)]) == p and len(path) > len(p) for p in PASSTHROUGH):
                 continue
             text = must(show_help(path), " ".join([*path, "--help"]))
+            helps[" ".join(path)] = text
             parent = root
             for part in path[:-1]:
                 parent = (parent.get("commands") or {}).get(part)
@@ -187,10 +191,11 @@ def build(version: str) -> dict:
             parent["commands"][path[-1]] = entry
         for cmd_name, flags in HIDDEN_PROBES.items():
             for flag in flags:
-                status = show_help([cmd_name], [flag])[0]
-                if status not in (0, 2):  # 2 is how the command line refuses an unknown option
-                    raise SystemExit(f"error: asking {cmd_name} about {flag} ended with status {status}; nothing was written")
-                if status == 0:
+                status, out, said = show_help([cmd_name], [flag])
+                known = status == 0 and out == helps[cmd_name]  # the same help as without it
+                if not known and not (status == 2 and re.search(rf"No such option:? '?{re.escape(flag)}(?![\w-])", said)):
+                    raise SystemExit(f"error: asking {cmd_name} about {flag} gave no clear answer (status {status}); nothing was written")
+                if known:
                     root["commands"][cmd_name]["options"].setdefault(flag, {"takes": False, "hidden": True})
                 else:
                     print(f"note: hidden option {flag} is not accepted by {cmd_name} in {version}", file=sys.stderr)

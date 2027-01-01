@@ -8,16 +8,16 @@ import unittest.mock
 from pathlib import Path
 
 from support import ToolTestCase, new_folder
-from walk import SKIP_DIRS, iter_files, read_text
+from walk import SKIP_DIRS, iter_files, read_text, why_not
 
 
 class WalkTests(ToolTestCase):
     def test_files_that_may_hold_secrets_are_never_opened(self):
         root = new_folder()
         secret = (
-            ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", ".ssh/config", ".aws/x.txt", "secrets/a.md",
+            ".env", ".env.local", ".ENV", "prod.env", ".envrc", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519_work", "server.pem", "a.KEY", "credentials.json", "google-credentials.json", "client_secret.json", "secrets.yaml", "service-account.json", "service_account.prod.json", "credentials", ".git-credentials", "auth.json", ".yarnrc.yml", ".yarnrc", "id_ed25519.bak", "id_rsa.old", "a.pem.bak", ".env.bak", "x.key.old", "prod.tfvars", "terraform.tfstate", "kubeconfig", ".ssh/config", ".aws/x.txt", "secrets/a.md",
         )
-        plain = (".env.example", ".env.sample", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md")
+        plain = (".env.example", ".env.sample", "environment.md", "secret-scanning.md", "credentials.md", "keys.md", "src/credentials.py", "secretary.json", "README.md", "README.md.bak", "author.json", "id_card.md")
         for name in (*secret, *plain):
             (root / name).parent.mkdir(exist_ok=True)
             (root / name).write_text("uvx a")
@@ -37,6 +37,23 @@ class WalkTests(ToolTestCase):
         self.assertEqual(list(iter_files(root / ".env", SKIP_DIRS, unread)), [])
         self.assertEqual([(Path(p).name, why) for p, why in unread], [(".env", "may hold secrets, so it is not opened")])
 
+    def test_links_on_the_way(self):
+        home = new_folder()
+        outside, repo = home / "outside", home / "repo"
+        for folder in (outside / "in", outside / ".ssh", repo / ".git"):
+            folder.mkdir(parents=True)
+        for path in (outside / "in/a.md", outside / ".ssh/a.md", repo / "b.md"):
+            path.write_text("uvx a")
+        (repo / "alias").symlink_to(outside)
+        (home / "keys").symlink_to(outside / ".ssh")
+        (home / "link").symlink_to(repo)
+        for path in (repo / "alias/in/a.md", repo / "alias/in", home / "keys/a.md"):
+            unread: list = []
+            self.assertEqual((list(iter_files(path, SKIP_DIRS, unread)), len(unread)), ([], 1), path)
+        self.assertEqual(why_not(home / "link"), "")  # a repo may be named by a link to it
+        self.assertEqual([p.name for p in iter_files(home / "link/b.md", SKIP_DIRS)], ["b.md"])
+        self.assertIsNone(read_text(repo / "alias/in") or read_text(home / "link"))
+
     def test_wide_encodings(self):
         path = new_folder() / "a.md"
         for codec in ("utf-16", "utf-16-le", "utf-16-be", "utf-32"):
@@ -50,7 +67,7 @@ class WalkTests(ToolTestCase):
 
     def test_a_named_pipe_is_never_opened(self):
         pipe = unittest.mock.Mock()
-        pipe.stat.return_value = unittest.mock.Mock(st_mode=stat.S_IFIFO | 0o644, st_size=0)
+        pipe.lstat.return_value = unittest.mock.Mock(st_mode=stat.S_IFIFO | 0o644, st_size=0)
         self.assertIsNone(read_text(pipe))
         pipe.read_bytes.assert_not_called()
 

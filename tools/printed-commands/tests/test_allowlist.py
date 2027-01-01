@@ -29,7 +29,7 @@ class MatchTests(unittest.TestCase):
         entry = AllowEntry(path="*", reason="x", codes=[], contains="mcp-audits==2.1")
         for command, covered in (
             ("pip install mcp-audits==2.1", True), ("pip install mcp-audits==2.1.", True), ("pip install mcp-audits==2.1, then", True), ("pip install mcp-audits==2.1.post1", False), ("pip install mcp-audits==2.1.dev3", False),
-            ("pip install mcp-audits==2.1.x", False), ("pip install mcp-audits==2.1,<9", False), ("pip install mcp-audits==2.1!1", False),
+            ("pip install mcp-audits==2.1.x", False), ("pip install mcp-audits==2.1,<9", False), ("pip install mcp-audits==2.1!1", False), ('pip install "mcp-audits==2.1, <9"', False), ("pip install mcp-audits==2.1, or else", True),
         ):
             self.assertEqual(entry.matches("a", "version-stale", command), covered, command)
         entry = AllowEntry(path="*", reason="x", codes=[], contains="2.1")

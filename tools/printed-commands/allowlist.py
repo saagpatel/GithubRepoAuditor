@@ -31,7 +31,7 @@ GLOB_CHARS = re.compile(r"[*?\[]")
 
 def contains_words(want: str, command: str) -> bool:
     """Whole words only: `mcp-audit trust` does not cover `mcp-audit trust-key`."""
-    return re.search(rf"(?<![\w-])(?<!\w[.!+]){re.escape(want)}(?![\w+/!-]|\.[\w*]|,[<>=!~])", command) is not None
+    return re.search(rf"(?<![\w-])(?<!\w[.!+]){re.escape(want)}(?![\w+/!-]|\.[\w*]|,\s*[<>=!~])", command) is not None
 
 
 def command_matches(entry: str, found: str) -> bool:

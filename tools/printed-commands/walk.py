@@ -31,7 +31,7 @@ SKIP_NAMES = {
 SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "secrets", ".secrets"}
 SECRET_SUFFIXES = {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".asc", ".gpg", ".kdbx", ".age"}
 _SECRET_NAME = re.compile(
-    r"\.env|\.env\.(?!(?:example|sample|template|dist)$).*|.*\.env|\.envrc|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:_.*)?|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account)(?:[._-].*)?\.(?:json|ya?ml|toml|ini|txt|env|cfg|conf)|credentials|secrets?",
+    r"\.env|\.env\.(?!(?:example|sample|template|dist)$).*|.*\.env|\.envrc|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)|_netrc|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_.-].*)?|auth\.json|\.yarnrc(?:\.ya?ml)?|\.(?:dockercfg|boto|s3cfg|terraformrc|vault-token|my\.cnf)|.*\.tfvars|.*\.tfstate|rclone\.conf|kubeconfig|(?:.*[._-])?(?:credentials?|secrets?|service[._-]?account)(?:[._-].*)?\.(?:json|ya?ml|toml|ini|txt|env|cfg|conf)|credentials|secrets?",
     re.IGNORECASE,
 )
 
@@ -39,16 +39,28 @@ _SECRET_NAME = re.compile(
 def may_hold_secrets(path: Path) -> bool:
     """By its name alone, since such a file is not opened. An example such as .env.example is an ordinary page. A private
     allowlist names private repos, which a finding in it would show."""
+    while path.suffix.lower() in (".bak", ".old", ".orig", ".save", ".swp", ".backup", ".tmp") and path.stem:
+        path = path.with_name(path.stem)  # a copy of a key is a key
     return path.name.casefold().endswith(".private.json") or path.suffix.lower() in SECRET_SUFFIXES or _SECRET_NAME.fullmatch(path.name) is not None
+
+
+def why_not(root: Path) -> str:
+    """Why this is not to be read, or "" when it may be. Counts for its own name and for the place where it really is."""
+    inside = False  # of a repo, where a link may lead out again
+    place = root.absolute()
+    for part in reversed([place, *place.parents]):
+        if inside and part.is_symlink():
+            return "is reached by a link in a repo, which is not followed"
+        inside = inside or (part / ".git").exists()
+    for one in (place, root.resolve()):
+        if any(part.casefold() in SECRET_DIRS for part in one.parts) or (not one.is_dir() and may_hold_secrets(one)):
+            return "may hold secrets, so it is not opened"
+    return ""
 
 
 def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Iterator[Path]:
     """Files under root, without those that may hold secrets. Folders that cannot be listed are added to `unread` as (path, reason)."""
-    why = ""
-    if root.is_symlink():
-        why = "is a link, which is not followed"
-    elif any(part.casefold() in SECRET_DIRS for part in root.absolute().parts) or (not root.is_dir() and may_hold_secrets(root)):
-        why = "may hold secrets, so it is not opened"
+    why = "is a link, which is not followed" if root.is_symlink() else why_not(root)
     if why:
         if unread is not None:
             unread.append((str(root), why))
@@ -70,7 +82,7 @@ def iter_files(root: Path, skip_dirs: set, unread: Optional[list] = None) -> Ite
 def read_text(p: Path, unread: Optional[list] = None) -> Optional[str]:
     """The text of a file; None for a binary one, and for one that cannot be read, which is added to `unread`."""
     try:
-        info = p.stat()
+        info = p.lstat()
         if not stat.S_ISREG(info.st_mode):
             raise OSError(0, "not a regular file")  # reading a named pipe would wait for ever
         if info.st_size > MAX_FILE_BYTES:
