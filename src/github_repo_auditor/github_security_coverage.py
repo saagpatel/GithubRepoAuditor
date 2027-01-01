@@ -124,6 +124,7 @@ _PROVIDER_NOT_REQUESTED_REASONS = frozenset(
         "base_request_limit",
         "collection_halted",
         "fixture_not_requested",
+        "full_page_without_pagination_link",
         "quota_reserve",
         "quota_reserve_before_pagination_complete",
         "rate_limited",
@@ -633,6 +634,7 @@ def _validate_provider_conditional_domain(
     elif state == "not_requested":
         incomplete_reasons = {
             "base_request_limit",
+            "full_page_without_pagination_link",
             "quota_reserve_before_pagination_complete",
             "total_request_limit",
         }
@@ -1624,22 +1626,20 @@ def _fetch_provider(
         next_params: dict[str, str] = {}
         if next_url:
             several_pages = True
-        elif len(page) >= _ALERTS_PER_PAGE and not response.links:
-            # A full page without any link does not say whether it was the last.
-            if (
-                provider in _NUMBERED_PAGE_PROVIDERS
-                and not reserve_reached
-                and budget.total_requests < budget.total_limit
-            ):
-                next_url = first_url
-                next_params = {
-                    "state": "open",
-                    "per_page": str(_ALERTS_PER_PAGE),
-                    "page": str(page_number),
-                }
-                several_pages = True
-            else:
-                listed.append({"number": None, "severity": None})
+        elif (
+            len(page) >= _ALERTS_PER_PAGE
+            and not response.links
+            and provider in _NUMBERED_PAGE_PROVIDERS
+            and not reserve_reached
+            and budget.total_requests < budget.total_limit
+        ):
+            next_url = first_url
+            next_params = {
+                "state": "open",
+                "per_page": str(_ALERTS_PER_PAGE),
+                "page": str(page_number),
+            }
+            several_pages = True
         if reserve_reached:
             budget.stop_reason = "quota_reserve"
             if next_url:
@@ -1654,6 +1654,20 @@ def _fetch_provider(
                     ),
                     True,
                 )
+        if not next_url and len(page) >= _ALERTS_PER_PAGE and not response.links:
+            # A full page without any link does not prove it was the last, and
+            # the next one could not be asked for by number.
+            return (
+                _provider_result(
+                    provider,
+                    state="not_requested",
+                    observed_at=now_iso,
+                    reason="full_page_without_pagination_link",
+                    conditional_request=bool(prior_etag),
+                    conditional_result="incomplete",
+                ),
+                reserve_reached,
+            )
         first_response = False
         params = next_params
         headers = {}

@@ -1508,17 +1508,24 @@ def test_alert_of_unreadable_severity_leaves_the_list_unknown(
 
 
 @pytest.mark.parametrize(
-    ("count", "links", "known"),
+    ("count", "links", "complete"),
     [(99, {}, True), (100, {}, False), (100, {"first": {"url": "x"}}, True)],
 )
-def test_a_full_page_without_any_link_leaves_the_list_unknown(
-    count: int, links: dict, known: bool
+def test_a_full_page_without_any_link_is_not_complete(
+    count: int, links: dict, complete: bool
 ) -> None:
     page = _Response(200, [_dependabot(n, "high") for n in range(1, count + 1)])
     page.links = links
-    observed = _providers(_one_repository(page, _Response(), _Response()))["dependabot"]
-    assert observed["counts"]["high"] == count
-    assert ("open_alerts" in observed) is known
+    checked = _providers(_one_repository(page, _Response(), _Response()))["dependabot"]
+    assert checked["pagination_complete"] is complete
+    if complete:
+        assert checked["counts"]["high"] == count
+        assert len(checked["open_alerts"]) == count
+    else:
+        assert checked["state"] == "not_requested"
+        assert checked["reason"] == "full_page_without_pagination_link"
+        assert checked["counts"] is None
+        assert "open_alerts" not in checked
 
 
 def _numbered_alerts(provider: str, numbers: range) -> list[dict[str, Any]]:
@@ -1559,7 +1566,7 @@ def test_a_full_page_without_any_link_is_followed_by_page_number(
     "limits",
     [{"base_request_limit": 2, "total_request_limit": 2}, {"quota_reserve": 4000}],
 )
-def test_page_probe_that_cannot_be_afforded_keeps_the_observed_counts(
+def test_page_probe_that_cannot_be_afforded_leaves_the_check_incomplete(
     limits: dict[str, int],
 ) -> None:
     full = _Response(200, _numbered_alerts("code_scanning", range(1, 101)))
@@ -1581,9 +1588,9 @@ def test_page_probe_that_cannot_be_afforded_keeps_the_observed_counts(
     )
 
     observed = _providers(receipt)["code_scanning"]
-    assert observed["state"] == "observed"
-    assert observed["counts"]["high"] == 100
-    assert "open_alerts" not in observed
+    assert observed["state"] == "not_requested"
+    assert observed["reason"] == "full_page_without_pagination_link"
+    assert observed["counts"] is None
     assert not any("page" in (call[1].get("params") or {}) for call in session.calls)
 
 
