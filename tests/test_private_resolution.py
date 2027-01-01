@@ -204,3 +204,38 @@ def test_empty_repository(select, remote):
     select(sample())
     result = resolve(dict(projects=[project("local", remote, "Local")]))
     assert result["local"] == "supp:local"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_indirect_targets(select, reverse):
+    d = sample()
+    d["registry"].update(supplementary=[], overrides={"retired/tool": "missing"})
+    pairs = [
+        ("former/item", "retired/tool"),
+        ("old-name", "former/item"),
+        ("ancestor", "former/item"),
+    ]
+    d["aliases"] = dict(pairs[::-1] if reverse else pairs)
+    select(d)
+    rows = [project("old/name", "sample/new", "New")]
+    result = resolve(dict(projects=rows))
+    assert {"former/item", "oldname", "ancestor"}.isdisjoint(result)
+    rows.append(project("real", "former/item", "Real"))
+    result = resolve(dict(projects=rows))
+    assert result["oldname"] == result["ancestor"] == "former/item"
+    assert "former/item" not in result
+
+
+def test_migration_terminals_and_cycles(select):
+    d = sample()
+    d["aliases"] = {
+        "old": "former/item",
+        "former/item": "sample/new",
+        "x/one": "y/two",
+        "y/two": "x/one",
+        "cycle": "y/two",
+    }
+    select(d)
+    result = resolve({})
+    assert result["old"] == result["former/item"] == "sample/new"
+    assert {"x/one", "y/two", "cycle"}.isdisjoint(result)

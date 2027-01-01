@@ -96,18 +96,44 @@ def private_resolver(truth: dict, selected: dict) -> dict[str, str]:
     unavailable.update(
         form for form in titles if is_qualified(form) and form not in owners
     )
-    for alias, canonical in selected["aliases"].items():
-        form = binding_form(alias)
-        target = identity_key(canonical)
-        if form in unavailable or target in unavailable:
+    migrations = {
+        binding_form(alias): canonical
+        for alias, canonical in selected["aliases"].items()
+    }
+    # Follow unowned aliases to their terminal target. A registered target
+    # supplies its own owner independently of any migration using that name.
+    # Memoize iteratively so long chains and cycles cannot exhaust the stack.
+    terminals: dict[str, str | None] = {}
+    for form in migrations:
+        path = set()
+        current = form
+        owner = None
+        while current not in path and current not in unavailable:
+            if current in terminals:
+                owner = terminals[current]
+                break
+            path.add(current)
+            canonical = migrations[current]
+            target = identity_key(canonical)
+            if target in unavailable:
+                break
+            if target in registered:
+                owner = registered[target]
+                break
+            if target not in migrations:
+                owner = canonical
+                break
+            current = target
+        for name in path:
+            terminals[name] = owner
+    for form in migrations:
+        owner = terminals.get(form)
+        if owner is None or (
+            is_qualified(form)
+            and form in registered
+            and identity_key(registered[form]) != identity_key(owner)
+        ):
             result.pop(form, None)
-            continue
-        # A former supplementary key may now refer to a promoted checkout.
-        # Compare the immutable registry owners, never the order of aliases.
-        canonical = registered.get(target, canonical)
-        if is_qualified(form) and form in registered:
-            if identity_key(registered[form]) != identity_key(canonical):
-                result.pop(form, None)
         else:
-            result[form] = canonical
+            result[form] = owner
     return result
