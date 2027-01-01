@@ -345,7 +345,11 @@ def _write_batch(folder, fd, date, payload, verify):
         0o600,
         dir_fd=fd,
     )
-    original = os.fstat(out)
+    try:
+        original = os.fstat(out)
+    except BaseException:
+        os.close(out)
+        raise
 
     def matches(name):
         try:
