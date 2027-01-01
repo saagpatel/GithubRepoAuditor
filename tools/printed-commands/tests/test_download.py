@@ -59,16 +59,16 @@ class DownloadTests(ToolTestCase):
             self.addCleanup(change.stop)
 
     def test_whole_answers(self):
-        for sent in (answer("Content-Length: 2"), answer("Transfer-Encoding: chunked", b"1\r\n{\r\n1\r\n}\r\n0\r\n\r\n"), answer("X: y")):
+        for sent in (answer("Content-Length: 2"), answer("Transfer-Encoding: chunked", b"1\r\n{\r\n1\r\n}\r\n0\r\n\r\n")):
             with self.subTest(sent), Server(sent) as server:
                 self.assertEqual(download.download(server.url), b"{}")
                 self.assertIn(b"User-Agent: printed-commands-refresh", server.asked[0])
 
     def test_answers_that_are_not_whole(self):
         for sent in (
-            answer("Content-Length: 9"), answer("Content-Length: 2\r\nContent-Length: 9"), answer("Content-Length: 9\r\nContent-Length: 2"), answer("Content-Length: 2\r\nContent-Range: bytes 0-1/9"), answer("Content-Length: 2\r\nTransfer-Encoding: chunked", b"2\r\n{}\r\n0\r\n\r\n"), answer("Transfer-Encoding: chunked\r\nContent-Length: 2", b"2\r\n{}\r\n0\r\n\r\n"), answer("Transfer-Encoding: chunked", b"1\r\n{\r\n1\r\n}"), answer("Transfer-Encoding: chunked", b"1\r\n{xx1\r\n}\r\n0\r\n\r\n"), b"", b"hello",
+            answer("X: y"), answer("X: y", b"{"), answer("Content-Length: 9"), answer("Content-Length: 2\r\nContent-Length: 9"), answer("Content-Length: 9\r\nContent-Length: 2"), answer("Content-Length: 2\r\nContent-Range: bytes 0-1/9"), answer("Content-Length: 2\r\nTransfer-Encoding: chunked", b"2\r\n{}\r\n0\r\n\r\n"), answer("Transfer-Encoding: chunked\r\nContent-Length: 2", b"2\r\n{}\r\n0\r\n\r\n"), answer("Transfer-Encoding: chunked", b"1\r\n{\r\n1\r\n}"), answer("Transfer-Encoding: chunked", b"1\r\n{xx1\r\n}\r\n0\r\n\r\n"), b"", b"hello",
         ):
-            with self.subTest(sent), Server(sent) as server, self.assertRaisesRegex(Odd, "http://127.0.0.1:.*(?:curl: |announced |clearly |a part )"):
+            with self.subTest(sent), Server(sent) as server, self.assertRaisesRegex(Odd, "http://127.0.0.1:.*(?:curl: |announced |clearly |a part |how long )"):
                 download.download(server.url)
 
     def test_what_curl_reports(self):
@@ -79,12 +79,19 @@ class DownloadTests(ToolTestCase):
             (b"{}", '200{"content-length":["002"]}', True), (b"{}", '200{"content-length":["+2"]}', False), (b"{}", '200{"content-length":[""]}', False), (b"{}", '200{"content-length":["2","2"]}', True), (b"{}", '200{"content-length":["9","2"]}', False), (b"{}", '200{"content-length":["2","9"]}', False),
             (b"{}", '200{"content-length":["2, 2"]}', False), (b"{}", "200%{header_json}", False), (b"{}", "200", False), (b"{}", "", False), (b"{}", "200{", False), (b"{}", '206{"content-length":["2"]}', False),
         ):
+            report = f"{report[:3]} 2{report[3:]}"
             with self.subTest(report):
                 if good:
                     self.assertEqual(download.judge("http://a.invalid", 0, body, f"\n{report}\n".encode()), body)
                 else:
                     self.assertRaises(Odd, download.judge, "http://a.invalid", 0, body, f"\n{report}\n".encode())
-        self.assertRaisesRegex(Odd, "http://a.invalid: curl: .6. x", download.judge, "http://a.invalid", 6, b"", b"curl: (6) x\n000{}")
+        self.assertRaisesRegex(Odd, "http://a.invalid: curl: .6. x", download.judge, "http://a.invalid", 6, b"", b"curl: (6) x\n000 0{}")
+        for version, headers, good in (("1.1", "{}", False), ("1.0", "{}", False), ("2", "{}", True), ("3", "{}", True), ("1.1", '{"content-length":["2"]}', True), ("1.1", '{"transfer-encoding":["chunked"]}', True), ("", "{}", False)):
+            with self.subTest(version=version, headers=headers):
+                if good:
+                    self.assertEqual(download.judge("http://a.invalid", 0, b"{}", f"\n200 {version}{headers}".encode()), b"{}")
+                else:
+                    self.assertRaises(Odd, download.judge, "http://a.invalid", 0, b"{}", f"\n200 {version}{headers}".encode())
 
     def test_other_answers(self):
         for status in ("206 Partial Content", "203 Other", "404 Not Found", "500 Broken", "302 Found"):

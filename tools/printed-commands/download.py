@@ -20,7 +20,7 @@ def download(url: str) -> bytes:
         raise Odd(f"{url} is not a plain {PROTOCOL} address")
     command = [
         "curl", "-q", "--silent", "--show-error", "--globoff", "--proto", f"={PROTOCOL}", "--connect-timeout", "25", "--max-time", str(MAX_SECONDS),
-        "--max-filesize", str(MAX_BYTES), "--user-agent", USER_AGENT, "--write-out", "%{stderr}\n%{http_code}%{header_json}", "--url", url,
+        "--max-filesize", str(MAX_BYTES), "--user-agent", USER_AGENT, "--write-out", "%{stderr}\n%{http_code} %{http_version}%{header_json}", "--url", url,
     ]
     try:
         with tempfile.TemporaryFile() as said, subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=said) as curl:
@@ -37,8 +37,8 @@ def download(url: str) -> bytes:
 
 def judge(url: str, code: int, body: bytes, said: bytes) -> bytes:
     """The body, when what curl says about it shows a whole answer."""
-    parts = re.fullmatch(r"(.*)\n(\d{3})(\{.*\})?\s*", said.decode("utf-8", "replace"), re.DOTALL)
-    message, status, headers = parts.groups() if parts else ("curl said nothing of use", "", None)
+    parts = re.fullmatch(r"(.*)\n(\d{3}) (\d(?:\.\d)?)(\{.*\})?\s*", said.decode("utf-8", "replace"), re.DOTALL)
+    message, status, version, headers = parts.groups() if parts else ("curl said nothing of use", "", "", None)
     if code or status != "200":
         raise Odd(f"{url}: {message.strip() or f'status {status}'}")
     try:
@@ -50,6 +50,8 @@ def judge(url: str, code: int, body: bytes, said: bytes) -> bytes:
         raise Odd(f"{url} sent a part of its answer, or packed it")
     if [one.lower() for one in pieces] not in ([], ["chunked"]) or (pieces and lengths):  # two ways to say where it ends
         raise Odd(f"{url} does not say clearly where its answer ends")
+    if version[0] in "01" and not (pieces or lengths):  # from HTTP/2 on the connection itself tells a whole answer from a torn one
+        raise Odd(f"{url} does not say how long its answer is")
     if not all(re.fullmatch(r"[0-9]{1,20}", length) and int(length) == len(body) for length in lengths):  # an old curl takes the last of two
         raise Odd(f"{url} sent {len(body)} bytes and announced {' and '.join(lengths)}")
     return body
