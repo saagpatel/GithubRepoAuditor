@@ -4,7 +4,6 @@ Made for packages such as those in the table: with a few wheels, and the same co
 old packages are refused, for instance one with file names from before the rules for them, or with a command for Windows only."""
 from __future__ import annotations
 
-import configparser
 import email.parser
 import hashlib
 import io
@@ -45,6 +44,11 @@ def declared_license(info: dict) -> str | None:
     return found[0] if found else None
 
 
+def license_classifiers(info: dict) -> list[str]:
+    found = names(info["classifiers"] if info.get("classifiers") is not None else [], "the PyPI classifiers")
+    return [c.rsplit(" :: ", 1)[-1].removesuffix(" License") for c in found if c.startswith("License :: ") and c != "License :: OSI Approved"]
+
+
 def pypi_license(info: dict) -> str | None:
     declared_license(info)  # refuses two
     if (info.get("license_expression") or "") != "":
@@ -52,8 +56,7 @@ def pypi_license(info: dict) -> str | None:
     found = short_license(info.get("license"), "PyPI")
     if found:
         return found
-    classifiers = names(info["classifiers"] if info.get("classifiers") is not None else [], "the PyPI classifiers")
-    known = [c.rsplit(" :: ", 1)[-1].removesuffix(" License") for c in classifiers if c.startswith("License :: ") and c != "License :: OSI Approved"]
+    known = license_classifiers(info)
     return ", ".join(known) + " (from the classifier; the license field has no short name)" if known else None
 
 
@@ -95,7 +98,7 @@ def release_commands(files: list[dict], name: str, version: str, extras: list[st
         if f["packagetype"] == "bdist_wheel":
             try:
                 found.append(wheel_commands(f, name, version, extras, info, fetch))
-            except (zipfile.BadZipFile, zlib.error, configparser.Error, KeyError, ValueError, NotImplementedError, RuntimeError, EOFError, OSError, OverflowError, struct.error) as exc:
+            except (zipfile.BadZipFile, zlib.error, KeyError, ValueError, NotImplementedError, RuntimeError, EOFError, OSError, OverflowError, struct.error) as exc:
                 raise Odd(f"{f['filename']} cannot be read: {exc}") from exc  # torn, packed in an unknown way, or locked
     if any(commands != found[0][0] for commands, _ in found):
         raise Odd(f"the wheels of {name} {version} do not hold the same commands")
@@ -111,6 +114,23 @@ _ENTRY_POINT = re.compile(r"([\w.]+)[ \t]*:[ \t]*([\w.]+)[ \t]*(?:\[[\w., \t-]*\
 def names_function(target: str) -> bool:
     m = _ENTRY_POINT.fullmatch(target)
     return m is not None and all(part.isidentifier() and not keyword.iskeyword(part) for path in m.groups() for part in path.split("."))
+
+
+def console_scripts(listed: str) -> list[tuple[str, str]]:
+    """The commands in entry_points.txt. Installers read a badly formed one in different ways, so it is refused."""
+    found, section = [], None
+    for line in listed.replace("\r\n", "\n").replace("\r", "\n").rstrip().split("\n"):
+        if not line.strip() or line[0] in "#;":
+            continue
+        header = re.fullmatch(r"\[([^\s\[\]](?:[^\[\]]*[^\s\[\]])?)\][ \t]*", line)
+        name, mark, target = line.partition("=")
+        if header:
+            section = header.group(1)
+        elif not mark or not name.strip() or section is None or line[0] in "[ \t" or not line.replace("\t", " ").isprintable():
+            raise ValueError(f"entry_points.txt has the line {line[:80]!a}")
+        elif section == "console_scripts":
+            found.append((name.strip(), target.strip()))
+    return found
 
 
 def read_member(archive: zipfile.ZipFile, name: str) -> str:
@@ -150,9 +170,9 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
         licenses = [(declared_license(one), pypi_license(one)) for one in (own, info)]
         agrees = normalize_name("pypi", about.get("Name", "")) == normalize_name("pypi", name) and same("pypi", about.get("Version", ""), version)
         agrees = agrees and (extras is None or own_extras == {normalize_name("pypi", e) for e in extras})
-        stated = [full for full, _ in licenses if full]  # where neither states one, the classifiers speak
-        named = [short for _, short in licenses if short]
-        if not agrees or len(set(stated or named)) > 1 or (licenses[0][0] and not licenses[1][0] and licenses[1][1]):
+        stated = [full for full, _ in licenses if full]
+        classified = [found for found in map(license_classifiers, (own, info)) if found]
+        if not agrees or len(set(stated)) > 1 or classified[1:] not in ([], classified[:1]) or (licenses[0][0] and not licenses[1][0] and licenses[1][1]):
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
         # a compiled command has .exe at its end in a wheel for Windows, and is called without it
         ending = ".exe" if re.search(r"-win(?:32|_\w+)(?:\.win(?:32|_\w+))*\.whl$", wheel["filename"]) else ""
@@ -160,14 +180,10 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
         if any(re.fullmatch(r"[^/]+\.data/data/(?:bin|Scripts)/[^/]+", n) for n in members):
             raise Odd(f"{wheel['filename']} brings commands as plain data, which are not read")
         if f"{infos[0]}/entry_points.txt" in members:
-            parser = configparser.ConfigParser(delimiters=("=",), interpolation=None, strict=False, default_section="\0")
-            parser.optionxform = str  # command names keep their case
-            parser.read_string(read_member(archive, f"{infos[0]}/entry_points.txt"))
-            if parser.has_section("console_scripts"):
-                for command, target in parser["console_scripts"].items():
-                    if not names_function(target):
-                        raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
-                    scripts.add(command)
+            for command, target in console_scripts(read_member(archive, f"{infos[0]}/entry_points.txt")):
+                if not names_function(target):
+                    raise Odd(f"{wheel['filename']} names no function for the command {command!r}")
+                scripts.add(command)
     return command_names(scripts, "the wheel"), licenses[0][0] or licenses[0][1]
 
 

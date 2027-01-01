@@ -19,10 +19,12 @@ class ValueTests(ToolTestCase):
             answers.read_json(lambda _: b'{"\\u001b[31m\\n\\ud800": 1, "\\u001b[31m\\n\\ud800": 2}', "https://a.invalid")
         self.assertTrue(str(caught.exception).isprintable() and str(caught.exception).isascii())
 
+        self.assertEqual(str(answers.Odd("a \x1b[31m\n\ud800 \u00e9")), "a \\x1b[31m\\n\\ud800 \u00e9")
+
     def test_dates(self):
         for value in ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.123Z", "2026-01-01T00:00:00+02:00", "2026-01-01"):
             self.assertEqual(answers.date(value), value)
-        for value in ("2026-01-01Z", "2026-01-01T00:00:00ZZ", "2026-13-01T00:00:00Z", "soon", "2999-01-01", "2026-01-01X02:33:00Z", "2026-01-01+02:00", "20260101", "2026-W01-1", "2026-01-01T00:00", "\u0662026-01-01"):
+        for value in ("2026-01-01Z", "2026-01-01T00:00:00ZZ", "2026-13-01T00:00:00Z", "soon", "2999-01-01", "2026-01-01X02:33:00Z", "2026-02-01T00:00:00+00:70", "2026-02-01T00:00:00+24:00", "2026-01-01+02:00", "20260101", "2026-W01-1", "2026-01-01T00:00", "\u0662026-01-01"):
             self.assertRaises(answers.Odd, answers.date, value)
 
     def test_numbers_that_are_not_json(self):

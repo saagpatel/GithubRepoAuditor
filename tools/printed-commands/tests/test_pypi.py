@@ -94,7 +94,7 @@ class WheelTests(ToolTestCase):
         for store, own, want in (
             ({"license": "MIT"}, f"License-Expression: {long}", answers.Odd), ({"license_expression": long, "license": None}, f"License-Expression: {long}", long), ({"license_expression": long, "license": None}, "License-Expression: MIT", answers.Odd),
             ({"license": told}, f"License: {folded}", None), ({"license": told}, f"License: {folded} but not for you", answers.Odd), ({"license": "MIT"}, f"License: {folded}", answers.Odd), ({"license": None}, f"License-Expression: {long}", None),
-            ({"license": None, "classifiers": ["License :: OSI Approved :: MIT License"]}, "License-Expression: GPL-3.0-only", answers.Odd), ({"license": "UNKNOWN"}, "License: MIT", None), ({"license": "MIT"}, "License: UNKNOWN", "MIT"), ({"license": "MIT"}, "Classifier: License :: OSI Approved :: BSD License", "MIT"), ({"classifiers": ["License :: OSI Approved :: MIT License"]}, "Classifier: License :: OSI Approved :: BSD License", answers.Odd),
+            ({"license": None, "classifiers": ["License :: OSI Approved :: MIT License"]}, "License-Expression: GPL-3.0-only", answers.Odd), ({"license": "UNKNOWN"}, "License: MIT", None), ({"license": "MIT"}, "License: UNKNOWN", "MIT"), ({"license": "MIT"}, "Classifier: License :: OSI Approved :: BSD License", "MIT"), *(({"license": told, "classifiers": [f"License :: OSI Approved :: {name} License"]}, f"License: {folded}\nClassifier: License :: OSI Approved :: MIT License", want) for name, want in (("BSD", answers.Odd), ("MIT", "MIT (from the classifier; the license field has no short name)"))), ({"classifiers": ["License :: OSI Approved :: MIT License"]}, "Classifier: License :: OSI Approved :: BSD License", answers.Odd),
         ):
             world = World("pypi")
             world.pypi["info"].update({"license": None, **store})
@@ -116,6 +116,28 @@ class WheelTests(ToolTestCase):
         world, data = World("pypi"), wheel(None, **{"demo-1.0.data/scripts/tool.exe": ""})
         world.release((data, listed(data, filename="demo-1.0-py3-none-win32.win_amd64.whl")))
         self.assertEqual(world.read()["commands"], ["tool"])
+
+    def test_the_list_of_commands(self):
+        for entries, want in (
+            ("[console_scripts]\rfoo = demo:main\r", ["foo"]), ("[console_scripts]\r\nfoo=demo:main\r\n\r\n[x]\r\na b = c\r\n", ["foo"]), ("# x\n; y\n\n[gui_scripts]\nno = a:b\n[console_scripts] \nfoo\t=\tdemo:main\n   \n", ["foo"]), ("", []),
+            *((text, None) for text in ("[console_scripts]junk\nfoo = demo:main\n", "[console_scripts\nfoo = demo:main", "[ console_scripts ]\nfoo = demo:main", "[[console_scripts]]\nfoo = demo:main", "foo = demo:main\n[console_scripts]", "[console_scripts]\nfoo", "[console_scripts]\n = demo:main", "[console_scripts]\nfoo = demo:main\n  more", "[x]\n [console_scripts]\nfoo = demo:main", "[console_scripts]\nfoo = demo:main\x0cbar = a:b", "[]\nfoo = a:b")),
+        ):
+            world = World("pypi")
+            world.hold(wheel(entries))
+            with self.subTest(entries):
+                if want is None:
+                    self.assertRaises(answers.Odd, world.read)
+                else:
+                    self.assertEqual(world.read()["commands"], want)
+
+    def test_an_error_shows_no_control_characters(self):
+        for name in ("other\x1b[31m-1.0.dist-info", "demo-1.0\x1b[31m.data"):
+            world = World("pypi")
+            world.hold(wheel(**{f"{name}/x": ""}))
+            with self.assertRaises(answers.Odd) as caught:
+                world.read()
+            self.assertIn("\\x1b[31m", str(caught.exception))
+            self.assertTrue(str(caught.exception).isprintable())
 
     def test_an_extra_named_twice(self):
         world = World("pypi")

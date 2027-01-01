@@ -26,7 +26,8 @@ def npm_license(version: dict) -> str | None:
 
 def check_target(path) -> None:
     """The file that a command starts, which is inside the package."""
-    if posixpath.normpath("/" + text(path, "a path in the npm `bin`")) in ("/", "//") or posixpath.normpath(path).startswith(".."):
+    place = posixpath.normpath(text(path, "a path in the npm `bin`").lstrip("/"))
+    if place in (".", "..") or place.startswith("../"):
         raise Odd(f"the npm `bin` names {path!r}, which is no file of the package")
 
 

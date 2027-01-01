@@ -12,6 +12,10 @@ from versions import npm_key, parse_version
 class Odd(Exception):
     """An answer that cannot be used. The row stays as it was."""
 
+    def __str__(self) -> str:
+        """It may quote the answer, so whatever could steer a terminal is shown as an escape."""
+        return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in super().__str__())
+
 
 def once(pairs: list[tuple[str, object]]) -> dict:
     """A JSON object whose keys all differ. Of two equal keys one would be lost without a word."""
@@ -63,7 +67,7 @@ def command_names(value, what: str) -> list[str]:
     return found
 
 
-_TIME = re.compile(r"\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?)?", re.ASCII)
+_TIME = re.compile(r"\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?", re.ASCII)
 
 
 def moment(value: str) -> _dt.datetime:
