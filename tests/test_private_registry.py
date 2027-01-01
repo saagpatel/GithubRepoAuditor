@@ -627,3 +627,38 @@ def test_scoring_aliases(select, reverse):
         {}, scoring_pageids=dict(rows[::-1] if reverse else rows)
     )
     assert data["entries"][0]["notion_scoring_page_id"] == PAGE
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_public_enrichment_ambiguity(monkeypatch, reverse):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    overrides = {}
+    monkeypatch.setattr(
+        reg, "_registry_policy", lambda *args: (overrides, [], {}, "v2", {}, {}, {})
+    )
+    monkeypatch.setattr(reg, "_read_memory_slugs", lambda *a: ["widget"])
+    monkeypatch.setattr(reg, "_read_bridge_names", lambda *a: ["Widget"])
+    rows = [project("a", "alpha/widget"), project("b", "beta/widget")]
+    truth = dict(projects=rows[::-1] if reverse else rows)
+    data = reg.build_project_registry(truth)
+    assert data["unmatched"]["bridge"] == ["Widget"]
+    assert data["unmatched"]["memory"] == [{"slug": "widget", "kind": "unmatched"}]
+    overrides["Widget"] = "b"
+    data = reg.build_project_registry(truth)
+    assert [
+        e["canonical_key"]
+        for e in data["entries"]
+        if e["bridge_project_names"] and e["memory_slug"]
+    ] == ["b"]
+
+
+def test_missing_metadata_parent(select, monkeypatch):
+    d = sample()
+    d["registry"]["supplementary"] = []
+    d["registry"]["memory_meta"] = {"widget": "retired-project"}
+    select(d)
+    monkeypatch.setattr(reg, "_read_memory_slugs", lambda *a: ["widget"])
+    data = reg.build_project_registry(dict(projects=[project("new", "sample/widget")]))
+    assert not data["entries"][0]["coverage"]["memory"]
+    assert data["unmatched"]["memory"] == [{"slug": "widget", "kind": "unmatched"}]

@@ -700,30 +700,28 @@ def _build_registry(
     # another project's row. Notion joins therefore refuse these forms outright.
     collision_norms = {collision["normalized_form"] for collision in collisions}
 
-    def resolve_entry_direct(
-        raw: str, *, refuse_ambiguous: bool = False
-    ) -> _Entry | None:
+    def resolve_entry_direct(raw: str) -> _Entry | None:
         norm = lookup_key(raw)
         if not norm:
             return None
         if norm in override_norm:
             return by_key.get(override_norm[norm])
-        if (refuse_ambiguous or selected is not None) and norm in collision_norms:
+        if norm in collision_norms:
             # An explicit operator override above still binds; only the implicit
             # index lookup is refused, so a collision stays resolvable by decision
             # rather than by entry order.
             return None
         return index.get(norm)
 
-    def resolve_entry(raw: str, *, refuse_ambiguous: bool = False) -> _Entry | None:
-        entry = resolve_entry_direct(raw, refuse_ambiguous=refuse_ambiguous)
+    def resolve_entry(raw: str) -> _Entry | None:
+        entry = resolve_entry_direct(raw)
         if entry is not None:
             return entry
         if lookup_key(raw) in override_norm or lookup_key(raw) in collision_norms:
             return None
         alias_target = title_alias_norm.get(lookup_key(raw))
         if alias_target:
-            return resolve_entry_direct(alias_target, refuse_ambiguous=refuse_ambiguous)
+            return resolve_entry_direct(alias_target)
         return None
 
     notion_orphans: list[str] = []
@@ -743,7 +741,7 @@ def _build_registry(
                 }
             )
             continue
-        entry = resolve_entry(title, refuse_ambiguous=True)
+        entry = resolve_entry(title)
         if entry is not None:
             if page_id:
                 page_id = _page_identity(page_id, strict=selected is not None)
@@ -788,7 +786,7 @@ def _build_registry(
             notion_orphans.append(title)
 
     for project_name, page_id in (scoring_pageids or {}).items():
-        entry = resolve_entry(project_name, refuse_ambiguous=True)
+        entry = resolve_entry(project_name)
         if entry is not None:
             page_id = _page_identity(page_id, strict=selected is not None)
             if page_owners.setdefault(
@@ -807,9 +805,10 @@ def _build_registry(
             if parent and parent in by_key:
                 by_key[parent].memory_meta.append(f"project_{slug}")
                 continue
-            if not parent:
-                memory_orphans.append({"slug": slug, "kind": "meta-epic-note"})
-                continue
+            memory_orphans.append(
+                {"slug": slug, "kind": "unmatched" if parent else "meta-epic-note"}
+            )
+            continue
         entry = resolve_entry(slug)
         if entry is not None:
             if entry.memory_slug is None:
