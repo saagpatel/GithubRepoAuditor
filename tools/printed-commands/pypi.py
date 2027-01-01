@@ -172,7 +172,7 @@ def wheel_commands(wheel: dict, name: str, version: str, extras: list[str] | Non
         agrees = agrees and (extras is None or own_extras == {normalize_name("pypi", e) for e in extras})
         stated = [full for full, _ in licenses if full]
         classified = [found for found in map(license_classifiers, (own, info)) if found]
-        if not agrees or len(set(stated)) > 1 or classified[1:] not in ([], classified[:1]) or (licenses[0][0] and not licenses[1][0] and licenses[1][1]):
+        if not agrees or len(set(stated)) > 1 or classified[1:] not in ([], classified[:1]) or (licenses[0][0] and not licenses[1][0] and licenses[1][1] and len(classified) < 2):  # PyPI once dropped the expression
             raise Odd(f"the METADATA in {wheel['filename']} does not agree with what PyPI says")
         # a compiled command has .exe at its end in a wheel for Windows, and is called without it
         ending = ".exe" if re.search(r"-win(?:32|_\w+)(?:\.win(?:32|_\w+))*\.whl$", wheel["filename"]) else ""
