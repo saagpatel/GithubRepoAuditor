@@ -421,3 +421,81 @@ def test_bad_title_skipped(select, tmp_path):
     data = reg.build_project_registry({}, notion_snapshot_path=path)
     assert data["entries"][0]["notion_local_title"] == "Widget"
     assert data["entries"][0]["notion_local_page_id"] is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_title_and_verified_id_stay_together(select, monkeypatch, reverse):
+    select(sample())
+    rows = [("Widget", PAGE), ("Previous", None)]
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: rows[::-1] if reverse else rows
+    )
+    entry = reg.build_project_registry({})["entries"][0]
+    assert (entry["notion_local_title"], entry["notion_local_page_id"]) == (
+        "Widget",
+        PAGE,
+    )
+
+
+def test_public_qualified_owner(monkeypatch):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    monkeypatch.setattr(
+        reg,
+        "_registry_policy",
+        lambda *args: ({"Widget": "a"}, [], {}, "v2", {}, {}, {}),
+    )
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("beta/widget", PAGE)]
+    )
+    data = reg.build_project_registry(
+        dict(projects=[project("a", "alpha/widget"), project("b", "beta/widget")])
+    )
+    assert [
+        x["canonical_key"] for x in data["entries"] if x["notion_local_page_id"]
+    ] == ["b"]
+    index = reg.build_index(data)
+    assert reg.resolve("beta/widget", index)["canonical_key"] == "b"
+    assert reg.resolve("widget", index)["canonical_key"] == "a"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_scoring_rows(select, monkeypatch, reverse):
+    from github_repo_auditor import notion_client
+
+    select(sample())
+    ids = [PAGE, OTHER]
+    if reverse:
+        ids.reverse()
+
+    def query(*args, body):
+        i = int("start_cursor" in body)
+        response = Mock(status_code=200)
+        response.json.return_value = {
+            "results": [
+                {
+                    "id": ids[i],
+                    "properties": {
+                        "Project Name": {"title": [{"plain_text": "Widget"}]}
+                    },
+                }
+            ],
+            "has_more": not i,
+            "next_cursor": "next",
+        }
+        return response
+
+    monkeypatch.setattr(notion_client, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(notion_client, "query_notion_collection", query)
+    monkeypatch.setattr(
+        publish,
+        "load_source_paths",
+        lambda *args: dict(
+            scoring_data_source_id="example",
+            bridge_db=None,
+            notion_snapshot=None,
+            memory_dir=None,
+        ),
+    )
+    with pytest.raises(IdentityError, match="Conflicting scoring"):
+        publish._build_project_registry_json(Mock(), include_notion=True)

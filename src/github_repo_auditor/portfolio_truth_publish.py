@@ -52,7 +52,7 @@ from github_repo_auditor.producer_preflight import (
     ProducerEvidence,
     verify_evidence_still_current,
 )
-from github_repo_auditor.private_identity import private_identity
+from github_repo_auditor.private_identity import IdentityError, private_identity
 from github_repo_auditor.project_registry import (
     _build_registry,
     load_source_paths,
@@ -329,6 +329,8 @@ def _build_project_registry_json(snapshot, *, include_notion: bool) -> str:
                 scoring_pageids = fetch_scoring_pageids(
                     str(sources["scoring_data_source_id"]), token
                 )
+        except IdentityError:
+            raise
         except Exception:
             scoring_pageids = {}
 

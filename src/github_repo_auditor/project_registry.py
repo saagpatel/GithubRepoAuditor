@@ -391,8 +391,6 @@ class _Entry:
         lifecycle_state: str | None,
         source: str,
         note: str | None,
-        *,
-        private=False,
     ):
         self.canonical_key = identity["project_key"]
         self.display_name = identity.get("display_name") or self.canonical_key
@@ -404,8 +402,8 @@ class _Entry:
         self.matchset = {
             f
             for f in (
-                _bare(self.display_name) if private else normalize(self.display_name),
-                _bare(self.canonical_key) if private else normalize(self.canonical_key),
+                _bare(self.display_name),
+                _bare(self.canonical_key),
                 normalize(_repo_base(self.repo_full_name)),
             )
             if f
@@ -583,7 +581,6 @@ def _build_registry(
             (p.get("declared") or {}).get("lifecycle_state"),
             "auditor",
             None,
-            private=selected is not None,
         )
         for p in snapshot.get("projects", [])
     ]
@@ -606,7 +603,6 @@ def _build_registry(
                 supp.get("lifecycle_state"),
                 "supplementary",
                 supp.get("note"),
-                private=selected is not None,
             )
         )
         existing_keys.add(supp["canonical_key"])
@@ -632,30 +628,27 @@ def _build_registry(
                 )
 
     def lookup_key(raw):
-        if selected is not None and is_qualified(raw):
+        if is_qualified(raw):
             return identity_key(raw)
         return normalize(raw)
 
-    if selected is not None:
-        for entry in entries:
-            for spelling in (
-                entry.canonical_key,
-                entry.repo_full_name,
-                entry._supp_key(),
-            ):
-                if is_qualified(spelling):
-                    qualified = identity_key(spelling)
-                    if index.setdefault(qualified, entry) is not entry:
-                        raise IdentityError(
-                            "Conflicting qualified registry identities."
-                        )
-        for raw, target in overrides.items():
-            if (
-                is_qualified(raw)
-                and identity_key(raw) in index
-                and index[identity_key(raw)].canonical_key != target
-            ):
-                raise IdentityError("Conflicting qualified registry override.")
+    for entry in entries:
+        for spelling in (
+            entry.canonical_key,
+            entry.repo_full_name,
+            entry._supp_key(),
+        ):
+            if is_qualified(spelling):
+                qualified = identity_key(spelling)
+                if index.setdefault(qualified, entry) is not entry:
+                    raise IdentityError("Conflicting qualified registry identities.")
+    for raw, target in overrides.items():
+        if (
+            is_qualified(raw)
+            and identity_key(raw) in index
+            and index[identity_key(raw)].canonical_key != target
+        ):
+            raise IdentityError("Conflicting qualified registry override.")
     override_norm = {}
     for raw, key in overrides.items():
         if override_norm.setdefault(lookup_key(raw), key) != key:
@@ -682,9 +675,7 @@ def _build_registry(
         if not norm:
             return None
         if norm in override_norm:
-            target = by_key.get(override_norm[norm])
-            if target is not None or selected is not None:
-                return target
+            return by_key.get(override_norm[norm])
         if (refuse_ambiguous or selected is not None) and norm in collision_norms:
             # An explicit operator override above still binds; only the implicit
             # index lookup is refused, so a collision stays resolvable by decision
@@ -696,9 +687,7 @@ def _build_registry(
         entry = resolve_entry_direct(raw, refuse_ambiguous=refuse_ambiguous)
         if entry is not None:
             return entry
-        if selected is not None and (
-            lookup_key(raw) in override_norm or lookup_key(raw) in collision_norms
-        ):
+        if lookup_key(raw) in override_norm or lookup_key(raw) in collision_norms:
             return None
         alias_target = title_alias_norm.get(lookup_key(raw))
         if alias_target:
@@ -724,7 +713,6 @@ def _build_registry(
             continue
         entry = resolve_entry(title, refuse_ambiguous=True)
         if entry is not None:
-            entry.notion_local_title = title
             if page_id:
                 if selected is not None:
                     try:
@@ -733,12 +721,18 @@ def _build_registry(
                         raise IdentityError(
                             "Invalid verified page identifier."
                         ) from None
-                    if (
-                        entry.notion_local_page_id not in (None, page_id)
-                        or page_owners.setdefault(page_id, entry) is not entry
-                    ):
-                        raise IdentityError("Conflicting verified page bindings.")
-                entry.notion_local_page_id = page_id
+                if (
+                    entry.notion_local_page_id not in (None, page_id)
+                    or page_owners.setdefault(page_id, entry) is not entry
+                ):
+                    raise IdentityError("Conflicting verified page bindings.")
+                if not entry.notion_local_page_id or title < entry.notion_local_title:
+                    entry.notion_local_title, entry.notion_local_page_id = (
+                        title,
+                        page_id,
+                    )
+            elif not entry.notion_local_page_id:
+                entry.notion_local_title = min(entry.notion_local_title or title, title)
             entry.add_alias(f"notion:{title}")
         elif form in collision_norms:
             notion_ambiguous.append(
@@ -767,10 +761,13 @@ def _build_registry(
         else:
             notion_orphans.append(title)
 
+    scoring_owners = {}
     for project_name, page_id in (scoring_pageids or {}).items():
-        entry = resolve_entry(project_name, refuse_ambiguous=selected is not None)
+        entry = resolve_entry(project_name, refuse_ambiguous=True)
         if entry is not None:
-            if selected is not None and entry.notion_scoring_page_id not in (
+            if scoring_owners.setdefault(
+                page_id, entry
+            ) is not entry or entry.notion_scoring_page_id not in (
                 None,
                 page_id,
             ):
@@ -952,7 +949,7 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
     """Read Project Name -> page_id from the Notion Project Portfolio DB.
 
     Uses the auditor's Notion client; paginates the data source. Returns an
-    empty dict on any failure so registry generation never hard-depends on it.
+    empty dict on transport failure. Conflicting identities abort publication.
     """
     from github_repo_auditor.notion_client import query_notion_collection
 
@@ -965,7 +962,7 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 body["start_cursor"] = cursor
             response = query_notion_collection(data_source_id, token, body=body)
             if response is None or response.status_code != 200:
-                break
+                return {}
             payload = response.json()
             for page in payload.get("results", []):
                 title_prop = page.get("properties", {}).get("Project Name", {})
@@ -974,12 +971,19 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
                 )
                 name = "".join(seg.get("plain_text", "") for seg in segments).strip()
                 if name and page.get("id"):
-                    result[name] = page["id"]
+                    page_id = page["id"]
+                    if (
+                        not isinstance(page_id, str)
+                        or result.setdefault(name, page_id) != page_id
+                    ):
+                        raise IdentityError("Conflicting scoring page IDs.")
             if not payload.get("has_more"):
                 break
             cursor = payload.get("next_cursor")
             if not cursor:
-                break
+                return {}
+    except IdentityError:
+        raise
     except Exception:
-        return result
+        return {}
     return result
