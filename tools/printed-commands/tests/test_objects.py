@@ -10,7 +10,7 @@ import unittest
 from support import ToolTestCase
 from objects import Finds, is_shell, read_tokens
 
-KINDS = {"json": "json", "toml": "toml", "js": "code"}
+KINDS = {"json": "json", "toml": "toml", "js": "code", "md": "any"}
 
 
 def read(path: str, text: str) -> Finds:
@@ -162,6 +162,31 @@ class ObjectTests(ToolTestCase):
         for template in ('`see ${true ? `, args: ["demo"], ` : ""}`', '`${ {a: "}"}.a }, args: ["demo"],`', '`\\`, args: ["demo"], \\${`', '`${/* } */ "`"}, args: ["demo"],`', "`${x // }\n}, args: ['demo'],`", "`${'`'}, args: ['demo'],`"):
             self.assertEqual(self.words("a.js", f'{{command:"uvx", args:["prod"], description:{template}}}'), [["uvx", "prod"]], template)
 
+    def test_regular_expressions(self):
+        for text, want in (
+            ('x = {command: "uvx", a: {re: /}/, args: ["foo"]}}', []), ('const g = /[^/*]+/;\nrun({command: "uvx", args: ["foo"]})', [["uvx", "foo"]]), ('run({command: "uvx", re: /[)]/, args: ["foo"]})', [["uvx", "foo"]]),
+            ("run({command: 'uvx', re: /[\"'`]/g, args: ['foo']})", [["uvx", "foo"]]), ('f(x => /`/, {command: "uvx", args: ["foo"]})', [["uvx", "foo"]]), ('run({command: "uvx", n: a / 2, m: b / 3, args: ["foo"]})', [["uvx", "foo"]]), ('{command:"uvx", d:`${/`}/.test(x)}, args: ["demo"],`, args:["foo"]}', [["uvx", "foo"]]),
+        ):
+            self.assertEqual(self.words("a.js", text), want, text)
+
+    def test_a_value_that_sets_another_name(self):
+        for text in (
+            'x = {command: "uvx", args: b += ["foo"]}', 'x = {command: "uvx", args: b ||= ["foo"]}', 'x = {command: "uvx", args: a => b = ["foo"]}', 'x = {command: "uvx", args: c ? a : b = ["foo"]}', 'f(() => command = "uvx", () => args = ["foo"])',
+            'x = {command: "uvx", args: ["foo"] as any in z}', 'x = {command: "uvx", args: ["foo"] instanceof Array}', 'x = {command: "uvx", args: ["foo",,"bar"]}', 'x = {command: "uvx", args: [,"bar"]}',
+        ):
+            self.assertEqual(self.words("a.js", text), [], text)
+        self.assertEqual(self.words("a.js", 'x = {command: "uvx", args: ["foo", "bar",]}'), [["uvx", "foo", "bar"]])
+
+    def test_source_code_in_a_page(self):
+        for text in (
+            """run(command="uvx", text=f"{a}, args=['demo'], {b}", args=["foo"])""", 'run(command="uvx", text=f"hi {name}!", args=["foo"])', '{command: "uvx", args: ["foo"], d: `a, args: ["demo"], b`}', '{"command": "uvx", "x": []// , "args": ["old"]\n, "args": ["foo"]}',
+            '{"command": "uvx", "args": ["foo"] /* ' + "x" * 3000 + ', "args": ["old"] */}',
+        ):
+            self.assertEqual(self.words("a.md", text), [["uvx", "foo"]], text[:90])
+
+    def test_a_long_template(self):
+        self.assertEqual(self.words("a.js", '{command: "uvx", args: ["foo"], d: `' + "x" * 30_000 + ', args: ["demo"], `}'), [["uvx", "foo"]])
+
     def test_a_list_in_a_list(self):
         for more, vague in (("[::-1]", True), (" + more", True), ("", False)):
             finds = read("a.js", f'commands = [["uvx", "foo"]{more}, ["npx", "x"]]')
@@ -188,6 +213,7 @@ class ObjectTests(ToolTestCase):
             ("a.toml", 'command = """uvx"""\nargs = ["""foo"""]', "foo"), ("a.toml", "command = 'uvx'\nargs = ['''foo''']", "foo"), ("a.toml", 'command = "uvx"\nargs = ["\\U00000041b"]', "Ab"),
             ("a.js", "x({command: 'uvx', args: ['say \\'hi\\', now']})", "say 'hi', now"),
             ("a.json", '{"command": "uvx", "args": ["\\ud83d\\ude00\\/"]}', "\U0001f600/"), ("a.js", 'x({command: "uvx", args: ["C:\\dir"]})', "C:\\dir"), ("a.js", 'x({command: "uvx", args: [`a\nb`]})', "a\nb"),
+            ("a.js", 'x({command: "uvx", args: ["@a\\/foo"]})', "@a/foo"),
         ):
             self.assertEqual(self.words(path, text), [["uvx", word]], text)
 
@@ -199,7 +225,7 @@ class ObjectTests(ToolTestCase):
     def test_the_time_grows_with_the_text(self):
         for path, text in (
             ("a.js", "x=[" + '{command:"uvx",args:["a"]},' * 20_000 + "]"), ("a.json", '{"command":"uvx",' + '"k":"v",' * 60_000 + '"args":["a"]}'), ("a.json", '{"command":"a","x":' * 20_000 + "1" + "}" * 20_000), ("a.js", '{command:"a",x:' * 2000 + '"' + '\\"' * 20_000),
-            ("a.js", "command /*" * 20_000), ("a.js", "command /* `\n" * 20_000), ("a.toml", '"""' * 20_001 + 'command="uvx"\n' * 3000), ("a.toml", "command = [\n" * 20_000), ("a.js", "command = `${" * 20_000), ("a.js", "`command" * 20_001), ("a.json", '{"command": [' * 20_000),
+            ("a.js", "command /*" * 20_000), ("a.js", "command /* `\n" * 20_000), ("a.toml", '"""' * 20_001 + 'command="uvx"\n' * 3000), ("a.toml", "command = [\n" * 20_000), ("a.js", "command = `${" * 20_000), ("a.js", "`command" * 20_001), ("a.js", "x = /[" * 30_000), ("a.js", "(/[/" * 30_000), ("a.md", "command " + "[command''" * 8000), ("a.md", "{a: `b " * 10_000), ("a.json", '{"command": [' * 20_000),
         ):
             start = time.process_time()
             self.words(path, text)

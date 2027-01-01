@@ -120,6 +120,7 @@ _SEP = r"(?P<sep>:=|[:=])"
 _TAG = r"(?P<tag>\{%[^%\n]*%\})"  # {% else %} of a template stands between two entries
 _OPENS = ("if", "ifchanged", "unless", "for", "case", "block", "macro", "with", "call", "filter")
 _TURNS = ("else", "elif", "elsif", "elseif", "when", "empty")
+_REGEX = r"(?:(?<=[(,=:\[!&|?;{])|(?<=[(,=:\[!&|?;{>] )|(?<=return ))/(?![/*])(?:[^\\/\n\[]|\\.|\[(?:[^\]\\\n]|\\.){0,200}+\]){1,500}+/[a-z]*"  # of JavaScript
 _TOKENS = {
     "json": (
         r"(?P<skip>\s+)", _TAG, rf"(?P<note>//[^\n]*|{_SLASH_NOTE})", rf"(?P<text>{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')",
@@ -131,13 +132,13 @@ _TOKENS = {
     ),
     "code": (
         r"(?P<skip>\s+|\\\r?\n)", rf"(?P<note>//[^\n]*|(?<![^\s,\[({{;])\#[^\n]*|{_SLASH_NOTE})",
-        rf"(?P<text>(?:\$?@|@?\$)?(?:{_LONG}|{_LONG_SINGLE}|{_WRAPS}))", r"(?P<template>`)",
+        rf"(?P<text>(?:\$?@|@?\$)?(?:{_LONG}|{_LONG_SINGLE}|{_WRAPS}))", r"(?P<template>`)", rf"(?P<regex>{_REGEX})",
         _MARK, _OTHER, _SEP, r"(?P<word>(?:[\w$.@~-]|/(?![/*]))+)",
     ),
     "any": (
         r"(?P<skip>[ \t\r]+)", _TAG, r"(?P<line>\n)", rf"(?P<end>{END.pattern})", r"(?P<head>(?<=\n\n)\#{1,6}[ \t][^\n]*)",
-        r"(?P<note>(?<![^\s,\[({])(?:\#|//)[^\n]*|/\*(?=[\s*\w])(?:[^*]|\*(?!/)){0,2000}+\*/)",
-        rf"(?P<text>(?<!\w)(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|'(?:''|[^'\\\n]|\\(?:(?!'\s*(?:[,\]}}\#\n]|$)).)?)*+'))", r"(?P<tick>`)",
+        r"(?P<note>(?<![^\s,\[({\])}\"'])(?:\#|//)[^\n]*|/\*(?=[\s*\w])(?:[^*]|\*(?!/)){0,20000}+\*/)",
+        rf"(?P<text>(?<!\w)(?:[rRbBuUfF]{{1,2}})?(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|(?<!')'(?:''|[^'\\\n]|\\(?:(?!'\s*(?:[,\]}}\#\n]|$)).)?)*+'))", r"(?P<tick>`)",
         _MARK, _OTHER, _SEP, r"(?P<word>[\w./@+~-]+)",
     ),
     "yaml": (
@@ -163,7 +164,10 @@ def _unescape(body: str, kind: str) -> str:
         if m.group(5) is not None:
             return "" if kind == "yaml" else m.group(5)[1:]
         letter = m.group(6)
-        return _LETTERS[letter] if letter in _LETTERS else _MORE_LETTERS.get(letter, m.group(0)) if kind in ("json", "yaml", "toml") else m.group(0)
+        if letter in _LETTERS:
+            return _LETTERS[letter]
+        more = _MORE_LETTERS if kind in ("json", "yaml", "toml") else {"/": "/", "v": "\v"} if kind == "code" else {}
+        return more.get(letter, m.group(0))
 
     if "\\" not in body:
         return body
@@ -197,12 +201,12 @@ def unquote(raw: str, kind: str = "json") -> Optional[str]:
 
 
 _IN_TEMPLATE = re.compile(r"\\[\s\S]|\$\{|`")
-_IN_FIELD = re.compile(rf"{_WRAPS}|//[^\n]*|{_SLASH_NOTE}|(?P<mark>[{{}}`])")
+_IN_FIELD = re.compile(rf"{_WRAPS}|{_REGEX}|//[^\n]*|{_SLASH_NOTE}|(?P<mark>[{{}}`])")
 
 
 def _template_end(text: str, start: int) -> int:
     """Where the JavaScript text `...${x ? `a` : "b"}...` at `start` ends: a field may hold texts of the same kind."""
-    marks, pos, limit = ["`"], start + 1, start + 20_000
+    marks, pos, limit = ["`"], start + 1, len(text)
     while marks:
         m = (_IN_TEMPLATE if marks[-1] == "`" else _IN_FIELD).search(text, pos, limit)
         if m is None:
@@ -225,8 +229,8 @@ def _pieces(text: str, kind: str, start: int) -> Iterator[Tuple[str, int, str]]:
     failed = 0  # a file full of marks that nothing closes is not searched again and again
     while True:
         for m in _TOKEN[kind].finditer(text, start):
-            end = _template_end(text, m.start()) if m.lastgroup == "template" and failed < 50 else -1
-            failed += m.lastgroup == "template" and end < 0
+            end = _template_end(text, m.start()) if m.lastgroup == "template" and failed < 1_000_000 else -1
+            failed += len(text) - m.start() if m.lastgroup == "template" and end < 0 else 0
             if end >= 0:
                 yield "text", m.start(), text[m.start() : end]
                 start = end
@@ -259,7 +263,7 @@ def _tokens(text: str, kind: str, finds: Finds, depth: int, start: int = 0) -> I
         elif group in ("mark", "sep"):
             yield Token(raw, pos, raw)
         else:
-            yield Token("other" if group == "odd" else group, pos, raw.strip() if group == "word" else raw)
+            yield Token("other" if group in ("odd", "regex") else group, pos, raw.strip() if group == "word" else raw)
 
 
 def _matched(found: Sequence[Token]) -> Set[int]:
@@ -329,7 +333,7 @@ def _worlds(group: _Group) -> List[Dict[str, Tuple[int, Value]]]:
 
 def _carries_on(part) -> bool:
     """Whether this changes the value before it: [1:], .concat(more), + more. The next statement does not."""
-    return isinstance(part, _Group) or part.kind == "other" or part.value[:1] in (".", "-", "/") or part.value in ("if", "or", "and", "in", "is")
+    return isinstance(part, _Group) or part.kind == "other" or part.value[:1] in (".", "-", "/") or part.value in ("if", "or", "and", "in", "is", "instanceof")
 
 
 def _path(parts: Sequence[Token]) -> Tuple[str, ...]:
@@ -356,7 +360,7 @@ def _typed(parts: list) -> bool:
         if isinstance(part, Token):
             if part.kind == "other" and (part.value not in ("|", "&", "<", ">") or (before and before.value == part.value and before.pos + 1 == part.pos)):
                 return False  # an operator: + or ||
-            if part.kind in _SEPARATORS or (part.kind == "word" and part.value[0] in "-/"):
+            if part.kind in _SEPARATORS or (part.kind == "word" and (part.value[0] in "-/" or part.value in ("in", "instanceof"))):
                 return False
         before = part if isinstance(part, Token) else None
     return True
@@ -419,6 +423,8 @@ class _Reader:
             if len(kinds) - at > 1:
                 parts[at:] = [Token("word", parts[at].pos, " ".join(part.value for part in parts[at:]))]
         if not parts:
+            if by == "," and group.mark == "[" and self.kind == "code":
+                group.items.append(None)  # a hole: ["a", , "b"]
             return
         kinds = _kinds(parts)
         at = next((i for i, kind in enumerate(kinds) if kind in _SEPARATORS), -1) if group.mark != "[" else -1
@@ -443,11 +449,13 @@ class _Reader:
             return
         if mark == ":" and at > 1 and [part.value for part in parts[: at - 1] if isinstance(part, Token)] != ["-"]:
             return  # `a ? args : b` and the like
+        if mark == "=" and any(isinstance(part, Token) and part.value == "=>" for part in parts[:at]):
+            return  # () => command = ...
         if self.kind == "code" and group.mark != "(" and (mark != ":" or group.mark != "{"):
             if at + 2 < len(parts) and isinstance(parts[at + 1], _Group) and _carries_on(parts[at + 2]):
                 self.finds.used.add(parts[at + 1].pos)  # const command = ["a", "b"][0]
             return  # outside of objects and calls it is not clear what belongs together
-        if mark == ":" and self.kind != "json" and "=" in kinds[at:]:  # name: type = value
+        if mark == ":" and self.kind != "json" and "=" in kinds[at:] and (group.mark != "{" or kinds[at + 1 : kinds.index("=", at)] == ["word"]):  # name: type = value
             at, mark = kinds.index("=", at), "="
         if self.kind == "any" and not group.mark and mark == ":" and by != "," and not found:
             return  # a line of YAML, which lists.py reads
@@ -500,6 +508,18 @@ def _goes_on(token: Token, mark: str, kind: str) -> bool:
     return token.kind in ("other", ",", *_SEPARATORS) or (token.kind in ("[", "(") and mark != "")
 
 
+def _tick_end(found: Sequence[Token], start: int) -> int:
+    """Where the text between two backticks ends, or 0 when it has no end, or brackets that belong to what is around it."""
+    depth = 0
+    for token in found[start + 1 : start + 2000]:
+        if token.kind == "tick":
+            return 0 if depth else token.pos + 1
+        depth += (token.kind in ("[", "{", "(")) - (token.kind in ("]", "}", ")"))
+        if depth < 0 or token.kind == "end":
+            return 0
+    return 0
+
+
 def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tuple[int, int]]:
     """Read a whole text. Gives the range of each outermost object, for whoever reads the lines around them."""
     found = list(_tokens(text, kind, finds, depth))
@@ -545,6 +565,9 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tupl
         elif token.kind == "tick" and not top.mark:
             reader.finish()
             in_line = True
+        elif token.kind == "tick" and top.mark != "(" and (end := _tick_end(found, i)):  # a text of JavaScript; in a sentence code stands in (...)
+            top.parts.append(Token("other", token.pos, "`"))
+            skip = end
         elif token.kind in ("[", "{", "(") and token.pos in good:
             reader.groups.append(_Group(token.kind, token.pos))
         elif token.kind in ("]", "}", ")") and token.pos in good and top.mark:

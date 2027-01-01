@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import List, Optional, Sequence, Tuple
 
+_ANGLE = re.compile(r"<[^<>\s]+>")
 _OPEN_PLACEHOLDER = re.compile(r"^<[^<>\s]+>$")
 _PLACEHOLDER_AT = re.compile(r"<[^<>\s/][^<>\s]*>")  # <PATH>, not a closing tag
 
@@ -48,7 +49,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
             or s.startswith(("...", "…", "\\u", "*/"), i)  # an ellipsis, or an escaped non-ASCII mark in source
             or (not c.isascii() and not c.isalnum())
             or (c.isdigit() and s[i + 1 : i + 2] == ">")
-            or (c == "<" and not re.match(r"<[^<>\s]+>", s[i:]))
+            or (c == "<" and not _ANGLE.match(s, i))
         ):
             break
         buf: List[str] = []
@@ -76,7 +77,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 break
             if ch in "\"'`":
                 nxt = s[j + 1 : j + 2]
-                opener = j == i or s[j - 1] == "="
+                opener = j == i or s[j - 1] in "=:"
                 if opener and nxt in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n"):
                     # "," is an argument when every quote before it is closed; otherwise this one closes the text around the command
                     close = s.find(ch, j + 1, j + 4000)
@@ -112,6 +113,10 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                     stop_after = True
                     break
                 depth -= 1
+            elif ch == "\\" and s[j + 1 : j + 2] == "\\" and s[j + 2 : j + 3] in ("", " ", "\t"):
+                buf.append(ch)
+                j += 2
+                continue
             elif ch == "\\" and j + 1 < n and s[j + 1] in " <>&|;()#$*!":  # escaped, so it is a letter like any other
                 buf.append(s[j + 1])
                 j += 2

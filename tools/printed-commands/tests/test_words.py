@@ -14,6 +14,8 @@ class WordTests(ToolTestCase):
         self.assertEqual(tokenize("pip install foo  # why")[0], ["pip", "install", "foo"])
         self.assertEqual(tokenize("run pip install foo, then rest")[0][-1], "foo")
         self.assertEqual(tokenize('x "two words" y')[0], ["x", "two words", "y"])
+        self.assertEqual(tokenize('uvx foo KEY:"a b" --flag')[0], ["uvx", "foo", "KEY:a b", "--flag"])
+        self.assertEqual(tokenize("uvx foo \\\\ b")[0], ["uvx", "foo", "\\", "b"])
 
     def test_placeholders(self):
         for word in ("$CFG", "<PATH>", "${HOME}", "REPORT", "{{x}}", "..."):
