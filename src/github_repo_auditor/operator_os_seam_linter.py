@@ -952,10 +952,14 @@ def _resolver(truth, selected):
     registered = result.copy()
     for alias, canonical in selected["aliases"].items():
         form = _identity_norm(alias, qualified=True)
+        target = identity_key(canonical)
         if (form in owners and not owners[form]) or (
-            form in titles and form not in owners
+            target in owners and not owners[target]
         ):
             continue
+        # A former supplementary key may now refer to a promoted checkout.
+        # Compare the immutable registry owners, never the order of aliases.
+        canonical = registered.get(target, canonical)
         if is_qualified(form) and form in registered:
             if identity_key(registered[form]) != identity_key(canonical):
                 result.pop(form, None)

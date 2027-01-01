@@ -375,3 +375,32 @@ def test_invalid_policy_refreshes_worklist(
         "0" * 64,
     ):
         assert secret not in text
+
+
+@pytest.mark.parametrize("promoted", [False, True])
+def test_migration_keeps_same_owner(select, monkeypatch, promoted):
+    d = inputs()
+    d["aliases"] = {"sample/widget": "supp:widget", "prior": "supp:widget"}
+    select(d)
+    truth = dict(projects=[project("new", "sample/widget")] if promoted else [])
+    resolver = lint._build_identity_resolver(truth)
+    for name in ("sample/widget", "prior", "supp:widget"):
+        assert resolver[name] == "sample/widget"
+    assert not findings(truth, monkeypatch, "sample/widget", "prior")
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_explicit_bridge_alias_preserved(select, monkeypatch, ambiguous):
+    d = sample()
+    d["registry"].update(
+        supplementary=[],
+        notion_title_aliases={"Previous": "Widget" if ambiguous else "Missing"},
+    )
+    d["aliases"] = {"Previous": "alpha/widget"}
+    select(d)
+    truth = dict(projects=[project("a", "alpha/widget"), project("b", "beta/widget")])
+    assert lint._build_identity_resolver(truth)["previous"] == "alpha/widget"
+    assert not findings(truth, monkeypatch, "Previous")
+    d["registry"]["overrides"]["Previous"] = "retired"
+    select(d)
+    assert findings(truth, monkeypatch, "Previous")
