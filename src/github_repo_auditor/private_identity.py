@@ -150,7 +150,7 @@ def _validate(data: dict) -> None:
         _require(name in projects and projects[name] == page)
     _strings(data["aliases"], normalize)
     for target in data["aliases"].values():
-        if target.startswith("supp:"):
+        if has_supp_prefix(target):
             _require(_text(target[5:]))
         else:
             parts = target.split("/")
@@ -215,9 +215,9 @@ def _validate(data: dict) -> None:
         names.add(name)
         key = row["canonical_key"]
         effective = row["repo_full_name"] or (
-            key if key.startswith("supp:") else "supp:" + key
+            key if has_supp_prefix(key) else "supp:" + key
         )
-        if key.startswith("supp:"):
+        if has_supp_prefix(key):
             _require(_text(key[5:]))
         _require(effective.casefold() not in identities)
         identities.add(effective.casefold())
@@ -230,6 +230,11 @@ def _validate(data: dict) -> None:
         forms.update(current)
         _require(key not in seen)
         seen.add(key)
+
+
+def has_supp_prefix(value: str) -> bool:
+    prefix = value.strip()[:5]
+    return prefix.isascii() and prefix.lower() == "supp:"
 
 
 def _read_pinned(path: Path) -> bytes:

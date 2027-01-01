@@ -26,7 +26,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from github_repo_auditor.private_identity import IdentityError, private_identity
+from github_repo_auditor.private_identity import (
+    IdentityError,
+    has_supp_prefix,
+    private_identity,
+)
 
 # 1.1 dropped `unmatched.notion_pageid_map` and `warnings.notion_page_id_conflicts`
 # when the static page-id map stopped feeding the registry. A reader gating on
@@ -194,8 +198,8 @@ def supp_key_for(project_key: str | None) -> str | None:
     """
     if not project_key:
         return None
-    if project_key.startswith("supp:"):
-        return project_key
+    if has_supp_prefix(project_key):
+        return "supp:" + project_key.strip()[5:]
     return f"supp:{project_key}"
 
 
@@ -966,6 +970,7 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
 
     result: dict[str, str] = {}
     cursor: str | None = None
+    seen_cursors = set()
     try:
         while True:
             body = {"page_size": 100}
@@ -991,8 +996,13 @@ def fetch_scoring_pageids(data_source_id: str, token: str) -> dict[str, str]:
             if not payload.get("has_more"):
                 break
             cursor = payload.get("next_cursor")
-            if not cursor:
+            if (
+                not isinstance(cursor, str)
+                or not cursor.strip()
+                or cursor in seen_cursors
+            ):
                 return {}
+            seen_cursors.add(cursor)
     except IdentityError:
         raise
     except Exception:

@@ -595,3 +595,62 @@ def test_shared_page_ownership(select, monkeypatch, private):
         page,
         OTHER,
     )
+
+
+@pytest.mark.parametrize("checkout", ["widget", "supp:supp:widget"])
+def test_mixed_supplementary_prefix(select, monkeypatch, checkout):
+    d = sample()
+    d["registry"]["supplementary"][0].update(canonical_key="SUPP:widget")
+    d["registry"]["overrides"] = {"renamed": "SUPP:widget"}
+    select(d)
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("SuPp:Widget", PAGE)]
+    )
+    data = reg.build_project_registry(dict(projects=[project(checkout, None, "Other")]))
+    owner = next(e for e in data["entries"] if e["notion_local_page_id"] == PAGE)
+    assert owner["supp_key"] == "supp:widget"
+    assert owner["canonical_key"] == (
+        "widget" if checkout == "widget" else "SUPP:widget"
+    )
+    index = reg.build_index(json.loads(json.dumps(data)))
+    assert reg.resolve("supp:widget", index)["canonical_key"] == owner["canonical_key"]
+    if checkout != "widget":
+        assert reg.resolve(checkout, index)["canonical_key"] == checkout
+
+
+def test_mixed_prefix_validation(select):
+    d = sample()
+    d["registry"]["supplementary"][0].update(canonical_key="SUPP:")
+    select(d)
+    with pytest.raises(IdentityError):
+        reg.build_project_registry({})
+
+
+@pytest.mark.parametrize("failure", ["http", "exception", "no_cursor", "repeat"])
+def test_incomplete_scoring_collection(monkeypatch, failure):
+    from github_repo_auditor import notion_client
+
+    def query(*args, body):
+        if "start_cursor" in body and (failure != "repeat" or spy.call_count > 2):
+            if failure == "exception":
+                raise OSError("fixture")
+            return Mock(status_code=503)
+        response = Mock(status_code=200)
+        response.json.return_value = {
+            "results": [
+                {
+                    "id": PAGE,
+                    "properties": {
+                        "Project Name": {"title": [{"plain_text": "Widget"}]}
+                    },
+                }
+            ],
+            "has_more": True,
+            "next_cursor": None if failure == "no_cursor" else "next",
+        }
+        return response
+
+    spy = Mock(side_effect=query)
+    monkeypatch.setattr(notion_client, "query_notion_collection", spy)
+    assert reg.fetch_scoring_pageids("fixture", "fixture") == {}
+    assert spy.call_count == (1 if failure == "no_cursor" else 2)
