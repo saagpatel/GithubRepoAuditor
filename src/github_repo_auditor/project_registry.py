@@ -461,24 +461,27 @@ class _Entry:
         return out
 
 
+def is_qualified(name: str | None) -> bool:
+    return bool(name and ("/" in name or name.casefold().startswith("supp:")))
+
+
 def _bind_supplements(entries, supplementary, *tables):
     """Coalesce only an exact checkout. Never give its key to another remote."""
     by_key = {}
-    by_remote = {}
+    by_identity = {}
     for entry in entries:
         if entry.canonical_key in by_key:
             raise IdentityError("Duplicate registry key.")
         by_key[entry.canonical_key] = entry
-        if entry.repo_full_name:
-            remote = entry.repo_full_name.casefold()
-            if remote in by_remote:
-                raise IdentityError("Duplicate registry remote.")
-            by_remote[remote] = entry
+        identity = (entry.repo_full_name or entry._supp_key()).casefold()
+        if identity in by_identity:
+            raise IdentityError("Duplicate registry identity.")
+        by_identity[identity] = entry
     remaining = []
     for row in supplementary:
         key = row["canonical_key"]
         remote = (row["repo_full_name"] or "").casefold()
-        match = by_remote.get(remote) if remote else by_key.get(key)
+        match = by_identity.get(remote or supp_key_for(key).casefold())
         if key in by_key and (
             by_key[key] is not match or (not remote and match.repo_full_name)
         ):
@@ -597,7 +600,7 @@ def _build_registry(
                 )
 
     def lookup_key(raw):
-        if selected is not None and "/" in raw:
+        if selected is not None and is_qualified(raw):
             return raw.casefold()
         return normalize(raw)
 
@@ -608,7 +611,7 @@ def _build_registry(
                 entry.repo_full_name,
                 entry._supp_key(),
             ):
-                if spelling and "/" in spelling:
+                if is_qualified(spelling):
                     qualified = spelling.casefold()
                     if index.setdefault(qualified, entry) is not entry:
                         raise IdentityError(
@@ -616,7 +619,7 @@ def _build_registry(
                         )
         for raw, target in overrides.items():
             if (
-                "/" in raw
+                is_qualified(raw)
                 and raw.casefold() in index
                 and index[raw.casefold()].canonical_key != target
             ):
@@ -645,7 +648,7 @@ def _build_registry(
             target = by_key.get(override_norm[norm])
             if target is not None or selected is not None:
                 return target
-        if refuse_ambiguous and norm in collision_norms:
+        if (refuse_ambiguous or selected is not None) and norm in collision_norms:
             # An explicit operator override above still binds; only the implicit
             # index lookup is refused, so a collision stays resolvable by decision
             # rather than by entry order.
@@ -811,7 +814,7 @@ def build_index(registry: dict) -> dict:
     qualified = {}
 
     def exact(name, entry):
-        if name and "/" in name:
+        if is_qualified(name):
             key = name.casefold()
             if qualified.setdefault(key, entry) is not entry:
                 qualified[key] = None
@@ -824,13 +827,9 @@ def build_index(registry: dict) -> dict:
         forms = {normalize(entry["display_name"]), normalize(entry["canonical_key"])}
         if entry.get("repo_full_name"):
             forms.add(normalize(_repo_base(entry["repo_full_name"])))
-        if "/" in (entry.get("canonical_key") or ""):
-            forms.add(normalize(entry["canonical_key"]))
         for alias in entry.get("aliases", []):
             spelling = _strip_alias_prefix(alias)
-            if "/" in spelling:
-                exact(spelling, entry)
-            else:
+            if not is_qualified(spelling):
                 forms.add(normalize(spelling))
         for form in forms:
             if form:
@@ -841,7 +840,7 @@ def build_index(registry: dict) -> dict:
     override_norm = {
         normalize(raw): key
         for raw, key in registry.get("resolution_overrides", {}).items()
-        if "/" not in raw
+        if not is_qualified(raw)
     }
     by_key = {e["canonical_key"]: e for e in registry["entries"]}
     for raw, key in registry.get("resolution_overrides", {}).items():
@@ -851,7 +850,7 @@ def build_index(registry: dict) -> dict:
     ):
         entry = by_key.get(target)
         if entry is None:
-            if "/" in target:
+            if is_qualified(target):
                 entry = qualified.get(target.casefold())
             else:
                 form = normalize(target)
@@ -861,7 +860,7 @@ def build_index(registry: dict) -> dict:
                     else norm2entry.get(form)
                 )
         if entry is not None:
-            if "/" in raw:
+            if is_qualified(raw):
                 if raw.casefold() not in qualified:
                     exact(raw, entry)
             elif normalize(raw) not in ambiguous:
@@ -876,7 +875,7 @@ def build_index(registry: dict) -> dict:
 
 def resolve(name: str, index: dict) -> dict | None:
     """Map a free-form project name to its canonical entry, or None."""
-    if name and "/" in name:
+    if is_qualified(name):
         entry = index["qualified"].get(name.casefold())
         if entry is None:
             return None

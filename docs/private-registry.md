@@ -7,3 +7,5 @@ The registry renderer selects once before registry enrichment. The optional iden
 Registry output may contain private names, overrides, notes and projection rules. Keep it local. Identity diagnostics suppress raw details when the private policy is in use. Rebuilt indexes preserve qualified names and decline ambiguous bare lookups unless explicitly bound. The registry schema remains 1.1.
 
 This does not select a campaign, certify completeness, alter portfolio discovery or enable event exports or writeback. Keep the settings absent from scheduled jobs until every consumer has been validated together.
+
+Qualified repository names and supp: keys use exact case-insensitive lookup. A flattened spelling of a supplementary key does not establish ownership. Use a full identity or an explicit binding when several projects share a short name.

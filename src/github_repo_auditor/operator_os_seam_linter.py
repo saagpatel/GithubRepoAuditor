@@ -32,6 +32,7 @@ from github_repo_auditor.project_registry import (
     IDENTITY_ALIAS_MAP,
     IDENTITY_ALIAS_MAP_DEPRECATES_AFTER,
     _registry_policy,
+    is_qualified,
     normalize,
     supp_key_for,
 )
@@ -862,12 +863,17 @@ def _resolver(truth, selected):
         if not form:
             return
         previous = resolver.setdefault(form, canonical)
-        if "/" in form and previous.casefold() != canonical.casefold():
+        if (
+            selected
+            and (is_qualified(form) or form not in explicit)
+            and previous.casefold() != canonical.casefold()
+        ):
             resolver[form] = ""
 
     by_key = {}
-    seen_remotes = set()
+    seen_identities = set()
     aliases = selected["aliases"] if selected else IDENTITY_ALIAS_MAP
+    explicit = {_identity_norm(name, qualified=True) for name in aliases}
     for alias, canonical in aliases.items():
         add(alias, canonical)
     for project in truth.get("projects", []):
@@ -879,11 +885,15 @@ def _resolver(truth, selected):
         canonical = identity.get("repo_full_name")
         key = identity.get("project_key")
         if selected and isinstance(key, str):
-            if key in by_key or (canonical and canonical.casefold() in seen_remotes):
+            effective = canonical or supp_key_for(key)
+            if (
+                not effective
+                or key in by_key
+                or effective.casefold() in seen_identities
+            ):
                 raise IdentityError("Duplicate private registry identity.")
-            if canonical:
-                seen_remotes.add(canonical.casefold())
-            by_key[key] = canonical or supp_key_for(key)
+            seen_identities.add(effective.casefold())
+            by_key[key] = effective
         if isinstance(canonical, str) and "/" in canonical:
             if selected and "/" in str(identity.get("project_key")):
                 add(identity.get("project_key"), canonical)
@@ -930,13 +940,13 @@ def _resolver(truth, selected):
     if selected:
         # Census aliases already name their emitted identity. Registry overrides
         # name project keys and must never fall back to a matching display name.
-        explicit = {_identity_norm(name, qualified=True) for name in aliases}
         for raw, key in selected["registry"]["overrides"].items():
             form = _identity_norm(raw, qualified=True)
-            if "/" in form:
+            if is_qualified(form):
                 add(raw, by_key.get(key))
             elif form not in explicit:
                 resolver[form] = by_key.get(key) or ""
+                explicit.add(form)
     # Notion title aliases (e.g. "OrbitForge (staging)" -> OrbitForge): resolve
     # the alias target to its canonical, then map the drifted title onto it so
     # the identity check honors the projection policy the registry already uses.
@@ -1119,7 +1129,7 @@ def _identity_norm(value: object, *, qualified=False) -> str:
         return ""
     return (
         str(value).casefold()
-        if qualified and "/" in str(value)
+        if qualified and is_qualified(str(value))
         else normalize(str(value))
     )
 

@@ -182,3 +182,57 @@ def test_conflicting_remote(select):
         lint._build_identity_resolver(
             dict(projects=[project("supp:widget", "another/widget")])
         )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_implicit_collision_is_unresolved(select, reverse):
+    d = sample()
+    d["registry"]["supplementary"] = []
+    select(d)
+    rows = [project("a", "alpha/widget"), project("b", "beta/widget")]
+    truth = dict(projects=rows[::-1] if reverse else rows)
+    resolver = lint._build_identity_resolver(truth)
+    assert "widget" not in resolver and "previous" not in resolver
+    d["registry"]["overrides"]["widget"] = "b"
+    select(d)
+    resolver = lint._build_identity_resolver(truth)
+    assert resolver["widget"] == resolver["previous"] == "beta/widget"
+
+
+def test_effective_supplement(select, monkeypatch):
+    select(sample())
+    truth = dict(
+        projects=[
+            project("widget", None),
+            project("other", "sample/other", "SuppWidget"),
+        ]
+    )
+    monkeypatch.setattr(
+        reg, "_read_notion_projects", lambda *a, **kw: [("supp:widget", PAGE)]
+    )
+    data = reg.build_project_registry(truth)
+    assert data["entry_count"] == 2
+    assert [
+        x["notion_local_page_id"]
+        for x in data["entries"]
+        if x["canonical_key"] == "widget"
+    ] == [PAGE]
+    rebuilt = reg.build_index(json.loads(json.dumps(data)))
+    assert reg.resolve("supp:widget", rebuilt)["canonical_key"] == "widget"
+    assert lint._build_identity_resolver(truth)["supp:widget"] == "supp:widget"
+    truth["projects"].append(project("supp:widget", None))
+    for check in (reg.build_project_registry, lint._build_identity_resolver):
+        with pytest.raises(IdentityError):
+            check(truth)
+
+
+def test_observed_alias_cannot_establish_ownership(monkeypatch):
+    monkeypatch.delenv("GHRA_IDENTITY_FILE", raising=False)
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    monkeypatch.setattr(reg, "_read_bridge_names", lambda *_: ["unknown/widget"])
+    data = reg.build_project_registry(
+        dict(projects=[project("local", "sample/widget")])
+    )
+    index = reg.build_index(json.loads(json.dumps(data)))
+    assert reg.resolve("unknown/widget", index) is None
+    assert reg.resolve("sample/widget", index)["canonical_key"] == "local"
