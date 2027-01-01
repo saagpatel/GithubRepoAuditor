@@ -189,6 +189,7 @@ class ExportSelection:
     bindings: tuple[tuple[str, str], ...]
 
     campaign: bool
+    owner: str
 
     def campaign_state(self, actions: list[dict], previous_state: dict | None) -> dict:
         """Only repository actions can participate in stale-action closure."""
@@ -206,6 +207,33 @@ class ExportSelection:
                 and not old.get("external_refs")
             ):
                 continue
+            if (
+                len(snapshots) == 1
+                and not old.get("repo_full_name")
+                and not old.get("external_refs")
+            ):
+                target, snapshot = next(iter(snapshots.items()))
+                reasons = {
+                    "notion-actions": ("no token", "no config"),
+                    "notion-action": ("no action collection config",),
+                }
+                if key == f"unattributed::{target}:unknown" and any(
+                    snapshot
+                    == {
+                        "status": "skipped",
+                        "external_key": "",
+                        "before": {},
+                        "after": {},
+                        "expected": {},
+                        "details": {
+                            "target": target,
+                            "status": "skipped",
+                            "reason": reason,
+                        },
+                    }
+                    for reason in reasons.get(target, ())
+                ):
+                    continue
             history[key] = old
         if (
             not self.campaign
@@ -262,6 +290,7 @@ def select_export(
             if name.casefold() in pages
         ),
         campaign,
+        private["owner"].casefold(),
     )
 
 

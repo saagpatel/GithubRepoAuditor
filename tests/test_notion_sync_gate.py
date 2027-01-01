@@ -104,6 +104,8 @@ def test_sync_gate_preserves_local_reports(
         governance_view="all",
         watch=expected == "watch",
     )
+    if expected.startswith("private"):
+        args.username = report.username = "user"
     if expected in ("targeted", "unchanged", "private_target", "private_unchanged"):
         report.baseline_context = run_audit.build_baseline_context_from_args(
             args, scoring_profile="default", portfolio_baseline_size=1

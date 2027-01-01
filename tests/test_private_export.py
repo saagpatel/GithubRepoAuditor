@@ -223,7 +223,12 @@ def test_combined_apply_checks_history_before_github(private, monkeypatch, tmp_p
     notion.assert_not_called()
 
 
-def test_campaign_summary_round_trip(private, tmp_path, monkeypatch, sample_metadata):
+@pytest.mark.parametrize(
+    "skip", [None, "no token", "no config", "no action collection config"]
+)
+def test_campaign_summary_round_trip(
+    private, tmp_path, monkeypatch, sample_metadata, skip
+):
     from github_repo_auditor import warehouse
     from github_repo_auditor.models import AuditReport, RepoAudit
 
@@ -260,16 +265,96 @@ def test_campaign_summary_round_trip(private, tmp_path, monkeypatch, sample_meta
         1,
     )
     report.campaign_summary = {"campaign_type": "audit"}
-    report.writeback_results = {"results": results}
+    initial = results
+    if skip:
+        with monkeypatch.context() as patch:
+            if skip == "no token":
+                patch.setattr(notion_sync, "get_notion_token", lambda: "")
+            else:
+                patch.setattr(
+                    notion_sync,
+                    "_load_notion_config",
+                    lambda _: {} if skip == "no config" else {"notion_version": "test"},
+                )
+            initial, _, _ = notion_sync.sync_campaign_actions(
+                [], {}, apply=True, selection=selection
+            )
+            assert initial[0]["reason"] == skip
+    report.writeback_results = {"results": initial}
     warehouse.write_warehouse_snapshot(report, tmp_path)
     state = warehouse.load_latest_campaign_state(tmp_path, "audit")
-    assert len(state["actions"]) == 1
+    assert len(state["actions"]) == len(initial)
     again, _, _ = notion_sync.sync_campaign_actions(
         [], {}, apply=True, selection=selection, previous_state=state
     )
     assert again == results
     assert request.call_count == 2
     old = next(iter(state["actions"].values()))
-    old["snapshots"]["notion-action"] = {}
+    old["snapshots"]["unexpected"] = {}
     with pytest.raises(private_identity.IdentityError):
         selection.campaign_state([], state)
+
+
+def test_targeted_foreign_owner(private, monkeypatch, tmp_path):
+    write = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(run_audit, "_apply_ops_writeback", write)
+    args = SimpleNamespace(
+        username="other", notion=True, campaign=False, notion_sync=True
+    )
+    report = SimpleNamespace(
+        username="other",
+        errors=[],
+        to_dict=lambda: {
+            "audits": [{"metadata": {"name": "Other", "full_name": "other/Other"}}]
+        },
+    )
+    with pytest.raises(private_identity.IdentityError, match="owner"):
+        run_audit._write_report_outputs(
+            report,
+            args,
+            tmp_path,
+            expected_repositories=frozenset({"other/Other"}),
+            targeted_export=True,
+        )
+    write.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [
+        [],
+        [PAGE, PAGE],
+        ["bad"],
+        ["22222222-2222-4222-8222-222222222222"],
+        [PAGE.replace("-", "")],
+    ],
+)
+def test_existing_destination(private, monkeypatch, tmp_path, ids):
+    selection = notion_export.select_export([ROW], SCOPE, targeted=True, campaign=False)
+    batch = notion_export.export_notion_events(
+        {"audits": [ROW]}, tmp_path, selection=selection
+    )
+    event = json.loads(batch["event_payload"])["events"][0]
+    props = {
+        "Event Key": {"rich_text": [{"plain_text": event["eventKey"]}]},
+        "Local Project": {"relation": [{"id": i} for i in ids]},
+    }
+    request = Mock(
+        return_value=Mock(
+            status_code=200,
+            json=lambda: {"results": [{"properties": props}], "has_more": False},
+        )
+    )
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync, "_load_notion_config", lambda _: {"events_database_id": "db"}
+    )
+    monkeypatch.setattr(notion_sync, "_notion_request", request)
+    result = notion_sync.sync_notion_events(
+        batch["events_path"], selection=selection, event_payload=batch["event_payload"]
+    )
+    valid = ids == [PAGE.replace("-", "")]
+    assert result["errors"] == int(not valid)
+    assert result["deduped"] == int(valid)
+    assert request.call_count == 1

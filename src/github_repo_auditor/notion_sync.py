@@ -10,6 +10,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from uuid import UUID
 from urllib.parse import urlencode
 
 from github_repo_auditor.notion_client import (
@@ -70,11 +71,13 @@ def _query_existing_event_keys(
     events_db_id: str,
     token: str,
     version: str,
+    destinations: dict[str, str] | None = None,
 ) -> set[str]:
     """Query every existing audit event key or fail closed."""
     keys: set[str] = set()
     start_cursor = None
 
+    seen: set[str] = set()
     while True:
         body: dict = {
             "filter": {
@@ -101,22 +104,45 @@ def _query_existing_event_keys(
             raise RuntimeError(
                 "existing-event enumeration returned invalid JSON"
             ) from exc
-        if not isinstance(data, dict) or not isinstance(data.get("results", []), list):
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise RuntimeError("existing-event enumeration returned an invalid page")
         for page in data.get("results", []):
             props = page.get("properties", {})
             ek = props.get("Event Key", {})
             rt = ek.get("rich_text", [])
             if rt:
-                keys.add(rt[0].get("text", {}).get("content", ""))
+                key = "".join(
+                    part.get("plain_text", part.get("text", {}).get("content", ""))
+                    for part in rt
+                )
+                if destinations is not None and key in destinations:
+                    link = props.get("Local Project") or {}
+                    relation = link.get("relation")
+                    if (
+                        link.get("has_more")
+                        or not isinstance(relation, list)
+                        or len(relation) != 1
+                    ):
+                        raise RuntimeError("Existing event destination is ambiguous")
+                    try:
+                        if UUID(relation[0]["id"]) != UUID(destinations[key]):
+                            raise RuntimeError("Existing event destination changed")
+                    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                        raise RuntimeError("Unverifiable event destination") from exc
+                keys.add(key)
 
         if not data.get("has_more"):
             break
         start_cursor = data.get("next_cursor")
-        if not isinstance(start_cursor, str) or not start_cursor:
+        if (
+            not isinstance(start_cursor, str)
+            or not start_cursor
+            or start_cursor in seen
+        ):
             raise RuntimeError(
                 "existing-event enumeration was partial: has_more without next_cursor"
             )
+        seen.add(start_cursor)
         time.sleep(REQUEST_DELAY)
 
     return keys
@@ -244,7 +270,12 @@ def sync_notion_events(
     # Query existing event keys for dedup
     print("  Querying existing audit events...", file=sys.stderr)
     try:
-        existing_keys = _query_existing_event_keys(events_db_id, token, version)
+        destinations = (
+            {e["eventKey"]: e["localProjectId"] for e in events} if selection else None
+        )
+        existing_keys = _query_existing_event_keys(
+            events_db_id, token, version, destinations
+        )
     except RuntimeError as exc:
         print(f"  Refusing Notion creates: {exc}", file=sys.stderr)
         return {

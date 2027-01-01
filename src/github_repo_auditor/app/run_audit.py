@@ -1190,6 +1190,13 @@ def _write_report_outputs(
             targeted=targeted_export,
             campaign=_notion_campaign(args),
         )
+        if (
+            args.username.casefold() != selection.owner
+            or report.username.casefold() != selection.owner
+        ):
+            raise IdentityError(
+                "Private export owner differs from inventory or report."
+            )
     _apply_ops_writeback(
         report,
         args,
