@@ -111,7 +111,7 @@ def test_exact_rest_boundary(extra, monkeypatch):
 @pytest.mark.parametrize("login", [None, "foreign", "sample"])
 def test_no_fallback(monkeypatch, login):
     client = GitHubClient()
-    monkeypatch.setattr(client, "_fresh_owner", lambda: login)
+    monkeypatch.setattr(client, "_fresh_owner", lambda: (login, 0, 1))
     monkeypatch.setattr(client, "list_repos", Mock(side_effect=AssertionError))
     fetch = Mock(return_value=[{**_owner_row(), "owner": {"login": "other"}}])
     monkeypatch.setattr(client, "_private_inventory", fetch)
@@ -163,7 +163,7 @@ def test_strict_flags(monkeypatch, flag, value):
     row = _owner_row()
     row[flag] = value
     client = GitHubClient()
-    monkeypatch.setattr(client, "_fresh_owner", lambda: "sample")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: ("sample", 0, 1))
     monkeypatch.setattr(client, "_private_inventory", lambda: [row])
     monkeypatch.setattr(client, "_request", Mock(side_effect=AssertionError))
     with pytest.raises(ValueError, match="inventory row"):
@@ -178,7 +178,7 @@ def test_strict_languages(monkeypatch, kind):
     import requests
 
     client = GitHubClient()
-    monkeypatch.setattr(client, "_fresh_owner", lambda: "sample")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: ("sample", 0, 1))
     monkeypatch.setattr(client, "_private_inventory", lambda: [_owner_row()])
     payload = {
         "empty": {},
@@ -236,7 +236,7 @@ def test_strict_languages(monkeypatch, kind):
 def test_rest_schema(monkeypatch, key, value):
     client = GitHubClient()
     row = {**_owner_row(), key: value}
-    monkeypatch.setattr(client, "_fresh_owner", lambda: "sample")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: ("sample", 0, 1))
     monkeypatch.setattr(client, "_private_inventory", lambda: [row])
     request = Mock(side_effect=AssertionError)
     monkeypatch.setattr(client, "_request", request)
@@ -297,6 +297,8 @@ def test_fresh_auth(monkeypatch, fault):
         "bad": {"login": 1},
         "foreign": {"login": "other"},
     }.get(fault, {"login": "sample"})
+    if isinstance(payload, dict):
+        payload.update(public_repos=0, owned_private_repos=1)
     response = _reply(
         status_code={"partial": 206, "redirect": 302}.get(fault, 200),
         history=[Mock()] if fault == "followed" else [],
@@ -333,10 +335,14 @@ def test_bound_request(monkeypatch, duplicate):
         requests.sessions, "get_netrc_auth", lambda *_: ("ambient", "fixture")
     )
     client = GitHubClient(token="fixture")
-    bodies = [b'{"login":"sample"}', dumps([_owner_row()]).encode(), b'{"Python":10}']
+    bodies = [
+        b'{"login":"sample","public_repos":0,"owned_private_repos":1}',
+        dumps([_owner_row()]).encode(),
+        b'{"Python":10}',
+    ]
     if duplicate is not None:
         bodies[duplicate] = [
-            b'{"login":"other","login":"sample"}',
+            b'{"login":"other","login":"sample","public_repos":0,"owned_private_repos":1}',
             bodies[1].replace(b'"private": true', b'"private":false,"private":true'),
             b'{"Python":1,"Python":10}',
         ][duplicate]
@@ -360,3 +366,57 @@ def test_bound_request(monkeypatch, duplicate):
         with pytest.raises(ValueError):
             client.get_repo_metadata("sample", fresh_owner_inventory=True)
         assert len(sent) == duplicate + 1
+
+
+@pytest.mark.parametrize(
+    "public,private,visible",
+    [
+        (1, 1, False),
+        (0, 2, True),
+        (1, 1, True),
+        (None, 1, True),
+        (0, None, True),
+        (0, True, True),
+        (-1, 1, True),
+    ],
+)
+def test_partial_visibility(monkeypatch, public, private, visible):
+    client = GitHubClient(token="fixture")
+    info = {"login": "sample"}
+    if public is not None:
+        info["public_repos"] = public
+    if private is not None:
+        info["owned_private_repos"] = private
+    request = Mock(return_value=_reply(status_code=200, history=[], json=lambda: info))
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client, "_private_inventory", lambda: [{**_owner_row(), "private": visible}]
+    )
+    with pytest.raises(ValueError, match="owner inventory"):
+        client.get_repo_metadata("sample", fresh_owner_inventory=True)
+    request.assert_called_once()
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_private_progress(monkeypatch, capsys, fail):
+    client = GitHubClient(token="fixture")
+    monkeypatch.setattr(client, "_fresh_owner", lambda: ("sample", 0, 1))
+    monkeypatch.setattr(client, "_private_inventory", lambda: [_owner_row()])
+    monkeypatch.setattr(
+        client,
+        "_request",
+        Mock(
+            return_value=_reply(
+                status_code=206 if fail else 200, history=[], json=lambda: {}
+            )
+        ),
+    )
+    if fail:
+        with pytest.raises(ValueError):
+            client.get_repo_metadata("sample", fresh_owner_inventory=True)
+    else:
+        client.get_repo_metadata("sample", fresh_owner_inventory=True)
+        callback = Mock()
+        client.get_repo_metadata("sample", callback, fresh_owner_inventory=True)
+        callback.assert_called_once_with(1, 1, "widget")
+    assert not capsys.readouterr().err

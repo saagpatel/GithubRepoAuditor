@@ -57,3 +57,12 @@ def validate_audit_row(row: dict) -> None:
         or row.get("clone_url") != expected + ".git"
     ):
         raise ValueError("Incomplete owner audit metadata.")
+
+
+def verify_owner_counts(
+    rows: list[dict], public_count: int, private_count: int
+) -> None:
+    """Reconcile visible rows with independent counts returned by /user."""
+    private = sum(row["private"] for row in rows)
+    if private != private_count or len(rows) - private != public_count:
+        raise ValueError("Incomplete private owner inventory coverage.")

@@ -14,7 +14,11 @@ from urllib3.util import Retry
 from github_repo_auditor.cache import ResponseCache
 from github_repo_auditor.http_link_header import next_link_from_header
 from github_repo_auditor.models import RepoMetadata
-from github_repo_auditor.inventory_metadata import token_auth, validate_audit_row
+from github_repo_auditor.inventory_metadata import (
+    token_auth,
+    validate_audit_row,
+    verify_owner_counts,
+)
 from github_repo_auditor.strict_json import load_unique_json
 
 logger = logging.getLogger(__name__)
@@ -130,7 +134,7 @@ class GitHubClient:
         response.raise_for_status()
         return response
 
-    def _fresh_owner(self) -> str:
+    def _fresh_owner(self) -> tuple[str, int, int]:
         """Bind this inventory to a fresh, unredirected authenticated response."""
         from github_repo_auditor.private_identity import _owner
 
@@ -139,7 +143,15 @@ class GitHubClient:
             if response.status_code == 200 and not response.history:
                 payload = load_unique_json(response.content)
                 if isinstance(payload, dict) and _owner(payload.get("login")):
-                    return payload["login"]
+                    public = payload.get("public_repos")
+                    private = payload.get("owned_private_repos")
+                    if (
+                        type(public) is int
+                        and public >= 0
+                        and type(private) is int
+                        and private >= 0
+                    ):
+                        return payload["login"], public, private
         raise ValueError("Private owner inventory requires fresh authentication.")
 
     def _private_inventory(self) -> list[dict]:
@@ -1522,7 +1534,7 @@ class GitHubClient:
         """
         if fresh_owner_inventory:
             # Do not reuse a visibility cache or fall back to the public list.
-            owner = self._fresh_owner()
+            owner, public_count, private_count = self._fresh_owner()
             if (
                 not owner
                 or not owner.isascii()
@@ -1553,10 +1565,11 @@ class GitHubClient:
                 validate_audit_row(row)
             if not raw_repos:
                 raise ValueError("Empty private owner inventory.")
+            verify_owner_counts(raw_repos, public_count, private_count)
         else:
             raw_repos = self.list_repos(username)
         total = len(raw_repos)
-        if not on_progress:
+        if not on_progress and not fresh_owner_inventory:
             print(f"Found {total} repos for {username}", file=sys.stderr)
 
         metadata: list[RepoMetadata] = []
@@ -1567,7 +1580,7 @@ class GitHubClient:
             full_name = repo_data["full_name"]
             if on_progress:
                 on_progress(i, total, repo_name)
-            else:
+            elif not fresh_owner_inventory:
                 print(
                     f"  [{i}/{total}] Fetching {full_name}...",
                     file=sys.stderr,
