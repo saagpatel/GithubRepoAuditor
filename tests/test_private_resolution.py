@@ -151,3 +151,29 @@ def test_registered_qualified_collision(select):
     d["aliases"] = {"sample/widget": "wrong/owner", "SAMPLE/Widget": "wrong/owner"}
     select(d)
     assert "sample/widget" not in resolve({})
+
+
+@pytest.mark.parametrize("mode", ["missing", "ambiguous", "valid"])
+def test_migration_to_qualified_title(select, mode):
+    d = sample()
+    d["registry"].update(
+        supplementary=[],
+        notion_title_aliases={"former/tool": "Widget"},
+        overrides={}
+        if mode == "ambiguous"
+        else {"Widget": "a" if mode == "valid" else "retired"},
+    )
+    d["aliases"] = {"old-name": "former/tool"}
+    select(d)
+    truth = dict(
+        projects=[
+            project("old/name", "sample/new", "New"),
+            project("a", "alpha/widget"),
+            project("b", "beta/widget"),
+        ]
+    )
+    table = resolve(truth)
+    if mode == "valid":
+        assert table["oldname"] == table["former/tool"] == "alpha/widget"
+    else:
+        assert "oldname" not in table and "former/tool" not in table

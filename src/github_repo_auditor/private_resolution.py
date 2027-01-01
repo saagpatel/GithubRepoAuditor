@@ -80,12 +80,16 @@ def private_resolver(truth: dict, selected: dict) -> dict[str, str]:
     # Explicit migration aliases may bind a bare label, but never redirect a
     # qualified identity or restore an explicitly unresolved override.
     registered = result.copy()
+    unavailable = {form for form, owner in owners.items() if not owner}
+    # An explicit bare migration can stand in for an unresolved title, but
+    # an unavailable qualified title can never establish an owner.
+    unavailable.update(
+        form for form in titles if is_qualified(form) and form not in owners
+    )
     for alias, canonical in selected["aliases"].items():
         form = binding_form(alias)
         target = identity_key(canonical)
-        if (form in owners and not owners[form]) or (
-            target in owners and not owners[target]
-        ):
+        if form in unavailable or target in unavailable:
             result.pop(form, None)
             continue
         # A former supplementary key may now refer to a promoted checkout.
