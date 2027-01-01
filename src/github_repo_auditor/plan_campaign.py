@@ -91,7 +91,16 @@ def candidates_from_truth(truth: dict, *, owner: str | None = None) -> list[dict
     """
     flat = truth.get("repos", truth.get("results"))
     if flat is not None:
-        return list(flat)
+        rows = list(flat)
+        if owner:
+            # Rows that name their owner must match it; short-name rows stay.
+            rows = [
+                row
+                for row in rows
+                if "/" not in str(row.get("full_name") or "")
+                or str(row["full_name"]).split("/", 1)[0].casefold() == owner.casefold()
+            ]
+        return rows
     candidates: list[dict] = []
     for project in truth.get("projects") or []:
         if not isinstance(project, dict):
@@ -110,7 +119,8 @@ def candidates_from_truth(truth: dict, *, owner: str | None = None) -> list[dict
             {
                 "repo_name": repo_full_name.rsplit("/", 1)[-1],
                 "full_name": repo_full_name,
-                "description": (project.get("declared") or {}).get("purpose") or "",
+                "portfolio_purpose": (project.get("declared") or {}).get("purpose")
+                or "",
                 "stack": [str(item) for item in stack],
                 "has_readme": int(derived.get("readme_char_count") or 0) > 0,
                 "has_license": bool(derived.get("has_license")),
@@ -206,12 +216,21 @@ If qualifies is false, the other fields may be empty strings.
 """
 
 
+def _first_present(repo: dict, *keys: str) -> object:
+    """The first value that is neither missing nor blank; an explicit 0 or False counts."""
+    for key in keys:
+        value = repo.get(key)
+        if value is not None and value != "":
+            return value
+    return None
+
+
 def _build_action_prompt(repo: dict, *, goal: str) -> str:
     repo_name = str(repo.get("repo_name") or repo.get("name") or "unknown")
     description = str(repo.get("description") or "")
     language = str(repo.get("primary_language") or repo.get("language") or "")
     stack = repo.get("stack")
-    topics = repo.get("topics")
+    topics = _first_present(repo, "topics")
     if topics is None:
         topics_str = "unknown"
     elif isinstance(topics, list):
@@ -220,15 +239,20 @@ def _build_action_prompt(repo: dict, *, goal: str) -> str:
         topics_str = str(topics)
     has_readme = bool(repo.get("has_readme") or repo.get("readme_exists"))
     has_license = bool(repo.get("has_license") or repo.get("license"))
-    stars = repo.get("stars", repo.get("stargazers_count"))
-    stars_str = "unknown" if stars is None else str(int(stars))
-    archived = repo.get("archived", repo.get("is_archived"))
+    stars = _first_present(repo, "stars", "stargazers_count")
+    try:
+        stars_str = "unknown" if stars is None else str(int(stars))
+    except (TypeError, ValueError):
+        stars_str = "unknown"
+    archived = _first_present(repo, "archived", "is_archived")
     archived_str = "unknown" if archived is None else str(bool(archived))
     lines = [
         f"Repository: {repo_name}",
         f"Description: {description or '(none)'}",
-        f"Language: {language or '(unknown)'}",
     ]
+    if repo.get("portfolio_purpose"):
+        lines.append(f"Portfolio purpose: {repo['portfolio_purpose']}")
+    lines.append(f"Language: {language or '(unknown)'}")
     if stack:
         lines.append(f"Detected stack: {', '.join(str(item) for item in stack)}")
     lines += [

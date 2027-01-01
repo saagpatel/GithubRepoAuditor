@@ -621,7 +621,8 @@ class TestPlanCampaignReadsSnapshotProjects:
             ]
         }
         alpha, beta = self._run(tmp_path, truth)
-        assert alpha["description"] == "A tool"
+        assert alpha["portfolio_purpose"] == "A tool"
+        assert "description" not in alpha
         assert alpha["stack"] == ["python", "sql"]
         assert alpha["has_license"] is True and alpha["has_readme"] is True
         assert alpha["lifecycle_archived"] is False
@@ -1164,3 +1165,35 @@ class TestPromptDoesNotInventFacts:
         )
         assert "Detected stack: Next.js, TypeScript" in prompt
         assert "Language: (unknown)" in prompt
+
+    def test_blank_and_null_primary_values_fall_back_to_their_aliases(self) -> None:
+        prompt = self._prompt(
+            {
+                "repo_name": "alpha",
+                "stars": "",
+                "stargazers_count": 3,
+                "archived": None,
+                "is_archived": True,
+            }
+        )
+        assert "Stars: 3" in prompt
+        assert "Archived: True" in prompt
+
+    def test_purpose_is_labelled_as_portfolio_purpose_not_description(self) -> None:
+        prompt = self._prompt({"repo_name": "alpha", "portfolio_purpose": "Internal"})
+        assert "Portfolio purpose: Internal" in prompt
+        assert "Description: (none)" in prompt
+
+
+def test_flat_rows_that_name_another_owner_are_dropped():
+    from github_repo_auditor.plan_campaign import candidates_from_truth
+
+    rows = [
+        {"repo_name": "shared", "full_name": "beta/shared"},
+        {"repo_name": "shared", "full_name": "alpha/shared"},
+        {"repo_name": "plain"},
+    ]
+    for key in ("repos", "results"):
+        kept = candidates_from_truth({key: rows}, owner="alpha")
+        assert [r["full_name"] for r in kept if "full_name" in r] == ["alpha/shared"]
+        assert {r["repo_name"] for r in kept} == {"shared", "plain"}
