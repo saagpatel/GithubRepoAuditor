@@ -287,3 +287,41 @@ def test_missing_continuation(monkeypatch, metadata):
     with pytest.raises(RuntimeError):
         notion_sync._query_existing_event_keys("db", "fixture", "version")
     assert request.call_count == 1
+
+
+def test_public_sync_uses_own_batch(private, monkeypatch, tmp_path):
+    selection = notion_export.select_export(
+        [ROW], SCOPE, targeted=False, campaign=False
+    )
+    monkeypatch.delenv("GHRA_IDENTITY_FILE")
+    monkeypatch.delenv("GHRA_IDENTITY_SHA256", raising=False)
+    monkeypatch.setattr(
+        notion_export,
+        "_load_project_map",
+        lambda _: {"Widget": {"localProjectId": "public-page"}},
+    )
+    data = {"audits": [ROW], "generated_at": "2025-01-01"}
+    public = notion_export.export_notion_events(data, tmp_path)
+    other = notion_export.export_notion_events(data, tmp_path, selection=selection)
+    assert public["events_path"] == other["events_path"]
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync, "_load_notion_config", lambda _: {"events_database_id": "db"}
+    )
+    monkeypatch.setattr(notion_sync, "_query_existing_event_keys", lambda *_: set())
+    create = Mock(return_value="event")
+    update = Mock(return_value=True)
+    monkeypatch.setattr(notion_sync, "_create_event_page", create)
+    monkeypatch.setattr(notion_sync, "_update_project_fields", update)
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda *_: None)
+    with pytest.raises(private_identity.IdentityError):
+        notion_sync.sync_notion_events(public["events_path"])
+    result = notion_sync.sync_notion_events(
+        public["events_path"], event_payload=public["event_payload"]
+    )
+    assert result["created"] == create.call_count == update.call_count == 1
+    assert (
+        create.call_args.args[0]["localProjectId"]
+        == update.call_args.args[0]
+        == "public-page"
+    )

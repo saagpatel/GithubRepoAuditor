@@ -1206,8 +1206,14 @@ def _write_report_outputs(
 
         if expected_repositories is None or report.errors:
             raise IdentityError("Missing or incomplete private export scope.")
+        event_rows = report.to_dict()["audits"]
+        if targeted_export:
+            selected = {n.lower() for n in expected_repositories}
+            event_rows = [
+                r for r in event_rows if r["metadata"]["full_name"].lower() in selected
+            ]
         selection = select_export(
-            report.to_dict()["audits"],
+            event_rows,
             expected_repositories,
             targeted=targeted_export,
             campaign=_notion_campaign(args),
@@ -1355,7 +1361,11 @@ def _write_report_outputs(
         )
 
         notion_result = export_notion_events(
-            report_data, output_dir, selection=selection
+            {**report_data, "audits": event_rows}
+            if selection and targeted_export
+            else report_data,
+            output_dir,
+            selection=selection,
         )
         notion_info = (
             f"\n    {notion_result['events_path']} "
@@ -1369,7 +1379,7 @@ def _write_report_outputs(
                     notion_result["events_path"],
                     Path("config"),
                     selection=selection,
-                    event_payload=notion_result["event_payload"] if selection else None,
+                    event_payload=notion_result["event_payload"],
                 )
                 if _notion_events_complete(result, notion_result["event_count"]):
                     notion_events_synced = True
@@ -1702,6 +1712,7 @@ def _run_targeted_audit(
     existing_report_path: Path | None = None,
     existing_report_data: dict | None = None,
     watch_plan=None,
+    incremental_refresh: bool = False,
     latest_trusted_baseline: dict | None = None,
 ) -> None:
     """Audit only specific repos and merge into the most recent full report."""
@@ -1813,9 +1824,9 @@ def _run_targeted_audit(
     report.runtime_breakdown = runtime_stats
     _apply_requested_reconciliation(report, args, merged_audits)
 
-    # A merged report includes prior rows, so it must pass full coverage.
+    # Explicit targets own only fresh rows, regardless of retained local history.
     scope = merged_scope
-    if selected_scope and not kept_audits and not args.incremental:
+    if selected_scope and not incremental_refresh:
         scope = dict(selected_scope, targeted_export=True)
     outputs = _write_report_outputs(
         report,
@@ -1935,6 +1946,18 @@ def _run_incremental_audit(
     )
 
     if not needs_audit:
+        if _private_notion_run(args):
+            context = build_baseline_context_from_args(
+                args,
+                scoring_profile=scoring_profile_name,
+                portfolio_baseline_size=len(repos),
+            )
+            if not _ensure_partial_run_baseline_compatible(
+                existing_report_data, context
+            ):
+                raise ValueError(
+                    "Private incremental export requires a compatible baseline."
+                )
         effective_watch_plan = watch_plan or argparse.Namespace(
             mode="incremental",
             reason="manual-incremental-run",
@@ -1963,6 +1986,9 @@ def _run_incremental_audit(
         )
         return
 
+    from copy import copy
+
+    args = copy(args)
     args.repos = needs_audit
     effective_watch_plan = watch_plan or argparse.Namespace(
         mode="incremental",
@@ -1980,6 +2006,7 @@ def _run_incremental_audit(
         existing_report_path=existing_report_path,
         existing_report_data=existing_report_data,
         watch_plan=effective_watch_plan,
+        incremental_refresh=True,
         latest_trusted_baseline=latest_trusted_baseline,
     )
 

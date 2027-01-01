@@ -40,6 +40,8 @@ OK = {"created": 1, "deduped": 0, "updated_projects": 1, "errors": 0}
         (OK, "success"),
         (OK, "private"),
         (OK, "private_target"),
+        (OK, "private_merged"),
+        (OK, "private_incompatible"),
         (
             {"created": 0, "deduped": 0, "errors": 0, "updated_projects": 0},
             "private_unmapped",
@@ -85,11 +87,13 @@ def test_sync_gate_preserves_local_reports(
         skip_forks=False,
         skip_archived=False,
         repos=[sample_metadata.name]
-        if expected in ("targeted", "private_target", "private_unmapped")
+        if expected
+        in ("targeted", "private_target", "private_unmapped", "private_merged")
         else None,
         diff=None,
         campaign=None,
-        incremental=expected in ("unchanged", "private_unchanged"),
+        incremental=expected
+        in ("unchanged", "private_unchanged", "private_incompatible"),
         username="example",
         create_issues=True,
         portfolio_profile="default",
@@ -116,9 +120,13 @@ def test_sync_gate_preserves_local_reports(
         "private_target",
         "private_unchanged",
         "private_unmapped",
+        "private_merged",
+        "private_incompatible",
     ):
         report.baseline_context = run_audit.build_baseline_context_from_args(
-            args, scoring_profile="default", portfolio_baseline_size=1
+            args,
+            scoring_profile="old" if expected == "private_incompatible" else "default",
+            portfolio_baseline_size=2 if expected == "private_merged" else 1,
         )
         report.baseline_signature = report.baseline_context["baseline_signature"]
         prior = tmp_path / "baseline.json"
@@ -140,16 +148,26 @@ def test_sync_gate_preserves_local_reports(
             ),
         )
     inventory = [sample_metadata]
-    if expected in ("private_target", "private_unmapped"):
+    if expected in ("private_target", "private_unmapped", "private_merged"):
         from copy import deepcopy
 
         other = deepcopy(sample_metadata)
         other.name = "another"
         other.full_name = "user/another"
         inventory.append(other)
-        monkeypatch.setattr(
-            run_audit, "_load_latest_report", Mock(return_value=(None, None))
-        )
+        if expected == "private_merged":
+            previous = report.to_dict()
+            retained = deepcopy(report.audits[0])
+            retained.metadata = other
+            previous["audits"].append(retained.to_dict())
+            prior.write_text(json.dumps(previous))
+            monkeypatch.setattr(
+                run_audit, "_load_latest_report", Mock(return_value=(prior, previous))
+            )
+        else:
+            monkeypatch.setattr(
+                run_audit, "_load_latest_report", Mock(return_value=(None, None))
+            )
     monkeypatch.setattr(run_audit, "GitHubClient", Mock())
     monkeypatch.setattr(
         run_audit, "_fetch_repo_metadata", Mock(return_value=(inventory, []))
@@ -194,9 +212,13 @@ def test_sync_gate_preserves_local_reports(
                     "owner": "user",
                     "projects": {"another": "approved"}
                     if expected == "private_unmapped"
+                    else {"TEST-REPO": "approved", "another": "retained"}
+                    if expected == "private_merged"
                     else {"TEST-REPO": "approved"},
                     "required_projects": {"another": "approved"}
                     if expected == "private_unmapped"
+                    else {"TEST-REPO": "approved", "another": "retained"}
+                    if expected == "private_merged"
                     else {"TEST-REPO": "approved"},
                 }
             ),
@@ -253,6 +275,12 @@ def test_sync_gate_preserves_local_reports(
     def run() -> None:
         run_audit._run_main_audit_cycle(args, None)
 
+    if expected == "private_incompatible":
+        with pytest.raises(ValueError, match="compatible baseline"):
+            run()
+        sync.assert_not_called()
+        assert not list(tmp_path.glob("notion-audit-events-*.json"))
+        return
     if expected in (
         "failed",
         "missing_credentials",
@@ -293,6 +321,8 @@ def test_sync_gate_preserves_local_reports(
         "private_target",
         "private_unchanged",
         "private_unmapped",
+        "private_merged",
+        "private_incompatible",
     ):
         issues.assert_not_called()
     else:
@@ -306,7 +336,10 @@ def test_sync_gate_preserves_local_reports(
         assert (
             json.loads(events.read_text())["events"][0]["localProjectId"] == "approved"
         )
-        if expected == "private_target":
+        if expected in ("private_target", "private_merged"):
+            assert (
+                len(json.loads(sync.call_args.kwargs["event_payload"])["events"]) == 1
+            )
             return
         for fn in (followups[1], followups[4]):
             assert fn.call_args.args[1] == {"test-repo": {"localProjectId": "approved"}}

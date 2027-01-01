@@ -268,6 +268,7 @@ def export_notion_events(
     output = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "version": 1,
+        **({"private_selection": True} if selection else {}),
         "events": events,
         "unmapped_repos": unmapped,
         "stats": {
@@ -283,7 +284,7 @@ def export_notion_events(
     events_path.write_text(payload)
 
     return {
-        **({"event_payload": payload} if selection is not None else {}),
+        "event_payload": payload,
         "events_path": events_path,
         "event_count": len(events),
         "unmapped": unmapped,

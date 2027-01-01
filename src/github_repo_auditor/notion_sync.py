@@ -247,7 +247,7 @@ def sync_notion_events(
     from github_repo_auditor.private_identity import IdentityError
 
     events = None
-    if selection is not None or event_payload is not None or private_export_requested():
+    if selection is not None or private_export_requested():
         if selection is None or event_payload is None:
             raise IdentityError("Private sync requires a checked event batch.")
         events = selection.checked_events(event_payload)
@@ -270,7 +270,12 @@ def sync_notion_events(
 
     if events is None:
         try:
-            events = json.loads(events_path.read_text()).get("events", [])
+            batch = json.loads(
+                events_path.read_text() if event_payload is None else event_payload
+            )
+            if batch.get("private_selection"):
+                raise IdentityError("Private sync requires a checked event batch.")
+            events = batch["events"]
         except (json.JSONDecodeError, OSError) as exc:
             print(f"  Failed to read events file: {exc}", file=sys.stderr)
             return {"skipped": True, "reason": str(exc)}
