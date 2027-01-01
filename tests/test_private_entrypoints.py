@@ -236,7 +236,9 @@ def test_private_resume_reanalyzes_full_inventory(
     analyze.assert_called_once()
 
 
-@pytest.mark.parametrize("field", ["pushed_at", "full_name"])
+@pytest.mark.parametrize(
+    "field", ["pushed_at", "full_name", "archived", "fork", "stars"]
+)
 @pytest.mark.parametrize("also_changed", [False, True])
 def test_fingerprint_cannot_mask_stale_audit(
     monkeypatch, tmp_path, sample_metadata, field, also_changed
@@ -251,10 +253,15 @@ def test_fingerprint_cannot_mask_stale_audit(
     pushed = (
         sample_metadata.pushed_at.isoformat() if sample_metadata.pushed_at else None
     )
-    meta = [
-        dict(name=r.name, full_name=r.full_name, pushed_at=pushed) for r in inventory
-    ]
-    meta[0][field] = "other/widget" if field == "full_name" else "1999-01-01T00:00:00Z"
+    meta = [r.to_dict() for r in inventory]
+    if field in ("archived", "fork"):
+        setattr(sample_metadata, field, not getattr(sample_metadata, field))
+    elif field == "stars":
+        sample_metadata.stars += 1
+    else:
+        meta[0][field] = (
+            "other/widget" if field == "full_name" else "1999-01-01T00:00:00Z"
+        )
     baseline = {"audits": [{"metadata": m} for m in meta]}
     monkeypatch.setattr(
         run_audit, "_load_latest_report", lambda _: (tmp_path / "report.json", baseline)

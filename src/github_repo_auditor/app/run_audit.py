@@ -1403,16 +1403,13 @@ def _write_report_outputs(
                 sync_config = None
             if not sync_token or not sync_config:
                 notion_incomplete = True
-            elif not (selection and targeted_export):
+            # Private sync is event-only. Follow-ups have no replay-safe run key.
+            elif selection is None:
                 from github_repo_auditor.notion_dashboard import create_notion_dashboard
                 from github_repo_auditor.quick_wins import find_quick_wins
 
                 quick_wins = find_quick_wins(report.audits)
-                project_map = (
-                    selection.project_map()
-                    if selection
-                    else _load_project_map(Path("config"))
-                )
+                project_map = _load_project_map(Path("config"))
                 create_recommendation_run(
                     report_data, quick_wins, sync_token, sync_config
                 )
@@ -1946,7 +1943,7 @@ def _run_incremental_audit(
             key = meta["name"]
             if key in retained:
                 raise ValueError("Ambiguous private incremental baseline.")
-            retained[key] = (meta["full_name"], meta["pushed_at"])
+            retained[key] = json.dumps(meta, sort_keys=True)
 
     # Compare current pushed_at timestamps against stored fingerprints
     changed: list[str] = []
@@ -1957,9 +1954,8 @@ def _run_incremental_audit(
         if prev is None:
             # Repo not seen before — add to audit queue
             new.append(repo.name)
-        elif retained is not None and retained.get(repo.name) != (
-            repo.full_name,
-            curr_pushed,
+        elif retained is not None and retained.get(repo.name) != json.dumps(
+            repo.to_dict(), sort_keys=True
         ):
             changed.append(repo.name)
         elif prev.get("pushed_at") != curr_pushed:

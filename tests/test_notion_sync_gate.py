@@ -327,7 +327,7 @@ def test_sync_gate_preserves_local_reports(
         )
     assert sync.call_count == int(expected != "export")
     assert [fn.call_count for fn in followups] == [
-        int(expected in ("success", "empty", "private", "private_unchanged"))
+        int(expected in ("success", "empty"))
     ] * 7
     if expected in (
         "targeted",
@@ -342,7 +342,12 @@ def test_sync_gate_preserves_local_reports(
     else:
         issues.assert_called_once()
     html.assert_called_once()
-    events = next(tmp_path.glob("notion-audit-events-*.json"))
+    pattern = (
+        ".private-audit/events-*.json"
+        if expected.startswith("private")
+        else "notion-audit-events-*.json"
+    )
+    events = next(tmp_path.glob(pattern))
     assert len(json.loads(events.read_text())["events"]) == int(
         expected not in ("empty", "private_unmapped")
     )
@@ -357,5 +362,17 @@ def test_sync_gate_preserves_local_reports(
                 len(json.loads(sync.call_args.kwargs["event_payload"])["events"]) == 1
             )
             return
-        for fn in (followups[1], followups[4]):
-            assert fn.call_args.args[1] == {"test-repo": {"localProjectId": "approved"}}
+        if expected == "private":
+            token_loader.side_effect = None
+            token_loader.return_value = "fixture"
+            config_loader.side_effect = None
+            config_loader.return_value = {"events_database_id": "db"}
+            sync.return_value = {
+                **OK,
+                "created": 0,
+                "updated_projects": 0,
+                "deduped": 1,
+            }
+            run()
+            assert sync.call_count == 2
+            assert not any(fn.called for fn in followups)

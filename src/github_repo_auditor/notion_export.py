@@ -235,6 +235,61 @@ def select_export(
     )
 
 
+def _check_batch_access(fd: int, *, directory: bool) -> None:
+    import stat
+    import sys
+    from github_repo_auditor.linux_publication_mount import require_linux_mount
+    from github_repo_auditor.replacement_metadata import require_private_access
+
+    if sys.platform not in ("linux", "darwin"):
+        raise IdentityError("Unsupported private export platform.")
+    info = os.fstat(fd)
+    if (
+        info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != (0o700 if directory else 0o600)
+        or (not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))
+    ):
+        raise IdentityError("Unsafe private export permissions.")
+    if sys.platform == "darwin":
+        require_private_access(fd, directory=directory)
+    else:
+        require_linux_mount(fd, writable=True)
+
+
+def _publish_private_batch(directory: Path, date: str, payload: str) -> Path:
+    """Atomically publish under an owner-only directory, without following links."""
+    import secrets
+
+    if datetime.strptime(date, "%Y-%m-%d").date().isoformat() != date:
+        raise IdentityError("Invalid private export date.")
+    folder = directory / ".private-audit"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    target = f"events-{date}.json"
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _check_batch_access(fd, directory=True)
+        temporary = ".pending-" + secrets.token_hex(16)
+        out = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=fd,
+        )
+        try:
+            with os.fdopen(out, "w", encoding="utf-8") as stream:
+                _check_batch_access(stream.fileno(), directory=False)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            os.unlink(temporary, dir_fd=fd)
+            raise
+    finally:
+        os.close(fd)
+    return folder / target
+
+
 def export_notion_events(
     report_data: dict,
     output_dir: Path,
@@ -288,7 +343,10 @@ def export_notion_events(
     output_dir.mkdir(parents=True, exist_ok=True)
     events_path = output_dir / f"notion-audit-events-{date}.json"
     payload = json.dumps(output, indent=2)
-    events_path.write_text(payload)
+    if selection is not None:
+        events_path = _publish_private_batch(output_dir, date, payload)
+    else:
+        events_path.write_text(payload)
 
     return {
         "event_payload": payload,

@@ -67,6 +67,14 @@ def _extract_audit_data(event: dict) -> dict:
     }
 
 
+def _active_page(page: dict, version: str) -> bool:
+    return (
+        page.get("archived", False) is False
+        and page.get("in_trash", False) is False
+        and ("in_trash" in page or (version < "2026-03-11" and "archived" in page))
+    )
+
+
 def _query_existing_event_keys(
     events_db_id: str,
     token: str,
@@ -110,9 +118,7 @@ def _query_existing_event_keys(
             props = page.get("properties", {})
             ek = props.get("Event Key", {})
             rt = ek.get("rich_text", [])
-            if destinations is not None and (
-                not rt or page.get("archived") or page.get("in_trash")
-            ):
+            if destinations is not None and (not rt or not _active_page(page, version)):
                 raise RuntimeError("Unverifiable existing event")
             if rt:
                 key = "".join(
@@ -221,11 +227,7 @@ def _confirmed_project(event: dict, token: str, version: str) -> bool:
         return False
     try:
         page = response.json()
-        if (
-            UUID(page["id"]) != UUID(project)
-            or page.get("archived") is not False
-            or page.get("in_trash") is not False
-        ):
+        if UUID(page["id"]) != UUID(project) or not _active_page(page, version):
             return False
         actual = page["properties"]
         expected = _project_properties(_extract_audit_data(event))

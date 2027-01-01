@@ -230,7 +230,6 @@ def test_existing_destination(private, monkeypatch, tmp_path, ids):
     }
     page = {
         "id": PAGE,
-        "archived": False,
         "in_trash": False,
         "properties": notion_sync._project_properties(
             notion_sync._extract_audit_data(event)
@@ -240,7 +239,10 @@ def test_existing_destination(private, monkeypatch, tmp_path, ids):
         side_effect=[
             Mock(
                 status_code=200,
-                json=lambda: {"results": [{"properties": props}], "has_more": False},
+                json=lambda: {
+                    "results": [{"properties": props, "in_trash": False}],
+                    "has_more": False,
+                },
             ),
             Mock(status_code=200, json=lambda: page),
         ]
@@ -317,7 +319,7 @@ def test_public_sync_uses_own_batch(private, monkeypatch, tmp_path):
     data = {"audits": [ROW], "generated_at": "2025-01-01"}
     public = notion_export.export_notion_events(data, tmp_path)
     other = notion_export.export_notion_events(data, tmp_path, selection=selection)
-    assert public["events_path"] == other["events_path"]
+    assert public["events_path"] != other["events_path"]
     monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
     monkeypatch.setattr(
         notion_sync, "_load_notion_config", lambda _: {"events_database_id": "db"}
@@ -329,7 +331,7 @@ def test_public_sync_uses_own_batch(private, monkeypatch, tmp_path):
     monkeypatch.setattr(notion_sync, "_update_project_fields", update)
     monkeypatch.setattr(notion_sync.time, "sleep", lambda *_: None)
     with pytest.raises(private_identity.IdentityError):
-        notion_sync.sync_notion_events(public["events_path"])
+        notion_sync.sync_notion_events(other["events_path"])
     result = notion_sync.sync_notion_events(
         public["events_path"], event_payload=public["event_payload"]
     )
@@ -404,7 +406,6 @@ def test_private_retry_checks_project(private, tmp_path, monkeypatch):
     }
     page = {
         "id": PAGE,
-        "archived": False,
         "in_trash": False,
         "properties": notion_sync._project_properties(
             notion_sync._extract_audit_data(event)
@@ -418,7 +419,10 @@ def test_private_retry_checks_project(private, tmp_path, monkeypatch):
             Mock(status_code=400),
             Mock(
                 status_code=200,
-                json=lambda: {"results": [{"properties": props}], "has_more": False},
+                json=lambda: {
+                    "results": [{"properties": props, "in_trash": False}],
+                    "has_more": False,
+                },
             ),
             Mock(status_code=200, json=lambda: page),
         ]
@@ -441,3 +445,108 @@ def test_private_retry_checks_project(private, tmp_path, monkeypatch):
         "POST",
         "GET",
     ]
+
+
+def test_atomic_private_file(private, tmp_path, monkeypatch):
+    import os
+
+    data = {"audits": [ROW], "generated_at": "2025-01-01"}
+    public = tmp_path / "notion-audit-events-2025-01-01.json"
+    public.write_text("public")
+    public.chmod(0o644)
+    selection = notion_export.select_export(
+        [ROW], SCOPE, targeted=False, campaign=False
+    )
+    previous = os.umask(0)
+    try:
+        batch = notion_export.export_notion_events(data, tmp_path, selection=selection)
+    finally:
+        os.umask(previous)
+    path = batch["events_path"]
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert public.read_text() == "public"
+    old = path.read_bytes()
+    monkeypatch.setattr(os, "replace", Mock(side_effect=OSError))
+    with pytest.raises(OSError):
+        notion_export.export_notion_events(data, tmp_path, selection=selection)
+    assert path.read_bytes() == old
+    assert list(path.parent.iterdir()) == [path]
+    path.parent.chmod(0o755)
+    with pytest.raises(private_identity.IdentityError):
+        notion_export.export_notion_events(data, tmp_path, selection=selection)
+
+
+@pytest.mark.parametrize(
+    "state,valid",
+    [
+        ({"in_trash": False}, True),
+        ({"archived": False, "in_trash": False}, True),
+        ({"in_trash": True}, False),
+        ({"archived": False}, False),
+        ({}, False),
+        ({"archived": True, "in_trash": False}, False),
+    ],
+)
+def test_current_page_state(monkeypatch, state, valid):
+    event = {"localProjectId": PAGE, "occurredAt": "2025-01-01"}
+    page = {
+        "id": PAGE,
+        **state,
+        "properties": notion_sync._project_properties(
+            notion_sync._extract_audit_data(event)
+        ),
+    }
+    monkeypatch.setattr(
+        notion_sync,
+        "_notion_request",
+        Mock(return_value=Mock(status_code=200, json=lambda: page)),
+    )
+    assert notion_sync._confirmed_project(event, "fixture", "2026-03-11") is valid
+
+
+@pytest.mark.parametrize("directory", [True, False])
+def test_access_before_private_bytes(monkeypatch, tmp_path, directory):
+    import os
+
+    def refuse(fd, **kwargs):
+        if not kwargs["directory"]:
+            assert os.fstat(fd).st_size == 0
+        if kwargs["directory"] == directory:
+            raise OSError("fixture")
+
+    monkeypatch.setattr(notion_export, "_check_batch_access", refuse)
+    with pytest.raises(OSError, match="fixture"):
+        notion_export._publish_private_batch(tmp_path, "2025-01-01", "payload")
+    assert not list((tmp_path / ".private-audit").iterdir())
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {},
+        {"in_trash": None},
+        {"in_trash": 0},
+        {"in_trash": True},
+        {"in_trash": False, "archived": True},
+    ],
+)
+def test_active_event_required(monkeypatch, state):
+    props = {
+        "Event Key": {"rich_text": [{"plain_text": "key"}]},
+        "Local Project": {"relation": [{"id": PAGE}]},
+    }
+    query = Mock(
+        return_value=Mock(
+            status_code=200,
+            json=lambda: {
+                "results": [{**state, "properties": props}],
+                "has_more": False,
+            },
+        )
+    )
+    monkeypatch.setattr(notion_sync, "_notion_request", query)
+    with pytest.raises(RuntimeError, match="Unverifiable existing event"):
+        notion_sync._query_existing_event_keys(
+            "db", "fixture", "2026-03-11", {"key": PAGE}
+        )
