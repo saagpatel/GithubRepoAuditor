@@ -63,7 +63,7 @@ class VersionTests(ToolTestCase):
     def test_bounds_as_packaging_and_node_semver_read_them(self):
         """Cases found by comparing 150,000 random pairs with each of those two libraries."""
         for version, spec, want in (
-            ("1.0.post1", ">1.0rc1", True), ("1.0rc1", ">=1.0rc1,<1.0.post1", True), ("1.0rc1.post1", ">1.0rc1", False),
+            ("1.0.post1", ">1.0rc1", True), ("1.0rc1", ">=1.0rc1,<1.0.post1", True), ("1.0rc1.post1", ">1.0rc1", False), ("1.0rc1.post1", ">1.0rc1.dev1", True),
             ("1.0a1.post2", "<1.0", False), ("1.0.post1.dev1", "<1.0.post1", False),
         ):
             with self.subTest(version=version, spec=spec):
@@ -71,10 +71,23 @@ class VersionTests(ToolTestCase):
         for version, spec, want in (
             ("1.2.0-beta.2", "1.2 >=1.2.0-beta.1", False), ("1.3.0-beta.2", "1.2 || >=1.3.0-beta.1", True), ("1.3.0-beta.2", "<=1.2 >1.3.0-alpha", False),
             ("0.0.0-beta.2", "0 <=0.0.0-rc.1", True), ("0.1.0-beta.2", "0.1 <=0.1.0-rc.1", False),
-            ("0.0.0-beta.1", "^0.0.0-beta.1 || >=0.0.0", False), ("1.0.0", "^2 || *", True),
+            ("0.0.0-beta.1", "^0.0.0-beta.1 || >=0.0.0", False), ("0.2.0", "0.2.x-beta", True), ("0.3.0", "^0.2.x-beta", False), ("1.0.0", "^2 || *", True),
         ):
             with self.subTest(version=version, spec=spec):
                 self.assertIs(versions.npm_satisfied(version, spec), want)
+
+    def test_numbers_without_end_and_odd_digits_are_unreadable(self):
+        big = "4" * 4301
+        for spec in (f"=={big}", f"=={big}.*", f"=={big}!1", f"==1+{big}", f"~={big}.1", f"==1rc{big}", f"==={big}", "==\uff14.2", "==4.\u0662.*"):
+            with self.subTest(spec[:20]):
+                self.assertIsNone(versions.pep440_satisfied("4.2.0", spec))
+        for spec in (f"^{big}", f"1.0.0-{big}", f"{2**53}.0.0", "\uff10.2.0"):
+            with self.subTest(spec[:20]):
+                self.assertIsNone(versions.npm_satisfied("0.2.0", spec))
+        self.assertIsNone(versions.parse_version(big))
+        self.assertTrue(versions.npm_satisfied("0.2.0", f"<{2**53 - 1}.0.0"))
+        for spec in ("==V4.*", "~=V4.2", ">=V4RC1"):
+            self.assertTrue(versions.pep440_satisfied("4.2.0", spec), spec)
 
     def test_malformed_npm_ranges_are_unreadable(self):
         for spec in ("^", "~", ">=", "=", "0.02.0", "1.0.0-01", "x.1", "1.x.0", "==1.0.0", "1.0.0 || ^", "* || nonsense", "1.0.0-", "> = 1", "1..0", "1.0.0+"):

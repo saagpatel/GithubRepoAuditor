@@ -48,14 +48,24 @@ class TableTests(unittest.TestCase):
 
     def test_malformed_tables_are_errors(self):
         rows = self.doc["packages"]
-        for doc in ([], {}, {"packages": ["x"]}, {"packages": rows, "owned_prefixes": "saagar-"}, {"packages": rows, "known_wrong_names": ["a"]}, {"packages": [{"name": 5, "store": "npm"}]}):
+        for doc in ([], {}, {"packages": ["x"]}, {"packages": rows, "owned_prefixes": "saagar-"}, {"packages": rows, "known_wrong_names": ["a"]}, *({"packages": rows, key: value} for key, value in (("known_wrong_names", []), ("known_wrong_names", False), ("owned_prefixes", {}), ("owned_prefixes", 0), ("owned_prefixes", ""))), {"packages": [{"name": 5, "store": "npm"}]}):
             path = new_folder() / "packages.json"
             path.write_text(json.dumps(doc))
             with self.subTest(str(doc)[:60]), self.assertRaises(ConfigError):
                 PackageTable.load(path)
 
+    def test_two_spellings_of_a_wrong_name_must_agree(self):
+        path = new_folder() / "packages.json"
+        for other, ok in (("vcr-core", True), ("mcp-trust", False)):
+            path.write_text(json.dumps({"packages": self.doc["packages"], "known_wrong_names": {"v_c": "vcr-core", "v-c": other}}))
+            if ok:
+                self.assertEqual(PackageTable.load(path).wrong_names, {"v_c": "vcr-core", "v-c": "vcr-core"})
+            else:
+                with self.assertRaisesRegex(ConfigError, "two answers"):
+                    PackageTable.load(path)
+
     def test_a_correct_spelling_cannot_be_listed_as_wrong(self):
-        for bad in ("vcr_core", "VCR.Core", "mcp-trust", "saagar-operant-mcp"):
+        for bad in ("vcr_core", "VCR.Core", "mcp-trust", "saagar-operant-mcp", "saagar_operant.mcp"):
             doc = {"packages": self.doc["packages"], "known_wrong_names": {bad: "vcr-core"}}
             path = new_folder() / "packages.json"
             path.write_text(json.dumps(doc))

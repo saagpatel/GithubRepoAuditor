@@ -42,8 +42,8 @@ class PackageTable:
             packages = doc["packages"]
             if not isinstance(packages, list) or not all(isinstance(row, dict) for row in packages):
                 raise ValueError("`packages` must be a list of objects")
-            wrong_names = doc.get("known_wrong_names") or {}
-            prefixes = doc.get("owned_prefixes") or []
+            wrong_names = {} if doc.get("known_wrong_names") is None else doc["known_wrong_names"]
+            prefixes = [] if doc.get("owned_prefixes") is None else doc["owned_prefixes"]
             if not isinstance(wrong_names, dict) or not isinstance(prefixes, list) or not all(isinstance(p, str) for p in [*prefixes, *wrong_names.values()]):
                 raise ValueError("`known_wrong_names` must map names to names and `owned_prefixes` must list names")
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -60,12 +60,14 @@ class PackageTable:
             if key in rows:
                 raise ConfigError(f"two rows for the same package: {rows[key]['name']} and {row['name']}")
             rows[key] = row
-        wrong = {}
+        wrong: Dict[str, str] = {}
+        published = {n for _, n in rows}
         for bad, good in wrong_names.items():
-            if normalize_name("pypi", bad) == normalize_name("pypi", good) or any(normalize_name(s, bad) == n for s, n in rows):
-                raise ConfigError(f"known_wrong_names lists {bad!r}, which is a correct spelling of a published name")
-            wrong[bad.lower()] = good
-            wrong[normalize_name("pypi", bad)] = good
+            for key in {bad.lower(), normalize_name("pypi", bad)}:  # the two forms the rules look a name up by
+                if key in published or normalize_name("pypi", key) in (*(normalize_name("pypi", n) for n in published), normalize_name("pypi", good)):
+                    raise ConfigError(f"known_wrong_names lists {bad!r}, which is a correct spelling of a published name")
+                if wrong.setdefault(key, good) != good:
+                    raise ConfigError(f"known_wrong_names gives two answers for {key!r}: {wrong[key]!r} and {good!r}")
         return cls(rows, wrong, [p.lower() for p in prefixes])
 
     def lookup(self, store: str, name: str) -> Optional[dict]:

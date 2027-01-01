@@ -12,10 +12,12 @@ _VERSION_RE = re.compile(
     r"(?:(?:[-_.]?(?P<post>post|rev|r)[-_.]?(?P<postn>\d*))|-(?P<bare>\d+))?"
     r"(?:[-_.]?(?P<dev>dev)[-_.]?(?P<devn>\d*))?"
     r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 
+MAX_LENGTH = 256  # as npm; no real version is longer, and Python refuses to read endless numbers
+MAX_NUMBER = 2**53 - 1  # npm reads no larger one
 _PAST_ANY = (9, 0)  # sorts after every real pre-release or dev number
 
 
@@ -37,7 +39,7 @@ class Version(NamedTuple):
 
 def parse_version(text: str) -> Optional[Version]:
     """Order-preserving key (epoch, release, pre, post, dev, local) for a PEP 440 version, or None."""
-    m = _VERSION_RE.match(text.strip())
+    m = _VERSION_RE.match(text.strip()) if len(text) <= MAX_LENGTH else None
     if not m:
         return None
     rel = [int(x) for x in m.group("rel").split(".")]
@@ -72,10 +74,12 @@ def pep440_satisfied(version: str, spec: str) -> Optional[bool]:
 
 
 def _pep440_clause(version: str, have: Version, op: str, text: str) -> Optional[bool]:
+    if len(text) > MAX_LENGTH:
+        return None
     if op == "===":  # the exact text, not an equal version
         return version.strip().lower() == text.lower()
     if text.endswith(".*"):
-        m = re.fullmatch(r"v?(?:(\d+)!)?(\d+(?:\.\d+)*)\.\*", text)
+        m = re.fullmatch(r"v?(?:(\d+)!)?(\d+(?:\.\d+)*)\.\*", text, re.IGNORECASE | re.ASCII)
         if m is None or op not in ("==", "!="):
             return None
         prefix = [int(x) for x in m.group(2).split(".")]
@@ -99,9 +103,9 @@ def _pep440_clause(version: str, have: Version, op: str, text: str) -> Optional[
         own = have.same_release(want) and not want.is_prerelease and (want.post < 0 or (have.pre, have.post) == (want.pre, want.post))
         return have < want and not own
     if op == ">":  # >1.0 leaves out the post-releases of 1.0 itself, and >1.0rc1 those of 1.0rc1
-        own = have.same_release(want) and have.pre == want.pre and have.post >= 0 and want.post < 0
+        own = have.same_release(want) and have.post >= 0 and want.post < 0 and have.pre == want.pre and want.dev == _PAST_ANY
         return have > want and not own
-    m = re.match(r"^v?(?:\d+!)?(\d+(?:\.\d+)+)", text)
+    m = re.match(r"^v?(?:\d+!)?(\d+(?:\.\d+)+)", text, re.IGNORECASE | re.ASCII)
     if m is None:
         return None  # ~=1 is not allowed: there is nothing to keep fixed
     given = [int(x) for x in m.group(1).split(".")][:-1]
@@ -135,8 +139,8 @@ def npm_satisfied(version: str, spec: str) -> Optional[bool]:
 
 def _npm_parts(text: str) -> Optional[tuple]:
     """(the numbers given before any x, comparison key) of a full or partial npm version, or None."""
-    m = _NPM_BODY.match(text.strip())
-    if not m:
+    m = _NPM_BODY.match(text.strip()) if len(text) <= MAX_LENGTH else None
+    if not m or any(int(n) > MAX_NUMBER for n in m.group("nums").split(".") if n.isdigit()):
         return None
     nums: List[int] = []
     pieces = m.group("nums").split(".")
@@ -147,7 +151,9 @@ def _npm_parts(text: str) -> Optional[tuple]:
     if any(piece.isdigit() for piece in pieces[len(nums) :]):
         return None  # 1.x.3: no number after an x
     if m.group("pre") and len(nums) < 3:
-        return None
+        if len(pieces) < 3:
+            return None
+        return nums, (nums, _semver_pre(None))  # 1.2.x-beta reads as 1.2.x
     return nums, (nums, _semver_pre(m.group("pre")))
 
 
