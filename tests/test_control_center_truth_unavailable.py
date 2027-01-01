@@ -186,7 +186,9 @@ def test_unbound_receipt_backed_prior_evidence_is_rejected(
     assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
 
 
-@pytest.mark.parametrize("clock", [20260804, "not-a-date", ""])
+@pytest.mark.parametrize(
+    "clock", [20260804, "not-a-date", "", "0001-01-01T00:00:00+01:00"]
+)
 def test_cli_reports_unknown_report_age_for_unusable_report_clock(
     tmp_path, monkeypatch, capsys, local_weekly_truth, clock
 ):
@@ -228,3 +230,43 @@ def test_unknown_truth_directs_the_operator_to_truth_not_the_audit_report():
     assert "audit report" not in digest["decision"]
     section = digest["section_digest"][0]
     assert "portfolio truth" in section["next_step"]
+    assert digest["next_step"] == section["next_step"]
+
+
+def test_weekly_reader_rejects_a_repository_identity_publication_rejects(
+    tmp_path, monkeypatch, local_weekly_truth
+):
+    import copy
+
+    from github_repo_auditor import portfolio_truth_validate as validate
+
+    truth = copy.deepcopy(local_weekly_truth)
+    project = truth["projects"][0]
+    project["identity"]["repo_full_name"] = "invalid-name"
+    project["derived"]["attention_state"] = "decision-needed"
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(truth))
+    # Canonicalization is not what rejects this snapshot: the cohort identity check is.
+    monkeypatch.setattr(
+        validate, "canonicalize_prior_security_truth_payload", lambda p, **_: p
+    )
+    assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})
+    project["identity"]["repo_full_name"] = "owner/name"
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(truth))
+    path, payload = weekly_command_center.load_latest_portfolio_truth(tmp_path)
+    assert path is not None and payload["projects"][0]["identity"]["repo_full_name"]
+
+
+def test_weekly_reader_does_not_treat_a_legacy_envelope_as_current(
+    tmp_path, monkeypatch, local_weekly_truth
+):
+    import copy
+
+    from github_repo_auditor import portfolio_truth_validate as validate
+
+    legacy = copy.deepcopy(local_weekly_truth)
+    legacy["schema_version"] = "0.11.0"
+    (tmp_path / "portfolio-truth-latest.json").write_text(json.dumps(legacy))
+    monkeypatch.setattr(
+        validate, "canonicalize_prior_security_truth_payload", lambda p, **_: p
+    )
+    assert weekly_command_center.load_latest_portfolio_truth(tmp_path) == (None, {})

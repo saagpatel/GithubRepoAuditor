@@ -297,7 +297,12 @@ def load_latest_portfolio_truth(
             return None, {}
         # Use the same local snapshot contract as publication and cohort planning.
         # A failed read never establishes freshness or supplies proposal evidence.
+        from github_repo_auditor.github_security_coverage import (
+            DEFAULT_ATTENTION_STATES,
+            derive_default_attention_cohort,
+        )
         from github_repo_auditor.portfolio_truth_validate import (
+            SCHEMA_VERSION,
             canonicalize_prior_security_truth_payload,
             require_bound_prior_security_evidence,
         )
@@ -306,6 +311,23 @@ def load_latest_portfolio_truth(
             payload, security_max_age_hours=security_max_age_hours
         )
         require_bound_prior_security_evidence(payload)
+        # A legacy envelope validates through a migrated copy, so its own decisions
+        # are not the current derivation. Only current snapshots supply evidence.
+        if payload.get("schema_version") != SCHEMA_VERSION:
+            return None, {}
+        # Apply the publication check on the final default-attention cohort.
+        derive_default_attention_cohort(
+            payload,
+            expected_count=sum(
+                (project.get("derived") or {}).get("attention_state")
+                in DEFAULT_ATTENTION_STATES
+                and not str(
+                    (project.get("identity") or {}).get("project_key") or ""
+                ).startswith("supp:")
+                and bool((project.get("identity") or {}).get("repo_full_name"))
+                for project in payload["projects"]
+            ),
+        )
         return path, payload
     except (
         OSError,
@@ -440,8 +462,12 @@ def build_weekly_command_center_digest(
         "headline": headline,
         "decision": decision,
         "why_this_week": why_this_week,
-        "next_step": _safe_text(weekly_story.get("next_step"))
-        or "Open the workbook first, then use the read-only control center.",
+        "next_step": (
+            section_digest[0]["next_step"]
+            if source_is_stale
+            else _safe_text(weekly_story.get("next_step"))
+            or "Open the workbook first, then use the read-only control center."
+        ),
         "queue_pressure_summary": freshness["summary"]
         if source_is_stale
         else queue_pressure_summary,

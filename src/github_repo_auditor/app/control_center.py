@@ -30,6 +30,7 @@ from github_repo_auditor.report_state import (
     parse_iso_datetime,
     report_artifact_datetime,
 )
+from github_repo_auditor.timestamps import source_datetime
 
 
 def run_control_center_mode(args: Any, parser: Any) -> None:
@@ -55,13 +56,20 @@ def run_control_center_mode(args: Any, parser: Any) -> None:
         collection_name=args.collection,
     )
     normalized["governance_summary"] = build_governance_summary(normalized)
+    # An unusable report clock stays in `normalized` for the freshness verdict. The
+    # snapshot's age logic treats it as unknown instead of failing on it.
+    snapshot_source = (
+        normalized
+        if source_datetime(normalized.get("generated_at")) is not None
+        else {**normalized, "generated_at": None}
+    )
     snapshot = build_operator_snapshot(
-        normalized, output_dir=output_dir, triage_view=args.triage_view
+        snapshot_source, output_dir=output_dir, triage_view=args.triage_view
     )
     snapshot = enrich_control_center_snapshot_from_report(normalized, snapshot, args)
     try:
         report_clock = parse_iso_datetime(normalized.get("generated_at"))
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         # An unusable report clock is judged by the freshness check, not here.
         report_clock = None
     artifact_generated_at = report_artifact_datetime(
