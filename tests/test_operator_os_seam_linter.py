@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -481,6 +481,32 @@ def test_identity_resolution_known_aliases_pass(tmp_path: Path) -> None:
     )
 
     assert result.passed
+
+
+@pytest.mark.parametrize("age_hours, read", [(2, True), (30, True), (31, False)])
+def test_identity_resolution_judges_snapshot_age_by_the_report_clock(
+    tmp_path: Path, age_hours: int, read: bool
+) -> None:
+    truth, markdown = _passing_paths(tmp_path)
+    _write_identity_truth(truth)
+    snapshot = tmp_path / "notion.json"
+    snapshot.write_text(
+        json.dumps(
+            {
+                "generated_at": (NOW - timedelta(hours=age_hours)).isoformat(),
+                "projects": [{"title": "Nothing Resolves This Name"}],
+            }
+        )
+    )
+
+    result = lint_operator_os_seams(
+        truth_path=truth,
+        markdown_paths=markdown,
+        notion_snapshot_path=snapshot,
+        now=NOW,
+    )
+
+    assert (not result.passed) is read, [f.detail for f in result.findings]
 
 
 def test_identity_resolution_supplementary_project_resolves(tmp_path: Path) -> None:
