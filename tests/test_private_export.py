@@ -95,7 +95,14 @@ def test_same_selection_for_export_and_campaign(private, tmp_path, monkeypatch):
     token.assert_not_called()
 
 
-def test_private_campaign_refused_before_apply(private, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["github", "notion", "all"])
+def test_private_campaign_refused_before_apply(
+    private, tmp_path, monkeypatch, provider
+):
+    from github_repo_auditor.ops_writeback import apply_github_writeback
+
+    with pytest.raises(private_identity.IdentityError):
+        apply_github_writeback(Mock(), [])
     write = Mock(side_effect=AssertionError)
     monkeypatch.setattr(run_audit, "_apply_ops_writeback", write)
     args = SimpleNamespace(
@@ -103,7 +110,7 @@ def test_private_campaign_refused_before_apply(private, tmp_path, monkeypatch):
         notion=False,
         campaign="audit",
         writeback_apply=True,
-        writeback_target="all",
+        writeback_target=provider,
     )
     report = SimpleNamespace(
         username="sample", errors=[], to_dict=lambda: {"audits": [ROW]}

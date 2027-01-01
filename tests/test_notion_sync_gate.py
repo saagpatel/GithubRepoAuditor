@@ -40,6 +40,10 @@ OK = {"created": 1, "deduped": 0, "updated_projects": 1, "errors": 0}
         (OK, "success"),
         (OK, "private"),
         (OK, "private_target"),
+        (
+            {"created": 0, "deduped": 0, "errors": 0, "updated_projects": 0},
+            "private_unmapped",
+        ),
         (OK, "private_unchanged"),
         ({**OK, "created": 0, "deduped": 1, "updated_projects": 0}, "success"),
         ({**OK, "created": 0, "updated_projects": 0}, "empty"),
@@ -81,7 +85,7 @@ def test_sync_gate_preserves_local_reports(
         skip_forks=False,
         skip_archived=False,
         repos=[sample_metadata.name]
-        if expected in ("targeted", "private_target")
+        if expected in ("targeted", "private_target", "private_unmapped")
         else None,
         diff=None,
         campaign=None,
@@ -106,7 +110,13 @@ def test_sync_gate_preserves_local_reports(
     )
     if expected.startswith("private"):
         args.username = report.username = "user"
-    if expected in ("targeted", "unchanged", "private_target", "private_unchanged"):
+    if expected in (
+        "targeted",
+        "unchanged",
+        "private_target",
+        "private_unchanged",
+        "private_unmapped",
+    ):
         report.baseline_context = run_audit.build_baseline_context_from_args(
             args, scoring_profile="default", portfolio_baseline_size=1
         )
@@ -129,9 +139,20 @@ def test_sync_gate_preserves_local_reports(
                 }
             ),
         )
+    inventory = [sample_metadata]
+    if expected in ("private_target", "private_unmapped"):
+        from copy import deepcopy
+
+        other = deepcopy(sample_metadata)
+        other.name = "another"
+        other.full_name = "user/another"
+        inventory.append(other)
+        monkeypatch.setattr(
+            run_audit, "_load_latest_report", Mock(return_value=(None, None))
+        )
     monkeypatch.setattr(run_audit, "GitHubClient", Mock())
     monkeypatch.setattr(
-        run_audit, "_fetch_repo_metadata", Mock(return_value=([sample_metadata], []))
+        run_audit, "_fetch_repo_metadata", Mock(return_value=(inventory, []))
     )
     monkeypatch.setattr(run_audit, "_analyze_repos", Mock(return_value=report.audits))
     monkeypatch.setattr(run_audit, "_apply_requested_reconciliation", Mock())
@@ -171,8 +192,12 @@ def test_sync_gate_preserves_local_reports(
             Mock(
                 return_value={
                     "owner": "user",
-                    "projects": {"TEST-REPO": "approved"},
-                    "required_projects": {"TEST-REPO": "approved"},
+                    "projects": {"another": "approved"}
+                    if expected == "private_unmapped"
+                    else {"TEST-REPO": "approved"},
+                    "required_projects": {"another": "approved"}
+                    if expected == "private_unmapped"
+                    else {"TEST-REPO": "approved"},
                 }
             ),
         )
@@ -260,18 +285,28 @@ def test_sync_gate_preserves_local_reports(
         run()
     assert sync.call_count == int(expected != "export")
     assert [fn.call_count for fn in followups] == [
-        int(expected in ("success", "empty") or expected.startswith("private"))
+        int(expected in ("success", "empty", "private", "private_unchanged"))
     ] * 7
-    if expected in ("targeted", "unchanged", "private_target", "private_unchanged"):
+    if expected in (
+        "targeted",
+        "unchanged",
+        "private_target",
+        "private_unchanged",
+        "private_unmapped",
+    ):
         issues.assert_not_called()
     else:
         issues.assert_called_once()
     html.assert_called_once()
     events = next(tmp_path.glob("notion-audit-events-*.json"))
-    assert len(json.loads(events.read_text())["events"]) == int(expected != "empty")
-    if expected.startswith("private"):
+    assert len(json.loads(events.read_text())["events"]) == int(
+        expected not in ("empty", "private_unmapped")
+    )
+    if expected.startswith("private") and expected != "private_unmapped":
         assert (
             json.loads(events.read_text())["events"][0]["localProjectId"] == "approved"
         )
+        if expected == "private_target":
+            return
         for fn in (followups[1], followups[4]):
             assert fn.call_args.args[1] == {"test-repo": {"localProjectId": "approved"}}

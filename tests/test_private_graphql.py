@@ -136,8 +136,8 @@ def test_private_inventory_never_falls_back_to_cached_or_public(
     args.graphql = False
     client = run_audit.GitHubClient()
     monkeypatch.setattr(client, "get_authenticated_user", lambda: login)
-    page = Mock(return_value=[])
-    monkeypatch.setattr(client, "_paginate", page)
+    page = Mock(return_value=Mock(status_code=200, json=lambda: [], headers={}))
+    monkeypatch.setattr(client, "_request", page)
     monkeypatch.setattr(client, "list_repos", Mock(side_effect=AssertionError))
     with pytest.raises(ValueError, match="owner inventory"):
         run_audit._fetch_repo_metadata(args, client)
@@ -146,3 +146,45 @@ def test_private_inventory_never_falls_back_to_cached_or_public(
         assert page.call_args.args[0].endswith("/user/repos")
     else:
         page.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "problem", ["shape", "repeated", "malformed", "missing", "contradiction", None]
+)
+def test_owner_continuation(metadata, monkeypatch, problem):
+    from github_repo_auditor.github_client import API_BASE
+
+    client = run_audit.GitHubClient()
+
+    def link(page, rel):
+        return (
+            f'<{API_BASE}/user/repos?per_page=100&type=owner&page={page}>; rel="{rel}"'
+        )
+
+    header = link(2, "next") + ", " + link(2, "last")
+    first = Mock(
+        status_code=200,
+        json=lambda: [{"full_name": "sample/widget"}],
+        headers={"Link": header},
+    )
+    second = Mock(
+        status_code=200,
+        json=lambda: {} if problem == "shape" else [{"full_name": "sample/other"}],
+        headers={"Link": link(1, "prev")},
+    )
+    if problem == "repeated":
+        second.headers["Link"] = header
+    if problem == "malformed":
+        second.headers["Link"] = "invalid"
+    if problem == "missing":
+        first.headers["Link"] = link(2, "last")
+    if problem == "contradiction":
+        second.headers["Link"] = link(3, "last")
+    request = Mock(side_effect=[first, second])
+    monkeypatch.setattr(client, "_request", request)
+    if problem:
+        with pytest.raises(ValueError):
+            client._private_inventory()
+    else:
+        assert len(client._private_inventory()) == 2
+    assert request.call_count == (1 if problem == "missing" else 2)

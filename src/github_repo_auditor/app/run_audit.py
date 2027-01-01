@@ -217,7 +217,7 @@ def _notion_campaign(args) -> bool:
     return bool(
         getattr(args, "campaign", None)
         and args.writeback_apply
-        and args.writeback_target in {"notion", "all"}
+        and args.writeback_target in {"github", "notion", "all"}
     )
 
 
@@ -1378,7 +1378,7 @@ def _write_report_outputs(
                 sync_config = None
             if not sync_token or not sync_config:
                 notion_incomplete = True
-            else:
+            elif not (selection and targeted_export):
                 from github_repo_auditor.notion_dashboard import create_notion_dashboard
                 from github_repo_auditor.quick_wins import find_quick_wins
 
