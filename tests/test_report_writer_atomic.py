@@ -165,23 +165,6 @@ def test_a_read_only_report_is_not_replaced(tmp_path):
     assert _leftovers(tmp_path, destination) == []
 
 
-def test_a_replacement_that_cannot_keep_its_group_drops_group_and_other_access(
-    tmp_path, monkeypatch
-):
-    report = _make_report()
-    destination = _destination(report, tmp_path)
-    destination.write_text('{"previous": true}')
-    destination.chmod(0o664)
-
-    def refuse(*_args):
-        raise PermissionError("cannot change group")
-
-    monkeypatch.setattr(os, "fchown", refuse)
-    write_json_report(report, tmp_path)
-    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
-    assert load_unique_json(destination.read_text())["username"] == report.username
-
-
 def test_a_dangling_symlink_is_refused_without_touching_a_neighbour(tmp_path):
     report = _make_report()
     destination = _destination(report, tmp_path)
@@ -219,31 +202,6 @@ def test_failure_while_opening_the_staged_file_keeps_the_previous_report(
     assert _leftovers(tmp_path, destination) == []
 
 
-def test_a_replacement_that_cannot_keep_the_owner_is_refused(tmp_path, monkeypatch):
-    report = _make_report()
-    destination = _destination(report, tmp_path)
-    destination.write_text('{"previous": true}')
-    real = os.fstat
-
-    def other_owner(fd):
-        result = real(fd)
-        return os.stat_result(
-            (result.st_mode, result.st_ino, result.st_dev, result.st_nlink)
-            + (result.st_uid + 1, result.st_gid)
-            + tuple(result)[6:]
-        )
-
-    def refuse(*_args):
-        raise PermissionError("cannot change owner")
-
-    monkeypatch.setattr(os, "fstat", other_owner)
-    monkeypatch.setattr(os, "fchown", refuse)
-    with pytest.raises(PermissionError):
-        write_json_report(report, tmp_path)
-    assert destination.read_text() == '{"previous": true}'
-    assert _leftovers(tmp_path, destination) == []
-
-
 def test_a_staging_name_collision_never_removes_the_other_file(tmp_path, monkeypatch):
     report = _make_report()
     destination = _destination(report, tmp_path)
@@ -257,36 +215,78 @@ def test_a_staging_name_collision_never_removes_the_other_file(tmp_path, monkeyp
     assert destination.read_text() == '{"previous": true}'
 
 
-def test_a_storage_error_while_keeping_the_group_is_not_reported_as_success(
-    tmp_path, monkeypatch
+def _assert_replaced_in_place(destination, inode):
+    assert destination.stat().st_ino == inode
+    assert load_unique_json(destination.read_text())["username"] == "user"
+
+
+@pytest.mark.parametrize("change", ["owner", "group"])
+def test_a_report_a_rename_would_chown_is_written_in_place(
+    tmp_path, monkeypatch, change
 ):
     report = _make_report()
     destination = _destination(report, tmp_path)
     destination.write_text('{"previous": true}')
-    destination.chmod(0o640)
+    destination.chmod(0o664)
+    inode = destination.stat().st_ino
+    real = os.fstat
 
-    def storage_error(*_args):
-        raise OSError(5, "input/output error")
+    def other(fd):
+        result = real(fd)
+        if result.st_ino == inode:
+            return result
+        uid = result.st_uid + (change == "owner")
+        gid = result.st_gid + (change == "group")
+        return os.stat_result(
+            (result.st_mode, result.st_ino, result.st_dev, result.st_nlink)
+            + (uid, gid)
+            + tuple(result)[6:]
+        )
 
-    monkeypatch.setattr(os, "fchown", storage_error)
-    with pytest.raises(OSError):
-        write_json_report(report, tmp_path)
-    assert destination.read_text() == '{"previous": true}'
-    assert stat.S_IMODE(destination.stat().st_mode) == 0o640
+    monkeypatch.setattr(os, "fstat", other)
+    write_json_report(report, tmp_path)
+    _assert_replaced_in_place(destination, inode)
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o664
     assert _leftovers(tmp_path, destination) == []
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="file ACLs are checked on macOS")
-def test_a_report_with_an_acl_is_refused_rather_than_exposed(tmp_path):
-    import subprocess
-
+def test_a_hard_linked_report_is_updated_under_every_name(tmp_path):
     report = _make_report()
     destination = _destination(report, tmp_path)
     destination.write_text('{"previous": true}')
-    subprocess.run(
-        ["chmod", "+a", "user:nobody deny read", str(destination)], check=True
-    )
-    with pytest.raises(OSError, match="ACL"):
-        write_json_report(report, tmp_path)
-    assert destination.read_text() == '{"previous": true}'
-    assert _leftovers(tmp_path, destination) == []
+    other = tmp_path / "copy.json"
+    os.link(destination, other)
+    inode = destination.stat().st_ino
+    write_json_report(report, tmp_path)
+    _assert_replaced_in_place(destination, inode)
+    assert other.read_text() == destination.read_text()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="file ACLs are checked on macOS")
+@pytest.mark.parametrize("extra", ["acl", "acl-and-xattr", "folder-acl"])
+def test_a_report_with_access_controls_keeps_them(tmp_path, extra):
+    import subprocess
+
+    report = _make_report()
+    folder = tmp_path / "out"
+    folder.mkdir()
+    destination = _destination(report, folder)
+    destination.write_text('{"previous": true}')
+    inode = destination.stat().st_ino
+    deny = "user:nobody deny read"
+    if extra in {"acl", "acl-and-xattr"}:
+        subprocess.run(["chmod", "+a", deny, str(destination)], check=True)
+    if extra == "acl-and-xattr":
+        subprocess.run(["xattr", "-w", "user.note", "x", str(destination)], check=True)
+    if extra == "folder-acl":
+        subprocess.run(
+            ["chmod", "+a", "user:nobody allow read,file_inherit", str(folder)],
+            check=True,
+        )
+    write_json_report(report, folder)
+    _assert_replaced_in_place(destination, inode)
+    if extra != "folder-acl":
+        listing = subprocess.run(
+            ["/bin/ls", "-le", str(destination)], capture_output=True, text=True
+        ).stdout
+        assert "deny read" in listing

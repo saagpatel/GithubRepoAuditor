@@ -6,7 +6,6 @@ import re
 import secrets
 import stat
 import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -106,38 +105,48 @@ def _has_preflight_issues(preflight_summary: dict) -> bool:
 # ── JSON Report ──────────────────────────────────────────────────────
 
 
-def _keep_access_controls(source: Path, staged: Path | None) -> None:
-    """Carry a file-specific ACL to the staged file, or refuse when that is impossible.
+def _has_extra_access_controls(*paths: Path) -> bool:
+    """Whether a path carries an ACL or extended attributes that a new file would lack."""
+    for path in paths:
+        if hasattr(os, "listxattr"):
+            names = os.listxattr(path)
+            if (
+                "system.posix_acl_default" in names
+                or "system.posix_acl_access" in names
+            ):
+                return True
+        else:
+            listing = subprocess.run(
+                ["/bin/ls", "-ld", str(path)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            if listing.split()[0][-1] in "+@":
+                return True
+    return False
 
-    Linux keeps a POSIX access ACL as an extended attribute, which is copied. macOS
-    has no copy in the standard library, so a report with an ACL is refused before
-    anything is staged (``staged`` is ``None`` for that check).
-    """
-    if hasattr(os, "listxattr"):
-        acl = "system.posix_acl_access"
-        if staged is not None and acl in os.listxattr(source):
-            os.setxattr(staged, acl, os.getxattr(source, acl))
-    elif staged is None and sys.platform == "darwin":
-        listing = subprocess.run(
-            ["/bin/ls", "-ld", str(source)], capture_output=True, text=True, check=True
-        ).stdout
-        if listing.split()[0].endswith("+"):
-            raise OSError(f"{source} has an ACL that a replacement cannot keep")
+
+def _write_json_in_place(path: Path, data: object) -> None:
+    with open(path, "w") as handle:
+        json.dump(data, handle, indent=2, allow_nan=False)
 
 
 def _write_json_atomic(path: Path, data: object) -> None:
-    """Replace ``path`` with ``data`` as JSON, or leave it untouched and leave nothing behind.
+    """Replace ``path`` with ``data`` as JSON without losing the previous report.
 
-    The JSON is written to a sibling file and renamed over the destination, so a
-    failure at any point keeps the previous file. A symlinked destination is
-    resolved once and its target replaced, as a plain ``open(path, "w")`` would
-    write through it; a link that cannot be resolved is refused. An existing file
-    keeps its mode, owner and ACL, and where possible its group; when only the
-    group cannot be kept, group and other access are dropped rather than granted
-    to another group. If the owner or an ACL cannot be kept the write is refused.
-    A new file gets the ordinary umask mode. A read-only report or a special file
-    is refused.
+    The report is validated in full first, so a non-finite number or an error while
+    building it never reaches the destination. An ordinary report is then replaced
+    by renaming a staged sibling over it, so a failure while writing keeps the
+    previous file and leaves no temporary file. A symlinked destination is resolved
+    once and its target replaced, as a plain ``open(path, "w")`` would write
+    through it; a link that cannot be resolved is refused. A report that a rename
+    would change for its readers (another hard link, a different owner or group,
+    an ACL or extended attributes on it or its folder) is written in place instead,
+    so its access is never widened. A new file gets the ordinary umask mode, and a
+    read-only report or a special file is refused.
     """
+    json.dumps(data, allow_nan=False)  # validation only: fail before touching disk
     target = Path(os.path.realpath(path, strict=True)) if os.path.islink(path) else path
     try:
         existing = target.stat()
@@ -147,7 +156,9 @@ def _write_json_atomic(path: Path, data: object) -> None:
         if not stat.S_ISREG(existing.st_mode):
             raise OSError(f"{target} is not a regular file")
         os.close(os.open(target, os.O_WRONLY))  # refuses a read-only report
-        _keep_access_controls(target, None)
+        if existing.st_nlink > 1 or _has_extra_access_controls(target, target.parent):
+            _write_json_in_place(target, data)
+            return
     temporary = target.with_name(f".report-{secrets.token_hex(8)}.tmp")
     # Created before the cleanup scope, so a name collision never removes a file
     # that this call did not create.
@@ -161,22 +172,27 @@ def _write_json_atomic(path: Path, data: object) -> None:
             os.close(descriptor)
             temporary.unlink(missing_ok=True)
             raise
+    keeps_owner = True
     try:
         with staged_file as handle:
-            json.dump(data, handle, indent=2, allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
             if existing is not None:
-                mode = stat.S_IMODE(existing.st_mode)
-                try:
-                    os.fchown(handle.fileno(), existing.st_uid, existing.st_gid)
-                except PermissionError:
-                    if os.fstat(handle.fileno()).st_uid != existing.st_uid:
-                        raise
-                    mode &= 0o700
-                _keep_access_controls(target, temporary)
-                os.fchmod(handle.fileno(), mode)
-        os.replace(temporary, target)
+                staged = os.fstat(handle.fileno())
+                # A rename would change the owner or group of the report.
+                keeps_owner = (staged.st_uid, staged.st_gid) == (
+                    existing.st_uid,
+                    existing.st_gid,
+                )
+            if keeps_owner:
+                json.dump(data, handle, indent=2, allow_nan=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+                if existing is not None:
+                    os.fchmod(handle.fileno(), stat.S_IMODE(existing.st_mode))
+        if keeps_owner:
+            os.replace(temporary, target)
+        else:
+            temporary.unlink(missing_ok=True)
+            _write_json_in_place(target, data)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
