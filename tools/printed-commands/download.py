@@ -16,12 +16,14 @@ PROTOCOL = "https"
 
 def download(url: str) -> bytes:
     """The body of a complete answer with status 200. Nothing else is taken: no part, no redirect, no other protocol."""
+    if not re.fullmatch(rf"{PROTOCOL}://[\w.-]+(?::\d+)?/[!-~]*", url, re.ASCII):  # curl reads @NAME as a file of addresses
+        raise Odd(f"{url} is not a plain {PROTOCOL} address")
     command = [
         "curl", "-q", "--silent", "--show-error", "--globoff", "--proto", f"={PROTOCOL}", "--connect-timeout", "25", "--max-time", str(MAX_SECONDS),
         "--max-filesize", str(MAX_BYTES), "--user-agent", USER_AGENT, "--write-out", "%{stderr}\n%{http_code}%{header_json}", "--url", url,
     ]
     try:
-        with tempfile.TemporaryFile() as said, subprocess.Popen(command, stdout=subprocess.PIPE, stderr=said) as curl:
+        with tempfile.TemporaryFile() as said, subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=said) as curl:
             body = curl.stdout.read(MAX_BYTES + 1)  # ends with curl, which minds the time
             if len(body) > MAX_BYTES:  # before 8.4 curl minds the size only when it is announced
                 curl.kill()

@@ -104,9 +104,18 @@ class DownloadTests(ToolTestCase):
                 self.assertLess(time.monotonic() - start, 8)
 
     def test_addresses(self):
-        for url in ("https://127.0.0.1:1/a", "file:///etc/hosts", "ftp://127.0.0.1/a", "-o/tmp/x", "", "http://[a", "http://127.0.0.1:1/a\0b"):
-            with self.subTest(url), self.assertRaises(Odd):
-                download.download(url)
+        with unittest.mock.patch.object(download.subprocess, "Popen", side_effect=AssertionError("starts curl")):
+            for url in ("@-", "@/etc/hosts", "-o/tmp/x", "", "127.0.0.1/a", "https://127.0.0.1/a", "file:///etc/hosts", "ftp://127.0.0.1/a", "http://", "http://a", "http://[a/", "http://@a/", "http://u:p@a/", "http://a/\0b", "http://a/b c", "http://a/\n@-", "http://a/\u00e9", " http://a/"):
+                with self.subTest(url), self.assertRaisesRegex(Odd, "is not a plain http address"):
+                    download.download(url)
+
+    def test_what_curl_gets(self):
+        with unittest.mock.patch.object(download.subprocess, "Popen", side_effect=OSError("stop")) as started, unittest.mock.patch.object(download, "PROTOCOL", "https"):
+            self.assertRaises(Odd, download.download, "https://a.invalid/@scope%2fb?c=[1]")
+        command = started.call_args.args[0]
+        self.assertEqual((command[0], command[1], command[-2:]), ("curl", "-q", ["--url", "https://a.invalid/@scope%2fb?c=[1]"]))
+        self.assertIn("=https", command)
+        self.assertEqual(started.call_args.kwargs["stdin"], download.subprocess.DEVNULL)
 
     def test_without_curl(self):
         with unittest.mock.patch.dict("os.environ", {"PATH": "/nowhere"}), self.assertRaisesRegex(Odd, "http://127.0.0.1/a: .*curl"):
