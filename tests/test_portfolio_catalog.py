@@ -739,3 +739,18 @@ def test_live_catalog_migration_is_lossless_for_every_entry() -> None:
             f"group '{group_key}' resolves to a different path: "
             f"{before_path} vs {after_path}"
         )
+
+
+def test_invalid_enum_reported_even_when_default_exists(tmp_path):
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "defaults:\n  criticality: medium\n"
+        "repos:\n  demo:\n    criticality: hihg\n"
+        "groups:\n  g:\n    path_prefixes: [a]\n    criticality: hihg\n",
+        encoding="utf-8",
+    )
+    loaded = load_portfolio_catalog(catalog)
+    assert any(
+        "entry 'demo' has invalid criticality: hihg" in e for e in loaded["errors"]
+    )
+    assert any("group 'g' has invalid criticality: hihg" in e for e in loaded["errors"])
