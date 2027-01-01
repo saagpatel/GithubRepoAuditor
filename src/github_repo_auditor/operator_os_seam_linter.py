@@ -25,7 +25,7 @@ from github_repo_auditor.portfolio_truth_sources import (
     WORKSPACE_DISCOVERY_POLICY_VERSION,
     workspace_exclusion_reason,
 )
-from github_repo_auditor.private_identity import private_identity
+from github_repo_auditor.private_identity import IdentityError, private_identity
 from github_repo_auditor.project_registry import (
     BRIDGE_CANONICAL_KEY_DISAGREEMENTS,
     DEFAULT_NOTION_PROJECTION_ONLY_ROWS,
@@ -749,8 +749,17 @@ def _check_identity_resolution(
         for path in (bridge_db_path, notification_db_path, notion_snapshot_path)
     ):
         return []
-    selected = private_identity()
-    resolver = _resolver(truth, selected)
+    try:
+        selected = private_identity()
+        resolver = _resolver(truth, selected)
+    except IdentityError:
+        return [
+            _identity_finding(
+                artifact="identity-policy",
+                violation="invalid identity policy",
+                detail="Verify the private identity file, digest and registry bindings.",
+            )
+        ]
     projection = (
         selected["registry"]["notion_projection_only_rows"]
         if selected
@@ -897,6 +906,11 @@ def _resolver(truth, selected):
     }
     # Retain unambiguous historical flattened project slugs for lint only.
     reserved = set(owners)
+    titles = {
+        _identity_norm(raw, qualified=True)
+        for raw in selected["registry"]["notion_title_aliases"]
+    }
+    reserved.update(titles)
     reserved.update(
         c["normalized_form"] for c in registry["warnings"]["normalized_key_collisions"]
     )
@@ -918,7 +932,9 @@ def _resolver(truth, selected):
     registered = result.copy()
     for alias, canonical in selected["aliases"].items():
         form = _identity_norm(alias, qualified=True)
-        if form in owners and not owners[form]:
+        if (form in owners and not owners[form]) or (
+            form in titles and form not in owners
+        ):
             continue
         if is_qualified(form) and form in registered:
             if identity_key(registered[form]) != identity_key(canonical):

@@ -284,3 +284,71 @@ def test_private_store_access(select, tmp_path):
         db.execute("create table notification_feed(project text)")
         db.execute("insert into notification_feed values ('Widget')")
     assert check() == []
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_unresolved_title_reserves_slug(select, ambiguous):
+    d = sample()
+    d["registry"].update(
+        supplementary=[],
+        notion_title_aliases={"Old-Name": "Widget"},
+        overrides={} if ambiguous else {"Widget": "retired"},
+    )
+    select(d)
+    rows = [project("old/name", "sample/new", "New"), project("a", "alpha/widget")]
+    if ambiguous:
+        rows.append(project("b", "beta/widget"))
+    assert "oldname" not in lint._build_identity_resolver(dict(projects=rows))
+
+
+@pytest.mark.parametrize("problem", ["missing", "incorrect", "conflict"])
+def test_invalid_policy_refreshes_worklist(
+    select, monkeypatch, tmp_path, capsys, problem
+):
+    from tests.test_operator_os_seam_linter import (
+        _passing_paths,
+        _refresh_truth_for_cli,
+    )
+
+    truth, markdown = _passing_paths(tmp_path)
+    _refresh_truth_for_cli(truth)
+    snapshot = tmp_path / "private-marker.json"
+    snapshot.write_text('{"projects":[]}')
+    data = inputs()
+    if problem == "conflict":
+        data["registry"]["overrides"]["sample/widget"] = "private-unavailable"
+    path = select(data)
+    if problem == "missing":
+        monkeypatch.delenv("GHRA_IDENTITY_SHA256")
+    if problem == "incorrect":
+        monkeypatch.setenv("GHRA_IDENTITY_SHA256", "0" * 64)
+    worklist = tmp_path / "worklist.json"
+    worklist.write_text('{"items":[],"state":"pass"}')
+    rc = lint.main(
+        [
+            "--truth",
+            str(truth),
+            "--markdown",
+            str(markdown[0]),
+            "--identity-resolution",
+            "--notion-snapshot",
+            str(snapshot),
+            "--worklist-output",
+            str(worklist),
+            "--json",
+        ]
+    )
+    output = capsys.readouterr()
+    assert rc == 1 and json.loads(output.out)["state"] == "fail"
+    assert (
+        json.loads(worklist.read_text())["items"][0]["target_id"] == "identity-policy"
+    )
+    text = output.out + output.err + worklist.read_text()
+    for secret in (
+        str(path),
+        str(snapshot),
+        "private-unavailable",
+        "sample/widget",
+        "0" * 64,
+    ):
+        assert secret not in text
