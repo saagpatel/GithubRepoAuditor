@@ -188,6 +188,26 @@ class ExportSelection:
     identities: tuple[tuple[str, str], ...]
     bindings: tuple[tuple[str, str], ...]
 
+    campaign: bool
+
+    def verify_campaign(self, actions: list[dict], previous_state: dict | None) -> None:
+        allowed = set(self.identities)
+        full_names = {full.casefold() for _, full in allowed}
+        history = (previous_state or {}).get("actions", {})
+        if (
+            not self.campaign
+            or any(
+                (action["repo"], action.get("repo_full_name")) not in allowed
+                for action in actions
+            )
+            or any(
+                not isinstance(old.get("repo_full_name"), str)
+                or old["repo_full_name"].casefold() not in full_names
+                for old in history.values()
+            )
+        ):
+            raise IdentityError("Private campaign exceeds the checked audit scope.")
+
     def project_map(self) -> dict[str, dict]:
         return {name: {"localProjectId": page} for name, page in self.bindings}
 
@@ -215,6 +235,7 @@ def select_export(
             for name, _ in identities
             if name.casefold() in pages
         ),
+        campaign,
     )
 
 
@@ -265,9 +286,11 @@ def export_notion_events(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     events_path = output_dir / f"notion-audit-events-{date}.json"
-    events_path.write_text(json.dumps(output, indent=2))
+    payload = json.dumps(output, indent=2)
+    events_path.write_text(payload)
 
     return {
+        **({"event_payload": payload} if selection is not None else {}),
         "events_path": events_path,
         "event_count": len(events),
         "unmapped": unmapped,

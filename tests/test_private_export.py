@@ -114,3 +114,99 @@ def test_metadata_before_analysis(private, sample_metadata):
     ]:
         with pytest.raises(private_identity.IdentityError):
             run_audit._export_scope(args, batch, errors)
+
+
+def test_historical_campaign_scope(private, monkeypatch):
+    selection = notion_export.select_export([ROW], SCOPE, targeted=True, campaign=True)
+    foreign = {"metadata": {"name": "Elsewhere", "full_name": "other/Elsewhere"}}
+    event_only = notion_export.select_export(
+        [foreign], frozenset({"other/Elsewhere"}), targeted=True, campaign=False
+    )
+    token = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(notion_sync, "get_notion_token", token)
+    with pytest.raises(private_identity.IdentityError):
+        notion_sync.sync_campaign_actions(
+            [],
+            {},
+            apply=True,
+            selection=selection,
+            previous_state={
+                "actions": {"stale": {"repo_full_name": "other/Elsewhere"}}
+            },
+        )
+    with pytest.raises(private_identity.IdentityError):
+        notion_sync.sync_campaign_actions(
+            [{"repo": "Elsewhere", "repo_full_name": "other/Elsewhere"}],
+            {},
+            apply=True,
+            selection=event_only,
+        )
+    token.assert_not_called()
+
+
+def test_concurrent_export_does_not_redirect_sync(private, monkeypatch, tmp_path):
+    first = notion_export.select_export([ROW], SCOPE, targeted=False, campaign=False)
+    previous = notion_export.export_notion_events(
+        {"audits": [ROW], "generated_at": "2025-01-01"}, tmp_path, selection=first
+    )
+    private.return_value["projects"]["widget"] = "other-page"
+    second = notion_export.select_export([ROW], SCOPE, targeted=False, campaign=False)
+    later = notion_export.export_notion_events(
+        {"audits": [ROW], "generated_at": "2025-01-01"}, tmp_path, selection=second
+    )
+    assert later["events_path"] == previous["events_path"]
+    assert (
+        json.loads(later["events_path"].read_text())["events"][0]["localProjectId"]
+        == "other-page"
+    )
+    monkeypatch.setattr(notion_sync, "get_notion_token", lambda: "fixture")
+    monkeypatch.setattr(
+        notion_sync, "_load_notion_config", lambda _: {"events_database_id": "db"}
+    )
+    monkeypatch.setattr(notion_sync, "_query_existing_event_keys", lambda *_: set())
+    create = Mock(return_value="event")
+    update = Mock(return_value=True)
+    monkeypatch.setattr(notion_sync, "_create_event_page", create)
+    monkeypatch.setattr(notion_sync, "_update_project_fields", update)
+    monkeypatch.setattr(notion_sync.time, "sleep", lambda _: None)
+    with pytest.raises(private_identity.IdentityError):
+        notion_sync.sync_notion_events(previous["events_path"])
+    result = notion_sync.sync_notion_events(
+        previous["events_path"], event_payload=previous["event_payload"]
+    )
+    assert result["created"] == 1
+    assert create.call_args.args[0]["localProjectId"] == PAGE
+    assert update.call_args.args[0] == PAGE
+
+
+def test_combined_apply_checks_history_before_github(private, monkeypatch, tmp_path):
+    from github_repo_auditor import ops_writeback, warehouse
+
+    selection = notion_export.select_export([ROW], SCOPE, targeted=True, campaign=True)
+    args = SimpleNamespace(
+        campaign="audit",
+        writeback_apply=True,
+        writeback_target="all",
+        portfolio_profile="default",
+        collection=None,
+        max_actions=1,
+    )
+    previous = {"actions": {"old": {"repo_full_name": "other/Elsewhere"}}}
+    monkeypatch.setattr(warehouse, "load_latest_campaign_state", lambda *_: previous)
+    monkeypatch.setattr(
+        ops_writeback, "build_campaign_bundle", lambda *a, **kw: ({}, [])
+    )
+    github = Mock(side_effect=AssertionError)
+    notion = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(ops_writeback, "apply_github_writeback", github)
+    monkeypatch.setattr(notion_sync, "sync_campaign_actions", notion)
+    with pytest.raises(private_identity.IdentityError):
+        run_audit._apply_ops_writeback(
+            SimpleNamespace(to_dict=lambda: {}),
+            args,
+            Mock(),
+            tmp_path,
+            selection=selection,
+        )
+    github.assert_not_called()
+    notion.assert_not_called()

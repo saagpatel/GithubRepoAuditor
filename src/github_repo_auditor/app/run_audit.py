@@ -1013,6 +1013,9 @@ def _apply_ops_writeback(
         max_actions=args.max_actions,
         writeback_target=args.writeback_target,
     )
+    if selection is not None and _notion_campaign(args):
+        # Validate historical closures before either provider in a combined apply.
+        selection.verify_campaign(actions, previous_state)
     campaign_summary["sync_mode"] = args.campaign_sync_mode
     report.campaign_summary = campaign_summary
     report.writeback_preview = build_writeback_preview(
@@ -1327,7 +1330,9 @@ def _write_report_outputs(
             sync_config = None
             try:
                 result = sync_notion_events(
-                    notion_result["events_path"], Path("config")
+                    notion_result["events_path"],
+                    Path("config"),
+                    event_payload=notion_result["event_payload"] if selection else None,
                 )
                 if _notion_events_complete(result, notion_result["event_count"]):
                     notion_events_synced = True

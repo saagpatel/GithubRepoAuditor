@@ -196,12 +196,22 @@ def _update_project_fields(
 def sync_notion_events(
     events_path: Path,
     config_dir: Path = Path("config"),
+    *,
+    event_payload: str | None = None,
 ) -> dict:
     """Push audit events. Errors count failed creates and failed project updates.
 
     A created event still counts as created when its project update fails.
     Callers must check errors even when created plus deduped covers the export.
     """
+    from github_repo_auditor.notion_export import private_export_requested
+    from github_repo_auditor.private_identity import IdentityError
+
+    if event_payload is None and private_export_requested():
+        raise IdentityError(
+            "Private event sync requires the validated in-memory export."
+        )
+
     token = get_notion_token()
     if not token:
         print("  NOTION_TOKEN not set. Skipping Notion sync.", file=sys.stderr)
@@ -220,7 +230,9 @@ def sync_notion_events(
 
     # Load events
     try:
-        data = json.loads(events_path.read_text())
+        data = json.loads(
+            event_payload if event_payload is not None else events_path.read_text()
+        )
     except (json.JSONDecodeError, OSError) as exc:
         print(f"  Failed to read events file: {exc}", file=sys.stderr)
         return {"skipped": True, "reason": str(exc)}
@@ -348,9 +360,7 @@ def sync_campaign_actions(
     if selection is None and private_export_requested():
         raise IdentityError("Private campaign requires independent audit coverage.")
     if selection is not None:
-        allowed = set(selection.identities)
-        if any((a["repo"], a.get("repo_full_name")) not in allowed for a in actions):
-            raise IdentityError("Campaign action is outside the checked audit scope.")
+        selection.verify_campaign(actions, previous_state)
 
     token = get_notion_token()
     if not token:
