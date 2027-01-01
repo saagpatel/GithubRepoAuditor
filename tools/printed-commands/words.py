@@ -26,6 +26,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
         first = False
         if (
             c in "\r\n#[(&>;|`)"  # an operator, comment, redirect or bracket ends the command
+            or (c == "}" and s[i + 1 : i + 2] in ("", " ", "\t", ";"))  # the end of a block
             or (c == "=" and not s.startswith("==", i))
             or s.startswith(("...", "…", "\\u"), i)  # an ellipsis, or an escaped non-ASCII mark in source
             or (not c.isascii() and not c.isalnum())
@@ -37,13 +38,13 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
         j = i
         q: Optional[str] = None
         depth = 0
-        stop_after = False
+        stop_after = quoted = False
         while j < n:
             ch = s[j]
             if q:
                 if ch == q:
                     q = None
-                elif ch == "\\" and q == '"' and j + 1 < n:
+                elif ch == "\\" and q == '"' and s[j + 1 : j + 2] in ('"', "\\", "$", "`"):
                     buf.append(s[j + 1])
                     j += 1
                 else:
@@ -57,10 +58,12 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 opener = (j == i or s[j - 1] == "=") and nxt not in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n")
                 if opener and s.find(ch, j + 1, j + 4000) != -1:
                     q = ch
+                    quoted = True
                     j += 1
                     continue
                 if j == i and ch == nxt and s[j + 2 : j + 3] in ("", " ", "\t"):
-                    j += 2  # empty quoted string
+                    quoted = True
+                    j += 2
                     break
                 stop_after = True
                 break
@@ -97,7 +100,7 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 if tok:
                     toks.append(tok)
                 break
-        if tok:
+        if tok or quoted:  # '' is a word as well
             toks.append(tok)
         if stop_after:
             break

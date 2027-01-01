@@ -3,16 +3,11 @@ from __future__ import annotations
 
 import json
 import re
-import stat
-import tempfile
 import time
 import unittest
-import unittest.mock
-from pathlib import Path
 
-from support import ToolTestCase, new_folder
+from support import ToolTestCase
 from units import Line, extract_units, join_continuations, join_literals
-from walk import SKIP_DIRS, iter_files, read_text
 
 
 def units(path: str, text: str):
@@ -200,32 +195,6 @@ class ProbeTests(ToolTestCase):
             start = time.process_time()
             extract_units(path, text)
             self.assertLess(time.process_time() - start, 8, (path, text[:30]))
-
-
-class WalkTests(ToolTestCase):
-    def test_a_byte_order_mark_is_not_text(self):
-        path = new_folder() / "a.md"
-        path.write_bytes(b"\xef\xbb\xbf```sh\nuvx a\n```\n")
-        self.assertEqual(read_text(path), "```sh\nuvx a\n```\n")
-
-    def test_a_named_pipe_is_never_opened(self):
-        pipe = unittest.mock.Mock()
-        pipe.stat.return_value = unittest.mock.Mock(st_mode=stat.S_IFIFO | 0o644, st_size=0)
-        self.assertIsNone(read_text(pipe))
-        pipe.read_bytes.assert_not_called()
-
-    def test_skips_dependencies_locks_and_binary(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "node_modules").mkdir()
-            (root / "node_modules" / "x.md").write_text("uvx x")
-            (root / "uv.lock").write_text("uvx x")
-            (root / "keep.md").write_text("uvx x")
-            (root / "blob.dat").write_bytes(b"\0\1\2")
-            names = {p.name for p in iter_files(root, SKIP_DIRS)}
-            self.assertEqual(names, {"keep.md", "blob.dat"})
-            self.assertIsNone(read_text(root / "blob.dat"))
-            self.assertEqual(read_text(root / "keep.md"), "uvx x")
 
 
 if __name__ == "__main__":

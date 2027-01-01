@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterator, List, Optional, Set, Tuple
 
-from units import Unit, fenced, shellish, tick_runs
+from units import COMMAND_KEY, Unit, fenced, shellish, tick_runs
 from words import is_placeholder, strip_trailing_punct, tokenize
 
 def _flags(values: str) -> str:
@@ -244,7 +244,7 @@ def build_command(launcher_text: str, tokens: List[str], line: int, text: str, l
     # flags before the verb count too: pnpm --package=NAME dlx COMMAND
     tokens = [w for flag in re.findall(_pre_verb_flag(launcher_text), launcher_text) for w in flag.split()] + tokens
     if not exact:
-        tokens = [t for t in map(strip_trailing_punct, tokens) if t]
+        tokens = [word for t in tokens if (word := strip_trailing_punct(t)) or not t]  # '' is a word of its own
     cmd = Command(launcher=launcher, line=line, text=text, level=level)
     if launcher.startswith("mcp-audit"):
         if not tokens:
@@ -287,10 +287,6 @@ _ENV_PREFIX = re.compile(r"^\s*(?:\$\s+)?(?:env\s+)?(?:[A-Za-z_]\w*=(?:\"[^\"]*\
 _SHELL_PREFIX = re.compile(r"^\s*(?:(?:if|elif|while|until|then|else|do|!|time|env|nohup|command|[A-Za-z_]\w*=[^\s\"']*)\s+)+$")
 
 
-# YAML and similar keys whose value is a command; other keys (description, name) hold text.
-_COMMAND_KEY = re.compile(r"""(?:^|[\s{,-])["']?(?:run|cmd|command|script|scripts|entrypoint|exec|shell|test|install|before_\w+|after_\w+|\w*[-_](?:command|cmd|script))["']?\s*:\s*$""", re.I)
-
-
 # `uv run mcp-audit ...`: the wrapper changes nothing about how sure the command is.
 _RUN_VALUE = r"(?:--extra|--group|--with|--with-editable|--with-requirements|--python|-p|--directory|--project|--env-file|--package|--index|-m)"
 _WRAPPER = re.compile(
@@ -317,21 +313,25 @@ def context_level(prefix: str, floor: int = 1, ticks: Optional[int] = None) -> i
     if p[-1] == "`":
         return 2 if (tick_runs(p) if ticks is None else ticks) % 2 else 0  # an opening backtick, or the end of an earlier span
     if p[-1] in "\"'":
-        if _COMMAND_KEY.search(p[:-1]):
+        if COMMAND_KEY.search(p[:-1]):
             return 2  # run: "mcp-audit ..."
-        return 2 if re.search(r"(?:Type|run|exec|sh|bash|system|call|-c|command|cmd)\s*\(?\s*[\"']$", p) else 1
+        return 2 if re.search(r"(?:Type(?:@\w+)?|run|exec|sh|bash|system|call|-c|command|cmd)\s*\(?\s*[\"']$", p) else 1
     if prefix.endswith("=") or p.endswith(("$(", "&&", "||", ";", "sudo", "RUN", "CMD")):
         return 2
     if p[-1] == "|":
         return 1 if table else 2
     if p[-1] == ":":
-        return 2 if _COMMAND_KEY.search(p) else 1
+        return 2 if floor == 2 and _KEY_FIRST.match(p) and COMMAND_KEY.search(p) else 1  # "Useful commands: ..." is text
+    if p[-1] == "=" and _KEY_FIRST.match(p) and COMMAND_KEY.search(p):
+        return 2
     if re.search(r"(?:^|\s)[$>%❯]$", p):
         return 2
     return 2 if floor == 2 and re.search(r"(?:^|[\s;])(?:then|do|run|exec)$", p) else 0
 
 
+_KEY_FIRST = re.compile(r"""^(?:-\s+)*(?:\{.*[{,]\s*)?["']?[\w.-]+["']?\s*:?[:=]$""")
 _TAIL = 400
+_SETTING = re.compile(r"""^\s*(?:-\s+)*["']?[\w.-]+["']?(?::|\s=)\s""")
 
 
 def word_places(text: str, words: List[str]) -> Dict[int, str]:
@@ -361,6 +361,8 @@ def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False,
     places = word_places(text, words) if words else {}
     pos = counted = ticks = 0
     comment = floor == 2 and re.match(r"\s*(?:#|//)", text) is not None
+    setting = _SETTING.match(text)  # description: Use pip install ...
+    text_value = setting is not None and not COMMAND_KEY.search(setting.group(0))
     while True:
         m = LAUNCHER_RE.search(text, pos)
         if not m:
@@ -375,7 +377,7 @@ def find_commands(line_no: int, text: str, floor: int = 1, nested: bool = False,
         else:  # a long line: its end is enough, and reading it whole for each command would take for ever
             prefix = "x " + text[m.start() - _TAIL : m.start()]
             level = context_level(prefix, 1 if comment else floor, ticks)
-        if level == 0 and floor == 2 and not comment and not bare and not re.search("[\"'`#]", prefix):
+        if level == 0 and floor == 2 and not comment and not bare and not text_value and not re.search("[\"'`#]", prefix):
             level = 2  # a shell line such as `timeout 30 uvx ...`
         exact = m.start("l") in places
         if exact:

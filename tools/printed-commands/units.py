@@ -67,7 +67,7 @@ _KEY = re.compile(
 )
 # What the walk from one key to its partner steps over: strings, comments, brackets, and where an entry ends.
 _STEP = re.compile(
-    rf"""^[ \t]*\[\[?[\w."' -]+\]\]?[ \t]*(?:\#.*)?$|^[ \t]*(?:```|~~~)|^(?:---|\.\.\.)[ \t]*$|{_STR}|{_COMMENT}|[\[{{(]|[\]}})]""", re.MULTILINE
+    rf"""^[ \t]*\[\[?[\w."' -]+\]\]?[ \t]*(?:\#.*)?$|^[ \t]*(?:```|~~~)|^(?:---|\.\.\.)(?=\s|$)[^\n]*|{_STR}|{_COMMENT}|[\[{{(]|[\]}})]""", re.MULTILINE
 )
 _ARGS_BARE = re.compile(
     rf"""\[\s*(?:(?:["']python[\d.]*["']|sys\.executable)\s*,\s*["']-m["']\s*,\s*)?["'](?P<cmd>uvx|npx|bunx|pipx|uv|pip3?|npm|pnpm|yarn|mcp-audits?)["']\s*,(?P<args>{_LIST_BODY})\]""",
@@ -289,20 +289,20 @@ def args_array_units(text: str, starts: List[int], plain: bool = False, json_tex
 _COMMENT_MARK = re.compile(r"^\s*(#+|//+|\*)(?=\s|$)")
 
 
-def join_continuations(lines: Sequence[Line], source: bool = False, docker: bool = False, markdown: bool = False) -> List[Line]:
+def join_continuations(lines: Sequence[Line], source: bool = False, docker: bool = False, markdown: bool = False, mark: str = r"(?<!\\)\\") -> List[Line]:
     """Join lines that end in a backslash. In source code an escaped one (two backslashes) prints as one. Docker
     leaves out comment lines inside a continued one. A command in a comment goes on only in the next comment line.
     In Markdown text a backslash is a line break, unless it ends a command."""
-    end = re.compile(r"\\{1,2}[ \t]*$" if source else r"(?<!\\)\\[ \t]*$")
+    end = re.compile(r"\\{1,2}[ \t]*$" if source else mark + r"[ \t]*$")
     out: List[Line] = []
     i = 0
     while i < len(lines):
         first = lines[i]
         parts = [first.text]
-        mark = _COMMENT_MARK.match(first.text)
-        kind = mark.group(1)[0] if mark and (source or mark.group(1)[0] != "*") else ""
+        note = _COMMENT_MARK.match(first.text)
+        kind = note.group(1)[0] if note and (source or note.group(1)[0] != "*") else ""
         if markdown and first.floor < 2 and not (TRIGGER_RE.search(first.text) and re.search(r"\s\\\s*$", first.text)):
-            out.append(first)
+            out.append(first._replace(text=end.sub("", first.text)))
             i += 1
             continue
         while len(parts[-1]) <= LONG_LINE and end.search(parts[-1]) and i + 1 < len(lines):
@@ -352,6 +352,31 @@ def join_literals(lines: Sequence[Line]) -> List[Line]:
     return out
 
 
+_LITERAL = re.compile(rf"(?:\b[rbfuRBFU]{{1,2}})?({_STR})")
+
+
+_BARE_TOOL = re.compile(r"(?<![\w.-])(?:uvx?|pip[\d.]*|pipx|npx|npm|pnpm|pnpx|yarn|bunx?|mcp-audits?)\s")
+
+
+def join_same_line(text: str) -> str:
+    """"a " "b" and "a " + "b" on one line are one string. After a tool name that stands outside a string (in a
+    comment or a template) they are two words of its command."""
+    if len(text) > LONG_LINE or '"""' in text or "'''" in text:
+        return text
+    out: List[str] = []
+    end = 0
+    bare = False
+    for m in _LITERAL.finditer(text):
+        gap = text[end : m.start()]
+        bare = bare or _BARE_TOOL.search(gap) is not None
+        if out and not bare and re.fullmatch(r"\s*\+?\s*", gap):
+            out[-1] = out[-1][:-1] + m.group(1)[1:-1] + out[-1][0]
+        else:
+            out.extend((gap, m.group(1)))
+        end = m.end()
+    return "".join(out) + text[end:]
+
+
 _ESCAPED_BREAK = re.compile(r"(?<!\\)\\n|\\\\\\n")  # \n in a string, also after an escaped backslash
 _ESCAPED = re.compile(r"\\([t\"'`])")
 
@@ -359,10 +384,51 @@ _ESCAPED = re.compile(r"\\([t\"'`])")
 def source_lines(lines: Sequence[Line]) -> List[Line]:
     """What string literals print: joined, with \\n as a new line and \\t, \\" and \\' as the plain character."""
     out = []
-    for ln in join_literals(join_continuations(lines, source=True)):
+    for ln in join_literals([ln._replace(text=join_same_line(ln.text)) for ln in join_continuations(lines, source=True)]):
         text = ln.text.replace("\\\\\\n", "")  # a printed shell continuation inside one string
         for part in _ESCAPED_BREAK.split(text):
             out.append(ln._replace(text=_ESCAPED.sub(lambda m: " " if m.group(1) == "t" else m.group(1), part)))
+    return out
+
+
+# YAML and similar keys whose value is a command; other keys (description, name) hold text.
+COMMAND_KEY = re.compile(
+    r"""(?:^|[\s{,-])["']?(?:run|cmd|scripts?|entrypoint|exec|(?:ba|z)?sh|shell|pwsh|powershell|test|install|runcmd|(?:before|after)_\w{1,60}|inlinescript
+    |\w{0,60}commands?|\w{0,60}[-_](?:command|cmd|script)|ansible\.\w{1,20}\.\w{0,20}(?:shell|command)|[\w.-]{1,80}\.(?:ba|z)?sh)["']?\s*:?[:=]\s*$""", re.I | re.X
+)
+
+
+def yaml_text(lines: Sequence[Line]) -> List[Line]:
+    """Lower the floor of the lines that carry on the value of a key such as `description`: they are text."""
+    out: List[Line] = []
+    col, prose = -1, False  # of the key whose value may go on
+    block = False  # after | or >, where a line that looks like a key is not one
+    for ln in lines:
+        inside = col >= 0 and (not ln.text.strip() or _indent(ln.text) > col)
+        key = _YAML_KEY.match(ln.text) if not (inside and block) else None
+        if key is None and inside:
+            out.append(ln._replace(floor=1) if prose else ln)
+            continue
+        out.append(ln)
+        value = _YAML_MARK.sub("", (key.group("value") or "").strip()) if key else ""
+        col = len(key.group("lead")) if key and value and value[0] != "#" else -1
+        block = value[:1] in ("|", ">")
+        prose = key is not None and not COMMAND_KEY.search(key.group("key") + ":")
+    return out
+
+
+def toml_text(lines: Sequence[Line]) -> List[Line]:
+    """Lower the floor inside a text of several lines, unless its key holds a command."""
+    out: List[Line] = []
+    mark = ""
+    prose = False
+    for ln in lines:
+        out.append(ln._replace(floor=1) if mark and prose else ln)
+        opening = None if mark else re.search(r"=\s*(\"{3}|'{3})", ln.text)
+        if mark and mark in ln.text:
+            mark = ""
+        elif opening and opening.group(1) not in ln.text[opening.end() :]:
+            mark, prose = opening.group(1), not COMMAND_KEY.search(ln.text[: opening.start() + 1])
     return out
 
 
@@ -662,7 +728,8 @@ def _notebook_units(text: str) -> Optional[List[Unit]]:
             lines = [c._replace(no=lines[c.no - 1].no) for c in markdown_lines("\n".join(ln.text for ln in lines))]
             joined = join_continuations(join_spans(lines), markdown=True)
         else:
-            shell = [re.sub(r"^\s*[!%]+", "", ln.text) if re.match(r"\s*[!%]", ln.text) else None for ln in lines]
+            whole = re.match(r"\s*%%(?:bash|sh|script\s)", lines[0].text)  # the cell is a shell script
+            shell = [ln.text for ln in lines] if whole else [re.sub(r"^\s*[!%]+", "", ln.text) if re.match(r"\s*[!%]", ln.text) else None for ln in lines]
             joined, i = [], 0
             while i < len(lines):  # a shell line runs on while it ends in a backslash
                 j = i + 1
@@ -681,17 +748,19 @@ def _notebook_units(text: str) -> Optional[List[Unit]]:
 
 _RECIPE_NAMES = {"makefile", "gnumakefile", "justfile"}
 _RECIPE_SUFFIXES = {".mk", ".just", ".bat", ".cmd"}
+_WINDOWS_SUFFIXES = {".ps1": r"(?<=\s)`", ".bat": r"\^", ".cmd": r"\^"}  # what goes on to the next line; a backslash belongs to a path
 
 
 def _shell_lines(path: str, text: str) -> List[Line]:
     """Lines of a shell, settings or recipe file; text that a quoted \n prints on a new line is a line of text."""
     name = Path(path)
     recipe = name.name.lower() in _RECIPE_NAMES or name.suffix.lower() in _RECIPE_SUFFIXES
+    windows = name.suffix.lower() in _WINDOWS_SUFFIXES
     out: List[Line] = []
     for no, ln in enumerate(text.split("\n"), start=1):
-        if recipe:
+        if recipe and (windows or not (out and out[-1].text.endswith("\\"))):  # in a continued line - and + are the command's own
             ln = re.sub(r"^(\s*)[@+-]+", r"\1", ln)  # make: do not echo, ignore errors
-        first, *more = _ESCAPED_BREAK.split(ln) if "\\n" in ln and re.search("[\"']", ln) else [ln]
+        first, *more = _ESCAPED_BREAK.split(ln) if not windows and "\\n" in ln and re.search("[\"']", ln) else [ln]
         out.append(Line(no, first, 2))
         out.extend(Line(no, part) for part in more)
     return out
@@ -711,7 +780,9 @@ def extract_units(path: str, text: str) -> List[Unit]:
         joined = join_continuations(lines)
     elif suffix in SHELL_SUFFIXES | _RECIPE_SUFFIXES or name in SHELL_NAMES | _RECIPE_NAMES or "dockerfile" in name:
         lines = _shell_lines(path, text)
-        joined = join_continuations(lines, docker="dockerfile" in name)
+        texts = yaml_text(lines) if suffix in YAML_SUFFIXES else toml_text(lines) if suffix == ".toml" else lines
+        windows = _WINDOWS_SUFFIXES.get(suffix)
+        joined = join_continuations(texts, mark=windows) if windows else join_continuations(texts, docker="dockerfile" in name)
         if suffix in YAML_SUFFIXES:
             joined = fold_yaml(joined)
     elif suffix in MARKDOWN_SUFFIXES:

@@ -65,6 +65,7 @@ class ShapeTests(ToolTestCase):
         self.assert_pin("a.sh", f"# note \\\npip install {PIN}", 2)
         self.assert_sure("a.sh", "# note \\\nmcp-audit chek", 2)
         self.assert_pin("a.md", f"Then\\\nuvx {PIN}", 2)
+        self.assert_pin("a.md", f"uvx {PIN}\\\nThen", 1)
         self.assert_pin("a.md", f"    uvx \\\n      {PIN}")
 
     def test_short_options_with_their_value(self):
@@ -108,6 +109,7 @@ class ShapeTests(ToolTestCase):
         self.assert_pin("a.ipynb", book("markdown", ["```json\n", settings + "\n", "```"]))
         self.assert_pin("a.ipynb", book("code", ["x = {'command': 'uvx', 'args': ['" + PIN + "']}"]))
         self.assert_pin("a.ipynb", book("code", f"run(['uvx', '{PIN}'])"))
+        self.assert_sure("a.ipynb", book("code", ["%%bash\n", "mcp-audit chek"]), 2)
         self.assert_pin("a.ipynb", book("code", ["!uvx \\\n", f"  {PIN}\n"] + ["x = 1\n"] * 5000))
 
     def test_command_keys_that_hold_more_than_a_name(self):
@@ -130,6 +132,69 @@ class ShapeTests(ToolTestCase):
         start = time.process_time()
         self.assertEqual(read("a.html", text)[-1].line, 40_000)
         self.assertLess(time.process_time() - start, 8)
+
+    def test_recipe_marks_only_at_the_start(self):
+        for path in ("Makefile", "justfile"):
+            (cmd,) = read(path, "x:\n\t@uvx \\\n\t--from mcp-audits==4.2.0 mcp-audit check \\\n\t--config x.json\n")
+            self.assertEqual((cmd.specs[0].version_spec, cmd.run_args), ("==4.2.0", ["check", "--config", "x.json"]))
+
+    def test_text_in_settings(self):
+        prose = "Use pip install mcp-audits to get the mcp-audit command."
+        for path, text in (
+            ("a.yml", f"description: {prose}"), ("a.yml", f"- name: {prose}"), ("a.yml", f"description: |\n  {prose}\n  note: {prose}"), ("a.yml", f"description: >\n  First\n  {prose}"),
+            ("a.yml", f"description: First\n  {prose}"), ("a.cfg", f"description = {prose}"), ("a.md", f"```yaml\ndescription: {prose}\n```"),
+        ):
+            for cmd in read(path, text):
+                self.assertEqual(([s.name for s in cmd.specs], cmd.level), (["mcp-audits"] if cmd.specs else [], 0), text)
+        for text in ("run: timeout 9 uvx foo to bar", "run: |\n  timeout 9 uvx foo to bar", "description: x\nrun: |\n  timeout 9 uvx foo to bar", "description: |\n  x\n\nsteps:\n  - timeout 9 uvx foo to bar"):
+            self.assertEqual([c.level for c in read("a.yml", text)], [2], text)
+        for mark in ("---", "--- # next", "... # end", "..."):
+            self.assertEqual(read("a.yml", f"command: uvx\n{mark}\nargs: [foo]"), [])
+
+    def test_two_words_of_a_command_outside_a_string(self):
+        for path, text in (
+            ("a.py", '# pip install "foo" "bar"'), ("a.py", '"""\n    pip install "foo" "bar"\n"""'), ("a.js", 'const c = `npm install "foo@1" "bar@2"`;'), ("a.tsx", '<code>pip install "foo" "bar"</code>'),
+        ):
+            self.assertEqual([s.name for c in read(path, text) for s in c.specs], ["foo", "bar"], text)
+
+    def test_keys_that_hold_a_script(self):
+        for head in (".scan: &scan\n  - ", "run: &r |\n  note: x\n  ", "- bash: |\n    ", "pwsh: |\n  ", "inlineScript: |\n  ", "- ansible.builtin.shell: |\n    ", "buildCommand: |\n  ", "sh: "):
+            self.assert_sure("a.yml", f"{head}mcp-audit chek\n", 2)
+        for path, text in (("tox.ini", "commands = mcp-audit chek"), ("Makefile", "CMD := mcp-audit chek"), ("a.toml", "run = QQQ\nmcp-audit chek\nQQQ".replace("Q", "'")), ("a.tape", 'Type@50ms "mcp-audit chek"')):
+            self.assert_sure(path, text, 2)
+        self.assert_sure("a.toml", 'text = """\nmcp-audit reads files\n"""\nx = """a"""\nrun = "mcp-audit chek"', 1, 2)
+
+    def test_keys_in_text(self):
+        for path, text in (("a.yml", "description: " + "word " * 90 + "Use pip install foo to get it"), ("a.sh", 'echo "Install: pip install foo to go on"'), ("a.md", "Useful commands: pip install foo for bar")):
+            (cmd,) = read(path, text)
+            self.assertEqual(([s.name for s in cmd.specs], cmd.level < 2), (["foo"], True), text)
+        self.assert_sure("a.md", "The commands: mcp-audit checks every config file.", 1)
+
+    def test_windows_scripts(self):
+        self.assert_pin("a.bat", f"set D=C:\\work\\\n@pip install {PIN}", 2)
+        self.assert_pin("a.bat", f"pip install ^\n  {PIN}")
+        self.assert_pin("a.ps1", f"pip install `\n  {PIN}")
+        (cmd,) = read("a.ps1", "if ($?) { uvx --from mcp-audits mcp-audit check --config a.json }")
+        self.assertEqual(cmd.run_args, ["check", "--config", "a.json"])
+
+    def test_windows_paths(self):
+        for path in ("a.ps1", "a.bat", "a.cmd"):
+            (cmd,) = read(path, 'mcp-audit check --config "C:\\new\\mcp.json" --json')
+            self.assertEqual(cmd.cli_tokens, ["check", "--config", "C:\\new\\mcp.json", "--json"])
+
+    def test_empty_words(self):
+        for quotes in ("''", '""'):
+            (cmd,) = read("a.sh", f"pip install --proxy {quotes} mcp-audit")
+            self.assertEqual([s.name for s in cmd.specs], ["mcp-audit"])
+            (cmd,) = read("a.sh", f"mcp-audit check --config {quotes} --json")
+            self.assertEqual(cmd.cli_tokens, ["check", "--config", "", "--json"])
+
+    def test_strings_side_by_side_on_one_line(self):
+        for path, text in (
+            ("a.py", f'print("pip install " "{PIN}")'), ("a.py", f"print('pip install ' f\"{PIN}\" \" x\")"), ("a.js", f'log("pip install " + "{PIN}")'), ("a.py", f'x = ("pip " "install "\n     "{PIN}")'),
+        ):
+            self.assert_pin(path, text)
+        self.assert_pin("a.py", f'x = ["pip install", "{PIN}"]', times=0)
 
     def test_recipe_marks(self):
         for path in ("Makefile", "x.mk", "justfile"):
