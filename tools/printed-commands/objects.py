@@ -27,10 +27,11 @@ def is_shell(words: Sequence[str]) -> bool:
 
 class Value:
     """The value of a key: one text, a list of words, null, or something that cannot be read ("odd")."""
-    __slots__ = ("kind", "words", "pos", "lines")
+    __slots__ = ("kind", "words", "pos", "lines", "branch")
 
     def __init__(self, kind: str, words: Sequence[str] = (), pos: int = -1, lines: Iterable[int] = ()):
         self.kind, self.words, self.pos, self.lines = kind, list(words), pos, lines
+        self.branch: Tuple[Tuple[int, int], ...] = ()  # where it stands in the {% if %} and {% else %} of a template
 
 
 class Finds:
@@ -102,12 +103,13 @@ class Finds:
 # ---------------------------------------------------------------- tokens
 
 class Token(NamedTuple):
-    kind: str  # "text" in quotes, "word" without, "line", "end", "head", "tick", "other", or the mark itself
+    kind: str  # "text" in quotes, "word" without, "line", "end", "head", "tick", "tag", "other", or the mark itself
     pos: int
     value: str = ""
 
 
 _DOUBLE = r'"(?:[^"\\\n]|\\.)*+"'
+_WRAPS = r"""(?:"(?:[^"\\\n]|\\(?:\r\n|[\s\S]))*+"|'(?:[^'\\\n]|\\(?:\r\n|[\s\S]))*+')"""  # source code may go on after a backslash
 _LONG = r'"{3}(?:[^"\\]|\\[\s\S]|"(?!""))*+"{3}'
 _LONG_SINGLE = r"'{3}(?:[^'\\]|\\[\s\S]|'(?!''))*+'{3}"
 _SLASH_NOTE = r"/\*(?:[^*]|\*(?!/))*+(?:\*/|\Z)"
@@ -115,6 +117,8 @@ _MARK = r"(?P<mark>[\[\]{}(),;])"
 _OTHER = r"(?P<other>===?|[!<>]=|=>|::|->|\\.)"
 _SEP = r"(?P<sep>:=|[:=])"
 _TAG = r"(?P<tag>\{%[^%\n]*%\})"  # {% else %} of a template stands between two entries
+_OPENS = ("if", "ifchanged", "unless", "for", "case", "block", "macro", "with", "call", "filter")
+_TURNS = ("else", "elif", "elsif", "elseif", "when", "empty")
 _TOKENS = {
     "json": (
         r"(?P<skip>\s+)", _TAG, rf"(?P<note>//[^\n]*|{_SLASH_NOTE})", rf"(?P<text>{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')",
@@ -125,13 +129,13 @@ _TOKENS = {
         _MARK, _OTHER, _SEP, r"(?P<word>[\w./@+-]+)",
     ),
     "code": (
-        r"(?P<skip>[ \t\r\f]+|\\\n)", r"(?P<line>\n)", rf"(?P<note>//[^\n]*|(?<![^\s,\[({{;])\#[^\n]*|{_SLASH_NOTE})",
-        rf"(?P<text>(?:\b[rRbBfFuU]{{1,2}}|\$?@|@?\$)?(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|'(?:[^'\\\n]|\\.)*+')|(?<![/\\'\"])`(?:[^`\\]|\\[\s\S])*+`)",
+        r"(?P<skip>[ \t\r\f]+|\\\r?\n)", r"(?P<line>\n)", rf"(?P<note>//[^\n]*|(?<![^\s,\[({{;])\#[^\n]*|{_SLASH_NOTE})",
+        rf"(?P<text>(?:\b[rRbBfFuU]{{1,2}}|\$?@|@?\$)?(?:{_LONG}|{_LONG_SINGLE}|{_WRAPS})|(?<![/\\'\"])`(?:[^`\\]|\\[\s\S])*+`)",
         _MARK, _OTHER, _SEP, r"(?P<word>(?:[\w$.@~-]|/(?![/*]))+)",
     ),
     "python": (
-        r"(?P<skip>[ \t\r\f]+|\\\n)", r"(?P<line>\n)", r"(?P<note>\#[^\n]*)",
-        rf"(?P<text>(?:\b[rRbBfFuUtT]{{1,2}})?(?:{_LONG}|{_LONG_SINGLE}|{_DOUBLE}|'(?:[^'\\\n]|\\.)*+'))",
+        r"(?P<skip>[ \t\r\f]+|\\\r?\n)", r"(?P<line>\n)", r"(?P<note>\#[^\n]*)",
+        rf"(?P<text>(?:\b[rRbBfFuUtT]{{1,2}})?(?:{_LONG}|{_LONG_SINGLE}|{_WRAPS}))",
         _MARK, _OTHER, _SEP, r"(?P<word>[\w$./@~-]+)",
     ),
     "any": (
@@ -180,7 +184,7 @@ def _inside(raw: str, kind: str) -> Tuple[int, int]:
 def unquote(raw: str, kind: str = "json") -> Optional[str]:
     """The text that a string stands for; None when a part of it is filled in later."""
     start, end = _inside(raw, kind)
-    body, mark = raw[start:end], raw[start - 1]
+    body, mark = raw[start:end].replace("\r\n", "\n"), raw[start - 1]
     prefix = raw[: raw.index(mark)].lower()
     if (re.search("[ft$]", prefix) and "{" in body) or (mark == "`" and "${" in body):
         return None
@@ -216,7 +220,7 @@ def _tokens(text: str, kind: str, finds: Finds, depth: int, start: int = 0) -> I
                 finds.nested(value, pos, depth, exact=False)
             yield Token("other" if value is None else "text", pos, value or "")
         elif group == "tag":
-            yield Token(";", pos)
+            yield Token("tag", pos, re.sub(r"\W+", " ", raw).split(" ")[1])
         elif group in ("mark", "sep"):
             yield Token(raw, pos, raw)
         else:
@@ -335,6 +339,8 @@ class _Reader:
     def __init__(self, kind: str, finds: Finds):
         self.kind, self.finds = kind, finds
         self.groups = [_Group("", -1)]
+        self.branch: List[Tuple[int, int]] = []  # of each open {% if %}: which one, and which of its parts
+        self.branches = 0
         self.scopes: List[_Group] = []  # in source code: the blocks around this line, by their indentation
 
     def settle(self, group: _Group) -> None:
@@ -382,10 +388,29 @@ class _Reader:
             at, mark = kinds.index("=", at), "="
         if self.kind == "any" and not group.mark and mark == ":" and by != "," and not found:
             return  # a line of YAML, which lists.py reads
-        if name in found:
+        value = _value(parts[at + 1 :], self.kind)
+        value.branch = tuple(self.branch)
+        apart = [other for other, (_, known) in found.items() if any(a[0] == b[0] and a[1] != b[1] for a, b in zip(known.branch, value.branch))]
+        if apart:  # {% if %} and {% else %}: each has its own command, together with what stands outside of them
+            self.finds.settle(found, self.kind == "yaml")
+            for other in apart:
+                del found[other]
+        if name in found and mark == ":" and group.mark == "{":
+            self.finds.used.add(found[name][1].pos)  # of two equal keys in an object the last one counts
+        elif name in found:
             self.finds.settle(found, self.kind == "yaml")
             found.clear()
-        found[name] = (key.pos, _value(parts[at + 1 :], self.kind))
+        found[name] = (key.pos, value)
+
+    def tag(self, word: str) -> None:
+        self.finish(";")
+        if word in _OPENS:
+            self.branches += 1
+            self.branch.append((self.branches, 0))
+        elif word in _TURNS and self.branch:
+            self.branch[-1] = (self.branch[-1][0], self.branch[-1][1] + 1)
+        elif word.startswith("end") and self.branch:
+            self.branch.pop()
 
     def close(self) -> _Group:
         self.finish()
@@ -467,6 +492,8 @@ def read_tokens(text: str, kind: str, finds: Finds, depth: int = 0) -> List[Tupl
             fenced = fenced != (token.value.strip()[:1] in ("`", "~"))
             reader.finish()
             reader.settle(top)
+        elif token.kind == "tag":
+            reader.tag(token.value)
         elif token.kind == "tick" and not top.mark:
             reader.finish()
             in_line = True

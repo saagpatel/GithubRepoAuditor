@@ -155,6 +155,35 @@ class ObjectTests(ToolTestCase):
             text = f'command = "uvx"\nargs = [{value}, "x"]'
             self.assertEqual(self.words("a.toml", text), [["uvx", *tomllib.loads(text)["args"]]], value)
 
+    def test_strings_that_go_on_after_a_backslash(self):
+        for end in ("\n", "\r\n"):
+            for path in ("a.py", "a.js"):
+                for mark in "\"'":
+                    fake = f"command = {mark}uvx{mark}{end}help = {mark}fields: \\{end} user, args=[{'x' if mark == chr(34) else 'y'}], args = [{chr(39) if mark == chr(34) else chr(34)}demo{chr(39) if mark == chr(34) else chr(34)}], data{mark}"
+                    self.assertEqual(self.words(path, fake), [], fake)
+                    self.assertEqual(self.words(path, f"command = {mark}uvx{mark}{end}args = [{mark}fo\\{end}o{mark}]"), [["uvx", "foo"]])
+
+    def test_the_branches_of_a_template(self):
+        for text, want in (
+            ('{ {% if a %} "command":"uvx", {% else %} "args":["foo"], {% endif %} "enabled":true }', []), ('{"command":"uvx", {% if a %} "args":["a"] {% elif b %} "args":["b"] {% else %} "args":["c"] {% endif %} }', [["uvx", "a"], ["uvx", "b"], ["uvx", "c"]]),
+            ('{ {%- if a -%} "command":"uvx","args":["a"] {%- else -%} "command":"npx","args":["b"] {%- endif -%} }', [["npx", "b"], ["uvx", "a"]]), ('{"command":"uvx", {% if a %} "env":{}, {% endif %} "args":["a"]}', [["uvx", "a"]]),
+            ('{ {% if a %} "command":"uvx", {% endif %} {% if b %} "args":["a"] {% endif %} }', [["uvx", "a"]]), ('{ {% if a %} {% if b %} "command":"uvx", {% endif %} {% else %} "args":["a"] {% endif %} }', []), ('{"command":"uvx", {% set x = 1 %} "args":["a"]}', [["uvx", "a"]]),
+        ):
+            self.assertEqual(sorted(self.words("a.json", text)), want, text)
+
+    def test_two_equal_keys(self):
+        for path in ("a.json", "a.js"):
+            finds = read(path, '{"command":["npx", "x"],"command":"uvx","args":["old"],"args":["new"]}')
+            self.assertEqual([words for _, words in finds.sure], [["uvx", "new"]])
+            self.assertEqual([words for pos, words in finds.bare if pos not in finds.used], [])
+        self.assertEqual(self.words("a.py", 'command = "uvx"\nargs = ["a"]\ncommand = "npx"\nargs = ["b"]'), [["uvx", "a"], ["npx", "b"]])
+
+    def test_long_texts_in_toml_whatever_ends_the_line(self):
+        for body in ("\r\nfoo", "a\r\nb", "a\\\r\n  b", "a\\  \r\n\r\n b\r\n"):
+            for mark in ('"""', "'''"):
+                text = f"command = {mark}\r\nuvx{mark}\r\nargs = [{mark}{body}{mark}]\r\n"
+                self.assertEqual(self.words("a.toml", text), [[tomllib.loads(text)["command"], *tomllib.loads(text)["args"]]], text)
+
     def test_is_shell(self):
         for words, want in ((["bash", "-c", "x"], True), (["/bin/sh", "-lc"], True), (["sh", "-e", "-c", "x"], True), (["bash", "x.sh"], False), ([], False), (["uvx", "-c"], False)):
             self.assertEqual(is_shell(words), want, words)

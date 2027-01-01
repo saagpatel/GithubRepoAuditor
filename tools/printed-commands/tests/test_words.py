@@ -27,6 +27,13 @@ class WordTests(ToolTestCase):
         ):
             with self.subTest(text):
                 self.assertEqual(tokenize(text)[0], want)
+        for text, want in (
+            ('uvx foo --d "," --help', ["uvx", "foo", "--d", ",", "--help"]), ("uvx foo ' a' b", ["uvx", "foo", " a", "b"]), ('uvx foo --d=";" x', ["uvx", "foo", "--d=;", "x"]), ('uvx foo ")"', ["uvx", "foo", ")"]),
+            ('uvx foo " , and "x" b', ["uvx", "foo"]), ("uvx foo ',", ["uvx", "foo"]),
+        ):
+            self.assertEqual(tokenize(text)[0], want, text)
+        for text in ('Run "uvx foo " , then "x" b', "don't uvx foo ' , ' b", '["uvx foo ", "x"]'):
+            self.assertEqual(tokenize(text, text.index("uvx"))[0], ["uvx", "foo"], text)
         for word, want in (("foo.", "foo"), ("foo**", "foo"), ("foo*", "foo"), ("==1.*", "==1.*"), ("..", ".."), ("foo”", "foo")):
             self.assertEqual(strip_trailing_punct(word), want)
 

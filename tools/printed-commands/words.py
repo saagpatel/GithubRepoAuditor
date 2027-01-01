@@ -63,7 +63,11 @@ def tokenize(s: str, i: int = 0) -> Tuple[List[str], int]:
                 break
             if ch in "\"'`":
                 nxt = s[j + 1 : j + 2]
-                opener = (j == i or s[j - 1] == "=") and nxt not in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n")
+                opener = j == i or s[j - 1] == "="
+                if opener and nxt in ("", " ", "\t", ",", ")", "]", ";", "\r", "\n"):
+                    # "," is an argument when every quote before it is closed; otherwise this one closes the text around the command
+                    close = s.find(ch, j + 1, j + 4000)
+                    opener = close > 0 and s[close + 1 : close + 2] in ("", " ", "\t", ";", "&", "|", ")", "\r", "\n") and s.count(ch, 0, j) % 2 == 0
                 if not opener and j > i and _GLUED.match(s, j):
                     opener = True
                 if opener and s.find(ch, j + 1, j + 4000) != -1:
