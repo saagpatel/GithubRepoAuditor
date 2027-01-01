@@ -103,15 +103,17 @@ def test_new_report_gets_the_ordinary_umask_permissions(tmp_path):
     assert stat.S_IMODE(path.stat().st_mode) == 0o644
 
 
-def test_a_symlinked_report_is_written_through_and_stays_a_link(tmp_path):
+def test_a_symlinked_report_is_refused_and_left_alone(tmp_path):
     report = _make_report()
     destination = _destination(report, tmp_path)
     real = tmp_path / "elsewhere.json"
     real.write_text('{"previous": true}')
     destination.symlink_to(real)
-    write_json_report(report, tmp_path)
+    with pytest.raises(OSError, match="not a regular file"):
+        write_json_report(report, tmp_path)
     assert destination.is_symlink()
-    assert load_unique_json(real.read_text())["username"] == report.username
+    assert real.read_text() == '{"previous": true}'
+    assert _leftovers(tmp_path, destination) == ["elsewhere.json"]
 
 
 def test_a_private_report_is_never_staged_with_wider_permissions(tmp_path, monkeypatch):
@@ -163,3 +165,30 @@ def test_a_destination_that_is_not_a_regular_file_is_left_alone(tmp_path):
     assert destination.is_symlink()
     assert stat.S_ISFIFO(fifo.stat().st_mode)
     assert _leftovers(tmp_path, destination) == ["pipe"]
+
+
+def test_a_replacement_that_cannot_keep_ownership_fails_and_keeps_the_report(
+    tmp_path, monkeypatch
+):
+    report = _make_report()
+    destination = _destination(report, tmp_path)
+    destination.write_text('{"previous": true}')
+    real = os.fstat
+
+    def other_group(fd):
+        result = real(fd)
+        return os.stat_result(
+            (result.st_mode, result.st_ino, result.st_dev, result.st_nlink)
+            + (result.st_uid, result.st_gid + 1)
+            + tuple(result)[6:]
+        )
+
+    def refuse(*_args):
+        raise PermissionError("cannot change group")
+
+    monkeypatch.setattr(os, "fstat", other_group)
+    monkeypatch.setattr(os, "fchown", refuse)
+    with pytest.raises(PermissionError):
+        write_json_report(report, tmp_path)
+    assert destination.read_text() == '{"previous": true}'
+    assert _leftovers(tmp_path, destination) == []

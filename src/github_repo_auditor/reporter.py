@@ -108,21 +108,20 @@ def _write_text_atomic(path: Path, text: str) -> None:
     """Replace ``path`` with ``text``, or leave it untouched and leave nothing behind.
 
     The text is written to a sibling file and renamed over the destination, so a
-    failure at any point keeps the previous file. An existing file keeps its mode,
-    and its replacement is never readable more widely than it. A new file gets the
-    ordinary umask mode. A symlinked destination is written through, as a plain
-    ``open(path, "w")`` would. A read-only or special destination is refused.
+    failure at any point keeps the previous file. An existing file keeps its mode
+    and ownership, and its replacement is never readable more widely than it; if
+    ownership cannot be kept the write fails. A new file gets the ordinary umask
+    mode. A symlink, a special file or a read-only report is refused.
     """
-    target = Path(os.path.realpath(path))
     try:
-        existing = target.stat()
+        existing = path.lstat()
     except FileNotFoundError:
         existing = None
     if existing is not None:
         if not stat.S_ISREG(existing.st_mode):
-            raise OSError(f"{target} is not a regular file")
-        os.close(os.open(target, os.O_WRONLY))  # refuses a read-only report
-    temporary = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+            raise OSError(f"{path} is not a regular file")
+        os.close(os.open(path, os.O_WRONLY))  # refuses a read-only report
+    temporary = path.with_name(f".report-{secrets.token_hex(8)}.tmp")
     descriptor = os.open(
         temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if existing else 0o666
     )
@@ -132,8 +131,11 @@ def _write_text_atomic(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
             if existing is not None:
+                staged = os.fstat(handle.fileno())
+                if (staged.st_uid, staged.st_gid) != (existing.st_uid, existing.st_gid):
+                    os.fchown(handle.fileno(), existing.st_uid, existing.st_gid)
                 os.fchmod(handle.fileno(), stat.S_IMODE(existing.st_mode))
-        os.replace(temporary, target)
+        os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
